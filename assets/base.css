@@ -404,8 +404,7 @@ h3 {
 }
 
 @media (max-width: 520px) {
-  .site-nav a[href="#architecture"],
-  .site-nav a[href="#boot-modes"] {
+  .site-nav a[href="#architecture"] {
     display: none;
   }
 }

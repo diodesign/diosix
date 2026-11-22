@@ -174,14 +174,8 @@
   transition: border-top-color 0.18s ease;
 }
 
-.edition-col.is-default {
-  border-top-color: var(--accent);
-}
-
-.edition-col:hover,
-.edition-col:focus-within {
-  border-top-color: var(--accent);
-}
+.edition-col.is-default { border-top-color: var(--accent); }
+.edition-col:hover, .edition-col:focus-within { border-top-color: var(--accent); }
 
 .edition-desc {
   margin: 0.45rem 0 0.85rem;
@@ -198,10 +192,7 @@
   color: var(--ink-muted);
 }
 
-.edition-facts li {
-  padding: 0.3rem 0;
-  border-top: 1px solid var(--rule);
-}
+.edition-facts li { padding: 0.3rem 0; border-top: 1px solid var(--rule); }
 
 .edition-note {
   font-size: 0.76rem;
@@ -224,9 +215,7 @@
   color: var(--ink-muted);
 }
 
-.edition-links a:hover {
-  color: var(--accent);
-}
+.edition-links a:hover { color: var(--accent); }
 
 .sdk-bar {
   margin-top: 1.6rem;
@@ -241,10 +230,7 @@
   color: var(--ink-muted);
 }
 
-.sdk-bar span {
-  flex: 1 1 480px;
-  max-width: 72ch;
-}
+.sdk-bar span { flex: 1 1 480px; max-width: 72ch; }
 
 .sdk-bar a {
   color: var(--accent);
@@ -253,54 +239,75 @@
   white-space: nowrap;
 }
 
-/* Stage 04: Boot Modes & Sliding Segmented Composer */
-.modes-strip {
+/* Deployment Matrix inside Stage 03 */
+.deploy-block {
+  margin-top: 2rem;
+  padding-top: 1.65rem;
+  border-top: 1px solid var(--rule-strong);
+}
+
+.deploy-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 0.75rem 1.5rem;
+  margin-bottom: 1.15rem;
+}
+
+.deploy-head h3 {
+  font-size: clamp(1.15rem, 1.8vw, 1.38rem);
+  margin: 0;
+}
+
+.deploy-lead {
+  margin: 0.35rem 0 0;
+  font-size: 0.88rem;
+  color: var(--ink-muted);
+  max-width: 62ch;
+}
+
+.deploy-matrix {
+  border-top: 1px solid var(--rule-strong);
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.deploy-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1rem 1.5rem;
-  margin-bottom: 1.4rem;
-}
-
-.mode-step {
+  grid-template-columns: minmax(195px, 0.82fr) minmax(0, 1.16fr) minmax(0, 1.22fr);
+  gap: 0.75rem 1.25rem;
+  padding: 0.85rem 0;
   border-top: 1px solid var(--rule);
-  padding-top: 0.7rem;
+  align-items: start;
 }
 
-.mode-step p {
-  margin: 0.3rem 0 0;
-  font-size: 0.83rem;
+.deploy-row-head {
+  padding: 0.55rem 0;
+  border-top: none;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-faint);
+}
+
+.deploy-cell h4 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.deploy-cell p {
+  margin: 0.28rem 0 0;
+  font-size: 0.82rem;
   line-height: 1.46;
   color: var(--ink-muted);
 }
 
-.composer {
-  background: var(--surface);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius);
-  padding: 0.95rem 1.15rem;
-}
-
-.composer-controls {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem 1.5rem;
-  margin-bottom: 0.8rem;
-}
-
-.seg-wrap {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.seg-label {
-  font-family: var(--mono);
-  font-size: 0.75rem;
-  color: var(--ink-faint);
-}
+.deploy-cell > p:first-child { margin-top: 0; }
+.deploy-cell p code { font-size: 0.76rem; color: var(--ink); }
 
 .seg-track {
   position: relative;
@@ -312,9 +319,7 @@
   border-radius: calc(var(--radius) + 2px);
 }
 
-.seg-track-surface {
-  background: var(--surface);
-}
+.seg-track-surface { background: var(--surface); }
 
 .seg-thumb {
   position: absolute;
@@ -343,56 +348,45 @@
   transition: color 0.18s ease;
 }
 
-.seg-btn[aria-pressed="true"] {
-  color: var(--bg);
-  font-weight: 600;
-}
+.seg-btn[aria-pressed="true"] { color: var(--bg); font-weight: 600; }
 
-.composer-code {
+.cmd-line {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 0.85rem;
-  background: var(--bg);
+  gap: 0.55rem;
+  margin-top: 0.45rem;
+  padding: 0.44rem 0.58rem;
+  background: var(--surface);
   border: 1px solid var(--rule);
-  border-radius: var(--radius);
-  padding: 0.72rem 0.9rem;
+  border-radius: 4px;
 }
 
-.composer-code pre {
-  margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.48;
-  overflow-x: auto;
-  transition: opacity 0.16s ease;
+.cmd-line code {
+  font-size: 0.73rem;
+  line-height: 1.44;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  min-width: 0;
+  transition: opacity 0.14s ease;
 }
 
-.composer-code pre.is-updating {
-  opacity: 0.45;
-}
+.cmd-line code.is-updating { opacity: 0.4; }
 
 .copy-btn {
   background: transparent;
   color: var(--ink-muted);
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius);
-  padding: 0.28rem 0.65rem;
+  padding: 0.18rem 0.48rem;
   font-family: var(--mono);
-  font-size: 0.75rem;
+  font-size: 0.7rem;
   cursor: pointer;
   flex-shrink: 0;
 }
 
-.copy-btn:hover {
-  color: var(--ink);
-  border-color: var(--ink);
-}
-
-.composer-note {
-  margin: 0.6rem 0 0;
-  font-size: 0.81rem;
-  color: var(--ink-muted);
-}
+.copy-btn:hover { color: var(--ink); border-color: var(--ink); }
 
 /* Stage 05: Source & Docs */
 .docs-grid {
@@ -416,9 +410,7 @@
   margin: 0;
 }
 
-.doc-list li {
-  border-top: 1px solid var(--rule);
-}
+.doc-list li { border-top: 1px solid var(--rule); }
 
 .doc-list a {
   display: grid;
@@ -431,9 +423,7 @@
   transition: background-color 0.14s ease;
 }
 
-.doc-list a:hover {
-  background: var(--surface);
-}
+.doc-list a:hover { background: var(--surface); }
 
 .doc-file {
   font-family: var(--mono);
@@ -454,14 +444,8 @@
   transition: transform 0.18s ease, color 0.16s ease;
 }
 
-.doc-list a:hover .doc-file,
-.doc-list a:hover .doc-arrow {
-  color: var(--accent);
-}
-
-.doc-list a:hover .doc-arrow {
-  transform: translate(2px, -2px);
-}
+.doc-list a:hover .doc-file, .doc-list a:hover .doc-arrow { color: var(--accent); }
+.doc-list a:hover .doc-arrow { transform: translate(2px, -2px); }
 
 @media (max-width: 960px) {
   .pillars {
@@ -471,9 +455,24 @@
 
 @media (max-width: 860px) {
   .editions-grid,
-  .modes-strip,
   .docs-grid {
     grid-template-columns: 1fr;
+  }
+  .deploy-row {
+    grid-template-columns: 1fr;
+    gap: 0.65rem;
+    padding: 0.9rem 0;
+  }
+  .deploy-row-head { display: none; }
+  .deploy-cell[data-col]::before {
+    content: attr(data-col);
+    display: block;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-faint);
+    margin-bottom: 0.25rem;
   }
 }
 

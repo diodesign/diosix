@@ -103,124 +103,87 @@
     segTracks.forEach(moveSegThumb);
   }
 
-  /* 03. Edition and Boot Mode command composer */
-  const COMMANDS = {
+  /* 03. Deployment matrix edition switcher & copy buttons */
+  const DEPLOY_EDITIONS = {
     core: {
-      emulated: {
-        cmd: "./scripts/build.sh -Dedition=core run",
-        note: "Boots headless Diosix Core in QEMU with developer SSH keys on localhost port 2222.",
-      },
-      live: {
-        cmd: "tar -xf diosix-26.1-core-riscv64.tar.xz && ./diosix-26.1-core-riscv64/run-diosix.sh",
-        note: "Unpacks the release bundle for QEMU, or flash the live image to removable media and install with dsx.",
-      },
-      installed: {
-        cmd: "dsx host install --disk /dev/nvme0n1 --edition core --hostname core-01",
-        note: "Writes GPT boot, state, and data partitions and records Core as the persistent edition.",
-      },
-      diskless: {
-        cmd: "python3 -B scripts/hil/runner.py --self-test",
-        note: "Stages verified Diosix Core payloads over HTTP into RAM without writing to local storage.",
-      },
+      label: "Core",
+      tar: "diosix-26.1-core-riscv64.tar.xz",
+      install: "dsx host install --disk /dev/nvme0n1 --edition core --hostname core-01",
+      build: "./scripts/build.sh -Dedition=core run",
     },
     personal: {
-      emulated: {
-        cmd: "./scripts/build.sh run-personal",
-        note: "Boots Diosix Personal in QEMU with desktop profile controls ready over SSH.",
-      },
-      live: {
-        cmd: "tar -xf diosix-26.1-personal-riscv64.tar.xz && ./diosix-26.1-personal-riscv64/run-diosix.sh",
-        note: "Inspects hardware live in RAM before installing your desktop profile onto internal storage.",
-      },
-      installed: {
-        cmd: "dsx host install --disk /dev/nvme0n1 --edition personal --personal-image desktop.img --dma-trusted --auto-start",
-        note: "Saves Personal as the persistent edition and retains desktop profiles across reboots.",
-      },
-      diskless: {
-        cmd: "python3 -B scripts/test_personal_passthrough.py",
-        note: "Verifies hardware register mapping, contiguous RAM allocation, and interrupt forwarding in QEMU.",
-      },
+      label: "Personal",
+      tar: "diosix-26.1-personal-riscv64.tar.xz",
+      install: "dsx host install --disk /dev/nvme0n1 --edition personal --personal-image /var/lib/diosix/images/desktop.img --dma-trusted --auto-start",
+      build: "./scripts/build.sh -Dedition=personal run-personal",
     },
     swarm: {
-      emulated: {
-        cmd: "./scripts/build.sh run-swarm",
-        note: "Launches two networked QEMU Swarm hosts running message boards, the AI gateway, and peer discovery.",
-      },
-      live: {
-        cmd: "tar -xf diosix-26.1-swarm-riscv64.tar.xz && ./diosix-26.1-swarm-riscv64/run-diosix.sh",
-        note: "Boots the default Swarm live bundle, or flash the GPT live image directly onto hardware nodes.",
-      },
-      installed: {
-        cmd: "dsx host install --disk /dev/nvme0n1 --edition swarm --stewards --standby-root",
-        note: "Provisions persistent Swarm storage with charter governance and standby failover configuration.",
-      },
-      diskless: {
-        cmd: "python3 -B scripts/run_swarm.py --hosts 2 --self-test",
-        note: "Boots stateless multi-host Swarm nodes over RAM boot with zero local disk writes.",
-      },
+      label: "Swarm",
+      tar: "diosix-26.1-swarm-riscv64.tar.xz",
+      install: "dsx host install --disk /dev/nvme0n1 --edition swarm --stewards --standby-root",
+      build: "./scripts/build.sh -Dedition=swarm run-swarm",
     },
   };
 
-  let curEd = "swarm";
-  let curMode = "emulated";
-  const edBtns = document.querySelectorAll("[data-select-ed]");
-  const modeBtns = document.querySelectorAll("[data-select-mode]");
-  const cmdOut = document.getElementById("composer-cmd");
-  const cmdPre = cmdOut ? cmdOut.parentElement : null;
-  const noteOut = document.getElementById("composer-note");
-  const copyBtn = document.getElementById("composer-copy");
+  function unpackCmd(tarName) {
+    const dir = tarName.replace(/\.tar\.xz$/, "");
+    return `tar -xf ${tarName} && cd ${dir} && sha256sum -c SHA256SUMS`;
+  }
 
-  function renderComposer(flash = true) {
-    const entry = COMMANDS[curEd][curMode];
+  let curEd = "swarm";
+  const edBtns = document.querySelectorAll("[data-select-ed]");
+  const edLabelEls = document.querySelectorAll("[data-ed-label]");
+  const edCmdEls = document.querySelectorAll("[data-ed-cmd]");
+
+  function applyDeployText(cfg) {
+    edLabelEls.forEach((el) => {
+      el.textContent = cfg.label;
+    });
+    edCmdEls.forEach((el) => {
+      const kind = el.dataset.edCmd;
+      el.textContent = kind === "unpack" ? unpackCmd(cfg.tar) : cfg[kind];
+      el.classList.remove("is-updating");
+    });
+  }
+
+  function renderDeploy(flash = true) {
+    const cfg = DEPLOY_EDITIONS[curEd] || DEPLOY_EDITIONS.swarm;
     edBtns.forEach((b) =>
       b.setAttribute("aria-pressed", String(b.dataset.selectEd === curEd)),
     );
-    modeBtns.forEach((b) =>
-      b.setAttribute("aria-pressed", String(b.dataset.selectMode === curMode)),
-    );
     syncAllThumbs();
-    if (cmdPre && flash && !reducedMotion) {
-      cmdPre.classList.add("is-updating");
-      setTimeout(() => {
-        if (cmdOut) cmdOut.textContent = entry.cmd;
-        if (noteOut) noteOut.textContent = entry.note;
-        cmdPre.classList.remove("is-updating");
-      }, 90);
+    if (flash && !reducedMotion && edCmdEls.length) {
+      edCmdEls.forEach((el) => el.classList.add("is-updating"));
+      setTimeout(() => applyDeployText(cfg), 90);
     } else {
-      if (cmdOut) cmdOut.textContent = entry.cmd;
-      if (noteOut) noteOut.textContent = entry.note;
+      applyDeployText(cfg);
     }
   }
 
   edBtns.forEach((btn) =>
     btn.addEventListener("click", () => {
       curEd = btn.dataset.selectEd;
-      renderComposer(true);
+      renderDeploy(true);
     }),
   );
 
-  modeBtns.forEach((btn) =>
-    btn.addEventListener("click", () => {
-      curMode = btn.dataset.selectMode;
-      renderComposer(true);
-    }),
-  );
-
-  if (copyBtn) {
-    copyBtn.addEventListener("click", async () => {
-      const text = cmdOut ? cmdOut.textContent : "";
+  document.querySelectorAll("button[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const wrap = btn.closest(".cmd-line");
+      const code = wrap ? wrap.querySelector("code") : null;
+      const text = code ? code.textContent.trim() : "";
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
-        copyBtn.textContent = "Copied";
+        btn.textContent = "Copied";
       } catch {
-        copyBtn.textContent = "Select";
+        btn.textContent = "Select";
       }
       setTimeout(() => {
-        copyBtn.textContent = "Copy";
+        btn.textContent = "Copy";
       }, 1500);
     });
-  }
+  });
 
   /* 04. stable / devel branch switcher for GitHub docs */
   const branchBtns = document.querySelectorAll("[data-doc-branch]");
@@ -280,7 +243,7 @@
       ).observe(hero);
     }
 
-    const tracked = ["architecture", "editions", "boot-modes", "docs"]
+    const tracked = ["architecture", "editions", "docs"]
       .map((id) => document.getElementById(id))
       .filter(Boolean);
     const navIo = new IntersectionObserver(
@@ -340,10 +303,12 @@
         if (dlEl && tar) {
           dlEl.href = tar.browser_download_url;
           const mib = Math.round(tar.size / (1024 * 1024));
-          dlEl.textContent = `Download ${ed} (${mib} MiB)`;
+          dlEl.textContent = `Download ${DEPLOY_EDITIONS[ed].label} (${mib} MiB)`;
+          DEPLOY_EDITIONS[ed].tar = tar.name;
         }
         if (shaEl && sha) shaEl.href = sha.browser_download_url;
       });
+      renderDeploy(false);
 
       const sdk = assets.find((a) =>
         a.name.startsWith("libdiosix-") && a.name.endsWith(".tar.xz"),
@@ -367,11 +332,13 @@
   const initCase = params.get("case");
   const initScene = SCENES[initCase] ? initCase : "swarm";
   const initNode = params.get("node");
+  const initEd = params.get("edition");
+  if (initEd && DEPLOY_EDITIONS[initEd]) curEd = initEd;
   setTreeScene(initScene, false);
   if (initNode && SCENES[initScene].perspectives[initNode]) {
     selectNode(initNode, false);
   }
-  renderComposer(false);
+  renderDeploy(false);
   requestAnimationFrame(syncAllThumbs);
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {

@@ -32,7 +32,6 @@
       <nav class="site-nav" aria-label="Primary navigation">
         <a href="#architecture">Architecture</a>
         <a href="#editions">Editions</a>
-        <a href="#boot-modes">Boot</a>
         <a href="#docs">Documentation</a>
         <a href="https://github.com/diodesign/diosix">GitHub ↗</a>
         <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
@@ -216,8 +215,8 @@
             <p>
               Operators sign charter updates with cryptographic principal keys.
               Runtime changes require both a valid signature and conserved
-              RAM-stake approval, while M-mode blocks zero-replica tears and
-              unratified volume encryption.
+              RAM-stake approval, while M-mode blocks dropping all replicas to
+              zero and unratified volume encryption.
             </p>
           </div>
         </div>
@@ -229,6 +228,11 @@
         <div class="section-head">
           <div>
             <h2>One hypervisor core, three editions.</h2>
+            <p class="lead">
+              Every edition ships the hypervisor binary, a 640 MiB hybrid GPT
+              live image, and a QEMU launcher, and runs across every deployment
+              scenario below.
+            </p>
           </div>
           <span class="release-pill" id="release-pill">Latest release</span>
         </div>
@@ -241,7 +245,7 @@
               single-host sandboxes.
             </p>
             <ul class="edition-facts">
-              <li>Stage-2 and physical memory protection isolation with conserved quotas.</li>
+              <li>Stage-2 and physical memory protection (PMP) isolation with conserved quotas.</li>
               <li>Key-only SSH management and an isolated virtual switch per parent VM.</li>
               <li>Recursive Alpine package proxy bounded by parent allowlists.</li>
               <li>No autonomous agent or desktop passthrough services.</li>
@@ -305,76 +309,105 @@
 
         <div class="sdk-bar">
           <span>
-            Each archive includes the hypervisor binary, a 640 MiB hybrid GPT
-            live image, and a QEMU launcher script. Tested hardware targets
-            include QEMU, Spacemit K3, SiFive HiFive Unleashed, PineTab-V,
-            PolarFire SoC Icicle, and ClockworkPi DevTerm R-01.
+            Target RISC-V platforms include QEMU, SpacemiT K3, SiFive HiFive
+            Unleashed, PineTab-V, PolarFire SoC Icicle, and ClockworkPi DevTerm R-01.
           </span>
           <a data-dl="sdk" href="https://github.com/diodesign/diosix/releases/latest">libdiosix C and Zig library ↗</a>
         </div>
-      </div>
-    </section>
 
-    <section class="stage stage-reveal" id="boot-modes">
-      <div class="wrap">
-        <div class="section-head">
-          <div>
-            <h2>From QEMU to persistent silicon.</h2>
-            <p class="lead">
-              Each edition separates what role the system runs from how the host
-              boots. Installing to internal storage turns live media into an
-              installed host while preserving your chosen edition and profiles.
-            </p>
-          </div>
-        </div>
-
-        <div class="modes-strip">
-          <div class="mode-step">
-            <h3>Emulated</h3>
-            <p>Instant QEMU evaluation with staged SSH keys and local disk storage.</p>
-          </div>
-          <div class="mode-step">
-            <h3>Live</h3>
-            <p>Removable USB or SD card boot in RAM while target disks stay untouched until install.</p>
-          </div>
-          <div class="mode-step">
-            <h3>Installed</h3>
-            <p>Persistent GPT A/B boot slots, state store, keys, edition, and desktop profiles.</p>
-          </div>
-          <div class="mode-step">
-            <h3>Diskless</h3>
-            <p>Stateless HTTP network boot into RAM for hardware labs and ephemeral clusters.</p>
-          </div>
-        </div>
-
-        <div class="composer">
-          <div class="composer-controls">
-            <div class="seg-wrap">
-              <span class="seg-label">Edition</span>
-              <div class="seg-track" data-seg-track role="group" aria-label="Select edition">
-                <span class="seg-thumb" aria-hidden="true"></span>
-                <button class="seg-btn" type="button" data-select-ed="core" aria-pressed="false">Core</button>
-                <button class="seg-btn" type="button" data-select-ed="personal" aria-pressed="false">Personal</button>
-                <button class="seg-btn" type="button" data-select-ed="swarm" aria-pressed="true">Swarm</button>
-              </div>
+        <div class="deploy-block" id="boot-modes">
+          <div class="deploy-head">
+            <div>
+              <h3>From QEMU to workhorse silicon.</h3>
+              <p class="deploy-lead">Choose an edition to tailor the commands, then follow the row for how you want to download, build, or install Diosix.</p>
             </div>
-            <div class="seg-wrap">
-              <span class="seg-label">Boot mode</span>
-              <div class="seg-track" data-seg-track role="group" aria-label="Select boot mode">
-                <span class="seg-thumb" aria-hidden="true"></span>
-                <button class="seg-btn" type="button" data-select-mode="emulated" aria-pressed="true">Emulated</button>
-                <button class="seg-btn" type="button" data-select-mode="live" aria-pressed="false">Live</button>
-                <button class="seg-btn" type="button" data-select-mode="installed" aria-pressed="false">Installed</button>
-                <button class="seg-btn" type="button" data-select-mode="diskless" aria-pressed="false">Diskless</button>
-              </div>
+            <div class="seg-track seg-track-surface" data-seg-track role="group" aria-label="Select edition for commands">
+              <span class="seg-thumb" aria-hidden="true"></span>
+              <button class="seg-btn" type="button" data-select-ed="core" aria-pressed="false">Core</button>
+              <button class="seg-btn" type="button" data-select-ed="personal" aria-pressed="false">Personal</button>
+              <button class="seg-btn" type="button" data-select-ed="swarm" aria-pressed="true">Swarm</button>
             </div>
           </div>
 
-          <div class="composer-code">
-            <pre><code id="composer-cmd">./scripts/build.sh run-swarm</code></pre>
-            <button class="copy-btn" type="button" id="composer-copy">Copy</button>
+          <div class="deploy-matrix" role="table" aria-label="Deployment scenarios, downloads, and install actions">
+            <div class="deploy-row deploy-row-head" role="row">
+              <div role="columnheader">Scenario</div>
+              <div role="columnheader">Download or build</div>
+              <div role="columnheader">Install or boot</div>
+            </div>
+
+            <div class="deploy-row" role="row">
+              <div class="deploy-cell" role="cell">
+                <h4>Emulated (QEMU)</h4>
+                <p>Evaluate Diosix on a laptop or workstation without RISC-V hardware. Boots headless with SSH forwarded on localhost port 2222.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Download or build">
+                <p>Download the <span data-ed-label>Swarm</span> archive above, verify its digest, and unpack it.</p>
+                <div class="cmd-line"><code data-ed-cmd="unpack">tar -xf diosix-26.1-swarm-riscv64.tar.xz &amp;&amp; cd diosix-26.1-swarm-riscv64 &amp;&amp; sha256sum -c SHA256SUMS</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Install or boot">
+                <p>Run the bundled QEMU launcher (requires <code>qemu-system-riscv64</code>), then connect with <code>ssh -p 2222 root@127.0.0.1</code>.</p>
+                <div class="cmd-line"><code>./run-diosix.sh</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+            </div>
+
+            <div class="deploy-row" role="row">
+              <div class="deploy-cell" role="cell">
+                <h4>Live (USB or SD)</h4>
+                <p>Boot directly on a physical RISC-V board in RAM (<code>diosix.mode=live</code>). Internal drives remain untouched until you install.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Download or build">
+                <p>Download and unpack the <span data-ed-label>Swarm</span> archive above to extract the 640 MiB hybrid GPT image <code>diosix-live-riscv64.img</code>.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Install or boot">
+                <p>Write the image to removable media, insert it into the board, and power on to boot the live session.</p>
+                <div class="cmd-line"><code>sudo dd if=diosix-live-riscv64.img of=/dev/sdX bs=4M status=progress conv=fsync</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+            </div>
+
+            <div class="deploy-row" role="row">
+              <div class="deploy-cell" role="cell">
+                <h4>Installed (workhorse silicon)</h4>
+                <p>Dedicated bare-metal host with persistent GPT A/B boot slots, state store, keys, edition, and desktop profiles (<code>diosix.mode=persistent</code>).</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Download or build">
+                <p>Start from a Live boot on the target hardware and open the serial console or SSH session on the live host.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Install or boot">
+                <p>Run the one-time installer, then remove the live USB or SD drive and power the machine on normally. The installed hypervisor boots directly from internal storage.</p>
+                <div class="cmd-line"><code data-ed-cmd="install">dsx host install --disk /dev/nvme0n1 --edition swarm --stewards --standby-root</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+            </div>
+
+            <div class="deploy-row" role="row">
+              <div class="deploy-cell" role="cell">
+                <h4>Diskless (network RAM boot)</h4>
+                <p>Stateless RAM boot (<code>diosix.mode=diskless</code>) for hardware labs and ephemeral cluster nodes with zero writes to local storage.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Download or build">
+                <p>Stage <code>vmdiosix.bin</code> on a trivial file transfer protocol (TFTP) server and serve <code>SHA256SUMS</code> and <code>images/diosix-node.elf</code> over HTTP.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Install or boot">
+                <p>Have board firmware (such as U-Boot over TFTP with <code>mexec</code>) load <code>vmdiosix.bin</code> in M-mode with these kernel parameters; the root VM verifies and stages payloads into RAM at boot.</p>
+                <div class="cmd-line"><code>diosix.mode=diskless diosix.boot_server=http://&lt;host&gt;:8088</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+            </div>
+
+            <div class="deploy-row" role="row">
+              <div class="deploy-cell" role="cell">
+                <h4>Build from source</h4>
+                <p>Compile the hypervisor, root VM, custom board flags (such as PMP fallback or DRAM base), or standalone images on Linux or inside Docker.</p>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Download or build">
+                <p>Clone the repository on a Linux build machine with Zig 0.17+, QEMU 10.0+, and Buildroot packages (or build with <code>dockerfiles/ubuntu-26.04.Dockerfile</code>).</p>
+                <div class="cmd-line"><code>git clone https://github.com/diodesign/diosix.git &amp;&amp; cd diosix</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+              <div class="deploy-cell" role="cell" data-col="Install or boot">
+                <p>Build and boot in QEMU, or replace the run target with <code>live-image</code> or <code>release</code> to package bootable media.</p>
+                <div class="cmd-line"><code data-ed-cmd="build">./scripts/build.sh -Dedition=swarm run-swarm</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+              </div>
+            </div>
           </div>
-          <p class="composer-note" id="composer-note">Launches two networked QEMU Swarm hosts running message boards, the AI gateway, and peer discovery.</p>
         </div>
       </div>
     </section>
