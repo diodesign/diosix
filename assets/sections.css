@@ -25,6 +25,12 @@
   letter-spacing: 0.03em;
 }
 
+.tree-hv-link {
+  stroke: var(--rule-strong);
+  stroke-width: 1.5;
+  fill: none;
+}
+
 .tree-scene {
   opacity: 0;
   pointer-events: none;
@@ -197,9 +203,15 @@
   padding-top: 1.35rem;
   display: flex;
   flex-direction: column;
+  transition: border-top-color 0.18s ease;
 }
 
 .edition-col.is-default {
+  border-top-color: var(--accent);
+}
+
+.edition-col:hover,
+.edition-col:focus-within {
   border-top-color: var(--accent);
 }
 

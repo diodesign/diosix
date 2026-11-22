@@ -315,6 +315,33 @@ h3 {
   border-color: var(--ink);
 }
 
+.btn-edition {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--rule-strong);
+}
+
+.edition-col:hover .btn-edition,
+.edition-col:focus-within .btn-edition {
+  background: var(--accent-btn);
+  color: #ffffff;
+  border-color: var(--accent-btn);
+}
+
+.edition-col .btn-edition:hover,
+.edition-col .btn-edition:focus-visible {
+  background: var(--accent-btn-hover);
+  border-color: var(--accent-btn-hover);
+}
+
+@media (hover: none) {
+  .btn-edition {
+    background: var(--accent-btn);
+    color: #ffffff;
+    border-color: var(--accent-btn);
+  }
+}
+
 .stage-hero .btn-ghost {
   color: #181822;
   border-color: rgba(24, 24, 34, 0.24);

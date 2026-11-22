@@ -43,6 +43,7 @@
       const active = view.edges.includes(edge.id);
       edge.classList.toggle("is-active", active);
       edge.classList.toggle("is-dim", !active);
+      if (active && edge.parentNode) edge.parentNode.appendChild(edge);
       if (active && animate) {
         traceEdge(edge);
       } else {
@@ -362,8 +363,14 @@
     syncNavIndicator();
   });
 
-  const initCase = new URLSearchParams(window.location.search).get("case");
-  setTreeScene(SCENES[initCase] ? initCase : "swarm", false);
+  const params = new URLSearchParams(window.location.search);
+  const initCase = params.get("case");
+  const initScene = SCENES[initCase] ? initCase : "swarm";
+  const initNode = params.get("node");
+  setTreeScene(initScene, false);
+  if (initNode && SCENES[initScene].perspectives[initNode]) {
+    selectNode(initNode, false);
+  }
   renderComposer(false);
   requestAnimationFrame(syncAllThumbs);
   if (document.fonts && document.fonts.ready) {

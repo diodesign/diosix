@@ -86,13 +86,16 @@
             <title id="tree-title">Interactive symmetric Diosix VM hierarchy diagram</title>
             <rect class="tree-hv-bar" x="20" y="10" width="840" height="36" rx="4"/>
             <text class="tree-hv-text" x="440" y="32" text-anchor="middle">M-mode hypervisor</text>
+            <path class="tree-hv-link" d="M 440 46 V 66"/>
 
             <g class="tree-scene is-active" data-scene="swarm">
-              <path id="e-s-root-steward" class="tree-edge" d="M 440 46 V 66 M 440 124 V 146 H 235 V 164"/>
-              <path id="e-s-root-service" class="tree-edge" d="M 440 146 H 645 V 164"/>
-              <path id="e-s-steward-wa" class="tree-edge" d="M 235 222 V 242 H 130 V 262"/>
-              <path id="e-s-steward-wb" class="tree-edge" d="M 235 242 H 340 V 262"/>
-              <path id="e-s-service-leaf" class="tree-edge" d="M 645 222 V 262"/>
+              <g class="tree-edges">
+                <path id="e-s-root-steward" class="tree-edge" d="M 440 124 V 146 H 235 V 164"/>
+                <path id="e-s-root-service" class="tree-edge" d="M 440 124 V 146 H 645 V 164"/>
+                <path id="e-s-steward-wa" class="tree-edge" d="M 235 222 V 242 H 130 V 262"/>
+                <path id="e-s-steward-wb" class="tree-edge" d="M 235 222 V 242 H 340 V 262"/>
+                <path id="e-s-service-leaf" class="tree-edge" d="M 645 222 V 262"/>
+              </g>
 
               <g class="tree-barrier" data-barrier="swarm" aria-hidden="true">
                 <line class="tree-lateral" x1="352" y1="193" x2="528" y2="193"/>
@@ -138,9 +141,11 @@
             </g>
 
             <g class="tree-scene" data-scene="personal">
-              <path id="e-p-mgmt-desktop" class="tree-edge" d="M 440 46 V 66 M 440 124 V 146 H 240 V 164"/>
-              <path id="e-p-mgmt-sandbox" class="tree-edge" d="M 440 146 H 640 V 164"/>
-              <path id="e-p-desktop-hw" class="tree-edge tree-edge-hw" d="M 240 222 V 262"/>
+              <g class="tree-edges">
+                <path id="e-p-mgmt-desktop" class="tree-edge" d="M 440 124 V 146 H 240 V 164"/>
+                <path id="e-p-mgmt-sandbox" class="tree-edge" d="M 440 124 V 146 H 640 V 164"/>
+                <path id="e-p-desktop-hw" class="tree-edge tree-edge-hw" d="M 240 222 V 262"/>
+              </g>
 
               <g class="tree-barrier" data-barrier="personal" aria-hidden="true">
                 <line class="tree-lateral" x1="376" y1="193" x2="504" y2="193"/>
@@ -242,7 +247,7 @@
               <li>No autonomous agent or desktop passthrough services.</li>
             </ul>
             <div class="edition-actions">
-              <a class="btn btn-ghost" data-dl="core" href="https://github.com/diodesign/diosix/releases/latest">Download Core live media</a>
+              <a class="btn btn-edition" data-dl="core" href="https://github.com/diodesign/diosix/releases/latest">Download Core live media</a>
               <div class="edition-links">
                 <a data-sha="core" href="https://github.com/diodesign/diosix/releases/latest">SHA-256 ↗</a>
                 <a data-doc-path="docs/editions.md" href="https://github.com/diodesign/diosix/blob/stable/docs/editions.md">Edition guide ↗</a>
@@ -268,7 +273,7 @@
               page translations and require explicit DMA trust.
             </p>
             <div class="edition-actions">
-              <a class="btn btn-ghost" data-dl="personal" href="https://github.com/diodesign/diosix/releases/latest">Download Personal live media</a>
+              <a class="btn btn-edition" data-dl="personal" href="https://github.com/diodesign/diosix/releases/latest">Download Personal live media</a>
               <div class="edition-links">
                 <a data-sha="personal" href="https://github.com/diodesign/diosix/releases/latest">SHA-256 ↗</a>
                 <a data-doc-path="docs/security.md#direct-device-passthrough-and-dma-security" href="https://github.com/diodesign/diosix/blob/stable/docs/security.md#direct-device-passthrough-and-dma-security">DMA security ↗</a>
@@ -289,7 +294,7 @@
               <li>Peer discovery and replica sharding across networked RISC-V hosts.</li>
             </ul>
             <div class="edition-actions">
-              <a class="btn btn-primary" data-dl="swarm" href="https://github.com/diodesign/diosix/releases/latest">Download Swarm live media</a>
+              <a class="btn btn-edition" data-dl="swarm" href="https://github.com/diodesign/diosix/releases/latest">Download Swarm live media</a>
               <div class="edition-links">
                 <a data-sha="swarm" href="https://github.com/diodesign/diosix/releases/latest">SHA-256 ↗</a>
                 <a data-doc-path="docs/editions.md" href="https://github.com/diodesign/diosix/blob/stable/docs/editions.md">Compare editions ↗</a>
