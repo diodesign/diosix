@@ -17,8 +17,8 @@
     "Segoe UI", Helvetica, Arial, sans-serif;
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo,
     Monaco, Consolas, monospace;
-  --max-w: 1080px;
-  --stage-gap: clamp(5.5rem, 12vh, 9.25rem);
+  --max-w: 1120px;
+  --stage-gap: clamp(2.25rem, 4.5vh, 3.25rem);
   --radius: 6px;
 }
 
@@ -47,6 +47,7 @@
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: 52px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -66,8 +67,8 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--sans);
-  font-size: 16px;
-  line-height: 1.62;
+  font-size: 15px;
+  line-height: 1.52;
 }
 
 a {
@@ -113,7 +114,7 @@ code, pre, .mono {
   align-items: center;
   justify-content: space-between;
   gap: 1.5rem;
-  min-height: 64px;
+  min-height: 52px;
 }
 
 .brand {
@@ -143,10 +144,10 @@ code, pre, .mono {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 1.55rem;
-  font-size: 0.9rem;
+  gap: 1.4rem;
+  font-size: 0.86rem;
   color: var(--ink-muted);
-  height: 64px;
+  height: 52px;
 }
 
 .site-nav a {
@@ -163,7 +164,7 @@ code, pre, .mono {
 .nav-indicator {
   position: absolute;
   left: 0;
-  bottom: 14px;
+  bottom: 9px;
   width: 1px;
   height: 1.5px;
   background: var(--brand-accent);
@@ -207,8 +208,8 @@ h1, h2, h3 {
 }
 
 h1 {
-  font-size: clamp(2.45rem, 4.9vw, 3.9rem);
-  max-width: 17ch;
+  font-size: clamp(2.1rem, 3.9vw, 3.1rem);
+  max-width: 19ch;
   text-wrap: balance;
 }
 
@@ -217,20 +218,20 @@ h1 {
 }
 
 h2 {
-  font-size: clamp(1.75rem, 3vw, 2.4rem);
-  max-width: 22ch;
+  font-size: clamp(1.4rem, 2.3vw, 1.8rem);
+  max-width: 26ch;
 }
 
 h3 {
-  font-size: 1.15rem;
-  letter-spacing: -0.02em;
+  font-size: 1.02rem;
+  letter-spacing: -0.015em;
 }
 
 .lead {
   color: var(--ink-muted);
-  font-size: clamp(1.03rem, 1.35vw, 1.15rem);
-  max-width: 56ch;
-  margin: 1.35rem 0 0;
+  font-size: clamp(0.95rem, 1.15vw, 1.02rem);
+  max-width: 60ch;
+  margin: 0.75rem 0 0;
 }
 
 .section-head {
@@ -238,8 +239,8 @@ h3 {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-end;
-  gap: 1.5rem;
-  margin-bottom: clamp(2.75rem, 5.5vh, 4rem);
+  gap: 0.75rem 1.5rem;
+  margin-bottom: clamp(1.35rem, 2.6vh, 1.85rem);
 }
 
 /* Full-bleed crisp black-on-white Hero masthead in both color schemes */
@@ -247,8 +248,8 @@ h3 {
   background: #ffffff;
   color: #181822;
   border-bottom: 1px solid rgba(24, 24, 34, 0.1);
-  padding-top: clamp(4.75rem, 11vh, 8.25rem);
-  padding-bottom: clamp(5.25rem, 12vh, 8.75rem);
+  padding-top: clamp(2.5rem, 5vh, 3.75rem);
+  padding-bottom: clamp(2.75rem, 5.5vh, 4rem);
 }
 
 .stage-hero .lead {
@@ -257,26 +258,26 @@ h3 {
 
 .hero-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.32fr) minmax(240px, 0.88fr);
+  grid-template-columns: minmax(0, 1.45fr) minmax(200px, 0.75fr);
   align-items: center;
-  gap: clamp(2.5rem, 6.5vw, 6rem);
+  gap: clamp(1.75rem, 4.5vw, 4rem);
 }
 
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.85rem;
-  margin-top: 2.3rem;
+  gap: 0.65rem;
+  margin-top: 1.35rem;
 }
 
 .btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.72rem 1.25rem;
+  gap: 0.45rem;
+  padding: 0.54rem 1.05rem;
   border-radius: var(--radius);
-  font-size: 0.92rem;
+  font-size: 0.86rem;
   font-weight: 550;
   cursor: pointer;
   border: 1px solid transparent;
@@ -360,15 +361,15 @@ h3 {
 
 .hero-mark img {
   width: 100%;
-  max-width: 340px;
+  max-width: 260px;
   height: auto;
   display: block;
 }
 
 .site-footer {
   border-top: 1px solid var(--rule);
-  padding: 2.25rem 0;
-  font-size: 0.84rem;
+  padding: 1.45rem 0;
+  font-size: 0.8rem;
   color: var(--ink-faint);
 }
 
@@ -389,15 +390,11 @@ h3 {
 }
 
 @media (max-width: 860px) {
-  .hero-grid,
-  .editions-grid,
-  .modes-strip,
-  .pillars,
-  .docs-grid {
+  .hero-grid {
     grid-template-columns: 1fr;
   }
   .hero-mark {
-    max-width: 240px;
+    max-width: 200px;
     margin: 0 auto;
   }
   .site-nav {
@@ -410,11 +407,5 @@ h3 {
   .site-nav a[href="#architecture"],
   .site-nav a[href="#boot-modes"] {
     display: none;
-  }
-  .doc-list a {
-    grid-template-columns: 1fr auto;
-  }
-  .doc-summary {
-    grid-column: 1 / -1;
   }
 }

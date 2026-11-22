@@ -276,7 +276,7 @@
             }
           });
         },
-        { rootMargin: "-64px 0px 0px 0px", threshold: [0.05, 0.45] },
+        { rootMargin: "-52px 0px 0px 0px", threshold: [0.05, 0.45] },
       ).observe(hero);
     }
 
