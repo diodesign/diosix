@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Diosix Personal — Diosix</title>
+  <meta name="description" content="A small SSH management virtual machine (VM) paired with a swappable direct-hardware desktop VM.">
+  <link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+  <link rel="stylesheet" href="../assets/base.css">
+  <link rel="stylesheet" href="../assets/get.css">
+</head>
+<body data-edition="personal">
+  <header class="site-header" id="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="../">
+        <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M32 14V26M32 26L18 36M32 26L46 36M18 36V48M46 36V48" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+          <circle cx="32" cy="14" r="4.5" fill="var(--brand-accent)"/>
+          <circle cx="32" cy="26" r="4" fill="currentColor"/>
+          <circle cx="18" cy="36" r="4" fill="currentColor"/>
+          <circle cx="46" cy="36" r="4" fill="var(--brand-accent)"/>
+          <circle class="brand-leaf" cx="18" cy="48" r="3.5" fill="var(--slate)"/>
+          <circle class="brand-leaf" cx="46" cy="48" r="3.5" fill="var(--slate)"/>
+        </svg>
+        <span>diosix</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="../#architecture">Architecture</a>
+        <a class="is-current" href="../#editions">Editions</a>
+        <a href="../#docs">Documentation</a>
+        <a href="https://github.com/diodesign/diosix">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="stage stage-get">
+      <div class="wrap">
+        <div class="edition-subnav">
+          <a class="back-link" href="../#editions">← All editions</a>
+          <nav class="edition-tabs" aria-label="Switch edition">
+            <a href="../core/">Core</a>
+            <a href="../personal/" aria-current="page">Personal</a>
+            <a href="../swarm/">Swarm</a>
+          </nav>
+        </div>
+
+        <div class="get-hero">
+          <div class="get-intro">
+            <h1>Diosix Personal</h1>
+            <p class="lead">A small SSH management virtual machine (VM) paired with a swappable direct-hardware desktop VM.</p>
+            <dl class="spec-strip">
+              <div>
+                <dt>Target</dt>
+                <dd>64-bit RISC-V (riscv64)</dd>
+              </div>
+              <div>
+                <dt>Requirements</dt>
+                <dd>QEMU 10.0+ or RV64 board, 256 MiB+ RAM</dd>
+              </div>
+              <div>
+                <dt>Bundle</dt>
+                <dd>Machine-mode (M-mode) hypervisor, 640 MiB GPT live image, QEMU launcher</dd>
+              </div>
+            </dl>
+            <p class="dma-callout">On hardware without an input-output memory management unit (IOMMU), delegated controllers perform direct memory access (DMA) outside page translations and require explicit DMA trust. <a href="https://github.com/diodesign/diosix/blob/stable/docs/security.md#direct-device-passthrough-and-dma-security">Read DMA security ↗</a></p>
+          </div>
+
+          <aside class="dl-card" aria-label="Release archive download">
+            <div class="dl-card-top">
+              <span class="dl-card-kind">Live &amp; QEMU archive</span>
+              <span class="release-pill" id="release-pill">26.1 · riscv64</span>
+            </div>
+            <a class="btn btn-primary dl-btn" id="dl-primary" href="https://github.com/diodesign/diosix/releases/latest">Download Diosix Personal</a>
+            <code class="dl-filename" id="dl-filename">diosix-26.1-personal-riscv64.tar.xz</code>
+            <div class="dl-card-links">
+              <a id="dl-sha" href="https://github.com/diodesign/diosix/releases/latest">SHA-256 checksum ↗</a>
+              <a href="https://github.com/diodesign/diosix/releases">All releases ↗</a>
+            </div>
+          </aside>
+        </div>
+
+        <div class="install-steps">
+          <section class="install-section">
+            <div class="step-aside">
+              <h2>Run in QEMU</h2>
+              <p>Test on any Linux or macOS workstation with <code>qemu-system-riscv64</code> installed.</p>
+            </div>
+            <div class="step-list">
+              <ol class="steps">
+                <li>
+                  <h3>Verify and unpack the archive</h3>
+                  <div class="cmd-line"><code data-unpack-cmd>tar -xf diosix-26.1-personal-riscv64.tar.xz &amp;&amp; cd diosix-26.1-personal-riscv64 &amp;&amp; sha256sum -c SHA256SUMS</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                </li>
+                <li>
+                  <h3>Boot and check the host</h3>
+                  <p>Starts headless on your terminal console with key-only SSH forwarded on localhost port 2222. Log in as <code>root</code> on the console. Inside the root VM, run <code>dsx personal status</code>.</p>
+                  <div class="cmd-line"><code>./run-diosix.sh</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                </li>
+              </ol>
+            </div>
+          </section>
+
+          <section class="install-section">
+            <div class="step-aside">
+              <h2>Boot or install on RISC-V</h2>
+              <p>Boot live from removable media in RAM; internal drives stay untouched until you run the installer.</p>
+            </div>
+            <div class="step-list">
+              <ol class="steps">
+                <li>
+                  <h3>Write the live image to USB or SD</h3>
+                  <p>Replace <code>/dev/sdX</code> with your removable drive, insert it into the board, and power on.</p>
+                  <div class="cmd-line"><code>sudo dd if=diosix-live-riscv64.img of=/dev/sdX bs=4M status=progress conv=fsync</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                </li>
+                <li>
+                  <h3>Install to internal storage (optional)</h3>
+                  <p>From the live console or SSH session, partition the target disk, then remove the removable drive and power on normally.</p>
+                  <div class="cmd-line"><code>dsx host install --disk /dev/nvme0n1 --edition personal --personal-image /var/lib/diosix/images/desktop.img --dma-trusted --auto-start</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                </li>
+              </ol>
+            </div>
+          </section>
+
+          <section class="install-section">
+            <div class="step-aside">
+              <h2>Build from source</h2>
+              <p>Compile custom board flags (such as physical memory protection (PMP) fallback) on Linux or inside Docker.</p>
+            </div>
+            <div class="step-list">
+              <p class="step-plain">Clone on a Linux host with Zig 0.17+, QEMU 10.0+, and Buildroot packages, or use <code>dockerfiles/ubuntu-26.04.Dockerfile</code>. Swap the target for <code>live-image</code> or <code>release</code> to package media.</p>
+              <div class="cmd-line"><code>git clone https://github.com/diodesign/diosix.git &amp;&amp; cd diosix
+./scripts/build.sh -Dedition=personal run-personal</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="resource-bar">
+          <span>
+            Target RISC-V platforms: QEMU, SpacemiT K3, SiFive HiFive
+            Unleashed, PineTab-V, PolarFire SoC Icicle, ClockworkPi DevTerm R-01.
+          </span>
+          <div class="resource-links">
+            <a href="https://github.com/diodesign/diosix/blob/stable/docs/editions.md">Edition guide ↗</a>
+            <a href="https://github.com/diodesign/diosix/blob/stable/docs/build.md#booting-on-physical-risc-v-boards">Board porting ↗</a>
+            <a href="https://github.com/diodesign/diosix/blob/stable/docs/run.md#running-diskless-and-hardware-lab-tests">Diskless netboot ↗</a>
+            <a data-dl="sdk" href="https://github.com/diodesign/diosix/releases/latest">libdiosix SDK ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <span>Diosix hypervisor, MIT License</span>
+      <div class="footer-links">
+        <a href="https://github.com/diodesign/diosix">Repository</a>
+        <a href="https://github.com/diodesign/diosix/releases">Releases</a>
+        <a href="https://github.com/diodesign/diosix/blob/stable/docs/conduct.md">Code of conduct</a>
+        <a href="https://github.com/diodesign/diosix/blob/stable/LICENSE.md">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/get.js" defer></script>
+</body>
+</html>
