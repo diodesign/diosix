@@ -91,7 +91,8 @@
               <ol class="steps">
                 <li>
                   <h3>Verify and unpack the archive</h3>
-                  <div class="cmd-line"><code data-unpack-cmd>tar -xf diosix-26.1-core-riscv64.tar.xz &amp;&amp; cd diosix-26.1-core-riscv64 &amp;&amp; sha256sum -c SHA256SUMS</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                  <div class="cmd-line"><code data-unpack-cmd>sha256sum -c diosix-26.1-core-riscv64.tar.xz.sha256
+tar -xf diosix-26.1-core-riscv64.tar.xz &amp;&amp; cd diosix-26.1-core-riscv64</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
                 </li>
                 <li>
                   <h3>Boot and check the host</h3>

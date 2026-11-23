@@ -54,7 +54,7 @@
         }
         if (fnEl) fnEl.textContent = tar.name;
         if (unpackEl) {
-          unpackEl.textContent = `tar -xf ${tar.name} && cd ${dir} && sha256sum -c SHA256SUMS`;
+          unpackEl.textContent = `sha256sum -c ${tar.name}.sha256\ntar -xf ${tar.name} && cd ${dir}`;
         }
       }
 

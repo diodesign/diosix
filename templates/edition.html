@@ -91,7 +91,8 @@
               <ol class="steps">
                 <li>
                   <h3>Verify and unpack the archive</h3>
-                  <div class="cmd-line"><code data-unpack-cmd>tar -xf {{TAR_NAME}} &amp;&amp; cd {{DIR_NAME}} &amp;&amp; sha256sum -c SHA256SUMS</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
+                  <div class="cmd-line"><code data-unpack-cmd>sha256sum -c {{TAR_NAME}}.sha256
+tar -xf {{TAR_NAME}} &amp;&amp; cd {{DIR_NAME}}</code><button class="copy-btn" type="button" data-copy>Copy</button></div>
                 </li>
                 <li>
                   <h3>Boot and check the host</h3>
