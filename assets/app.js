@@ -103,89 +103,7 @@
     segTracks.forEach(moveSegThumb);
   }
 
-  /* 03. Deployment matrix edition switcher & copy buttons */
-  const DEPLOY_EDITIONS = {
-    core: {
-      label: "Core",
-      tar: "diosix-26.1-core-riscv64.tar.xz",
-      install: "dsx host install --disk /dev/nvme0n1 --edition core --hostname core-01",
-      build: "./scripts/build.sh -Dedition=core run",
-    },
-    personal: {
-      label: "Personal",
-      tar: "diosix-26.1-personal-riscv64.tar.xz",
-      install: "dsx host install --disk /dev/nvme0n1 --edition personal --personal-image /var/lib/diosix/images/desktop.img --dma-trusted --auto-start",
-      build: "./scripts/build.sh -Dedition=personal run-personal",
-    },
-    swarm: {
-      label: "Swarm",
-      tar: "diosix-26.1-swarm-riscv64.tar.xz",
-      install: "dsx host install --disk /dev/nvme0n1 --edition swarm --stewards --standby-root",
-      build: "./scripts/build.sh -Dedition=swarm run-swarm",
-    },
-  };
-
-  function unpackCmd(tarName) {
-    const dir = tarName.replace(/\.tar\.xz$/, "");
-    return `tar -xf ${tarName} && cd ${dir} && sha256sum -c SHA256SUMS`;
-  }
-
-  let curEd = "swarm";
-  const edBtns = document.querySelectorAll("[data-select-ed]");
-  const edLabelEls = document.querySelectorAll("[data-ed-label]");
-  const edCmdEls = document.querySelectorAll("[data-ed-cmd]");
-
-  function applyDeployText(cfg) {
-    edLabelEls.forEach((el) => {
-      el.textContent = cfg.label;
-    });
-    edCmdEls.forEach((el) => {
-      const kind = el.dataset.edCmd;
-      el.textContent = kind === "unpack" ? unpackCmd(cfg.tar) : cfg[kind];
-      el.classList.remove("is-updating");
-    });
-  }
-
-  function renderDeploy(flash = true) {
-    const cfg = DEPLOY_EDITIONS[curEd] || DEPLOY_EDITIONS.swarm;
-    edBtns.forEach((b) =>
-      b.setAttribute("aria-pressed", String(b.dataset.selectEd === curEd)),
-    );
-    syncAllThumbs();
-    if (flash && !reducedMotion && edCmdEls.length) {
-      edCmdEls.forEach((el) => el.classList.add("is-updating"));
-      setTimeout(() => applyDeployText(cfg), 90);
-    } else {
-      applyDeployText(cfg);
-    }
-  }
-
-  edBtns.forEach((btn) =>
-    btn.addEventListener("click", () => {
-      curEd = btn.dataset.selectEd;
-      renderDeploy(true);
-    }),
-  );
-
-  document.querySelectorAll("button[data-copy]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const wrap = btn.closest(".cmd-line");
-      const code = wrap ? wrap.querySelector("code") : null;
-      const text = code ? code.textContent.trim() : "";
-      if (!text) return;
-      try {
-        await navigator.clipboard.writeText(text);
-        btn.textContent = "Copied";
-      } catch {
-        btn.textContent = "Select";
-      }
-      setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1500);
-    });
-  });
-
-  /* 04. stable / devel branch switcher for GitHub docs */
+  /* 03. stable / devel branch switcher for GitHub docs */
   const branchBtns = document.querySelectorAll("[data-doc-branch]");
   const docLinks = document.querySelectorAll("a[data-doc-path]");
 
@@ -203,7 +121,7 @@
     btn.addEventListener("click", () => setDocBranch(btn.dataset.docBranch)),
   );
 
-  /* 05. Adaptive masthead theme, nav hairline, & one-shot reveals */
+  /* 04. Adaptive masthead theme, nav hairline, & one-shot reveals */
   const header = document.getElementById("site-header");
   const hero = document.getElementById("welcome");
   const nav = document.querySelector(".site-nav");
@@ -279,7 +197,7 @@
       .forEach((el) => el.classList.add("is-visible"));
   }
 
-  /* 06. GitHub Releases asset hydration */
+  /* 05. GitHub Releases asset hydration */
   async function hydrateReleases() {
     try {
       const res = await fetch(`${REPO.replace("github.com", "api.github.com/repos")}/releases/latest`, {
@@ -290,25 +208,6 @@
       const assets = Array.isArray(data.assets) ? data.assets : [];
       const pill = document.getElementById("release-pill");
       if (pill && data.tag_name) pill.textContent = `${data.tag_name} (riscv64)`;
-
-      ["core", "personal", "swarm"].forEach((ed) => {
-        const tar = assets.find((a) =>
-          a.name.startsWith("diosix-") &&
-          a.name.includes(`-${ed}-`) &&
-          a.name.endsWith(".tar.xz"),
-        );
-        const sha = assets.find((a) => tar && a.name === `${tar.name}.sha256`);
-        const dlEl = document.querySelector(`[data-dl="${ed}"]`);
-        const shaEl = document.querySelector(`[data-sha="${ed}"]`);
-        if (dlEl && tar) {
-          dlEl.href = tar.browser_download_url;
-          const mib = Math.round(tar.size / (1024 * 1024));
-          dlEl.textContent = `Download ${DEPLOY_EDITIONS[ed].label} (${mib} MiB)`;
-          DEPLOY_EDITIONS[ed].tar = tar.name;
-        }
-        if (shaEl && sha) shaEl.href = sha.browser_download_url;
-      });
-      renderDeploy(false);
 
       const sdk = assets.find((a) =>
         a.name.startsWith("libdiosix-") && a.name.endsWith(".tar.xz"),
@@ -332,13 +231,10 @@
   const initCase = params.get("case");
   const initScene = SCENES[initCase] ? initCase : "swarm";
   const initNode = params.get("node");
-  const initEd = params.get("edition");
-  if (initEd && DEPLOY_EDITIONS[initEd]) curEd = initEd;
   setTreeScene(initScene, false);
   if (initNode && SCENES[initScene].perspectives[initNode]) {
     selectNode(initNode, false);
   }
-  renderDeploy(false);
   requestAnimationFrame(syncAllThumbs);
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {

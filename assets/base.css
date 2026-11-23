@@ -366,6 +366,78 @@ h3 {
   display: block;
 }
 
+.release-pill {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  padding: 0.32rem 0.75rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: 999px;
+  color: var(--ink-muted);
+}
+
+.sdk-bar {
+  margin-top: 1.6rem;
+  padding-top: 0.95rem;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem 2rem;
+  font-size: 0.83rem;
+  color: var(--ink-muted);
+}
+
+.sdk-bar span { flex: 1 1 480px; max-width: 72ch; }
+
+.sdk-bar a {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+
+.seg-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--bg);
+  border: 1px solid var(--rule);
+  border-radius: calc(var(--radius) + 2px);
+}
+
+.seg-track-surface { background: var(--surface); }
+
+.seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: calc(var(--radius) - 1px);
+  background: var(--ink);
+  pointer-events: none;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.seg-btn {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  color: var(--ink-muted);
+  border: none;
+  border-radius: calc(var(--radius) - 1px);
+  padding: 0.32rem 0.78rem;
+  font-size: 0.82rem;
+  font-family: var(--sans);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.18s ease;
+}
+
+.seg-btn[aria-pressed="true"] { color: var(--bg); font-weight: 600; }
+
 .site-footer {
   border-top: 1px solid var(--rule);
   padding: 1.45rem 0;
@@ -404,7 +476,7 @@ h3 {
 }
 
 @media (max-width: 520px) {
-  .site-nav a[href="#architecture"] {
+  .site-nav a[href$="#architecture"] {
     display: none;
   }
 }

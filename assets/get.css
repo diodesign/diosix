@@ -1,0 +1,220 @@
+/* Dedicated Get / Deployment Page */
+.stage-get {
+  padding: clamp(1.5rem, 3.2vh, 2.25rem) 0 var(--stage-gap);
+}
+
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  margin-bottom: 0.9rem;
+  transition: color 0.16s ease;
+}
+
+.back-link:hover { color: var(--accent); }
+
+.get-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem 1.5rem;
+  margin-bottom: 1.4rem;
+}
+
+.get-head h1 {
+  font-size: clamp(1.7rem, 3vw, 2.3rem);
+  max-width: none;
+  margin: 0;
+}
+
+.get-head .lead {
+  margin: 0.45rem 0 0;
+  max-width: 58ch;
+}
+
+.download-panel {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem 1.75rem;
+  padding: 1.05rem 1.2rem;
+  background: var(--surface);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+}
+
+.download-info {
+  flex: 1 1 380px;
+  min-width: 0;
+}
+
+.download-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.download-file {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.download-contents {
+  margin: 0.5rem 0 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--ink-muted);
+}
+
+.download-note {
+  margin: 0.55rem 0 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--rule);
+  font-size: 0.78rem;
+  line-height: 1.46;
+  color: var(--ink-faint);
+}
+
+.download-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.55rem;
+  flex: 0 0 auto;
+  min-width: 225px;
+}
+
+.download-actions .btn {
+  justify-content: center;
+  width: 100%;
+}
+
+.download-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.4rem 0.85rem;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
+.download-links a:hover { color: var(--accent); }
+
+.deploy-block {
+  margin-top: 1.85rem;
+}
+
+.deploy-block h2 {
+  font-size: clamp(1.15rem, 1.8vw, 1.38rem);
+  margin: 0 0 0.85rem;
+  max-width: none;
+}
+
+.deploy-matrix {
+  border-top: 1px solid var(--rule-strong);
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.deploy-row {
+  display: grid;
+  grid-template-columns: minmax(195px, 0.82fr) minmax(0, 1.16fr) minmax(0, 1.22fr);
+  gap: 0.75rem 1.25rem;
+  padding: 0.85rem 0;
+  border-top: 1px solid var(--rule);
+  align-items: start;
+}
+
+.deploy-row-head {
+  padding: 0.55rem 0;
+  border-top: none;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-faint);
+}
+
+.deploy-cell h4 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.deploy-cell p {
+  margin: 0.28rem 0 0;
+  font-size: 0.82rem;
+  line-height: 1.46;
+  color: var(--ink-muted);
+}
+
+.deploy-cell > p:first-child { margin-top: 0; }
+.deploy-cell p code { font-size: 0.76rem; color: var(--ink); }
+
+.cmd-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin-top: 0.45rem;
+  padding: 0.44rem 0.58rem;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+}
+
+.cmd-line code {
+  font-size: 0.73rem;
+  line-height: 1.44;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  min-width: 0;
+  transition: opacity 0.14s ease;
+}
+
+.cmd-line code.is-updating { opacity: 0.4; }
+
+.copy-btn {
+  background: transparent;
+  color: var(--ink-muted);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  padding: 0.18rem 0.48rem;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.copy-btn:hover { color: var(--ink); border-color: var(--ink); }
+
+@media (max-width: 860px) {
+  .download-actions { width: 100%; }
+  .deploy-row {
+    grid-template-columns: 1fr;
+    gap: 0.65rem;
+    padding: 0.9rem 0;
+  }
+  .deploy-row-head { display: none; }
+  .deploy-cell[data-col]::before {
+    content: attr(data-col);
+    display: block;
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-faint);
+    margin-bottom: 0.25rem;
+  }
+}
