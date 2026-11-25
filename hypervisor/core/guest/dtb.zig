@@ -12,9 +12,49 @@ const sbi = @import("interface").sbi;
 pub const MAX_DT_ITER_DEPTH: usize = 10;
 
 const BASE_RISCV_BOOTARGS =
-    "console=hvc0 earlycon=sbi rootfstype=ramfs cma=32M no4lvl maxcpus={} " ++
+    "console=hvc0 rootfstype=ramfs cma=32M no4lvl maxcpus={} " ++
     "lpj=50000 rcupdate.rcu_cpu_stall_suppress=1 rcutree.kthread_prio=1 " ++
     "unaligned_scalar_speed=fast video=1280x800 vt.global_cursor_default=0{s}";
+
+fn isHostSerialNode(device_tree: *const dt.DeviceTree, path: []const u8) bool {
+    const base_name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx|
+        path[idx + 1 ..]
+    else
+        path;
+    if (std.mem.startsWith(u8, base_name, "serial@") or
+        std.mem.startsWith(u8, base_name, "uart@"))
+    {
+        return true;
+    }
+    const compat = device_tree.getProperty(path, "compatible") catch
+        return false;
+    const text = compat.asText() catch return false;
+    for ([_][]const u8{
+        "ns16550",
+        "16550",
+        "sifive,uart",
+        "snps,dw-apb-uart",
+        "mrvl,pxa-uart",
+        "arm,pl011",
+    }) |sig| {
+        if (std.mem.indexOf(u8, text, sig) != null) return true;
+    }
+    return false;
+}
+
+fn findSerialNodePath(
+    device_tree: *const dt.DeviceTree,
+    buf: *[128]u8,
+) ?[]const u8 {
+    var it = device_tree.iter("/", MAX_DT_ITER_DEPTH);
+    while (it.next()) |path| {
+        if (!isHostSerialNode(device_tree, path)) continue;
+        if (path.len > buf.len) continue;
+        @memcpy(buf[0..path.len], path);
+        return buf[0..path.len];
+    }
+    return null;
+}
 
 /// Modifies the parsed host device tree in place for a RISC-V Root VM and
 /// serializes it to a binary DTB blob. Populates `guest_hart_ids` with the
@@ -241,6 +281,15 @@ pub fn buildRiscvGuestDtb(
         } else break;
     }
 
+    // Strip host physical UART/serial nodes and stdout-path so guests never
+    // probe host UART MMIO or bypass SSH/console rings.
+    _ = device_tree.deleteProperty("/chosen", "stdout-path");
+    _ = device_tree.deleteProperty("/chosen", "linux,stdout-path");
+    var serial_path_buf: [128]u8 = undefined;
+    while (findSerialNodePath(device_tree, &serial_path_buf)) |path| {
+        device_tree.deleteNode(path);
+    }
+
     return device_tree.toBlob();
 }
 
@@ -257,6 +306,16 @@ test "buildRiscvGuestDtb rewrites memory, bootargs, and CPU nodes" {
         "/cpus/cpu@0",
         "reg",
         try P.fromU32(allocator, 0),
+    );
+    try tree.editProperty(
+        "/chosen",
+        "stdout-path",
+        try P.fromText(allocator, "/soc/serial@10000000:115200n8"),
+    );
+    try tree.editProperty(
+        "/soc/serial@10000000",
+        "compatible",
+        try P.fromText(allocator, "ns16550a"),
     );
     var hart_ids: [4]usize = @splat(99);
     const blob = try buildRiscvGuestDtb(
@@ -276,4 +335,15 @@ test "buildRiscvGuestDtb rewrites memory, bootargs, and CPU nodes" {
     try std.testing.expect(
         std.mem.indexOf(u8, bootargs, "diosix.mode=live") != null,
     );
+    try std.testing.expect(
+        std.mem.indexOf(u8, bootargs, "console=hvc0") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, bootargs, "earlycon") == null,
+    );
+    try std.testing.expectError(
+        error.NotFound,
+        tree.getProperty("/chosen", "stdout-path"),
+    );
+    try std.testing.expect(!tree.nodeExists("/soc/serial@10000000"));
 }

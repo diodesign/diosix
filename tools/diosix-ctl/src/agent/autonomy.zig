@@ -13,8 +13,14 @@ const net_http = @import("../net/http.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const vote = @import("loop/vote.zig");
+const skills = @import("skills.zig");
 pub const actions = @import("autonomy/actions.zig");
+pub const alert = @import("autonomy/alert.zig");
+pub const exec = @import("autonomy/exec.zig");
+pub const prompt_mod = @import("autonomy/prompt.zig");
 pub const telemetry = @import("autonomy/telemetry.zig");
+
+const MAX_PLAN_TURNS: usize = 3;
 
 pub const hasCompletedSeq = telemetry.hasCompletedSeq;
 pub const recordCompletedSeq = telemetry.recordCompletedSeq;
@@ -26,10 +32,23 @@ const BoardEntryJson = telemetry.BoardEntryJson;
 const TaskPlanJson = actions.TaskPlanJson;
 
 pub fn extractJsonObject(raw: []const u8) []const u8 {
-    const start = std.mem.indexOfScalar(u8, raw, '{') orelse return raw;
-    const end = std.mem.lastIndexOfScalar(u8, raw, '}') orelse return raw;
-    if (end < start) return raw;
-    return raw[start .. end + 1];
+    return common.extractJsonObject(raw);
+}
+
+fn computeArtifactSha256Alloc(
+    allocator: std.mem.Allocator,
+    path_opt: ?[]const u8,
+) ?[]u8 {
+    const p = path_opt orelse return null;
+    if (!isSafeAgentWritePath(p)) return null;
+    const raw = common.readBinaryFile(p, common.MAX_MANIFEST_SIZE) catch
+        return null;
+    defer common.unmapBinaryFile(raw);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
+    var hex: [64]u8 = undefined;
+    _ = common.bytesToHex(&digest, &hex);
+    return allocator.dupe(u8, &hex) catch null;
 }
 
 fn postTaskReceipt(
@@ -40,14 +59,17 @@ fn postTaskReceipt(
     ok_cnt: usize,
     fail_cnt: usize,
     summary: []const u8,
+    artifact_sha256: ?[]const u8,
 ) void {
     const status_s: []const u8 = if (fail_cnt == 0) "completed" else "failed";
     const s_esc = common.escapeJsonAlloc(allocator, summary) catch return;
     defer allocator.free(s_esc);
+    const sha_s = artifact_sha256 orelse "";
     const body = allocator.print(
-        "{{\"kind\":\"{s}\",\"task_seq\":{d},\"status\":\"{s}\"," ++
-            "\"actions_ok\":{d},\"summary\":\"{s}\"}}",
-        .{ receipt_kind, task_seq, status_s, ok_cnt, s_esc },
+        "{{\"kind\":\"{s}\",\"task_seq\":{d},\"input_seq\":{d}," ++
+            "\"status\":\"{s}\",\"actions_ok\":{d}," ++
+            "\"artifact_sha256\":\"{s}\",\"summary\":\"{s}\"}}",
+        .{ receipt_kind, task_seq, task_seq, status_s, ok_cnt, sha_s, s_esc },
     ) catch return;
     defer allocator.free(body);
     const b_esc = common.escapeJsonAlloc(allocator, body) catch return;
@@ -70,6 +92,52 @@ fn postTaskReceipt(
     resp.deinit(allocator);
 }
 
+fn appendLoadedSkillToScratchpad(
+    allocator: std.mem.Allocator,
+    act: actions.TaskActionJson,
+    op_s: []const u8,
+    scratchpad: *std.ArrayList(u8),
+) bool {
+    const sk_name = if (act.skill.len > 0) act.skill else act.target;
+    if (std.mem.eql(u8, op_s, "read_skill")) {
+        var entry = skills.readSkillFromDirs(
+            allocator,
+            sysconfig.BUILTIN_SKILLS_DIR,
+            sysconfig.MISSION_SKILLS_DIR,
+            sk_name,
+            null,
+        ) catch return false;
+        defer entry.deinit(allocator);
+        scratchpad.appendSlice(allocator, "## Skill: ") catch return false;
+        scratchpad.appendSlice(allocator, entry.name) catch return false;
+        scratchpad.append(allocator, '\n') catch return false;
+        scratchpad.appendSlice(allocator, entry.body) catch return false;
+        scratchpad.append(allocator, '\n') catch return false;
+        return true;
+    }
+    if (std.mem.eql(u8, op_s, "read_skill_ref")) {
+        const sub = if (act.ref.len > 0) act.ref else act.path;
+        const data = skills.readSkillRefFromDirs(
+            allocator,
+            sysconfig.BUILTIN_SKILLS_DIR,
+            sysconfig.MISSION_SKILLS_DIR,
+            sk_name,
+            sub,
+            null,
+        ) catch return false;
+        defer allocator.free(data);
+        scratchpad.appendSlice(allocator, "## Ref: ") catch return false;
+        scratchpad.appendSlice(allocator, sk_name) catch return false;
+        scratchpad.append(allocator, '/') catch return false;
+        scratchpad.appendSlice(allocator, sub) catch return false;
+        scratchpad.append(allocator, '\n') catch return false;
+        scratchpad.appendSlice(allocator, data) catch return false;
+        scratchpad.append(allocator, '\n') catch return false;
+        return true;
+    }
+    return false;
+}
+
 fn executePlanPrompt(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -78,48 +146,103 @@ fn executePlanPrompt(
     prompt: []const u8,
     req_thinking: ?cfg_mod.ThinkingLevel,
     receipt_kind: []const u8,
+    ceiling_opt: ?*const alert.AlertActionCeiling,
     report: *vote.StepReport,
 ) bool {
-    const obs = telemetry.collectNodeObservationAlloc(allocator, client) catch
+    const reg_raw: ?[]u8 = if (ceiling_opt != null)
+        common.readBinaryFile(
+            sysconfig.GUEST_REGISTRY_PATH,
+            common.MAX_MANIFEST_SIZE,
+        ) catch null
+    else
         null;
-    defer if (obs) |o| allocator.free(o);
-    const sys_p = allocator.print(
-        "Return JSON: {{\"summary\":\"...\"," ++
-            "\"actions\":[{{\"action\":\"write_file|install_pkg|" ++
-            "spawn_vm|stop_vm|run_cmd|ssh_child|grant_quota\",...}}]}}\n{s}",
-        .{obs orelse ""},
-    ) catch return false;
-    defer allocator.free(sys_p);
+    defer if (reg_raw) |rr| common.unmapBinaryFile(rr);
 
-    const gw_res = gateway.queryLocalGatewayOrDirect(
-        allocator,
-        client,
-        sys_p,
-        prompt,
-        req_thinking,
-        512,
-        "json",
-    ) catch return false;
-    defer gw_res.deinit(allocator);
-
-    const plan = std.json.parseFromSlice(
-        TaskPlanJson,
-        allocator,
-        extractJsonObject(gw_res.answer),
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    ) catch return false;
-    defer plan.deinit();
+    var scratchpad = std.ArrayList(u8).empty;
+    defer scratchpad.deinit(allocator);
 
     var ok_cnt: usize = 0;
     var fail_cnt: usize = 0;
-    const limit: usize = @min(plan.value.actions.len, MAX_ACTIONS_PER_TASK);
-    for (plan.value.actions[0..limit]) |act| {
-        if (actions.executeAction(allocator, client, act)) {
-            ok_cnt += 1;
-        } else {
-            fail_cnt += 1;
+    var last_artifact: ?[]const u8 = null;
+    var last_summary: []u8 = allocator.dupe(u8, "") catch return false;
+    defer allocator.free(last_summary);
+
+    var turn: usize = 0;
+    while (turn < MAX_PLAN_TURNS) : (turn += 1) {
+        const sys_p = prompt_mod.buildSystemPromptAlloc(
+            allocator,
+            client,
+            scratchpad.items,
+        ) catch return false;
+        defer allocator.free(sys_p);
+
+        const gw_res = gateway.queryLocalGatewayOrDirect(
+            allocator,
+            client,
+            sys_p,
+            prompt,
+            req_thinking,
+            512,
+            "json",
+        ) catch return false;
+        defer gw_res.deinit(allocator);
+
+        const plan = std.json.parseFromSlice(
+            TaskPlanJson,
+            allocator,
+            extractJsonObject(gw_res.answer),
+            .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+        ) catch return false;
+        defer plan.deinit();
+
+        allocator.free(last_summary);
+        last_summary = allocator.dupe(u8, plan.value.summary) catch
+            return false;
+
+        var loaded_skill_this_turn = false;
+        var executed_mutation = false;
+        const limit: usize = @min(plan.value.actions.len, MAX_ACTIONS_PER_TASK);
+        for (plan.value.actions[0..limit]) |act| {
+            if (ceiling_opt) |ceiling| {
+                if (!ceiling.permitsAction(act, reg_raw)) {
+                    fail_cnt += 1;
+                    continue;
+                }
+            }
+            const op_s = if (act.action.len > 0) act.action else act.op;
+            if (std.mem.eql(u8, op_s, "read_skill") or
+                std.mem.eql(u8, op_s, "read_skill_ref"))
+            {
+                if (appendLoadedSkillToScratchpad(
+                    allocator,
+                    act,
+                    op_s,
+                    &scratchpad,
+                )) {
+                    loaded_skill_this_turn = true;
+                    ok_cnt += 1;
+                } else {
+                    fail_cnt += 1;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, op_s, "noop")) continue;
+            executed_mutation = true;
+            if (actions.executeAction(allocator, client, act)) {
+                ok_cnt += 1;
+                if (std.mem.eql(u8, op_s, "write_file") and act.path.len > 0) {
+                    allocator.free(last_artifact orelse "");
+                    last_artifact = allocator.dupe(u8, act.path) catch null;
+                }
+            } else {
+                fail_cnt += 1;
+            }
         }
+        if (!loaded_skill_this_turn or executed_mutation) break;
     }
+    defer if (last_artifact) |la| allocator.free(la);
+    const art_sha = computeArtifactSha256Alloc(allocator, last_artifact);
+    defer if (art_sha) |s| allocator.free(s);
     postTaskReceipt(
         allocator,
         board_ip,
@@ -127,7 +250,8 @@ fn executePlanPrompt(
         seq,
         ok_cnt,
         fail_cnt,
-        plan.value.summary,
+        last_summary,
+        art_sha,
     );
     report.tasks_completed += 1;
     return true;
@@ -148,7 +272,14 @@ fn processChildAlerts(
     for (alerts.value) |m| {
         if (m.seq > max_seq) max_seq = m.seq;
         if (m.author_cid < common.CID_FIRST_CHILD) continue;
-        const prompt = allocator.print("ALERT_REPAIR: {s}", .{m.body}) catch
+        const parsed = alert.parseAndRedactChildAlert(
+            allocator,
+            m.author_cid,
+            m.body,
+        ) catch continue;
+        defer parsed.deinit(allocator);
+        if (!parsed.ceiling.hasAllowedTarget()) continue;
+        const prompt = alert.formatRepairPromptAlloc(allocator, &parsed) catch
             continue;
         defer allocator.free(prompt);
         _ = executePlanPrompt(
@@ -159,10 +290,21 @@ fn processChildAlerts(
             prompt,
             .low,
             "repair_receipt",
+            &parsed.ceiling,
             report,
         );
     }
     if (max_seq > since) telemetry.writeLastSeq(allocator, max_seq, null);
+}
+
+pub fn isExecutableBoardTask(
+    has_parent: bool,
+    author_cid: usize,
+    target_cid: usize,
+) bool {
+    if (author_cid >= common.CID_FIRST_CHILD) return false;
+    if (!has_parent and target_cid >= common.CID_FIRST_CHILD) return false;
+    return true;
 }
 
 pub fn processBoardTasks(
@@ -199,7 +341,11 @@ pub fn processBoardTasks(
         )) |msgs| {
             defer msgs.deinit();
             for (msgs.value) |m| {
-                if (!has_p and m.target_cid >= common.CID_FIRST_CHILD) continue;
+                if (!isExecutableBoardTask(
+                    has_p,
+                    m.author_cid,
+                    m.target_cid,
+                )) continue;
                 if (hasCompletedSeq(m.seq, null)) continue;
                 const prompt = allocator.print(
                     "TASK_PLAN: {s}",
@@ -214,6 +360,7 @@ pub fn processBoardTasks(
                     prompt,
                     null,
                     "task_receipt",
+                    null,
                     report,
                 )) {
                     recordCompletedSeq(allocator, m.seq, null);
@@ -227,12 +374,18 @@ pub fn processBoardTasks(
 
 test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     _ = actions;
+    _ = alert;
+    _ = exec;
     _ = telemetry;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqualStrings(
         "{\"a\":1}",
         extractJsonObject("```json\n{\"a\":1}\n```"),
+    );
+    try t.expectEqualStrings(
+        "{\"a\":\"x}y\"}",
+        extractJsonObject("preface {\"a\":\"x}y\"} trailing {\"b\":2}"),
     );
 
     const seq_p = ".zig-cache/test-done-seqs.txt";
@@ -243,4 +396,9 @@ test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     recordCompletedSeq(t.allocator, 12, seq_p);
     try t.expect(hasCompletedSeq(12, seq_p));
     try t.expect(!hasCompletedSeq(1, seq_p));
+    try t.expect(!isExecutableBoardTask(false, 2, 0));
+    try t.expect(!isExecutableBoardTask(true, 2, 0));
+    try t.expect(!isExecutableBoardTask(false, 0, 2));
+    try t.expect(isExecutableBoardTask(false, 0, 0));
+    try t.expect(isExecutableBoardTask(true, 0, 2));
 }

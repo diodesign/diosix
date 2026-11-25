@@ -118,8 +118,12 @@ fn handleGuestCrash(
 ) void {
     const g = vc.getGuest();
     if (!g.has_host_passthrough) {
-        g.terminateWithCode(1);
-        scheduler.schedule();
+        if (!g.hasParent()) {
+            sbi.terminateOrRestart(g, 1);
+        } else {
+            g.terminateWithCode(1);
+            scheduler.schedule();
+        }
         return;
     }
     fatalException(irq, context);
@@ -200,8 +204,12 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
                     g.space.base_gpa +| g.space.range_size,
                 },
             );
-            g.terminateWithCode(1);
-            scheduler.schedule();
+            if (!g.hasParent()) {
+                sbi.terminateOrRestart(g, 1);
+            } else {
+                g.terminateWithCode(1);
+                scheduler.schedule();
+            }
             return;
         }
         debug.printf(
@@ -313,8 +321,12 @@ pub fn fatalException(
                         riscv.readMtval(),
                     },
                 );
-                g.terminateWithCode(1);
-                scheduler.schedule();
+                if (!g.hasParent()) {
+                    sbi.terminateOrRestart(g, 1);
+                } else {
+                    g.terminateWithCode(1);
+                    scheduler.schedule();
+                }
                 return;
             }
         }

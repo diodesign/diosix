@@ -22,18 +22,34 @@ if [ -f "boot/hypervisor.conf" ]; then
     source "boot/hypervisor.conf"
 fi
 
+has_flag() {
+    local prefix="$1"
+    shift
+    for a in "$@"; do
+        case "$a" in
+            "${prefix}="*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 BUILD_ARGS=()
-if [ -n "${ROOT_RAM_MIN_MB:-}" ]; then
+if [ -n "${ROOT_RAM_MIN_MB:-}" ] && ! has_flag "-Droot-ram-min-mb" "$@"; then
     BUILD_ARGS+=("-Droot-ram-min-mb=$ROOT_RAM_MIN_MB")
 fi
-if [ -n "${ROOT_RAM_MAX_MB:-}" ]; then
+if [ -n "${ROOT_RAM_MAX_MB:-}" ] && ! has_flag "-Droot-ram-max-mb" "$@"; then
     BUILD_ARGS+=("-Droot-ram-max-mb=$ROOT_RAM_MAX_MB")
 fi
-if [ -n "${ROOT_RAM_HOST_DIVISOR:-}" ]; then
+if [ -n "${ROOT_RAM_HOST_DIVISOR:-}" ] && \
+   ! has_flag "-Droot-ram-divisor" "$@"; then
     BUILD_ARGS+=("-Droot-ram-divisor=$ROOT_RAM_HOST_DIVISOR")
 fi
-if [ -n "${ROOT_VCPUS_MAX:-}" ]; then
+if [ -n "${ROOT_VCPUS_MAX:-}" ] && ! has_flag "-Droot-vcpus-max" "$@"; then
     BUILD_ARGS+=("-Droot-vcpus-max=$ROOT_VCPUS_MAX")
+fi
+if [ -n "${STATUS_INTERVAL_SEC:-}" ] && \
+   ! has_flag "-Dstatus-interval-sec" "$@"; then
+    BUILD_ARGS+=("-Dstatus-interval-sec=$STATUS_INTERVAL_SEC")
 fi
 
 # Parse command line arguments for --debug.

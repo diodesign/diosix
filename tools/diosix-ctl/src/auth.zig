@@ -85,12 +85,17 @@ fn passkeyListJson(
     return out.toOwnedSlice(allocator);
 }
 
-/// Removes lines containing `blob` from `path` if the file exists.
+/// Removes lines containing `blob` from `path` under exclusive lock.
 fn removeBlobFromKeyFile(
     allocator: std.mem.Allocator,
     path: []const u8,
     blob: []const u8,
 ) void {
+    const lock_path = allocator.print("{s}.lock", .{path}) catch return;
+    defer allocator.free(lock_path);
+    var lk = common.FileLock.acquireExclusive(lock_path) catch return;
+    defer lk.release();
+
     const content = readBinaryFile(path, MAX_AUTHORIZED_PASSKEYS_BYTES) catch
         return;
     defer unmapBinaryFile(content);

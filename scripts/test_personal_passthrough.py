@@ -19,6 +19,12 @@ import sys
 import time
 import pexpect
 
+from lib.swarm_harness import (  # noqa: E402
+    login_host,
+    pick_free_port,
+    spawn_qemu_ssh,
+)
+
 
 MARKER = b"DIOSIX_PASSTHROUGH_DMA_IRQ_OK\n"
 PT_DISK = "zig-out/personal-pt-disk.img"
@@ -72,6 +78,7 @@ def main():
 
     create_pt_disk(PT_DISK)
 
+    ssh_port = pick_free_port()
     qemu_cmd = [
         "qemu-system-riscv64",
         "-nographic",
@@ -93,7 +100,7 @@ def main():
         "-device",
         "virtio-blk-pci,drive=ptdisk,disable-legacy=on",
         "-netdev",
-        "user,id=net0",
+        f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device",
         "virtio-net-device,netdev=net0",
         "-bios",
@@ -102,20 +109,14 @@ def main():
         "zig-out/guest-riscv64/bin/vmdiosix",
     ]
 
-    print(f"==> Launching QEMU: {' '.join(qemu_cmd)}")
-    child = pexpect.spawn(
-        qemu_cmd[0], qemu_cmd[1:], timeout=120, encoding="utf-8"
+    print(f"==> Launching QEMU (SSH-first): {' '.join(qemu_cmd)}")
+    child = spawn_qemu_ssh(
+        qemu_cmd, ".zig-cache/serial-personal.log", ssh_port
     )
     child.logfile_read = sys.stdout
-    child.delaybeforesend = 0.15
 
     try:
-        child.expect(r"login:\s*", timeout=120)
-        child.sendline("root")
-        child.expect(r"#[ \t]*", timeout=30)
-        child.sendline("export PS1='diosix-pt# '")
-        prompt = r"diosix-pt#\s*"
-        child.expect(prompt, timeout=10)
+        prompt = login_host(child, "diosix-pt")
 
         def run(cmd, *patterns, timeout=30):
             run_expect(child, prompt, cmd, *patterns, timeout=timeout)

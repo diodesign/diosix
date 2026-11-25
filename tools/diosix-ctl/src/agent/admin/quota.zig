@@ -9,6 +9,7 @@ const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const gateway = @import("../gateway.zig");
 const ledger = @import("../ledger.zig");
+const manifest = @import("../../manifest.zig");
 const net_http = @import("../../net/http.zig");
 const pkg = @import("../../pkg.zig");
 const ssh = @import("../../ssh.zig");
@@ -256,38 +257,26 @@ pub fn updateManifestLlmDirectives(
     client: *api.DiosixClient,
     target_cid: usize,
     entry: ledger.ChildQuotaEntry,
-) void {
-    const buf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch return;
-    defer allocator.free(buf);
-    const mlen = client.getManifest(target_cid, buf) catch return;
+) !void {
+    const tok_s = try allocator.print("{d}", .{entry.max_tokens});
+    defer allocator.free(tok_s);
+    const cost_s = try allocator.print("{d}", .{entry.max_cost_micros});
+    defer allocator.free(cost_s);
+    const rpm_s = try allocator.print("{d}", .{entry.rpm_limit});
+    defer allocator.free(rpm_s);
+    const tpm_s = try allocator.print("{d}", .{entry.tpm_limit});
+    defer allocator.free(tpm_s);
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, buf[0..mlen], '\n');
-    while (lines.next()) |raw| {
-        const line = common.trimWhitespace(raw);
-        if (std.mem.startsWith(u8, line, "# diosix-llm-")) continue;
-        if (raw.len == 0 and out.items.len == 0) continue;
-        out.appendSlice(allocator, raw) catch return;
-        out.append(allocator, '\n') catch return;
-    }
-    const hdr = allocator.print(
-        "# diosix-llm-max-tokens: {d}\n" ++
-            "# diosix-llm-max-cost-micros: {d}\n" ++
-            "# diosix-llm-max-thinking: {s}\n" ++
-            "# diosix-llm-rpm: {d}\n" ++
-            "# diosix-llm-tpm: {d}\n",
+    try manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
+        .{ .prefix = "# diosix-llm-max-tokens:", .value = tok_s },
+        .{ .prefix = "# diosix-llm-max-cost-micros:", .value = cost_s },
         .{
-            entry.max_tokens,
-            entry.max_cost_micros,
-            entry.max_thinking,
-            entry.rpm_limit,
-            entry.tpm_limit,
+            .prefix = "# diosix-llm-max-thinking:",
+            .value = entry.max_thinking,
         },
-    ) catch return;
-    defer allocator.free(hdr);
-    out.appendSlice(allocator, hdr) catch return;
-    client.setManifest(target_cid, out.items) catch {};
+        .{ .prefix = "# diosix-llm-rpm:", .value = rpm_s },
+        .{ .prefix = "# diosix-llm-tpm:", .value = tpm_s },
+    });
 }
 
 pub fn cmdGrant(
@@ -369,7 +358,12 @@ pub fn cmdGrant(
         common.printApiError("Grant child LLM quota", e);
         return failExit();
     };
-    updateManifestLlmDirectives(allocator, client, cid, entry);
+    updateManifestLlmDirectives(allocator, client, cid, entry) catch |e| {
+        if (e != error.PermissionDenied) {
+            common.printApiError("Update child LLM manifest headers", e);
+            return failExit();
+        }
+    };
 
     if (json_f) {
         common.printFmt(

@@ -24,8 +24,10 @@ from lib.swarm_harness import (  # noqa: E402
     DEFAULT_STORAGE,
     DEFAULT_VDIOSIX,
     login_host,
+    pick_free_port,
     prepare_host_disk,
     run_cmd,
+    spawn_qemu_ssh,
     write_charter,
 )
 
@@ -37,6 +39,7 @@ CHILD_IP_AWK = (
 
 
 def spawn_single_host(kernel, disk_fmt, disk_path):
+    ssh_port = pick_free_port()
     argv = [
         "qemu-system-riscv64",
         "-nographic",
@@ -53,7 +56,7 @@ def spawn_single_host(kernel, disk_fmt, disk_path):
         "-device",
         "virtio-blk-device,drive=hd0",
         "-netdev",
-        "user,id=net0",
+        f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device",
         "virtio-net-device,netdev=net0",
         "-append",
@@ -63,9 +66,7 @@ def spawn_single_host(kernel, disk_fmt, disk_path):
         "-kernel",
         kernel,
     ]
-    child = pexpect.spawn(argv[0], argv[1:], timeout=120, encoding="utf-8")
-    child.delaybeforesend = 0.1
-    return child
+    return spawn_qemu_ssh(argv, ".zig-cache/serial-live-llm.log", ssh_port)
 
 
 def kv_put(h, p, vm_name, key, val):

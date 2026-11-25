@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../api.zig");
 const cfg_mod = @import("config.zig");
 const common = @import("../common.zig");
+const fence = @import("fence.zig");
 const ledger = @import("ledger.zig");
 const net_http = @import("../net/http.zig");
 pub const backend = @import("gateway/backend.zig");
@@ -97,6 +98,10 @@ pub fn handleInferPost(
     const max_out = std.math.clamp(r.max_output_tokens, 1, 4096);
     const est_in = backend.approxTokens(r.system.len + r.prompt.len);
 
+    if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
+        return writeJsonErr(cfd, 423, "Locked", "containment_hold");
+    }
+
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
@@ -113,10 +118,11 @@ pub fn handleInferPost(
         null,
     ) catch |err| return mapGatewayErr(cfd, err, 500);
 
-    const back = invokeTieredBackend(
+    const back = backend.invokeTieredBackendForCaller(
         allocator,
         client,
         &cfg,
+        caller_cid,
         res.thinking,
         r.system,
         r.prompt,
@@ -127,6 +133,11 @@ pub fn handleInferPost(
         return mapGatewayErr(cfd, err, 502);
     };
     defer back.deinit(allocator);
+
+    if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
+        ledger.abortInference(allocator, res, null);
+        return writeJsonErr(cfd, 423, "Locked", "containment_hold");
+    }
 
     const u = ledger.settleInference(
         allocator,
@@ -164,6 +175,46 @@ pub fn handleInferPost(
         {};
 }
 
+const ChatMsg = struct {
+    role: []const u8 = "",
+    content: []const u8 = "",
+};
+
+fn collectLegacyChatMessages(
+    allocator: std.mem.Allocator,
+    messages: []const ChatMsg,
+    sys_out: *std.ArrayList(u8),
+    usr_out: *std.ArrayList(u8),
+    total_bytes_out: *usize,
+) !void {
+    var usr_count: usize = 0;
+    var single_usr_content: ?[]const u8 = null;
+    for (messages) |m| {
+        total_bytes_out.* +|= m.role.len +| m.content.len;
+        if (common.trimWhitespace(m.content).len == 0) continue;
+        if (std.mem.eql(u8, m.role, "system")) {
+            if (sys_out.items.len > 0) try sys_out.append(allocator, '\n');
+            try sys_out.appendSlice(allocator, m.content);
+            continue;
+        }
+        if (usr_count == 0 and std.mem.eql(u8, m.role, "user")) {
+            single_usr_content = m.content;
+        } else {
+            single_usr_content = null;
+        }
+        if (usr_out.items.len > 0) try usr_out.append(allocator, '\n');
+        const role_s = if (m.role.len > 0) m.role else "user";
+        const line = try allocator.print("{s}: {s}", .{ role_s, m.content });
+        defer allocator.free(line);
+        try usr_out.appendSlice(allocator, line);
+        usr_count += 1;
+    }
+    if (single_usr_content) |plain| {
+        usr_out.clearRetainingCapacity();
+        try usr_out.appendSlice(allocator, plain);
+    }
+}
+
 pub fn handleLegacyChatPost(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -171,9 +222,8 @@ pub fn handleLegacyChatPost(
     caller_cid: usize,
     req_body: []const u8,
 ) void {
-    const Msg = struct { role: []const u8 = "", content: []const u8 = "" };
     const ChatReq = struct {
-        messages: []const Msg = &.{},
+        messages: []const ChatMsg = &.{},
         max_tokens: u32 = 512,
     };
     const parsed = std.json.parseFromSlice(
@@ -184,17 +234,30 @@ pub fn handleLegacyChatPost(
     ) catch return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
     defer parsed.deinit();
 
-    var sys_msg: []const u8 = "";
-    var usr_msg: []const u8 = "";
-    for (parsed.value.messages) |m| {
-        if (std.mem.eql(u8, m.role, "system")) sys_msg = m.content;
-        if (std.mem.eql(u8, m.role, "user")) usr_msg = m.content;
-    }
+    var sys_buf: std.ArrayList(u8) = .empty;
+    defer sys_buf.deinit(allocator);
+    var usr_buf: std.ArrayList(u8) = .empty;
+    defer usr_buf.deinit(allocator);
+    var total_bytes: usize = 0;
+    collectLegacyChatMessages(
+        allocator,
+        parsed.value.messages,
+        &sys_buf,
+        &usr_buf,
+        &total_bytes,
+    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+
+    const sys_msg = sys_buf.items;
+    const usr_msg = usr_buf.items;
     if (common.trimWhitespace(usr_msg).len == 0) {
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
     const max_out = std.math.clamp(parsed.value.max_tokens, 1, 4096);
-    const est_in = backend.approxTokens(sys_msg.len + usr_msg.len);
+    const est_in = backend.approxTokens(total_bytes);
+
+    if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
+        return writeJsonErr(cfd, 423, "Locked", "containment_hold");
+    }
 
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
@@ -212,10 +275,11 @@ pub fn handleLegacyChatPost(
         null,
     ) catch |err| return mapGatewayErr(cfd, err, 500);
 
-    const back = invokeTieredBackend(
+    const back = backend.invokeTieredBackendForCaller(
         allocator,
         client,
         &cfg,
+        caller_cid,
         res.thinking,
         sys_msg,
         usr_msg,
@@ -227,6 +291,11 @@ pub fn handleLegacyChatPost(
     };
     defer back.deinit(allocator);
 
+    if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
+        ledger.abortInference(allocator, res, null);
+        return writeJsonErr(cfd, 423, "Locked", "containment_hold");
+    }
+
     _ = ledger.settleInference(
         allocator,
         &cfg,
@@ -234,7 +303,12 @@ pub fn handleLegacyChatPost(
         back.input_tokens,
         back.output_tokens,
         null,
-    ) catch {};
+    ) catch return writeJsonErr(
+        cfd,
+        500,
+        "Internal Server Error",
+        "settle_err",
+    );
 
     const esc = common.escapeJsonAlloc(allocator, back.answer) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
@@ -247,7 +321,11 @@ pub fn handleLegacyChatPost(
             "\"usage\":{{\"prompt_tokens\":{d}," ++
             "\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
         .{
-            cfg.tierSpec(res.thinking).model(),
+            backend.diversity.selectModelForCaller(
+                &cfg,
+                caller_cid,
+                res.thinking,
+            ),
             esc,
             back.input_tokens,
             back.output_tokens,

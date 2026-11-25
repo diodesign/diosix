@@ -7,6 +7,10 @@ const std = @import("std");
 
 pub const SHIM_DEFAULT_MODULES =
     "loop,squashfs,sd-mod,isofs,virtio_mmio,virtio_blk,virtio_net";
+pub const DEFAULT_ELF_CONSOLE = "console=tty0 console=hvc0 earlycon=sbi";
+pub const ELF_BOOTARGS_TAIL =
+    "lpj=50000 rcupdate.rcu_cpu_stall_suppress=1 " ++
+    "unaligned_scalar_speed=fast";
 
 pub const BootargsOptions = struct {
     vcpus: usize = 1,
@@ -60,19 +64,6 @@ pub fn formatDnsSuffixFromResolv(
     return allocator.dupe(u8, "");
 }
 
-/// Builds the effective kernel command line for a child guest VM, merging
-/// default console/SMP parameters with any user-supplied `--cmdline`.
-pub fn formatEffectiveBootargs(
-    allocator: std.mem.Allocator,
-    vcpus: usize,
-    custom_cmdline: ?[]const u8,
-) ![]u8 {
-    return formatBootargs(allocator, .{
-        .vcpus = vcpus,
-        .custom_cmdline = custom_cmdline,
-    });
-}
-
 pub fn formatBootargs(
     allocator: std.mem.Allocator,
     opts: BootargsOptions,
@@ -81,7 +72,7 @@ pub fn formatBootargs(
     const default_console = if (opts.is_shim_boot)
         "console=tty0 console=ttyS0,115200 earlycon=sbi"
     else
-        "console=tty0 console=hvc0 earlycon=sbi";
+        DEFAULT_ELF_CONSOLE;
 
     if (opts.custom_cmdline) |custom| {
         const trimmed = std.mem.trim(u8, custom, " \t\r\n");
@@ -121,8 +112,7 @@ pub fn formatBootargs(
 
     return std.fmt.allocPrint(
         allocator,
-        "{s} rootfstype=ramfs cma=0M no4lvl maxcpus={d} lpj=50000 " ++
-            "rcupdate.rcu_cpu_stall_suppress=1 unaligned_scalar_speed=fast",
+        "{s} rootfstype=ramfs cma=0M no4lvl maxcpus={d} " ++ ELF_BOOTARGS_TAIL,
         .{ default_console, base_vcpus },
     );
 }
@@ -132,7 +122,10 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    const merged = try formatEffectiveBootargs(alloc, 2, "root=/dev/vda rw");
+    const merged = try formatBootargs(alloc, .{
+        .vcpus = 2,
+        .custom_cmdline = "root=/dev/vda rw",
+    });
     defer alloc.free(merged);
     try testing.expect(std.mem.indexOf(u8, merged, "root=/dev/vda rw") != null);
     try testing.expect(std.mem.indexOf(u8, merged, "console=hvc0") != null);

@@ -94,7 +94,9 @@ running your own firewall rules, packet capture tools, or VPN tunnel:
 
 When `app-vm` is routed through `net-fw`, M-mode permits L2 frames between the
 two VMs while preventing `app-vm` from bypassing `net-fw` to reach the parent
-VM's WAN interface or other sibling VMs.
+VM's WAN interface or other sibling VMs. `dsx net route` rejects air-gapped
+(`none`) VMs, `dsx net grant` clamps child permissions against the caller's own
+network ceiling, and runtime network policy updates persist in `guests.toml`.
 
 ---
 
@@ -102,17 +104,18 @@ VM's WAN interface or other sibling VMs.
 
 ### Why Diosix disables SSH passwords and keeps private keys out of guests
 
-* Dropbear SSH disables password and root-password logins across all VMs,
-  authenticating remote operators strictly against enrolled public keys while
-  keeping the local hardware or emulator serial console available for direct
-  host recovery.
-* On first boot, a parent VM generates a local Ed25519 management keypair
-  protected with owner-only file permissions. When creating or seeding a child
-  VM, only the public key is staged into the child's authorized-keys file, so a
-  compromised guest cannot SSH into sibling VMs or upward into its parent.
-* Launching a VM as a steward or confidential guest skips parent SSH key
-  injection altogether so the parent VM does not stage root SSH access inside
-  the guest.
+* Dropbear SSH disables password logins, root password auth, and local/remote
+  TCP port forwarding (`-s -g -j -k`) across all VMs, authenticating remote
+  operators strictly against enrolled public keys while keeping guest systems
+  and the root VM completely decoupled from the physical host serial port.
+* On first boot (and whenever `# diosix-clone-id:` changes on a cloned VM), a
+  guest re-seeds `/dev/urandom` and rotates its Dropbear host key and
+  `id_management` keypair. When creating a child VM or seeding an ext4 image
+  via `dsx disk seed` (mounted `loop,nosuid,nodev,noexec` with `O_NOFOLLOW`
+  path confinement), only the public key is staged into authorized keys.
+* Launching a VM as a steward, confidential guest, or standby root skips parent
+  SSH key injection altogether so the parent VM does not stage root SSH access
+  inside the guest.
 
 ### Enrolling and verifying keys
 
@@ -167,10 +170,12 @@ To enforce M-mode governance rules on running VMs, launch your steward VMs with
 `--steward` and an optional standby root VM with `--standby-root`, then seal
 the charter into M-mode:
 
-* M-mode blocks parent console, graphical scanout, and virtual input access to
-  steward VMs, and once a charter hash is sealed, also blocks foreign memory
-  mapping and denies termination, resets, or quota reductions unless a quorum
-  of steward VMs ratifies the action.
+* M-mode blocks parent console, graphical scanout, virtual input, MMIO/IRQ
+  passthrough, and network policy overrides against steward VMs and sealed
+  standby root VMs, and once a charter hash is sealed, also blocks foreign
+  memory mapping and denies termination, restarts, containment changes, or
+  quota reductions unless a steward quorum ratifies the action. Once sealed,
+  `RESET_STEWARD` only accepts a steward caller with a zero override entry.
 * M-mode blocks parent console, graphical scanout, and virtual input access to
   confidential VMs, and blocks foreign memory mapping once a charter is sealed.
 * If the active root VM crashes or a quorum of stewards ratifies failover,
@@ -207,6 +212,11 @@ enforces monotonic allowlists (`# diosix-pkg-allow:`) and denylists
 * Only the top-level VM reaches upstream Alpine mirrors when WAN networking is
   available, while offline boots serve signed packages from the built-in local
   seed repository (`/var/lib/diosix/apk/`).
+* On `:8080`, `dsx pkg serve` also exposes attenuated `/v1/mission/` endpoints
+  (`manifest.json`, `instructions.md`, `rules.md`, and `skills/<name>/...`)
+  scoped strictly to the caller VM's MAC-bound unit allowlist (`skills` CSV)
+  while reserving all built-in `diosix-*` platform skills under
+  `/usr/share/diosix/skills/`.
 
 ---
 
@@ -220,13 +230,26 @@ local message board on `diosix0:8485` managed via `dsx board`:
 * Each incoming post authenticates the sender's CID from its kernel-bound
   media access control (MAC) address (`02:00:00:00:HI:LO`) on `diosix0`.
 * The server rejects child posts targeting any non-zero sibling CID
-  (`target_cid != 0`) with `403 Forbidden`; children can only post to the parent
-  board (`target_cid = 0`), while the parent can address private directives
-  downward to specific children (`dsx board post --to <cid>`).
-* Each message appends to a SHA-256 hash-chained log
-  (`/run/diosix/board.jsonl`), and children querying `/v1/messages` see only
-  board-wide posts (`target_cid = 0`) and messages addressed directly to or
-  authored by their own CID.
+  (`target_cid != 0`) or parent-only control topics (`task`, `charter`,
+  `contract`) with `403 Forbidden` and unknown JSON fields or raw
+  control/ANSI escape bytes with `400 Bad Request`; children can only post to
+  the parent board (`target_cid = 0`), while the parent can address private
+  directives downward to specific children (`dsx board post --to <cid>`).
+* Each message appends to a SHA-256 hash-chained log (`/run/diosix/board.jsonl`,
+  retaining 768 of 1,024 entries on compaction with persisted per-child burst
+  and sliding-window quotas) alongside optional `--inputs` provenance links
+  forming a time-respecting directed acyclic graph (DAG) for `dsx board trace`,
+  while CLI views scrub control characters before terminal output.
+* Children querying `/v1/messages` see only their own upward posts, direct
+  messages from their parent, and genuine downward parent broadcasts; sibling
+  posts (`target_cid = 0` from another child) and peer `charter_vote` entries
+  stay hidden to close covert broadcast channels and voting herd effects.
+* File-locked quarantine holds (`dsx agent hold` and `dsx agent release`)
+  record monotonic `fence_seq` watermarks, enforce `.jail` isolation in M-mode,
+  reject inference admission and settlement with HTTP `423`, and require
+  explicit `--ack-seq` to clear. Passing `--wipe-agent-state` for a child VM
+  stamps `# diosix-agent-wipe-ts:` into the child manifest so the child clears
+  its checkpoint state on the next step without cross-VM filesystem access.
 
 ---
 
@@ -237,13 +260,27 @@ governance so neither a compromised owner key nor a single runaway VM can
 subvert a fleet (for instance, turning a benign deployment into a ransomware
 attack that drops database replicas from three to zero and encrypts storage):
 
-* **Principal Ed25519 signatures and anti-rollback:** Owners sign
-  `charter.toml` (`[principal]` and `[spec]`/`[invariants]`) with an
-  Edwards-curve digital signature algorithm (Ed25519) key using
-  `dsx charter keygen` and `dsx charter sign`. Machine mode (`SEAL_MISSION`)
-  verifies the 64-byte signature over the canonical 92-byte mission header and
-  rejects any rollback (`version <= active.version`). Key rotation binds a
-  `previous_signature` signed by the retiring key.
+* **Principal Ed25519 signatures, mission bundles, and anti-rollback:** Owners
+  sign `charter.toml` (`[principal]` and `[spec]`/`[invariants]`) or a whole
+  directory mission bundle (`--bundle <dir>` with `INSTRUCTIONS.md`,
+  `RULES.md`, and `skills/<name>/SKILL.md`) with an Edwards-curve digital
+  signature algorithm (Ed25519) key using `dsx charter keygen` and `dsx charter
+  sign`. Bundle readers read each file once into memory with
+  `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)` to eliminate time-of-check to
+  time-of-use (TOCTOU) races, verify `[bundle]` SHA-256 digests, and reject
+  symlinks or attempts to shadow built-in `diosix-*` skills. Machine mode
+  (`SEAL_MISSION`) verifies the 64-byte signature over the canonical 96-byte
+  mission preimage (binding `version`, `min_total_replicas`, `stake_quorum_pct`,
+  `max_stepdown_pct`, and all 32 `flags` bits) and rejects any rollback
+  (`version <= active.version`). Key rotation binds a `previous_signature`
+  signed by the retiring key.
+* **Bilateral contract enforcement (`[contract.*]`):** Charters can declare
+  mutual obligations under `[contract.principal_provides]` (required LLM
+  credentials, daily token/USD floors, packages, images, and WAN uplink) and
+  `[contract.agent_delivers]`. Before each `dsx agent step` and on `dsx charter
+  contract`, the steward deterministically audits Principal compliance and
+  posts `principal_contract_breach` onto the parent-only `contract` topic if
+  the Principal withholds promised prerequisites.
 * **Conserved RAM quota-stake consensus:** When an active sealed Mission
   receives an amendment, every running VM active before the proposal snapshot
   (`guest_id <= proposal_cutoff_guest_id`) votes via `VOTE_MISSION`. A VM's
@@ -280,18 +317,41 @@ attack that drops database replicas from three to zero and encrypts storage):
 * **Optional in-guest startup hygiene (`diosix-agent-start`):** The unified
   `diosix-node.elf` image provides an unprivileged `agent` (`uid=1000`) user and
   `/usr/sbin/diosix-agent-start` supporting `root`, `sudoer`
-  (`/etc/doas.d/agent.conf`), and `non-sudoer` (`su` + `setpriv --nnp`) modes.
-  Inside `non-sudoer` VMs, `/run/diosix/node-env` allows agent loops to discover
-  parent networking while local privilege escalation stays blocked; security for
-  the cluster still rests on M-mode quotas and parent boundaries outside the VM.
+  (`/etc/doas.d/agent.conf`), and `non-sudoer` (`su` + `setpriv --nnp` plus
+  SUID bit stripping on `/usr/bin/doas`) modes. Inside `non-sudoer` VMs,
+  `/run/diosix/node-env` lets agent loops discover parent networking while
+  holding locks under `/run/diosix/agent/state/state.lock`, keeping root-owned
+  `/run/diosix/agent` protected. Security still rests on M-mode quotas outside
+  the VM.
 * **Generic thinking gateway and conserved budgets (`diosix0:8081`):** Children
   send prompt plus `minimal`, `low`, `medium`, or `high` thinking tiers to
   `POST http://diosix-parent:8081/v1/infer` (authenticated by kernel neighbor
   ARP MAC binding), keeping API secrets in `/var/lib/diosix/keys/llm.secret`
   on the root VM. Unconfigured children default to zero tokens and zero USD
-  (`429 quota_exceeded`); `dsx agent grant` allocates explicit conserved token
-  and micro-USD (`cost_micros_usd`) pools with two-phase reservation, thinking
-  tier attenuation, and per-minute rate limits (`rpm`, `tpm`).
+  (`429 quota_exceeded`); `dsx agent grant` allocates conserved pools with
+  two-phase reservation, thinking tier attenuation, rate limits (`rpm`, `tpm`),
+  and deterministic `steward_models` rotation by caller CID to mitigate
+  correlated single-model blind spots.
+* Upward child alerts pass through deterministic Observer redaction that strips
+  prompt-injection directives and constrains automated repairs under
+  `AlertActionCeiling` (`stop_vm`, default-image zero-budget leaf `spawn_vm`,
+  `ssh_child`, and shell-free `sync_http` on ports `>= 1024`), excluding
+  confidential, steward, standby-root, and hardware-trusted VMs. Meanwhile,
+  `processBoardTasks` and charter proposal pollers require `author_cid == 0`.
+* Autonomous action execution bans shell interpreters and runs explicit `argv`
+  vectors against configured `allowed_exec_bins`. Gateway HTTP parsing rejects
+  `Transfer-Encoding`, duplicate `Content-Length`, oversized headers, and CRLF
+  header injection; planner and vote parsers enforce strict schemas
+  (`.ignore_unknown_fields = false`) with quote-aware JSON extraction; custom
+  model overrides price at conservative tier ceilings; and `ssh_child` enforces
+  strict variable and assignment allowlists.
+* Root ownership (`0:0`, mode `0755`) on `/run/diosix/agent` isolates daemon
+  controls from `/run/diosix/agent/state`, while checkpoint restores reject
+  `.jail` targets and keep `--init-from` clone vCPUs stopped until RAM pages,
+  cloned identities, and re-intersected Invariant I1 policies are applied.
+* Swarm peer records and failover epochs synchronize under `flock`, allowing
+  zero-stake unsealed hosts to bootstrap `dsx swarm join` while enforcing
+  `principal_pubkey` verification on fleet proposals and stake tallies.
 
 ---
 
@@ -348,6 +408,25 @@ interrupts to a child VM, M-mode enforces five containment and teardown rules:
   child's virtual PLIC, forwards the child's end-of-interrupt (EOI) write back
   to the physical PLIC, and automatically unmaps MMIO windows, masks or
   completes IRQs, and frees identity RAM when the child exits.
+
+---
+
+## Academic security references
+
+Nine security studies directly motivate Diosix's anti-collusion, execution,
+quorum, and persistence safeguards:
+
+| Safeguard in Diosix | Study |
+| :--- | :--- |
+| Sibling broadcast isolation blocking vague covert initiation signals | Pramod Kaushik et al., [*"Who Else Is In? Multi-Agent Collusion Initiation via Strategic Vagueness"*](https://www.alphaxiv.org/abs/2610.37984) (2026) |
+| Closing sibling-visible steganographic board channels | Qi Pang, Virginia Smith, and Wenting Zheng, [*"CODETTA: High-Capacity, Keyless, and Undetectable Multi-Agent Collusion"*](https://www.alphaxiv.org/abs/2609.28900) (2026) |
+| Hiding peer `charter_vote` entries and fail-closed stateless voting | X. Shi, Y. Zhang, and D. Yang, [*"Emergent Collusion in Long-Horizon LLM Agent Interaction"*](https://www.alphaxiv.org/abs/2609.24967) (2026) |
+| Clearing child self-state on quarantine release (`--wipe-agent-state`) | Joshua Adrian Cahyono, [*"Sticky Collusion: Persistence of LLM Agent Collusion after Incentive Removal and Partner Replacement"*](https://www.alphaxiv.org/abs/2610.39660) (2026) |
+| Shell-free conjunctive `argv` execution and checkpoint I1 re-attenuation | Yingqi Zhang, [*"Agent libOS: A Runtime Substrate for Capability-Controlled Self-Evolving LLM Agents"*](https://www.alphaxiv.org/abs/2606.03895) (2026) |
+| Upward alert Observer redaction isolating injected payloads before repair | Tanzim Hossain Safin et al., [*"Trust Propagation and Structural Containment in Multi-Agent LLM Pipelines"*](https://www.alphaxiv.org/abs/2609.17648) (2026) |
+| Separating communication, `AlertActionCeiling` authorization, and execution | Junru Zhu et al., [*"Who Speaks, Who Authorizes, Who Acts? Understanding Trust Boundaries in Multi-Agent LLMs"*](https://www.alphaxiv.org/abs/2610.24298) (2026) |
+| Cross-family `steward_models` diversity across quorum voters | Sribalaji C. Anand and George J. Pappas, [*"Resilient Consensus in Agentic AI"*](https://www.alphaxiv.org/abs/2606.15024) (2026) |
+| Root-owned `/run/diosix/agent` vs. unprivileged state directory separation | Yimeng Chen et al., [*"Self-State Attacks on Self-Hosted AI Agents: How Far Can OS Defenses Go?"*](https://www.alphaxiv.org/abs/2607.17986) (2026) |
 
 ---
 

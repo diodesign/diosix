@@ -57,9 +57,25 @@ const QemuRunner = struct {
         tpm: ?*std.Build.Step,
         name: []const u8,
         desc: []const u8,
+        cli_mode: bool,
         argv: []const []const u8,
     ) void {
-        const cmd = self.b.addSystemCommand(argv);
+        var wrapped = ArrayList([]const u8).empty;
+        defer wrapped.deinit(self.b.allocator);
+        wrapped.appendSlice(
+            self.b.allocator,
+            &.{ "bash", "scripts/run_qemu_ssh.sh" },
+        ) catch @panic("OOM");
+        if (cli_mode) {
+            wrapped.append(self.b.allocator, "--cli") catch @panic("OOM");
+        }
+        wrapped.appendSlice(
+            self.b.allocator,
+            &.{ "--serial-log", "zig-out/serial.log", "--" },
+        ) catch @panic("OOM");
+        wrapped.appendSlice(self.b.allocator, argv) catch @panic("OOM");
+
+        const cmd = self.b.addSystemCommand(wrapped.items);
         if (tpm) |t| cmd.step.dependOn(t);
         cmd.step.dependOn(self.b.getInstallStep());
         cmd.step.dependOn(disk);
@@ -158,7 +174,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         &create_storage_cmd.step,
         opt_tpm_step,
         "run",
-        "Run the hypervisor (SSH forwarded on host port 2222)",
+        "Run in QEMU with serial->zig-out/serial.log & auto SSH (:2222)",
+        false,
         run_step_args.items,
     );
 
@@ -166,12 +183,13 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     defer run_cli_args.deinit(b.allocator);
     try run_cli_args.appendSlice(b.allocator, qemu_args.items);
     if (cfg.qemu_tpm_opt) try appendTpmArgs(b, &run_cli_args);
-    try appendBootArgs(b, &run_cli_args, "diosix.mode=dev diosix.demo=cli");
+    try appendBootArgs(b, &run_cli_args, "diosix.mode=dev");
     qemu.add(
         &create_storage_cmd.step,
         opt_tpm_step,
         "run-cli",
-        "Boot directly into an interactive RISC-V Linux CLI VM",
+        "Boot and attach to an interactive CLI guest over SSH",
+        true,
         run_cli_args.items,
     );
 
@@ -231,7 +249,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         &create_live_cmd.step,
         null,
         "run-live",
-        "Run the hypervisor with the live GPT disk image",
+        "Run the hypervisor live GPT disk image over SSH",
+        false,
         qemu_live_args.items,
     );
 
@@ -249,7 +268,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         &create_storage_cmd.step,
         &setup_tpm_cmd.step,
         "run-tpm",
-        "Run the hypervisor with virtual TPM 2.0 (swtpm)",
+        "Run the hypervisor with virtual TPM 2.0 (swtpm) over SSH",
+        false,
         qemu_tpm_args.items,
     );
 
@@ -272,7 +292,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         &mk_pt_disk.step,
         &create_storage_cmd.step,
         "run-personal",
-        "Run Personal edition with a PCIe VirtIO block passthrough device",
+        "Run Personal edition with PCIe VirtIO block passthrough over SSH",
+        false,
         qemu_personal_args.items,
     );
 }

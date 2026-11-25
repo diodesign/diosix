@@ -199,6 +199,16 @@ pub const SoftTlb = struct {
         return (flags & req_flag) != 0;
     }
 
+    /// Project raw PTE permissions through the current privilege mode, SUM, and
+    /// MXR bits so cached SoftTLB entries never bypass PTE.U checks in S-mode.
+    pub fn effectiveEntryFlags(self: *const SoftTlb, raw_flags: u8) u8 {
+        var eff: u8 = raw_flags & (PTE.V | PTE.U);
+        if (self.checkPrivilegeFlags(raw_flags, false, false)) eff |= PTE.R;
+        if (self.checkPrivilegeFlags(raw_flags, true, false)) eff |= PTE.W;
+        if (self.checkPrivilegeFlags(raw_flags, false, true)) eff |= PTE.X;
+        return eff;
+    }
+
     /// Fast-path address translation using direct-mapped cache and contiguous
     /// superpage regions.
     pub fn translateFast(
@@ -241,7 +251,7 @@ pub const SoftTlb = struct {
                 entry.* = .{
                     .guest_vaddr_page = page,
                     .host_paddr_page = paddr & ~@as(usize, PAGE_OFFSET_MASK),
-                    .flags = region.flags,
+                    .flags = self.effectiveEntryFlags(region.flags),
                     .epoch = self.epoch,
                 };
                 return paddr;
@@ -253,13 +263,6 @@ pub const SoftTlb = struct {
     pub const fallbackIdentity = walk.fallbackIdentity;
     pub const getDirectMappingRegion = walk.getDirectMappingRegion;
     pub const translateFull = walk.translateFull;
-
-    /// Query the dynamic direct-mapped host physical delta for a virtual
-    /// address.
-    pub fn getDirectMappingDelta(self: *SoftTlb, vaddr: u32) ?i64 {
-        if (self.getDirectMappingRegion(vaddr)) |r| return r.delta;
-        return null;
-    }
 
     pub const readU8 = ops.readU8;
     pub const readU16 = ops.readU16;
@@ -309,5 +312,25 @@ test "SoftTlb Sv32 validation rejects illegal PTEs and misaligned superpages" {
     root_pt[2] = 0x20000000 | PTE.V | PTE.R | PTE.W;
     try testing.expect(
         tlb.translateFull(0x00800000, false, false, &bus) != null,
+    );
+
+    // 4. effectiveEntryFlags enforces PTE.U vs SUM/U-mode across R/W/X.
+    const user_rwx: u8 = PTE.V | PTE.R | PTE.W | PTE.X | PTE.U;
+    tlb.privilege_mode = riscv.PRIV_SUPERVISOR;
+    tlb.mstatus = 0;
+    try testing.expectEqual(
+        @as(u8, PTE.V | PTE.U),
+        tlb.effectiveEntryFlags(user_rwx),
+    );
+    tlb.mstatus = @truncate(riscv.MSTATUS.SUM);
+    try testing.expectEqual(
+        @as(u8, PTE.V | PTE.R | PTE.W | PTE.U),
+        tlb.effectiveEntryFlags(user_rwx),
+    );
+    tlb.privilege_mode = riscv.PRIV_USER;
+    tlb.mstatus = 0;
+    try testing.expectEqual(
+        @as(u8, PTE.V),
+        tlb.effectiveEntryFlags(PTE.VRWX),
     );
 }

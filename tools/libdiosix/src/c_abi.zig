@@ -17,8 +17,13 @@ pub const ERR_HYPERCALL: c_int = -7;
 
 const MAX_CONTEXTS: usize = 64;
 
+const CTX_FREE: u8 = 0;
+const CTX_INIT: u8 = 1;
+const CTX_READY: u8 = 2;
+const CTX_CLOSING: u8 = 3;
+
 const CtxSlot = struct {
-    in_use: std.atomic.Value(bool) = .init(false),
+    state: std.atomic.Value(u8) = .init(CTX_FREE),
     client: lib.DiosixClient = undefined,
 };
 
@@ -26,19 +31,14 @@ var ctx_pool: [MAX_CONTEXTS]CtxSlot = @splat(.{});
 
 fn allocSlot() ?*CtxSlot {
     for (&ctx_pool) |*slot| {
-        if (slot.in_use.cmpxchgStrong(
-            false,
-            true,
+        if (slot.state.cmpxchgStrong(
+            CTX_FREE,
+            CTX_INIT,
             .acq_rel,
             .acquire,
         ) == null) return slot;
     }
     return null;
-}
-
-fn freeSlot(slot: *CtxSlot) void {
-    slot.client.deinit();
-    slot.in_use.store(false, .release);
 }
 
 pub fn getClient(ctx_raw: ?*anyopaque) ?*lib.DiosixClient {
@@ -49,19 +49,21 @@ pub fn getClient(ctx_raw: ?*anyopaque) ?*lib.DiosixClient {
     if (addr < base or addr >= end) return null;
     if ((addr - base) % @sizeOf(CtxSlot) != 0) return null;
     const slot: *CtxSlot = @ptrCast(@alignCast(raw));
-    if (!slot.in_use.load(.acquire)) return null;
+    if (slot.state.load(.acquire) != CTX_READY) return null;
     return &slot.client;
 }
 
-fn sliceMut(raw: ?*anyopaque, len: usize) ?[]u8 {
+pub fn sliceMut(raw: ?*anyopaque, len: usize) ?[]u8 {
     if (len == 0) return &.{};
     const p: [*]u8 = @ptrCast(raw orelse return null);
+    _ = std.math.add(usize, @intFromPtr(p), len) catch return null;
     return p[0..len];
 }
 
-fn sliceConst(raw: ?*const anyopaque, len: usize) ?[]const u8 {
+pub fn sliceConst(raw: ?*const anyopaque, len: usize) ?[]const u8 {
     if (len == 0) return &.{};
     const p: [*]const u8 = @ptrCast(raw orelse return null);
+    _ = std.math.add(usize, @intFromPtr(p), len) catch return null;
     return p[0..len];
 }
 
@@ -71,6 +73,7 @@ pub fn mapErr(err: anyerror) c_int {
         error.PermissionDenied => ERR_DENIED,
         error.NotSupported => ERR_NOT_SUPPORTED,
         error.WouldBlock => ERR_WOULD_BLOCK,
+        error.InvalidArg => ERR_INVALID_ARG,
         error.OutOfMemory => ERR_NO_MEMORY,
         else => ERR_HYPERCALL,
     };
@@ -107,6 +110,7 @@ pub export fn diosix_open_status(
         return ERR_NO_MEMORY;
     };
     slot.client = client;
+    slot.state.store(CTX_READY, .release);
     out.* = @ptrCast(slot);
     return OK;
 }
@@ -123,8 +127,20 @@ pub export fn diosix_open() callconv(.c) ?*anyopaque {
 
 pub export fn diosix_close(ctx_raw: ?*anyopaque) callconv(.c) void {
     const raw = ctx_raw orelse return;
-    _ = getClient(raw) orelse return;
-    freeSlot(@ptrCast(@alignCast(raw)));
+    const addr = @intFromPtr(raw);
+    const base = @intFromPtr(&ctx_pool[0]);
+    const end = base + @sizeOf(@TypeOf(ctx_pool));
+    if (addr < base or addr >= end) return;
+    if ((addr - base) % @sizeOf(CtxSlot) != 0) return;
+    const slot: *CtxSlot = @ptrCast(@alignCast(raw));
+    if (slot.state.cmpxchgStrong(
+        CTX_READY,
+        CTX_CLOSING,
+        .acq_rel,
+        .acquire,
+    ) != null) return;
+    slot.client.deinit();
+    slot.state.store(CTX_FREE, .release);
 }
 
 pub export fn diosix_fd(ctx_raw: ?*const anyopaque) callconv(.c) c_int {
@@ -150,7 +166,8 @@ pub export fn diosix_get_guest_info(
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
     const out = out_info orelse return ERR_INVALID_ARG;
-    out.* = c.getInfo(@intCast(target_cid)) catch |err| return mapErr(err);
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
+    out.* = c.getInfo(cid) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -174,7 +191,8 @@ pub export fn diosix_wait_event(
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
     const out = out_event orelse return ERR_INVALID_ARG;
-    out.* = c.waitEvent(@intCast(target_cid), flags) catch |err|
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
+    out.* = c.waitEvent(cid, flags) catch |err|
         return mapErr(err);
     return OK;
 }
@@ -187,19 +205,31 @@ pub export fn diosix_run_guest(
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
     const a = args_opt orelse return ERR_INVALID_ARG;
     if (a.elf_ptr == 0 or a.elf_size == 0) return ERR_INVALID_ARG;
-    const elf_ptr: [*]const u8 = @ptrFromInt(@as(usize, @intCast(a.elf_ptr)));
-    const dtb_slice: []const u8 = if (a.dtb_ptr != 0 and a.dtb_size > 0)
-        @as([*]const u8, @ptrFromInt(@as(usize, @intCast(a.dtb_ptr))))[0..@intCast(
-            a.dtb_size,
-        )]
-    else
-        &.{};
+    if (a.dtb_size > 0 and a.dtb_ptr == 0) return ERR_INVALID_ARG;
+    const cid_in = std.math.cast(usize, a.child_id) orelse
+        return ERR_INVALID_ARG;
+    const arch_in = std.math.cast(usize, a.target_arch) orelse
+        return ERR_INVALID_ARG;
+    const elf_addr = std.math.cast(usize, a.elf_ptr) orelse
+        return ERR_INVALID_ARG;
+    const elf_len = std.math.cast(usize, a.elf_size) orelse
+        return ERR_INVALID_ARG;
+    const elf_slice = sliceConst(@ptrFromInt(elf_addr), elf_len) orelse
+        return ERR_INVALID_ARG;
+    const dtb_slice: []const u8 = if (a.dtb_size > 0) blk: {
+        const d_addr = std.math.cast(usize, a.dtb_ptr) orelse
+            return ERR_INVALID_ARG;
+        const d_len = std.math.cast(usize, a.dtb_size) orelse
+            return ERR_INVALID_ARG;
+        break :blk sliceConst(@ptrFromInt(d_addr), d_len) orelse
+            return ERR_INVALID_ARG;
+    } else &.{};
     const cid = c.run(
-        @intCast(a.child_id),
-        elf_ptr[0..@intCast(a.elf_size)],
+        cid_in,
+        elf_slice,
         dtb_slice,
-        @intCast(a.target_arch),
-        @intCast(a.flags),
+        arch_in,
+        a.flags,
     ) catch |err| return mapErr(err);
     if (out_cid) |out| out.* = @intCast(cid);
     return OK;
@@ -213,11 +243,9 @@ pub export fn diosix_start_guest(
     out_val: ?*u64,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const v = c.startGuest(
-        @intCast(target_cid),
-        @intCast(entry_point),
-        @intCast(dtb_ptr),
-    ) catch |err| return mapErr(err);
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
+    const v = c.startGuest(cid, entry_point, dtb_ptr) catch |err|
+        return mapErr(err);
     if (out_val) |out| out.* = @intCast(v);
     return OK;
 }
@@ -228,8 +256,9 @@ pub export fn diosix_terminate(
     exit_code: u64,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    c.terminate(@intCast(target_cid), @intCast(exit_code)) catch |err|
-        return mapErr(err);
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
+    const code = std.math.cast(usize, exit_code) orelse return ERR_INVALID_ARG;
+    c.terminate(cid, code) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -239,14 +268,16 @@ pub export fn diosix_set_quota(
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
     const a = args_opt orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, a.target_cid) orelse
+        return ERR_INVALID_ARG;
     c.setQuotaWithPcpu(
-        @intCast(a.target_cid),
-        @intCast(a.max_ram_pages),
-        @intCast(a.max_vcpus),
+        cid,
+        a.max_ram_pages,
+        a.max_vcpus,
         a.max_child_depth,
         a.max_descendants,
-        @intCast(a.pcpu_quota_pct),
-        @intCast(a.logical_ram_pages),
+        a.pcpu_quota_pct,
+        a.logical_ram_pages,
     ) catch |err| return mapErr(err);
     return OK;
 }
@@ -259,9 +290,9 @@ pub export fn diosix_get_manifest(
     out_len: ?*usize,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     const buf = sliceMut(buf_raw, max_len) orelse return ERR_INVALID_ARG;
-    const n = c.getManifest(@intCast(target_cid), buf) catch |err|
-        return mapErr(err);
+    const n = c.getManifest(cid, buf) catch |err| return mapErr(err);
     if (out_len) |out| out.* = n;
     return OK;
 }
@@ -273,8 +304,9 @@ pub export fn diosix_set_manifest(
     len: usize,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     const data = sliceConst(buf_raw, len) orelse return ERR_INVALID_ARG;
-    c.setManifest(@intCast(target_cid), data) catch |err| return mapErr(err);
+    c.setManifest(cid, data) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -286,9 +318,9 @@ pub export fn diosix_console_read(
     out_len: ?*usize,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     const buf = sliceMut(buf_raw, max_len) orelse return ERR_INVALID_ARG;
-    const n = c.consoleRead(@intCast(target_cid), buf) catch |err|
-        return mapErr(err);
+    const n = c.consoleRead(cid, buf) catch |err| return mapErr(err);
     if (out_len) |out| out.* = n;
     return OK;
 }
@@ -301,9 +333,9 @@ pub export fn diosix_console_write(
     out_len: ?*usize,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     const data = sliceConst(buf_raw, len) orelse return ERR_INVALID_ARG;
-    const n = c.consoleWrite(@intCast(target_cid), data) catch |err|
-        return mapErr(err);
+    const n = c.consoleWrite(cid, data) catch |err| return mapErr(err);
     if (out_len) |out| out.* = n;
     return OK;
 }
@@ -315,8 +347,10 @@ pub export fn diosix_set_net_policy(
     upstream_cid: u64,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    c.setNetPolicy(@intCast(target_cid), flags, @intCast(upstream_cid)) catch |err|
-        return mapErr(err);
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
+    const u_cid = std.math.cast(usize, upstream_cid) orelse
+        return ERR_INVALID_ARG;
+    c.setNetPolicy(cid, flags, u_cid) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -331,13 +365,14 @@ pub export fn diosix_map_child_mem(
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
     const out = out_ptr orelse return ERR_INVALID_ARG;
+    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     if (size == 0) return ERR_INVALID_ARG;
     const mapped = c.mapChildMemory(
-        @intCast(target_cid),
-        @intCast(child_gpa),
-        @intCast(parent_gpa),
+        cid,
+        child_gpa,
+        parent_gpa,
         size,
-        @intCast(flags),
+        flags,
     ) catch |err| return mapErr(err);
     out.* = @ptrCast(mapped.ptr);
     return OK;
@@ -350,146 +385,28 @@ pub export fn diosix_unmap_child_mem(
     parent_gpa: u64,
 ) callconv(.c) c_int {
     const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const ptr = ptr_raw orelse return ERR_INVALID_ARG;
     if (size == 0) return ERR_INVALID_ARG;
-    const u8_ptr: [*]u8 = @ptrCast(ptr);
-    c.unmapChildMemory(u8_ptr[0..size], @intCast(parent_gpa)) catch |err|
-        return mapErr(err);
-    return OK;
-}
-
-pub export fn diosix_seal_charter(
-    ctx_raw: ?*anyopaque,
-    args_opt: ?*const lib.CharterArgs,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const a = args_opt orelse return ERR_INVALID_ARG;
-    c.sealCharter(a) catch |err| return mapErr(err);
-    return OK;
-}
-
-pub export fn diosix_get_charter(
-    ctx_raw: ?*anyopaque,
-    out_args: ?*lib.CharterArgs,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const out = out_args orelse return ERR_INVALID_ARG;
-    out.* = c.getCharter() catch |err| return mapErr(err);
-    return OK;
-}
-
-pub export fn diosix_ratify_charter(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    out_mask: ?*u64,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const mask = c.ratifyCharter(@intCast(target_cid)) catch |err|
-        return mapErr(err);
-    if (out_mask) |out| out.* = @intCast(mask);
-    return OK;
-}
-
-pub export fn diosix_reset_steward(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    out_val: ?*u64,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const val = c.resetSteward(@intCast(target_cid)) catch |err|
-        return mapErr(err);
-    if (out_val) |out| out.* = @intCast(val);
-    return OK;
-}
-
-pub export fn diosix_request_root_failover(
-    ctx_raw: ?*anyopaque,
-    standby_cid: u64,
-    out_val: ?*u64,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const val = c.requestRootFailover(@intCast(standby_cid)) catch |err|
-        return mapErr(err);
-    if (out_val) |out| out.* = @intCast(val);
-    return OK;
-}
-
-pub export fn diosix_seal_mission(
-    ctx_raw: ?*anyopaque,
-    in_args: ?*const lib.MissionArgs,
-    out_args: ?*lib.MissionArgs,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const inp = in_args orelse return ERR_INVALID_ARG;
-    const sealed = c.sealMission(inp) catch |err| return mapErr(err);
-    if (out_args) |out| out.* = sealed;
-    return OK;
-}
-
-pub export fn diosix_get_mission(
-    ctx_raw: ?*anyopaque,
-    proposal_hash_or_null: ?[*]const u8,
-    out_args: ?*lib.MissionArgs,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const out = out_args orelse return ERR_INVALID_ARG;
-    var hash_opt: ?[32]u8 = null;
-    if (proposal_hash_or_null) |h| hash_opt = h[0..32].*;
-    out.* = c.getMission(hash_opt) catch |err| return mapErr(err);
-    return OK;
-}
-
-pub export fn diosix_vote_mission(
-    ctx_raw: ?*anyopaque,
-    proposal_hash_raw: ?[*]const u8,
-    decision_raw: u8,
-    out_args: ?*lib.MissionVoteArgs,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const h = proposal_hash_raw orelse return ERR_INVALID_ARG;
-    const dec: lib.MissionVoteDecision = switch (decision_raw) {
-        0 => .none,
-        1 => .approve,
-        2 => .reject,
-        else => return ERR_INVALID_ARG,
-    };
-    const res = c.voteMission(h[0..32].*, dec) catch |err|
-        return mapErr(err);
-    if (out_args) |out| out.* = res;
-    return OK;
-}
-
-pub export fn diosix_whisper_send(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    buf_raw: ?*const anyopaque,
-    len: usize,
-    out_len: ?*usize,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const data = sliceConst(buf_raw, len) orelse return ERR_INVALID_ARG;
-    const n = c.whisperSend(@intCast(target_cid), data) catch |err|
-        return mapErr(err);
-    if (out_len) |out| out.* = n;
-    return OK;
-}
-
-pub export fn diosix_whisper_recv(
-    ctx_raw: ?*anyopaque,
-    buf_raw: ?*anyopaque,
-    max_len: usize,
-    out_len: ?*usize,
-) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    const buf = sliceMut(buf_raw, max_len) orelse return ERR_INVALID_ARG;
-    const n = c.whisperRecv(buf) catch |err| return mapErr(err);
-    if (out_len) |out| out.* = n;
+    const slice = sliceMut(ptr_raw, size) orelse return ERR_INVALID_ARG;
+    c.unmapChildMemory(slice, parent_gpa) catch |err| return mapErr(err);
     return OK;
 }
 
 pub const pt = @import("c_abi_passthrough.zig");
+pub const ct = @import("c_abi/containment.zig");
+pub const gov = @import("c_abi/governance.zig");
 comptime {
     _ = &pt.diosix_map_child_mmio;
     _ = &pt.diosix_query_child_ram;
     _ = &pt.diosix_delegate_child_irq;
+    _ = &ct.diosix_containment;
+    _ = &gov.diosix_seal_charter;
+    _ = &gov.diosix_get_charter;
+    _ = &gov.diosix_ratify_charter;
+    _ = &gov.diosix_reset_steward;
+    _ = &gov.diosix_request_root_failover;
+    _ = &gov.diosix_seal_mission;
+    _ = &gov.diosix_get_mission;
+    _ = &gov.diosix_vote_mission;
+    _ = &gov.diosix_whisper_send;
+    _ = &gov.diosix_whisper_recv;
 }

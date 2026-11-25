@@ -52,10 +52,12 @@ pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
     {
         if (self.translateGpaToHpa(gpa)) |hpa| {
             const page = vaddr >> PAGE_SHIFT;
+            var raw_flags: u8 = PTE.VRWX;
+            if (self.privilege_mode == riscv.PRIV_USER) raw_flags |= PTE.U;
             self.entries[page & TLB_MASK] = .{
                 .guest_vaddr_page = page,
                 .host_paddr_page = hpa & ~@as(usize, PAGE_OFFSET_MASK),
-                .flags = PTE.VRWX,
+                .flags = self.effectiveEntryFlags(raw_flags),
                 .epoch = self.epoch,
             };
             return hpa;
@@ -105,7 +107,7 @@ pub fn getDirectMappingRegion(
             .vaddr_end = region.vaddr_end,
             .hpa_start = region.hpa_start,
             .delta = @as(i64, @intCast(region.hpa_start)) - vstart_sext,
-            .flags = region.flags,
+            .flags = self.effectiveEntryFlags(region.flags),
         };
     }
     return null;
@@ -113,6 +115,11 @@ pub fn getDirectMappingRegion(
 
 /// Translate virtual address to host physical address via direct mapping
 /// or Sv32 page table walk.
+fn isMmioStatic(addr: usize) bool {
+    const a32 = std.math.cast(u32, addr) orelse return false;
+    return bus_mod.Bus.isMmioAddr(a32);
+}
+
 pub fn translateFull(
     self: *SoftTlb,
     vaddr: u32,
@@ -130,7 +137,7 @@ pub fn translateFull(
         const hpa = self.translateGpaToHpa(vaddr) orelse
             (fallbackIdentity(self, vaddr) orelse return null);
 
-        if (!bus_mod.Bus.isMmioAddr(@truncate(hpa))) {
+        if (!isMmioStatic(hpa)) {
             const page = vaddr >> PAGE_SHIFT;
             var flags: u8 = PTE.VRWX;
             if (self.privilege_mode == riscv.PRIV_USER) flags |= PTE.U;
@@ -138,7 +145,7 @@ pub fn translateFull(
             self.entries[page & TLB_MASK] = .{
                 .guest_vaddr_page = page,
                 .host_paddr_page = hpa & ~@as(usize, PAGE_OFFSET_MASK),
-                .flags = flags,
+                .flags = self.effectiveEntryFlags(flags),
                 .epoch = self.epoch,
             };
         }
@@ -208,7 +215,7 @@ pub fn translateFull(
     }
 
     const final_hpa = self.translateGpaToHpa(final_gpa) orelse
-        (if (bus_mod.Bus.isMmioAddr(@truncate(final_gpa)))
+        (if (isMmioStatic(final_gpa))
             final_gpa
         else
             return null);
@@ -238,12 +245,12 @@ pub fn translateFull(
         }
     }
 
-    if (!bus_mod.Bus.isMmioAddr(@truncate(final_hpa))) {
+    if (!isMmioStatic(final_hpa)) {
         const page = vaddr >> PAGE_SHIFT;
         self.entries[page & TLB_MASK] = .{
             .guest_vaddr_page = page,
             .host_paddr_page = final_hpa & ~@as(usize, PAGE_OFFSET_MASK),
-            .flags = pte_flags,
+            .flags = self.effectiveEntryFlags(pte_flags),
             .epoch = self.epoch,
         };
     }

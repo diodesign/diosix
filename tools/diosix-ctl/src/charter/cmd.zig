@@ -26,6 +26,7 @@ const CharterSubcommand = enum {
     help,
     @"--help",
     status,
+    contract,
     deploy,
     seal,
     keygen,
@@ -41,7 +42,14 @@ const CharterSubcommand = enum {
     audit,
 };
 
-const CharterCommonOption = enum { @"--json", @"-j", @"--file", @"-f" };
+const CharterCommonOption = enum {
+    @"--json",
+    @"-j",
+    @"--file",
+    @"-f",
+    @"--bundle",
+    @"-b",
+};
 const CharterRatifyOption = enum { @"--target" };
 const CharterFailoverOption = enum { @"--standby" };
 
@@ -109,6 +117,7 @@ pub fn cmdCharter(
     }
 
     var file_path: []const u8 = sys_cfg.charterConfigPath();
+    var bundle_dir: ?[]const u8 = null;
     var json_mode = false;
     for (args[arg_start..], arg_start..) |arg, idx| {
         const span = std.mem.span(arg);
@@ -117,6 +126,9 @@ pub fn cmdCharter(
                 .@"--json", .@"-j" => json_mode = true,
                 .@"--file", .@"-f" => if (idx + 1 < args.len) {
                     file_path = std.mem.span(args[idx + 1]);
+                },
+                .@"--bundle", .@"-b" => if (idx + 1 < args.len) {
+                    bundle_dir = std.mem.span(args[idx + 1]);
                 },
             }
         }
@@ -137,10 +149,11 @@ pub fn cmdCharter(
             \\
             \\Subcommands:
             \\  status [--file <path>] [--json]      Show Charter & M-mode state
+            \\  contract [--file <path>] [--json]    Audit bilateral contract
             \\  keygen [--priv P] [--pub Q]          Generate Principal keypair
-            \\  sign --file <path> --key <priv>      Sign Charter/Mission TOML
-            \\  verify --file <path> [--against F]   Verify sig & invariants
-            \\  deploy [--file <path>] [--json]      Seal Charter in M-mode
+            \\  sign --file <path>|--bundle <dir>   Sign Charter or Bundle
+            \\  verify --file <path>|--bundle <dir> Verify sig & bundle SHA-256
+            \\  deploy --file <path>|--bundle <dir> Seal Charter or Bundle
             \\  disseminate [--file <path>]          Post proposal down tree
             \\  vote [--file <path>] [--auto]        Cast conserved stake vote
             \\  propose <action> [options] [--json]  Evaluate proposal
@@ -155,7 +168,18 @@ pub fn cmdCharter(
             \\
         , .{exe_name}),
         .status => cmdCharterStatus(client, file_path, json_mode),
-        .deploy, .seal => cmdCharterDeploy(client, file_path, json_mode),
+        .contract => charter.contract.cmdCharterContract(
+            std.heap.page_allocator,
+            client,
+            file_path,
+            json_mode,
+        ),
+        .deploy, .seal => cmdCharterDeploy(
+            client,
+            file_path,
+            bundle_dir,
+            json_mode,
+        ),
         .keygen => sign.cmdCharterKeygen(args, arg_start, json_mode),
         .sign => sign.cmdCharterSign(args, arg_start, file_path, json_mode),
         .verify => sign.cmdCharterVerify(args, arg_start, file_path, json_mode),

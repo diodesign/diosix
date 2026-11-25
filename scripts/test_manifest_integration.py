@@ -19,6 +19,12 @@ import sys
 import time
 import pexpect
 
+from lib.swarm_harness import (  # noqa: E402
+    login_host,
+    pick_free_port,
+    spawn_qemu_ssh,
+)
+
 
 def run_expect(child, prompt, cmd, *patterns, timeout=15):
     child.sendline(cmd)
@@ -44,6 +50,7 @@ def run_integration_test():
         print("❌ Failed to create storage disk image.")
         return 1
 
+    ssh_port = pick_free_port()
     qemu_cmd = [
         "qemu-system-riscv64",
         "-nographic",
@@ -61,7 +68,7 @@ def run_integration_test():
         "-device",
         "virtio-blk-device,drive=hd0",
         "-netdev",
-        "user,id=net0",
+        f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device",
         "virtio-net-device,netdev=net0",
         "-bios",
@@ -70,27 +77,17 @@ def run_integration_test():
         "zig-out/guest-riscv64/bin/vmdiosix",
     ]
 
-    print(f"==> Launching QEMU: {' '.join(qemu_cmd)}")
-    child = pexpect.spawn(
-        qemu_cmd[0], qemu_cmd[1:], timeout=120, encoding="utf-8"
+    print(f"==> Launching QEMU (SSH-first): {' '.join(qemu_cmd)}")
+    child = spawn_qemu_ssh(
+        qemu_cmd, ".zig-cache/serial-integration.log", ssh_port
     )
     child.logfile_read = sys.stdout
-    child.delaybeforesend = 0.15
 
     try:
-        # 1. Boot Verification & Shell Login.
-        print("\n==> [1/19] Waiting for Diosix Hypervisor & Root VM login...")
-        child.expect(r"login:\s*", timeout=120)
-        child.sendline("root")
-        child.expect(r"#[ \t]*", timeout=30)
-        child.sendline(
-            "bind 'set enable-bracketed-paste off' 2>/dev/null || true"
-        )
-        child.expect(r"#[ \t]*", timeout=10)
-        child.sendline("export PS1='diosix-rootvm# '")
-        prompt = r"diosix-rootvm#\s*"
-        child.expect(prompt, timeout=10)
-        print("\n✓ Logged into Root VM shell.")
+        # 1. Boot Verification & SSH Login.
+        print("\n==> [1/19] Waiting for Diosix Hypervisor & Root VM SSH...")
+        prompt = login_host(child, "diosix-rootvm")
+        print("\n✓ Connected to Root VM shell over SSH.")
 
         def run(cmd, *patterns, timeout=15):
             run_expect(child, prompt, cmd, *patterns, timeout=timeout)

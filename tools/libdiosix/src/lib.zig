@@ -8,11 +8,12 @@ const linux = std.os.linux;
 const interface = @import("interface").sbi;
 const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
+const ct = @import("containment.zig");
 
 pub const DEFAULT_DEVICE_PATH: [*:0]const u8 = "/dev/diosix";
 
 // Re-export canonical SBI ABI definitions from hypervisor/interface/sbi.zig.
-pub const EXT_DIOSIX: usize = interface.EXT.DIOSIX;
+pub const MAX_WHISPER_BYTES: usize = 1536;
 
 pub const CID_PARENT: usize = interface.CID_PARENT;
 pub const CID_SELF: usize = interface.CID_SELF;
@@ -25,7 +26,6 @@ pub const MAX_GUEST_VCPUS: u32 = interface.MAX_GUEST_VCPUS;
 pub const QUOTA_ZERO_SENTINEL: u64 = interface.QUOTA_ZERO_SENTINEL;
 
 pub const TargetArch = interface.TargetArch;
-pub const DIOSIX_FUNC = interface.DIOSIX;
 pub const BUILD_COMMIT_LEN = interface.BUILD_COMMIT_LEN;
 pub const HOST_CPU_ISA_LEN = interface.HOST_CPU_ISA_LEN;
 pub const BUILD_DESC_LEN = interface.BUILD_DESC_LEN;
@@ -33,13 +33,10 @@ pub const HypervisorFeature = interface.HypervisorFeature;
 pub const HypervisorInfo = interface.HypervisorInfo;
 pub const EventType = interface.EventType;
 pub const Event = interface.Event;
-pub const DiosixEvent = interface.Event;
 pub const WAIT_EVENT_FLAG_NOHANG = interface.WAIT_EVENT_FLAG_NOHANG;
 pub const WaitEventArgs = interface.WaitEventArgs;
-pub const SbiResult = interface.Result;
 pub const GuestInfo = interface.GuestInfo;
 pub const RunFlags = interface.RunFlags;
-pub const SpawnFlags = interface.RunFlags;
 pub const RunArgs = interface.RunArgs;
 pub const TerminateArgs = interface.TerminateArgs;
 pub const QuotaArgs = interface.QuotaArgs;
@@ -66,18 +63,19 @@ pub const MmioPassFlags = interface.MmioPassFlags;
 pub const MapChildMmioArgs = interface.MapChildMmioArgs;
 pub const IrqPassFlags = interface.IrqPassFlags;
 pub const DelegateChildIrqArgs = interface.DelegateChildIrqArgs;
+pub const ContainmentOp = interface.ContainmentOp;
+pub const ContainmentMode = interface.ContainmentMode;
+pub const ContainmentFlags = interface.ContainmentFlags;
+pub const ContainmentArgs = interface.ContainmentArgs;
 pub const ChildRamRange = pt.ChildRamRange;
 
 // IOCTL command definitions for /dev/diosix.
 pub const IOCTL_BASE: u32 = 0x1000;
 pub const IOCTL_DROP_TRUST: u32 = IOCTL_BASE + 2;
 pub const IOCTL_RUN: u32 = IOCTL_BASE + 3;
-pub const IOCTL_SPAWN: u32 = IOCTL_RUN;
 pub const IOCTL_GET_INFO: u32 = IOCTL_BASE + 4;
 pub const IOCTL_SET_QUOTA: u32 = IOCTL_BASE + 5;
 pub const IOCTL_TERMINATE: u32 = IOCTL_BASE + 6;
-pub const IOCTL_EXIT: u32 = IOCTL_TERMINATE;
-pub const IOCTL_KILL: u32 = IOCTL_TERMINATE;
 pub const IOCTL_YIELD: u32 = IOCTL_BASE + 7;
 pub const IOCTL_WAIT_EVENT: u32 = IOCTL_BASE + 8;
 pub const IOCTL_GET_HV_INFO: u32 = IOCTL_BASE + 11;
@@ -101,10 +99,14 @@ pub const IOCTL_GET_MISSION: u32 = IOCTL_BASE + 31;
 pub const IOCTL_VOTE_MISSION: u32 = IOCTL_BASE + 32;
 pub const IOCTL_MAP_CHILD_MMIO: u32 = IOCTL_BASE + 33;
 pub const IOCTL_DELEGATE_CHILD_IRQ: u32 = IOCTL_BASE + 34;
+pub const IOCTL_GET_CONTAINMENT: u32 = ct.IOCTL_GET_CONTAINMENT;
+pub const IOCTL_SET_CONTAINMENT: u32 = ct.IOCTL_SET_CONTAINMENT;
 
 const EPERM_NEG: isize = -@as(isize, @backingInt(linux.E.PERM));
 const EACCES_NEG: isize = -@as(isize, @backingInt(linux.E.ACCES));
 const EAGAIN_NEG: isize = -@as(isize, @backingInt(linux.E.AGAIN));
+const EINVAL_NEG: isize = -@as(isize, @backingInt(linux.E.INVAL));
+const ENOMEM_NEG: isize = -@as(isize, @backingInt(linux.E.NOMEM));
 const EOPNOTSUPP_NEG: isize = -@as(isize, @backingInt(linux.E.OPNOTSUPP));
 
 pub fn checkIoctlRc(rc: usize) !isize {
@@ -112,12 +114,10 @@ pub fn checkIoctlRc(rc: usize) !isize {
     if (signed_rc == EPERM_NEG or signed_rc == EACCES_NEG) {
         return error.PermissionDenied;
     }
-    if (signed_rc == EAGAIN_NEG) {
-        return error.WouldBlock;
-    }
-    if (signed_rc == EOPNOTSUPP_NEG) {
-        return error.NotSupported;
-    }
+    if (signed_rc == EAGAIN_NEG) return error.WouldBlock;
+    if (signed_rc == EINVAL_NEG) return error.InvalidArg;
+    if (signed_rc == ENOMEM_NEG) return error.OutOfMemory;
+    if (signed_rc == EOPNOTSUPP_NEG) return error.NotSupported;
     if (signed_rc < 0) return error.HypercallFailed;
     return signed_rc;
 }
@@ -199,7 +199,7 @@ pub const DiosixClient = struct {
         elf_data: []const u8,
         dtb_data: []const u8,
         arch: usize,
-        flags: usize,
+        flags: u64,
     ) !usize {
         const fd = try self.getFd();
         var args = RunArgs{
@@ -238,12 +238,12 @@ pub const DiosixClient = struct {
     pub fn setQuotaWithPcpu(
         self: *DiosixClient,
         target_cid: usize,
-        ram_pages: usize,
-        vcpus: usize,
+        ram_pages: u64,
+        vcpus: u64,
         depth: u64,
         descendants: u64,
-        pcpu_quota_pct: usize,
-        logical_ram_pages: usize,
+        pcpu_quota_pct: u64,
+        logical_ram_pages: u64,
     ) !void {
         const fd = try self.getFd();
         var args = QuotaArgs{
@@ -307,10 +307,10 @@ pub const DiosixClient = struct {
     pub fn mapChildMemory(
         self: *DiosixClient,
         target_cid: usize,
-        child_gpa: usize,
-        parent_gpa: usize,
+        child_gpa: u64,
+        parent_gpa: u64,
         size: usize,
-        flags: usize,
+        flags: u64,
     ) ![]u8 {
         const fd = try self.getFd();
         var args = MapChildMemArgs{
@@ -332,8 +332,8 @@ pub const DiosixClient = struct {
             fd,
             @intCast(args.parent_gpa),
         );
-        const mmap_signed: isize = @bitCast(mmap_res);
-        if (mmap_signed < 0) {
+        const mmap_err = linux.errno(mmap_res);
+        if (mmap_err != .SUCCESS) {
             var unmap_args = UnmapChildMemArgs{
                 .parent_gpa = args.parent_gpa,
                 .size = size,
@@ -343,7 +343,10 @@ pub const DiosixClient = struct {
                 IOCTL_UNMAP_CHILD_MEM,
                 @intFromPtr(&unmap_args),
             );
-            return error.OutOfMemory;
+            return if (mmap_err == .INVAL)
+                error.InvalidArg
+            else
+                error.OutOfMemory;
         }
         const ptr: [*]u8 = @ptrFromInt(mmap_res);
         return ptr[0..size];
@@ -352,9 +355,9 @@ pub const DiosixClient = struct {
     pub fn unmapChildMemory(
         self: *DiosixClient,
         mapped_slice: []u8,
-        parent_gpa: usize,
+        parent_gpa: u64,
     ) !void {
-        _ = linux.munmap(mapped_slice.ptr, mapped_slice.len);
+        _ = try checkIoctlRc(linux.munmap(mapped_slice.ptr, mapped_slice.len));
         const fd = try self.getFd();
         var args = UnmapChildMemArgs{
             .parent_gpa = parent_gpa,
@@ -368,8 +371,8 @@ pub const DiosixClient = struct {
     pub fn startGuest(
         self: *DiosixClient,
         target_cid: usize,
-        entry_point: usize,
-        dtb_ptr: usize,
+        entry_point: u64,
+        dtb_ptr: u64,
     ) !usize {
         const fd = try self.getFd();
         var args = StartArgs{
@@ -453,28 +456,20 @@ pub const DiosixClient = struct {
     pub const mapChildMmio = pt.mapChildMmio;
     pub const queryChildRam = pt.queryChildRam;
     pub const delegateChildIrq = pt.delegateChildIrq;
+    pub const queryContainment = ct.queryContainment;
+    pub const setContainmentMode = ct.setContainmentMode;
 };
 
 test "api: DiosixClient error mapping and checkIoctlRc" {
     _ = gov;
     _ = pt;
+    _ = ct;
     std.testing.refAllDecls(@This());
 
-    var missing_client = DiosixClient{ .dev_fd = null, .open_err = -2 };
-    try std.testing.expectError(
-        error.DeviceNotFound,
-        missing_client.dropTrust(),
-    );
-
-    var denied_client = DiosixClient{
-        .dev_fd = null,
-        .open_err = EPERM_NEG,
-    };
-    try std.testing.expectError(
-        error.PermissionDenied,
-        denied_client.dropTrust(),
-    );
-
+    var missing_c = DiosixClient{ .dev_fd = null, .open_err = -2 };
+    try std.testing.expectError(error.DeviceNotFound, missing_c.dropTrust());
+    var denied_c = DiosixClient{ .dev_fd = null, .open_err = EPERM_NEG };
+    try std.testing.expectError(error.PermissionDenied, denied_c.dropTrust());
     try std.testing.expectError(
         error.WouldBlock,
         checkIoctlRc(@bitCast(EAGAIN_NEG)),
@@ -487,11 +482,15 @@ test "api: DiosixClient error mapping and checkIoctlRc" {
         error.PermissionDenied,
         checkIoctlRc(@bitCast(EPERM_NEG)),
     );
-
-    var path_client = DiosixClient.initWithPath("/nonexistent/diosix");
-    defer path_client.deinit();
     try std.testing.expectError(
-        error.DeviceNotFound,
-        path_client.dropTrust(),
+        error.InvalidArg,
+        checkIoctlRc(@bitCast(EINVAL_NEG)),
     );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        checkIoctlRc(@bitCast(ENOMEM_NEG)),
+    );
+    var path_c = DiosixClient.initWithPath("/nonexistent/diosix");
+    defer path_c.deinit();
+    try std.testing.expectError(error.DeviceNotFound, path_c.dropTrust());
 }

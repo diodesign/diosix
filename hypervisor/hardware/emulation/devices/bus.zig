@@ -212,6 +212,14 @@ fn isValidVirtqRings(q: anytype) bool {
     return true;
 }
 
+fn queueLockFor(dev: anytype, sel: u32) ?*std.atomic.Value(bool) {
+    const T = @TypeOf(dev.*);
+    if (@hasField(T, "rx_lock") and sel == 0) return &dev.rx_lock;
+    if (@hasField(T, "tx_lock") and sel == 1) return &dev.tx_lock;
+    if (@hasField(T, "req_lock") and sel == 0) return &dev.req_lock;
+    return null;
+}
+
 /// Shared handler for standard VirtIO MMIO feature and split-virtqueue
 /// configuration registers. Returns true if the register offset was handled.
 pub fn writeVirtioQueueAndFeatureReg(
@@ -232,54 +240,52 @@ pub fn writeVirtioQueueAndFeatureReg(
         },
         VIRTIO_MMIO_REG_DRIVER_FEATURES_SEL => dev.driver_features_sel = val,
         VIRTIO_MMIO_REG_QUEUE_SEL => dev.queue_sel = val,
-        VIRTIO_MMIO_REG_QUEUE_NUM => {
-            if (dev.queue_sel < num_queues) {
-                const q_num: u16 = @min(val, queue_size_max);
-                if (q_num > 0) {
-                    dev.queues[dev.queue_sel].num = q_num;
+        VIRTIO_MMIO_REG_QUEUE_NUM,
+        VIRTIO_MMIO_REG_QUEUE_READY,
+        VIRTIO_MMIO_REG_QUEUE_DESC_LOW,
+        VIRTIO_MMIO_REG_QUEUE_DESC_HIGH,
+        VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW,
+        VIRTIO_MMIO_REG_QUEUE_DRIVER_HIGH,
+        VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW,
+        VIRTIO_MMIO_REG_QUEUE_DEVICE_HIGH,
+        => {
+            const sel = dev.queue_sel;
+            if (sel < num_queues) {
+                const qlock = queueLockFor(dev, sel);
+                if (qlock) |lk| {
+                    while (lk.swap(true, .acquire)) std.atomic.spinLoopHint();
                 }
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_READY => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.ready = (val & 1) != 0 and isValidVirtqRings(q);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DESC_LOW => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.desc_gpa = setLow32(q.desc_gpa, val);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DESC_HIGH => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.desc_gpa = setHigh32(q.desc_gpa, val);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.driver_gpa = setLow32(q.driver_gpa, val);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DRIVER_HIGH => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.driver_gpa = setHigh32(q.driver_gpa, val);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.device_gpa = setLow32(q.device_gpa, val);
-            }
-        },
-        VIRTIO_MMIO_REG_QUEUE_DEVICE_HIGH => {
-            if (dev.queue_sel < num_queues) {
-                const q = &dev.queues[dev.queue_sel];
-                q.device_gpa = setHigh32(q.device_gpa, val);
+                defer if (qlock) |lk| lk.store(false, .release);
+
+                const q = &dev.queues[sel];
+                switch (offset) {
+                    VIRTIO_MMIO_REG_QUEUE_READY => {
+                        q.ready = (val & 1) != 0 and isValidVirtqRings(q);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_NUM => if (!q.ready) {
+                        const q_num: u16 = @min(val, queue_size_max);
+                        if (q_num > 0) q.num = q_num;
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DESC_LOW => if (!q.ready) {
+                        q.desc_gpa = setLow32(q.desc_gpa, val);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DESC_HIGH => if (!q.ready) {
+                        q.desc_gpa = setHigh32(q.desc_gpa, val);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW => if (!q.ready) {
+                        q.driver_gpa = setLow32(q.driver_gpa, val);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DRIVER_HIGH => if (!q.ready) {
+                        q.driver_gpa = setHigh32(q.driver_gpa, val);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW => if (!q.ready) {
+                        q.device_gpa = setLow32(q.device_gpa, val);
+                    },
+                    VIRTIO_MMIO_REG_QUEUE_DEVICE_HIGH => if (!q.ready) {
+                        q.device_gpa = setHigh32(q.device_gpa, val);
+                    },
+                    else => unreachable,
+                }
             }
         },
         VIRTIO_MMIO_REG_SHM_SEL => {},

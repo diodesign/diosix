@@ -231,6 +231,17 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     vc.setRunningCpu(null);
     vc.last_queued_time = riscv.readTime();
     const b_wfi_prev = pcpu.blocked_lock.lock();
+    const vc_st = @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire);
+    const g_st = @atomicLoad(
+        @TypeOf(vc.guest.state),
+        &vc.guest.state,
+        .acquire,
+    );
+    if (vc_st == .stopped or g_st != .valid) {
+        pcpu.blocked_lock.unlock(b_wfi_prev);
+        scheduler.schedule();
+        return;
+    }
     if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
         pcpu.blocked_lock.unlock(b_wfi_prev);
         vc.getNativeMachine().hvip |= riscv.HVIP.VSSIP;

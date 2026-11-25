@@ -46,10 +46,12 @@ pub fn queryChildRam(
     _ = try api.checkIoctlRc(
         linux.ioctl(fd, api.IOCTL_MAP_CHILD_MMIO, @intFromPtr(&args)),
     );
+    const size = std.math.cast(usize, args.size) orelse
+        return error.InvalidArg;
     return .{
         .gpa_base = args.child_gpa,
         .hpa_base = args.host_pa,
-        .size = @intCast(args.size),
+        .size = size,
     };
 }
 

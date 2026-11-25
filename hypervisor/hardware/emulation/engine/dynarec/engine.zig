@@ -96,8 +96,6 @@ pub const Engine = struct {
     }
 
     pub const emitExit = emit_alu.emitExit;
-    pub const emitFastLoad = emit_mem.emitFastLoad;
-    pub const emitFastStore = emit_mem.emitFastStore;
 
     pub fn emitSoftTlbLoad(
         self: *Engine,
@@ -205,10 +203,13 @@ pub const Engine = struct {
         pc_before: u32,
         count: *usize,
     ) ?ExitReason {
-        const ret_pc = @as(
-            u32,
-            @truncate(runBlock(&self.vcpu.regs, @intFromPtr(tb.host_code.ptr))),
+        vcpu_mod.loadVcpuFpToHost(self.vcpu);
+        const raw_ret = runBlock(
+            &self.vcpu.regs,
+            @intFromPtr(tb.host_code.ptr),
         );
+        vcpu_mod.saveHostFpToVcpu(self.vcpu);
+        const ret_pc = @as(u32, @truncate(raw_ret));
         // Conservative count estimate using 16-bit RVC minimum size.
         const insn_approx: usize = @max(
             1,
@@ -441,23 +442,5 @@ test "Dynarec RV32A atomic and inlined SoftTLB fast-path emission" {
     const prev_store = off;
     eng.emitSoftTlbStore(tb, &off, 0x8000_0004, emit_mem.MemOp.SW, 11, 10, 4);
     try std.testing.expect(off > prev_store);
-}
-
-test "Dynarec fast stack load and store emission" {
-    const cache_inst = try std.testing.allocator.create(cache_mod.Cache);
-    defer std.testing.allocator.destroy(cache_inst);
-    var raw_pool: [4096]u8 align(4096) = undefined;
-    cache_inst.initOnPtr(&raw_pool);
-    const tb = try cache_inst.allocateBlock(0x8000_0000, 0, false, 512);
-    var host_offset: usize = 0;
-
-    // Emit lw a0, 8(sp) with direct delta 0.
-    Engine.emitFastLoad(tb, &host_offset, emit_mem.MemOp.LW, 10, 2, 8, 0);
-    try std.testing.expect(host_offset > 0);
-    const s11 = block_mod.HOST_REG_S11;
-    try std.testing.expectEqual(
-        emitter_rv64.sd(s11, block_mod.HOST_REG_T0, block_mod.VCPU_OFF_T0),
-        readInsnAt(tb.host_code, 0),
-    );
     std.testing.refAllDecls(@This());
 }

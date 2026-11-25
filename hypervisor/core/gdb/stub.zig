@@ -15,7 +15,7 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-pub const stub = if (config.enable_gdb)
+pub const stub = if (config.enable_gdb and @import("builtin").mode == .debug)
     @import("rsp.zig")
 else
     struct {

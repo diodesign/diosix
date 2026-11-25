@@ -205,13 +205,20 @@ pub fn countOnline() usize {
     return online_core_count.load(.acquire);
 }
 
-pub fn getTotalFreeHeapBytes() usize {
-    var total: usize = 0;
+pub const HeapStats = struct {
+    inuse_bytes: usize,
+    free_bytes: usize,
+};
+
+/// Returns aggregated in-use and free per-CPU heap bytes across all pCores.
+pub fn getHeapStats() HeapStats {
+    var stats = HeapStats{ .inuse_bytes = 0, .free_bytes = 0 };
     for (&core_table) |*row| {
         if (row.static_ptr) |ctx| {
             const af = ctx.allocator.lock.lock();
             defer ctx.allocator.lock.unlock(af);
-            total += ctx.allocator.free_size;
+            stats.inuse_bytes += ctx.allocator.inuse_size;
+            stats.free_bytes += ctx.allocator.free_size;
         }
     }
     const flags = table_lock.lock();
@@ -222,10 +229,15 @@ pub fn getTotalFreeHeapBytes() usize {
         while (cur) |node| : (cur = node.next) {
             const af = node.context.allocator.lock.lock();
             defer node.context.allocator.lock.unlock(af);
-            total += node.context.allocator.free_size;
+            stats.inuse_bytes += node.context.allocator.inuse_size;
+            stats.free_bytes += node.context.allocator.free_size;
         }
     }
-    return total;
+    return stats;
+}
+
+pub fn getTotalFreeHeapBytes() usize {
+    return getHeapStats().free_bytes;
 }
 
 pub extern fn hw_run_vcore(

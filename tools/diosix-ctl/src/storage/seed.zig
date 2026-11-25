@@ -13,9 +13,14 @@ const linux = std.os.linux;
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
 const disk = @import("disk.zig");
+const confined = @import("seed/confined.zig");
 
 const MAX_PUBKEY_BYTES: usize = 4096;
 const STAGING_PATH_MAX: usize = 256;
+
+const openRootDirFd = confined.openRootDirFd;
+const mkdirRelConfined = confined.mkdirRelConfined;
+const writeFileRelConfined = confined.writeFileRelConfined;
 
 pub const SeedOptions = struct {
     hostname: []const u8 = "diosix-guest",
@@ -23,24 +28,6 @@ pub const SeedOptions = struct {
     gateway: []const u8 = "192.168.10.1",
     pubkey_line: []const u8 = "",
 };
-
-fn mkdirRel(mnt_dir: []const u8, rel: []const u8, mode: u32) void {
-    var buf: [STAGING_PATH_MAX]u8 = undefined;
-    if (disk.joinPathZ(&buf, mnt_dir, rel)) |p| {
-        _ = linux.mkdir(p.ptr, mode);
-    }
-}
-
-fn writeFileRel(
-    mnt_dir: []const u8,
-    rel: []const u8,
-    content: []const u8,
-    mode: usize,
-) void {
-    var buf: [STAGING_PATH_MAX]u8 = undefined;
-    const p = disk.joinPathZ(&buf, mnt_dir, rel) orelse return;
-    common.writeFileWithMode(p, content, mode) catch {};
-}
 
 pub fn formatCloudInitMetaData(
     allocator: std.mem.Allocator,
@@ -162,37 +149,50 @@ pub fn seedMountedRootfs(
     mnt_dir: []const u8,
     opts: SeedOptions,
 ) void {
-    mkdirRel(mnt_dir, "etc", 0o755);
-    mkdirRel(mnt_dir, "etc/network", 0o755);
-    mkdirRel(mnt_dir, "root", 0o700);
-    mkdirRel(mnt_dir, "root/.ssh", 0o700);
-    mkdirRel(mnt_dir, "var", 0o755);
-    mkdirRel(mnt_dir, "var/lib", 0o755);
-    mkdirRel(mnt_dir, "var/lib/cloud", 0o755);
-    mkdirRel(mnt_dir, "var/lib/cloud/seed", 0o755);
-    mkdirRel(mnt_dir, "var/lib/cloud/seed/nocloud", 0o755);
+    const root_fd = openRootDirFd(mnt_dir) orelse return;
+    defer _ = linux.close(root_fd);
+
+    mkdirRelConfined(root_fd, "etc", 0o755);
+    mkdirRelConfined(root_fd, "etc/network", 0o755);
+    mkdirRelConfined(root_fd, "root", 0o700);
+    mkdirRelConfined(root_fd, "root/.ssh", 0o700);
+    mkdirRelConfined(root_fd, "var", 0o755);
+    mkdirRelConfined(root_fd, "var/lib", 0o755);
+    mkdirRelConfined(root_fd, "var/lib/cloud", 0o755);
+    mkdirRelConfined(root_fd, "var/lib/cloud/seed", 0o755);
+    mkdirRelConfined(root_fd, "var/lib/cloud/seed/nocloud", 0o755);
 
     if (allocator.print("{s}\n", .{opts.hostname})) |hn| {
         defer allocator.free(hn);
-        writeFileRel(mnt_dir, "etc/hostname", hn, 0o644);
+        _ = writeFileRelConfined(root_fd, "etc/hostname", hn, 0o644);
     } else |_| {}
 
     if (formatInterfacesFile(allocator, opts)) |ifaces| {
         defer allocator.free(ifaces);
-        writeFileRel(mnt_dir, "etc/network/interfaces", ifaces, 0o644);
+        _ = writeFileRelConfined(
+            root_fd,
+            "etc/network/interfaces",
+            ifaces,
+            0o644,
+        );
     } else |_| {}
 
     if (opts.pubkey_line.len > 0) {
         if (allocator.print("{s}\n", .{opts.pubkey_line})) |ak| {
             defer allocator.free(ak);
-            writeFileRel(mnt_dir, "root/.ssh/authorized_keys", ak, 0o600);
+            _ = writeFileRelConfined(
+                root_fd,
+                "root/.ssh/authorized_keys",
+                ak,
+                0o600,
+            );
         } else |_| {}
     }
 
     if (formatCloudInitMetaData(allocator, opts)) |md| {
         defer allocator.free(md);
-        writeFileRel(
-            mnt_dir,
+        _ = writeFileRelConfined(
+            root_fd,
             "var/lib/cloud/seed/nocloud/meta-data",
             md,
             0o644,
@@ -201,8 +201,8 @@ pub fn seedMountedRootfs(
 
     if (formatCloudInitUserData(allocator, opts)) |ud| {
         defer allocator.free(ud);
-        writeFileRel(
-            mnt_dir,
+        _ = writeFileRelConfined(
+            root_fd,
             "var/lib/cloud/seed/nocloud/user-data",
             ud,
             0o600,
@@ -211,8 +211,8 @@ pub fn seedMountedRootfs(
 
     if (formatCloudInitNetworkConfig(allocator, opts)) |nc| {
         defer allocator.free(nc);
-        writeFileRel(
-            mnt_dir,
+        _ = writeFileRelConfined(
+            root_fd,
             "var/lib/cloud/seed/nocloud/network-config",
             nc,
             0o644,
@@ -240,7 +240,12 @@ pub fn seedDiskImage(
     defer _ = linux.rmdir(mnt_dir.ptr);
 
     const mount_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        sysconfig.MOUNT_BIN, "-o", "loop", disk_path_z, mnt_dir.ptr, null,
+        sysconfig.MOUNT_BIN,
+        "-o",
+        "loop,nosuid,nodev,noexec",
+        disk_path_z,
+        mnt_dir.ptr,
+        null,
     };
     if (common.runSubprocess(mount_argv) != 0) return false;
     defer {
@@ -334,6 +339,7 @@ pub fn cmdDiskSeed(exe_name: []const u8, args: []const [*:0]const u8) void {
 }
 
 test "storage/seed: formats NoCloud cloud-init and network config" {
+    _ = confined;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -360,4 +366,37 @@ test "storage/seed: formats NoCloud cloud-init and network config" {
     const nc = try formatCloudInitNetworkConfig(alloc, opts);
     defer alloc.free(nc);
     try testing.expect(std.mem.indexOf(u8, nc, "192.168.10.5/24") != null);
+
+    // Confined seeding refuses directory and leaf symlinks inside guest root.
+    const root_dir = "/tmp/diosix-seed-sym-test";
+    const out_dir = "/tmp/diosix-seed-outside";
+    const out_target = "/tmp/diosix-seed-outside/pwned";
+    _ = linux.unlink(out_target);
+    _ = linux.unlink("/tmp/diosix-seed-sym-test/etc");
+    _ = linux.unlink("/tmp/diosix-seed-sym-test/leaf-link");
+    _ = linux.rmdir(out_dir);
+    _ = linux.rmdir(root_dir);
+    _ = linux.mkdir(out_dir, 0o700);
+    _ = linux.mkdir(root_dir, 0o700);
+    defer {
+        _ = linux.unlink(out_target);
+        _ = linux.unlink("/tmp/diosix-seed-sym-test/etc");
+        _ = linux.unlink("/tmp/diosix-seed-sym-test/leaf-link");
+        _ = linux.rmdir(out_dir);
+        _ = linux.rmdir(root_dir);
+    }
+    _ = linux.symlink(out_dir, "/tmp/diosix-seed-sym-test/etc");
+    _ = linux.symlink(out_target, "/tmp/diosix-seed-sym-test/leaf-link");
+    seedMountedRootfs(alloc, root_dir, opts);
+    try testing.expectError(
+        error.FileNotFound,
+        common.readBinaryFile(out_target, 64),
+    );
+    const rfd = openRootDirFd(root_dir).?;
+    defer _ = linux.close(rfd);
+    try testing.expect(!writeFileRelConfined(rfd, "leaf-link", "evil", 0o600));
+    try testing.expectError(
+        error.FileNotFound,
+        common.readBinaryFile(out_target, 64),
+    );
 }

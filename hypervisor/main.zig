@@ -15,6 +15,7 @@ const guest = @import("core/guest.zig");
 const vcore = @import("core/vcore.zig");
 const pcore = @import("core/pcore.zig");
 const boot = @import("core/boot.zig");
+const status = @import("core/status.zig");
 const config = @import("config");
 const gdb_stub = @import("core/gdb/stub.zig");
 
@@ -113,20 +114,11 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
 
         // Enable dynamic slab/heap allocation for cores >= 32 and release all.
         pcore.setDynamicHeapReady(allocator);
-        debug.printf(
-            "Physical boot CPU ID {} (hardware hart {}) finished " ++
-                "initialization, releasing other cores\n",
-            .{ cpu_core_id, hw_hartid },
-        );
         @atomicStore(u32, &boot_prep_done, 1, .release);
     }
 
     xint.initCpuFeatures();
 
-    debug.printf(
-        "Physical CPU ID {} (hardware hart ID {}) ready for work\n",
-        .{ cpu_core_id, hw_hartid },
-    );
     while (true) {
         if (pcore.host_stopping.load(.acquire)) {
             if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
@@ -147,6 +139,7 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
 
             const now = riscv.readTime();
+            status.maybeEmit(now);
             var timeslice_target: u64 = now +% riscv.TIMESLICE_TICKS;
             if (vc.timer_scheduled and
                 vc.timer_target > now and
@@ -165,7 +158,7 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
                     }
                 }
             }
-            riscv.setTimer(timeslice_target);
+            riscv.setTimer(status.clampTimer(timeslice_target));
 
             switch (vc.exec_path) {
                 .native => {
@@ -197,11 +190,16 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
                 },
             }
         } else {
-            riscv.setTimer(riscv.TIMER_INFINITY);
+            status.maybeEmit(riscv.readTime());
+            riscv.setTimer(status.clampTimer(riscv.TIMER_INFINITY));
             gdb_stub.stub.pollSerialInput();
             riscv.pause(); // WFI — sleep only when no active vcore.
             if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
-                ptr.* = 0;
+                if (ptr.* != 0) {
+                    if (riscv.hasHExtension()) riscv.hfenceGvma();
+                    pcore.this().gstage_dirty = true;
+                    ptr.* = 0;
+                }
             }
         }
     }
@@ -236,6 +234,7 @@ test {
     _ = @import("core/gdb/rsp.zig");
     _ = debug;
     _ = boot;
+    _ = status;
     _ = dt;
     _ = guest;
     _ = vcore;

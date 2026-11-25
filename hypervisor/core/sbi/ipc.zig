@@ -11,7 +11,12 @@ const guest = @import("../guest.zig");
 const physmem = @import("../physmem.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
+const child_mem = @import("ipc/child_mem.zig");
 const interface = @import("interface").sbi;
+
+pub const overlapsOwnRam = child_mem.overlapsOwnRam;
+pub const handleMapChildMem = child_mem.handleMapChildMem;
+pub const handleUnmapChildMem = child_mem.handleUnmapChildMem;
 
 inline fn reply(
     vc: *vcore.VirtualCore,
@@ -22,9 +27,9 @@ inline fn reply(
     sbi_core.setResult(vc, ctx, err, val);
 }
 
-fn isChildConfidentialLocked(child: *const guest.Guest) bool {
+pub fn isChildConfidentialLocked(child: *const guest.Guest) bool {
     const sealed = charter.isCharterSealed();
-    return (child.is_steward and sealed) or
+    return ((child.is_steward or child.is_standby_root) and sealed) or
         (child.is_confidential and (sealed or child.hasAnyVcoreStarted()));
 }
 
@@ -124,177 +129,6 @@ pub fn handleSetManifest(
     reply(vc, context, sbi_core.SBI_SUCCESS, 0);
 }
 
-pub fn overlapsOwnRam(
-    g: *const guest.Guest,
-    gpa_start: usize,
-    gpa_end: usize,
-) bool {
-    if (g.space.range_size == 0) return false;
-    const own_start = g.space.base_gpa;
-    const raw_end = own_start +| g.space.range_size;
-    const own_end: usize = if (g.space.base_hpa != 0)
-        raw_end
-    else
-        @min(raw_end, sbi_core.DIOSIX_CHILD_MEM_BASE);
-    return gpa_start < own_end and gpa_end > own_start;
-}
-
-pub fn handleMapChildMem(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-    g: *guest.Guest,
-    a0: usize,
-) void {
-    const margs = g.space.readGuestStruct(
-        interface.MapChildMemArgs,
-        a0,
-    ) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    const child = g.getGuestByCid(@intCast(margs.child_id)) orelse {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    if (margs.child_id < guest.CID_FIRST_CHILD or
-        child.parent != g or
-        isChildConfidentialLocked(child))
-    {
-        return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
-    }
-    const sz: usize = @intCast(margs.size);
-    const c_gpa: usize = @intCast(margs.child_gpa);
-    const p_gpa: usize = @intCast(margs.parent_gpa);
-    if (sz == 0 or sz > sbi_core.MAX_FOREIGN_MAP_SIZE_BYTES or
-        (sz % physmem.PageSize) != 0 or
-        (c_gpa % physmem.PageSize) != 0 or
-        (p_gpa % physmem.PageSize) != 0)
-    {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-    const c_end = std.math.add(usize, c_gpa, sz) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    const p_end = std.math.add(usize, p_gpa, sz) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    const child_ram_end = std.math.add(
-        usize,
-        child.space.base_gpa,
-        child.space.range_size,
-    ) catch child.space.base_gpa;
-    if (c_end > sv39x4.MAX_GPA or p_end > sv39x4.MAX_GPA or
-        c_gpa < child.space.base_gpa or c_end > child_ram_end or
-        overlapsOwnRam(g, p_gpa, p_end))
-    {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-    const ap_end = sbi_core.DIOSIX_CHILD_MEM_BASE +
-        sbi_core.DIOSIX_CHILD_MEM_MAX_SIZE;
-    if (p_gpa < sbi_core.DIOSIX_CHILD_MEM_BASE or p_end > ap_end) {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-
-    const parent_rwx = sv39x4.PTEFlags.leaf_rw_user;
-    const child_rwx = sv39x4.PTEFlags.leaf_rwx_user;
-
-    var offset: usize = 0;
-    while (offset < sz) : (offset += physmem.PageSize) {
-        const cur_c = c_gpa + offset;
-        const cur_p = p_gpa + offset;
-        const child_hpa = child.space.translateGPAWritable(cur_c) catch |err|
-            blk: {
-                if (err == error.AccessDenied) {
-                    if (offset > 0) g.space.unmap(p_gpa, offset);
-                    sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
-                    return;
-                }
-                if (!child.checkRamQuota(1)) {
-                    if (offset > 0) g.space.unmap(p_gpa, offset);
-                    sbi_core.setResult(vc, context, sbi_core.SBI_ERR_FAILED, 0);
-                    return;
-                }
-                const new_page = physmem.allocPage() catch {
-                    if (offset > 0) g.space.unmap(p_gpa, offset);
-                    sbi_core.setResult(vc, context, sbi_core.SBI_ERR_FAILED, 0);
-                    return;
-                };
-                const pg_ptr: [*]u8 = @ptrFromInt(new_page);
-                @memset(pg_ptr[0..physmem.PageSize], 0);
-                child.space.map(
-                    cur_c,
-                    new_page,
-                    physmem.PageSize,
-                    child_rwx,
-                ) catch {
-                    physmem.freePage(new_page);
-                    if (offset > 0) g.space.unmap(p_gpa, offset);
-                    sbi_core.setResult(vc, context, sbi_core.SBI_ERR_FAILED, 0);
-                    return;
-                };
-                child.consumeQuota(1, 0);
-                physmem.decrementPageRef(new_page);
-                break :blk new_page;
-            };
-        if (physmem.isHypervisorMemory(child_hpa, physmem.PageSize)) {
-            if (offset > 0) g.space.unmap(p_gpa, offset);
-            sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
-        }
-        g.space.map(cur_p, child_hpa, physmem.PageSize, parent_rwx) catch {
-            if (offset > 0) g.space.unmap(p_gpa, offset);
-            sbi_core.setResult(vc, context, sbi_core.SBI_ERR_FAILED, 0);
-            return;
-        };
-    }
-    riscv.hfenceGvma();
-    sbi_core.setResult(vc, context, sbi_core.SBI_SUCCESS, sz);
-}
-
-pub fn handleUnmapChildMem(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-    g: *guest.Guest,
-    a0: usize,
-) void {
-    const uargs = g.space.readGuestStruct(
-        interface.UnmapChildMemArgs,
-        a0,
-    ) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    const sz: usize = @intCast(uargs.size);
-    const p_gpa: usize = @intCast(uargs.parent_gpa);
-    if (sz == 0 or sz > sbi_core.MAX_FOREIGN_MAP_SIZE_BYTES or
-        (sz % physmem.PageSize) != 0 or
-        (p_gpa % physmem.PageSize) != 0)
-    {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-    const p_end = std.math.add(usize, p_gpa, sz) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    const ap_end = sbi_core.DIOSIX_CHILD_MEM_BASE +
-        sbi_core.DIOSIX_CHILD_MEM_MAX_SIZE;
-    if (p_end > sv39x4.MAX_GPA or overlapsOwnRam(g, p_gpa, p_end) or
-        p_gpa < sbi_core.DIOSIX_CHILD_MEM_BASE or p_end > ap_end)
-    {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-    g.space.unmap(p_gpa, sz);
-    riscv.hfenceGvma();
-    sbi_core.setResult(vc, context, sbi_core.SBI_SUCCESS, 0);
-}
-
 pub fn handleSetNetPolicy(
     vc: *vcore.VirtualCore,
     context: *riscv.ThreadContext,
@@ -309,7 +143,7 @@ pub fn handleSetNetPolicy(
     const child = g.getGuestByCid(target_cid) orelse {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     };
-    if (child.parent != g) {
+    if (child.parent != g or isChildConfidentialLocked(child)) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const norm_upstream: usize = if (upstream_cid == guest.CID_SELF)
@@ -337,7 +171,8 @@ pub fn handleNetSend(
     if (g.isNetIsolated()) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
-    if (a1 == 0 or a1 > guest.MAX_PACKET_LEN) {
+    const min_eth = guest.manifest_mod.net_mod.ETH_HEADER_LEN;
+    if (a1 < min_eth or a1 > guest.MAX_PACKET_LEN) {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
     _ = std.math.add(usize, a0, a1) catch {
@@ -358,6 +193,7 @@ pub fn handleNetSend(
 }
 
 test "SBI IPC manifest and network handlers" {
+    _ = child_mem;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -421,6 +257,11 @@ test "SBI IPC manifest and network handlers" {
     eth_pkt[13] = 0x00;
     try c_app.space.copyToGuest(0x80000000, &eth_pkt);
     var vc_app = vcore.VirtualCore.init(0, c_app, 0x80000000, 0, .normal);
+
+    // Runt Ethernet frames shorter than 14 bytes are rejected before routing.
+    const inv_param: usize = @bitCast(sbi_core.SBI_ERR_INVALID_PARAM);
+    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 13, c_router.local_cid);
+    try testing.expectEqual(inv_param, ctx[@backingInt(arch.Register.a0)]);
 
     // Direct sibling-to-sibling frame injection is denied by default.
     handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, c_peer.local_cid);

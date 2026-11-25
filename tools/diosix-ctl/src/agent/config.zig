@@ -46,6 +46,9 @@ pub const DEFAULT_PARENT_INFER_URL =
     "http://diosix-parent:8081/v1/infer";
 pub const DEFAULT_LOCAL_LLM_URL =
     "http://10.0.2.2:11434/v1/chat/completions";
+pub const DEFAULT_ALLOWED_EXEC_BINS =
+    "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,/sbin/ip," ++
+    "/usr/sbin/iptables,/sbin/apk,/usr/bin/wget";
 
 pub const TierSpec = struct {
     model_buf: [128]u8 = @splat(0),
@@ -90,6 +93,10 @@ pub const AgentConfig = struct {
         initTierSpec("anthropic/claude-3.5-sonnet", 3000, 15000),
         initTierSpec("openai/o3", 10000, 40000),
     },
+    allowed_exec_bins_buf: [512]u8 = @splat(0),
+    allowed_exec_bins_len: usize = 0,
+    steward_models_buf: [512]u8 = @splat(0),
+    steward_models_len: usize = 0,
     has_openrouter_key: bool = false,
     has_opencode_key: bool = false,
 
@@ -107,14 +114,30 @@ pub const AgentConfig = struct {
         return self.tiers[@backingInt(self.default_thinking)].model();
     }
 
+    pub fn tierModel(self: *const AgentConfig, lvl: ThinkingLevel) []const u8 {
+        if (self.model_len > 0) return self.model_buf[0..self.model_len];
+        return self.tiers[@backingInt(lvl)].model();
+    }
+
     pub fn tierSpec(self: *const AgentConfig, lvl: ThinkingLevel) TierSpec {
         var spec = self.tiers[@backingInt(lvl)];
         if (self.model_len > 0) {
-            common.setFixedBuf(
-                &spec.model_buf,
-                &spec.model_len,
-                self.model_buf[0..self.model_len],
+            const override = self.model_buf[0..self.model_len];
+            var matched: ?TierSpec = null;
+            for (self.tiers) |t| {
+                if (std.mem.eql(u8, t.model(), override)) {
+                    matched = t;
+                    break;
+                }
+            }
+            const rate_ref = matched orelse
+                self.tiers[@backingInt(ThinkingLevel.high)];
+            spec.in_micros_1k = @max(spec.in_micros_1k, rate_ref.in_micros_1k);
+            spec.out_micros_1k = @max(
+                spec.out_micros_1k,
+                rate_ref.out_micros_1k,
             );
+            common.setFixedBuf(&spec.model_buf, &spec.model_len, override);
         }
         return spec;
     }
@@ -144,14 +167,30 @@ pub const AgentConfig = struct {
     pub fn apiKey(self: *const AgentConfig) []const u8 {
         return self.api_key_buf[0..self.api_key_len];
     }
+
+    pub fn allowedExecBins(self: *const AgentConfig) []const u8 {
+        if (self.allowed_exec_bins_len > 0) {
+            return self.allowed_exec_bins_buf[0..self.allowed_exec_bins_len];
+        }
+        return DEFAULT_ALLOWED_EXEC_BINS;
+    }
+
+    pub fn isExecBinAllowed(self: *const AgentConfig, prog: []const u8) bool {
+        var it = std.mem.splitScalar(u8, self.allowedExecBins(), ',');
+        while (it.next()) |raw| {
+            const item = common.trimWhitespace(raw);
+            if (item.len > 0 and std.mem.eql(u8, item, prog)) return true;
+        }
+        return false;
+    }
+
+    pub fn stewardModels(self: *const AgentConfig) []const u8 {
+        return self.steward_models_buf[0..self.steward_models_len];
+    }
 };
 
 pub fn parseThinkingLevel(str: []const u8) ?ThinkingLevel {
     return std.meta.stringToEnum(ThinkingLevel, common.trimWhitespace(str));
-}
-
-pub fn applyEnvironBuffer(cfg: *AgentConfig, env_bytes: []const u8) void {
-    applyEnvironBufferWithPolicy(cfg, env_bytes, true);
 }
 
 pub fn resolveProvider(cfg: *AgentConfig, has_parent: bool) void {
@@ -247,4 +286,11 @@ test "agent/config: parses tiers, secret files, and cost math" {
     resolveProvider(&cfg2, false);
     try t.expectEqual(AgentProvider.openrouter, cfg2.resolved_provider);
     try t.expectEqualStrings("sk", cfg2.apiKey());
+
+    common.setFixedBuf(&cfg.model_buf, &cfg.model_len, "openai/o3");
+    const ov = cfg.tierSpec(.minimal);
+    try t.expectEqual(@as(u64, 10000), ov.in_micros_1k);
+    common.setFixedBuf(&cfg.model_buf, &cfg.model_len, "custom/unknown");
+    const cu = cfg.tierSpec(.low);
+    try t.expectEqual(@as(u64, 10000), cu.in_micros_1k);
 }

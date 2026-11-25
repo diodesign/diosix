@@ -33,6 +33,7 @@
         .files = .{
             "hypervisor/main.zig",
             "hypervisor/core/metadata.zig",
+            "hypervisor/core/status.zig",
             "boot/banner.txt",
             "boot/hypervisor.conf",
         },
@@ -90,6 +91,7 @@
             "hypervisor/hardware/native/cpu/riscv64/xint.zig",
             "hypervisor/hardware/native/cpu/riscv64/xint/csr.zig",
             "hypervisor/hardware/native/cpu/riscv64/xint/exception.zig",
+            "hypervisor/hardware/native/cpu/riscv64/xint/fp.zig",
             "hypervisor/hardware/native/cpu/riscv64/xint/interrupt.zig",
             "hypervisor/hardware/native/cpu/riscv64/xint/state.zig",
             "hypervisor/hardware/native/cpu/riscv64/mock.zig",
@@ -120,6 +122,7 @@
             "hypervisor/core/physmem.zig",
             "hypervisor/core/physmem/discovery.zig",
             "hypervisor/core/vm.zig",
+            "hypervisor/core/vm/mapping.zig",
             "hypervisor/core/vm/transfer.zig",
             "hypervisor/hardware/native/cpu/riscv64/sv39x4.zig",
             "hypervisor/hardware/native/cpu/riscv64/pmp.zig",
@@ -224,6 +227,7 @@
         .status = .active,
         .files = .{
             "hypervisor/core/guest.zig",
+            "hypervisor/core/guest/containment.zig",
             "hypervisor/core/guest/dtb.zig",
             "hypervisor/core/guest/lineage.zig",
             "hypervisor/core/guest/manifest.zig",
@@ -260,7 +264,9 @@
             "hypervisor/core/sbi/info.zig",
             "hypervisor/core/sbi/console.zig",
             "hypervisor/core/sbi/ipc.zig",
+            "hypervisor/core/sbi/ipc/child_mem.zig",
             "hypervisor/core/sbi/charter.zig",
+            "hypervisor/core/sbi/containment.zig",
             "hypervisor/core/sbi/mission.zig",
             "hypervisor/core/sbi/mission/tally.zig",
             "hypervisor/core/sbi/steward.zig",
@@ -277,8 +283,10 @@
         .docs = .{
             "docs/interface.md#standard-sbi-extensions",
             "docs/interface.md#diosix-custom-sbi-extension",
+            "docs/interface.md#subtree-containment",
             "docs/architecture.md#charter-guard-and-standby-root-failover",
             "docs/architecture.md#unified-m-mode-console-rings",
+            "docs/architecture.md#academic-foundations",
         },
     },
     .{
@@ -314,6 +322,7 @@
         .files = .{
             "hypervisor/interface/lib.zig",
             "hypervisor/interface/sbi.zig",
+            "hypervisor/interface/sbi/containment.zig",
             "hypervisor/interface/sbi/governance.zig",
             "hypervisor/interface/sbi/passthrough.zig",
             "hypervisor/interface/elf.zig",

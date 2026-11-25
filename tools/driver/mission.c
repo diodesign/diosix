@@ -27,9 +27,6 @@ static long handle_seal_or_get_mission(unsigned int cmd, unsigned long arg)
         DIOSIX_CHARTER_OP_SEAL : DIOSIX_CHARTER_OP_QUERY;
     struct sbiret ret;
 
-    if (cmd == IOCTL_SEAL_MISSION && !capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
     kargs = kzalloc(sizeof(*kargs), GFP_KERNEL);
     if (!kargs)
         return -ENOMEM;
@@ -74,9 +71,6 @@ static long handle_vote_mission(unsigned long arg)
     phys_addr_t kargs_pa;
     struct sbiret ret;
 
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
     kargs = kzalloc(sizeof(*kargs), GFP_KERNEL);
     if (!kargs)
         return -ENOMEM;
@@ -112,6 +106,48 @@ static long handle_vote_mission(unsigned long arg)
 
     memzero_explicit(kargs, sizeof(*kargs));
     kfree(kargs);
+    return 0;
+}
+
+static long handle_containment(unsigned int cmd, unsigned long arg)
+{
+    struct containment_args *kargs;
+    phys_addr_t kargs_pa;
+    unsigned long op = (cmd == IOCTL_GET_CONTAINMENT) ?
+        DIOSIX_CONTAINMENT_OP_QUERY : DIOSIX_CONTAINMENT_OP_SET_MODE;
+    struct sbiret ret;
+
+    kargs = kzalloc(sizeof(*kargs), GFP_KERNEL);
+    if (!kargs)
+        return -ENOMEM;
+
+    if (copy_from_user(kargs, (void __user *)arg, sizeof(*kargs))) {
+        kfree(kargs);
+        return -EFAULT;
+    }
+
+    kargs_pa = virt_to_phys(kargs);
+    ret = sbi_ecall(
+        EXT_DIOSIX,
+        DIOSIX_FUNC_CONTAINMENT,
+        (unsigned long)kargs_pa,
+        op,
+        0,
+        0,
+        0,
+        0
+    );
+    if (ret.error) {
+        kfree(kargs);
+        return diosix_sbi_to_errno(ret.error);
+    }
+
+    if (copy_to_user((void __user *)arg, kargs, sizeof(*kargs))) {
+        kfree(kargs);
+        return -EFAULT;
+    }
+
+    kfree(kargs);
     return ret.value;
 }
 
@@ -124,6 +160,10 @@ long diosix_ioctl_mission(unsigned int cmd, unsigned long arg)
 
     case IOCTL_VOTE_MISSION:
         return handle_vote_mission(arg);
+
+    case IOCTL_GET_CONTAINMENT:
+    case IOCTL_SET_CONTAINMENT:
+        return handle_containment(cmd, arg);
 
     default:
         return -ENOTTY;

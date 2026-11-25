@@ -11,9 +11,6 @@ const SHA256_HEX_LEN = catalog.SHA256_HEX_LEN;
 const CatalogEntry = catalog.CatalogEntry;
 const OFFICIAL_CATALOG = catalog.OFFICIAL_CATALOG;
 const TEST_PARSED_CAP: usize = 4;
-const TEST_TABLE_BUF_LEN: usize = 4096;
-const TEST_JSON_BUF_LEN: usize = 8192;
-const findEntry = catalog.findEntry;
 const findEntryInSlice = catalog.findEntryInSlice;
 const isValidImageName = catalog.isValidImageName;
 const isValidUrl = catalog.isValidUrl;
@@ -22,32 +19,34 @@ const verifySha256Hex = catalog.verifySha256Hex;
 const hasPinnedSha256 = catalog.hasPinnedSha256;
 const parseCatalogToml = catalog.parseCatalogToml;
 const inferImageMetadata = catalog.inferImageMetadata;
-const formatCatalogTable = catalog.formatCatalogTable;
-const formatCatalogJson = catalog.formatCatalogJson;
+const writeCatalogTable = catalog.writeCatalogTable;
+const writeCatalogJson = catalog.writeCatalogJson;
 
-test "findEntry resolves Steward and S/U-mode Guest OS catalog entries" {
-    const steward = findEntry("steward").?;
+test "findEntryInSlice resolves Steward and S/U-mode Guest OS entries" {
+    const steward = findEntryInSlice(&OFFICIAL_CATALOG, "steward").?;
     try testing.expectEqualStrings("steward", steward.tier);
     try testing.expectEqualStrings("elf", steward.format);
     try testing.expectEqualStrings("steward.elf", steward.filename);
 
-    const cli_vm = findEntry("cli").?;
+    const cli_vm = findEntryInSlice(&OFFICIAL_CATALOG, "cli").?;
     try testing.expectEqualStrings("linux-cli", cli_vm.id);
     try testing.expectEqualStrings("linux-cli.elf", cli_vm.filename);
 
-    const desktop_vm = findEntry("desktop").?;
+    const desktop_vm = findEntryInSlice(&OFFICIAL_CATALOG, "desktop").?;
     try testing.expectEqualStrings("linux-desktop", desktop_vm.id);
     try testing.expectEqualStrings("linux-desktop.elf", desktop_vm.filename);
 
-    const debian = findEntry("debian").?;
+    const debian = findEntryInSlice(&OFFICIAL_CATALOG, "debian").?;
     try testing.expectEqualStrings("debian-riscv64", debian.id);
     try testing.expectEqualStrings("leaf", debian.tier);
     try testing.expectEqualStrings("iso9660", debian.format);
 
-    const freebsd = findEntry("freebsd-riscv64").?;
+    const freebsd = findEntryInSlice(&OFFICIAL_CATALOG, "freebsd-riscv64").?;
     try testing.expectEqualStrings("freebsd", freebsd.os_family);
 
-    try testing.expect(findEntry("nonexistent-os") == null);
+    try testing.expect(
+        findEntryInSlice(&OFFICIAL_CATALOG, "nonexistent-os") == null,
+    );
 }
 
 test "isValidImageName and isValidUrl security sanitization" {
@@ -131,17 +130,21 @@ test "parseCatalogToml and inferImageMetadata align image types" {
     try testing.expectEqualStrings("elf", meta2.format);
 }
 
-test "formatCatalogTable and formatCatalogJson follow sentence-case style" {
-    var table_buf: [TEST_TABLE_BUF_LEN]u8 = undefined;
-    const tbl = formatCatalogTable(&table_buf);
+test "writeCatalogTable and writeCatalogJson follow sentence-case style" {
+    var table_aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer table_aw.deinit();
+    try writeCatalogTable(&table_aw.writer, &OFFICIAL_CATALOG);
+    const tbl = table_aw.written();
     try testing.expect(std.mem.indexOf(u8, tbl, "OS family") != null);
     try testing.expect(std.mem.indexOf(u8, tbl, "Default spec") != null);
     try testing.expect(std.mem.indexOf(u8, tbl, "steward") != null);
     try testing.expect(std.mem.indexOf(u8, tbl, "debian-riscv64") != null);
     try testing.expect(std.mem.indexOf(u8, tbl, "freebsd-riscv64") != null);
 
-    var json_buf: [TEST_JSON_BUF_LEN]u8 = undefined;
-    const js = formatCatalogJson(&json_buf);
+    var json_aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json_aw.deinit();
+    try writeCatalogJson(&json_aw.writer, &OFFICIAL_CATALOG);
+    const js = json_aw.written();
     try testing.expect(std.mem.startsWith(u8, js, "{\"catalog\":["));
     try testing.expect(
         std.mem.indexOf(u8, js, "\"id\":\"steward\"") != null,

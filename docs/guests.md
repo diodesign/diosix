@@ -245,10 +245,14 @@ dsx quota self --retained-pcpu 25
 ## Saving and restoring RAM checkpoints
 
 ### Why use it
-For quick experiments on a running child VM, Diosix can save and restore up to
-64 MiB of a child VM's live physical RAM and quota metadata on persistent
-storage (virtual CPU registers and virtual device queues are not yet included
-in checkpoints).
+For quick experiments on a child VM, Diosix can save and restore live physical
+RAM pages alongside `base_gpa` and quota metadata on persistent storage
+(virtual CPU registers and virtual device queues are not yet included in
+checkpoints). On restore, M-mode denies `.jail`-contained targets and
+re-intersects network and package policies against current parent ceilings so
+snapshots never resurrect revoked capabilities. Launching with `--init-from`
+keeps child vCPUs stopped until RAM pages are restored and re-seeded clone
+identities are stamped.
 
 ### How to use it
 
@@ -259,8 +263,11 @@ dsx snapshot save work before-test
 # List saved snapshots
 dsx snapshot list
 
-# Write saved RAM pages back into running VM 'work'
+# Write saved RAM pages back into child VM 'work'
 dsx snapshot restore work before-test
+
+# Fork a zero-stake leaf VM initialized from a verified snapshot
+dsx run diosix-node --name work-clone --init-from before-test --leaf
 
 # Remove a snapshot you no longer need
 dsx snapshot delete work before-test

@@ -14,6 +14,7 @@ const physmem = @import("../physmem.zig");
 const loader = @import("../loader.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
+const containment = @import("containment.zig");
 const ipc = @import("ipc.zig");
 const console = @import("console.zig");
 const info = @import("info.zig");
@@ -41,6 +42,7 @@ pub fn handleDiosix(
     a2: usize,
 ) void {
     const g = vc.getGuest();
+    if (!g.hasParent()) guest.containment_mod.recordRootHeartbeat();
     const D = interface.DIOSIX;
     switch (function) {
         D.TERMINATE => handleTerminate(vc, ctx, g, a0, a1),
@@ -106,6 +108,7 @@ pub fn handleDiosix(
         D.DELEGATE_CHILD_IRQ => {
             passthrough.handleDelegateChildIrq(vc, ctx, a0);
         },
+        D.CONTAINMENT => containment.handleContainment(vc, ctx, g, a0, a1),
         else => reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0),
     }
 }
@@ -123,7 +126,7 @@ fn handleTerminate(
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     } else if (target_cid >= guest.CID_FIRST_CHILD) {
         if (g.getGuestByCid(target_cid)) |child| {
-            const ok = !child.is_steward or
+            const ok = (!child.is_steward and !child.is_standby_root) or
                 charter.checkAndConsumeQuorum(target_cid);
             if (!ok) {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -141,6 +144,10 @@ fn handleTerminate(
 }
 
 fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
+    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     const args = g.space.readGuestStruct(interface.RunArgs, a0) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
@@ -213,11 +220,22 @@ fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        if (child.is_steward and charter.isCharterSealed() and
+        if ((child.is_steward or child.is_standby_root) and
+            charter.isCharterSealed() and
             !charter.checkAndConsumeQuorum(child.local_cid))
         {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
+        }
+    }
+
+    if (!created_new) {
+        if (!child.is_dma_trusted and want_dma_trusted) {
+            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+            return;
+        }
+        if (child.is_dma_trusted and !want_dma_trusted) {
+            passthrough.releaseAllForGuest(child);
         }
     }
 
@@ -292,13 +310,27 @@ fn handleSetQuota(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     const t_cid: usize = @intCast(qargs.target_cid);
     if (t_cid >= guest.CID_FIRST_CHILD) {
         if (g.getGuestByCid(t_cid)) |child| {
+            const sent = interface.QUOTA_ZERO_SENTINEL;
             const red_ram = qargs.max_ram_pages > 0 and
                 qargs.max_ram_pages < child.quotas.max_ram_pages;
             const red_vcpu = qargs.max_vcpus > 0 and
                 qargs.max_vcpus < child.quotas.max_vcpus;
             const red_pcpu = qargs.pcpu_quota_pct > 0 and
                 qargs.pcpu_quota_pct < child.quotas.pcpu_quota_pct;
-            if (child.is_steward and (red_ram or red_vcpu or red_pcpu) and
+            const red_depth = qargs.max_child_depth > 0 and
+                ((qargs.max_child_depth == sent and
+                    child.quotas.current_depth <
+                        child.quotas.max_child_depth) or
+                    (qargs.max_child_depth != sent and
+                        qargs.max_child_depth < child.quotas.max_child_depth));
+            const red_desc = qargs.max_descendants > 0 and
+                ((qargs.max_descendants == sent and
+                    child.quotas.max_descendants > 0) or
+                    (qargs.max_descendants != sent and
+                        qargs.max_descendants < child.quotas.max_descendants));
+            if (charter.isCharterSealed() and
+                (child.is_steward or child.is_standby_root) and
+                (red_ram or red_vcpu or red_pcpu or red_depth or red_desc) and
                 !charter.checkAndConsumeQuorum(t_cid))
             {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -319,6 +351,10 @@ fn handleSetQuota(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
 }
 
 fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
+    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     const sargs = g.space.readGuestStruct(interface.StartArgs, a0) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
@@ -339,7 +375,8 @@ fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
         return;
     }
-    if ((child.is_steward and charter.isCharterSealed()) or
+    if (((child.is_steward or child.is_standby_root) and
+        charter.isCharterSealed()) or
         (child.is_confidential and child.hasAnyVcoreStarted()))
     {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -363,6 +400,7 @@ fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
 }
 
 test "SBI Diosix hypervisor extension get info and drop trust" {
+    _ = containment;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;

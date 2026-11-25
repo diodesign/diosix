@@ -10,50 +10,11 @@ const atomic = @import("atomic.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const drivers = @import("drivers.zig");
 
-// Circular queue sizes and fallback UART address for console text streams.
-pub const OUTPUT_QUEUE_SIZE: usize = 4096;
-pub const STDIN_QUEUE_SIZE: usize = 256;
+// Fallback UART address for early Debug hypervisor serial output.
 pub const DEFAULT_UART_BASE: usize = 0x10000000;
 
-// Generic circular queue (allocation-free & interrupt-safe).
-pub fn GenericQueue(comptime T: type, comptime size: usize) type {
-    return struct {
-        buf: [size]T = undefined,
-        head: usize = 0,
-        tail: usize = 0,
-
-        pub fn push(self: *@This(), val: T) bool {
-            const next = (self.tail + 1) % size;
-            if (next == self.head) return false; // Full.
-            self.buf[self.tail] = val;
-            self.tail = next;
-            return true;
-        }
-
-        pub fn pop(self: *@This()) ?T {
-            if (self.head == self.tail) return null; // Empty.
-            const val = self.buf[self.head];
-            self.head = (self.head + 1) % size;
-            return val;
-        }
-
-        pub fn isEmpty(self: *const @This()) bool {
-            return self.head == self.tail;
-        }
-    };
-}
-
-const ConsoleState = struct {
-    // Single shared output queue for hypervisor console output.
-    output_queue: GenericQueue(u8, OUTPUT_QUEUE_SIZE) = .{},
-
-    // Shared input queue for console keyboard input.
-    stdin_queue: GenericQueue(u8, STDIN_QUEUE_SIZE) = .{},
-};
-
-// Global thread-safe debug console state.
-var global_console_state =
-    atomic.LockPayload(ConsoleState).init("Debug console state", .{});
+// Direct-streaming lock for Debug hypervisor serial output.
+var console_lock = atomic.NamedSpinLock.init("Debug console");
 
 // Reentrant lock tracking for active owner.
 var console_lock_owner: usize = 0;
@@ -145,7 +106,7 @@ pub fn uartGetchar(base: usize) i16 {
 }
 
 pub fn hw_putchar(c: u8) void {
-    if (builtin.is_test) return;
+    if (comptime builtin.mode != .debug or builtin.is_test) return;
     if (drivers.console) |drv| {
         drv.putchar(c);
     } else {
@@ -155,7 +116,7 @@ pub fn hw_putchar(c: u8) void {
 }
 
 pub fn hw_getchar() i16 {
-    if (builtin.is_test) return -1;
+    if (comptime builtin.mode != .debug or builtin.is_test) return -1;
     if (drivers.console) |drv| {
         return drv.getchar();
     } else {
@@ -164,19 +125,18 @@ pub fn hw_getchar() i16 {
     }
 }
 
-fn acquireConsole() *ConsoleState {
+fn acquireConsole() void {
     const hart_id = riscv.readMhartid();
     const self_id = hart_id + 1; // 1-indexed so 0 represents unowned.
 
     if (@atomicLoad(usize, &console_lock_owner, .seq_cst) == self_id) {
         console_lock_recursion += 1;
     } else {
-        const prev_ms = global_console_state.lock.lock();
+        const prev_ms = console_lock.lock();
         @atomicStore(usize, &console_lock_owner, self_id, .seq_cst);
         console_lock_saved_mstatus = prev_ms;
         console_lock_recursion = 1;
     }
-    return &global_console_state.data;
 }
 
 fn releaseConsole() void {
@@ -188,15 +148,8 @@ fn releaseConsole() void {
         if (console_lock_recursion == 0) {
             const saved_ms = console_lock_saved_mstatus;
             @atomicStore(usize, &console_lock_owner, 0, .seq_cst);
-            global_console_state.lock.unlock(saved_ms);
+            console_lock.unlock(saved_ms);
         }
-    }
-}
-
-// Drains characters from output queue to the physical console.
-fn drainQueuesInternal(state: *ConsoleState) void {
-    while (state.output_queue.pop()) |c| {
-        hw_putchar(c);
     }
 }
 
@@ -205,7 +158,7 @@ pub fn releaseLocksForCrash() void {
     @atomicStore(bool, &panic_mode, true, .release);
     console_lock_recursion = 0;
     @atomicStore(usize, &console_lock_owner, 0, .release);
-    global_console_state.lock.spinlock.lock_value.store(0, .release);
+    console_lock.spinlock.lock_value.store(0, .release);
 }
 
 const basic_writer_vtable = Writer.VTable{
@@ -218,24 +171,16 @@ var basic_writer = Writer{
     .buffer = &.{},
 };
 
-fn emitSlices(
-    state: ?*ConsoleState,
-    data: []const []const u8,
-    splat: usize,
-) usize {
+fn emitSlices(data: []const []const u8, splat: usize) usize {
     var total: usize = 0;
     for (data) |buf| {
-        for (buf) |c| {
-            if (state) |s| _ = s.output_queue.push(c) else hw_putchar(c);
-        }
+        for (buf) |c| hw_putchar(c);
         total += buf.len;
     }
     if (data.len > 0 and splat > 0) {
         const last = data[data.len - 1];
         for (0..splat - 1) |_| {
-            for (last) |c| {
-                if (state) |s| _ = s.output_queue.push(c) else hw_putchar(c);
-            }
+            for (last) |c| hw_putchar(c);
             total += last.len;
         }
     }
@@ -248,84 +193,68 @@ fn basicDrain(
     splat: usize,
 ) Writer.Error!usize {
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
-        return emitSlices(null, data, splat);
+        return emitSlices(data, splat);
     }
 
-    const state = acquireConsole();
+    acquireConsole();
     defer releaseConsole();
-    const total = emitSlices(state, data, splat);
-    drainQueuesInternal(state);
-    return total;
+    return emitSlices(data, splat);
 }
 
+/// Streams a formatted string directly to the host UART in Debug builds.
 pub fn printf(comptime format: []const u8, args: anytype) void {
+    if (comptime builtin.mode != .debug) return;
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
         basic_writer.print(format, args) catch {};
         return;
     }
-    _ = acquireConsole();
+    acquireConsole();
     defer releaseConsole();
     basic_writer.print(format, args) catch {};
 }
 
+/// Streams a single byte directly to the host UART in Debug builds.
 pub fn putchar(c: u8) void {
+    if (comptime builtin.mode != .debug) return;
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
         hw_putchar(c);
         return;
     }
-    const state = acquireConsole();
+    acquireConsole();
     defer releaseConsole();
-    _ = state.output_queue.push(c);
-    drainQueuesInternal(state);
+    hw_putchar(c);
 }
 
+/// Streams a raw byte slice directly to the host UART in Debug builds.
 pub fn write(s: []const u8) void {
+    if (comptime builtin.mode != .debug) return;
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
         for (s) |c| hw_putchar(c);
         return;
     }
-    const state = acquireConsole();
+    acquireConsole();
     defer releaseConsole();
-    for (s) |c| {
-        _ = state.output_queue.push(c);
-    }
-    drainQueuesInternal(state);
+    for (s) |c| hw_putchar(c);
 }
 
+/// Reads a single byte from the host UART in Debug builds, or `-1`.
 pub fn getchar() i16 {
+    if (comptime builtin.mode != .debug) return -1;
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
         return hw_getchar();
     }
-    const state = acquireConsole();
+    acquireConsole();
     defer releaseConsole();
-
-    if (state.stdin_queue.pop()) |c| {
-        return c;
-    }
-
     return hw_getchar();
 }
 
-test "debug console circular queue push, pop, capacity, and wrap-around" {
+test "debug UART register TX/RX and Debug-mode gating" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
-    var q = GenericQueue(u8, 4){};
-    try testing.expect(q.isEmpty());
-    try testing.expect(q.pop() == null);
-
-    // Queue of size 4 holds 3 elements before full (head == next tail).
-    try testing.expect(q.push('A'));
-    try testing.expect(q.push('B'));
-    try testing.expect(q.push('C'));
-    try testing.expect(!q.push('D'));
-
-    try testing.expectEqual(@as(?u8, 'A'), q.pop());
-    try testing.expect(q.push('D')); // Wrap-around slot.
-
-    try testing.expectEqual(@as(?u8, 'B'), q.pop());
-    try testing.expectEqual(@as(?u8, 'C'), q.pop());
-    try testing.expectEqual(@as(?u8, 'D'), q.pop());
-    try testing.expect(q.isEmpty());
+    if (comptime builtin.mode != .debug) {
+        try testing.expectEqual(@as(i16, -1), getchar());
+        try testing.expectEqual(@as(i16, -1), hw_getchar());
+    }
 
     const saved_sh = riscv.uart_reg_shift;
     const saved_w = riscv.uart_reg_io_width;

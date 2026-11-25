@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const debug = @import("../debug.zig");
+const emulation = @import("emulation");
 const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
 const physmem = @import("../physmem.zig");
@@ -17,8 +17,7 @@ const sbi = @import("interface").sbi;
 pub fn resetSteward(self: *guest_mod.Guest, override_entry: usize) void {
     self.stop();
     self.steward_reset_count += 1;
-    self.mission_vote_hash = @splat(0);
-    self.mission_vote_decision = 0;
+    @import("../sbi/mission.zig").clearGuestMissionVote(self);
     self.events = .{};
     self.whisper_rx = .{};
     const entry = if (override_entry != 0)
@@ -35,7 +34,12 @@ pub fn findStandbyRoot(self: *guest_mod.Guest) ?*guest_mod.Guest {
     var it = self.children.start;
     while (it) |node| {
         const child = node.contents;
-        if (child.is_standby_root and child.state == .valid) {
+        const c_mode = guest_mod.containment_mod.effectiveContainmentMode(
+            child,
+        );
+        if (child.is_standby_root and child.state == .valid and
+            c_mode != .jail)
+        {
             return child;
         }
         it = node.next;
@@ -52,7 +56,8 @@ pub fn promoteStandbyRoot(
 ) !void {
     if (old_root.hasParent() or
         !standby.is_standby_root or
-        standby.parent != old_root)
+        standby.parent != old_root or
+        guest_mod.containment_mod.effectiveContainmentMode(standby) == .jail)
     {
         return error.InvalidParam;
     }
@@ -66,12 +71,24 @@ pub fn promoteStandbyRoot(
         standby.child_node = null;
     }
 
-    standby.parent = null;
+    @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
     standby.is_standby_root = false;
     standby.has_voting_stake = false;
     standby.is_trusted = true;
     standby.space.is_trusted = true;
+    @atomicStore(
+        u8,
+        &standby.containment_mode,
+        @backingInt(sbi.ContainmentMode.normal),
+        .release,
+    );
+    standby.setNetIsolated(false);
+    standby.setNetUpstreamCid(0);
+    emulation.global_vsock_router.unregisterDevice(&standby.vsock);
     standby.local_cid = sbi.CID_SELF;
+    standby.vsock.guest_cid = sbi.CID_SELF;
+    emulation.global_vsock_router.register(&standby.vsock);
+
     standby.quotas.current_depth = 0;
     standby.quotas.max_ram_pages = old_root.quotas.max_ram_pages;
     standby.quotas.max_vcpus = old_root.quotas.max_vcpus;
@@ -90,15 +107,10 @@ pub fn promoteStandbyRoot(
     }) |node| {
         const child = node.contents;
         const prev_cid = child.local_cid;
-        old_root.freeChildHandle(child);
 
-        child.parent = standby;
-        node.next = null;
-        node.previous = null;
         const assigned_static = blk: {
             const s = standby.tree_lock.lock();
             defer standby.tree_lock.unlock(s);
-            standby.children.pushEnd(node);
             if (prev_cid >= sbi.CID_FIRST_CHILD and
                 (prev_cid - sbi.CID_FIRST_CHILD) <
                     lineage.STATIC_CHILD_HANDLES and
@@ -115,34 +127,56 @@ pub fn promoteStandbyRoot(
             }
             break :blk false;
         };
-        if (!assigned_static) {
-            _ = standby.allocChildHandle(child) catch |err| {
-                debug.printf("Failover CID err: {s}\n", .{@errorName(err)});
+        const new_cid = if (assigned_static)
+            prev_cid
+        else
+            standby.allocChildHandle(child) catch |err| {
+                const s = old_root.tree_lock.lock();
+                old_root.children.pushStart(node);
+                old_root.tree_lock.unlock(s);
+                return err;
             };
+
+        child.local_cid = prev_cid;
+        old_root.freeChildHandle(child);
+        child.local_cid = new_cid;
+        @atomicStore(?*guest_mod.Guest, &child.parent, standby, .release);
+        node.next = null;
+        node.previous = null;
+        {
+            const s = standby.tree_lock.lock();
+            standby.children.pushEnd(node);
+            standby.tree_lock.unlock(s);
+        }
+        if (new_cid != prev_cid) {
+            emulation.global_vsock_router.unregisterDevice(&child.vsock);
+            child.vsock.guest_cid = new_cid;
+            emulation.global_vsock_router.register(&child.vsock);
+            if (child.is_steward) {
+                @import("../sbi/charter.zig").clearStewardVote(prev_cid);
+            }
         }
 
-        standby.quotas.used_descendants = std.math.add(
-            usize,
-            standby.quotas.used_descendants,
+        quota_mod.atomicAddUsize(
+            &standby.quotas.used_descendants,
             1 + child.quotas.used_descendants,
-        ) catch standby.quotas.max_descendants;
-        standby.quotas.used_vcpus = std.math.add(
-            usize,
-            standby.quotas.used_vcpus,
-            child.quotas.used_vcpus,
-        ) catch standby.quotas.max_vcpus;
-        standby.quotas.used_ram_pages = std.math.add(
-            usize,
-            standby.quotas.used_ram_pages,
-            child.quotas.used_ram_pages,
-        ) catch standby.quotas.max_ram_pages;
-        standby.quotas.delegated_pcpu_pct = @min(
-            quota_mod.MAX_CHILD_PCPU_QUOTA_PCT,
-            standby.quotas.delegated_pcpu_pct +| child.quotas.pcpu_quota_pct,
         );
-        standby.quotas.delegated_ram_pages =
-            standby.quotas.delegated_ram_pages +|
-            child.quotas.committed_ram_pages;
+        quota_mod.atomicAddUsize(
+            &standby.quotas.used_vcpus,
+            child.quotas.used_vcpus,
+        );
+        quota_mod.atomicAddUsize(
+            &standby.quotas.used_ram_pages,
+            child.quotas.used_ram_pages,
+        );
+        quota_mod.atomicAddU32(
+            &standby.quotas.delegated_pcpu_pct,
+            child.quotas.pcpu_quota_pct,
+        );
+        quota_mod.atomicAddUsize(
+            &standby.quotas.delegated_ram_pages,
+            child.quotas.committed_ram_pages,
+        );
     }
 
     const main = @import("../../main.zig");

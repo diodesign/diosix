@@ -65,13 +65,13 @@ pub const VirtualCore = struct {
     context: riscv.ThreadContext = @splat(0),
     machine: riscv.MachineState = undefined,
     guest_state: riscv.GuestState = undefined,
+    fp_state: riscv.FpState = .{},
+    vec_state: riscv.VectorState = .{},
 
     exec_path: union(VirtualCoreType) {
         native: struct {
             required_extensions: usize,
             siselect: usize,
-            fp_state: riscv.FpState = .{},
-            vec_state: riscv.VectorState = .{},
         },
         emulated: struct {
             vcpu: ?*native_emu.VCpu = null,
@@ -147,22 +147,18 @@ pub const VirtualCore = struct {
             riscv.ENVCFG.STCE | riscv.ENVCFG.CACHE_OPS_ALL;
         self.context[@backingInt(riscv.Register.a0)] = self.id;
         self.context[@backingInt(riscv.Register.a1)] = arg1;
-        if (self.exec_path == .native) {
-            self.exec_path.native.fp_state = .{};
-            self.exec_path.native.vec_state = .{};
-        }
+        self.fp_state = .{};
+        self.vec_state = .{};
     }
 
     fn configureEmulatedCpuContext(self: *VirtualCore) void {
         self.machine = std.mem.zeroes(riscv.MachineState);
-        self.machine.mepc = @intFromPtr(&glue.emulatedRunnerSMode);
-        self.machine.mstatus = riscv.MSTATUS.MPP_SUPERVISOR |
-            riscv.MSTATUS.MPIE |
-            riscv.MSTATUS.FS_DIRTY;
         self.guest_state = std.mem.zeroes(riscv.GuestState);
         self.guest_state.vstimecmp = riscv.TIMER_INFINITY;
+        self.fp_state = .{};
+        self.vec_state = .{};
         self.context[@backingInt(riscv.Register.gp)] = readHostGp();
-        self.context[@backingInt(riscv.Register.a0)] = 0;
+        self.context[@backingInt(riscv.Register.a0)] = @intFromPtr(self);
     }
 
     pub fn initChecked(
@@ -273,27 +269,29 @@ pub const VirtualCore = struct {
     }
 
     pub fn deinit(self: *VirtualCore) void {
+        @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
         _ = @atomicRmw(bool, &self.wfi_blocked, .Xchg, false, .seq_cst);
 
         if (!builtin.is_test) {
-            var spins: usize = 0;
-            while (self.getBlockedCpu()) |home_cpu| {
-                if (spins >= MAX_DEINIT_SPINS) break;
-                spins += 1;
-                pcore.sendIpiToCpu(home_cpu);
-                std.atomic.spinLoopHint();
+            if (self.getBlockedCpu()) |home_cpu| {
+                if (pcore.fromId(home_cpu)) |cpu| {
+                    const prev = cpu.blocked_lock.lock();
+                    if (self.getBlockedCpu() == home_cpu) {
+                        cpu.blocked_queue.remove(&self.blocked_node);
+                        self.setBlockedCpu(null);
+                    }
+                    cpu.blocked_lock.unlock(prev);
+                }
             }
             const my_cpu = riscv.getCPUContext().cpu_core_id;
-            spins = 0;
+            var spins: usize = 0;
             while (self.getRunningCpu()) |run_cpu| {
-                if (run_cpu == my_cpu or spins >= MAX_DEINIT_SPINS) break;
-                spins += 1;
+                if (run_cpu == my_cpu) break;
+                if ((spins % 1024) == 0) pcore.sendIpiToCpu(run_cpu);
+                spins +%= 1;
                 std.atomic.spinLoopHint();
             }
-            spins = 0;
-            while (@atomicLoad(bool, &self.is_queued, .acquire) and
-                spins < MAX_DEINIT_SPINS) : (spins += 1)
-            {
+            while (@atomicLoad(bool, &self.is_queued, .acquire)) {
                 std.atomic.spinLoopHint();
             }
         }

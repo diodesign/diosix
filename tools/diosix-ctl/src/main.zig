@@ -38,8 +38,6 @@ pub const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 pub const PAGE_SIZE_KB = common.PAGE_SIZE_KB;
 pub const KB_PER_MB = common.KB_PER_MB;
 
-pub const formatGuestDetail = vm.formatGuestDetail;
-pub const formatSelfInfo = vm.formatSelfInfo;
 pub const formatVersionChannel = host.formatVersionChannel;
 pub const sanitizeJsonStr = common.sanitizeJsonStr;
 pub const parseIpv4 = ssh.parseIpv4;

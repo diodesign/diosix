@@ -16,6 +16,21 @@ pub const u32Gpr = mem.u32Gpr;
 pub const i32Gpr = mem.i32Gpr;
 pub const execAmo = mem.execAmo;
 
+pub const DIV_BY_ZERO_RESULT: u32 = 0xffff_ffff;
+pub const DIV_OVERFLOW_RESULT: u32 = 0x8000_0000;
+
+pub inline fn execDivS(num: i32, den: i32) u32 {
+    if (den == 0) return DIV_BY_ZERO_RESULT;
+    if (num == std.math.minInt(i32) and den == -1) return DIV_OVERFLOW_RESULT;
+    return @bitCast(@divTrunc(num, den));
+}
+
+pub inline fn execRemS(num: i32, den: i32) u32 {
+    if (den == 0) return @bitCast(num);
+    if (num == std.math.minInt(i32) and den == -1) return 0;
+    return @bitCast(@rem(num, den));
+}
+
 pub const VREG_BYTES: u32 = 32;
 pub const CSR_PRIV_SHIFT: u4 = 8;
 pub const CSR_PRIV_MASK: u12 = 0x3;

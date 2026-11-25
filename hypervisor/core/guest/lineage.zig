@@ -10,39 +10,11 @@ const vcore = @import("../vcore.zig");
 const physmem = @import("../physmem.zig");
 const pcore = @import("../pcore.zig");
 const guest_mod = @import("../guest.zig");
+const net_mod = @import("net.zig");
 const quota_mod = @import("quota.zig");
-const emulation = @import("emulation");
 const sbi = @import("interface").sbi;
 
-pub fn routeVsockPacket(
-    src_dev: *emulation.VirtioVsock,
-    hdr: *const emulation.VirtioVsockHdr,
-    payload: []const u8,
-) bool {
-    const mem = src_dev.mem orelse return false;
-    const g: *guest_mod.Guest = @ptrCast(@alignCast(mem.ctx));
-    if (g.isNetIsolated()) return false;
-    const self_upstream = g.getNetUpstreamCid();
-    const dst: usize = std.math.cast(usize, hdr.dst_cid) orelse return false;
-    var target: ?*guest_mod.Guest = null;
-    var auth_src_cid: u64 = g.local_cid;
-    if (dst == sbi.CID_PARENT or (dst == sbi.CID_SELF and g.hasParent())) {
-        if (self_upstream != 0) return false;
-        target = g.parent;
-    } else if (dst >= sbi.CID_FIRST_CHILD) {
-        if (g.getGuestByCid(dst)) |child| {
-            if (child.getNetUpstreamCid() != 0) return false;
-            target = child;
-            auth_src_cid = sbi.CID_PARENT;
-        }
-    }
-    const tgt = target orelse return false;
-    if (tgt.isNetIsolated()) return false;
-    var authentic_hdr = hdr.*;
-    authentic_hdr.src_cid = auth_src_cid;
-    authentic_hdr.len = @truncate(payload.len);
-    return tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
-}
+pub const routeVsockPacket = net_mod.routeVsockPacket;
 
 pub const STATIC_CHILD_HANDLES: usize = 32;
 pub const DYNAMIC_CHILD_BUCKETS: usize = 32;
@@ -240,7 +212,7 @@ pub fn createChild(
     errdefer {
         var p_anc: ?*guest_mod.Guest = self;
         while (p_anc) |anc| : (p_anc = anc.parent) {
-            anc.quotas.used_descendants -|= 1;
+            quota_mod.atomicSubSatUsize(&anc.quotas.used_descendants, 1);
         }
         child.deinit();
     }
@@ -264,17 +236,20 @@ pub fn createChild(
         .max_descendants = self.quotas.max_descendants -| 1,
         .used_descendants = 0,
     };
-    self.quotas.delegated_pcpu_pct += init_pcpu_pct;
+    quota_mod.atomicAddU32(&self.quotas.delegated_pcpu_pct, init_pcpu_pct);
+    errdefer quota_mod.atomicSubSatU32(
+        &self.quotas.delegated_pcpu_pct,
+        init_pcpu_pct,
+    );
 
     for (0..num_vcpus) |vc_id| {
         const vc = try child.addVcore(@intCast(vc_id), 0, 0, .normal, null);
         vc.state = .stopped;
     }
-    child.quotas.used_vcpus = num_vcpus;
 
     var p_opt: ?*guest_mod.Guest = self;
     while (p_opt) |p| : (p_opt = p.parent) {
-        p.quotas.used_vcpus += num_vcpus;
+        quota_mod.atomicAddUsize(&p.quotas.used_vcpus, num_vcpus);
     }
     return child;
 }
@@ -308,8 +283,14 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
     pcore.broadcastIpi();
 
     if (self.parent) |p| {
-        p.quotas.delegated_pcpu_pct -|= self.quotas.pcpu_quota_pct;
-        p.quotas.delegated_ram_pages -|= self.quotas.committed_ram_pages;
+        quota_mod.atomicSubSatU32(
+            &p.quotas.delegated_pcpu_pct,
+            self.quotas.pcpu_quota_pct,
+        );
+        quota_mod.atomicSubSatUsize(
+            &p.quotas.delegated_ram_pages,
+            self.quotas.committed_ram_pages,
+        );
         self.quotas.pcpu_quota_pct = 0;
         self.quotas.committed_ram_pages = 0;
         p.events.push(.{
@@ -331,11 +312,11 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
     const vcpus_reclaim = self.quotas.used_vcpus;
     var p_opt = self.parent;
     while (p_opt) |p| : (p_opt = p.parent) {
-        p.quotas.used_ram_pages -|= ram_reclaim;
-        p.quotas.used_vcpus -|= vcpus_reclaim;
-        p.quotas.used_descendants -|= 1;
+        quota_mod.atomicSubSatUsize(&p.quotas.used_ram_pages, ram_reclaim);
+        quota_mod.atomicSubSatUsize(&p.quotas.used_vcpus, vcpus_reclaim);
+        quota_mod.atomicSubSatUsize(&p.quotas.used_descendants, 1);
     }
-    self.parent = null;
+    @atomicStore(?*guest_mod.Guest, &self.parent, null, .release);
 
     self.unregisterResources();
 }
@@ -439,53 +420,4 @@ test "Two-column virtual core and child handle lookup tables" {
     reused_child.child_handle_next = null;
     const hole_cid = try parent.allocChildHandle(&reused_child);
     try testing.expectEqual(allocated_cids[45], hole_cid);
-}
-
-test "lineage: routeVsockPacket strictly enforces parent-child edges" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-    quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(allocator, 128);
-    defer phys_test.deinit();
-
-    const p = try guest_mod.createGuest(
-        allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0x1000,
-        .riscv64,
-    );
-    defer p.deinit();
-
-    const c1 = try p.createChild(false, .riscv64, 1);
-    defer c1.deinit();
-    const c2 = try p.createChild(false, .riscv64, 1);
-    defer c2.deinit();
-
-    var hdr = emulation.VirtioVsockHdr{
-        .src_cid = 999,
-        .dst_cid = c2.local_cid,
-        .src_port = 100,
-        .dst_port = 200,
-        .len = 2,
-        .type = 1, // VIRTIO_VSOCK_TYPE_STREAM
-        .op = 5, // VIRTIO_VSOCK_OP_RW
-        .flags = 0,
-        .buf_alloc = 4096,
-        .fwd_cnt = 0,
-    };
-    // Lateral child-to-child vsock delivery is blocked even if upstream set.
-    c1.setNetUpstreamCid(c2.local_cid);
-    try testing.expect(!routeVsockPacket(&c1.vsock, &hdr, "no"));
-
-    // Parent <-> direct child vsock edges pass validation.
-    c1.setNetUpstreamCid(0);
-    hdr.dst_cid = sbi.CID_PARENT;
-    _ = routeVsockPacket(&c1.vsock, &hdr, "up");
-    hdr.dst_cid = c1.local_cid;
-    _ = routeVsockPacket(&p.vsock, &hdr, "dn");
 }

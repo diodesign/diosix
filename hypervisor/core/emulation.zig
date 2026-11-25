@@ -22,13 +22,6 @@ const rv32_arch = @import("../hardware/emulation/arch/riscv32/mod.zig");
 const sbi = @import("sbi.zig");
 const config = @import("config");
 
-pub inline fn readSModeTime() u64 {
-    return riscv.readTime();
-}
-
-/// Result of handling an exception from the dynamic recompiler.
-pub const ExceptionAction = enum { emulated, delivered, unhandled, wfi };
-
 /// 8 MiB code buffer size per emulated vcore.
 const JIT_CODE_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_EMULATED_VCORES: usize =
@@ -74,14 +67,6 @@ pub var global_wfi_count = std.atomic.Value(u64).init(0);
 pub var global_ecall_count = std.atomic.Value(u64).init(0);
 pub var global_yield_count = std.atomic.Value(u64).init(0);
 pub var last_telemetry_time = std.atomic.Value(u64).init(0);
-
-pub fn getVirtualSModeTime(vc: *vcore.VirtualCore) u64 {
-    return @max(vc.virtual_time, riscv.readTime());
-}
-
-fn uartOutputCallback(char: u8) void {
-    debug.putchar(char);
-}
 
 /// Initialize native dynamic recompiler instance for virtual core.
 pub fn init(vc: *vcore.VirtualCore) !void {
@@ -144,7 +129,8 @@ pub fn init(vc: *vcore.VirtualCore) !void {
         if (vc.guest.uart.out_ctx_fn == null and
             vc.guest.uart.out_fn == null)
         {
-            vc.guest.uart.out_fn = uartOutputCallback;
+            vc.guest.uart.out_ctx = vc.guest;
+            vc.guest.uart.out_ctx_fn = guest.Guest.guestUartOutputCtx;
         }
         vc.guest.uart.guest_id = vc.guest_id;
     } else {
@@ -205,8 +191,12 @@ pub fn stop(vc: *vcore.VirtualCore) void {
 
 pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
     const scheduler = @import("scheduler.zig");
+    const xint = @import("../hardware/native/cpu/riscv64/xint.zig");
     var current_vc: ?*vcore.VirtualCore = initial_vc;
     while (true) {
+        if (pcore.host_stopping.load(.acquire)) {
+            xint.parkStoppingCore(pcore.this());
+        }
         if (current_vc) |vc| {
             if (vc.exec_path != .emulated) {
                 pcore.this().in_emulation_runner = false;
@@ -324,9 +314,21 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
             pcpu.blocked_lock.unlock(b_emu_prev);
 
             if (current_vc == null) {
+                if (pcore.host_stopping.load(.acquire)) {
+                    xint.parkStoppingCore(pcpu);
+                }
                 riscv.setTimer(now + SAFETY_WAKE_TICKS);
                 riscv.pause();
-                if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| ptr.* = 0;
+                if (pcore.host_stopping.load(.acquire)) {
+                    xint.parkStoppingCore(pcpu);
+                }
+                if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
+                    if (ptr.* != 0) {
+                        if (riscv.hasHExtension()) riscv.hfenceGvma();
+                        pcpu.gstage_dirty = true;
+                        ptr.* = 0;
+                    }
+                }
                 if (pcore.this().active_vcore) |act| {
                     const act_vc: *vcore.VirtualCore =
                         @ptrCast(@alignCast(act));
@@ -388,6 +390,20 @@ pub fn run(vc: *vcore.VirtualCore) bool {
             vc.last_queued_time = riscv.readTime();
             const pcpu = pcore.this();
             const b_wfi_emu_prev = pcpu.blocked_lock.lock();
+            const vc_st = @atomicLoad(
+                vcore.VirtualCoreState,
+                &vc.state,
+                .acquire,
+            );
+            const g_st = @atomicLoad(
+                guest.GuestState,
+                &vc.guest.state,
+                .acquire,
+            );
+            if (vc_st == .stopped or g_st != .valid) {
+                pcpu.blocked_lock.unlock(b_wfi_emu_prev);
+                return true;
+            }
             vc.blocked_node.contents = vc;
             pcpu.blocked_queue.pushStart(&vc.blocked_node);
             vc.setBlockedCpu(pcpu.cpu_core_id);

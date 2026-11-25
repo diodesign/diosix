@@ -51,6 +51,17 @@ pub fn cmdCharterStatus(
         hv_failover_epoch = hv_c.failover_epoch;
     } else |_| {}
 
+    var root_hb_ticks: u64 = 0;
+    var containment_str: []const u8 = "normal";
+    if (client.queryContainment(common.CID_SELF)) |ct_info| {
+        root_hb_ticks = ct_info.root_heartbeat_ticks;
+        containment_str = switch (ct_info.effectiveMode()) {
+            .normal => "normal",
+            .restricted => "restricted",
+            .jail => "jail",
+        };
+    } else |_| {}
+
     var mission = std.mem.zeroes(api.MissionArgs);
     var m_hex: [charter.SHA256_HEX_LEN]u8 = @splat('0');
     if (client.getMission(null)) |hv_m| {
@@ -79,7 +90,8 @@ pub fn cmdCharterStatus(
             "\"quorum_required\":{d},\"quorum_total\":{d}," ++
             "\"min_stewards\":{d},\"standby_replicas\":{d}," ++
             "\"unit_count\":{d},\"ratified_mask\":{d}," ++
-            "\"failover_epoch\":{d}}}\n";
+            "\"failover_epoch\":{d},\"root_heartbeat_ticks\":{d}," ++
+            "\"containment_mode\":\"{s}\"}}\n";
         printFmt(json_fmt, .{
             safe_file,                    if (file_loaded) "true" else "false",
             safe_id,                      parsed.version,
@@ -91,7 +103,8 @@ pub fn cmdCharterStatus(
             parsed.quorum_required,       parsed.quorum_total,
             parsed.min_stewards,          parsed.standby_replicas,
             parsed.unit_count,            hv_ratified_mask,
-            hv_failover_epoch,
+            hv_failover_epoch,            root_hb_ticks,
+            containment_str,
         });
     } else {
         const seal_str = if (hv_sealed)
@@ -111,6 +124,7 @@ pub fn cmdCharterStatus(
             \\  Quota stake tally  : {d}/{d} approved ({d} rejected)
             \\  Steward quorum     : {d}-of-{d} (min stewards: {d})
             \\  Standby Root VMs   : {d} (failover epoch: {d})
+            \\  Containment state  : {s} (root heartbeat ticks: {d})
             \\  Workload units     : {d} (max termination: {d}%)
             \\
         , .{
@@ -123,7 +137,8 @@ pub fn cmdCharterStatus(
             mission.eligible_stake_pages,  mission.rejected_stake_pages,
             parsed.quorum_required,        parsed.quorum_total,
             parsed.min_stewards,           parsed.standby_replicas,
-            hv_failover_epoch,             parsed.unit_count,
+            hv_failover_epoch,             containment_str,
+            root_hb_ticks,                 parsed.unit_count,
             max_term,
         });
     }
@@ -132,8 +147,18 @@ pub fn cmdCharterStatus(
 pub fn cmdCharterDeploy(
     client: *api.DiosixClient,
     file_path: []const u8,
+    bundle_dir: ?[]const u8,
     json_mode: bool,
 ) void {
+    if (bundle_dir) |bdir| {
+        charter.bundle.deployBundleDir(
+            std.heap.page_allocator,
+            client,
+            bdir,
+            json_mode,
+        );
+        return;
+    }
     const content = readBinaryFile(file_path, MAX_MANIFEST_SIZE) catch |err| {
         printApiError("Read Constitutional Charter", err);
         return;

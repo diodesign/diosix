@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const charter_crypto = @import("../charter/crypto.zig");
 const common = @import("../common.zig");
+const fencing = @import("fencing.zig");
 const net_http = @import("../net/http.zig");
 const passkey = @import("../passkey.zig");
 const ssh = @import("../ssh.zig");
@@ -34,6 +35,7 @@ pub const SwarmPeerRecord = struct {
     approved_stake_pages: u64 = 0,
     rejected_stake_pages: u64 = 0,
     last_seen_ts: i64 = 0,
+    failover_epoch: u64 = 0,
     signature: []const u8 = "",
 };
 
@@ -44,11 +46,7 @@ pub const FleetTally = struct {
     rejected_stake_pages: u64 = 0,
 };
 
-pub fn nowUnixSec() i64 {
-    var tv: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &tv);
-    return @intCast(tv.sec);
-}
+pub const nowUnixSec = common.nowUnixSec;
 
 /// Load the host's persistent Ed25519 node identity, creating it if absent.
 pub fn ensureNodeIdentity() !NodeIdentity {
@@ -92,6 +90,23 @@ pub fn buildPeerSignPreimage(
     allocator: std.mem.Allocator,
     rec: *const SwarmPeerRecord,
 ) ![]u8 {
+    if (rec.failover_epoch > 0) {
+        return allocator.print(
+            "diosix-swarm-v1:{s}:{s}:{s}:{d}:{s}:{d}:{d}:{d}:{d};epoch={d}",
+            .{
+                rec.node_pubkey,
+                rec.endpoint,
+                rec.principal_pubkey,
+                rec.charter_version,
+                rec.charter_sha256,
+                rec.eligible_stake_pages,
+                rec.approved_stake_pages,
+                rec.rejected_stake_pages,
+                rec.last_seen_ts,
+                rec.failover_epoch,
+            },
+        );
+    }
     return allocator.print(
         "diosix-swarm-v1:{s}:{s}:{s}:{d}:{s}:{d}:{d}:{d}:{d}",
         .{
@@ -205,6 +220,11 @@ pub fn buildSignedSelfRecordJson(
     var h_hex: [64]u8 = @splat('0');
     _ = common.bytesToHex(&m_args.charter_hash, &h_hex);
 
+    var failover_ep: u64 = 0;
+    if (client.getCharter()) |hv_c| {
+        failover_ep = hv_c.failover_epoch;
+    } else |_| {}
+
     var rec = SwarmPeerRecord{
         .node_pubkey = &id.pubkey_hex,
         .endpoint = ep,
@@ -215,6 +235,7 @@ pub fn buildSignedSelfRecordJson(
         .approved_stake_pages = m_args.approved_stake_pages,
         .rejected_stake_pages = m_args.rejected_stake_pages,
         .last_seen_ts = nowUnixSec(),
+        .failover_epoch = failover_ep,
     };
     const pre = try buildPeerSignPreimage(allocator, &rec);
     defer allocator.free(pre);
@@ -226,7 +247,8 @@ pub fn buildSignedSelfRecordJson(
             "\"principal_pubkey\":\"{s}\",\"charter_version\":{d}," ++
             "\"charter_sha256\":\"{s}\",\"eligible_stake_pages\":{d}," ++
             "\"approved_stake_pages\":{d},\"rejected_stake_pages\":{d}," ++
-            "\"last_seen_ts\":{d},\"signature\":\"{s}\"}}",
+            "\"last_seen_ts\":{d},\"failover_epoch\":{d}," ++
+            "\"signature\":\"{s}\"}}",
         .{
             rec.node_pubkey,
             ep_esc,
@@ -237,6 +259,7 @@ pub fn buildSignedSelfRecordJson(
             rec.approved_stake_pages,
             rec.rejected_stake_pages,
             rec.last_seen_ts,
+            rec.failover_epoch,
             &sig_hex,
         },
     );
@@ -253,20 +276,30 @@ pub fn loadPeersAlloc(
     const raw = common.readBinaryFile(
         sysconfig.SWARM_PEERS_PATH,
         MAX_PEERS_FILE_BYTES,
-    ) catch return std.json.parseFromSlice(T, allocator, "[]", opts);
+    ) catch |err| switch (err) {
+        error.FileNotFound => {
+            return std.json.parseFromSlice(T, allocator, "[]", opts);
+        },
+        else => return err,
+    };
     defer common.unmapBinaryFile(raw);
+    if (common.trimWhitespace(raw).len == 0) {
+        return std.json.parseFromSlice(T, allocator, "[]", opts);
+    }
     return std.json.parseFromSlice(
         T,
         allocator,
         raw,
         opts,
-    ) catch std.json.parseFromSlice(T, allocator, "[]", opts);
+    ) catch return error.CorruptPeerStore;
 }
 
 pub fn upsertPeerRecord(
     allocator: std.mem.Allocator,
     new_rec: SwarmPeerRecord,
 ) !void {
+    var lk = try common.FileLock.acquireExclusive(sysconfig.SWARM_LOCK_PATH);
+    defer lk.release();
     const parsed = try loadPeersAlloc(allocator);
     defer parsed.deinit();
 
@@ -299,7 +332,8 @@ pub fn upsertPeerRecord(
                 "\"principal_pubkey\":\"{s}\",\"charter_version\":{d}," ++
                 "\"charter_sha256\":\"{s}\",\"eligible_stake_pages\":{d}," ++
                 "\"approved_stake_pages\":{d},\"rejected_stake_pages\":{d}," ++
-                "\"last_seen_ts\":{d},\"signature\":\"{s}\"}}",
+                "\"last_seen_ts\":{d},\"failover_epoch\":{d}," ++
+                "\"signature\":\"{s}\"}}",
             .{
                 r.node_pubkey,
                 ep_e,
@@ -310,6 +344,7 @@ pub fn upsertPeerRecord(
                 r.approved_stake_pages,
                 r.rejected_stake_pages,
                 r.last_seen_ts,
+                r.failover_epoch,
                 r.signature,
             },
         );
@@ -336,7 +371,12 @@ pub fn computeLocalUnitTarget(
     var hosts: usize = 1;
     for (parsed.value) |p| {
         if (std.mem.eql(u8, p.node_pubkey, self_pubkey_hex)) continue;
-        if (now_ts - p.last_seen_ts > PEER_STALE_WINDOW_SEC) continue;
+        if (p.last_seen_ts < 0) continue;
+        if (now_ts > p.last_seen_ts and
+            (now_ts - p.last_seen_ts) > PEER_STALE_WINDOW_SEC)
+        {
+            continue;
+        }
         hosts += 1;
         if (std.mem.order(u8, p.node_pubkey, self_pubkey_hex) == .lt) {
             rank += 1;
@@ -354,27 +394,51 @@ pub fn aggregateFleetTally(
     proposal_hash: ?[32]u8,
 ) FleetTally {
     var tally = FleetTally{};
+    var expected_pk_hex_buf: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
+    var expected_pk_hex: ?[]const u8 = null;
     if (client.getMission(proposal_hash)) |m| {
         tally.eligible_stake_pages +|= m.eligible_stake_pages;
         tally.approved_stake_pages +|= m.approved_stake_pages;
         tally.rejected_stake_pages +|= m.rejected_stake_pages;
+        if (m.is_sealed != 0 and m.has_pubkey != 0) {
+            expected_pk_hex = common.bytesToHex(
+                &m.principal_pubkey,
+                &expected_pk_hex_buf,
+            );
+        }
     } else |_| {}
 
     const parsed = loadPeersAlloc(allocator) catch return tally;
     defer parsed.deinit();
+    const cap = fencing.loadActiveMaxHostStakePages();
     const now = nowUnixSec();
     for (parsed.value) |p| {
         if (std.mem.eql(u8, p.node_pubkey, self_pubkey_hex)) continue;
-        if (now - p.last_seen_ts > PEER_STALE_WINDOW_SEC) continue;
+        if (expected_pk_hex) |exp_pk| {
+            if (!std.ascii.eqlIgnoreCase(p.principal_pubkey, exp_pk)) continue;
+        }
+        if (p.last_seen_ts < 0) continue;
+        if (now > p.last_seen_ts and
+            (now - p.last_seen_ts) > PEER_STALE_WINDOW_SEC)
+        {
+            continue;
+        }
+        const clamped = fencing.clampPeerStake(
+            p.eligible_stake_pages,
+            p.approved_stake_pages,
+            p.rejected_stake_pages,
+            cap,
+        );
         tally.live_hosts += 1;
-        tally.eligible_stake_pages +|= p.eligible_stake_pages;
-        tally.approved_stake_pages +|= p.approved_stake_pages;
-        tally.rejected_stake_pages +|= p.rejected_stake_pages;
+        tally.eligible_stake_pages +|= clamped.eligible;
+        tally.approved_stake_pages +|= clamped.approved;
+        tally.rejected_stake_pages +|= clamped.rejected;
     }
     return tally;
 }
 
 test "swarm/protocol: signs peer record and shards workload deterministically" {
+    _ = fencing;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x21);

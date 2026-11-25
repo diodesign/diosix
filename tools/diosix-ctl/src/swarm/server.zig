@@ -10,6 +10,7 @@ const charter = @import("../charter.zig");
 const charter_crypto = @import("../charter/crypto.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
+const fencing = @import("fencing.zig");
 const net_http = @import("../net/http.zig");
 const protocol = @import("protocol.zig");
 const ssh = @import("../ssh.zig");
@@ -49,12 +50,19 @@ fn checkPrincipalMatches(
     client: *api.DiosixClient,
     peer: *const protocol.SwarmPeerRecord,
 ) bool {
-    const m = client.getMission(null) catch return true;
+    const m = client.getMission(null) catch {
+        return client.dev_fd == null;
+    };
     if (m.is_sealed == 0 or m.has_pubkey == 0) return true;
-    if (peer.principal_pubkey.len == 0) return true;
+    if (peer.principal_pubkey.len == 0) {
+        return peer.charter_version == 0 and
+            peer.eligible_stake_pages == 0 and
+            peer.approved_stake_pages == 0 and
+            peer.rejected_stake_pages == 0;
+    }
     var pk_hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
     _ = common.bytesToHex(&m.principal_pubkey, &pk_hex);
-    return std.mem.eql(u8, &pk_hex, peer.principal_pubkey);
+    return std.ascii.eqlIgnoreCase(&pk_hex, peer.principal_pubkey);
 }
 
 fn handleGetStatusOrTally(
@@ -132,6 +140,16 @@ fn handlePostJoin(
     if (!checkPrincipalMatches(client, &peer)) {
         return writeJsonErr(cfd, 403, "Forbidden", "principal_mismatch");
     }
+    const epoch_ok = fencing.checkAndUpdatePeerEpoch(
+        allocator,
+        peer.node_pubkey,
+        peer.failover_epoch,
+    ) catch {
+        return writeJsonErr(cfd, 500, "Internal Server Error", "epoch_fail");
+    };
+    if (!epoch_ok) {
+        return writeJsonErr(cfd, 409, "Conflict", "stale_failover_epoch");
+    }
 
     var saved = peer;
     saved.last_seen_ts = protocol.nowUnixSec();
@@ -186,6 +204,10 @@ fn handlePostPropose(
     const parsed = charter.parseCharterToml(p_req.value.toml) catch
         return writeJsonErr(cfd, 400, "Bad Request", "invalid_charter_toml");
 
+    if (!parsed.hasPrincipalPubkey()) {
+        return writeJsonErr(cfd, 403, "Forbidden", "missing_principal_pubkey");
+    }
+
     var sig_ok = false;
     if (client.getMission(null)) |m| {
         if (m.is_sealed != 0 and m.has_pubkey != 0) {
@@ -194,12 +216,18 @@ fn handlePostPropose(
                 m.principal_pubkey,
             );
         } else {
-            sig_ok = !parsed.hasPrincipalPubkey() or
-                charter_crypto.verifyCharterSignature(&parsed, null);
+            sig_ok = charter_crypto.verifyCharterSignature(&parsed, null);
         }
     } else |_| {
-        sig_ok = !parsed.hasPrincipalPubkey() or
-            charter_crypto.verifyCharterSignature(&parsed, null);
+        if (client.dev_fd != null) {
+            return writeJsonErr(
+                cfd,
+                500,
+                "Internal Server Error",
+                "mission_err",
+            );
+        }
+        sig_ok = charter_crypto.verifyCharterSignature(&parsed, null);
     }
     if (!sig_ok) {
         return writeJsonErr(cfd, 403, "Forbidden", "invalid_charter_sig");
@@ -387,6 +415,12 @@ pub fn joinPeerEndpoint(
     if (!checkPrincipalMatches(client, &p_rec)) {
         return error.PrincipalMismatch;
     }
+    const epoch_ok = try fencing.checkAndUpdatePeerEpoch(
+        allocator,
+        p_rec.node_pubkey,
+        p_rec.failover_epoch,
+    );
+    if (!epoch_ok) return error.StaleFailoverEpoch;
 
     var saved = p_rec;
     saved.last_seen_ts = protocol.nowUnixSec();
@@ -402,10 +436,15 @@ pub fn joinPeerEndpoint(
                     charter_crypto.verifyCharterSignature(&rem_c, null))
                 {
                     if (rem_c.toMissionArgs(true)) |ma| {
-                        _ = client.sealMission(&ma) catch {};
-                        charter_ops.saveActiveCharterFile(
-                            parsed.value.active_toml,
-                        );
+                        if (client.dev_fd == null) {
+                            charter_ops.saveActiveCharterFile(
+                                parsed.value.active_toml,
+                            );
+                        } else if (client.sealMission(&ma)) |_| {
+                            charter_ops.saveActiveCharterFile(
+                                parsed.value.active_toml,
+                            );
+                        } else |_| {}
                     } else |_| {}
                 }
             } else |_| {}
@@ -423,6 +462,7 @@ pub fn joinPeerEndpoint(
             .approved_stake_pages = p_rec.approved_stake_pages,
             .rejected_stake_pages = p_rec.rejected_stake_pages,
             .last_seen_ts = saved.last_seen_ts,
+            .failover_epoch = p_rec.failover_epoch,
             .signature = try allocator.dupe(u8, p_rec.signature),
         },
         .active_toml = try allocator.dupe(u8, parsed.value.active_toml),

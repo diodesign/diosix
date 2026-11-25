@@ -216,7 +216,10 @@ pub fn loadGuestManifestPolicy(
 ) !PkgPolicy {
     const raw_buf = try allocator.alloc(u8, common.MAX_MANIFEST_SIZE);
     defer allocator.free(raw_buf);
-    const len = client.getManifest(cid, raw_buf) catch 0;
+    const len = if (client.dev_fd != null)
+        try client.getManifest(cid, raw_buf)
+    else
+        client.getManifest(cid, raw_buf) catch 0;
     return parsePolicy(allocator, raw_buf[0..len]);
 }
 
@@ -229,7 +232,7 @@ pub fn updateChildPkgHeaders(
 ) !void {
     const raw_buf = try allocator.alloc(u8, common.MAX_MANIFEST_SIZE);
     defer allocator.free(raw_buf);
-    const len = client.getManifest(cid, raw_buf) catch 0;
+    const len = try client.getManifest(cid, raw_buf);
     const updated = try formatManifestWithPkgHeaders(
         allocator,
         raw_buf[0..len],
@@ -322,12 +325,13 @@ pub fn applyRunPackagesPolicy(
     client: *api.DiosixClient,
     child_cid: usize,
     packages_opt: ?[]const u8,
-) void {
-    var self_pol = loadGuestManifestPolicy(
+) !void {
+    try checkRunPackagesCeiling(allocator, client, packages_opt);
+    var self_pol = try loadGuestManifestPolicy(
         allocator,
         client,
         common.CID_SELF,
-    ) catch return;
+    );
     defer self_pol.deinit(allocator);
 
     var owned_allow: ?[]u8 = null;
@@ -335,33 +339,25 @@ pub fn applyRunPackagesPolicy(
     const allow_csv: ?[]const u8 = if (packages_opt) |p|
         common.trimWhitespace(p)
     else if (!self_pol.allow_all) blk: {
-        owned_allow = formatCsv(
-            allocator,
-            self_pol.allow.items,
-            "none",
-        ) catch return;
+        owned_allow = try formatCsv(allocator, self_pol.allow.items, "none");
         break :blk owned_allow.?;
     } else null;
 
     var owned_deny: ?[]u8 = null;
     defer if (owned_deny) |od| allocator.free(od);
     const deny_csv: ?[]const u8 = if (self_pol.deny.items.len > 0) blk: {
-        owned_deny = formatCsv(
-            allocator,
-            self_pol.deny.items,
-            "none",
-        ) catch return;
+        owned_deny = try formatCsv(allocator, self_pol.deny.items, "none");
         break :blk owned_deny.?;
     } else null;
 
     if (allow_csv != null or deny_csv != null) {
-        updateChildPkgHeaders(
+        try updateChildPkgHeaders(
             allocator,
             client,
             child_cid,
             allow_csv,
             deny_csv,
-        ) catch {};
+        );
     }
 }
 

@@ -200,8 +200,8 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
 * `--ip <address>`: Static private IP address (defaults to the caller's virtual
   subnet, such as `10.0.3.<cid>` at depth 0 or `10.0.<3+depth>.<cid>` in nested
   child VMs).
-* `--net <none|local|wan|router>`: Network policy for the child VM (defaults to
-  `local`, or inferred from `--domain` capabilities in `system.toml`):
+* `--net <none|local|wan|router>`: Network policy for the child VM (defaults
+  to `local`, or inferred from `--domain` capabilities):
   * `none`: Air-gaps the VM in M-mode so all network transmission and reception
     is rejected.
   * `local`: Enables a host-only management link to the parent VM while
@@ -214,6 +214,9 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
 * `--net-via <vm|cid>`: Routes all traffic from this child VM through a
   designated sibling router VM, permitting layer-2 (L2) frames between the two
   VMs while blocking direct WAN bypass and other sibling traffic.
+* `--init-from <snap_id>`: Stages a child's physical RAM pages from a verified
+  snapshot checkpoint while vCPUs remain stopped, re-seeds `# diosix-clone-id:`,
+  re-attenuates capabilities against parent policy, and starts the VM.
 * `--packages <*|none|pkg1,pkg2>`: Restricts Alpine `apk` packages permitted to
   the child VM (`*` for parent's full ceiling, `none`, or a comma-separated
   allowlist), enforced monotonically against the caller's own ceiling.
@@ -297,15 +300,16 @@ dsx net route <vm|cid> --via <router-vm|cid|root>
 
 * `status` (or `list`): Lists each active child VM's CID, name, IP, mode
   (`none`, `local`, `wan`, `router`), upstream gateway, and WAN state.
-* `grant <vm|cid> [wan|router|local]`: Grants outbound WAN access (`wan` by
-  default) or router role (`router`) to a running child VM.
+* `grant <vm|cid> [wan|router|local|none]`: Grants outbound WAN access (`wan` by
+  default) or router role to a running child VM (clamped to the parent's own
+  network ceiling) and persists the mode to `guests.toml`.
 * `revoke <vm|cid>`: Revokes WAN access from `<vm|cid>`, returning it to
   `local` (parent SSH only).
 * `isolate <vm|cid>`: Air-gaps `<vm|cid>` in M-mode, blocking all packet
   transmission and reception.
 * `route <vm|cid> --via <router-vm|cid|root>`: Chains `<vm|cid>`'s network
-  traffic through `<router-vm>` or restores direct parent routing
-  (`--via root`).
+  traffic through `<router-vm>` (rejected for `none` air-gapped VMs) or restores
+  direct parent routing (`--via root`).
 
 ---
 
@@ -424,9 +428,10 @@ dsx stop self
 ---
 
 ### `dsx restart`
-Stops a running child VM and boots it again using the image, vCPU count, RAM
-size, attached media, IP address, and hardware trust flag recorded in
-`/run/diosix/guests.toml`.
+Validates that the target child VM is registered in `/run/diosix/guests.toml`,
+stops it, and boots it again using the saved image, vCPU count, RAM size,
+attached media, IP address, upstream router CID, manifest capability policies,
+and hardware trust flag.
 
 ```bash
 dsx restart <name|cid>
@@ -566,19 +571,20 @@ dsx disk delete user-data
 ---
 
 ### `dsx snapshot`
-Saves, lists, restores, and deletes live child RAM checkpoints (up to 64 MiB)
-and quota metadata in `/var/lib/diosix/snapshots/`.
+Saves, lists, restores, and deletes live child RAM checkpoints and quota
+metadata (including `base_gpa`) in `/var/lib/diosix/snapshots/`.
 
 ```bash
 dsx snapshot <subcmd> [options]
 ```
 
 Subcommands:
-* `save <name|cid> [snap_id]` (alias: `create`): Saves up to 64 MiB of a
-  running child VM's RAM pages and quota metadata.
+* `save <name|cid> [snap_id]` (alias: `create`): Saves a running child VM's
+  RAM pages, `base_gpa`, and quota metadata.
 * `list [--json]` (or `ls`): Lists saved snapshots and their target VMs.
 * `restore [vm] <snap_id>`: Restores saved RAM pages and quota limits onto the
-  matching child VM.
+  matching child VM; rejects `.jail` targets and re-attenuates network and
+  package policies against current parent ceilings.
 * `delete [vm] <snap_id>` (or `rm`): Deletes `<snap_id>` and its saved memory
   image.
 
@@ -733,34 +739,45 @@ consensus frames, steward resets, and standby root VM failover (alias:
 
 ```bash
 dsx charter \
-    <status|deploy|keygen|sign|verify|disseminate|vote|propose> [options]
+    <status|contract|deploy|keygen|sign|verify|disseminate|vote> [opts]
 dsx charter \
-    <ratify|whisper|reset-steward|failover|audit> [options]
+    <propose|ratify|whisper|reset-steward|failover|audit> [opts]
 ```
 
 Subcommands:
 * `status [--file <path>] [--json]`: Shows the parsed charter (`[charter]`,
-  `[spec]`, and `[invariants]`), SHA-256 digest, Ed25519 principal signature
-  state, M-mode seal status, conserved stake tally, quorum settings, minimum
-  steward count, standby root flag, and failover epoch.
-* `deploy [--file <path>] [--json]` (alias: `seal`): Hashes
-  `/etc/diosix/charter.toml`, verifies any attached `[principal]` Ed25519
-  signature and `[spec]`/`[invariants]` anti-ransomware checks, and seals the
-  charter and mission in M-mode (`SEAL_CHARTER` and `SEAL_MISSION`). Amending
+  `[spec]`, and `[invariants]` including `max_host_stake_pages`), SHA-256
+  digest, Ed25519 principal signature state, M-mode seal status, conserved
+  stake tally, quorum settings, minimum steward count, standby root flag,
+  failover epoch, containment mode, and `root_heartbeat_ticks`.
+* `contract [--file <path>] [--json]`: Evaluates bilateral
+  `[contract.principal_provides]` and `[contract.agent_delivers]` obligations
+  against live system state (LLM credentials, quotas, required packages and
+  images, WAN uplink), prints `FULFILLED` or `BREACHED`, and posts
+  `principal_contract_breach` on parent board topic `contract` when breached.
+* `deploy [--file <path> | --bundle <dir>] [--json]` (alias: `seal`): Loads
+  either `/etc/diosix/charter.toml` or a directory mission bundle read once in
+  memory with `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)` (staging optional
+  `INSTRUCTIONS.md`, `RULES.md`, and `skills/<name>/SKILL.md` atomically under
+  `/var/lib/diosix/charter/bundle/`), verifies any attached `[principal]`
+  Ed25519 signature, file digests, and `[spec]`/`[invariants]` anti-ransomware
+  checks, and seals in M-mode (`SEAL_CHARTER` and `SEAL_MISSION`). Amending
   an already-sealed principal mission requires both a fresh valid Ed25519
   signature and supermajority approval (`>= stake_quorum_pct`, default `67%`)
   across conserved physical RAM stake.
 * `keygen [--priv <path>] [--pub <path>] [--json]`: Generates a mode `0600`
   Ed25519 principal keypair (`/etc/diosix/keys/principal.key` and
   `principal.pub` by default).
-* `sign [--file <path>] [--key <priv>] [--rotate-from <old_priv>]`
-  `[--out <path>] [--json]`: Stamps `[principal]`, computes the canonical
-  mission digest, writes the Ed25519 signature into `charter.toml`, and
-  optionally chains `previous_signature` when rotating principal keys.
-* `verify [--file <path>] [--against <baseline>] [--pubkey <hex>] [--json]`:
-  Verifies the attached Ed25519 signature and checks transitions against an
-  active baseline charter (rejecting zero-replica drops or unratified volume
-  encryption/wipe flags even if validly signed).
+* `sign [--file <path> | --bundle <dir>] [--key <priv>]`
+  `[--rotate-from <old_priv>] [--out <path>] [--json]`: Stamps `[principal]`
+  and `[bundle]` SHA-256 digests when signing a directory bundle, writes the
+  Ed25519 signature into `charter.toml`, and optionally chains
+  `previous_signature` when rotating principal keys.
+* `verify [--file <path> | --bundle <dir>] [--against <baseline>]`
+  `[--pubkey <hex>] [--json]`: Verifies the attached Ed25519 signature,
+  checks `[bundle]` SHA-256 file integrity on directory bundles, and enforces
+  transition invariants against an active baseline charter (rejecting
+  zero-replica drops or unratified volume encryption/wipe flags).
 * `disseminate [--file <path>] [--port P] [--json]`: Stages
   `/run/diosix/charter-pending.toml` and broadcasts the signed proposal down
   the local `dsx board` on topic `charter` for child VMs to inspect and vote.
@@ -823,8 +840,10 @@ Subcommands:
   a fresh `APKINDEX.tar.gz` from `BOOT_SERVER` (on diskless nodes), the
   upstream parent proxy, or the Alpine CDN into `/var/cache/diosix/pkg/`.
 * `serve [--port P] [--daemon]`: Starts the attenuating APK proxy server, which
-  also serves `GET /v1/images/diosix-node.elf` to non-leaf child stewards and
-  returns `403 Forbidden` when `LEAF_NO_CHILDREN` is set.
+  also serves `GET /v1/images/diosix-node.elf` to non-leaf child stewards
+  (`403 Forbidden` when `LEAF_NO_CHILDREN` is set) and per-workload attenuated
+  mission endpoints under `/v1/mission/` (`manifest.json`, `instructions.md`,
+  `rules.md`, `skills/<name>/SKILL.md`, and `skills/<name>/<subpath>`).
 
 Examples:
 ```bash
@@ -842,15 +861,21 @@ board (`diosix0:8485`). Child VMs can only post to `target_cid = 0` (`all` or
 fails with HTTP `403 Forbidden`.
 
 ```bash
-dsx board <post|list|status|policy|serve> [options]
+dsx board <post|list|trace|status|policy|serve> [options]
 ```
 
 Subcommands:
-* `post <message> [--topic T] [--to all|parent|vm|cid] [--parent|--local]`
-  `[--port P] [--json]`: Appends a message to the board.
+* `post <message> [--topic T] [--to all|parent|vm|cid] [--inputs <h1,h2>]`
+  `[--parent|--local] [--port P] [--json]`: Appends a message to the board with
+  optional causal provenance references.
 * `list [--topic T] [--since <seq>] [--parent|--local] [--port P] [--json]`:
-  Lists entries visible to the caller (`target_cid = 0`, addressed to the
-  caller, or authored by the caller).
+  Lists entries visible to the caller (own posts, direct messages to the caller,
+  or genuine parent broadcasts; peer `charter_vote` entries remain hidden from
+  siblings). Parent-only topics `task`, `charter`, and `contract` require
+  `author_cid == 0`.
+* `trace <seq|hash> [--forward|--backward] [--parent|--local] [--port P]`
+  `[--json]`: Traces forward taint reachability or backward provenance across
+  board DAG links.
 * `status [--parent|--local] [--port P] [--json]`: Queries board count and
   hash-chain verification status.
 * `policy [--allow-topics <*|csv>] [--mute <vm|cid>] [--unmute <vm|cid>]`:
@@ -878,7 +903,8 @@ brain while conserving tokens and micro-USD (`cost_micros_usd`). Guests can also
 launch the daemon with in-guest user hygiene via `/usr/sbin/diosix-agent-start`.
 
 ```bash
-dsx agent <status|ask|set-key|quota|grant|proxy|step|run> [options]
+dsx agent <status|ask|chat|skills|skill|set-key|quota|grant> [options]
+dsx agent <hold|release|proxy|step|run> [options]
 ```
 
 Subcommands:
@@ -888,30 +914,54 @@ Subcommands:
   Queries the local or parent thinking gateway (`POST /v1/infer`) using the
   requested thinking level (`minimal`, `low`, `medium`, or `high`) and reports
   exact token and micro-USD usage.
+* `chat [<message>] [--once <msg>] [--json]`: Opens an interactive operator
+  chat session (or answers one turn with `--once`) grounded on live hypervisor
+  VM/RAM telemetry, charter and `[contract.*]` status, `:8485` board state, and
+  loaded skills, persisting history to `/var/lib/diosix/agent/chat.jsonl`.
+* `skills [--json]`: Lists available `agentskills.io` `SKILL.md` bundles from
+  built-in platform skills (`/usr/share/diosix/skills/`) and deployed mission
+  skills filtered by caller unit allowlists.
+* `skill <name> [--ref <subpath>] [--json]`: Prints a skill's parsed `SKILL.md`
+  body or a specific safe sub-document (`references/`, `scripts/`, `assets/`)
+  opened with `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)`.
 * `set-key --provider <P> [--key <secret>] [--endpoint <url>] [--json]`: Stores
   upstream provider credentials atomically (`0600`) on a root VM; rejected on
   child VMs.
 * `quota [<vm|cid|self>] [--json]`: Displays conserved token, micro-USD,
   thinking-tier, and per-minute rate limits (`rpm`, `tpm`) from `GET /v1/quota`
   or the gateway ledger.
-* `grant <vm|cid> [--tokens N|+N] [--budget-usd USD|+USD] [--max-thinking T]
-  [--rpm N] [--tpm N] [--json]`: Delegates or tops up a direct child VM's token
+* `grant <vm|cid> [--tokens N|+N] [--budget-usd USD|+USD] [--max-thinking T]`
+  `[--rpm N] [--tpm N] [--json]`: Delegates or tops up a direct child VM's token
   and USD budget within the caller's available ceiling and syncs child manifest
   directives.
+* `hold <vm|cid> [--mode restricted|jail] [--json]`: Applies M-mode subtree
+  containment and records a monotonic `fence_seq` quarantine hold enforced at
+  gateway admission and settlement (`HTTP 423`).
+* `release <vm|cid> [--ack-seq N] [--wipe-agent-state] [--json]`: Releases a
+  quarantine hold after matching `--ack-seq`, optionally deleting local state on
+  `self` or stamping `# diosix-agent-wipe-ts:` into a child manifest so it
+  clears its checkpoint state files before restoring `.normal` mode.
 * `proxy [--port P] [--daemon]`: Starts the HTTP thinking gateway (`POST
   /v1/infer`, `GET /v1/quota`, and legacy `POST /v1/chat/completions`) on
   `127.0.0.1` and `diosix0`, binding direct children via kernel MAC ARP state.
-* `step [--json]`: Runs one reconciliation tick: polls charter proposals and
-  votes via `VOTE_MISSION`, executes grounded `topic=task` actions (`spawn_vm`
+* `step [--json]`: Runs one reconciliation tick: audits bilateral
+  `[contract.*]` clauses (`principal_contract_breach` on `contract` topic),
+  syncs attenuated mission files from parent `:8080` `/v1/mission/` on child
+  VMs, polls charter proposals and votes via `VOTE_MISSION`, executes up to 3
+  Observe-Act-Verify turns with progressive `agentskills.io` disclosure
+  (`read_skill`, `read_skill_ref`), grounded `topic=task` actions (`spawn_vm`
   with automatic parent `/v1/images/diosix-node.elf` fetch on stewards,
-  `ssh_child`, `grant_quota`), heals unread child `topic=alert` events
-  (`repair_receipt`), and seals amendments on top-level VMs.
+  `ssh_child`, `grant_quota`, `report_board`, `delegate_task`), heals unread
+  child `topic=alert` events (`repair_receipt`), and seals amendments on
+  top-level VMs.
 * `run [--interval S] [--daemon]`: Runs `step` continuously every `S` seconds
   (default `5`).
 
 Examples:
 ```bash
 dsx agent set-key --provider openrouter --key sk-or-...
+dsx agent skills --json
+dsx agent chat --once "summarize fleet health and contract state"
 dsx agent grant web-leaf --tokens 4096 --budget-usd 0.05 --max-thinking low
 dsx agent ask "verify database replica health" --thinking low --json
 dsx agent quota web-leaf --json
@@ -936,9 +986,12 @@ Subcommands:
   serving Ed25519-signed node state (`GET /v1/swarm/status`), peer handshake and
   charter adoption (`POST /v1/swarm/join`), and fleet proposal dissemination
   (`POST /v1/swarm/propose`).
-* `join <ip[:port]> [--json]`: Exchanges signed host identity records with a
-  peer host and adopts its sealed `v1` principal-signed charter if the local
-  host is not yet sealed.
+* `join <ip[:port]> [--json]`: Exchanges signed host identity records (including
+  `flock`-serialized monotonic `failover_epoch` fencing and clamped stake
+  accounting) with a peer host and adopts its sealed `v1` principal-signed
+  charter if the local host is not yet sealed. Zero-stake unsealed hosts can
+  bootstrap against a sealed host before adopting its charter, while proposals
+  and stake tallies enforce `principal_pubkey` matching once sealed.
 * `propose --file <toml> [--json]`: Evaluates a signed proposal locally and
   disseminates it across every peer host's board and child tree.
 * `sync [--json]`: Refreshes peer liveness and state across the local peer list.

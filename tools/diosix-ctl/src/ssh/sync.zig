@@ -154,7 +154,18 @@ pub fn copyFileOverSsh(
             _ = linux.close(dn_fd);
         }
 
+        const dest_span = std.mem.span(dest_str.ptr);
+        const host_ip = if (std.mem.indexOfScalar(u8, dest_span, '@')) |at|
+            dest_span[at + 1 ..]
+        else
+            dest_span;
+        const kh_mod = @import("../ssh/quote.zig");
+        const kh_opt: [:0]const u8 = if (kh_mod.hasKnownHostEntry(host_ip))
+            "StrictHostKeyChecking=yes"
+        else
+            "StrictHostKeyChecking=accept-new";
         const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+            "HOME=/root",
             "PATH=/usr/sbin:/usr/bin:/sbin:/bin:" ++
                 "/usr/local/sbin:/usr/local/bin",
             null,
@@ -162,17 +173,25 @@ pub fn copyFileOverSsh(
         for (sysconfig.SSH_CLIENT_BINS) |bin| {
             var z_bin_buf: [common.MAX_PATH_LEN]u8 = undefined;
             const bin_z = common.toPathZ(bin, &z_bin_buf) orelse continue;
-            var argv_buf: [12:null]?[*:0]const u8 = @splat(null);
+            const is_db = std.mem.endsWith(u8, bin, "dbclient");
+            var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
             var argc: usize = 0;
             argv_buf[argc] = bin_z.ptr;
             argc += 1;
+            if (!is_db) {
+                argv_buf[argc] = "-F";
+                argv_buf[argc + 1] = sysconfig.DEV_NULL_PATH;
+                argv_buf[argc + 2] = "-o";
+                argv_buf[argc + 3] = "BatchMode=yes";
+                argc += 4;
+            }
             if (key_str) |ks| {
                 argv_buf[argc] = "-i";
                 argv_buf[argc + 1] = ks.ptr;
                 argc += 2;
             }
             argv_buf[argc] = "-o";
-            argv_buf[argc + 1] = "StrictHostKeyChecking=accept-new";
+            argv_buf[argc + 1] = kh_opt.ptr;
             argv_buf[argc + 2] = dest_str.ptr;
             argv_buf[argc + 3] = remote_cmd_z.ptr;
             argv_buf[argc + 4] = null;

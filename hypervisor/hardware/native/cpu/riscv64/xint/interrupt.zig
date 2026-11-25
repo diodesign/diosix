@@ -13,6 +13,7 @@ const xint = @import("../xint.zig");
 const pcore = @import("../../../../../core/pcore.zig");
 const vcore = @import("../../../../../core/vcore.zig");
 const scheduler = @import("../../../../../core/scheduler.zig");
+const status = @import("../../../../../core/status.zig");
 const config = @import("config");
 
 const EXT_IRQ_MIP_MASK: usize = riscv.MIP.SEIP | riscv.MIP.MEIP;
@@ -78,6 +79,7 @@ pub fn handleInterrupt(irq: xint.IRQ, context: *riscv.ThreadContext) void {
 
 fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     riscv.setTimer(riscv.TIMER_INFINITY);
+    status.maybeEmit(riscv.readTime());
     var next_timer: u64 = riscv.TIMER_INFINITY;
     var woke_any = false;
 
@@ -96,7 +98,7 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     // 2. Deliver to any blocked vCores whose timers expired.
     if (wakeExpiredBlockedVCores(pcpu, &next_timer)) woke_any = true;
 
-    riscv.setTimer(next_timer);
+    riscv.setTimer(status.clampTimer(next_timer));
 
     // Signal preemption to emulated vCPU or reschedule on timeslice/wake.
     if (pcpu.active_vcore) |opaque_vc| {
@@ -437,7 +439,7 @@ pub fn programHardwareTimerAndMie(
     if (next_timer == riscv.TIMER_INFINITY or next_timer > timeslice_target) {
         next_timer = timeslice_target;
     }
-    riscv.setTimer(next_timer);
+    riscv.setTimer(status.clampTimer(next_timer));
 }
 
 test "interrupt: clearClaimedExternalIrq re-enables MIE" {

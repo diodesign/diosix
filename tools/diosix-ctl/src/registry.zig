@@ -6,88 +6,14 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("common.zig");
-const manifest = @import("manifest.zig");
 const sysconfig = @import("sysconfig.zig");
+const iter_mod = @import("registry/iter.zig");
 
 pub const GUEST_REGISTRY_PATH = sysconfig.GUEST_REGISTRY_PATH;
-
-pub const GuestRegistryKey = enum {
-    cid,
-    name,
-    image,
-    vcpus,
-    ram,
-    disk,
-    cdrom,
-    ip,
-    trust,
-    status,
-};
-
-pub const GuestRegistryEntry = struct {
-    cid: usize = 0,
-    name: []const u8 = "",
-    image: []const u8 = "",
-    vcpus: usize = 1,
-    ram: []const u8 = "256 MB",
-    disk: []const u8 = "",
-    cdrom: []const u8 = "",
-    ip: []const u8 = "",
-    trust: []const u8 = "untrusted",
-    status: []const u8 = "running",
-};
-
-pub const GuestRegistryIter = struct {
-    lexer: manifest.ManifestLexer,
-    done: bool = false,
-
-    pub fn init(content: []const u8) GuestRegistryIter {
-        return .{ .lexer = manifest.ManifestLexer.init(content) };
-    }
-
-    pub fn next(self: *GuestRegistryIter) ?GuestRegistryEntry {
-        if (self.done) return null;
-        var entry = GuestRegistryEntry{};
-        while (true) {
-            const tok = self.lexer.next();
-            if (tok.tag == .eof) {
-                self.done = true;
-                if (entry.cid > 0 or entry.name.len > 0) return entry;
-                return null;
-            }
-            if (tok.tag == .bracket_open) {
-                if (entry.cid > 0 or entry.name.len > 0) return entry;
-                entry = GuestRegistryEntry{};
-                continue;
-            }
-            if (tok.tag == .ident or tok.tag == .string) {
-                const key = tok.val;
-                if (self.lexer.next().tag != .equals) continue;
-                const val = self.lexer.next().val;
-                if (std.meta.stringToEnum(GuestRegistryKey, key)) |gk| {
-                    switch (gk) {
-                        .cid => {
-                            entry.cid =
-                                std.fmt.parseInt(usize, val, 10) catch 0;
-                        },
-                        .name => entry.name = val,
-                        .image => entry.image = val,
-                        .vcpus => {
-                            entry.vcpus =
-                                std.fmt.parseInt(usize, val, 10) catch 1;
-                        },
-                        .ram => entry.ram = val,
-                        .disk => entry.disk = val,
-                        .cdrom => entry.cdrom = val,
-                        .ip => entry.ip = val,
-                        .trust => entry.trust = val,
-                        .status => entry.status = val,
-                    }
-                }
-            }
-        }
-    }
-};
+pub const GuestRegistryKey = iter_mod.GuestRegistryKey;
+pub const GuestSecurityFlags = iter_mod.GuestSecurityFlags;
+pub const GuestRegistryEntry = iter_mod.GuestRegistryEntry;
+pub const GuestRegistryIter = iter_mod.GuestRegistryIter;
 
 pub fn matchTarget(
     target_str: []const u8,
@@ -97,11 +23,7 @@ pub fn matchTarget(
 ) bool {
     if (target_cid > 0 and entry_cid == target_cid) return true;
     if (target_str.len == 0 or entry_name.len == 0) return false;
-    if (std.mem.eql(u8, target_str, entry_name)) return true;
-    if (target_cid == 0 and std.mem.startsWith(u8, entry_name, target_str)) {
-        return true;
-    }
-    return false;
+    return std.mem.eql(u8, target_str, entry_name);
 }
 
 pub fn findAttachedGuest(disk_path: []const u8, out_buf: []u8) []const u8 {
@@ -144,53 +66,208 @@ const REGISTRY_ENTRY_FMT =
     \\ip = "{s}"
     \\trust = "{s}"
     \\status = "{s}"
+    \\confidential = {}
+    \\steward = {}
+    \\standby_root = {}
+    \\leaf = {}
+    \\net_mode = "{s}"
+    \\upstream_cid = {d}
     \\
     \\
 ;
 
-pub fn removeGuestFromRegistry(target_cid: usize) void {
-    const content = common.readBinaryFile(
-        GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    ) catch return;
-    defer common.unmapBinaryFile(content);
+fn validateEntryStrings(
+    name: []const u8,
+    image: []const u8,
+    ram: []const u8,
+    disk: []const u8,
+    cdrom: []const u8,
+    ip: []const u8,
+    trust: []const u8,
+    status: []const u8,
+    net_mode: []const u8,
+) !void {
+    const fields = [_][]const u8{
+        name, image, ram, disk, cdrom, ip, trust, status, net_mode,
+    };
+    for (fields) |f| {
+        if (!common.isSafeTomlBasicStr(f)) return error.InvalidRegistryField;
+    }
+}
 
-    const allocator = std.heap.page_allocator;
+fn formatRegistryEntryAlloc(
+    allocator: std.mem.Allocator,
+    cid: usize,
+    name: []const u8,
+    image: []const u8,
+    vcpus: usize,
+    ram: []const u8,
+    disk: []const u8,
+    cdrom: []const u8,
+    ip: []const u8,
+    trust: []const u8,
+    status: []const u8,
+    sec: GuestSecurityFlags,
+) ![]u8 {
+    try validateEntryStrings(
+        name,
+        image,
+        ram,
+        disk,
+        cdrom,
+        ip,
+        trust,
+        status,
+        sec.net_mode,
+    );
+    return allocator.print(REGISTRY_ENTRY_FMT, .{
+        cid,              name,
+        image,            vcpus,
+        ram,              disk,
+        cdrom,            ip,
+        trust,            status,
+        sec.confidential, sec.steward,
+        sec.standby_root, sec.leaf,
+        sec.net_mode,     sec.upstream_cid,
+    });
+}
+
+fn appendFormattedEntry(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    e: GuestRegistryEntry,
+) !void {
+    const entry = try formatRegistryEntryAlloc(
+        allocator,
+        e.cid,
+        e.name,
+        e.image,
+        e.vcpus,
+        e.ram,
+        e.disk,
+        e.cdrom,
+        e.ip,
+        e.trust,
+        e.status,
+        .{
+            .confidential = e.confidential,
+            .steward = e.steward,
+            .standby_root = e.standby_root,
+            .leaf = e.leaf,
+            .net_mode = e.net_mode,
+            .upstream_cid = e.upstream_cid,
+        },
+    );
+    defer allocator.free(entry);
+    try out.appendSlice(allocator, entry);
+}
+
+fn rewriteRegistryAtPath(
+    allocator: std.mem.Allocator,
+    reg_path: []const u8,
+    lock_path: []const u8,
+    skip_cid: ?usize,
+    append_entry: ?GuestRegistryEntry,
+) !void {
+    var lk = try common.FileLock.acquireExclusive(lock_path);
+    defer lk.release();
+
+    common.ensureParentDir(reg_path);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
+    const content = common.readBinaryFile(
+        reg_path,
+        common.MAX_MANIFEST_SIZE,
+    ) catch |err| switch (err) {
+        error.FileNotFound => &[_]u8{},
+        else => return err,
+    };
+    defer if (content.len > 0) common.unmapBinaryFile(content);
+
     var iter = GuestRegistryIter.init(content);
     while (iter.next()) |e| {
-        if (e.cid >= common.CID_FIRST_CHILD and e.cid != target_cid) {
-            const entry = allocator.print(
-                REGISTRY_ENTRY_FMT,
-                .{
-                    e.cid,
-                    e.name,
-                    e.image,
-                    e.vcpus,
-                    e.ram,
-                    e.disk,
-                    e.cdrom,
-                    e.ip,
-                    e.trust,
-                    e.status,
-                },
-            ) catch {
-                // Rewriting now would silently delete the other guests.
-                common.printStr(OOM_REGISTRY_MSG);
-                return;
-            };
-            defer allocator.free(entry);
-            out.appendSlice(allocator, entry) catch {
-                common.printStr(OOM_REGISTRY_MSG);
-                return;
-            };
+        if (e.cid < common.CID_FIRST_CHILD) continue;
+        if (skip_cid) |sc| {
+            if (e.cid == sc) continue;
         }
+        try appendFormattedEntry(allocator, &out, e);
     }
+    if (append_entry) |ae| {
+        try appendFormattedEntry(allocator, &out, ae);
+    }
+    try common.writeFile(reg_path, out.items);
+}
 
-    common.writeFile(GUEST_REGISTRY_PATH, out.items) catch |err| {
+pub fn removeGuestFromRegistry(target_cid: usize) void {
+    rewriteRegistryAtPath(
+        std.heap.page_allocator,
+        GUEST_REGISTRY_PATH,
+        sysconfig.GUESTS_LOCK_PATH,
+        target_cid,
+        null,
+    ) catch |err| {
         common.printApiError("Update guest registry", err);
+    };
+}
+
+pub fn updateGuestNetModeInRegistryAtPath(
+    allocator: std.mem.Allocator,
+    reg_path: []const u8,
+    lock_path: []const u8,
+    target_cid: usize,
+    mode_str: []const u8,
+    upstream_cid: usize,
+) !void {
+    if (!common.isSafeTomlBasicStr(mode_str)) {
+        return error.InvalidRegistryField;
+    }
+    var lk = try common.FileLock.acquireExclusive(lock_path);
+    defer lk.release();
+
+    const content = common.readBinaryFile(
+        reg_path,
+        common.MAX_MANIFEST_SIZE,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer common.unmapBinaryFile(content);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var updated = false;
+    var iter = GuestRegistryIter.init(content);
+    while (iter.next()) |raw_e| {
+        if (raw_e.cid < common.CID_FIRST_CHILD) continue;
+        var e = raw_e;
+        if (e.cid == target_cid) {
+            e.net_mode = mode_str;
+            e.upstream_cid = upstream_cid;
+            updated = true;
+        }
+        try appendFormattedEntry(allocator, &out, e);
+    }
+    if (updated) {
+        try common.writeFile(reg_path, out.items);
+    }
+}
+
+pub fn updateGuestNetModeInRegistry(
+    allocator: std.mem.Allocator,
+    target_cid: usize,
+    mode_str: []const u8,
+    upstream_cid: usize,
+) void {
+    updateGuestNetModeInRegistryAtPath(
+        allocator,
+        GUEST_REGISTRY_PATH,
+        sysconfig.GUESTS_LOCK_PATH,
+        target_cid,
+        mode_str,
+        upstream_cid,
+    ) catch |err| {
+        common.printApiError("Update guest network registry", err);
     };
 }
 
@@ -205,35 +282,34 @@ pub fn saveGuestRegistry(
     ip: []const u8,
     trust: []const u8,
     status: []const u8,
+    sec: GuestSecurityFlags,
 ) void {
-    removeGuestFromRegistry(cid);
-    _ = linux.mkdir(sysconfig.RUN_DIOSIX_DIR, 0o755);
-
-    const allocator = std.heap.page_allocator;
-    const entry = allocator.print(REGISTRY_ENTRY_FMT, .{
-        cid, name, image, vcpus, ram, disk, cdrom, ip, trust, status,
-    }) catch {
-        common.printStr(OOM_REGISTRY_MSG);
-        return;
-    };
-    defer allocator.free(entry);
-
-    const flags: linux.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .APPEND = true,
-    };
-    const fd_res = linux.open(
+    rewriteRegistryAtPath(
+        std.heap.page_allocator,
         GUEST_REGISTRY_PATH,
-        flags,
-        common.DEFAULT_FILE_MODE,
-    );
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed >= 0) {
-        const fd: i32 = @intCast(fd_signed);
-        defer _ = linux.close(fd);
-        _ = linux.write(fd, entry.ptr, entry.len);
-    }
+        sysconfig.GUESTS_LOCK_PATH,
+        cid,
+        .{
+            .cid = cid,
+            .name = name,
+            .image = image,
+            .vcpus = vcpus,
+            .ram = ram,
+            .disk = disk,
+            .cdrom = cdrom,
+            .ip = ip,
+            .trust = trust,
+            .status = status,
+            .confidential = sec.confidential,
+            .steward = sec.steward,
+            .standby_root = sec.standby_root,
+            .leaf = sec.leaf,
+            .net_mode = sec.net_mode,
+            .upstream_cid = sec.upstream_cid,
+        },
+    ) catch |err| {
+        common.printApiError("Save guest registry", err);
+    };
 }
 
 const NAME_COL_WIDTH: usize = 20;
@@ -269,7 +345,37 @@ pub fn printGuestLine(
     );
 }
 
+/// Allocates and returns the registered IP string for a guest matching either
+/// `target_name` or `target_cid`.
+pub fn findGuestIpAlloc(
+    allocator: std.mem.Allocator,
+    target_name: ?[]const u8,
+    target_cid: ?usize,
+    custom_path: ?[]const u8,
+) ?[]u8 {
+    const path = custom_path orelse GUEST_REGISTRY_PATH;
+    const raw = common.readBinaryFile(path, common.MAX_MANIFEST_SIZE) catch
+        return null;
+    defer common.unmapBinaryFile(raw);
+    var iter = GuestRegistryIter.init(raw);
+    while (iter.next()) |e| {
+        const name_hit = if (target_name) |n|
+            (n.len > 0 and std.mem.eql(u8, e.name, n))
+        else
+            false;
+        const cid_hit = if (target_cid) |c|
+            (c >= common.CID_FIRST_CHILD and e.cid == c)
+        else
+            false;
+        if ((name_hit or cid_hit) and e.ip.len > 0) {
+            return allocator.dupe(u8, e.ip) catch null;
+        }
+    }
+    return null;
+}
+
 test "registry: matchTarget and GuestRegistryIter" {
+    _ = iter_mod;
     std.testing.refAllDecls(@This());
     const sample_pad = namePaddingSpaces("├─ trusted-svc");
     try std.testing.expectEqual(@as(usize, 6), sample_pad.len);
@@ -280,7 +386,52 @@ test "registry: matchTarget and GuestRegistryIter" {
     try std.testing.expect(matchTarget("2", 2, 2, "worker"));
     try std.testing.expect(!matchTarget("2", 2, 20, "20-worker"));
     try std.testing.expect(!matchTarget("", 0, 2, "worker"));
-    try std.testing.expect(matchTarget("work", 0, 2, "worker"));
+    try std.testing.expect(!matchTarget("work", 0, 2, "worker"));
+    try std.testing.expect(matchTarget("worker", 0, 2, "worker"));
+
+    const reg_path = "/tmp/diosix-test-registry.toml";
+    const lock_path = "/tmp/diosix-test-registry.lock";
+    defer {
+        var zb: [common.MAX_PATH_LEN]u8 = undefined;
+        if (common.toPathZ(reg_path, &zb)) |z| _ = linux.unlink(z.ptr);
+        if (common.toPathZ(lock_path, &zb)) |z| _ = linux.unlink(z.ptr);
+    }
+    try rewriteRegistryAtPath(
+        std.testing.allocator,
+        reg_path,
+        lock_path,
+        null,
+        .{
+            .cid = 2,
+            .name = "web",
+            .net_mode = "local",
+            .upstream_cid = 0,
+        },
+    );
+    try updateGuestNetModeInRegistryAtPath(
+        std.testing.allocator,
+        reg_path,
+        lock_path,
+        2,
+        "router",
+        3,
+    );
+    const saved = try common.readBinaryFile(reg_path, common.MAX_MANIFEST_SIZE);
+    defer common.unmapBinaryFile(saved);
+    var r_iter = GuestRegistryIter.init(saved);
+    const rec = r_iter.next().?;
+    try std.testing.expectEqualStrings("router", rec.net_mode);
+    try std.testing.expectEqual(@as(usize, 3), rec.upstream_cid);
+    try std.testing.expectError(
+        error.InvalidRegistryField,
+        rewriteRegistryAtPath(
+            std.testing.allocator,
+            reg_path,
+            lock_path,
+            null,
+            .{ .cid = 2, .name = "bad\"name" },
+        ),
+    );
 
     const sample =
         \\[[guest]]

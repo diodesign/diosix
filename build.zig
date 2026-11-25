@@ -21,7 +21,7 @@ const GuestProfile = enum { node, usable, minimal, cli };
 const hypervisor_conf_text = @embedFile(layout.metadata.hypervisor_conf);
 
 fn parseConfU32(comptime key: []const u8) u32 {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(50_000);
     var lines = std.mem.splitScalar(u8, hypervisor_conf_text, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
@@ -289,6 +289,7 @@ pub fn build(b: *std.Build) !void {
     const def_child_ram = comptime parseConfU32("CHILD_RAM_DEFAULT_MB");
     const def_emu_vcores = comptime parseConfU32("MAX_EMULATED_VCORES");
     const def_batch_sz = comptime parseConfU32("INSTRUCTION_BATCH_SIZE");
+    const def_status_sec = comptime parseConfU32("STATUS_INTERVAL_SEC");
 
     const hypervisor_options = b.addOptions();
     hypervisor_options.addOption(bool, "legacy_cpu", legacy_cpu);
@@ -323,6 +324,12 @@ pub fn build(b: *std.Build) !void {
             "instruction-batch-size",
             "Dynarec batch size",
             def_batch_sz,
+        },
+        .{
+            "status_interval_sec",
+            "status-interval-sec",
+            "Debug status interval (s)",
+            def_status_sec,
         },
     }) |opt| {
         const val = optU32(b, opt[1], opt[2], opt[3]);

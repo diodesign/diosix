@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const net = @import("../net.zig");
+const ssh = @import("../ssh.zig");
 const manifest = @import("../manifest.zig");
 const owned = @import("owned.zig");
 const passthrough = @import("passthrough.zig");
@@ -43,6 +44,7 @@ pub const RunOption = enum {
     @"-a",
     @"--net",
     @"--net-via",
+    @"--init-from",
     @"--packages",
     @"--leaf",
     @"--max-children",
@@ -82,6 +84,7 @@ pub const ParsedRunOptions = struct {
     dtb_path: ?[]const u8 = null,
     net_mode: ?net.NetMode = null,
     net_via_str: ?[]const u8 = null,
+    init_from_snap: ?[]const u8 = null,
     packages_str: ?[]const u8 = null,
     is_leaf: bool = false,
     max_children: ?usize = null,
@@ -101,6 +104,17 @@ pub const ParsedRunOptions = struct {
         undefined,
     keep_fdt_count: usize = 0,
 };
+
+pub fn isValidGuestIpv4(ip: []const u8) bool {
+    if (ip.len == 0 or ip[0] == '-') return false;
+    if (ssh.parseIpv4(ip) == null) return false;
+    if (std.mem.eql(u8, ip, "0.0.0.0") or
+        std.mem.eql(u8, ip, "255.255.255.255"))
+    {
+        return false;
+    }
+    return true;
+}
 
 fn takeOpt(
     args: []const [*:0]const u8,
@@ -134,12 +148,27 @@ pub fn parseRunArgs(
         if (std.meta.stringToEnum(RunOption, span)) |opt| {
             switch (opt) {
                 .@"--name", .@"-n" => {
-                    opts.vm_name = takeOpt(args, &i, "--name") orelse
+                    const vn = takeOpt(args, &i, "--name") orelse return null;
+                    if (!common.isValidVmIdentifier(vn)) {
+                        common.printFmt(
+                            "Error: Invalid VM name '{s}'.\n",
+                            .{vn},
+                        );
                         return null;
+                    }
+                    opts.vm_name = vn;
                 },
                 .@"--domain" => {
-                    opts.domain_name = takeOpt(args, &i, "--domain") orelse
+                    const dn = takeOpt(args, &i, "--domain") orelse
                         return null;
+                    if (!common.isValidVmIdentifier(dn)) {
+                        common.printFmt(
+                            "Error: Invalid domain name '{s}'.\n",
+                            .{dn},
+                        );
+                        return null;
+                    }
+                    opts.domain_name = dn;
                 },
                 .@"--manifest", .@"-m" => {
                     opts.manifest_path = takeOpt(args, &i, "--manifest") orelse
@@ -201,7 +230,15 @@ pub fn parseRunArgs(
                         return null;
                 },
                 .@"--ip" => {
-                    opts.ip_str = takeOpt(args, &i, "--ip") orelse return null;
+                    const ip = takeOpt(args, &i, "--ip") orelse return null;
+                    if (!isValidGuestIpv4(ip)) {
+                        common.printFmt(
+                            "Error: Invalid '--ip' address '{s}'.\n",
+                            .{ip},
+                        );
+                        return null;
+                    }
+                    opts.ip_str = ip;
                 },
                 .@"--trusted" => opts.trusted = true,
                 .@"--untrusted" => opts.trusted = false,
@@ -229,6 +266,15 @@ pub fn parseRunArgs(
                 .@"--net-via" => {
                     opts.net_via_str = takeOpt(args, &i, "--net-via") orelse
                         return null;
+                },
+                .@"--init-from" => {
+                    const sid = takeOpt(args, &i, "--init-from") orelse
+                        return null;
+                    if (!common.isSafeIdentifier(sid)) {
+                        common.printStr("Error: Invalid '--init-from' ID.\n");
+                        return null;
+                    }
+                    opts.init_from_snap = sid;
                 },
                 .@"--packages" => {
                     opts.packages_str = takeOpt(args, &i, "--packages") orelse
@@ -391,4 +437,9 @@ test "vm/run_opts: parses Phase 3 leaf, stake, and LLM budget flags" {
         RunOption.@"--keep-fdt",
         std.meta.stringToEnum(RunOption, "--keep-fdt").?,
     );
+    try std.testing.expect(isValidGuestIpv4("10.0.3.10"));
+    try std.testing.expect(!isValidGuestIpv4("10.0.3.10/24"));
+    try std.testing.expect(!isValidGuestIpv4("0.0.0.0"));
+    try std.testing.expect(!isValidGuestIpv4("255.255.255.255"));
+    try std.testing.expect(!isValidGuestIpv4("-evil"));
 }

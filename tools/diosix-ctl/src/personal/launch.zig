@@ -27,18 +27,9 @@ pub const ActiveDesktop = struct {
     }
 };
 
-pub fn makeParentDir(path: []const u8) void {
-    const dir = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx|
-        path[0..idx]
-    else
-        return;
-    var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    if (common.toPathZ(dir, &z_buf)) |z| {
-        _ = linux.mkdir(z.ptr, 0o755);
-    }
-}
-
-pub fn loadEffectiveConfig(allocator: std.mem.Allocator) !config.PersonalConfig {
+pub fn loadEffectiveConfig(
+    allocator: std.mem.Allocator,
+) !config.PersonalConfig {
     const cands = [_][]const u8{
         sysconfig.PERSONAL_STATE_CONFIG_PATH,
         sysconfig.PERSONAL_CONFIG_PATH,
@@ -59,14 +50,17 @@ pub fn saveEffectiveConfig(
     const toml = try config.serializePersonalConfig(allocator, cfg);
     defer allocator.free(toml);
 
-    makeParentDir(sysconfig.PERSONAL_CONFIG_PATH);
+    common.ensureParentDir(sysconfig.PERSONAL_CONFIG_PATH);
     try common.writeFile(sysconfig.PERSONAL_CONFIG_PATH, toml);
 
     var state_z: [common.MAX_PATH_LEN]u8 = undefined;
     if (common.toPathZ(sysconfig.VAR_LIB_DIOSIX_DIR, &state_z)) |sz| {
         if (common.fileExistsPath(sz.ptr)) {
-            makeParentDir(sysconfig.PERSONAL_STATE_CONFIG_PATH);
-            common.writeFile(sysconfig.PERSONAL_STATE_CONFIG_PATH, toml) catch {};
+            common.ensureParentDir(sysconfig.PERSONAL_STATE_CONFIG_PATH);
+            common.writeFile(
+                sysconfig.PERSONAL_STATE_CONFIG_PATH,
+                toml,
+            ) catch {};
         }
     }
 }
@@ -96,7 +90,7 @@ pub fn readActiveDesktop(client: *api.DiosixClient) ?ActiveDesktop {
 }
 
 fn writeActiveDesktop(cid: usize, profile_name: []const u8) void {
-    makeParentDir(sysconfig.PERSONAL_CID_PATH);
+    common.ensureParentDir(sysconfig.PERSONAL_CID_PATH);
     var buf: [128]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, "{d}:{s}\n", .{
         cid,

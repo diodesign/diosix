@@ -12,6 +12,7 @@ const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const interface = @import("interface").sbi;
 const sbi_core = @import("sbi.zig");
+const ipc = @import("sbi/ipc.zig");
 const main = @import("../main.zig");
 
 pub const plic = @import("passthrough/plic.zig");
@@ -157,8 +158,14 @@ pub fn handleMapChildMmio(
     if ((args.flags & ~F.VALID_MASK) != 0) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
+    if (args.child_id < guest_mod.CID_FIRST_CHILD) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
     const child = parent.getGuestByCid(args.child_id) orelse
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    if (child.parent != parent or ipc.isChildConfidentialLocked(child)) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
 
     if ((args.flags & F.QUERY_RAM) != 0) {
         if (args.flags != F.QUERY_RAM) {
@@ -458,4 +465,15 @@ test "passthrough: DMA-trust gate, exclusions, QUERY_RAM, and reuse" {
     );
     handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
     try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
+
+    child2.is_confidential = true;
+    child2.findVcore(0).?.setState(.ready);
+    mmio_args.flags = interface.MmioPassFlags.QUERY_RAM;
+    try parent.space.writeGuestStruct(
+        interface.MapChildMmioArgs,
+        0x8000_0000,
+        mmio_args,
+    );
+    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
+    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
 }

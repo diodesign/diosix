@@ -231,6 +231,8 @@ SMP=4
 MEM="2G"
 MODE="live"
 SSH_PORT="2222"
+SERIAL_LOG="${DIR}/serial.log"
+SSH_KEY="${DIR}/.diosix-ssh-id_ed25519"
 DEMO=""
 EXTRA=()
 
@@ -238,6 +240,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --cli) DEMO="cli"; shift ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
+        --serial-log) SERIAL_LOG="$2"; shift 2 ;;
+        --ssh-key) SSH_KEY="$2"; shift 2 ;;
         --smp) SMP="$2"; shift 2 ;;
         --mem) MEM="$2"; shift 2 ;;
         --mode) MODE="$2"; shift 2 ;;
@@ -245,19 +249,55 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-APPEND="diosix.mode=${MODE}"
-if [ "$DEMO" = "cli" ]; then
-    APPEND="${APPEND} diosix.demo=cli"
+mkdir -p "$(dirname "$SSH_KEY")" "$(dirname "$SERIAL_LOG")"
+if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
+    rm -f "$SSH_KEY" "${SSH_KEY}.pub"
+    ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY"
 fi
+chmod 600 "$SSH_KEY"
+PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
 
-exec qemu-system-riscv64 \
+APPEND="diosix.mode=${MODE} diosix.ssh_ed25519=${PUB_B64}"
+: > "$SERIAL_LOG"
+QEMU_PID=""
+cleanup() {
+    if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
+echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
+qemu-system-riscv64 \
     -M virt -cpu rv64,h=true,smstateen=true,sstc=true,v=true \
-    -smp "$SMP" -m "$MEM" -nographic -bios none -kernel "$KERNEL" \
+    -smp "$SMP" -m "$MEM" -nographic -serial "file:${SERIAL_LOG}" \
+    -bios none -kernel "$KERNEL" \
     -append "$APPEND" \
     -drive "file=${IMG},format=raw,id=hd0,if=none" \
     -device virtio-blk-device,drive=hd0 \
-    -netdev "user,id=net0,hostfwd=tcp::${SSH_PORT}-:22" \
-    -device virtio-net-device,netdev=net0 "${EXTRA[@]}"
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" </dev/null >/dev/null 2>&1 &
+QEMU_PID=$!
+
+SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2)
+DEADLINE=$(($(date +%s) + 120))
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+    kill -0 "$QEMU_PID" 2>/dev/null || exit 1
+    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
+if [ "$DEMO" = "cli" ]; then
+    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 \
+        "dsx run /var/lib/diosix/images/default.elf --name cli-guest --vcpus 2 --ram 256M >/dev/null 2>&1 || true; exec dsx console cli-guest"
+else
+    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1
+fi
 EOF
 chmod +x "$RUN_QEMU_SH"
 

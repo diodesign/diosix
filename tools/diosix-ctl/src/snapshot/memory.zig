@@ -19,12 +19,13 @@ pub const SNAP_RECORD_HDR_LEN: usize = 12;
 pub const PAGE_BYTES: usize = 4096;
 pub const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const GUEST_BASE_GPA: usize = 0xe000_0000;
-pub const MAX_SNAPSHOT_RAM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SNAPSHOT_RAM_BYTES: usize = 4 * @as(usize, 1024) * 1024 * 1024;
 
 pub const SavedVmMeta = struct {
     cid: usize = 0,
     vcpus: usize = 1,
     ram_mb: usize = 256,
+    base_gpa: usize = GUEST_BASE_GPA,
     pcpu_quota_pct: u32 = 25,
     saved_pages: usize = 0,
 };
@@ -81,14 +82,25 @@ pub fn queryTargetVmMeta(
     return meta;
 }
 
+fn writeAllMem(fd: i32, data: []const u8) !void {
+    var written: usize = 0;
+    while (written < data.len) {
+        const rc = linux.write(fd, data.ptr + written, data.len - written);
+        const signed_rc: isize = @bitCast(rc);
+        if (signed_rc <= 0) return error.SnapshotWriteFailed;
+        written += @intCast(signed_rc);
+    }
+}
+
 /// Dumps non-zero 4 KiB pages of child `cid` into `mem_path`, returning the
 /// count of saved pages. Safe no-op when `client.fd < 0` or in unit tests.
 pub fn dumpChildRamPages(
     client: *api.DiosixClient,
     cid: usize,
     ram_mb: usize,
+    base_gpa: usize,
     mem_path: []const u8,
-) usize {
+) !usize {
     if (builtin.is_test or client.dev_fd == null or
         cid < common.CID_FIRST_CHILD)
     {
@@ -96,36 +108,37 @@ pub fn dumpChildRamPages(
     }
 
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const z_path = common.toPathZ(mem_path, &z_buf) orelse return 0;
+    const z_path = common.toPathZ(mem_path, &z_buf) orelse
+        return error.PathTooLong;
     const fd_res = linux.open(
         z_path.ptr,
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
         common.PRIVATE_FILE_MODE,
     );
     const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return 0;
+    if (fd_signed < 0) return error.SnapshotWriteFailed;
     const fd: i32 = @intCast(fd_signed);
     defer _ = linux.close(fd);
 
-    _ = linux.write(fd, SNAP_MEM_MAGIC.ptr, SNAP_MEM_MAGIC.len);
+    try writeAllMem(fd, SNAP_MEM_MAGIC);
 
-    const total_bytes: usize = @min(
-        ram_mb * 1024 * 1024,
-        MAX_SNAPSHOT_RAM_BYTES,
-    );
+    const total_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch
+        return error.InvalidRamSize;
+    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
+    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
     const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
     var saved_pages: usize = 0;
     var chunk_off: usize = 0;
 
     while (chunk_off < total_bytes) : (chunk_off += CHUNK_BYTES) {
         const chunk_sz: usize = @min(CHUNK_BYTES, total_bytes - chunk_off);
-        const mapped = client.mapChildMemory(
+        const mapped = try client.mapChildMemory(
             cid,
-            GUEST_BASE_GPA + chunk_off,
+            eff_base + chunk_off,
             parent_gpa,
             chunk_sz,
             loader.MAP_CHILD_RW_FLAGS,
-        ) catch break;
+        );
         defer client.unmapChildMemory(mapped, parent_gpa) catch {};
 
         var page_off: usize = 0;
@@ -145,8 +158,8 @@ pub fn dumpChildRamPages(
                     @intCast(PAGE_BYTES),
                     .little,
                 );
-                _ = linux.write(fd, &rec_hdr, rec_hdr.len);
-                _ = linux.write(fd, page.ptr, PAGE_BYTES);
+                try writeAllMem(fd, &rec_hdr);
+                try writeAllMem(fd, page);
                 saved_pages += 1;
             }
         }
@@ -159,65 +172,73 @@ pub fn restoreChildRamPages(
     client: *api.DiosixClient,
     cid: usize,
     mem_path: []const u8,
-) usize {
+    base_gpa: usize,
+) !usize {
     if (builtin.is_test or client.dev_fd == null or
         cid < common.CID_FIRST_CHILD)
     {
         return 0;
     }
 
-    const data = common.readBinaryFile(
-        mem_path,
-        MAX_SNAPSHOT_RAM_BYTES,
-    ) catch return 0;
+    const data = try common.readBinaryFile(mem_path, MAX_SNAPSHOT_RAM_BYTES);
     defer common.unmapBinaryFile(data);
 
     if (data.len < SNAP_MEM_MAGIC.len or
         !std.mem.eql(u8, data[0..SNAP_MEM_MAGIC.len], SNAP_MEM_MAGIC))
     {
-        return 0;
+        return error.InvalidSnapshot;
     }
 
+    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
     const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
     var pos: usize = SNAP_MEM_MAGIC.len;
     var restored_pages: usize = 0;
 
     while (pos + SNAP_RECORD_HDR_LEN <= data.len) {
-        const gpa_off: usize = @intCast(
+        const gpa_off = std.math.cast(
+            usize,
             std.mem.readInt(u64, data[pos..][0..8], .little),
-        );
+        ) orelse return error.InvalidSnapshot;
         const page_len: usize = @intCast(
             std.mem.readInt(u32, data[pos + 8 ..][0..4], .little),
         );
         pos += SNAP_RECORD_HDR_LEN;
-        const next_pos = std.math.add(usize, pos, page_len) catch break;
-        if (page_len != PAGE_BYTES or next_pos > data.len) break;
-        if ((gpa_off & (PAGE_BYTES - 1)) != 0) {
-            pos = next_pos;
-            continue;
+        const next_pos = std.math.add(usize, pos, page_len) catch
+            return error.InvalidSnapshot;
+        if (page_len != PAGE_BYTES or next_pos > data.len or
+            (gpa_off & (PAGE_BYTES - 1)) != 0)
+        {
+            return error.InvalidSnapshot;
         }
-        const target_gpa = std.math.add(usize, GUEST_BASE_GPA, gpa_off) catch
-            break;
+        const target_gpa = std.math.add(usize, eff_base, gpa_off) catch
+            return error.InvalidSnapshot;
 
-        if (client.mapChildMemory(
+        const mapped = try client.mapChildMemory(
             cid,
             target_gpa,
             parent_gpa,
             PAGE_BYTES,
             loader.MAP_CHILD_RW_FLAGS,
-        )) |mapped| {
-            defer client.unmapChildMemory(mapped, parent_gpa) catch {};
-            @memcpy(mapped[0..PAGE_BYTES], data[pos..next_pos]);
-            restored_pages += 1;
-        } else |_| {}
+        );
+        defer client.unmapChildMemory(mapped, parent_gpa) catch {};
+        @memcpy(mapped[0..PAGE_BYTES], data[pos..next_pos]);
+        restored_pages += 1;
         pos = next_pos;
     }
+    if (pos != data.len) return error.InvalidSnapshot;
     return restored_pages;
 }
 
-/// Parses `cid`, `vcpus`, and `pcpu_quota_pct` from a `.snap` TOML buffer.
+/// Parses `cid`, `vcpus`, `ram_mb`, `base_gpa`, and `pcpu_quota_pct`.
 pub fn parseSnapMetadata(content: []const u8) SavedVmMeta {
-    const SnapKey = enum { cid, vcpus, ram_mb, pcpu_quota_pct, saved_pages };
+    const SnapKey = enum {
+        cid,
+        vcpus,
+        ram_mb,
+        base_gpa,
+        pcpu_quota_pct,
+        saved_pages,
+    };
     var meta = SavedVmMeta{};
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |raw| {
@@ -230,6 +251,10 @@ pub fn parseSnapMetadata(content: []const u8) SavedVmMeta {
             .cid => meta.cid = std.fmt.parseInt(usize, val, 10) catch 0,
             .vcpus => meta.vcpus = std.fmt.parseInt(usize, val, 10) catch 1,
             .ram_mb => meta.ram_mb = std.fmt.parseInt(usize, val, 10) catch 256,
+            .base_gpa => {
+                meta.base_gpa =
+                    std.fmt.parseInt(usize, val, 0) catch GUEST_BASE_GPA;
+            },
             .pcpu_quota_pct => {
                 meta.pcpu_quota_pct =
                     std.fmt.parseInt(u32, val, 10) catch 25;

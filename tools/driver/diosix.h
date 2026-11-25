@@ -12,24 +12,16 @@
 #ifndef DIOSIX_DRIVER_H
 #define DIOSIX_DRIVER_H
 
-#ifdef __KERNEL__
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
-#else
-#include <errno.h>
-#include <stdbool.h>
-#include <stdint.h>
-#endif
 
 #define EXT_DIOSIX 0x0a000005
 
 #define DIOSIX_FUNC_TERMINATE             0
-#define DIOSIX_FUNC_EXIT                  0
 #define DIOSIX_FUNC_YIELD                 1
 #define DIOSIX_FUNC_DROP_TRUST            3
 #define DIOSIX_FUNC_RUN                   4
-#define DIOSIX_FUNC_SPAWN                 4
 #define DIOSIX_FUNC_GET_INFO              5
 #define DIOSIX_FUNC_SET_QUOTA             6
 #define DIOSIX_FUNC_POLL_EVENT            9
@@ -41,7 +33,6 @@
 #define DIOSIX_FUNC_START                 15
 #define DIOSIX_FUNC_NET_SEND              16
 #define DIOSIX_FUNC_NET_RECV              17
-#define DIOSIX_FUNC_NET_POLL              18
 #define DIOSIX_FUNC_SEAL_CHARTER          19
 #define DIOSIX_FUNC_RATIFY_CHARTER        20
 #define DIOSIX_FUNC_WHISPER_SEND          21
@@ -51,9 +42,6 @@
 #define DIOSIX_FUNC_CONSOLE_WRITE         25
 #define DIOSIX_FUNC_CONSOLE_READ          26
 #define DIOSIX_FUNC_SET_NET_POLICY        27
-#define DIOSIX_FUNC_GPU_READ_SCANOUT      28
-#define DIOSIX_FUNC_INPUT_SEND_EVENT      29
-#define DIOSIX_FUNC_GPU_MAP_SCANOUT       30
 #define DIOSIX_FUNC_SEAL_MISSION          31
 #define DIOSIX_FUNC_VOTE_MISSION          32
 #define DIOSIX_FUNC_MAP_CHILD_MMIO        33
@@ -61,12 +49,9 @@
 
 #define IOCTL_DROP_TRUST            0x1002
 #define IOCTL_RUN                   0x1003
-#define IOCTL_SPAWN                 0x1003
 #define IOCTL_GET_INFO              0x1004
 #define IOCTL_SET_QUOTA             0x1005
 #define IOCTL_TERMINATE             0x1006
-#define IOCTL_EXIT                  0x1006
-#define IOCTL_KILL                  0x1006
 #define IOCTL_YIELD                 0x1007
 #define IOCTL_WAIT_EVENT            0x1008
 #define IOCTL_GET_HV_INFO           0x100b
@@ -85,16 +70,13 @@
 #define IOCTL_SET_NET_POLICY        0x1018
 #define IOCTL_WHISPER_SEND          0x1019
 #define IOCTL_WHISPER_RECV          0x101a
-#define IOCTL_GPU_READ_SCANOUT      0x101b
-#define IOCTL_INPUT_SEND_EVENT      0x101c
-#define IOCTL_GPU_MAP_SCANOUT       0x101d
 #define IOCTL_SEAL_MISSION          0x101e
 #define IOCTL_GET_MISSION           0x101f
 #define IOCTL_VOTE_MISSION          0x1020
 #define IOCTL_MAP_CHILD_MMIO        0x1021
 #define IOCTL_DELEGATE_CHILD_IRQ    0x1022
 
-#define DIOSIX_CHILD_MEM_BASE       0x200000000UL
+#define DIOSIX_CHILD_MEM_BASE       0x200000000ULL
 #define DIOSIX_CHILD_MEM_MAX_SIZE   (256UL * 1024 * 1024)
 #define DIOSIX_MAX_ELF_SIZE         (512UL * 1024 * 1024)
 #define DIOSIX_MAX_EXACT_ALLOC_SIZE (2UL * 1024 * 1024)
@@ -102,44 +84,31 @@
 #define DIOSIX_MAX_MANIFEST_SIZE    (1024UL * 1024)
 #define DIOSIX_MAX_CONSOLE_IO_SIZE  4096UL
 #define DIOSIX_NET_MAX_FRAME_SIZE   1536UL
-#define DIOSIX_MAX_GPU_SCANOUT_PAGES  4096UL
-#define DIOSIX_MAX_GPU_PIXELS         (4096UL * 1024UL)
-#define DIOSIX_SCANOUT_MAP_BASE       0x210000000ULL
-#define DIOSIX_SCANOUT_SLOT_SIZE      (16UL * 1024 * 1024)
-#define DIOSIX_SCANOUT_SLOT_COUNT     2UL
-#define DIOSIX_SCANOUT_APERTURE_SIZE \
-    (DIOSIX_SCANOUT_SLOT_SIZE * DIOSIX_SCANOUT_SLOT_COUNT)
-#define DIOSIX_CURSOR_MAX_BYTES       (64UL * 64UL * 4UL)
-#define DIOSIX_GPU_SCANOUT_ACTIVE     (1U << 0)
-#define DIOSIX_GPU_SCANOUT_UPDATED    (1U << 1)
-#define DIOSIX_GPU_SCANOUT_SET_SIZE   (1U << 2)
-#define DIOSIX_GPU_SCANOUT_ZERO_COPY  (1U << 3)
-#define DIOSIX_GPU_SCANOUT_CURSOR_VIS (1U << 4)
-#define DIOSIX_GPU_SCANOUT_CURSOR_UPD (1U << 5)
-#define DIOSIX_GPU_SCANOUT_UNMAP      (1U << 6)
-#define DIOSIX_MAX_INPUT_BATCH_EVENTS 32U
 
-#define DIOSIX_CID_PARENT             0UL
-#define DIOSIX_CID_SELF               1UL
-#define DIOSIX_CID_NONE               (~0ULL)
-#define DIOSIX_QUOTA_ZERO             (~0ULL)
-#define DIOSIX_RUN_FLAG_TRUSTED       (1ULL << 0)
-#define DIOSIX_RUN_FLAG_STEWARD       (1ULL << 1)
-#define DIOSIX_RUN_FLAG_STANDBY_ROOT  (1ULL << 2)
-#define DIOSIX_RUN_FLAG_CONFIDENTIAL  (1ULL << 3)
-#define DIOSIX_RUN_FLAG_NET_ISOLATED  (1ULL << 4)
+#define DIOSIX_CID_PARENT              0UL
+#define DIOSIX_CID_SELF                1UL
+#define DIOSIX_MAX_USER_CID_EXCL       4098ULL
+#define DIOSIX_RUN_FLAG_TRUSTED        (1ULL << 0)
+#define DIOSIX_RUN_FLAG_STEWARD        (1ULL << 1)
+#define DIOSIX_RUN_FLAG_STANDBY_ROOT   (1ULL << 2)
+#define DIOSIX_RUN_FLAG_CONFIDENTIAL   (1ULL << 3)
+#define DIOSIX_RUN_FLAG_NET_ISOLATED   (1ULL << 4)
 #define DIOSIX_RUN_FLAG_DELEGATE_STAKE (1ULL << 5)
-#define DIOSIX_RUN_FLAG_LEAF          (1ULL << 6)
-#define DIOSIX_RUN_FLAG_DMA_TRUSTED   (1ULL << 7)
-#define DIOSIX_MMIO_FLAG_READ_ONLY    (1ULL << 0)
-#define DIOSIX_MMIO_FLAG_DMA_TRUSTED  (1ULL << 1)
-#define DIOSIX_MMIO_FLAG_QUERY_RAM    (1ULL << 2)
-#define DIOSIX_IRQ_FLAG_RELEASE       (1ULL << 0)
-#define DIOSIX_WAIT_FLAG_NONBLOCK     0x1UL
-#define DIOSIX_EVENT_POLL_MS        50
-#define DIOSIX_CHARTER_OP_QUERY     0UL
-#define DIOSIX_CHARTER_OP_SEAL      1UL
-#define DIOSIX_MAC_PREFIX_BYTE0     0x02
+#define DIOSIX_RUN_FLAG_LEAF_NO_CHILDREN (1ULL << 6)
+#define DIOSIX_RUN_FLAG_DMA_TRUSTED    (1ULL << 7)
+#define DIOSIX_WAIT_FLAG_NONBLOCK      0x1UL
+#define DIOSIX_EVENT_POLL_MS           50
+#define DIOSIX_CHARTER_OP_QUERY        0UL
+#define DIOSIX_CHARTER_OP_SEAL         1UL
+#define DIOSIX_MAC_PREFIX_BYTE0        0x02
+
+static inline int diosix_u64_to_user_ptr(uint64_t ptr, void __user **out)
+{
+    if (ptr > (uint64_t)(~0UL))
+        return -EFAULT;
+    *out = (void __user *)(uintptr_t)ptr;
+    return 0;
+}
 
 #define DIOSIX_SBI_ERR_FAILED            (-1L)
 #define DIOSIX_SBI_ERR_NOT_SUPPORTED     (-2L)
@@ -291,56 +260,6 @@ struct console_args {
     uint64_t actual_len;
 };
 
-struct gpu_scanout_args {
-    uint64_t target_cid;
-    uint64_t pixels_ptr;
-    uint32_t page_count;
-    uint32_t first_page_offset;
-    uint32_t max_pixels;
-    uint32_t width;
-    uint32_t height;
-    uint32_t flags;
-    uint64_t frame_seq;
-};
-
-struct gpu_map_scanout_args {
-    uint64_t target_cid;
-    uint64_t cursor_pixels_ptr;
-    uint32_t slot_offset_bytes;
-    uint32_t mapped_bytes;
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride_pixels;
-    uint32_t format;
-    uint32_t dirty_x;
-    uint32_t dirty_y;
-    uint32_t dirty_w;
-    uint32_t dirty_h;
-    int32_t  cursor_x;
-    int32_t  cursor_y;
-    uint32_t cursor_hot_x;
-    uint32_t cursor_hot_y;
-    uint32_t cursor_w;
-    uint32_t cursor_h;
-    uint32_t flags;
-    uint32_t _reserved;
-    uint64_t frame_seq;
-    uint64_t cursor_seq;
-};
-
-struct input_event_item {
-    uint16_t type;
-    uint16_t code;
-    uint32_t value;
-};
-
-struct input_event_args {
-    uint64_t target_cid;
-    uint32_t count;
-    uint32_t _reserved;
-    struct input_event_item events[DIOSIX_MAX_INPUT_BATCH_EVENTS];
-};
-
 struct run_args {
     uint64_t child_id;
     uint64_t elf_ptr;
@@ -422,22 +341,6 @@ _Static_assert(
 _Static_assert(sizeof(struct quota_args) == 56, "quota_args ABI size");
 _Static_assert(sizeof(struct manifest_args) == 32, "manifest_args ABI size");
 _Static_assert(sizeof(struct console_args) == 32, "console_args ABI size");
-_Static_assert(
-    sizeof(struct gpu_scanout_args) == 48,
-    "gpu_scanout_args ABI size"
-);
-_Static_assert(
-    sizeof(struct gpu_map_scanout_args) == 104,
-    "gpu_map_scanout_args ABI size"
-);
-_Static_assert(
-    sizeof(struct input_event_item) == 8,
-    "input_event_item ABI size"
-);
-_Static_assert(
-    sizeof(struct input_event_args) == 272,
-    "input_event_args ABI size"
-);
 _Static_assert(sizeof(struct run_args) == 56, "run_args ABI size");
 _Static_assert(
     sizeof(struct map_child_mmio_args) == 40,
@@ -450,13 +353,15 @@ _Static_assert(
 _Static_assert(sizeof(struct terminate_args) == 16, "terminate_args ABI size");
 _Static_assert(sizeof(struct guest_info) == 96, "guest_info ABI size");
 
-#ifdef __KERNEL__
+#include "containment.h"
+
+struct file;
 struct vm_area_struct;
 
-void diosix_child_mem_lock(void);
-void diosix_child_mem_unlock(void);
-bool diosix_child_mem_can_use(struct file *file);
-void diosix_child_mem_set_owner(struct file *file);
+int diosix_child_mem_mmap(struct file *file, struct vm_area_struct *vma);
+void diosix_child_mem_release(struct file *file);
+long diosix_handle_map_child_mem(struct file *file, unsigned long arg);
+long diosix_handle_unmap_child_mem(struct file *file, unsigned long arg);
 long diosix_ioctl_governance(
     struct file *file,
     unsigned int cmd,
@@ -468,6 +373,5 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg);
 long diosix_ioctl_passthrough(unsigned int cmd, unsigned long arg);
 int init_diosix_net(void);
 void cleanup_diosix_net(void);
-#endif /* __KERNEL__ */
 
 #endif /* DIOSIX_DRIVER_H */

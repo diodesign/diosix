@@ -19,6 +19,7 @@ pub const SHIM_HEADER_OFFSET: usize = pe.SHIM_HEADER_OFFSET;
 pub const SHIM_HEADER_MAGIC: u64 = pe.SHIM_HEADER_MAGIC;
 pub const PAGE_ALIGN: usize = pe.PAGE_ALIGN;
 pub const GuestBootExtras = pe.GuestBootExtras;
+pub const GuestBootResult = pe.GuestBootResult;
 pub const isRiscvFlatImage = pe.isRiscvFlatImage;
 pub const isPe32PlusEfi = pe.isPe32PlusEfi;
 pub const requiresShimBoot = pe.requiresShimBoot;
@@ -131,29 +132,6 @@ pub fn checkGuestArch(
     return eff_arch;
 }
 
-pub fn loadElfViaForeignMapping(
-    client: *api.DiosixClient,
-    child_cid: usize,
-    elf_data: []const u8,
-    dtb_data: []u8,
-    shim_payload: []const u8,
-    base_gpa: usize,
-    ram_bytes: usize,
-    vcpus: usize,
-) !usize {
-    return loadGuestImageViaForeignMapping(
-        client,
-        child_cid,
-        elf_data,
-        dtb_data,
-        shim_payload,
-        .{},
-        base_gpa,
-        ram_bytes,
-        vcpus,
-    );
-}
-
 pub fn loadGuestImageViaForeignMapping(
     client: *api.DiosixClient,
     child_cid: usize,
@@ -164,7 +142,7 @@ pub fn loadGuestImageViaForeignMapping(
     base_gpa: usize,
     ram_bytes: usize,
     vcpus: usize,
-) !usize {
+) !GuestBootResult {
     if (pe.isRiscvFlatImage(elf_data)) {
         const entry_gpa = try pe.loadFlatImageToChildRam(
             client,

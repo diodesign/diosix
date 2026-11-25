@@ -8,19 +8,19 @@ const common = @import("../../common.zig");
 
 const KV_SERVE_B64 =
     "IyEvYmluL3NoCkQ9L3Zhci9saWIvZGlvc2l4LWt2OyBta2RpciAtcCAkRApJRlM9" ++
-    "IHJlYWQgLXIgbCB8fCBleGl0IDAKcj0kKHByaW50ZiAiXHIiKTsgc2V0IC0tICR7" ++
+    "IHJlYWQgLXIgbCB8fCBleGl0IDAKcj0kKHByaW50ZiAnXHInKTsgc2V0IC0tICR7" ++
     "bCUkcn07IHA9JDIKd2hpbGUgSUZTPSByZWFkIC1yIGg7IGRvIFsgLXogIiR7aCUk" ++
-    "cn0iIF0gJiYgYnJlYWs7IGRvbmUKcT0ke3AjKlw/fQprPSQocHJpbnRmICIlc1xu" ++
-    "IiAiJHEifHNlZCAtbiAicy8uKmtleT1cKFteJl0qXCkuKi9cMS9wInx0ciAtY2Qg" ++
-    "QS1aYS16MC05Xy4tKQp2PSQocHJpbnRmICIlc1xuIiAiJHEifHNlZCAtbiAicy8u" ++
-    "KnZhbD1cKFteJl0qXCkuKi9cMS9wInx0ciAtY2QgQS1aYS16MC05Xy4tKQpbIC16" ++
+    "cn0iIF0gJiYgYnJlYWs7IGRvbmUKcT0ke3AjKlw/fQprPSQocHJpbnRmICclc1xu" ++
+    "JyAiJHEifHNlZCAtbiAncy8uKmtleT1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2Qg" ++
+    "QS1aYS16MC05Xy4tKQp2PSQocHJpbnRmICclc1xuJyAiJHEifHNlZCAtbiAncy8u" ++
+    "KnZhbD1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2QgQS1aYS16MC05Xy4tKQpbIC16" ++
     "ICIkayIgXSAmJiBrPWRlZmF1bHQKaWYgWyAtbiAiJHYiIF07IHRoZW4gcHJpbnRm" ++
-    "ICIlc1xuIiAiJHYiID4gIiRELyRrIjsgYj0iT0s6JHYiCmVsc2UgYj0kKGNhdCAi" ++
+    "ICclc1xuJyAiJHYiID4gIiRELyRrIjsgYj0iT0s6JHYiCmVsc2UgYj0kKGNhdCAi" ++
     "JEQvJGsiIDI+L2Rldi9udWxsIHx8IGVjaG8gTk9UX0ZPVU5EKTsgZmkKcHJpbnRm" ++
-    "ICJIVFRQLzEuMCAyMDAgT0tcclxuQ29udGVudC1MZW5ndGg6ICVkXHJcblxyXG4l" ++
-    "c1xuIiAiJCgoJHsjYn0rMSkpIiAiJGIiCg==";
+    "ICdIVFRQLzEuMCAyMDAgT0tcclxuQ29udGVudC1MZW5ndGg6ICVkXHJcblxyXG4l" ++
+    "c1xuJyAiJCgoJHsjYn0rMSkpIiAiJGIiCg==";
 
-const KV_SETUP_CMD =
+pub const KV_SETUP_CMD =
     "PATH=$PATH:/usr/local/sbin:/usr/local/bin; " ++
     "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT " ++
     "2>/dev/null || true; " ++
@@ -76,19 +76,10 @@ fn formatAlertRepairPlanJson(
             "\"leaf\":true}}," ++
             "{{\"action\":\"ssh_child\",\"target\":\"{s}\"," ++
             "\"cmd\":\"{s}\"}}," ++
-            "{{\"action\":\"run_cmd\",\"cmd\":" ++
-            "\"F=$(awk '/^name = \\\"{s}\\\"$/{{f=1}} " ++
-            "f&&/^ip = \\\"/{{gsub(/\\\"/,\\\"\\\",$3);print $3;exit}}' " ++
-            "/run/diosix/guests.toml); " ++
-            "P=$(awk '/^name = \\\"{s}\\\"$/{{f=1}} " ++
-            "f&&/^ip = \\\"/{{gsub(/\\\"/,\\\"\\\",$3);print $3;exit}}' " ++
-            "/run/diosix/guests.toml); " ++
-            "V=$(wget -qO- \\\"http://$P:8088/kv?key=mission_state\\\" | " ++
-            "tr -cd A-Za-z0-9_.-); " ++
-            "[ -n \\\"$V\\\" ] && [ \\\"$V\\\" != NOT_FOUND ] && " ++
-            "wget -qO- \\\"http://$F:8088/kv?key=mission_state&val=$V\\\" " ++
-            "|| true\"}}]}}",
-        .{ failed, peer, failed, failed, failed, KV_SETUP_CMD, failed, peer },
+            "{{\"action\":\"sync_http\",\"from_vm\":\"{s}\"," ++
+            "\"to_vm\":\"{s}\",\"port\":8088," ++
+            "\"key\":\"mission_state\"}}]}}",
+        .{ failed, peer, failed, failed, failed, KV_SETUP_CMD, peer, failed },
     );
 }
 
@@ -96,6 +87,26 @@ fn formatPolicyTaskPlanJson(
     allocator: std.mem.Allocator,
     prompt_body: []const u8,
 ) ![]u8 {
+    if (std.mem.indexOf(u8, prompt_body, "READ_SKILL:")) |rs_idx| {
+        if (std.mem.indexOf(u8, prompt_body, "<loaded_skills>") == null) {
+            var end = rs_idx + "READ_SKILL:".len;
+            while (end < prompt_body.len) : (end += 1) {
+                const c = prompt_body[end];
+                if (c <= ' ' or c == '"' or c == ',' or c == '\n') break;
+            }
+            const sk_name = common.trimWhitespace(
+                prompt_body[rs_idx + "READ_SKILL:".len .. end],
+            );
+            const s_esc = try common.escapeJsonAlloc(allocator, sk_name);
+            defer allocator.free(s_esc);
+            return allocator.print(
+                "{{\"summary\":\"Reading skill before execution\"," ++
+                    "\"actions\":[{{\"action\":\"read_skill\"," ++
+                    "\"skill\":\"{s}\"}}]}}",
+                .{s_esc},
+            );
+        }
+    }
     if (std.mem.indexOf(u8, prompt_body, "ALERT_REPAIR:") != null) {
         return formatAlertRepairPlanJson(allocator, prompt_body);
     }

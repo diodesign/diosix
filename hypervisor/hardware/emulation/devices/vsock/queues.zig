@@ -9,39 +9,14 @@ const vsock_mod = @import("../vsock.zig");
 const VirtioVsock = vsock_mod.VirtioVsock;
 const VirtioVsockHdr = vsock_mod.VirtioVsockHdr;
 const MemoryAccessor = vsock_mod.MemoryAccessor;
-const VirtQueue = vsock_mod.VirtQueue;
 const VirtqDesc = bus.VirtqDesc;
-const VirtqUsedElem = bus.VirtqUsedElem;
-
-fn pushUsedElem(
-    mem: MemoryAccessor,
-    q: *VirtQueue,
-    desc_head_idx: u16,
-    len: u32,
-) void {
-    const used_slot = q.last_used_idx % q.num;
-    const used_elem = VirtqUsedElem{
-        .id = desc_head_idx,
-        .len = len,
-    };
-    const used_off = bus.VIRTQ_RING_ELEMS_OFFSET +%
-        (@as(u64, used_slot) *% @sizeOf(VirtqUsedElem));
-    const used_addr = q.device_gpa +% used_off;
-    _ = mem.write(used_addr, std.mem.asBytes(&used_elem));
-
-    q.last_used_idx +%= 1;
-    _ = mem.write(
-        q.device_gpa +% bus.VIRTQ_RING_IDX_OFFSET,
-        std.mem.asBytes(&q.last_used_idx),
-    );
-    q.last_avail_idx +%= 1;
-}
 
 pub fn processTx(self: *VirtioVsock) void {
+    var tx_locked = true;
     while (self.tx_lock.swap(true, .acquire)) {
         std.atomic.spinLoopHint();
     }
-    defer self.tx_lock.store(false, .release);
+    defer if (tx_locked) self.tx_lock.store(false, .release);
 
     const mem = self.mem orelse return;
     const tx_q = &self.queues[vsock_mod.QUEUE_INDEX_TX];
@@ -79,11 +54,13 @@ pub fn processTx(self: *VirtioVsock) void {
         const desc_addr = tx_q.desc_gpa +% desc_offset;
         if (!mem.read(desc_addr, std.mem.asBytes(&desc))) break;
 
+        var have_pkt = false;
+        var hdr: VirtioVsockHdr = undefined;
+        var payload_buf: [vsock_mod.MAX_PACKET_PAYLOAD]u8 = undefined;
+        var payload_len_out: usize = 0;
+
         if (desc.len >= @sizeOf(VirtioVsockHdr)) {
-            var hdr: VirtioVsockHdr = undefined;
             if (mem.read(desc.addr, std.mem.asBytes(&hdr))) {
-                var payload_buf: [vsock_mod.MAX_PACKET_PAYLOAD]u8 = undefined;
-                var payload_slice: []const u8 = &.{};
                 const payload_len: usize = @min(hdr.len, payload_buf.len);
 
                 if (payload_len > 0) {
@@ -97,7 +74,7 @@ pub fn processTx(self: *VirtioVsock) void {
                             pay_gpa,
                             payload_buf[0..avail_in_desc],
                         )) {
-                            payload_slice = payload_buf[0..avail_in_desc];
+                            payload_len_out = avail_in_desc;
                         }
                     } else if ((desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0 and
                         desc.next < tx_q.num)
@@ -116,21 +93,37 @@ pub fn processTx(self: *VirtioVsock) void {
                                 next_desc.addr,
                                 payload_buf[0..copy_len],
                             )) {
-                                payload_slice = payload_buf[0..copy_len];
+                                payload_len_out = copy_len;
                             }
                         }
                     }
                 }
+                have_pkt = true;
+            }
+        }
 
+        bus.pushVirtqUsed(mem, tx_q, desc_head_idx, 0);
+        if (have_pkt) {
+            const payload_slice = payload_buf[0..payload_len_out];
+            if (self.route_fn != null or self.router != null) {
+                self.tx_lock.store(false, .release);
+                tx_locked = false;
                 if (self.route_fn) |rf| {
                     _ = rf(self, &hdr, payload_slice);
                 } else if (self.router) |r| {
                     _ = r.routePacket(self, &hdr, payload_slice);
                 }
+                while (self.tx_lock.swap(true, .acquire)) {
+                    std.atomic.spinLoopHint();
+                }
+                tx_locked = true;
+                if (!tx_q.ready or tx_q.num == 0 or
+                    tx_q.driver_gpa == 0 or tx_q.device_gpa == 0)
+                {
+                    break;
+                }
             }
         }
-
-        pushUsedElem(mem, tx_q, desc_head_idx, 0);
     }
 
     _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
@@ -216,7 +209,7 @@ pub fn deliverRxPacket(
     if (!mem.write(desc.addr, std.mem.asBytes(&rx_hdr))) return false;
 
     const total_written: u32 = @sizeOf(VirtioVsockHdr) + payload_written;
-    pushUsedElem(mem, rx_q, desc_head_idx, total_written);
+    bus.pushVirtqUsed(mem, rx_q, desc_head_idx, total_written);
 
     _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
     return true;

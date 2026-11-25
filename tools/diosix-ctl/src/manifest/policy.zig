@@ -306,8 +306,6 @@ fn appendOptField(
     try out.appendSlice(allocator, line);
 }
 
-pub const serializeCapabilitiesToml = serializeChildManifest;
-
 /// Serializes a child manifest into a standard TOML string.
 pub fn serializeChildManifest(
     allocator: std.mem.Allocator,

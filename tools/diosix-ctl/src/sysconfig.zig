@@ -32,11 +32,15 @@ pub const BOARD_LOG_PATH = "/var/log/diosix-board.log";
 pub const CHARTER_PENDING_PATH = "/run/diosix/charter/pending.toml";
 pub const NODE_ENV_PATH = "/run/diosix/node-env";
 pub const AGENT_RUNTIME_DIR = "/run/diosix/agent";
+pub const AGENT_STATE_DIR = "/run/diosix/agent/state";
 pub const AGENT_PID_PATH = "/run/diosix/agent/agent.pid";
-pub const AGENT_VOTED_PATH = "/run/diosix/agent/voted.txt";
-pub const AGENT_DONE_TASKS_PATH = "/run/diosix/agent/done-tasks.txt";
-pub const AGENT_ALERT_SEQ_PATH = "/run/diosix/agent/last-alert-seq.txt";
+pub const AGENT_VOTED_PATH = "/run/diosix/agent/state/voted.txt";
+pub const AGENT_DONE_TASKS_PATH = "/run/diosix/agent/state/done-tasks.txt";
+pub const AGENT_ALERT_SEQ_PATH = "/run/diosix/agent/state/last-alert-seq.txt";
 pub const AGENT_LOG_PATH = "/var/log/diosix-agent.log";
+pub const CONTAINMENT_HOLDS_PATH = "/run/diosix/agent/containment-holds.txt";
+pub const CONTAINMENT_LOCK_PATH = "/run/diosix/agent/containment-holds.lock";
+pub const SWARM_EPOCHS_PATH = "/run/diosix/swarm-epochs.txt";
 pub const GATEWAY_LEDGER_RUN_PATH = "/run/diosix/gateway-ledger.json";
 pub const LLM_PROXY_PID_PATH = "/run/diosix/llm-proxy.pid";
 pub const LLM_PROXY_LOG_PATH = "/var/log/diosix-llm.log";
@@ -45,6 +49,12 @@ pub const SWARM_LOG_PATH = "/var/log/diosix-swarm.log";
 pub const SWARM_PEERS_PATH = "/run/diosix/swarm-peers.json";
 pub const PERSONAL_CID_PATH = "/run/diosix/personal.cid";
 pub const PERSONAL_LOG_PATH = "/var/log/diosix-personal.log";
+pub const GUESTS_LOCK_PATH = "/run/diosix/guests.lock";
+pub const GATEWAY_LEDGER_LOCK_PATH = "/run/diosix/gateway-ledger.lock";
+pub const BOARD_LOCK_PATH = "/run/diosix/board.lock";
+pub const SWARM_LOCK_PATH = "/run/diosix/swarm.lock";
+pub const KNOWN_HOSTS_LOCK_PATH = "/root/.ssh/known_hosts.lock";
+pub const AGENT_STATE_LOCK_PATH = "/run/diosix/agent/state/state.lock";
 
 // System configuration paths (/etc/diosix & /etc).
 pub const AUTH_ENROLLED_PATH = "/etc/diosix/auth.enrolled";
@@ -76,8 +86,19 @@ pub const DEFAULT_DISKS_DIR = "/var/lib/diosix/disks";
 pub const DEFAULT_SNAPSHOTS_DIR = "/var/lib/diosix/snapshots";
 pub const DEFAULT_KEYS_DIR = "/var/lib/diosix/keys";
 pub const ACTIVE_CHARTER_STATE_PATH = "/var/lib/diosix/charter/active.toml";
+pub const MISSION_BUNDLE_DIR = "/var/lib/diosix/charter/bundle";
+pub const MISSION_BUNDLE_TMP_DIR = "/var/lib/diosix/charter/bundle.new";
+pub const MISSION_BUNDLE_OLD_DIR = "/var/lib/diosix/charter/bundle.old";
+pub const MISSION_INSTRUCTIONS_PATH =
+    "/var/lib/diosix/charter/bundle/INSTRUCTIONS.md";
+pub const MISSION_RULES_PATH = "/var/lib/diosix/charter/bundle/RULES.md";
+pub const MISSION_SKILLS_DIR = "/var/lib/diosix/charter/bundle/skills";
+pub const BUILTIN_SKILLS_DIR = "/usr/share/diosix/skills";
 pub const CHARTER_AUDIT_LOG_PATH = "/var/lib/diosix/charter/audit.log";
 pub const WHISPER_SPOOL_PATH = "/var/lib/diosix/charter/whispers.log";
+pub const CONTRACT_STATE_PATH = "/var/lib/diosix/agent/contract_state.toml";
+pub const AGENT_CHAT_HISTORY_PATH =
+    "/var/lib/diosix/agent/chat_history.jsonl";
 pub const INSTALL_RECEIPT_PATH = "/var/lib/diosix/install.receipt";
 pub const AUTHORIZED_PASSKEYS_PATH =
     "/var/lib/diosix/keys/authorized_passkeys";
@@ -221,6 +242,15 @@ pub fn resolveFirstBin(candidates: []const [:0]const u8) [:0]const u8 {
         if (common.fileExistsPath(cand.ptr)) return cand;
     }
     return candidates[0];
+}
+
+pub fn resolveDsxBin() [:0]const u8 {
+    const cands = [_][:0]const u8{
+        "/usr/sbin/dsx",
+        "/usr/bin/dsx",
+        "/usr/sbin/diosix-ctl",
+    };
+    return resolveFirstBin(&cands);
 }
 
 pub const Config = SystemConfig;

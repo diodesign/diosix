@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+pub const containment = @import("sbi/containment.zig");
 pub const governance = @import("sbi/governance.zig");
 pub const passthrough = @import("sbi/passthrough.zig");
 
@@ -91,6 +92,7 @@ pub const DIOSIX = struct {
     pub const VOTE_MISSION = 32;
     pub const MAP_CHILD_MMIO = 33;
     pub const DELEGATE_CHILD_IRQ = 34;
+    pub const CONTAINMENT = containment.DIOSIX_FUNC_CONTAINMENT;
 };
 
 pub const CID_PARENT: u64 = 0;
@@ -226,6 +228,10 @@ pub const MmioPassFlags = passthrough.MmioPassFlags;
 pub const MapChildMmioArgs = passthrough.MapChildMmioArgs;
 pub const IrqPassFlags = passthrough.IrqPassFlags;
 pub const DelegateChildIrqArgs = passthrough.DelegateChildIrqArgs;
+pub const ContainmentOp = containment.ContainmentOp;
+pub const ContainmentMode = containment.ContainmentMode;
+pub const ContainmentFlags = containment.ContainmentFlags;
+pub const ContainmentArgs = containment.ContainmentArgs;
 
 pub const RunArgs = extern struct {
     child_id: u64,
@@ -421,6 +427,7 @@ comptime {
 }
 
 test "SBI interface structures and extension IDs" {
+    _ = containment;
     _ = governance;
     _ = passthrough;
     std.testing.refAllDecls(@This());

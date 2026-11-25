@@ -85,18 +85,6 @@ def _repair_kv_plan(prompt_text):
     tail = prompt_text.split("ALERT_REPAIR:", 1)[-1]
     failed = "kv-2" if "kv-2" in tail else "kv-1"
     peer = "kv-1" if failed == "kv-2" else "kv-2"
-    sync_cmd = (
-        f"F=$(awk '/^name = \"{failed}\"$/{{f=1}} "
-        "f&&/^ip = \"/{{gsub(/\"/,\"\",$3);print $3;exit}}' "
-        "/run/diosix/guests.toml); "
-        f"P=$(awk '/^name = \"{peer}\"$/{{f=1}} "
-        "f&&/^ip = \"/{{gsub(/\"/,\"\",$3);print $3;exit}}' "
-        "/run/diosix/guests.toml); "
-        "V=$(wget -qO- \"http://$P:8088/kv?key=mission_state\" | "
-        "tr -cd A-Za-z0-9_.-); "
-        "[ -n \"$V\" ] && [ \"$V\" != NOT_FOUND ] && "
-        "wget -qO- \"http://$F:8088/kv?key=mission_state&val=$V\" || true"
-    )
     return {
         "summary": f"Respawned {failed} and synced state from {peer}",
         "actions": [
@@ -108,7 +96,13 @@ def _repair_kv_plan(prompt_text):
                 "leaf": True,
             },
             {"action": "ssh_child", "target": failed, "cmd": KV_SETUP_CMD},
-            {"action": "run_cmd", "cmd": sync_cmd},
+            {
+                "action": "sync_http",
+                "from_vm": peer,
+                "to_vm": failed,
+                "port": 8088,
+                "key": "mission_state",
+            },
         ],
     }
 

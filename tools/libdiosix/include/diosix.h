@@ -26,11 +26,12 @@ extern "C" {
 #define DIOSIX_HOST_CPU_ISA_LEN     32
 #define DIOSIX_BUILD_DESC_LEN       192
 #define DIOSIX_MAX_CONSOLE_IO_BYTES 4096
+#define DIOSIX_MAX_WHISPER_BYTES    1536
 
 #define DIOSIX_CHARTER_HASH_LEN     32
 #define DIOSIX_MISSION_PUBKEY_LEN   32
 #define DIOSIX_MISSION_SIG_LEN      64
-#define DIOSIX_MISSION_SIGN_MSG_LEN 92
+#define DIOSIX_MISSION_SIGN_MSG_LEN 96
 
 #define DIOSIX_QUOTA_ZERO_SENTINEL UINT64_MAX
 #define DIOSIX_WAIT_FLAG_NONBLOCK  (1ULL << 0)
@@ -100,7 +101,7 @@ typedef struct diosix_hv_info {
     uint16_t version_minor;
     uint16_t version_patch;
     uint32_t _reserved1;
-    uint8_t build_commit[DIOSIX_BUILD_COMMIT_LEN];
+    char     build_commit[DIOSIX_BUILD_COMMIT_LEN];
     uint64_t features;
     uint32_t host_physical_cores;
     uint32_t host_timer_freq_hz;
@@ -199,6 +200,25 @@ typedef struct diosix_mission_vote_args {
     uint64_t rejected_stake_pages;
 } diosix_mission_vote_args_t;
 
+#define DIOSIX_CONTAINMENT_OP_QUERY    0ULL
+#define DIOSIX_CONTAINMENT_OP_SET_MODE 1ULL
+
+#define DIOSIX_CONTAINMENT_MODE_NORMAL     0
+#define DIOSIX_CONTAINMENT_MODE_RESTRICTED 1
+#define DIOSIX_CONTAINMENT_MODE_JAIL       2
+
+#define DIOSIX_CONTAINMENT_FLAG_SUBTREE_INHERITED (1U << 0)
+
+typedef struct diosix_containment_args {
+    uint64_t target_cid;
+    uint8_t mode;
+    uint8_t effective_mode;
+    uint8_t _pad0[2];
+    uint32_t flags;
+    uint64_t containment_epoch;
+    uint64_t root_heartbeat_ticks;
+} diosix_containment_args_t;
+
 typedef struct diosix_ctx diosix_ctx_t;
 
 const char *diosix_strerror(int err);
@@ -255,7 +275,7 @@ int diosix_seal_charter(diosix_ctx_t *ctx,
                         const diosix_charter_args_t *args);
 int diosix_get_charter(diosix_ctx_t *ctx, diosix_charter_args_t *out_args);
 int diosix_ratify_charter(diosix_ctx_t *ctx, uint64_t target_cid,
-                          uint64_t *out_mask);
+                          uint64_t *out_votes);
 int diosix_reset_steward(diosix_ctx_t *ctx, uint64_t target_cid,
                          uint64_t *out_val);
 int diosix_request_root_failover(diosix_ctx_t *ctx, uint64_t standby_cid,
@@ -275,6 +295,8 @@ int diosix_whisper_send(diosix_ctx_t *ctx, uint64_t target_cid,
                         const void *buf, size_t len, size_t *out_len);
 int diosix_whisper_recv(diosix_ctx_t *ctx, void *buf, size_t max_len,
                         size_t *out_len);
+int diosix_containment(diosix_ctx_t *ctx, uint64_t op,
+                       diosix_containment_args_t *in_out_args);
 
 #ifdef __cplusplus
 }

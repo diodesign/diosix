@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("api.zig");
 const common = @import("common.zig");
 const net = @import("net.zig");
+const ssh = @import("ssh.zig");
 const vm_info = @import("vm/info.zig");
 const vm_run = @import("vm/run.zig");
 const vm_install = @import("vm/install.zig");
@@ -14,8 +15,7 @@ const vm_restart = @import("vm/restart.zig");
 const vm_console = @import("vm/console.zig");
 const vm_quota = @import("vm/quota.zig");
 
-pub const formatGuestDetail = vm_info.formatGuestDetail;
-pub const formatSelfInfo = vm_info.formatSelfInfo;
+pub const allocSelfInfo = vm_info.allocSelfInfo;
 pub const cmdInfo = vm_info.cmdInfo;
 pub const cmdRun = vm_run.cmdRun;
 pub const cmdInstallGuest = vm_install.cmdInstallGuest;
@@ -130,7 +130,7 @@ pub fn cmdList(client: *api.DiosixClient) !void {
             if (client.dev_fd != null and
                 (client.getInfo(entry.cid) catch null) == null)
             {
-                net.applyHostFirewall(entry.cid, entry.ip, .none, 0);
+                net.applyHostFirewall(entry.cid, entry.ip, .none, 0) catch {};
                 removeGuestFromRegistry(entry.cid);
                 continue;
             }
@@ -226,6 +226,8 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
     // Registry names live in a mapping released below, so keep a heap copy.
     var owned_name: ?[]u8 = null;
     defer if (owned_name) |owned| std.heap.page_allocator.free(owned);
+    var owned_ip: ?[]u8 = null;
+    defer if (owned_ip) |oip| std.heap.page_allocator.free(oip);
 
     if (readBinaryFile(
         GUEST_REGISTRY_PATH,
@@ -245,6 +247,10 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
                 };
                 owned_name = copy;
                 target_name = copy;
+                if (entry.ip.len > 0) {
+                    owned_ip = std.heap.page_allocator.dupe(u8, entry.ip) catch
+                        null;
+                }
                 break;
             }
         }
@@ -263,13 +269,14 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
         if (client.dev_fd != null and
             (client.getInfo(target_cid) catch null) == null)
         {
-            net.applyHostFirewall(target_cid, "", .none, 0);
+            net.applyHostFirewall(target_cid, "", .none, 0) catch {};
             removeGuestFromRegistry(target_cid);
         }
         printApiError("Stop VM", err);
         return false;
     };
-    net.applyHostFirewall(target_cid, "", .none, 0);
+    net.applyHostFirewall(target_cid, "", .none, 0) catch {};
+    if (owned_ip) |ip| ssh.pruneKnownHost(ip);
     removeGuestFromRegistry(target_cid);
 
     common.printFmt(

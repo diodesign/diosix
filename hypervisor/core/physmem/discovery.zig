@@ -220,4 +220,19 @@ test "FDT cell reading and exclusion clipping" {
     );
     try discoverMemoryRegions(tree);
     try testing.expectEqual(@as(usize, 0x40000000), getDiscoveredRamBytes());
+
+    const saved_uart = riscv.uart_base;
+    defer riscv.uart_base = saved_uart;
+    riscv.uart_base = null;
+    try testing.expect(!physmem.isHostUart(0x10000000, PageSize));
+    riscv.uart_base = 0x10000000;
+    try testing.expect(physmem.isHostUart(0x10000000, PageSize));
+    try testing.expect(!physmem.isHostUart(0x10001000, PageSize));
+    try testing.expect(!physmem.isHostUart(0x10000000, 0));
+
+    var phys_test = try physmem.initForTest(testing.allocator, 16);
+    defer phys_test.deinit();
+    const acc = physmem.getMemAccounting();
+    try testing.expectEqual(@as(usize, 16 * PageSize), acc.initial_pool_bytes);
+    try testing.expectEqual(@as(usize, 16 * PageSize), acc.free_pool_bytes);
 }

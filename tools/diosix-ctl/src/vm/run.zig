@@ -11,6 +11,8 @@ const loader = @import("../loader.zig");
 const net = @import("../net.zig");
 const pkg_policy = @import("../pkg/policy.zig");
 const run_policy = @import("run/policy.zig");
+const ssh = @import("../ssh.zig");
+const clone = @import("clone.zig");
 const vm_stage = @import("stage.zig");
 const vm_passthrough = @import("passthrough.zig");
 const fdt_patch = @import("fdt_patch.zig");
@@ -36,6 +38,19 @@ const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 const loadRuntimeSystemConfig = common.loadRuntimeSystemConfig;
 const saveGuestRegistry = common.saveGuestRegistry;
+
+fn abortChildRun(client: *api.DiosixClient, child_cid: usize) void {
+    _ = client.terminate(child_cid, 1) catch {};
+    if (!@import("builtin").is_test) std.process.exit(1);
+}
+
+fn imageStem(ep: []const u8) []const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, ep, '/')) |s|
+        ep[s + 1 ..]
+    else
+        ep;
+    return if (base.len > 4) base[0 .. base.len - 4] else base;
+}
 
 pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
@@ -113,44 +128,17 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (opts.elf_path) |ep| {
         if (std.mem.endsWith(u8, ep, ".iso")) {
             if (opts.cdrom_str == null) opts.cdrom_str = ep;
-            if (opts.vm_name == null) {
-                const base = if (std.mem.lastIndexOfScalar(u8, ep, '/')) |s|
-                    ep[s + 1 ..]
-                else
-                    ep;
-                opts.vm_name = if (base.len > 4)
-                    base[0 .. base.len - 4]
-                else
-                    base;
-            }
+            if (opts.vm_name == null) opts.vm_name = imageStem(ep);
             opts.elf_path = "guest-shim";
         } else if (std.mem.endsWith(u8, ep, ".img") or
             std.mem.endsWith(u8, ep, ".raw"))
         {
             if (opts.disk_str == null) opts.disk_str = ep;
-            if (opts.vm_name == null) {
-                const base = if (std.mem.lastIndexOfScalar(u8, ep, '/')) |s|
-                    ep[s + 1 ..]
-                else
-                    ep;
-                opts.vm_name = if (base.len > 4)
-                    base[0 .. base.len - 4]
-                else
-                    base;
-            }
+            if (opts.vm_name == null) opts.vm_name = imageStem(ep);
             opts.elf_path = "guest-shim";
         } else if (std.mem.endsWith(u8, ep, ".efi")) {
             direct_shim_payload_path = ep;
-            if (opts.vm_name == null) {
-                const base = if (std.mem.lastIndexOfScalar(u8, ep, '/')) |s|
-                    ep[s + 1 ..]
-                else
-                    ep;
-                opts.vm_name = if (base.len > 4)
-                    base[0 .. base.len - 4]
-                else
-                    base;
-            }
+            if (opts.vm_name == null) opts.vm_name = imageStem(ep);
             opts.elf_path = "guest-shim";
         }
     } else if (opts.cdrom_str != null or opts.disk_str != null) {
@@ -170,6 +158,9 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             ep[slash + 1 ..]
         else
             ep;
+    }
+    if (!common.isValidVmIdentifier(opts.vm_name.?)) {
+        return printStr("Error: Invalid VM name identifier.\n");
     }
 
     common.printFmt(
@@ -191,7 +182,9 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     defer unmapBinaryFile(elf_data);
 
     var extra_shim_payload: []const u8 = &.{};
-    if (loader.isPe32PlusEfi(elf_data)) {
+    if (!std.mem.eql(u8, opts.elf_path.?, "guest-shim") and
+        loader.requiresShimBoot(opts.elf_path.?, elf_data))
+    {
         const shim_found = vm_stage.resolveElfImage("guest-shim") catch null;
         if (shim_found) |s_data| {
             extra_shim_payload = elf_data;
@@ -282,11 +275,23 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return;
     };
     const ram_mb = parseMemorySizeMb(opts.ram_str);
+    const ram_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch {
+        return printStr("Error: Requested '--ram' size overflows.\n");
+    };
+    const ram_kb = std.math.mul(usize, ram_mb, KB_PER_MB) catch {
+        return printStr("Error: Requested '--ram' size overflows.\n");
+    };
     const raw_quota_mb = if (opts.ram_quota_str) |rq|
         parseMemorySizeMb(rq)
     else
         ram_mb;
     const ram_quota_mb = @max(ram_mb, raw_quota_mb);
+    const ram_quota_kb = std.math.mul(usize, ram_quota_mb, KB_PER_MB) catch {
+        return printStr("Error: Requested '--ram-quota' size overflows.\n");
+    };
+    if (opts.ip_str.len > 0 and !run_opts.isValidGuestIpv4(opts.ip_str)) {
+        return printStr("Error: Invalid IPv4 address for guest VM.\n");
+    }
     const eff_pcpu = vm_stage.checkChildResourceQuota(
         client,
         opts.vm_name.?,
@@ -340,8 +345,8 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return;
     };
 
-    const ram_pages = (ram_mb * KB_PER_MB) / PAGE_SIZE_KB;
-    const ram_quota_pages = (ram_quota_mb * KB_PER_MB) / PAGE_SIZE_KB;
+    const ram_pages = ram_kb / PAGE_SIZE_KB;
+    const ram_quota_pages = ram_quota_kb / PAGE_SIZE_KB;
     client.setQuotaWithPcpu(
         child_cid,
         ram_quota_pages,
@@ -352,9 +357,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         ram_pages,
     ) catch |err| {
         printApiError("Configure child VM quota", err);
-        _ = client.terminate(child_cid, 1) catch {};
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return abortChildRun(client, child_cid);
     };
 
     const default_ip: ?[]u8 = if (opts.ip_str.len > 0)
@@ -365,11 +368,11 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             .{ sys_cfg.subnetPrefix(), child_cid },
         ) catch {
             printStr(OOM_MSG);
-            _ = client.terminate(child_cid, 1) catch {};
-            return;
+            return abortChildRun(client, child_cid);
         };
     defer if (default_ip) |ip| allocator.free(ip);
     const final_ip: []const u8 = default_ip orelse opts.ip_str;
+    ssh.pruneKnownHost(final_ip);
 
     run_policy.applyChildPoliciesAndQuotas(
         allocator,
@@ -381,9 +384,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         upstream_cid,
     ) catch |err| {
         printApiError("Configure child VM LLM/agent policy", err);
-        _ = client.terminate(child_cid, 1) catch {};
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return abortChildRun(client, child_cid);
     };
 
     const is_shim_boot = std.mem.eql(u8, opts.elf_path.?, "guest-shim") or
@@ -413,11 +414,9 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         default_base_gpa,
     ) catch |err| {
         vm_passthrough.reportPassthroughError(err);
-        _ = client.terminate(child_cid, 1) catch {};
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return abortChildRun(client, child_cid);
     };
-    _ = loader.loadGuestImageViaForeignMapping(
+    const boot_res = loader.loadGuestImageViaForeignMapping(
         client,
         child_cid,
         active_kernel_data,
@@ -429,16 +428,35 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             .is_shim_boot = is_shim_boot,
             .ip_autoconfig = ip_autoconfig,
             .keep_fdt_prefixes = opts.keep_fdt_prefixes[0..opts.keep_fdt_count],
+            .start_vcpus = (opts.init_from_snap == null),
         },
         base_gpa,
-        ram_mb << MIB_SHIFT,
+        ram_bytes,
         opts.vcpus,
     ) catch |err| {
         printApiError("Load guest ELF", err);
-        _ = client.terminate(child_cid, 1) catch {};
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return abortChildRun(client, child_cid);
     };
+    if (opts.init_from_snap) |snap_id| {
+        _ = clone.applyInitFromSnapshot(
+            allocator,
+            client,
+            child_cid,
+            snap_id,
+            final_ip,
+        ) catch |err| {
+            printApiError("Clone snapshot memory", err);
+            return abortChildRun(client, child_cid);
+        };
+        _ = client.startGuest(
+            child_cid,
+            boot_res.entry_gpa,
+            boot_res.dtb_gpa,
+        ) catch |err| {
+            printApiError("Start cloned guest VM", err);
+            return abortChildRun(client, child_cid);
+        };
+    }
 
     const raw_img = opts.elf_path.?;
     const img_name = if (std.mem.lastIndexOfScalar(u8, raw_img, '/')) |slash|
@@ -456,6 +474,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         final_ip,
         if (opts.trusted) "trusted" else "untrusted",
         "running",
+        run_policy.securityFlagsFromOpts(opts, eff_net_mode, upstream_cid),
     );
     vm_stage.printRunSuccess(
         opts.vm_name.?,

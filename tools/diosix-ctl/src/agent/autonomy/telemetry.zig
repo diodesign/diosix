@@ -45,20 +45,33 @@ pub fn recordCompletedSeq(
     custom_path: ?[]const u8,
 ) void {
     const p = custom_path orelse sysconfig.AGENT_DONE_TASKS_PATH;
+    const lp = if (custom_path) |cp|
+        (allocator.print("{s}.lock", .{cp}) catch return)
+    else
+        (allocator.dupe(u8, sysconfig.AGENT_STATE_LOCK_PATH) catch return);
+    defer allocator.free(lp);
+    var lk = common.FileLock.acquireExclusive(lp) catch return;
+    defer lk.release();
+
     if (hasCompletedSeq(seq, p)) return;
-    net_http.ensureParentDir(p);
+    common.ensureParentDir(p);
     const old = common.readBinaryFile(p, MAX_DONE_BYTES) catch null;
     defer if (old) |o| common.unmapBinaryFile(o);
-    const prev = if (old) |o|
-        (if (o.len > MAX_DONE_BYTES / 2)
-            o[o.len - MAX_DONE_BYTES / 2 ..]
-        else
-            o)
-    else
-        "";
+    var prev: []const u8 = "";
+    if (old) |o| {
+        if (o.len > MAX_DONE_BYTES / 2) {
+            const tail = o[o.len - MAX_DONE_BYTES / 2 ..];
+            prev = if (std.mem.indexOfScalar(u8, tail, '\n')) |nl|
+                tail[nl + 1 ..]
+            else
+                "";
+        } else {
+            prev = o;
+        }
+    }
     const next = allocator.print("{s}{d}\n", .{ prev, seq }) catch return;
     defer allocator.free(next);
-    common.writeFile(p, next) catch {};
+    common.writePrivateFile(p, next) catch {};
 }
 
 pub fn readLastSeq(custom_path: ?[]const u8) u64 {
@@ -74,10 +87,20 @@ pub fn writeLastSeq(
     custom_path: ?[]const u8,
 ) void {
     const p = custom_path orelse sysconfig.AGENT_ALERT_SEQ_PATH;
-    net_http.ensureParentDir(p);
+    const lp = if (custom_path) |cp|
+        (allocator.print("{s}.lock", .{cp}) catch return)
+    else
+        (allocator.dupe(u8, sysconfig.AGENT_STATE_LOCK_PATH) catch return);
+    defer allocator.free(lp);
+    var lk = common.FileLock.acquireExclusive(lp) catch return;
+    defer lk.release();
+
+    const cur = readLastSeq(p);
+    if (seq <= cur) return;
+    common.ensureParentDir(p);
     const body = allocator.print("{d}\n", .{seq}) catch return;
     defer allocator.free(body);
-    common.writeFile(p, body) catch {};
+    common.writePrivateFile(p, body) catch {};
 }
 
 /// Formats a bounded runtime observation summary (children and quota headroom)
@@ -169,13 +192,22 @@ test "agent/autonomy/telemetry: seq cursor and observation formatting" {
     const t = std.testing;
     const linux = std.os.linux;
     const seq_p = ".zig-cache/test-alert-seq.txt";
+    const lock_p = ".zig-cache/test-alert-seq.txt.lock";
     var pz: [common.MAX_PATH_LEN]u8 = undefined;
+    var lz: [common.MAX_PATH_LEN]u8 = undefined;
     const pzs = common.toPathZ(seq_p, &pz).?;
+    const lzs = common.toPathZ(lock_p, &lz).?;
     _ = linux.unlink(pzs.ptr);
-    defer _ = linux.unlink(pzs.ptr);
+    _ = linux.unlink(lzs.ptr);
+    defer {
+        _ = linux.unlink(pzs.ptr);
+        _ = linux.unlink(lzs.ptr);
+    }
 
     try t.expectEqual(@as(u64, 0), readLastSeq(seq_p));
     writeLastSeq(t.allocator, 42, seq_p);
+    try t.expectEqual(@as(u64, 42), readLastSeq(seq_p));
+    writeLastSeq(t.allocator, 10, seq_p);
     try t.expectEqual(@as(u64, 42), readLastSeq(seq_p));
 
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };

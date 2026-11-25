@@ -29,6 +29,17 @@ pub const DIV_OVERFLOW_RESULT: u32 = 0x8000_0000;
 pub const UPPER20_MASK: u32 = 0xfffff;
 pub const PAGE_SHIFT: u5 = 12;
 
+inline fn branchIf(
+    vcpu: anytype,
+    cond: bool,
+    pc_before: u32,
+    offset: i32,
+) bool {
+    if (!cond) return false;
+    vcpu.pc = pc_before +% @as(u32, @bitCast(offset));
+    return true;
+}
+
 inline fn csrR(
     self: anytype,
     pc: u32,
@@ -138,33 +149,22 @@ pub fn executeDecoded(
                 @as(u64, u32Gpr(self, d.rs2));
             vcpu.setGpr(d.rd, @as(u32, @truncate(p >> WORD_BITS)));
         },
-        .div => |d| {
-            const num = i32Gpr(self, d.rs1);
-            const den = i32Gpr(self, d.rs2);
-            if (den == 0) {
-                vcpu.setGpr(d.rd, DIV_BY_ZERO_RESULT);
-            } else if (num == std.math.minInt(i32) and den == -1) {
-                vcpu.setGpr(d.rd, DIV_OVERFLOW_RESULT);
-            } else {
-                vcpu.setGpr(d.rd, @as(u32, @bitCast(@divTrunc(num, den))));
-            }
-        },
+        .div => |d| vcpu.setGpr(
+            d.rd,
+            sys.execDivS(i32Gpr(self, d.rs1), i32Gpr(self, d.rs2)),
+        ),
         .divu => |d| {
-            const num = u32Gpr(self, d.rs1);
             const den = u32Gpr(self, d.rs2);
-            vcpu.setGpr(d.rd, if (den == 0) DIV_BY_ZERO_RESULT else num / den);
+            const q = if (den == 0)
+                DIV_BY_ZERO_RESULT
+            else
+                u32Gpr(self, d.rs1) / den;
+            vcpu.setGpr(d.rd, q);
         },
-        .rem => |d| {
-            const num = i32Gpr(self, d.rs1);
-            const den = i32Gpr(self, d.rs2);
-            if (den == 0) {
-                vcpu.setGpr(d.rd, @as(u32, @bitCast(num)));
-            } else if (num == std.math.minInt(i32) and den == -1) {
-                vcpu.setGpr(d.rd, 0);
-            } else {
-                vcpu.setGpr(d.rd, @as(u32, @bitCast(@rem(num, den))));
-            }
-        },
+        .rem => |d| vcpu.setGpr(
+            d.rd,
+            sys.execRemS(i32Gpr(self, d.rs1), i32Gpr(self, d.rs2)),
+        ),
         .remu => |d| {
             const num = u32Gpr(self, d.rs1);
             const den = u32Gpr(self, d.rs2);
@@ -245,30 +245,42 @@ pub fn executeDecoded(
             vcpu.pc = target;
             return true;
         },
-        .beq => |d| if (vcpu.getGpr(d.rs1) == vcpu.getGpr(d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
-        .bne => |d| if (vcpu.getGpr(d.rs1) != vcpu.getGpr(d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
-        .blt => |d| if (i32Gpr(self, d.rs1) < i32Gpr(self, d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
-        .bge => |d| if (i32Gpr(self, d.rs1) >= i32Gpr(self, d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
-        .bltu => |d| if (u32Gpr(self, d.rs1) < u32Gpr(self, d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
-        .bgeu => |d| if (u32Gpr(self, d.rs1) >= u32Gpr(self, d.rs2)) {
-            vcpu.pc = pc_before +% @as(u32, @bitCast(d.offset));
-            return true;
-        },
+        .beq => |d| if (branchIf(
+            vcpu,
+            vcpu.getGpr(d.rs1) == vcpu.getGpr(d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
+        .bne => |d| if (branchIf(
+            vcpu,
+            vcpu.getGpr(d.rs1) != vcpu.getGpr(d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
+        .blt => |d| if (branchIf(
+            vcpu,
+            i32Gpr(self, d.rs1) < i32Gpr(self, d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
+        .bge => |d| if (branchIf(
+            vcpu,
+            i32Gpr(self, d.rs1) >= i32Gpr(self, d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
+        .bltu => |d| if (branchIf(
+            vcpu,
+            u32Gpr(self, d.rs1) < u32Gpr(self, d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
+        .bgeu => |d| if (branchIf(
+            vcpu,
+            u32Gpr(self, d.rs1) >= u32Gpr(self, d.rs2),
+            pc_before,
+            d.offset,
+        )) return true,
 
         .csrrw => |d| if (!csrR(self, pc_before, d, true, .write)) return true,
         .csrrs => |d| {
@@ -320,15 +332,42 @@ pub fn executeDecoded(
             mem.execScW(self, pc_before, next_pc, d);
             return true;
         },
-        .amoswap_w => |d| execAmo(self, pc_before, next_pc, d, .swap),
-        .amoadd_w => |d| execAmo(self, pc_before, next_pc, d, .add),
-        .amoxor_w => |d| execAmo(self, pc_before, next_pc, d, .xor),
-        .amoand_w => |d| execAmo(self, pc_before, next_pc, d, .and_op),
-        .amoor_w => |d| execAmo(self, pc_before, next_pc, d, .or_op),
-        .amomin_w => |d| execAmo(self, pc_before, next_pc, d, .min),
-        .amomax_w => |d| execAmo(self, pc_before, next_pc, d, .max),
-        .amominu_w => |d| execAmo(self, pc_before, next_pc, d, .minu),
-        .amomaxu_w => |d| execAmo(self, pc_before, next_pc, d, .maxu),
+        .amoswap_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .swap);
+            return true;
+        },
+        .amoadd_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .add);
+            return true;
+        },
+        .amoxor_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .xor);
+            return true;
+        },
+        .amoand_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .and_op);
+            return true;
+        },
+        .amoor_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .or_op);
+            return true;
+        },
+        .amomin_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .min);
+            return true;
+        },
+        .amomax_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .max);
+            return true;
+        },
+        .amominu_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .minu);
+            return true;
+        },
+        .amomaxu_w => |d| {
+            execAmo(self, pc_before, next_pc, d, .maxu);
+            return true;
+        },
 
         .sret => {
             sys.execSret(self, pc_before);

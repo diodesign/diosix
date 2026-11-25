@@ -216,3 +216,7 @@ cp -a "${DYNAMIC_OVERLAY}/." "$TARGET_DIR/"
 chmod 0700 "$TARGET_DIR/etc/diosix/keys" 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/etc/init.d/S* 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/usr/sbin/diosix-* 2>/dev/null || true
+if [ -d "$TARGET_DIR/usr/share/diosix/skills" ]; then
+    find "$TARGET_DIR/usr/share/diosix/skills" -type d -exec chmod 0755 {} +
+    find "$TARGET_DIR/usr/share/diosix/skills" -type f -exec chmod 0644 {} +
+fi

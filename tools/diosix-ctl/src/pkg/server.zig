@@ -11,6 +11,7 @@ const image = @import("../image.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const index = @import("index.zig");
+const mission = @import("mission.zig");
 const policy = @import("policy.zig");
 
 const MAX_HTTP_REQ_BODY: usize = 4096;
@@ -345,6 +346,16 @@ fn handlePkgClient(
     }
     if (std.mem.eql(u8, req.path, "/v1/images/diosix-node.elf")) {
         return handleServeNodeImage(allocator, client, cfd, cid, is_head);
+    }
+    if (std.mem.startsWith(u8, req.path, "/v1/mission/")) {
+        return mission.handleMissionRequest(
+            allocator,
+            client,
+            cfd,
+            cid,
+            req.path,
+            is_head,
+        );
     }
 
     const rp = parseRepoPath(req.path) orelse {

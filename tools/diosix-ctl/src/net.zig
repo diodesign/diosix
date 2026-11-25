@@ -271,6 +271,14 @@ fn cmdNetStatus(client: *api.DiosixClient) void {
     if (count == 0) printStr("No child VMs running.\n");
 }
 
+fn isModeWithinSelfCeiling(parent_mode: NetMode, req_mode: NetMode) bool {
+    return switch (parent_mode) {
+        .none => req_mode == .none,
+        .local => req_mode == .none or req_mode == .local,
+        .wan, .router => true,
+    };
+}
+
 pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const allocator = std.heap.page_allocator;
     if (args.len == 0) return cmdNetStatus(client);
@@ -316,9 +324,20 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         if (up_cid == guest.cid) {
             return printStr("Error: Cannot route a VM through itself.\n");
         }
-        const eff_mode: NetMode = if (cur.mode == .none) .local else cur.mode;
+        if (cur.mode == .none) {
+            return printStr(
+                "Error: VM is air-gapped (none); grant local or wan first.\n",
+            );
+        }
+        const eff_mode = cur.mode;
+        if (up_cid >= CID_FIRST_CHILD and cur.upstream_cid == 0) {
+            updateLiveGuestRoute(allocator, guest.ip, up_cid);
+        }
         client.setNetPolicy(guest.cid, 0, up_cid) catch |e| {
             return printApiError("Configure VM upstream route", e);
+        };
+        applyHostFirewall(guest.cid, guest.ip, eff_mode, up_cid) catch |e| {
+            return printApiError("Apply host firewall route", e);
         };
         updateManifestNetHeaders(
             allocator,
@@ -327,9 +346,20 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             guest.ip,
             eff_mode,
             up_cid,
+        ) catch |e| {
+            if (e != error.PermissionDenied) {
+                return printApiError("Update VM net manifest", e);
+            }
+        };
+        common.updateGuestNetModeInRegistry(
+            allocator,
+            guest.cid,
+            eff_mode.asStr(),
+            up_cid,
         );
-        applyHostFirewall(guest.cid, guest.ip, eff_mode, up_cid);
-        updateLiveGuestRoute(allocator, guest.ip, up_cid);
+        if (up_cid == 0) {
+            updateLiveGuestRoute(allocator, guest.ip, up_cid);
+        }
         const sys_cfg = common.loadRuntimeSystemConfig();
         const prefix = sys_cfg.subnetPrefix();
         if (up_cid == 0) {
@@ -355,11 +385,35 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             return printFmt("Error: Invalid mode '{s}'.\n", .{m_str});
         };
     };
+    if (sub == .grant or sub == .allow) {
+        const self_info = client.getInfo(common.CID_SELF) catch null;
+        if (self_info) |si| {
+            if (si.has_parent != 0) {
+                const self_mbuf = try allocator.alloc(u8, MAX_MANIFEST_SIZE);
+                defer allocator.free(self_mbuf);
+                const s_pol = if (client.getManifest(
+                    common.CID_SELF,
+                    self_mbuf,
+                )) |s_len|
+                    extractManifestNetPolicy(self_mbuf[0..s_len])
+                else |_|
+                    NetPolicyState{ .mode = .none };
+                if (!isModeWithinSelfCeiling(s_pol.mode, mode)) {
+                    return printStr(
+                        "Error: Mode exceeds this VM's network ceiling.\n",
+                    );
+                }
+            }
+        }
+    }
     const up_cid: usize =
         if (sub == .grant or sub == .allow) cur.upstream_cid else 0;
     const flags: u64 = if (mode == .none) api.NetPolicyFlags.ISOLATED else 0;
     client.setNetPolicy(guest.cid, flags, up_cid) catch |e| {
         return printApiError("Set VM network policy", e);
+    };
+    applyHostFirewall(guest.cid, guest.ip, mode, up_cid) catch |e| {
+        return printApiError("Apply host firewall rules", e);
     };
     updateManifestNetHeaders(
         allocator,
@@ -368,8 +422,17 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         guest.ip,
         mode,
         up_cid,
+    ) catch |e| {
+        if (e != error.PermissionDenied) {
+            return printApiError("Update VM net manifest", e);
+        }
+    };
+    common.updateGuestNetModeInRegistry(
+        allocator,
+        guest.cid,
+        mode.asStr(),
+        up_cid,
     );
-    applyHostFirewall(guest.cid, guest.ip, mode, up_cid);
     printFmt(
         "✓ Network policy for '{s}' (CID {d}, {s}) set to '{s}'.\n",
         .{ guest.name, guest.cid, guest.ip, mode.asStr() },

@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const debug = @import("../../../../core/debug.zig");
 const riscv = @import("mod.zig");
 const pcore = @import("../../../../core/pcore.zig");
+const sbi = @import("../../../../core/sbi.zig");
 const vcore = @import("../../../../core/vcore.zig");
 const scheduler = @import("../../../../core/scheduler.zig");
 const config = @import("config");
@@ -186,8 +187,13 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
                 const vc_term: *vcore.VirtualCore =
                     @ptrCast(@alignCast(vc_raw));
                 if (!vc_term.getGuest().has_host_passthrough) {
-                    vc_term.getGuest().terminate();
-                    vc_term.state = .stopped;
+                    const g = vc_term.getGuest();
+                    if (!g.hasParent()) {
+                        sbi.terminateOrRestart(g, 1);
+                    } else {
+                        g.terminate();
+                        vc_term.state = .stopped;
+                    }
                 }
             }
             cpu.trap_loop_count = 0;
@@ -320,6 +326,7 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
                 riscv.MSTATUS.TW;
             riscv.writeMstatus(vc.getNativeMachine().mstatus);
             riscv.writeMepc(vc.getNativeMachine().mepc);
+            state.restoreFpAndVectorState(vc);
         }
         pcpu.in_m_mode = false;
     }

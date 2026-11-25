@@ -45,6 +45,14 @@ pub fn resetMissionForTest() void {
     guard.get().* = .{};
 }
 
+/// Clear a Steward guest's pending Mission vote under `mission_manager`.
+pub fn clearGuestMissionVote(target: *Guest) void {
+    const guard = mission_manager.acquire();
+    defer guard.release();
+    target.mission_vote_hash = @splat(0);
+    target.mission_vote_decision = 0;
+}
+
 fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
     var req_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0);
     if (a0 != 0) {
@@ -104,6 +112,10 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
     if (a1 == 0) {
         queryMissionState(vc, ctx, g, a0);
+        return;
+    }
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
 
@@ -228,7 +240,9 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (!g.hasParent() or !g.has_voting_stake) {
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
+        !g.hasParent() or !g.has_voting_stake)
+    {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -323,6 +337,25 @@ fn signTestMissionArgs(
     args.signature = sig.toBytes();
 }
 
+fn castTestVotes(
+    vcores: []const *vcore.VirtualCore,
+    v_args: interface.MissionVoteArgs,
+) !usize {
+    var ctx: riscv.ThreadContext = @splat(0);
+    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.VOTE_MISSION;
+    for (vcores) |vc_p| {
+        try vc_p.getGuest().space.writeGuestStruct(
+            interface.MissionVoteArgs,
+            0x80000000,
+            v_args,
+        );
+        ctx[@backingInt(arch.Register.a0)] = 0x80000000;
+        sbi_core.handle(vc_p, &ctx);
+    }
+    return ctx[@backingInt(arch.Register.a1)];
+}
+
 test "mission: Ed25519 sealing, conserved stake Sybil resistance, and guards" {
     _ = tally_mod;
     std.testing.refAllDecls(@This());
@@ -412,17 +445,7 @@ test "mission: Ed25519 sealing, conserved stake Sybil resistance, and guards" {
         .proposal_hash = ransom.charter_hash,
         .decision = @backingInt(interface.MissionVoteDecision.approve),
     };
-    for ([_]*vcore.VirtualCore{ &c1_vc, &c2_vc, &c3_vc }) |vc_p| {
-        const g_p = vc_p.getGuest();
-        try g_p.space.writeGuestStruct(
-            interface.MissionVoteArgs,
-            0x80000000,
-            v_app,
-        );
-        ctx[a6_i] = interface.DIOSIX.VOTE_MISSION;
-        ctx[a0_i] = 0x80000000;
-        sbi_core.handle(vc_p, &ctx);
-    }
+    _ = try castTestVotes(&.{ &c1_vc, &c2_vc, &c3_vc }, v_app);
     try root.space.writeGuestStruct(interface.MissionArgs, 0x80000000, ransom);
     ctx[a6_i] = interface.DIOSIX.SEAL_MISSION;
     ctx[a0_i] = 0x80000000;
@@ -437,18 +460,8 @@ test "mission: Ed25519 sealing, conserved stake Sybil resistance, and guards" {
     v2.min_total_replicas = 4;
     try signTestMissionArgs(kp, &v2);
     v_app.proposal_hash = v2.charter_hash;
-    for ([_]*vcore.VirtualCore{ &c1_vc, &g1a_vc, &g1b_vc }) |vc_p| {
-        const g_p = vc_p.getGuest();
-        try g_p.space.writeGuestStruct(
-            interface.MissionVoteArgs,
-            0x80000000,
-            v_app,
-        );
-        ctx[a6_i] = interface.DIOSIX.VOTE_MISSION;
-        ctx[a0_i] = 0x80000000;
-        sbi_core.handle(vc_p, &ctx);
-    }
-    try testing.expectEqual(@as(usize, 64), ctx[a1_i]);
+    const v_sub = try castTestVotes(&.{ &c1_vc, &g1a_vc, &g1b_vc }, v_app);
+    try testing.expectEqual(@as(usize, 64), v_sub);
     try root.space.writeGuestStruct(interface.MissionArgs, 0x80000000, v2);
     ctx[a6_i] = interface.DIOSIX.SEAL_MISSION;
     ctx[a0_i] = 0x80000000;
@@ -460,29 +473,12 @@ test "mission: Ed25519 sealing, conserved stake Sybil resistance, and guards" {
     const late = try spawnTestMissionGuest(alloc_t, false, root, 1024);
     defer late.deinit();
     var late_vc = vcore.VirtualCore.init(0, late, 0x80000000, 0, .normal);
-    try late.space.writeGuestStruct(
-        interface.MissionVoteArgs,
-        0x80000000,
-        v_app,
-    );
-    ctx[a6_i] = interface.DIOSIX.VOTE_MISSION;
-    ctx[a0_i] = 0x80000000;
-    sbi_core.handle(&late_vc, &ctx);
-    try testing.expectEqual(@as(usize, 64), ctx[a1_i]);
+    const v_late = try castTestVotes(&.{&late_vc}, v_app);
+    try testing.expectEqual(@as(usize, 64), v_late);
 
     // Peer children vote approve -> 192/192 = 100% >= 67%.
-    for ([_]*vcore.VirtualCore{ &c2_vc, &c3_vc }) |vc_p| {
-        const g_p = vc_p.getGuest();
-        try g_p.space.writeGuestStruct(
-            interface.MissionVoteArgs,
-            0x80000000,
-            v_app,
-        );
-        ctx[a6_i] = interface.DIOSIX.VOTE_MISSION;
-        ctx[a0_i] = 0x80000000;
-        sbi_core.handle(vc_p, &ctx);
-    }
-    try testing.expectEqual(@as(usize, 192), ctx[a1_i]);
+    const v_ok = try castTestVotes(&.{ &c2_vc, &c3_vc }, v_app);
+    try testing.expectEqual(@as(usize, 192), v_ok);
 
     try root.space.writeGuestStruct(interface.MissionArgs, 0x80000000, v2);
     ctx[a6_i] = interface.DIOSIX.SEAL_MISSION;

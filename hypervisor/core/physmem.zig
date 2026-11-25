@@ -55,6 +55,9 @@ pub const PhysMemState = struct {
     ram_size: usize = 0,
     total_pages: usize = 0,
     free_pages: usize = 0,
+    initial_pool_pages: usize = 0,
+    meta_bytes: usize = 0,
+    rootvm_bytes: usize = 0,
     metadata: []PageDescriptor = &.{},
     hv_region: Region = .{ .base = 0, .size = 0 },
     lock: atomic.NamedSpinLock =
@@ -99,6 +102,7 @@ pub fn initForTest(allocator: std.mem.Allocator, num_pages: usize) !TestState {
         .ram_base = aligned_base,
         .ram_size = num_pages * PageSize,
         .total_pages = num_pages,
+        .initial_pool_pages = num_pages,
         .metadata = metadata,
         .region_count = 1,
         .hv_region = .{ .base = 0x80000000, .size = 0x200000 },
@@ -126,16 +130,6 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
         phys_mem_state.hv_region = computeHvRegion(device_tree);
     }
     const hv_reg = phys_mem_state.hv_region;
-    debug.printf(
-        "Hypervisor HPA footprint 0x{x} - 0x{x} ({} KB)\n",
-        .{ hv_reg.base, hv_reg.end(), hv_reg.size / 1024 },
-    );
-    if (rootvm_region) |rvm| {
-        debug.printf(
-            "Root VM HPA reservation 0x{x} - 0x{x} ({} MB)\n",
-            .{ rvm.base, rvm.end(), rvm.size / (1024 * 1024) },
-        );
-    }
     const active = phys_mem_state.regions[0..phys_mem_state.region_count];
     var min_ram: usize = std.math.maxInt(usize);
     var max_ram: usize = 0;
@@ -150,10 +144,11 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
     phys_mem_state.ram_size = max_ram - min_ram;
     phys_mem_state.total_pages = phys_mem_state.ram_size / PageSize;
     const meta_sz = phys_mem_state.total_pages * @sizeOf(PageDescriptor);
-    debug.printf("Allocating {} KB for page metadata\n", .{meta_sz / 1024});
 
     var meta_phys: usize = 0;
     const meta_aligned_sz = std.mem.alignForward(usize, meta_sz, PageSize);
+    phys_mem_state.meta_bytes = meta_aligned_sz;
+    phys_mem_state.rootvm_bytes = if (rootvm_region) |rvm| rvm.size else 0;
     for (active) |reg| {
         var cand = std.mem.alignForward(usize, reg.base, PageSize);
         while (cand +| meta_aligned_sz <= reg.end()) {
@@ -190,11 +185,26 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
             reserved,
         );
     }
-    const total_mb = (phys_mem_state.total_pages * PageSize) / (1024 * 1024);
-    debug.printf(
-        "Physical memory initialized with {} free pages ({} MB reachable)\n",
-        .{ phys_mem_state.free_pages, total_mb },
-    );
+    phys_mem_state.initial_pool_pages = phys_mem_state.free_pages;
+}
+
+pub const MemAccounting = struct {
+    initial_pool_bytes: usize,
+    free_pool_bytes: usize,
+    hv_region_bytes: usize,
+    meta_bytes: usize,
+    rootvm_bytes: usize,
+};
+
+/// Returns snapshot physical memory accounting across guest pools and overhead.
+pub fn getMemAccounting() MemAccounting {
+    return .{
+        .initial_pool_bytes = phys_mem_state.initial_pool_pages * PageSize,
+        .free_pool_bytes = phys_mem_state.free_pages * PageSize,
+        .hv_region_bytes = phys_mem_state.hv_region.size,
+        .meta_bytes = phys_mem_state.meta_bytes,
+        .rootvm_bytes = phys_mem_state.rootvm_bytes,
+    };
 }
 
 fn getPageDescriptor(addr: usize) *PageDescriptor {
@@ -306,6 +316,15 @@ pub fn isManaged(addr: usize) bool {
 
 pub fn isMmio(base: usize, size: usize) bool {
     return !isHypervisorMemory(base, size) and !isRam(base, size);
+}
+
+/// Returns true if `[base, base + size)` overlaps the host physical UART page.
+pub fn isHostUart(base: usize, size: usize) bool {
+    if (size == 0) return false;
+    const uart = riscv.uart_base orelse return false;
+    const uart_page = std.mem.alignBackward(usize, uart, PageSize);
+    const end = std.math.add(usize, base, size) catch std.math.maxInt(usize);
+    return base < uart_page + PageSize and end > uart_page;
 }
 
 pub fn isHypervisorMemory(base: usize, size: usize) bool {

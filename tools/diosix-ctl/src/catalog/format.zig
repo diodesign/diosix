@@ -81,24 +81,6 @@ pub fn writeCatalogJson(
     try w.writeAll("]}\n");
 }
 
-/// Formats the official Guest OS & Steward catalog as a human-readable table
-/// into the caller-supplied `buf`. Output that does not fit `buf` is cut off;
-/// use `writeCatalogTable` where the complete table is required.
-pub fn formatCatalogTable(buf: []u8) []const u8 {
-    var w = std.Io.Writer.fixed(buf);
-    writeCatalogTable(&w, &catalog.OFFICIAL_CATALOG) catch {};
-    return w.buffered();
-}
-
-/// Formats the official Guest OS & Steward catalog as deterministic JSON into
-/// the caller-supplied `buf`. Output that does not fit `buf` is cut off; use
-/// `writeCatalogJson` where the complete document is required.
-pub fn formatCatalogJson(buf: []u8) []const u8 {
-    var w = std.Io.Writer.fixed(buf);
-    writeCatalogJson(&w, &catalog.OFFICIAL_CATALOG) catch {};
-    return w.buffered();
-}
-
 test "catalog/format: formats catalog table and JSON" {
     std.testing.refAllDecls(@This());
     const allocator = std.testing.allocator;
@@ -121,28 +103,6 @@ test "catalog/format: formats catalog table and JSON" {
     for (catalog.OFFICIAL_CATALOG) |e| {
         try std.testing.expect(std.mem.indexOf(u8, json, e.sha256) != null);
     }
-}
-
-const TEST_CATALOG_BUF_BYTES: usize = 8192;
-
-test "catalog/format: fixed-buffer wrappers match the writers" {
-    const allocator = std.testing.allocator;
-    var buf: [TEST_CATALOG_BUF_BYTES]u8 = undefined;
-
-    var table_aw: std.Io.Writer.Allocating = .init(allocator);
-    defer table_aw.deinit();
-    try writeCatalogTable(&table_aw.writer, &catalog.OFFICIAL_CATALOG);
-    const table = formatCatalogTable(&buf);
-    try std.testing.expectEqualStrings(table_aw.written(), table);
-
-    var json_aw: std.Io.Writer.Allocating = .init(allocator);
-    defer json_aw.deinit();
-    try writeCatalogJson(&json_aw.writer, &catalog.OFFICIAL_CATALOG);
-    const json = formatCatalogJson(&buf);
-    try std.testing.expectEqualStrings(json_aw.written(), json);
-
-    var tiny: [16]u8 = undefined;
-    try std.testing.expect(formatCatalogJson(&tiny).len <= tiny.len);
 }
 
 test "catalog/format: formatSpec fits maximal values" {

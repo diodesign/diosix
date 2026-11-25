@@ -39,10 +39,10 @@ on Linux (or inside the provided Docker build containers).
    cd diosix-26.1-swarm-riscv64
    sha256sum -c SHA256SUMS
 
-   # Run the Emulated / Live QEMU launcher (SSH forwarded on localhost:2222)
+   # Run QEMU (M-mode serial -> ./serial.log) and attach over SSH
    ./run-diosix.sh
 
-   # Or boot directly into an interactive CLI RISC-V VM
+   # Or attach over SSH directly into the interactive cli-guest RISC-V VM
    ./run-diosix.sh --cli
 
    # Or flash the 640 MiB hybrid GPT live image to a USB drive or SD card
@@ -68,7 +68,7 @@ on Linux (or inside the provided Docker build containers).
    zig fmt --check build.zig build hypervisor tools scripts
    ./scripts/build.sh test --summary all
 
-   # Build and boot the default Swarm edition in Emulated (QEMU) mode
+   # Build and boot Swarm (serial -> zig-out/serial.log) and attach over SSH
    ./scripts/build.sh run
 
    # Or target Core / Personal editions, live images, and the C/Zig SDK
@@ -175,25 +175,30 @@ M-mode Hypervisor (Stage-2 / PMP isolation, quotas, L2 virtual switch)
   guests execute via dynamic binary recompilation.
 * **Diosix Core** (`-Dedition=core`), **Diosix Swarm** (`-Dedition=swarm`), and
   **Diosix Personal** (`-Dedition=personal`) share a headless M-mode core
-  managed over SSH and serial consoles alongside the C99 and Zig `libdiosix`
-  software development kit (SDK). Personal adds scoped host hardware
-  passthrough with contiguous direct memory access (DMA) allocation and physical
-  interrupt forwarding gated on explicit DMA trust when no input-output memory
-  management unit (IOMMU) is present; the legacy `diosix-gui` compositor lives
-  on the `gui` branch.
+  managed over SSH alongside the C99 and Zig `libdiosix` software development
+  kit (SDK). Guest VMs—including the root VM—never access host serial: Release
+  builds emit zero serial bytes while Debug builds stream only the boot summary,
+  a 5-minute status line, and M-mode diagnostics. Personal adds scoped host
+  hardware passthrough with contiguous direct memory access (DMA) allocation
+  and physical interrupt forwarding gated on explicit DMA trust when no
+  input-output memory management unit (IOMMU) is present; the legacy
+  `diosix-gui` compositor lives on the `gui` branch.
 * Each parent runs an isolated `diosix0` virtual switch (`10.0.3.x`, `10.0.4.x`,
   and upward) with passwordless SSH key distribution, private-key isolation,
   and parent-gated firewall policies.
-* Operators seal `charter.toml` deployments and runtime `[spec]` updates with
-  Edwards-curve digital signature algorithm (Ed25519) principal keys. Runtime
-  amendments require both a valid principal signature and conserved
-  physical-RAM quota-stake supermajority approval, while M-mode and node agents
-  deterministically veto ransomware transitions such as zero-replica step-downs
-  or unratified volume encryption.
-* Nodes run `dsx agent` against a generic thinking gateway (`POST /v1/infer` on
-  `diosix0:8081`) that isolates upstream application programming interface (API)
-  keys strictly inside the root VM while parents enforce conserved token and
-  micro-USD budgets over media access control (MAC)-authenticated links.
+* Operators seal `charter.toml` files or zero-TOCTOU directory mission bundles
+  (`--bundle <dir>` with instructions, rules, bilateral `[contract.*]`
+  obligations, and `agentskills.io` `SKILL.md` bundles) with Edwards-curve
+  digital signature algorithm (Ed25519) principal keys. Runtime amendments
+  require both a valid principal signature and conserved physical-RAM
+  quota-stake supermajority approval, while M-mode and node agents veto
+  ransomware transitions such as zero-replica step-downs or unratified volume
+  encryption.
+* Nodes run multi-turn `dsx agent` loops against a generic thinking gateway
+  (`POST /v1/infer` on `diosix0:8081`) with interactive operator chat (`dsx
+  agent chat`), keeping API keys strictly on the root VM while parents enforce
+  conserved token/USD budgets, attenuated `:8080` `/v1/mission/` distribution,
+  and deterministic `principal_contract_breach` checks.
 * Separate hosts collaborate over transmission control protocol (TCP) port
   `8486` (`dsx swarm`) with Ed25519 peer identities, fleet-wide mission
   dissemination, stake tallying, and deterministic replica sharding.

@@ -100,13 +100,10 @@ pub fn handle(
         E.LEGACY_CONSOLE_PUTCHAR => {
             const b: u8 = @truncate(a0);
             vc.getGuest().console_tx.pushByte(b);
-            if (!vc.guest.hasParent()) debug.putchar(b);
         },
         E.LEGACY_CONSOLE_GETCHAR => {
             const ch: isize = if (vc.getGuest().console_rx.popByte()) |b|
                 @as(isize, b)
-            else if (!vc.guest.hasParent())
-                debug.getchar()
             else
                 -1;
             const raw: usize = @bitCast(ch);
@@ -302,15 +299,7 @@ pub fn deliverToQueue(
     q: *guest.PacketQueue,
     data: []const u8,
 ) void {
-    if (q.push(data)) {
-        var it = target.vcores.start;
-        while (it) |node| : (it = node.next) {
-            if (node.contents.tryWake()) {
-                scheduler.queue(node.contents);
-                pcore.wakeIdleCores();
-            }
-        }
-    }
+    if (q.push(data)) target.wakeBlockedVcores();
 }
 
 pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {

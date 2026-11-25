@@ -16,8 +16,10 @@ root_token_budget = 10000000
 root_cost_budget_micros = 50000000
 tokens_per_min = 120000
 requests_per_min = 60
+allowed_exec_bins = "/usr/sbin/dsx,/usr/bin/dsx,/sbin/ip,/sbin/apk,/usr/bin/wget"
 
 [tiers]
+steward_models = ""
 minimal_model = "openai/gpt-4o-mini"
 minimal_in_micros_1k = 150
 minimal_out_micros_1k = 600

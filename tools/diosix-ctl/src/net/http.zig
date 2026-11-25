@@ -52,20 +52,33 @@ pub const HttpRequest = struct {
     }
 };
 
-fn parseHeaderContentLength(headers: []const u8) !?usize {
+pub fn hasControlOrCrlf(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn validateAndParseHeaders(headers: []const u8) !?usize {
+    var cl_seen: ?usize = null;
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     _ = lines.next();
     while (lines.next()) |line| {
+        if (line.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = common.trimWhitespace(line[0..colon]);
+        if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
+            return error.UnsupportedTransferEncoding;
+        }
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            if (cl_seen != null) return error.InvalidHttpHeader;
             const val = common.trimWhitespace(line[colon + 1 ..]);
             const parsed = std.fmt.parseInt(usize, val, 10) catch
                 return error.InvalidHttpHeader;
-            return parsed;
+            cl_seen = parsed;
         }
     }
-    return null;
+    return cl_seen;
 }
 
 pub fn parseHttpRequestBuffer(
@@ -134,8 +147,9 @@ fn readHttpFrame(
         try buf.appendSlice(allocator, chunk[0..rlen]);
         if (hdr_end_opt == null) {
             if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |hend| {
+                if (hend > MAX_HEADER_BYTES) return error.HeadersTooLarge;
                 hdr_end_opt = hend;
-                if (try parseHeaderContentLength(buf.items[0..hend])) |cl| {
+                if (try validateAndParseHeaders(buf.items[0..hend])) |cl| {
                     if (cl > max_body) return error.BodyTooLarge;
                     cl_opt = cl;
                 } else if (default_zero_cl) {
@@ -220,6 +234,12 @@ pub fn httpClientRequest(
     req_body: []const u8,
     max_resp: usize,
 ) !HttpResponse {
+    const ct = content_type orelse "application/octet-stream";
+    if (hasControlOrCrlf(method) or hasControlOrCrlf(path) or
+        hasControlOrCrlf(ct))
+    {
+        return error.InvalidHttpHeader;
+    }
     const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
     const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
     if (fd_s < 0) return error.SocketFailed;
@@ -239,7 +259,6 @@ pub fn httpClientRequest(
 
     var host_buf: [16]u8 = undefined;
     const host_ip = formatIpv4(ip_be, &host_buf);
-    const ct = content_type orelse "application/octet-stream";
     const req_hdr = if (req_body.len > 0)
         try allocator.print(
             "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\n" ++
@@ -314,4 +333,44 @@ test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {
     try t.expectEqualStrings("/v1/messages", parsed.path);
     try t.expectEqualStrings("topic=ops&since=4", parsed.query);
     try t.expectEqualStrings("hi", parsed.body);
+
+    try t.expectError(
+        error.UnsupportedTransferEncoding,
+        validateAndParseHeaders(
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n" ++
+                "Content-Length: 4",
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        validateAndParseHeaders(
+            "POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8",
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpClientRequest(
+            t.allocator,
+            0x0100007f,
+            80,
+            "GET",
+            "/v1/messages\r\nX-Evil: 1",
+            null,
+            "",
+            1024,
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpClientRequest(
+            t.allocator,
+            0x0100007f,
+            80,
+            "POST",
+            "/v1/messages",
+            "application/json\r\nEvil: 1",
+            "{}",
+            1024,
+        ),
+    );
 }

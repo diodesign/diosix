@@ -4,10 +4,15 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const common = @import("../common.zig");
 const owned = @import("../vm/owned.zig");
 const vm_passthrough = @import("../vm/passthrough.zig");
 
 pub const MAX_PROFILES: usize = 8;
+
+const trimAscii = common.trimAscii;
+const unquoteToml = common.unquoteToml;
+const stripComment = common.stripTomlComment;
 
 pub const DesktopProfile = struct {
     name: []const u8 = "desktop",
@@ -76,37 +81,6 @@ pub const PersonalConfig = struct {
         return null;
     }
 };
-
-fn trimAscii(s: []const u8) []const u8 {
-    return std.mem.trim(u8, s, " \t\r\n");
-}
-
-fn unquoteToml(raw: []const u8) []const u8 {
-    const t = trimAscii(raw);
-    if (t.len >= 2 and
-        ((t[0] == '"' and t[t.len - 1] == '"') or
-            (t[0] == '\'' and t[t.len - 1] == '\'')))
-    {
-        return t[1 .. t.len - 1];
-    }
-    return t;
-}
-
-fn stripComment(raw: []const u8) []const u8 {
-    var in_quote = false;
-    var quote_ch: u8 = 0;
-    for (raw, 0..) |ch, idx| {
-        if (in_quote) {
-            if (ch == quote_ch) in_quote = false;
-        } else if (ch == '"' or ch == '\'') {
-            in_quote = true;
-            quote_ch = ch;
-        } else if (ch == '#') {
-            return trimAscii(raw[0..idx]);
-        }
-    }
-    return trimAscii(raw);
-}
 
 pub fn setCsvList(
     strings: *owned.OwnedStrings,
@@ -185,8 +159,18 @@ fn applyProfileKey(
         },
         .cmdline => prof.cmdline = try cfg.strings.dupe(val),
         .unbind_platform => prof.unbind_platform = try cfg.strings.dupe(val),
-        .mmio => try setCsvList(&cfg.strings, &prof.mmio, &prof.mmio_count, val_raw),
-        .irq => try setCsvList(&cfg.strings, &prof.irq, &prof.irq_count, val_raw),
+        .mmio => try setCsvList(
+            &cfg.strings,
+            &prof.mmio,
+            &prof.mmio_count,
+            val_raw,
+        ),
+        .irq => try setCsvList(
+            &cfg.strings,
+            &prof.irq,
+            &prof.irq_count,
+            val_raw,
+        ),
         .keep_fdt => {
             try setCsvList(
                 &cfg.strings,
@@ -246,6 +230,7 @@ fn appendListField(
     defer allocator.free(hdr);
     try out.appendSlice(allocator, hdr);
     for (items, 0..) |item, idx| {
+        if (!common.isSafeTomlBasicStr(item)) return error.InvalidConfigValue;
         const sep: []const u8 = if (idx > 0) ", " else "";
         const elem = try allocator.print("{s}\"{s}\"", .{ sep, item });
         defer allocator.free(elem);
@@ -259,6 +244,13 @@ fn appendProfileBody(
     out: *std.ArrayList(u8),
     p: DesktopProfile,
 ) !void {
+    if (!common.isSafeTomlBasicStr(p.name) or
+        !common.isSafeTomlBasicStr(p.image) or
+        !common.isSafeTomlBasicStr(p.cmdline) or
+        !common.isSafeTomlBasicStr(p.unbind_platform))
+    {
+        return error.InvalidConfigValue;
+    }
     const body = try allocator.print(
         "image = \"{s}\"\n" ++
             "ram_mb = {d}\n" ++
@@ -290,18 +282,26 @@ fn appendProfileBody(
     }
     try appendListField(allocator, out, "mmio", p.mmio[0..p.mmio_count]);
     try appendListField(allocator, out, "irq", p.irq[0..p.irq_count]);
-    try appendListField(allocator, out, "keep_fdt", p.keep_fdt[0..p.keep_fdt_count]);
+    try appendListField(
+        allocator,
+        out,
+        "keep_fdt",
+        p.keep_fdt[0..p.keep_fdt_count],
+    );
 }
 
 pub fn serializePersonalConfig(
     allocator: std.mem.Allocator,
     cfg: *const PersonalConfig,
 ) ![]u8 {
+    if (!common.isSafeTomlBasicStr(cfg.default_profile)) {
+        return error.InvalidConfigValue;
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     const hdr = try allocator.print(
-        "# Diosix Personal Desktop Configuration (/etc/diosix/personal.toml)\n" ++
+        "# Diosix Personal Config (/etc/diosix/personal.toml)\n" ++
             "[desktop]\n" ++
             "name = \"{s}\"\n" ++
             "default_profile = \"{s}\"\n" ++

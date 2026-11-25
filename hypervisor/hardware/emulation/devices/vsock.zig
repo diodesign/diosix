@@ -125,14 +125,14 @@ pub const VirtioVsock = struct {
             bus.VIRTIO_MMIO_REG_STATUS => {
                 self.status = val;
                 if (val == 0) {
-                    while (self.rx_lock.swap(true, .acquire)) {
-                        std.atomic.spinLoopHint();
-                    }
-                    defer self.rx_lock.store(false, .release);
                     while (self.tx_lock.swap(true, .acquire)) {
                         std.atomic.spinLoopHint();
                     }
                     defer self.tx_lock.store(false, .release);
+                    while (self.rx_lock.swap(true, .acquire)) {
+                        std.atomic.spinLoopHint();
+                    }
+                    defer self.rx_lock.store(false, .release);
                     for (&self.queues) |*q| q.* = .{};
                     @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
                 }

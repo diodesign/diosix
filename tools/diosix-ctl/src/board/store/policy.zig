@@ -10,8 +10,10 @@ const net_http = @import("../../net/http.zig");
 pub const SHA256_HEX_LEN: usize = 64;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 16384;
 const MAX_POLICY_FILE_BYTES: usize = 64 * 1024;
-const RATE_WINDOW_SEC: i64 = 60;
-const RATE_MAX_POSTS_PER_MIN: u32 = 60;
+pub const RATE_WINDOW_SEC: i64 = 60;
+pub const RATE_MAX_POSTS_PER_MIN: u32 = 20;
+pub const CHILD_LONG_WINDOW_SEC: i64 = 600;
+pub const CHILD_MAX_POSTS_PER_LONG_WINDOW: usize = 64;
 const MAX_RATE_SLOTS: usize = 64;
 
 pub const BoardPolicy = struct {
@@ -70,6 +72,29 @@ pub fn isValidTopic(topic: []const u8) bool {
         if (!ok) return false;
     }
     return true;
+}
+
+pub fn isParentOnlyTopic(topic: []const u8) bool {
+    return std.mem.eql(u8, topic, "task") or
+        std.mem.eql(u8, topic, "charter") or
+        std.mem.eql(u8, topic, "contract");
+}
+
+pub fn hasUnsafeBodyControlChars(body: []const u8) bool {
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const c = body[i];
+        if (c == 0x7f) return true;
+        if (c < 0x20 and c != '\n' and c != '\r' and c != '\t') {
+            return true;
+        }
+        if (c == 0xc2 and i + 1 < body.len and
+            body[i + 1] >= 0x80 and body[i + 1] <= 0x9f)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 const PolicyKey = enum { max_body_bytes, allowed_topics, muted_cids };
@@ -208,6 +233,12 @@ test "board/store/policy: topic validation and sliding rate limit" {
     resetRateLimiterForTest();
     try t.expect(isValidTopic("ops.1"));
     try t.expect(!isValidTopic("../bad"));
+    try t.expect(isParentOnlyTopic("task"));
+    try t.expect(isParentOnlyTopic("charter"));
+    try t.expect(!isParentOnlyTopic("alert"));
+    try t.expect(hasUnsafeBodyControlChars("hi\x1b[31m"));
+    try t.expect(hasUnsafeBodyControlChars("hi\xc2\x9b31m"));
+    try t.expect(!hasUnsafeBodyControlChars("ok\n\tline"));
     var i: usize = 0;
     while (i < RATE_MAX_POSTS_PER_MIN) : (i += 1) {
         try t.expect(checkCidRateLimit(2, 120));

@@ -219,7 +219,8 @@ fn seedTargetRoot(
             .{root_dir},
         );
         defer allocator.free(pt_dst);
-        const img = if (plan.personal_image.len > 0)
+        const img = if (plan.personal_image.len > 0 and
+            common.isSafeTomlBasicStr(plan.personal_image))
             plan.personal_image
         else
             "diosix-node";

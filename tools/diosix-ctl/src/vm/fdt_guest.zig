@@ -8,7 +8,6 @@ const fdt_patch = @import("fdt_patch.zig");
 pub const bootargs_mod = @import("bootargs.zig");
 
 pub const formatDnsSuffixFromResolv = bootargs_mod.formatDnsSuffixFromResolv;
-pub const formatEffectiveBootargs = bootargs_mod.formatEffectiveBootargs;
 
 pub const FDT_MAGIC_BE = fdt_patch.FDT_MAGIC_BE;
 pub const FDT_ALIGN = fdt_patch.FDT_ALIGN;

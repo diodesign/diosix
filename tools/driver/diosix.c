@@ -26,28 +26,6 @@
 #include "diosix.h"
 
 static struct miscdevice diosix_dev;
-static DEFINE_MUTEX(diosix_child_mem_mutex);
-static struct file *diosix_child_mem_owner;
-
-void diosix_child_mem_lock(void)
-{
-    mutex_lock(&diosix_child_mem_mutex);
-}
-
-void diosix_child_mem_unlock(void)
-{
-    mutex_unlock(&diosix_child_mem_mutex);
-}
-
-bool diosix_child_mem_can_use(struct file *file)
-{
-    return !diosix_child_mem_owner || diosix_child_mem_owner == file;
-}
-
-void diosix_child_mem_set_owner(struct file *file)
-{
-    diosix_child_mem_owner = file;
-}
 
 static int diosix_open(struct inode *inode, struct file *file)
 {
@@ -59,20 +37,7 @@ static int diosix_open(struct inode *inode, struct file *file)
 
 static int diosix_release(struct inode *inode, struct file *file)
 {
-    diosix_child_mem_lock();
-    if (diosix_child_mem_owner == file) {
-        struct unmap_child_mem_args *uargs =
-            kzalloc(sizeof(*uargs), GFP_KERNEL);
-        if (uargs) {
-            uargs->parent_gpa = DIOSIX_CHILD_MEM_BASE;
-            uargs->size = DIOSIX_CHILD_MEM_MAX_SIZE;
-            sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_UNMAP_CHILD_MEM,
-                      (unsigned long)virt_to_phys(uargs), 0, 0, 0, 0, 0);
-            kfree(uargs);
-        }
-        diosix_child_mem_owner = NULL;
-    }
-    diosix_child_mem_unlock();
+    diosix_child_mem_release(file);
     return 0;
 }
 
@@ -90,8 +55,12 @@ static long handle_get_info(unsigned long arg)
         kfree(kinfo);
         return -EFAULT;
     }
+    if (kinfo->guest_id >= DIOSIX_MAX_USER_CID_EXCL) {
+        kfree(kinfo);
+        return -EINVAL;
+    }
     if (kinfo->guest_id > 0)
-        target_cid = kinfo->guest_id;
+        target_cid = (unsigned long)kinfo->guest_id;
 
     pa = virt_to_phys(kinfo);
     ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_GET_INFO, target_cid,
@@ -142,6 +111,11 @@ static long handle_run_guest(unsigned long arg)
     }
 
     if (kargs.elf_size > 0 && kargs.elf_ptr) {
+        void __user *elf_uptr = NULL;
+        if (diosix_u64_to_user_ptr(kargs.elf_ptr, &elf_uptr)) {
+            ret_val = -EFAULT;
+            goto out_free_sbi;
+        }
         if (kargs.elf_size <= DIOSIX_MAX_EXACT_ALLOC_SIZE) {
             elf_kbuf = alloc_pages_exact(kargs.elf_size, GFP_KERNEL);
             if (elf_kbuf) {
@@ -164,27 +138,24 @@ static long handle_run_guest(unsigned long arg)
             ret_val = -ENOMEM;
             goto out_free_sbi;
         }
-        if (copy_from_user(
-                elf_kbuf,
-                (void __user *)kargs.elf_ptr,
-                kargs.elf_size
-            )) {
+        if (copy_from_user(elf_kbuf, elf_uptr, kargs.elf_size)) {
             ret_val = -EFAULT;
             goto out_free_elf;
         }
     }
 
     if (kargs.dtb_size > 0 && kargs.dtb_ptr) {
+        void __user *dtb_uptr = NULL;
+        if (diosix_u64_to_user_ptr(kargs.dtb_ptr, &dtb_uptr)) {
+            ret_val = -EFAULT;
+            goto out_free_elf;
+        }
         dtb_kbuf = alloc_pages_exact(kargs.dtb_size, GFP_KERNEL);
         if (!dtb_kbuf) {
             ret_val = -ENOMEM;
             goto out_free_elf;
         }
-        if (copy_from_user(
-                dtb_kbuf,
-                (void __user *)kargs.dtb_ptr,
-                kargs.dtb_size
-            )) {
+        if (copy_from_user(dtb_kbuf, dtb_uptr, kargs.dtb_size)) {
             ret_val = -EFAULT;
             goto out_free_dtb;
         }
@@ -327,19 +298,17 @@ static long diosix_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         return handle_wait_event(arg);
 
     case IOCTL_SET_QUOTA: {
-        struct quota_args qargs;
         struct quota_args *sbi_qargs = kzalloc(sizeof(*sbi_qargs), GFP_KERNEL);
         phys_addr_t pa;
 
         if (!sbi_qargs)
             return -ENOMEM;
 
-        if (copy_from_user(&qargs, (void __user *)arg, sizeof(qargs))) {
+        if (copy_from_user(sbi_qargs, (void __user *)arg, sizeof(*sbi_qargs))) {
             kfree(sbi_qargs);
             return -EFAULT;
         }
 
-        memcpy(sbi_qargs, &qargs, sizeof(qargs));
         pa = virt_to_phys(sbi_qargs);
         ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_SET_QUOTA,
                         (unsigned long)pa, 0, 0, 0, 0, 0);
@@ -370,11 +339,6 @@ static long diosix_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
         return 0;
     }
 
-    case IOCTL_GPU_READ_SCANOUT:
-    case IOCTL_GPU_MAP_SCANOUT:
-    case IOCTL_INPUT_SEND_EVENT:
-        return -EOPNOTSUPP;
-
     case IOCTL_MAP_CHILD_MMIO:
     case IOCTL_DELEGATE_CHILD_IRQ:
         return diosix_ioctl_passthrough(cmd, arg);
@@ -384,56 +348,11 @@ static long diosix_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     }
 }
 
-static int diosix_mmap(struct file *file, struct vm_area_struct *vma)
-{
-    unsigned long size;
-    unsigned long pfn = vma->vm_pgoff;
-    unsigned long base_pfn = DIOSIX_CHILD_MEM_BASE >> PAGE_SHIFT;
-    unsigned long max_pfn =
-        (DIOSIX_CHILD_MEM_BASE + DIOSIX_CHILD_MEM_MAX_SIZE) >> PAGE_SHIFT;
-
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
-    if (vma->vm_end <= vma->vm_start)
-        return -EINVAL;
-
-    size = vma->vm_end - vma->vm_start;
-
-    if (size == 0 || size > DIOSIX_CHILD_MEM_MAX_SIZE)
-        return -EINVAL;
-
-    if (pfn == 0)
-        pfn = base_pfn;
-
-    if (pfn < base_pfn || pfn >= max_pfn)
-        return -EINVAL;
-
-    if ((size >> PAGE_SHIFT) > (max_pfn - pfn))
-        return -EINVAL;
-
-    vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-
-    diosix_child_mem_lock();
-    if (!diosix_child_mem_can_use(file)) {
-        diosix_child_mem_unlock();
-        return -EBUSY;
-    }
-    if (remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot)) {
-        diosix_child_mem_unlock();
-        return -EAGAIN;
-    }
-    diosix_child_mem_set_owner(file);
-    diosix_child_mem_unlock();
-
-    return 0;
-}
-
 static const struct file_operations diosix_fops = {
     .owner          = THIS_MODULE,
     .open           = diosix_open,
     .release        = diosix_release,
-    .mmap           = diosix_mmap,
+    .mmap           = diosix_child_mem_mmap,
     .unlocked_ioctl = diosix_ioctl,
     .compat_ioctl   = diosix_ioctl,
 };

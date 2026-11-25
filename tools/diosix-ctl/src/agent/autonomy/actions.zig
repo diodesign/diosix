@@ -8,8 +8,11 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
+const exec = @import("exec.zig");
+const fence = @import("../fence.zig");
 const net_http = @import("../../net/http.zig");
 const pkg_policy = @import("../../pkg/policy.zig");
+const prompt_mod = @import("prompt.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const vote = @import("../loop/vote.zig");
@@ -20,7 +23,12 @@ pub const ActionKind = enum {
     spawn_vm,
     stop_vm,
     run_cmd,
+    sync_http,
     report_board,
+    delegate_task,
+    read_skill,
+    read_skill_ref,
+    noop,
     ssh_child,
     grant_quota,
 };
@@ -37,9 +45,20 @@ pub const TaskActionJson = struct {
     ram: []const u8 = "192M",
     target: []const u8 = "",
     cmd: []const u8 = "",
+    argv: []const []const u8 = &.{},
+    from_vm: []const u8 = "",
+    to_vm: []const u8 = "",
+    port: u16 = 8088,
+    key: []const u8 = "",
     tokens: []const u8 = "",
     budget_usd: []const u8 = "",
     max_thinking: []const u8 = "",
+    topic: []const u8 = "",
+    body: []const u8 = "",
+    reason: []const u8 = "",
+    skill: []const u8 = "",
+    ref: []const u8 = "",
+    target_cid: usize = 0,
     leaf: bool = true,
     delegate_stake: bool = false,
 };
@@ -64,39 +83,11 @@ pub fn isSafeAgentWritePath(path: []const u8) bool {
     return false;
 }
 
-pub fn isSafeChildName(name: []const u8) bool {
-    return common.isSafeIdentifier(name) and name[0] != '-';
-}
+pub const isSafeChildName = prompt_mod.isSafeChildName;
+pub const isSafeBudgetToken = prompt_mod.isSafeBudgetToken;
+const resolveDoasPrefix = prompt_mod.resolveDoasPrefix;
 
-pub fn isSafeBudgetToken(s: []const u8) bool {
-    if (s.len == 0 or s.len > 32) return false;
-    var has_digit = false;
-    for (s, 0..) |c, idx| {
-        if (c == '+' and idx == 0) continue;
-        if (c >= '0' and c <= '9') {
-            has_digit = true;
-            continue;
-        }
-        if (c == '.' and idx > 0) continue;
-        return false;
-    }
-    return has_digit;
-}
-
-fn resolveDoasPrefix() ?[*:0]const u8 {
-    if (linux.geteuid() == 0) return null;
-    if (common.fileExistsPath("/usr/bin/doas")) return "/usr/bin/doas";
-    return null;
-}
-
-fn resolveDsxBin() [:0]const u8 {
-    const cands = [_][:0]const u8{
-        "/usr/sbin/dsx",
-        "/usr/bin/dsx",
-        "/usr/sbin/diosix-ctl",
-    };
-    return sysconfig.resolveFirstBin(&cands);
-}
+const resolveDsxBin = sysconfig.resolveDsxBin;
 
 fn ensureLocalDefaultImage(
     allocator: std.mem.Allocator,
@@ -240,7 +231,8 @@ fn runSpawnVm(
         argv[argc + 2] = "10";
         argc += 3;
     }
-    argv[argc] = if (a.delegate_stake) "--delegate-stake" else "--no-stake";
+    // Dynamic LLM-planned child spawns start zero-stake under PRV.
+    argv[argc] = "--no-stake";
     argc += 1;
     if (tok_z) |v| {
         argv[argc] = "--tokens";
@@ -260,23 +252,20 @@ fn runSpawnVm(
     return vote.spawnLoggedSubprocess(&argv) == 0;
 }
 
-fn isGuestInRegistry(tgt: []const u8) bool {
-    const content = common.readBinaryFile(
-        sysconfig.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    ) catch return false;
-    defer common.unmapBinaryFile(content);
-    var iter = common.GuestRegistryIter.init(content);
-    while (iter.next()) |e| {
-        if (std.mem.eql(u8, e.name, tgt)) return true;
-    }
-    return false;
-}
-
 fn runStopVm(allocator: std.mem.Allocator, a: TaskActionJson) bool {
     const tgt = if (a.target.len > 0) a.target else a.name;
     if (!isSafeChildName(tgt)) return false;
-    if (!isGuestInRegistry(tgt)) return true;
+    const reg_raw = common.readBinaryFile(
+        sysconfig.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return false,
+    };
+    defer common.unmapBinaryFile(reg_raw);
+    const allowed = exec.isStopTargetPermitted(reg_raw, tgt) orelse
+        return true;
+    if (!allowed) return false;
     const dsx_bin = resolveDsxBin();
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
         return false;
@@ -293,15 +282,52 @@ fn runStopVm(allocator: std.mem.Allocator, a: TaskActionJson) bool {
     return vote.spawnLoggedSubprocess(argv) == 0;
 }
 
-fn runSshChild(allocator: std.mem.Allocator, a: TaskActionJson) bool {
+pub const isSafeChildSshCmd = exec.isSafeChildSshCmd;
+pub const isSshTargetPermitted = exec.isSshTargetPermitted;
+
+fn runSshChild(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    a: TaskActionJson,
+) bool {
     const tgt = if (a.target.len > 0) a.target else a.name;
     if (!isSafeChildName(tgt)) return false;
-    if (a.cmd.len == 0 or a.cmd.len > 1536) return false;
+    const reg_raw = common.readBinaryFile(
+        sysconfig.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    ) catch return false;
+    defer common.unmapBinaryFile(reg_raw);
+    if (!isSshTargetPermitted(reg_raw, tgt)) return false;
+
+    const has_p = net_http.isHasParent(client);
+    var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
+    defer cfg.deinit();
+
+    var owned_cmd: ?[]u8 = null;
+    defer if (owned_cmd) |oc| allocator.free(oc);
+    const cmd_slice: []const u8 = if (a.argv.len > 0) blk: {
+        if (!exec.validateArgvExec(a.argv, &cfg)) return false;
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        for (a.argv, 0..) |tok, i| {
+            const q = ssh.quotePosixShellArg(allocator, tok) catch
+                return false;
+            defer allocator.free(q);
+            if (i > 0) buf.append(allocator, ' ') catch return false;
+            buf.appendSlice(allocator, q) catch return false;
+        }
+        owned_cmd = buf.toOwnedSlice(allocator) catch return false;
+        break :blk owned_cmd.?;
+    } else blk: {
+        if (!isSafeChildSshCmd(a.cmd)) return false;
+        break :blk a.cmd;
+    };
+
     const dsx_bin = resolveDsxBin();
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
         return false;
     defer allocator.free(tgt_z);
-    const cmd_z = allocator.printSentinel("{s}", .{a.cmd}, 0) catch
+    const cmd_z = allocator.printSentinel("{s}", .{cmd_slice}, 0) catch
         return false;
     defer allocator.free(cmd_z);
     var argv: [8:null]?[*:0]const u8 = @splat(null);
@@ -318,70 +344,6 @@ fn runSshChild(allocator: std.mem.Allocator, a: TaskActionJson) bool {
     return vote.spawnLoggedSubprocess(&argv) == 0;
 }
 
-fn runGrantQuota(allocator: std.mem.Allocator, a: TaskActionJson) bool {
-    const tgt = if (a.target.len > 0) a.target else a.name;
-    if (!isSafeChildName(tgt)) return false;
-    const dsx_bin = resolveDsxBin();
-    const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
-        return false;
-    defer allocator.free(tgt_z);
-    const tok_z: ?[:0]u8 = if (isSafeBudgetToken(a.tokens))
-        allocator.printSentinel("{s}", .{a.tokens}, 0) catch null
-    else
-        null;
-    defer if (tok_z) |v| allocator.free(v);
-    const usd_z: ?[:0]u8 = if (isSafeBudgetToken(a.budget_usd))
-        allocator.printSentinel("{s}", .{a.budget_usd}, 0) catch null
-    else
-        null;
-    defer if (usd_z) |v| allocator.free(v);
-    const tier_z: ?[:0]u8 = if (cfg_mod.parseThinkingLevel(a.max_thinking)) |l|
-        allocator.printSentinel("{s}", .{@tagName(l)}, 0) catch null
-    else
-        null;
-    defer if (tier_z) |v| allocator.free(v);
-    if (tok_z == null and usd_z == null and tier_z == null) return false;
-
-    var argv: [12:null]?[*:0]const u8 = @splat(null);
-    var argc: usize = 0;
-    if (resolveDoasPrefix()) |dp| {
-        argv[argc] = dp;
-        argc += 1;
-    }
-    argv[argc] = dsx_bin.ptr;
-    argv[argc + 1] = "agent";
-    argv[argc + 2] = "grant";
-    argv[argc + 3] = tgt_z.ptr;
-    argc += 4;
-    if (tok_z) |v| {
-        argv[argc] = "--tokens";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    if (usd_z) |v| {
-        argv[argc] = "--budget-usd";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    if (tier_z) |v| {
-        argv[argc] = "--max-thinking";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    return vote.spawnLoggedSubprocess(&argv) == 0;
-}
-
-fn runShellCmd(allocator: std.mem.Allocator, a: TaskActionJson) bool {
-    if (a.cmd.len == 0 or a.cmd.len > 1536) return false;
-    const cmd_z = allocator.printSentinel("{s}", .{a.cmd}, 0) catch
-        return false;
-    defer allocator.free(cmd_z);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        "/bin/sh", "-c", cmd_z.ptr, null,
-    };
-    return vote.spawnLoggedSubprocess(argv) == 0;
-}
-
 pub fn executeAction(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -389,15 +351,56 @@ pub fn executeAction(
 ) bool {
     const op_str = if (a.action.len > 0) a.action else a.op;
     const kind = std.meta.stringToEnum(ActionKind, op_str) orelse return false;
+    const mode = fence.resolveSelfMode(allocator, client);
+    switch (mode) {
+        .jail => return false,
+        .restricted => {
+            if (kind != .report_board and kind != .read_skill and
+                kind != .read_skill_ref and kind != .noop)
+            {
+                return false;
+            }
+        },
+        .normal => {},
+    }
     return switch (kind) {
         .write_file => runWriteFile(a),
         .install_pkg => runInstallPkg(allocator, a),
         .spawn_vm => runSpawnVm(allocator, client, a),
         .stop_vm => runStopVm(allocator, a),
-        .run_cmd => runShellCmd(allocator, a),
-        .report_board => true,
-        .ssh_child => runSshChild(allocator, a),
-        .grant_quota => runGrantQuota(allocator, a),
+        .run_cmd => exec.runExecvCmd(allocator, client, a.argv),
+        .sync_http => exec.runSyncHttp(
+            allocator,
+            a.from_vm,
+            a.to_vm,
+            a.port,
+            a.key,
+        ),
+        .report_board => prompt_mod.runReportBoard(
+            allocator,
+            client,
+            a.topic,
+            a.target,
+            if (a.body.len > 0) a.body else if (a.reason.len > 0)
+                a.reason
+            else
+                a.content,
+            a.target_cid,
+        ),
+        .delegate_task => prompt_mod.runDelegateTask(
+            allocator,
+            a.target,
+            if (a.body.len > 0) a.body else a.reason,
+        ),
+        .read_skill, .read_skill_ref, .noop => true,
+        .ssh_child => runSshChild(allocator, client, a),
+        .grant_quota => prompt_mod.runGrantQuota(
+            allocator,
+            if (a.target.len > 0) a.target else a.name,
+            a.tokens,
+            a.budget_usd,
+            a.max_thinking,
+        ),
     };
 }
 
@@ -414,4 +417,28 @@ test "agent/autonomy/actions: validates paths, child names, and budgets" {
     try t.expect(isSafeBudgetToken("+0.10"));
     try t.expect(isSafeBudgetToken("50000"));
     try t.expect(!isSafeBudgetToken("-1"));
+    try t.expect(
+        isSafeChildSshCmd(@import("../llm/policy.zig").KV_SETUP_CMD),
+    );
+    try t.expect(isSafeChildSshCmd("F=$D/nc.pid; kill $(cat $F)"));
+    try t.expect(!isSafeChildSshCmd("kill $(cat $F)"));
+    try t.expect(!isSafeChildSshCmd("F=$D/nc.pid; kill $(cat $F) $(id)"));
+    try t.expect(!isSafeChildSshCmd("echo $(cat /etc/shadow)"));
+    try t.expect(!isSafeChildSshCmd("ssh root@10.0.3.1 id"));
+    try t.expect(!isSafeChildSshCmd("echo k >> /root/.ssh/authorized_keys"));
+    const sample_reg =
+        \\[[guest]]
+        \\cid = 2
+        \\name = "kv-1"
+        \\status = "running"
+        \\confidential = false
+        \\[[guest]]
+        \\cid = 3
+        \\name = "vault"
+        \\status = "running"
+        \\confidential = true
+    ;
+    try t.expect(isSshTargetPermitted(sample_reg, "kv-1"));
+    try t.expect(!isSshTargetPermitted(sample_reg, "vault"));
+    try t.expect(!isSshTargetPermitted(sample_reg, "missing"));
 }

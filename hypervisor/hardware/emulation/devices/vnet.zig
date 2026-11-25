@@ -147,14 +147,14 @@ pub const VirtioNet = struct {
             bus.VIRTIO_MMIO_REG_STATUS => {
                 self.status = val;
                 if (val == 0) {
-                    while (self.rx_lock.swap(true, .acquire)) {
-                        std.atomic.spinLoopHint();
-                    }
-                    defer self.rx_lock.store(false, .release);
                     while (self.tx_lock.swap(true, .acquire)) {
                         std.atomic.spinLoopHint();
                     }
                     defer self.tx_lock.store(false, .release);
+                    while (self.rx_lock.swap(true, .acquire)) {
+                        std.atomic.spinLoopHint();
+                    }
+                    defer self.rx_lock.store(false, .release);
                     for (&self.queues) |*q| q.* = .{};
                     @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
                 }
@@ -163,31 +163,12 @@ pub const VirtioNet = struct {
         }
     }
 
-    fn pushUsed(
-        mem: MemoryAccessor,
-        q: *VirtQueue,
-        head_idx: u16,
-        len: u32,
-    ) void {
-        const used_slot = q.last_used_idx % q.num;
-        const used_elem = VirtqUsedElem{ .id = head_idx, .len = len };
-        const used_off = bus.VIRTQ_RING_ELEMS_OFFSET +%
-            (@as(u64, used_slot) *% @sizeOf(VirtqUsedElem));
-        _ = mem.write(q.device_gpa +% used_off, std.mem.asBytes(&used_elem));
-        bus.memoryBarrier();
-        q.last_used_idx +%= 1;
-        _ = mem.write(
-            q.device_gpa +% bus.VIRTQ_RING_IDX_OFFSET,
-            std.mem.asBytes(&q.last_used_idx),
-        );
-        q.last_avail_idx +%= 1;
-    }
-
     pub fn processTx(self: *VirtioNet) void {
+        var tx_locked = true;
         while (self.tx_lock.swap(true, .acquire)) {
             std.atomic.spinLoopHint();
         }
-        defer self.tx_lock.store(false, .release);
+        defer if (tx_locked) self.tx_lock.store(false, .release);
 
         const mem = self.mem orelse return;
         const tx_q = &self.queues[QUEUE_INDEX_TX];
@@ -256,14 +237,25 @@ pub const VirtioNet = struct {
                 }
             }
 
+            bus.pushVirtqUsed(mem, tx_q, head_idx, 0);
             if (frame_len > 0) {
                 if (self.tx_fn) |tf| {
                     if (self.tx_ctx) |ctx| {
+                        self.tx_lock.store(false, .release);
+                        tx_locked = false;
                         tf(ctx, frame_buf[0..frame_len]);
+                        while (self.tx_lock.swap(true, .acquire)) {
+                            std.atomic.spinLoopHint();
+                        }
+                        tx_locked = true;
+                        if (!tx_q.ready or tx_q.num == 0 or
+                            tx_q.driver_gpa == 0 or tx_q.device_gpa == 0)
+                        {
+                            break;
+                        }
                     }
                 }
             }
-            pushUsed(mem, tx_q, head_idx, 0);
         }
 
         _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
@@ -343,7 +335,7 @@ pub const VirtioNet = struct {
         }
 
         const total_len: u32 = @intCast(VIRTIO_NET_HDR_SIZE + payload_written);
-        pushUsed(mem, rx_q, head_idx, total_len);
+        bus.pushVirtqUsed(mem, rx_q, head_idx, total_len);
         _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
         return true;
     }

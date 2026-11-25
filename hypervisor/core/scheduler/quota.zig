@@ -205,3 +205,89 @@ test "scheduler quota: multiplicative subtree shares and SMP rolling budget" {
     pcore.online_core_count.store(4, .release);
     try testing.expect(isWithinPcpuQuota(child, 0));
 }
+
+test "scheduler red-black tree vruntime ordering, dequeue, and fallback" {
+    const testing = std.testing;
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    defer pcore.resetForTest();
+    scheduler.init();
+    scheduler.initCpu();
+    guest.quota_mod.resetGuestManagerForTest();
+
+    var phys_test = try physmem.initForTest(testing.allocator, 128);
+    defer phys_test.deinit();
+    const root = try guest.createGuest(
+        testing.allocator,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer root.deinit();
+    const child = try root.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    try root.setQuota(.{
+        .target_cid = child.local_cid,
+        .max_ram_pages = 64,
+        .pcpu_quota_pct = 50,
+    });
+
+    pcore.online_core_count.store(1, .release);
+    @atomicStore(u64, &child.quotas.window_id, 0, .release);
+    @atomicStore(
+        u64,
+        &child.quotas.window_ticks_used,
+        PCPU_WINDOW_TICKS,
+        .release,
+    );
+    @atomicStore(
+        u64,
+        &child.quotas.subtree_window_ticks_used,
+        PCPU_WINDOW_TICKS,
+        .release,
+    );
+
+    // Child is over-quota; root (vc1) is dispatched first, then work-conserving
+    // fallback dispatches child (vc2).
+    var vc1 = vcore.VirtualCore.init(1, root, 0, 0, .normal);
+    var vc2 = vcore.VirtualCore.init(2, child, 0, 0, .normal);
+    var vc3 = vcore.VirtualCore.init(3, root, 0, 0, .normal);
+    vc1.vruntime = 100;
+    vc2.vruntime = 50;
+    vc3.vruntime = 25;
+    vc1.state = .ready;
+    vc2.state = .ready;
+    vc3.state = .ready;
+    scheduler.queue(&vc1);
+    scheduler.queue(&vc2);
+    scheduler.queue(&vc3);
+    scheduler.dequeue(&vc3);
+    try testing.expect(!vc3.is_queued and !vc3.isInRunTree());
+    try testing.expectEqual(
+        @as(usize, 1),
+        (scheduler.pickNext() orelse unreachable).id,
+    );
+    try testing.expectEqual(
+        @as(usize, 2),
+        (scheduler.pickNext() orelse unreachable).id,
+    );
+    try testing.expect(scheduler.pickNext() == null);
+
+    // Concurrent WFI wake while running_cpu_id is still set must not drop wake:
+    // queue() returns early while running, then descheduleActive() requeues vc.
+    pcore.this().active_vcore = &vc2;
+    vc2.setRunningCpu(pcore.this().cpu_core_id);
+    vc2.setState(.blocked);
+    @atomicStore(bool, &vc2.wfi_blocked, true, .seq_cst);
+    try testing.expect(vc2.tryWake());
+    scheduler.queue(&vc2);
+    try testing.expect(!vc2.is_queued);
+    scheduler.descheduleActive(pcore.this(), &vc2);
+    try testing.expect(vc2.is_queued and vc2.isInRunTree());
+    try testing.expectEqual(@as(?usize, null), vc2.getRunningCpu());
+    scheduler.dequeue(&vc2);
+}

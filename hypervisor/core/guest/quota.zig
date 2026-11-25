@@ -306,16 +306,9 @@ fn applyQuotaToTarget(
                 if (!ceil.checkVcpuQuota(extra)) return error.AccessDenied;
                 var added: usize = 0;
                 errdefer if (added > 0) {
-                    target.quotas.used_vcpus += added;
                     var p = target.parent;
                     while (p) |anc| : (p = anc.parent) {
-                        _ = @atomicRmw(
-                            usize,
-                            &anc.quotas.used_vcpus,
-                            .Add,
-                            added,
-                            .monotonic,
-                        );
+                        atomicAddUsize(&anc.quotas.used_vcpus, added);
                     }
                 };
                 for (cur_vcpus..target.quotas.max_vcpus) |vid| {
@@ -330,16 +323,9 @@ fn applyQuotaToTarget(
                     added += 1;
                 }
                 if (added > 0) {
-                    target.quotas.used_vcpus += added;
                     var p = target.parent;
                     while (p) |anc| : (p = anc.parent) {
-                        _ = @atomicRmw(
-                            usize,
-                            &anc.quotas.used_vcpus,
-                            .Add,
-                            added,
-                            .monotonic,
-                        );
+                        atomicAddUsize(&anc.quotas.used_vcpus, added);
                     }
                 }
             }
@@ -387,17 +373,35 @@ pub fn setQuota(self: *guest_mod.Guest, args: sbi.QuotaArgs) !void {
     }
 }
 
-pub fn reduceQuota(self: *guest_mod.Guest, new_quotas: QuotaSet) void {
-    const cur = &self.quotas;
-    const mr: usize = @min(cur.max_ram_pages, new_quotas.max_ram_pages);
-    const mv: usize = @min(cur.max_vcpus, new_quotas.max_vcpus);
-    const md: usize = @min(cur.max_child_depth, new_quotas.max_child_depth);
-    const mdesc: usize = @min(cur.max_descendants, new_quotas.max_descendants);
-    cur.max_ram_pages = mr;
-    cur.max_vcpus = mv;
-    cur.max_priority = @min(cur.max_priority, new_quotas.max_priority);
-    cur.max_child_depth = md;
-    cur.max_descendants = mdesc;
+pub fn atomicAddUsize(ptr: *usize, delta: usize) void {
+    if (delta == 0) return;
+    _ = @atomicRmw(usize, ptr, .Add, delta, .monotonic);
+}
+
+fn atomicSubSat(comptime T: type, ptr: *T, delta: T) void {
+    if (delta == 0) return;
+    var cur = @atomicLoad(T, ptr, .monotonic);
+    while (cur > 0) {
+        const next = cur -| delta;
+        if (@cmpxchgWeak(T, ptr, cur, next, .monotonic, .monotonic)) |actual| {
+            cur = actual;
+        } else {
+            return;
+        }
+    }
+}
+
+pub fn atomicSubSatUsize(ptr: *usize, delta: usize) void {
+    atomicSubSat(usize, ptr, delta);
+}
+
+pub fn atomicAddU32(ptr: *u32, delta: u32) void {
+    if (delta == 0) return;
+    _ = @atomicRmw(u32, ptr, .Add, delta, .monotonic);
+}
+
+pub fn atomicSubSatU32(ptr: *u32, delta: u32) void {
+    atomicSubSat(u32, ptr, delta);
 }
 
 pub fn checkQuota(
@@ -467,24 +471,8 @@ pub fn releaseQuota(
     ram_pages: usize,
     vcpus: usize,
 ) void {
-    if (ram_pages > 0) {
-        _ = @atomicRmw(
-            usize,
-            &self.quotas.used_ram_pages,
-            .Sub,
-            @min(ram_pages, self.quotas.used_ram_pages),
-            .monotonic,
-        );
-    }
-    if (vcpus > 0) {
-        _ = @atomicRmw(
-            usize,
-            &self.quotas.used_vcpus,
-            .Sub,
-            @min(vcpus, self.quotas.used_vcpus),
-            .monotonic,
-        );
-    }
+    atomicSubSatUsize(&self.quotas.used_ram_pages, ram_pages);
+    atomicSubSatUsize(&self.quotas.used_vcpus, vcpus);
     if (self.parent) |p| p.releaseQuota(ram_pages, vcpus);
 }
 

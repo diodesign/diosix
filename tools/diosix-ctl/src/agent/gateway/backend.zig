@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
+pub const diversity = @import("diversity.zig");
 const ledger = @import("../ledger.zig");
 const llm = @import("../llm.zig");
 const net_http = @import("../../net/http.zig");
@@ -87,21 +88,23 @@ pub fn buildInferRequestJson(
     );
 }
 
-pub fn invokeTieredBackend(
+pub fn invokeTieredBackendForCaller(
     allocator: std.mem.Allocator,
     client: ?*api.DiosixClient,
     cfg: *const cfg_mod.AgentConfig,
+    caller_cid: usize,
     lvl: ThinkingLevel,
     system_prompt: []const u8,
     user_prompt: []const u8,
     max_out_tokens: u32,
     format: []const u8,
 ) !InferBackendResult {
+    const model_id = diversity.selectModelForCaller(cfg, caller_cid, lvl);
     const in_est = approxTokens(system_prompt.len + user_prompt.len);
     if (cfg.resolved_provider == .policy) {
         const raw = try llm.evaluatePolicyBrain(
             allocator,
-            cfg.tierSpec(lvl).model(),
+            model_id,
             user_prompt,
         );
         defer allocator.free(raw);
@@ -151,7 +154,7 @@ pub fn invokeTieredBackend(
 
     const req_j = try llm.buildChatRequestJsonWithSystem(
         allocator,
-        cfg.tierSpec(lvl).model(),
+        model_id,
         system_prompt,
         user_prompt,
         max_out_tokens,
@@ -160,11 +163,7 @@ pub fn invokeTieredBackend(
     const url = cfg.endpoint();
     const raw = blk: {
         const parsed = llm.parseHttpUrl(url) orelse
-            break :blk try llm.evaluatePolicyBrain(
-                allocator,
-                cfg.tierSpec(lvl).model(),
-                user_prompt,
-            );
+            return error.InvalidEndpointUrl;
         if (!parsed.is_https and
             llm.resolveUrlHostIp(client, parsed.host) != null)
         {
@@ -202,6 +201,29 @@ pub fn invokeTieredBackend(
         }
     } else |_| {}
     return .{ .answer = ans, .input_tokens = in_t, .output_tokens = out_t };
+}
+
+pub fn invokeTieredBackend(
+    allocator: std.mem.Allocator,
+    client: ?*api.DiosixClient,
+    cfg: *const cfg_mod.AgentConfig,
+    lvl: ThinkingLevel,
+    system_prompt: []const u8,
+    user_prompt: []const u8,
+    max_out_tokens: u32,
+    format: []const u8,
+) !InferBackendResult {
+    return invokeTieredBackendForCaller(
+        allocator,
+        client,
+        cfg,
+        common.CID_PARENT,
+        lvl,
+        system_prompt,
+        user_prompt,
+        max_out_tokens,
+        format,
+    );
 }
 
 pub fn formatQuotaViewJsonAlloc(
@@ -354,6 +376,7 @@ pub fn queryLocalGatewayOrDirect(
 }
 
 test "agent/gateway/backend: request and quota formatting" {
+    _ = diversity;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const rj = try buildInferRequestJson(

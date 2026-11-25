@@ -139,6 +139,34 @@ pub const PageTable = struct {
         physmem.freePage(addr);
     }
 
+    /// Unmap Stage-2 leaf mappings outside host RAM or inside MMIO ranges.
+    pub fn unmapNonRamPages(self: *PageTable, addr: usize, level: u8) void {
+        if (addr == 0) return;
+        const ptes = @as([*]PTE, @ptrFromInt(addr));
+        const num_entries = if (level == 2) ROOT_ENTRIES else LEVEL_ENTRIES;
+
+        for (0..num_entries) |i| {
+            const pte = ptes[i];
+            if ((pte & PTEFlags.valid) == 0) continue;
+            if ((pte & PTEFlags.rwx) == 0) {
+                self.unmapNonRamPages(pteToHpa(pte), level - 1);
+                continue;
+            }
+            const hpa = pteToHpa(pte);
+            if (hpa < physmem.getRamBase() or
+                physmem.isMmio(hpa, physmem.PageSize))
+            {
+                ptes[i] = 0;
+                if (!self.isStaticRootHpa(hpa) and
+                    physmem.isRam(hpa, physmem.PageSize) and
+                    physmem.isManaged(hpa))
+                {
+                    physmem.decrementPageRef(hpa);
+                }
+            }
+        }
+    }
+
     /// Map a single 4 KiB page.
     pub fn mapPage(
         self: *PageTable,
@@ -155,6 +183,9 @@ pub const PageTable = struct {
         // Security shields: prevent mapping hypervisor memory, and prevent
         // untrusted guests from directly mapping host physical MMIO.
         if (physmem.isHypervisorMemory(hpa, physmem.PageSize)) {
+            return error.AccessDenied;
+        }
+        if (physmem.isHostUart(hpa, physmem.PageSize)) {
             return error.AccessDenied;
         }
         if (!is_trusted and
@@ -278,6 +309,9 @@ pub const PageTable = struct {
             (gpa < physmem.getRamBase() or
                 physmem.isMmio(gpa, physmem.PageSize)))
         {
+            if (physmem.isHostUart(gpa_page, physmem.PageSize)) {
+                return error.AccessDenied;
+            }
             if (!is_trusted) return error.AccessDenied;
             try self.mapPage(
                 gpa_page,

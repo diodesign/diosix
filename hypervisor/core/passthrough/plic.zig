@@ -15,6 +15,7 @@ const physmem = @import("../physmem.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const interface = @import("interface").sbi;
 const sbi_core = @import("../sbi.zig");
+const ipc = @import("../sbi/ipc.zig");
 
 pub const MAX_DELEGATED_IRQS: usize = interface.MAX_DELEGATED_IRQS;
 pub const PLIC_MAX_PHYS_IRQS: u32 = 1024;
@@ -102,7 +103,10 @@ fn configurePlicIrqLocked(base: usize, m_ctx: u32, phys_irq: u32) void {
     if (prio_ptr.* == 0) prio_ptr.* = 1;
 
     // Ensure Root VM S-mode PLIC contexts cannot double-claim this IRQ.
-    const s_limit: u32 = @min(32, riscv.getOnlineCpuCount() * 2 + 2);
+    const max_s_ctx: u32 = 64;
+    const cpu_cnt: u32 = std.math.cast(u32, riscv.getOnlineCpuCount()) orelse
+        max_s_ctx;
+    const s_limit: u32 = @min(max_s_ctx, cpu_cnt *| 2 +| 2);
     var s_ctx: u32 = 1;
     while (s_ctx < s_limit) : (s_ctx += 2) {
         const s_en = plicRegPtr(base, plicEnableOff(s_ctx, phys_irq));
@@ -122,7 +126,10 @@ fn releasePlicIrqLocked(entry: *DelegatedIrq) void {
     if (getPlicBase()) |base| {
         const bit: u5 = @truncate(entry.phys_irq % 32);
         const mask: u32 = @as(u32, 1) << bit;
-        const m_en = plicRegPtr(base, plicEnableOff(entry.m_ctx, entry.phys_irq));
+        const m_en = plicRegPtr(
+            base,
+            plicEnableOff(entry.m_ctx, entry.phys_irq),
+        );
         m_en.* &= ~mask;
         if (entry.in_flight) {
             plicRegPtr(base, plicClaimOff(entry.m_ctx)).* = entry.phys_irq;
@@ -162,8 +169,14 @@ pub fn handleDelegateChildIrq(
     if ((args.flags & ~F.VALID_MASK) != 0) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
+    if (args.child_id < guest_mod.CID_FIRST_CHILD) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
     const child = parent.getGuestByCid(args.child_id) orelse
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    if (child.parent != parent or ipc.isChildConfidentialLocked(child)) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
     if (child.target_arch != .riscv64 or child.space.mode != .h_paging) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
     }
@@ -221,7 +234,9 @@ pub fn handleDelegateChildIrq(
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
 
     const m_ctx: u32 = @truncate(getHandlerBootHartId() * 2);
-    if (getPlicBase()) |base| configurePlicIrqLocked(base, m_ctx, args.phys_irq);
+    if (getPlicBase()) |base| {
+        configurePlicIrqLocked(base, m_ctx, args.phys_irq);
+    }
     slot.* = .{
         .active = true,
         .in_flight = false,
@@ -448,4 +463,10 @@ test "passthrough plic: claim, VSEIP injection, EOI, and exclusive release" {
     try testing.expect(!hasActiveDelegatedIrqs());
     handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
     try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
+
+    child2.is_confidential = true;
+    child2.findVcore(0).?.setState(.ready);
+    handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
+    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
 }

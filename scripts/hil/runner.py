@@ -32,7 +32,15 @@ from hil.boot_server import (  # noqa: E402
     stage_tftp_host,
 )
 from hil.shelly import ShellyPlug  # noqa: E402
-from lib.swarm_harness import DEFAULT_VDIOSIX, login_host, run_cmd  # noqa: E402
+from lib.swarm_harness import (  # noqa: E402
+    DEFAULT_VDIOSIX,
+    ensure_host_ssh_key,
+    login_host,
+    pick_free_port,
+    run_cmd,
+    spawn_qemu_ssh,
+    ssh_connect_session,
+)
 
 DEFAULT_NODE_ELF = "zig-out/guest-riscv64/bin/diosix-node.elf"
 
@@ -172,6 +180,7 @@ def _test_diskless_qemu(kernel, node_elf):
     srv = DisklessHttpServer(node_elf, keys_path=keys_p, bind_host="127.0.0.1")
     h = None
     try:
+        ssh_port = pick_free_port()
         append_s = (
             "diosix.mode=diskless diosix.dev_keys=1 "
             f"diosix.boot_server=http://10.0.2.2:{srv.port}"
@@ -188,7 +197,7 @@ def _test_diskless_qemu(kernel, node_elf):
             "-m",
             "2048M",
             "-netdev",
-            "user,id=net0",
+            f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
             "-device",
             "virtio-net-device,netdev=net0",
             "-append",
@@ -198,8 +207,7 @@ def _test_diskless_qemu(kernel, node_elf):
             "-kernel",
             kernel,
         ]
-        h = pexpect.spawn(argv[0], argv[1:], timeout=120, encoding="utf-8")
-        h.delaybeforesend = 0.1
+        h = spawn_qemu_ssh(argv, ".zig-cache/serial-hil-diskless.log", ssh_port)
         h.logfile_read = sys.stdout
         p = login_host(h, "diskless")
 
@@ -259,10 +267,12 @@ def _host_bootargs(lab_cfg, hosts, h):
     peers = ",".join(
         p["ip"].split("/")[0] for p in hosts if p["name"] != h["name"]
     )
+    _, pub_b64 = ensure_host_ssh_key()
     cons = h.get("console_args", "console=ttyS0,115200 earlycon")
     args = (
         f"{cons} diosix.mode=diskless diosix.dev_keys=1 "
-        f"diosix.boot_server=http://{gw}:{port} diosix.swarm_ip={ip_cidr}"
+        f"diosix.boot_server=http://{gw}:{port} diosix.swarm_ip={ip_cidr} "
+        f"diosix.ssh_ed25519={pub_b64}"
     )
     if peers:
         args += f" diosix.swarm_peers={peers}"
@@ -342,7 +352,8 @@ def cmd_run_lab(lab_path, suite, log_dir):
         bind_host=lab["gateway_ip"],
         port=int(lab.get("http_port", 8088)),
     )
-    conns = []
+    ser_conns = []
+    ssh_conns = []
     plugs = []
     try:
         for h in hosts:
@@ -356,26 +367,35 @@ def cmd_run_lab(lab_path, suite, log_dir):
             c = _open_ser2net(
                 h["ser2net_port"], os.path.join(log_dir, f"{h['name']}.log")
             )
-            conns.append(c)
+            ser_conns.append(c)
             pl.power_cycle(2.0)
 
-        prompts = [login_host(c, h["name"]) for c, (h, _) in zip(conns, plugs)]
-        for c, p in zip(conns, prompts):
-            run_cmd(c, p, "mount | grep '/var/lib/diosix'", r"tmpfs")
+        ssh_conns = [
+            ssh_connect_session(h["ip"].split("/")[0]) for h, _ in plugs
+        ]
+        prompts = [
+            login_host(sc, h["name"]) for sc, (h, _) in zip(ssh_conns, plugs)
+        ]
+        for sc, p in zip(ssh_conns, prompts):
+            run_cmd(sc, p, "mount | grep '/var/lib/diosix'", r"tmpfs")
         if suite == "smoke":
             run_cmd(
-                conns[0],
+                ssh_conns[0],
                 prompts[0],
                 "dsx run diosix-node.elf --name smoke-leaf --ram 128M --leaf",
                 r"started in background",
                 timeout=60,
             )
-            run_cmd(conns[0], prompts[0], "dsx stop smoke-leaf", r"terminated")
-        elif suite in ("swarm", "chaos-powerloss") and len(conns) >= 2:
-            peer_ip = plugs[1][0]["ip"].split("/")[0]
-            run_cmd(conns[1], prompts[1], "dsx swarm serve --daemon || true")
             run_cmd(
-                conns[0],
+                ssh_conns[0], prompts[0], "dsx stop smoke-leaf", r"terminated"
+            )
+        elif suite in ("swarm", "chaos-powerloss") and len(ssh_conns) >= 2:
+            peer_ip = plugs[1][0]["ip"].split("/")[0]
+            run_cmd(
+                ssh_conns[1], prompts[1], "dsx swarm serve --daemon || true"
+            )
+            run_cmd(
+                ssh_conns[0],
                 prompts[0],
                 f"dsx swarm join {peer_ip} --json",
                 r'"status":"joined"',
@@ -384,23 +404,32 @@ def cmd_run_lab(lab_path, suite, log_dir):
                 plugs[0][1].set_power(False)
                 time.sleep(2.0)
                 run_cmd(
-                    conns[1],
+                    ssh_conns[1],
                     prompts[1],
                     "dsx swarm status --json",
                     r"live_hosts",
                 )
                 plugs[0][1].set_power(True)
-                p0 = login_host(conns[0], plugs[0][0]["name"])
+                ssh_conns[0].close()
+                ssh_conns[0] = ssh_connect_session(
+                    plugs[0][0]["ip"].split("/")[0]
+                )
+                p0 = login_host(ssh_conns[0], plugs[0][0]["name"])
                 run_cmd(
-                    conns[0],
+                    ssh_conns[0],
                     p0,
                     f"dsx swarm join {peer_ip} --json",
                     r'"status":"joined"',
                 )
-        print(f"HIL suite '{suite}' completed across {len(conns)} hosts.")
+        print(f"HIL suite '{suite}' completed across {len(ssh_conns)} hosts.")
         return 0
     finally:
-        for c in conns:
+        for sc in ssh_conns:
+            try:
+                sc.close()
+            except Exception:
+                pass
+        for c in ser_conns:
             _close_ser2net(c)
         srv.close()
 

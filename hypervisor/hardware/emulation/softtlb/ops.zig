@@ -56,14 +56,31 @@ inline fn crossesPageBoundary(vaddr: u32, size: u32) bool {
     return (vaddr & PAGE_OFFSET_MASK) > (PAGE_SIZE - size);
 }
 
+inline fn readMmioIfPresent(addr: usize, size: u32, bus: *bus_mod.Bus) ?u32 {
+    const p32 = std.math.cast(u32, addr) orelse return null;
+    if (!bus.isMmio(p32)) return null;
+    return bus.read(p32, size);
+}
+
+inline fn writeMmioIfPresent(
+    addr: usize,
+    val: u32,
+    size: u32,
+    bus: *bus_mod.Bus,
+) bool {
+    const p32 = std.math.cast(u32, addr) orelse return false;
+    if (!bus.isMmio(p32)) return false;
+    bus.write(p32, val, size);
+    return true;
+}
+
 pub fn readU8(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     const paddr = self.translateFast(vaddr, false, false) orelse
         (self.translateFull(vaddr, false, false, bus) orelse {
             return .{ .trap = TRAP_LOAD_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        return .{ .val = @truncate(bus.read(p32, 1)) };
+    if (readMmioIfPresent(paddr, 1, bus)) |v| {
+        return .{ .val = @truncate(v) };
     }
     const ptr = @as(*align(1) const u8, @ptrFromInt(paddr));
     return .{ .val = @atomicLoad(u8, ptr, .acquire) };
@@ -83,9 +100,8 @@ pub fn readU16(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
         (self.translateFull(vaddr, false, false, bus) orelse {
             return .{ .trap = TRAP_LOAD_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        return .{ .val = @truncate(bus.read(p32, 2)) };
+    if (readMmioIfPresent(paddr, 2, bus)) |v| {
+        return .{ .val = @truncate(v) };
     }
     if ((paddr & ALIGN16_MASK) == 0) {
         const ptr = @as(*align(2) const u16, @ptrFromInt(paddr));
@@ -108,30 +124,22 @@ pub fn fetchU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
             (self.translateFull(vaddr +% 2, false, true, bus) orelse {
                 return .{ .trap = TRAP_INST_PAGE_FAULT };
             });
-        const p32_1: u32 = @truncate(paddr1);
-        const p32_2: u32 = @truncate(paddr2);
-        var val: u32 = 0;
-        if (bus.isMmio(p32_1)) {
-            val |= @as(u32, @truncate(bus.read(p32_1, 2)));
-        } else {
-            const ptr1 = @as(*align(1) const volatile u16, @ptrFromInt(paddr1));
-            val |= @as(u32, ptr1.*);
-        }
-        if (bus.isMmio(p32_2)) {
-            val |= (@as(u32, @truncate(bus.read(p32_2, 2))) << 16);
-        } else {
-            const ptr2 = @as(*align(1) const volatile u16, @ptrFromInt(paddr2));
-            val |= (@as(u32, ptr2.*) << 16);
-        }
-        return .{ .val = val };
+        const lo: u32 = if (readMmioIfPresent(paddr1, 2, bus)) |v|
+            @truncate(v)
+        else
+            @as(*align(1) const volatile u16, @ptrFromInt(paddr1)).*;
+        const hi: u32 = if (readMmioIfPresent(paddr2, 2, bus)) |v|
+            @truncate(v)
+        else
+            @as(*align(1) const volatile u16, @ptrFromInt(paddr2)).*;
+        return .{ .val = lo | (hi << 16) };
     }
     const paddr = self.translateFast(vaddr, false, true) orelse
         (self.translateFull(vaddr, false, true, bus) orelse {
             return .{ .trap = TRAP_INST_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        return .{ .val = bus.read(p32, 4) };
+    if (readMmioIfPresent(paddr, 4, bus)) |v| {
+        return .{ .val = v };
     }
     if ((paddr & ALIGN32_MASK) == 0) {
         const ptr = @as(*align(4) const u32, @ptrFromInt(paddr));
@@ -157,9 +165,8 @@ pub fn readU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
         (self.translateFull(vaddr, false, false, bus) orelse {
             return .{ .trap = TRAP_LOAD_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        return .{ .val = bus.read(p32, 4) };
+    if (readMmioIfPresent(paddr, 4, bus)) |v| {
+        return .{ .val = v };
     }
     if ((paddr & ALIGN32_MASK) == 0) {
         const ptr = @as(*align(4) const u32, @ptrFromInt(paddr));
@@ -190,11 +197,7 @@ inline fn writeTranslatedByte(
     val: u8,
     bus: *bus_mod.Bus,
 ) void {
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        bus.write(p32, val, 1);
-        return;
-    }
+    if (writeMmioIfPresent(paddr, val, 1, bus)) return;
     const ptr = @as(*align(1) u8, @ptrFromInt(paddr));
     @atomicStore(u8, ptr, val, .release);
     vcpu_mod.VCpu.invalidateReservations(paddr);
@@ -219,11 +222,7 @@ pub fn writeU16(self: *SoftTlb, vaddr: u32, val: u16, bus: *bus_mod.Bus) ?u32 {
     }
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
         return TRAP_STORE_PAGE_FAULT;
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        bus.write(p32, val, 2);
-        return null;
-    }
+    if (writeMmioIfPresent(paddr, val, 2, bus)) return null;
     if ((paddr & ALIGN16_MASK) == 0) {
         const ptr = @as(*align(2) u16, @ptrFromInt(paddr));
         @atomicStore(u16, ptr, val, .release);
@@ -255,11 +254,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
     }
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
         return TRAP_STORE_PAGE_FAULT;
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        bus.write(p32, val, 4);
-        return null;
-    }
+    if (writeMmioIfPresent(paddr, val, 4, bus)) return null;
     if ((paddr & ALIGN32_MASK) == 0) {
         const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
         @atomicStore(u32, ptr, val, .release);
@@ -290,24 +285,25 @@ pub fn amoU32(
         (self.translateFull(vaddr, true, false, bus) orelse {
             return .{ .trap = TRAP_STORE_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        const old = @as(u32, @truncate(bus.read(p32, 4)));
-        const old_i32: i32 = @bitCast(old);
-        const val_i32: i32 = @bitCast(val);
-        const new_val: u32 = switch (op) {
-            .swap => val,
-            .add => old +% val,
-            .xor => old ^ val,
-            .and_op => old & val,
-            .or_op => old | val,
-            .min => @bitCast(@min(old_i32, val_i32)),
-            .max => @bitCast(@max(old_i32, val_i32)),
-            .minu => @min(old, val),
-            .maxu => @max(old, val),
-        };
-        bus.write(p32, new_val, 4);
-        return .{ .val = old };
+    if (std.math.cast(u32, paddr)) |p32| {
+        if (bus.isMmio(p32)) {
+            const old = @as(u32, @truncate(bus.read(p32, 4)));
+            const old_i32: i32 = @bitCast(old);
+            const val_i32: i32 = @bitCast(val);
+            const new_val: u32 = switch (op) {
+                .swap => val,
+                .add => old +% val,
+                .xor => old ^ val,
+                .and_op => old & val,
+                .or_op => old | val,
+                .min => @bitCast(@min(old_i32, val_i32)),
+                .max => @bitCast(@max(old_i32, val_i32)),
+                .minu => @min(old, val),
+                .maxu => @max(old, val),
+            };
+            bus.write(p32, new_val, 4);
+            return .{ .val = old };
+        }
     }
     const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
     const iptr = @as(*align(4) i32, @ptrCast(ptr));
@@ -340,9 +336,8 @@ pub fn lrU32(
         (self.translateFull(vaddr, false, false, bus) orelse {
             return .{ .trap = TRAP_LOAD_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        return .{ .val = bus.read(p32, 4), .paddr = paddr };
+    if (readMmioIfPresent(paddr, 4, bus)) |v| {
+        return .{ .val = v, .paddr = paddr };
     }
     vcpu_mod.VCpu.setReservation(hart_id, paddr);
     const ptr = @as(*align(4) const u32, @ptrFromInt(paddr));
@@ -364,9 +359,7 @@ pub fn scU32(
         (self.translateFull(vaddr, true, false, bus) orelse {
             return .{ .trap = TRAP_STORE_PAGE_FAULT };
         });
-    const p32: u32 = @truncate(paddr);
-    if (bus.isMmio(p32)) {
-        bus.write(p32, val, 4);
+    if (writeMmioIfPresent(paddr, val, 4, bus)) {
         return .{ .success = true };
     }
     if (!vcpu_mod.VCpu.checkAndClearReservation(hart_id, paddr)) {

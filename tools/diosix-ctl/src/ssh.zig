@@ -9,6 +9,7 @@ const api = @import("api.zig");
 const manifest = @import("manifest.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
+const ssh_quote = @import("ssh/quote.zig");
 const ssh_sync = @import("ssh/sync.zig");
 
 pub const copyFileOverSsh = ssh_sync.copyFileOverSsh;
@@ -16,6 +17,9 @@ pub const ensureGuestDefaultImage = ssh_sync.ensureGuestDefaultImage;
 pub const parseIpv4 = ssh_sync.parseIpv4;
 pub const isSshPortOpen = ssh_sync.isSshPortOpen;
 pub const isValidRemotePath = ssh_sync.isValidRemotePath;
+pub const hasKnownHostEntry = ssh_quote.hasKnownHostEntry;
+pub const quotePosixShellArg = ssh_quote.quotePosixShellArg;
+pub const joinArgs = ssh_quote.joinArgs;
 
 const MAX_SSH_TOKEN_LEN: usize = 64;
 const MAX_KNOWN_HOSTS_BYTES: usize = 64 * 1024;
@@ -24,6 +28,11 @@ const MAX_KNOWN_HOSTS_BYTES: usize = 64 * 1024;
 /// `/root/.ssh/known_hosts` when a child VM at `ip_addr` is reprovisioned.
 pub fn pruneKnownHost(ip_addr: []const u8) void {
     if (@import("builtin").is_test or !isValidSshIp(ip_addr)) return;
+    var lk = common.FileLock.acquireExclusive(
+        sysconfig.KNOWN_HOSTS_LOCK_PATH,
+    ) catch return;
+    defer lk.release();
+
     const content = common.readBinaryFile(
         sysconfig.ROOT_KNOWN_HOSTS_PATH,
         MAX_KNOWN_HOSTS_BYTES,
@@ -37,12 +46,7 @@ pub fn pruneKnownHost(ip_addr: []const u8) void {
     while (line_it.next()) |raw_line| {
         const line = common.trimWhitespace(raw_line);
         if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, ip_addr) and
-            line.len > ip_addr.len and
-            (line[ip_addr.len] == ' ' or line[ip_addr.len] == '\t'))
-        {
-            continue;
-        }
+        if (ssh_quote.knownHostLineMatches(line, ip_addr)) continue;
         out.appendSlice(allocator, line) catch return;
         out.append(allocator, '\n') catch return;
     }
@@ -129,7 +133,17 @@ pub fn runSshCommand(
     if (pid_signed < 0) return 255;
     if (pid_signed == 0) {
         if (silence_stderr) redirectStderrToDevNull();
+        const dest_span = std.mem.span(dest_str.ptr);
+        const host_ip = if (std.mem.indexOfScalar(u8, dest_span, '@')) |at|
+            dest_span[at + 1 ..]
+        else
+            dest_span;
+        const kh_opt: [:0]const u8 = if (ssh_quote.hasKnownHostEntry(host_ip))
+            "StrictHostKeyChecking=yes"
+        else
+            "StrictHostKeyChecking=accept-new";
         const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+            "HOME=/root",
             "TERM=xterm",
             "PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
             null,
@@ -137,17 +151,25 @@ pub fn runSshCommand(
         for (sysconfig.SSH_CLIENT_BINS) |bin| {
             var z_bin_buf: [common.MAX_PATH_LEN]u8 = undefined;
             const bin_z = common.toPathZ(bin, &z_bin_buf) orelse continue;
-            var argv_buf: [12:null]?[*:0]const u8 = @splat(null);
+            const is_db = std.mem.endsWith(u8, bin, "dbclient");
+            var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
             var argc: usize = 0;
             argv_buf[argc] = bin_z.ptr;
             argc += 1;
+            if (!is_db) {
+                argv_buf[argc] = "-F";
+                argv_buf[argc + 1] = sysconfig.DEV_NULL_PATH;
+                argv_buf[argc + 2] = "-o";
+                argv_buf[argc + 3] = "BatchMode=yes";
+                argc += 4;
+            }
             if (key_str) |ks| {
                 argv_buf[argc] = "-i";
                 argv_buf[argc + 1] = ks.ptr;
                 argc += 2;
             }
             argv_buf[argc] = "-o";
-            argv_buf[argc + 1] = "StrictHostKeyChecking=accept-new";
+            argv_buf[argc + 1] = kh_opt.ptr;
             argv_buf[argc + 2] = dest_str.ptr;
             argc += 3;
             if (cmd_str) |cs| {
@@ -162,14 +184,18 @@ pub fn runSshCommand(
 
     const child_pid: linux.pid_t = @intCast(pid_signed);
     var status: i32 = 0;
+    var wait_ok = false;
     while (true) {
         const wait_res = linux.waitpid(child_pid, &status, 0);
         const wait_signed: isize = @bitCast(wait_res);
-        if (wait_signed >= 0) break;
-        const neg_rc: usize = @bitCast(-wait_signed);
-        const err_code: u32 = @truncate(neg_rc);
-        if (err_code != @backingInt(linux.E.INTR)) break;
+        if (wait_signed >= 0) {
+            wait_ok = true;
+            break;
+        }
+        if (linux.errno(wait_res) == .INTR) continue;
+        break;
     }
+    if (!wait_ok) return common.SUBPROCESS_WAIT_ERR;
     return if (status == 0) 0 else 1;
 }
 
@@ -242,29 +268,9 @@ pub fn execSsh(
     }
 }
 
-fn joinArgs(
-    allocator: std.mem.Allocator,
-    slice: []const [*:0]const u8,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (slice) |arg| {
-        const span = std.mem.span(arg);
-        if (out.items.len > 0) try out.append(allocator, ' ');
-        const needs_quote = slice.len > 1 and
-            (std.mem.indexOfAny(u8, span, " \t") != null) and
-            (std.mem.indexOfScalar(u8, span, '\'') == null);
-        if (needs_quote) try out.append(allocator, '\'');
-        try out.appendSlice(allocator, span);
-        if (needs_quote) try out.append(allocator, '\'');
-    }
-    return out.toOwnedSlice(allocator);
-}
-
 pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
     const sys_cfg = common.loadRuntimeSystemConfig();
-    _ = client;
     if (args.len == 0) {
         common.printFmt(
             \\Usage: {s} ssh [user@]<name|cid> [-- [command...]]
@@ -414,6 +420,22 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         common.printStr("Error: Invalid guest IP address for SSH.\n");
         return;
     }
+    if (!is_self and
+        ssh_quote.isChildRoutedViaRouter(
+            allocator,
+            client,
+            resolved_cid,
+            resolved_ip,
+            parseIpv4,
+        ) and
+        !ssh_quote.hasKnownHostEntry(resolved_ip))
+    {
+        common.printStr(
+            "Error: Refusing unpinned SSH to router-chained VM without " ++
+                "known_hosts entry.\n",
+        );
+        return;
+    }
 
     const key_file = findPrivateKey();
     if (remote_cmd) |rc| {
@@ -436,6 +458,7 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
 test "ssh: parseIpv4, isValidSshUsername, and isValidSshIp validate inputs" {
     std.testing.refAllDecls(@This());
+    _ = ssh_quote;
     _ = ssh_sync;
     try std.testing.expect(parseIpv4("127.0.0.1") != null);
     try std.testing.expect(parseIpv4("10.0.3.2") != null);

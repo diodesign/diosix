@@ -64,6 +64,14 @@ This structure gives the hypervisor three properties:
 * When any VM exits or crashes, M-mode recursively terminates all of its
   descendants and returns their physical pages to the parent's pool, leaving no
   orphaned guests.
+* M-mode supports bidirectional subtree containment (`normal`, `restricted`,
+  and `jail`) with lock-free ancestor walks, halting child creation and
+  filtering L2, virtual socket, passthrough, governance, and failover actions
+  across contained subtrees without freezing sibling branches.
+* Parents can pre-populate a stopped child's RAM from a verified checkpoint
+  snapshot (`--init-from`), re-attenuate network and package policies, stamp a
+  fresh clone identifier before starting vCPUs, and save arbitrary-RAM
+  checkpoints anchored to the guest base GPA.
 
 ### Single hypervisor binary and guest shim
 External bootloaders add large pre-boot codebases and board-specific
@@ -186,8 +194,15 @@ inference proxy (`diosix0:8081`), and a hash-chained message board
 ### Unified M-mode console rings
 Each guest owns an interrupt-safe 8 KiB transmit ring and 512-byte receive ring
 in M-mode. Guest output from both the SBI debug console and the emulated
-16550A UART feeds the transmit ring, while parent console input writes into the
-receive ring and wakes idle vCPUs waiting for interrupts.
+16550A UART feeds that guest's transmit ring (`dsx console` for parent access to
+`CID >= 2`), while parent console input writes into the receive ring and wakes
+idle virtual CPUs. Guests (including the root VM) never read or write the
+physical host UART: Stage-2 and PMP rules deny its address everywhere, and
+guest DTBs omit serial nodes and `stdout-path`/`earlycon` parameters. Release
+hypervisor builds emit zero serial bytes; Debug builds stream only the boot
+banner/version, hardware summary, root VM start summary, a tunable
+`STATUS_INTERVAL_SEC` one-line status update, and M-mode crash diagnostics
+directly to physical serial without log buffering.
 
 ---
 
@@ -206,21 +221,26 @@ flowchart TD
         STBY["Warm standby root VM"]
     end
     subgraph TIER1["Tier 1: steward VMs (CID 2..K)"]
-        S1["Steward alpha"] <==>|"M-mode whisper ring"| S2["Steward beta"]
-        S2 <==>|"M-mode whisper ring"| S3["Steward gamma"]
+        S1["Steward alpha"]
+        S2["Steward beta"]
+        S3["Steward gamma"]
     end
     HV --- TIER0
-    ROOT --> S1 & S2 & S3
+    ROOT <==>|"M-mode whisper rings (CID 0 / >=2)"| S1 & S2 & S3
 ```
 
 * Sealing a charter records the SHA-256 digest of the charter manifest and the
   required steward quorum threshold in M-mode.
 * M-mode blocks parent console, graphical scanout, and virtual input access to
   steward VMs, and once sealed, blocks foreign memory mapping and denies
-  termination, resets, or quota reductions unless a quorum of stewards casts
-  ratification votes in M-mode (the top-level VM cannot vote).
-* Steward VMs exchange consensus messages through dedicated M-mode whisper ring
-  buffers that do not traverse the parent VM's network switch.
+  termination, resets, quota reductions, or steward containment unless a
+  quorum of stewards casts ratification votes in M-mode (the top-level VM
+  cannot vote).
+* Steward VMs exchange consensus frames vertically with the parent root VM
+  (`CID 0`) over dedicated M-mode whisper ring buffers that bypass the L2
+  network switch, while M-mode denies direct sibling-to-sibling whispers.
+* Each root VM hypercall increments monotonic `root_heartbeat_ticks` in M-mode
+  so stewards can verify active hub liveness independently of L2 switches.
 * When a warm standby replica is running and either the initial top-level VM
   crashes or a quorum of stewards ratifies failover, M-mode revokes hardware
   trust from the exiting VM, promotes the standby replica as the new top-level
@@ -237,8 +257,11 @@ vehicles coordinating across a shared fleet:
 
 ```mermaid
 flowchart LR
-    P["Principal (Ed25519 root key)"] ==>|"Signed Charter v1/v2"| H1["Host 1 (`dsx swarm`:8486)"]
-    P ==>|"Signed Charter v1/v2"| H2["Host 2 (`dsx swarm`:8486)"]
+    P["Principal (Ed25519 root key)"]
+    H1["Host 1 (`dsx swarm`:8486)"]
+    H2["Host 2 (`dsx swarm`:8486)"]
+    P ==>|"Signed Charter v1/v2"| H1
+    P ==>|"Signed Charter v1/v2"| H2
     H1 <-->|"Signed peer state & proposals"| H2
     H1 --> C1["Host 1 subtrees (`diosix0`:8485/8081/8080)"]
     H2 --> C2["Host 2 subtrees (`diosix0`:8485/8081/8080)"]
@@ -258,15 +281,30 @@ flowchart LR
   sort live peer public keys and shard `[spec]` unit counts deterministically
   across live hosts (`computeLocalUnitTarget`), automatically rebalancing
   capacity without a single central coordinator.
-* **Dissemination and consensus foundations:** Signed amendments disseminate
-  from the swarm port down local parent boards and collect stake votes upward
-  along tree edges (`SEAL_MISSION` and `VOTE_MISSION`), drawing on tree-based
-  dissemination and aggregation (Ray Neiheiser, Miguel Matos, and Luís
-  Rodrigues, *"Kauri: Scalable BFT Consensus with Pipelined Tree-Based
-  Dissemination and Aggregation"*, ACM SOSP 2021), Sybil-resistant quota-bound
-  weight (John R. Douceur, *"The Sybil Attack"*, IPTPS 2002), and Byzantine
-  supermajority thresholds (Miguel Castro and Barbara Liskov, *"Practical
-  Byzantine Fault Tolerance"*, OSDI 1999).
+* Dissemination and consensus bind signed amendments down local parent boards
+  and aggregate stake votes upward along tree edges (`SEAL_MISSION` and
+  `VOTE_MISSION`). Peer records carry signed monotonic failover epochs checked
+  against persisted per-peer epochs (`swarm-epochs.txt`), and remote stake
+  totals clamp to constitutional per-host caps (`max_host_stake_pages`).
+* Parent boards record an append-only, time-respecting provenance directed
+  acyclic graph (DAG) via `--inputs` references and work alongside
+  file-locked quarantine holds that fence both admission and gateway
+  settlement; `dsx agent release <child> --wipe-agent-state` stamps a
+  child-manifest wipe directive consumed by the child agent on its next tick.
+
+---
+
+## Academic foundations
+
+Four foundational system studies inform Diosix's containment, whisper, failover
+fencing, and provenance architecture:
+
+| Mechanism in Diosix | Study |
+| :--- | :--- |
+| Provenance DAG, taint tracing, and fence-then-prune containment holds | Zhonghao Zhan et al., [*"Airlock: Bounding the Multi-Agent Blast Radius via Selective Online Containment"*](https://www.alphaxiv.org/abs/2611.06727) (2026) |
+| M-mode bidirectional subtree containment (`normal`, `restricted`, `jail`) | Asadullah Abdullah Khan and Toqeer Ali Syed, [*"Agent-ZTA: A Chain-Aware Zero Trust Model for Bidirectional Security-State Propagation and Runtime Containment in Multi-Agent Delegation"*](https://www.alphaxiv.org/abs/2611.18999) (2026) |
+| Vertical hub-and-spoke whisper rings and Byzantine anomaly isolation | Aya El Mir, Martin Takáč, and Salem Lahlou, [*"Byzantine Cheap Talk: Adversarial Resilience and Topology Effects in LLM Coordination Games"*](https://www.alphaxiv.org/abs/2606.07790) (2026) |
+| Monotonic failover-epoch fencing, stake-cap clamping, and heartbeat liveness | Sasank Annapureddy and Anjaneya Prasad Thamatani, [*"PRIMUS: Identity, Governance, and Verification for Multi-Agent Federations"*](https://www.alphaxiv.org/abs/2609.07910) (2026) |
 
 ---
 

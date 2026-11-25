@@ -317,15 +317,17 @@ pub fn emitSoftTlbLoadBody(
     const len = memOpBytes(op);
     const patches = emitTagCheck(tb, off, tlb_addr, rs1, imm, len);
 
+    const req_mask: i12 = PTE.V | PTE.R;
     emit(tb, off, rv64.lbu(T0, T1, TLB_OFF_FLAGS));
-    emit(tb, off, rv64.andi(T0, T0, PTE.R));
+    emit(tb, off, rv64.andi(T0, T0, req_mask));
+    emit(tb, off, rv64.addiw(T0, T0, -req_mask));
     const beqz_patch_pos = off.*;
     emit(tb, off, INSN_PLACEHOLDER);
 
     emitSoftTlbHitHpa(tb, off, rs1, imm);
     emitLoadFromT0(tb, off, op, rd, T1);
     restoreAfterLoadOrAtomic(tb, off, rd, op == MemOp.FLW or op == MemOp.FLD);
-    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, false);
+    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, true);
 }
 
 pub fn emitSoftTlbStore(
@@ -356,8 +358,10 @@ pub fn emitSoftTlbStoreBody(
     const len = memOpBytes(op);
     const patches = emitTagCheck(tb, off, tlb_addr, rs1, imm, len);
 
+    const req_mask: i12 = PTE.V | PTE.W;
     emit(tb, off, rv64.lbu(T0, T1, TLB_OFF_FLAGS));
-    emit(tb, off, rv64.andi(T0, T0, PTE.W));
+    emit(tb, off, rv64.andi(T0, T0, req_mask));
+    emit(tb, off, rv64.addiw(T0, T0, -req_mask));
     const beqz_patch_pos = off.*;
     emit(tb, off, INSN_PLACEHOLDER);
 
@@ -365,7 +369,7 @@ pub fn emitSoftTlbStoreBody(
     emitStoreToT0(tb, off, op, rs2, true);
     emit(tb, off, rv64.ld(T1, S11, OFF_T1));
     emit(tb, off, rv64.ld(T0, S11, OFF_T0));
-    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, false);
+    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, true);
 }
 
 pub fn emitSoftTlbAtomic(
@@ -385,16 +389,16 @@ pub fn emitSoftTlbAtomic(
 
     const patches = emitTagCheck(tb, off, tlb_addr, rs1, 0, @sizeOf(u32));
 
-    const rw_mask: i12 = PTE.R | PTE.W;
-    const req_mask: i12 = if (funct5 == AmoFunct5.LR)
+    const acc_mask: i12 = if (funct5 == AmoFunct5.LR)
         PTE.R
     else if (funct5 == AmoFunct5.SC)
         PTE.W
     else
-        rw_mask;
+        (PTE.R | PTE.W);
+    const req_mask: i12 = PTE.V | acc_mask;
     emit(tb, off, rv64.lbu(T0, T1, TLB_OFF_FLAGS));
     emit(tb, off, rv64.andi(T0, T0, req_mask));
-    if (req_mask == rw_mask) emit(tb, off, rv64.addiw(T0, T0, -rw_mask));
+    emit(tb, off, rv64.addiw(T0, T0, -req_mask));
     const beqz_patch_pos = off.*;
     emit(tb, off, INSN_PLACEHOLDER);
 
@@ -410,8 +414,7 @@ pub fn emitSoftTlbAtomic(
         rd;
     emit(tb, off, rv64.encodeA(funct5, aq, rl, dest_reg, T0, src_reg));
     restoreAfterLoadOrAtomic(tb, off, rd, false);
-    const is_rw = req_mask == rw_mask;
-    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, is_rw);
+    emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, true);
 }
 
 test "emit_tlb SoftTLB atomic rs1=6 reload" {

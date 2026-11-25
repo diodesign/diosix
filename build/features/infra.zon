@@ -67,6 +67,7 @@
         .status = .active,
         .files = .{
             "scripts/qemu.zig",
+            "scripts/run_qemu_ssh.sh",
             "scripts/run_swarm.py",
             "scripts/lib/swarm_harness.py",
             "scripts/create_storage_disk.sh",
@@ -129,6 +130,7 @@
             "hypervisor/hardware/emulation/engine/dynarec/tests/instruction.zig",
             "hypervisor/hardware/emulation/engine/dynarec/tests/privilege.zig",
             "hypervisor/hardware/native/fdt/tests.zig",
+            "tools/diosix-ctl/src/tests/board_http.zig",
             "tools/diosix-ctl/src/tests/catalog.zig",
             "tools/diosix-ctl/src/tests/cli.zig",
             "tools/diosix-ctl/src/tests/main.zig",

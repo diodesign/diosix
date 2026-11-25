@@ -64,11 +64,20 @@ test {
         @import("../agent/admin/quota.zig"),
         @import("../agent/autonomy.zig"),
         @import("../agent/autonomy/actions.zig"),
+        @import("../agent/autonomy/alert.zig"),
+        @import("../agent/autonomy/exec.zig"),
+        @import("../agent/autonomy/prompt.zig"),
         @import("../agent/autonomy/telemetry.zig"),
+        @import("../agent/chat.zig"),
+        @import("../agent/skills.zig"),
+        @import("../agent/skills/loader.zig"),
         @import("../agent/config.zig"),
         @import("../agent/config/parser.zig"),
+        @import("../agent/fence.zig"),
+        @import("../agent/fence/store.zig"),
         @import("../agent/gateway.zig"),
         @import("../agent/gateway/backend.zig"),
+        @import("../agent/gateway/diversity.zig"),
         @import("../agent/ledger.zig"),
         @import("../agent/ledger/store.zig"),
         @import("../agent/llm.zig"),
@@ -78,19 +87,27 @@ test {
         @import("../agent/proxy.zig"),
         @import("../auth.zig"),
         @import("../auth/enroll.zig"),
+        @import("../board/admin.zig"),
+        @import("../board/provenance.zig"),
         @import("../board/server.zig"),
         @import("../board/store.zig"),
         @import("../board/store/policy.zig"),
+        @import("../board/visibility.zig"),
         @import("../catalog/format.zig"),
         @import("../console.zig"),
         @import("../charter/amend.zig"),
+        @import("../charter/bundle.zig"),
+        @import("../charter/bundle/reader.zig"),
         @import("../charter/cmd.zig"),
+        @import("../charter/contract.zig"),
+        @import("../charter/contract/board.zig"),
         @import("../charter/crypto.zig"),
         @import("../charter/ops.zig"),
         @import("../charter/sign.zig"),
         @import("../charter/status.zig"),
         @import("../charter/toml.zig"),
         @import("../charter/whisper.zig"),
+        @import("../swarm/fencing.zig"),
         @import("../swarm/protocol.zig"),
         @import("../swarm/server.zig"),
         @import("../common/output.zig"),
@@ -106,13 +123,16 @@ test {
         @import("../net/http.zig"),
         @import("../net/http/peer.zig"),
         @import("../pkg/index.zig"),
+        @import("../pkg/mission.zig"),
         @import("../pkg/policy.zig"),
         @import("../pkg/server.zig"),
         @import("../registry.zig"),
         @import("../snapshot.zig"),
+        @import("../snapshot/restore.zig"),
         @import("../ssh/sync.zig"),
         @import("../storage/disk.zig"),
         @import("../sysconfig/parser.zig"),
+        @import("../vm/clone.zig"),
         @import("../vm/fdt_patch.zig"),
         @import("../vm/info.zig"),
         @import("../vm/install.zig"),
@@ -122,6 +142,7 @@ test {
         @import("../vm/run/policy.zig"),
         @import("../vm/stage.zig"),
         @import("../whisper.zig"),
+        @import("board_http.zig"),
         @import("cli.zig"),
     }) |mod| testing.refAllDecls(mod);
     testing.refAllDecls(@This());
@@ -214,7 +235,8 @@ test "matchTarget resolution" {
     try testing.expect(matchTarget("user", 0, 2, "user"));
     try testing.expect(matchTarget("user", 2, 2, "user"));
     try testing.expect(matchTarget("2", 2, 2, "user"));
-    try testing.expect(matchTarget("sys", 0, 3, "sys-domain"));
+    try testing.expect(!matchTarget("sys", 0, 3, "sys-domain"));
+    try testing.expect(matchTarget("sys-domain", 0, 3, "sys-domain"));
     try testing.expect(!matchTarget("other", 0, 2, "user"));
 }
 

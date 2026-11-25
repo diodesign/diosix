@@ -1,4 +1,4 @@
-"""Shared QEMU multi-host Ethernet hub and SSH test harness helpers."""
+"""Shared QEMU multi-host Ethernet hub and SSH-first test harness helpers."""
 
 import os
 import selectors
@@ -6,10 +6,253 @@ import shutil
 import socket
 import struct
 import subprocess
+import time
 import pexpect
 
 DEFAULT_VDIOSIX = "zig-out/guest-riscv64/bin/vmdiosix"
 DEFAULT_STORAGE = "zig-out/storage.img"
+DEFAULT_SSH_KEY = ".zig-cache/ssh/id_ed25519"
+
+
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def ensure_host_ssh_key(key_path=DEFAULT_SSH_KEY):
+    key_dir = os.path.dirname(key_path)
+    if key_dir:
+        os.makedirs(key_dir, exist_ok=True)
+        os.chmod(key_dir, 0o700)
+    pub_path = f"{key_path}.pub"
+    if not os.path.isfile(key_path) or not os.path.isfile(pub_path):
+        for p in (key_path, pub_path):
+            if os.path.exists(p):
+                os.unlink(p)
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path],
+            check=True,
+        )
+    os.chmod(key_path, 0o600)
+    with open(pub_path, "r", encoding="utf-8") as f:
+        pub_b64 = f.read().strip().split()[1]
+    return key_path, pub_b64
+
+
+class SshQemuSession(pexpect.spawn):
+    """Interactive SSH pexpect session coupled to a QEMU subprocess."""
+
+    def __init__(self, qemu_proc, serial_log, *args, **kwargs):
+        self._qemu_proc = qemu_proc
+        self._serial_log = serial_log
+        super().__init__(*args, **kwargs)
+
+    def terminate(self, force=False):
+        try:
+            super().terminate(force=force)
+        finally:
+            self._stop_qemu()
+
+    def close(self, force=True):
+        try:
+            super().close(force=force)
+        finally:
+            self._stop_qemu()
+
+    def _stop_qemu(self):
+        proc = getattr(self, "_qemu_proc", None)
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+
+
+def _inject_qemu_ssh_args(argv, serial_log, pub_b64):
+    final = []
+    saw_serial = False
+    saw_append = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-serial" and i + 1 < len(argv):
+            final.extend(["-serial", f"file:{serial_log}"])
+            saw_serial = True
+            i += 2
+            continue
+        if tok == "-append" and i + 1 < len(argv):
+            val = argv[i + 1]
+            if "diosix.ssh_ed25519=" not in val:
+                val = f"{val} diosix.ssh_ed25519={pub_b64}"
+            final.extend(["-append", val])
+            saw_append = True
+            i += 2
+            continue
+        if not saw_append and tok == "-bios":
+            final.extend(["-append", f"diosix.mode=dev diosix.ssh_ed25519={pub_b64}"])
+            saw_append = True
+        final.append(tok)
+        i += 1
+    if not saw_serial:
+        final.extend(["-serial", f"file:{serial_log}"])
+    return final
+
+
+def spawn_qemu_ssh(argv, serial_log, ssh_port, timeout=120, key_path=DEFAULT_SSH_KEY):
+    os.makedirs(os.path.dirname(serial_log) or ".", exist_ok=True)
+    with open(serial_log, "w", encoding="utf-8"):
+        pass
+    err_path = f"{serial_log}.stderr"
+    priv_key, pub_b64 = ensure_host_ssh_key(key_path)
+    final_argv = _inject_qemu_ssh_args(argv, serial_log, pub_b64)
+    print(f"[qemu] serial={serial_log} (tail -f {serial_log}) ssh=127.0.0.1:{ssh_port}")
+
+    err_file = open(err_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        final_argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=err_file,
+    )
+    err_file.close()
+
+    ssh_probe = [
+        "ssh",
+        "-i",
+        priv_key,
+        "-p",
+        str(ssh_port),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=2",
+        "root@127.0.0.1",
+        "true",
+    ]
+    deadline = time.monotonic() + timeout
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err_txt = ""
+                if os.path.exists(err_path):
+                    err_txt = open(err_path, "r", encoding="utf-8").read()
+                raise RuntimeError(
+                    f"QEMU exited early (rc={proc.returncode}): {err_txt}"
+                )
+            rc = subprocess.call(
+                ssh_probe,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if rc == 0:
+                ssh_args = [
+                    "-tt",
+                    "-i",
+                    priv_key,
+                    "-p",
+                    str(ssh_port),
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "LogLevel=ERROR",
+                    "root@127.0.0.1",
+                ]
+                sess = SshQemuSession(
+                    proc,
+                    serial_log,
+                    "ssh",
+                    ssh_args,
+                    timeout=timeout,
+                    encoding="utf-8",
+                )
+                sess.delaybeforesend = 0.08
+                return sess
+            time.sleep(0.5)
+        raise TimeoutError(
+            f"Timed out waiting for Guest SSH on 127.0.0.1:{ssh_port}; "
+            f"see {serial_log}"
+        )
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+        raise
+
+
+def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
+    ssh_probe = [
+        "ssh",
+        "-i",
+        key_path,
+        "-p",
+        str(port),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        "-o",
+        "ConnectTimeout=2",
+        f"root@{ip}",
+        "true",
+    ]
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (
+            subprocess.call(
+                ssh_probe,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            == 0
+        ):
+            sess = pexpect.spawn(
+                "ssh",
+                [
+                    "-tt",
+                    "-i",
+                    key_path,
+                    "-p",
+                    str(port),
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "LogLevel=ERROR",
+                    f"root@{ip}",
+                ],
+                timeout=timeout,
+                encoding="utf-8",
+            )
+            sess.delaybeforesend = 0.08
+            return sess
+        time.sleep(1.0)
+    raise TimeoutError(f"Timed out waiting for SSH at {ip}:{port}")
 
 
 class FrameSwitch:
@@ -26,6 +269,7 @@ class FrameSwitch:
         self.sel.register(self.srv, selectors.EVENT_READ, data="accept")
         self.clients = {}
         import threading
+
         self.stop_ev = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -122,9 +366,14 @@ def prepare_host_disk(idx, storage_img):
 
 def spawn_host(idx, num_hosts, switch_port, kernel, disk_fmt, disk_path):
     mac = f"52:54:00:12:34:{idx + 1:02x}"
+    mgmt_mac = f"52:54:00:12:99:{idx + 1:02x}"
+    ssh_port = pick_free_port()
     ip_cidr = f"10.0.2.{11 + idx}/24"
     peers = ",".join(f"10.0.2.{11 + j}" for j in range(num_hosts) if j != idx)
-    append_str = f"diosix.mode=dev diosix.swarm_ip={ip_cidr}"
+    append_str = (
+        f"diosix.mode=dev diosix.swarm_ip={ip_cidr} "
+        f"diosix.mgmt_ip=10.0.99.15/24 diosix.mgmt_mac={mgmt_mac}"
+    )
     if peers:
         append_str += f" diosix.swarm_peers={peers}"
     argv = [
@@ -146,6 +395,11 @@ def spawn_host(idx, num_hosts, switch_port, kernel, disk_fmt, disk_path):
         f"socket,id=net0,connect=127.0.0.1:{switch_port}",
         "-device",
         f"virtio-net-device,netdev=net0,mac={mac}",
+        "-netdev",
+        f"user,id=net1,net=10.0.99.0/24,"
+        f"hostfwd=tcp:127.0.0.1:{ssh_port}-10.0.99.15:22",
+        "-device",
+        f"virtio-net-device,netdev=net1,mac={mgmt_mac}",
         "-append",
         append_str,
         "-bios",
@@ -153,16 +407,16 @@ def spawn_host(idx, num_hosts, switch_port, kernel, disk_fmt, disk_path):
         "-kernel",
         kernel,
     ]
-    child = pexpect.spawn(argv[0], argv[1:], timeout=120, encoding="utf-8")
-    child.delaybeforesend = 0.1
-    return child
+    return spawn_qemu_ssh(
+        argv, f".zig-cache/serial-swarm-host-{idx + 1}.log", ssh_port
+    )
 
 
 def login_host(child, name):
-    child.expect(r"login:\s*", timeout=120)
-    child.sendline("root")
-    child.expect(r"#[ \t]*", timeout=30)
-    child.sendline(f"export PS1='{name}# '")
+    child.expect(r"#\s*", timeout=45)
+    child.sendline("bind 'set enable-bracketed-paste off' 2>/dev/null || true")
+    child.expect(r"#\s*", timeout=10)
+    child.sendline(f"export PS1='{name}''# '")
     prompt = rf"{name}#\s*"
     child.expect(prompt, timeout=10)
     return prompt

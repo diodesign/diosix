@@ -130,19 +130,20 @@ pub fn stageChildVmManifest(
     domain_name: ?[]const u8,
     manifest_path: ?[]const u8,
     inject_parent_key: bool,
-) void {
+) !void {
+    if (!common.isValidVmIdentifier(vm_name)) return error.InvalidIdentifier;
+    if (domain_name) |dn| {
+        if (!common.isValidVmIdentifier(dn)) return error.InvalidIdentifier;
+    }
     const sys_cfg = common.loadRuntimeSystemConfig();
     var pubkey_line: []const u8 = "";
     var pk_mapped: ?[]u8 = null;
     defer if (pk_mapped) |m| unmapBinaryFile(m);
     if (inject_parent_key) {
-        const cfg_pk = allocator.print(
+        const cfg_pk = try allocator.print(
             "{s}/id_management.pub",
             .{sys_cfg.keysDir()},
-        ) catch {
-            printStr(OOM_MSG);
-            return;
-        };
+        );
         defer allocator.free(cfg_pk);
         const pubkey_candidates = [_][]const u8{
             cfg_pk,
@@ -164,18 +165,12 @@ pub fn stageChildVmManifest(
     var staged = std.ArrayList(u8).empty;
     defer staged.deinit(allocator);
     if (pubkey_line.len > 0) {
-        const hdr = allocator.print(
+        const hdr = try allocator.print(
             "# diosix-authorized-key: {s}\n",
             .{pubkey_line},
-        ) catch {
-            printStr(OOM_MSG);
-            return;
-        };
+        );
         defer allocator.free(hdr);
-        staged.appendSlice(allocator, hdr) catch {
-            printStr(OOM_MSG);
-            return;
-        };
+        try staged.appendSlice(allocator, hdr);
     }
 
     var wrote_domain_manifest = false;
@@ -183,31 +178,27 @@ pub fn stageChildVmManifest(
         const m_file = manifest_path orelse sys_cfg.systemManifestPath();
         if (readBinaryFile(m_file, MAX_MANIFEST_SIZE)) |m_content| {
             defer unmapBinaryFile(m_content);
-            if (manifest.parseSystemManifest(allocator, m_content)) |sys_m_v| {
-                var sys_m = sys_m_v;
-                defer sys_m.deinit();
-                if (manifest.pruneSystemManifest(
-                    allocator,
-                    &sys_m,
-                    dname,
-                    child_cid,
-                    CID_SELF,
-                    null,
-                )) |child_m_v| {
-                    var child_m = child_m_v;
-                    defer child_m.deinit();
-                    if (manifest.serializeChildManifest(
-                        allocator,
-                        &child_m,
-                    )) |child_toml| {
-                        defer allocator.free(child_toml);
-                        if (staged.appendSlice(allocator, child_toml)) |_| {
-                            wrote_domain_manifest = true;
-                        } else |_| {}
-                    } else |_| {}
-                } else |_| {}
-            } else |_| {}
-        } else |_| {}
+            var sys_m = try manifest.parseSystemManifest(allocator, m_content);
+            defer sys_m.deinit();
+            var child_m = try manifest.pruneSystemManifest(
+                allocator,
+                &sys_m,
+                dname,
+                child_cid,
+                CID_SELF,
+                null,
+            );
+            defer child_m.deinit();
+            const child_toml = try manifest.serializeChildManifest(
+                allocator,
+                &child_m,
+            );
+            defer allocator.free(child_toml);
+            try staged.appendSlice(allocator, child_toml);
+            wrote_domain_manifest = true;
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+        }
     }
 
     if (!wrote_domain_manifest) {
@@ -224,20 +215,21 @@ pub fn stageChildVmManifest(
             else
                 ram_mb;
             if (ci.pcpu_quota_pct > 0) pcpu_pct = ci.pcpu_quota_pct;
-        } else |_| {}
-        const fallback_m = allocator.print(
+        } else |err| {
+            if (client.dev_fd != null) return err;
+        }
+        const fallback_m = try allocator.print(
             "[vm]\nname = \"{s}\"\ncid = {d}\nparent_cid = 0\n" ++
                 "vcpus = {d}\nram = \"{d} MB\"\nram_pool = \"{d} MB\"\n" ++
                 "pcpu_pool_pct = {d}\n",
             .{ vm_name, child_cid, vcpus, ram_mb, pool_mb, pcpu_pct },
-        ) catch return printStr(OOM_MSG);
+        );
         defer allocator.free(fallback_m);
-        staged.appendSlice(allocator, fallback_m) catch
-            return printStr(OOM_MSG);
+        try staged.appendSlice(allocator, fallback_m);
     }
 
     if (staged.items.len > 0) {
-        _ = client.setManifest(child_cid, staged.items) catch {};
+        try client.setManifest(child_cid, staged.items);
     }
 }
 
@@ -343,7 +335,11 @@ pub fn checkChildResourceQuota(
     ram_quota_mb: usize,
 ) ?usize {
     const default_pcpu: usize = api.DEFAULT_CHILD_PCPU_QUOTA_PCT;
-    const info = client.getInfo(CID_SELF) catch {
+    const info = client.getInfo(CID_SELF) catch |err| {
+        if (client.dev_fd != null) {
+            common.printApiError("Query host resource quotas", err);
+            return null;
+        }
         const eff_pcpu = if (req_pcpu_pct > 0) req_pcpu_pct else default_pcpu;
         common.printFmt(
             "[25%] Allocating child VM '{s}' ({d} vCPUs, {d} MB RAM, " ++

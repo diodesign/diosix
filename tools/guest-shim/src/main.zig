@@ -146,12 +146,33 @@ fn stageIsoInitrdIntoDtb(
                     start_gpa = @intFromPtr(dst.ptr);
                 }
                 const end_gpa: u64 = start_gpa + initrd_bytes.len;
-                const dtb_ptr: [*]u8 = @ptrFromInt(dtb_addr);
-                _ = boot_loader.fdt.patchChosenInitrdInPlace(
-                    dtb_ptr[0..0x10_0000],
-                    start_gpa,
-                    end_gpa,
-                );
+                const fdt_hdr_sz = boot_loader.fdt.FDT_HEADER_SIZE;
+                const dtb_hdr: [*]const u8 = @ptrFromInt(dtb_addr);
+                const hdr_slice = dtb_hdr[0..fdt_hdr_sz];
+                if (std.mem.readInt(u32, hdr_slice[0..4], .big) ==
+                    boot_loader.fdt.FDT_MAGIC)
+                {
+                    const hdr_total: usize = std.mem.readInt(
+                        u32,
+                        hdr_slice[boot_loader.fdt.HDR_TOTALSIZE..][0..4],
+                        .big,
+                    );
+                    const MAX_DTB_PATCH_BYTES: usize = 0x10_0000;
+                    const DTB_SLACK_BYTES: usize = 256;
+                    if (hdr_total >= fdt_hdr_sz and
+                        hdr_total <= MAX_DTB_PATCH_BYTES - DTB_SLACK_BYTES)
+                    {
+                        const dtb_span = hdr_total + DTB_SLACK_BYTES;
+                        if (std.math.add(usize, dtb_addr, dtb_span)) |_| {
+                            const dtb_ptr: [*]u8 = @ptrFromInt(dtb_addr);
+                            _ = boot_loader.fdt.patchChosenInitrdInPlace(
+                                dtb_ptr[0..dtb_span],
+                                start_gpa,
+                                end_gpa,
+                            );
+                        } else |_| {}
+                    }
+                }
                 return;
             }
         } else |_| {}

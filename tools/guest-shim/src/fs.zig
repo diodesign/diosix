@@ -77,7 +77,7 @@ fn scanFat32Directory(
         return null;
     const scan_limit: usize = @min(
         vol.len - dir_off,
-        @max(clus_bytes, MAX_DIR_ENTRIES_SCAN * FAT32_DIR_ENTRY_SIZE),
+        @min(clus_bytes, MAX_DIR_ENTRIES_SCAN * FAT32_DIR_ENTRY_SIZE),
     );
 
     var pos: usize = 0;
@@ -166,13 +166,12 @@ pub fn findKernelInExtVolume(vol: []const u8) ?[]const u8 {
         const rem = vol[off..];
         const fmt = loader.detectKernelFormat(rem);
         if (fmt == .riscv_image) {
-            const img_sz: usize = @intCast(
-                std.mem.readInt(
-                    u64,
-                    rem[loader.RISCV_IMAGE_SIZE_POS..][0..8],
-                    .little,
-                ),
+            const raw_sz = std.mem.readInt(
+                u64,
+                rem[loader.RISCV_IMAGE_SIZE_POS..][0..8],
+                .little,
             );
+            const img_sz = std.math.cast(usize, raw_sz) orelse rem.len;
             const len: usize = if (img_sz > 0 and img_sz <= rem.len)
                 img_sz
             else

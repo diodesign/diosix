@@ -6,15 +6,18 @@
 const std = @import("std");
 const lexer_mod = @import("manifest/lexer.zig");
 const policy = @import("manifest/policy.zig");
+const headers = @import("manifest/headers.zig");
 
 pub const TokenTag = lexer_mod.TokenTag;
 pub const Token = lexer_mod.Token;
 pub const ManifestLexer = lexer_mod.ManifestLexer;
+pub const HeaderUpdate = headers.HeaderUpdate;
+pub const formatManifestWithHeaders = headers.formatManifestWithHeaders;
+pub const upsertManifestHeaders = headers.upsertManifestHeaders;
 pub const matchPattern = policy.matchPattern;
 pub const parseChildManifest = policy.parseChildManifest;
 pub const pruneSystemManifest = policy.pruneSystemManifest;
 pub const serializeChildManifest = policy.serializeChildManifest;
-pub const serializeCapabilitiesToml = policy.serializeCapabilitiesToml;
 pub const validateSystemManifest = policy.validateSystemManifest;
 pub const validateChildManifest = policy.validateChildManifest;
 pub const resolveService = policy.resolveService;
@@ -385,6 +388,7 @@ test "manifest: parses system manifest and manages string pool" {
     std.testing.refAllDecls(@This());
     _ = lexer_mod;
     _ = policy;
+    _ = headers;
     _ = @import("tests/manifest.zig");
 
     var sys = try parseSystemManifest(

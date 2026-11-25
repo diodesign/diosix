@@ -110,9 +110,17 @@ pub fn patchChosenInitrdInPlace(
     var size_struct: usize = readBe32(dtb_buf, HDR_SIZE_DT_STRUCT);
     var off_strings: usize = readBe32(dtb_buf, HDR_OFF_DT_STRINGS);
     var size_strings: usize = readBe32(dtb_buf, HDR_SIZE_DT_STRINGS);
+    const off_rsvmap: usize = readBe32(dtb_buf, HDR_OFF_MEM_RSVMAP);
 
-    if (off_struct + size_struct > total_size or
-        off_strings + size_strings > total_size)
+    const struct_end_chk = std.math.add(usize, off_struct, size_struct) catch
+        return false;
+    const strings_end_chk = std.math.add(usize, off_strings, size_strings) catch
+        return false;
+    if (off_struct < FDT_HEADER_SIZE or
+        off_rsvmap > off_struct or
+        off_strings < struct_end_chk or
+        struct_end_chk > total_size or
+        strings_end_chk > total_size)
     {
         return false;
     }
@@ -134,6 +142,7 @@ pub fn patchChosenInitrdInPlace(
                 while (cursor < struct_end and dtb_buf[cursor] != 0) {
                     cursor += 1;
                 }
+                if (cursor >= struct_end) return false;
                 const name = dtb_buf[name_start..cursor];
                 cursor = align4(cursor + 1);
                 depth += 1;

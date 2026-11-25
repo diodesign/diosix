@@ -314,7 +314,6 @@ pub fn getCPUHeapAllocator() alloc.Allocator {
 
 pub fn auditCpuFeatures() !void {
     if (is_test) return;
-    debug.printf("CPU features audit:\n", .{});
 
     const pcpu = getCPUContext();
     if (!config.legacy_cpu) {
@@ -348,12 +347,6 @@ pub fn auditCpuFeatures() !void {
     }
 
     const has_h = hasHExtension();
-    const h_str = if (has_h) "detected" else "absent";
-    const sm_str = if (riscv_supports_smstateen) "detected" else "absent";
-    const sstc_str = if (riscv_supports_sstc) "detected" else "absent";
-    debug.printf(" - Hardware virtualization (H) {s}\n", .{h_str});
-    debug.printf(" - Enhanced isolation (Smstateen) {s}\n", .{sm_str});
-    debug.printf(" - Efficient timer interrupts (Sstc) {s}\n", .{sstc_str});
 
     if (has_h) {
         const initial_hgatp = readHgatp();

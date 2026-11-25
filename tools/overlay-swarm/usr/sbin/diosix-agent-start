@@ -9,6 +9,7 @@
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
 
 RUN_AGENT="/run/diosix/agent"
+STATE_DIR="${RUN_AGENT}/state"
 PID_FILE="${RUN_AGENT}/agent.pid"
 MODE_FILE="${RUN_AGENT}/mode"
 WORK_DIR="/var/lib/diosix/agent"
@@ -16,12 +17,7 @@ LOG_FILE="/var/log/diosix-agent.log"
 AGENT_CONF="/etc/diosix/agent.toml"
 
 DSX_BIN=""
-for cand in /usr/sbin/dsx /usr/bin/dsx /usr/sbin/diosix-ctl; do
-    if [ -x "$cand" ]; then
-        DSX_BIN="$cand"
-        break
-    fi
-done
+[ -x /usr/sbin/dsx ] && DSX_BIN="/usr/sbin/dsx"
 
 MODE=""
 INTERVAL=""
@@ -64,13 +60,28 @@ while [ "$#" -gt 0 ]; do
 done
 
 stop_agent() {
+    local cur_mode=""
+    [ -r "$MODE_FILE" ] && cur_mode=$(cat "$MODE_FILE" 2>/dev/null || true)
     if [ -r "$PID_FILE" ]; then
         OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
-        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-            kill "$OLD_PID" 2>/dev/null || true
-            sleep 1
-            kill -9 "$OLD_PID" 2>/dev/null || true
-        fi
+        case "$OLD_PID" in
+            ''|*[!0-9]*|0|1) ;;
+            *)
+                local can_kill=1
+                if [ -n "$cur_mode" ] && [ "$cur_mode" != "root" ]; then
+                    local proc_uid=""
+                    proc_uid=$(awk '/^Uid:/{print $2}' \
+                        "/proc/${OLD_PID}/status" 2>/dev/null || true)
+                    [ "$proc_uid" = "1000" ] || can_kill=0
+                fi
+                if [ "$can_kill" -eq 1 ] && \
+                   kill -0 "$OLD_PID" 2>/dev/null; then
+                    kill "$OLD_PID" 2>/dev/null || true
+                    sleep 1
+                    kill -9 "$OLD_PID" 2>/dev/null || true
+                fi
+                ;;
+        esac
         rm -f "$PID_FILE"
     fi
     rm -f "$MODE_FILE"
@@ -108,6 +119,12 @@ TOML_INT=$(sed -n 's/^[ \t]*poll_interval_sec[ \t]*=[ \t]*\([0-9]*\).*/\1/p' \
 if [ -z "$INTERVAL" ]; then
     INTERVAL="${TOML_INT:-5}"
 fi
+case "$INTERVAL" in
+    ''|*[!0-9]*|0)
+        echo "Invalid --interval '${INTERVAL}' (must be positive integer)" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$AUTO" -eq 1 ] && [ -z "$MODE" ]; then
     CMD_MODE=$(sed -n 's/.*diosix\.agent_mode=\([a-z-]*\).*/\1/p' \
@@ -118,8 +135,8 @@ if [ "$AUTO" -eq 1 ] && [ -z "$MODE" ]; then
         MODE="$CMD_MODE"
     elif [ -n "$M_MODE" ]; then
         MODE="$M_MODE"
-    elif grep -q "diosix\.agent=1" /proc/cmdline 2>/dev/null || \
-         [ "$TOML_EN" = "true" ]; then
+    elif grep -Eq '(^|[[:space:]])diosix\.agent=1($|[[:space:]])' \
+         /proc/cmdline 2>/dev/null || [ "$TOML_EN" = "true" ]; then
         MODE="${TOML_MODE:-sudoer}"
     else
         MODE="off"
@@ -139,21 +156,59 @@ esac
 
 stop_agent
 
-mkdir -p "$WORK_DIR" "$RUN_AGENT" /var/log
-chown 1000:1000 "$WORK_DIR" "$RUN_AGENT"
-chmod 0750 "$WORK_DIR" "$RUN_AGENT"
+mkdir -p "$WORK_DIR" "$RUN_AGENT" "$STATE_DIR" /var/log
+chown 0:0 "$RUN_AGENT"
+chmod 0755 "$RUN_AGENT"
+chown 1000:1000 "$WORK_DIR" "$STATE_DIR"
+chmod 0750 "$WORK_DIR" "$STATE_DIR"
 touch "$LOG_FILE"
 chown 1000:1000 "$LOG_FILE"
 chmod 0640 "$LOG_FILE"
 echo "$MODE" > "$MODE_FILE"
+chown 0:0 "$MODE_FILE"
 chmod 0644 "$MODE_FILE"
 
 if [ "$MODE" = "root" ]; then
     rm -f /etc/doas.d/agent.conf 2>/dev/null || true
-    exec "$DSX_BIN" agent run --interval "$INTERVAL" --daemon
+    "$DSX_BIN" agent run --interval "$INTERVAL" --daemon
+    rc=$?
+    [ -f "$PID_FILE" ] && { chown 0:0 "$PID_FILE"; chmod 0644 "$PID_FILE"; }
+    exit $rc
 fi
 
-RUN_CMD="'${DSX_BIN}' agent run --interval '${INTERVAL}' --daemon"
+launch_unprivileged_agent() {
+    local inner_cmd="$1"
+    rm -f "$PID_FILE"
+    su -s /bin/sh agent -c "exec ${inner_cmd}" \
+        >>"$LOG_FILE" 2>&1 </dev/null &
+    local spid=$!
+    case "$spid" in
+        ''|*[!0-9]*|0|1)
+            echo "Failed to capture agent PID" >&2
+            return 1
+            ;;
+    esac
+    local try=0
+    local uid_val=""
+    while [ "$try" -lt 20 ]; do
+        uid_val=$(awk '/^Uid:/{print $2}' "/proc/${spid}/status" \
+            2>/dev/null || true)
+        [ "$uid_val" = "1000" ] && break
+        kill -0 "$spid" 2>/dev/null || break
+        sleep 0.05 2>/dev/null || sleep 1
+        try=$((try + 1))
+    done
+    if ! kill -0 "$spid" 2>/dev/null || [ "$uid_val" != "1000" ]; then
+        echo "Agent process failed unprivileged verification" >&2
+        return 1
+    fi
+    echo "$spid" > "$PID_FILE"
+    chown 0:0 "$PID_FILE"
+    chmod 0644 "$PID_FILE"
+    return 0
+}
+
+RUN_CMD="'${DSX_BIN}' agent run --interval '${INTERVAL}'"
 
 if [ "$MODE" = "sudoer" ]; then
     if [ ! -x /usr/bin/doas ]; then
@@ -168,13 +223,24 @@ permit nopass agent as root cmd /sbin/rc-service
 EOF
     chown 0:0 /etc/doas.d/agent.conf
     chmod 0600 /etc/doas.d/agent.conf
-    su -s /bin/sh agent -c "$RUN_CMD"
+    launch_unprivileged_agent "$RUN_CMD"
     exit $?
 fi
 
-rm -f /etc/doas.d/agent.conf 2>/dev/null || true
+rm -f /etc/doas.d/agent.conf
+if [ -e /etc/doas.d/agent.conf ]; then
+    echo "Failed to remove agent doas policy" >&2
+    exit 1
+fi
+if [ -e /usr/bin/doas ]; then
+    chmod 0755 /usr/bin/doas 2>/dev/null || true
+    if [ -u /usr/bin/doas ]; then
+        echo "Refusing non-sudoer mode with SUID doas" >&2
+        exit 1
+    fi
+fi
 if setpriv --nnp true 2>/dev/null; then
-    su -s /bin/sh agent -c "exec setpriv --nnp ${RUN_CMD}"
+    launch_unprivileged_agent "setpriv --nnp ${RUN_CMD}"
 else
-    su -s /bin/sh agent -c "$RUN_CMD"
+    launch_unprivileged_agent "$RUN_CMD"
 fi

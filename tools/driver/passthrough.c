@@ -23,9 +23,6 @@ static long handle_map_child_mmio(unsigned long arg)
     phys_addr_t kargs_pa;
     struct sbiret ret;
 
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
     kargs = kzalloc(sizeof(*kargs), GFP_KERNEL);
     if (!kargs)
         return -ENOMEM;
@@ -65,9 +62,6 @@ static long handle_delegate_child_irq(unsigned long arg)
     struct delegate_child_irq_args *kargs;
     phys_addr_t kargs_pa;
     struct sbiret ret;
-
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
 
     kargs = kzalloc(sizeof(*kargs), GFP_KERNEL);
     if (!kargs)

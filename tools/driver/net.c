@@ -139,7 +139,13 @@ static int diosix_net_rx_worker(void *data)
     int idle_count = 0;
 
     while (!kthread_should_stop()) {
-        struct sbiret ret = sbi_ecall(
+        struct sbiret ret;
+        if (!netif_running(dev)) {
+            idle_count = 0;
+            msleep_interruptible(50);
+            continue;
+        }
+        ret = sbi_ecall(
             EXT_DIOSIX,
             DIOSIX_FUNC_NET_RECV,
             (unsigned long)rx_pa,
@@ -152,7 +158,8 @@ static int diosix_net_rx_worker(void *data)
         if (ret.error == 0 && ret.value > 0) {
             unsigned long pkt_len = ret.value;
             struct sk_buff *skb;
-            if (pkt_len > DIOSIX_NET_MAX_FRAME_SIZE) {
+            if (pkt_len < ETH_HLEN || pkt_len > DIOSIX_NET_MAX_FRAME_SIZE) {
+                priv->stats.rx_frame_errors++;
                 idle_count = 0;
                 continue;
             }
@@ -161,7 +168,6 @@ static int diosix_net_rx_worker(void *data)
                 skb_reserve(skb, NET_IP_ALIGN);
                 memcpy(skb_put(skb, pkt_len), rx_buf, pkt_len);
                 skb->protocol = eth_type_trans(skb, dev);
-                skb->ip_summed = CHECKSUM_UNNECESSARY;
                 netif_rx(skb);
                 priv->stats.rx_packets++;
                 priv->stats.rx_bytes += pkt_len;
@@ -272,9 +278,6 @@ long diosix_ioctl_net_policy(unsigned long arg)
     struct net_policy_args args;
     struct sbiret ret;
 
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
     if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
         return -EFAULT;
 
@@ -295,12 +298,10 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg)
 {
     struct console_args args;
     char *kbuf;
+    void __user *uptr = NULL;
     bool is_send = (cmd == IOCTL_WHISPER_SEND);
     struct sbiret ret;
     long rc = 0;
-
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
 
     if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
         return -EFAULT;
@@ -309,12 +310,15 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg)
         !args.data_ptr)
         return -EINVAL;
 
+    if (diosix_u64_to_user_ptr(args.data_ptr, &uptr))
+        return -EFAULT;
+
     kbuf = kzalloc(args.max_len, GFP_KERNEL);
     if (!kbuf)
         return -ENOMEM;
 
     if (is_send) {
-        if (copy_from_user(kbuf, (void __user *)args.data_ptr, args.max_len)) {
+        if (copy_from_user(kbuf, uptr, args.max_len)) {
             kfree(kbuf);
             return -EFAULT;
         }
@@ -349,7 +353,7 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg)
     args.actual_len = ret.value;
     if (!is_send && args.actual_len > 0) {
         unsigned long n = min(args.max_len, args.actual_len);
-        if (copy_to_user((void __user *)args.data_ptr, kbuf, n)) {
+        if (copy_to_user(uptr, kbuf, n)) {
             rc = -EFAULT;
             goto out;
         }

@@ -33,6 +33,7 @@ const AgentKey = enum {
     root_cost_budget_micros,
     tokens_per_min,
     requests_per_min,
+    allowed_exec_bins,
 };
 
 const TierKey = enum {
@@ -48,6 +49,7 @@ const TierKey = enum {
     high_model,
     high_in_micros_1k,
     high_out_micros_1k,
+    steward_models,
 };
 
 fn parseU64Or(val: []const u8, fallback: u64) u64 {
@@ -93,6 +95,11 @@ fn applyTierKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             parseU64Or(val, cfg.tiers[3].in_micros_1k),
         .high_out_micros_1k => cfg.tiers[3].out_micros_1k =
             parseU64Or(val, cfg.tiers[3].out_micros_1k),
+        .steward_models => common.setFixedBuf(
+            &cfg.steward_models_buf,
+            &cfg.steward_models_len,
+            val,
+        ),
     }
 }
 
@@ -133,6 +140,11 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             std.fmt.parseInt(u32, val, 10) catch cfg.tokens_per_min,
         .requests_per_min => cfg.requests_per_min =
             std.fmt.parseInt(u32, val, 10) catch cfg.requests_per_min,
+        .allowed_exec_bins => common.setFixedBuf(
+            &cfg.allowed_exec_bins_buf,
+            &cfg.allowed_exec_bins_len,
+            val,
+        ),
     }
 }
 

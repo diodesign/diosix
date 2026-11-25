@@ -8,18 +8,22 @@ const c = @import("c_diosix");
 const lib = @import("lib.zig");
 const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
+const ct = @import("containment.zig");
 const c_abi = @import("c_abi.zig");
 
 test "libdiosix: wire submodules" {
     _ = lib;
     _ = gov;
     _ = pt;
+    _ = ct;
     _ = c_abi;
     std.testing.refAllDecls(lib);
     std.testing.refAllDecls(gov);
     std.testing.refAllDecls(pt);
+    std.testing.refAllDecls(ct);
     std.testing.refAllDecls(c_abi);
     std.testing.refAllDecls(c_abi.pt);
+    std.testing.refAllDecls(c_abi.ct);
 }
 
 test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
@@ -44,6 +48,9 @@ test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
     ));
     try std.testing.expectEqual(@sizeOf(lib.MissionVoteArgs), @sizeOf(
         c.diosix_mission_vote_args_t,
+    ));
+    try std.testing.expectEqual(@sizeOf(lib.ContainmentArgs), @sizeOf(
+        c.diosix_containment_args_t,
     ));
 
     try std.testing.expectEqual(
@@ -112,5 +119,14 @@ test "libdiosix: C ABI error guards and strerror" {
     try std.testing.expectEqual(
         c_abi.ERR_INVALID_ARG,
         c_abi.pt.diosix_delegate_child_irq(null, 2, 32, 32, 0),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1536),
+        @as(usize, c.DIOSIX_MAX_WHISPER_BYTES),
+    );
+    var votes: u64 = 0;
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        c_abi.gov.diosix_ratify_charter(null, 2, &votes),
     );
 }

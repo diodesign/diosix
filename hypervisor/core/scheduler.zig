@@ -27,6 +27,13 @@ pub const recordActiveRuntime = quota.recordActiveRuntime;
 // Global scheduler state backed by an intrusive vruntime red-black tree.
 const SchedulerState = struct {
     run_tree: vcore.SchedulerTree = .{},
+    global_count: usize = 0,
+};
+
+pub const VcpuCounts = struct {
+    running: usize,
+    waiting: usize,
+    sleeping: usize,
 };
 
 var global_scheduler = atomic.LockPayload(SchedulerState).init(
@@ -42,6 +49,7 @@ pub fn init() void {
     const guard = global_scheduler.acquire();
     defer guard.release();
     guard.get().run_tree.init();
+    guard.get().global_count = 0;
 }
 
 // Initialize the per-CPU scheduler state.
@@ -141,6 +149,7 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
         return;
     }
     guard.get().run_tree.insert(&vc.scheduler_node);
+    guard.get().global_count += 1;
     vc.setInRunTree(true);
     guard.release();
 
@@ -187,6 +196,7 @@ pub fn dequeue(vc: *vcore.VirtualCore) void {
         @atomicLoad(usize, &vc.queued_cpu_id, .acquire) == vcore.NO_CPU)
     {
         guard.get().run_tree.remove(&vc.scheduler_node);
+        if (guard.get().global_count > 0) guard.get().global_count -= 1;
         vc.setInRunTree(false);
         @atomicStore(bool, &vc.is_queued, false, .release);
     }
@@ -304,6 +314,7 @@ pub fn pickNext() ?*vcore.VirtualCore {
         const node = best_global_node.?;
         const vc = node.contents;
         state.run_tree.remove(node);
+        if (state.global_count > 0) state.global_count -= 1;
         vc.setInRunTree(false);
         vc.setRunningCpu(pc.cpu_core_id);
         @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
@@ -334,7 +345,7 @@ pub fn accountRuntime(vc: *vcore.VirtualCore) void {
     quota.accountRuntime(vc, &global_min_vruntime);
 }
 
-fn descheduleActive(pc: *riscv.CpuContext, vc: *vcore.VirtualCore) void {
+pub fn descheduleActive(pc: *riscv.CpuContext, vc: *vcore.VirtualCore) void {
     // Update vruntime while running_cpu_id still identifies this hart so a
     // concurrent tryWake() + queue() on another hart cannot insert vc into a
     // red-black tree while its key is changing.
@@ -401,85 +412,42 @@ pub fn yield(vc: *vcore.VirtualCore) void {
     }
 }
 
-test "scheduler red-black tree vruntime ordering, dequeue, and fallback" {
+fn accumulatePcoreCounts(ctx: *riscv.CpuContext, counts: *VcpuCounts) void {
+    if (@atomicLoad(?*anyopaque, &ctx.active_vcore, .acquire) != null) {
+        counts.running += 1;
+    }
+    const run_lock = pcore.getRunLock(ctx);
+    const rf = run_lock.lock();
+    counts.waiting += ctx.run_queue_count;
+    run_lock.unlock(rf);
+
+    const bf = ctx.blocked_lock.lock();
+    counts.sleeping += ctx.blocked_queue.count();
+    ctx.blocked_lock.unlock(bf);
+}
+
+/// Returns a point-in-time count of running, waiting, and sleeping vCPUs.
+pub fn getVcpuCounts() VcpuCounts {
+    var counts = VcpuCounts{ .running = 0, .waiting = 0, .sleeping = 0 };
+    {
+        const guard = global_scheduler.acquire();
+        defer guard.release();
+        counts.waiting = guard.get().global_count;
+    }
+    for (&pcore.core_table) |*row| {
+        if (row.static_ptr) |ctx| accumulatePcoreCounts(ctx, &counts);
+    }
+    const tf = pcore.table_lock.lock();
+    defer pcore.table_lock.unlock(tf);
+    for (&pcore.core_table) |*row| {
+        var cur = row.dynamic_head;
+        while (cur) |node| : (cur = node.next) {
+            accumulatePcoreCounts(&node.context, &counts);
+        }
+    }
+    return counts;
+}
+
+comptime {
     _ = quota;
-    std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    riscv.initMockHardware();
-    pcore.resetForTest();
-    defer pcore.resetForTest();
-    init();
-    global_min_vruntime.store(0, .monotonic);
-    initCpu();
-    guest.quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(testing.allocator, 128);
-    defer phys_test.deinit();
-    const root = try guest.createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer root.deinit();
-    const child = try root.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    try root.setQuota(.{
-        .target_cid = child.local_cid,
-        .max_ram_pages = 64,
-        .pcpu_quota_pct = 50,
-    });
-
-    pcore.online_core_count.store(1, .release);
-    @atomicStore(u64, &child.quotas.window_id, 0, .release);
-    @atomicStore(
-        u64,
-        &child.quotas.window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-    @atomicStore(
-        u64,
-        &child.quotas.subtree_window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-
-    // Child is over-quota; root (vc1) is dispatched first, then work-conserving
-    // fallback dispatches child (vc2).
-    var vc1 = vcore.VirtualCore.init(1, root, 0, 0, .normal);
-    var vc2 = vcore.VirtualCore.init(2, child, 0, 0, .normal);
-    var vc3 = vcore.VirtualCore.init(3, root, 0, 0, .normal);
-    vc1.vruntime = 100;
-    vc2.vruntime = 50;
-    vc3.vruntime = 25;
-    vc1.state = .ready;
-    vc2.state = .ready;
-    vc3.state = .ready;
-    queue(&vc1);
-    queue(&vc2);
-    queue(&vc3);
-    dequeue(&vc3);
-    try testing.expect(!vc3.is_queued and !vc3.isInRunTree());
-    try testing.expectEqual(@as(usize, 1), (pickNext() orelse unreachable).id);
-    try testing.expectEqual(@as(usize, 2), (pickNext() orelse unreachable).id);
-    try testing.expect(pickNext() == null);
-
-    // Concurrent WFI wake while running_cpu_id is still set must not drop wake:
-    // queue() returns early while running, then descheduleActive() requeues vc.
-    pcore.this().active_vcore = &vc2;
-    vc2.setRunningCpu(pcore.this().cpu_core_id);
-    vc2.setState(.blocked);
-    @atomicStore(bool, &vc2.wfi_blocked, true, .seq_cst);
-    try testing.expect(vc2.tryWake());
-    queue(&vc2);
-    try testing.expect(!vc2.is_queued);
-    descheduleActive(pcore.this(), &vc2);
-    try testing.expect(vc2.is_queued and vc2.isInRunTree());
-    try testing.expectEqual(@as(?usize, null), vc2.getRunningCpu());
-    dequeue(&vc2);
 }

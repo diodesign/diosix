@@ -6,6 +6,7 @@
 const std = @import("std");
 const charter_mod = @import("../charter.zig");
 const common = @import("../common.zig");
+const contract = @import("contract.zig");
 
 const ParsedCharter = charter_mod.ParsedCharter;
 const WorkloadUnit = charter_mod.WorkloadUnit;
@@ -129,6 +130,13 @@ fn mergeUnitFields(dst: *WorkloadUnit, src: *const WorkloadUnit) void {
             src.packages_buf[0..src.packages_len],
         );
     }
+    if (src.skills_len > 0) {
+        setFixedBuf(
+            &dst.skills_buf,
+            &dst.skills_len,
+            src.skills_buf[0..src.skills_len],
+        );
+    }
     if (src.min_instances != 1) dst.min_instances = src.min_instances;
     if (src.target_instances != 1) dst.target_instances = src.target_instances;
     if (src.max_instances != 4) dst.max_instances = src.max_instances;
@@ -146,6 +154,7 @@ fn applyUnitKey(
         id,
         artifact,
         packages,
+        skills,
         min_instances,
         target_instances,
         max_instances,
@@ -171,6 +180,7 @@ fn applyUnitKey(
         },
         .artifact => setFixedBuf(&u.artifact_buf, &u.artifact_len, val),
         .packages => setFixedBuf(&u.packages_buf, &u.packages_len, val),
+        .skills => setFixedBuf(&u.skills_buf, &u.skills_len, val),
         .min_instances => u.min_instances = parseClampedU16(val, 1),
         .target_instances => u.target_instances = parseClampedU16(val, 1),
         .max_instances => u.max_instances = parseClampedU16(val, 4),
@@ -292,6 +302,7 @@ fn applyInvariantsKey(
         volume_deletion_timelock_sec,
         forbid_zero_replicas,
         forbid_unratified_encryption,
+        max_host_stake_pages,
     };
     const k = std.meta.stringToEnum(InvariantKey, key) orelse return;
     switch (k) {
@@ -316,6 +327,10 @@ fn applyInvariantsKey(
             charter.forbid_unratified_encryption =
                 std.mem.eql(u8, val, "true");
         },
+        .max_host_stake_pages => {
+            const p = std.fmt.parseInt(u64, val, 10) catch 1_048_576;
+            charter.max_host_stake_pages = if (p > 0) p else 1_048_576;
+        },
     }
 }
 
@@ -331,6 +346,9 @@ pub fn parseCharterToml(content: []const u8) !ParsedCharter {
         invariants,
         isolation_unit,
         unit,
+        bundle,
+        contract_principal,
+        contract_agent,
     };
     var section: Section = .none;
     var iso_unit_buf: [MAX_UNIT_ID_LEN]u8 = @splat(0);
@@ -354,7 +372,7 @@ pub fn parseCharterToml(content: []const u8) !ParsedCharter {
             continue;
         }
 
-        const HeaderSection = enum { charter, spec, invariants };
+        const HeaderSection = enum { charter, spec, invariants, bundle };
         if (line[0] == '[' and line[line.len - 1] == ']') {
             const header = std.mem.trim(u8, line[1 .. line.len - 1], " \t");
             if (std.meta.stringToEnum(HeaderSection, header)) |hdr| {
@@ -362,7 +380,12 @@ pub fn parseCharterToml(content: []const u8) !ParsedCharter {
                     .charter => .charter,
                     .spec => .spec,
                     .invariants => .invariants,
+                    .bundle => .bundle,
                 };
+            } else if (std.mem.eql(u8, header, "contract.principal_provides")) {
+                section = .contract_principal;
+            } else if (std.mem.eql(u8, header, "contract.agent_delivers")) {
+                section = .contract_agent;
             } else if (std.mem.startsWith(
                 u8,
                 header,
@@ -409,6 +432,22 @@ pub fn parseCharterToml(content: []const u8) !ParsedCharter {
                 }
             },
             .unit => applyUnitKey(&charter, &active_unit_idx, key, val),
+            .bundle => contract.applyBundleEntry(
+                &charter.bundle_files,
+                &charter.bundle_file_count,
+                key,
+                val,
+            ),
+            .contract_principal => contract.applyPrincipalKey(
+                &charter.principal_contract,
+                key,
+                val,
+            ),
+            .contract_agent => contract.applyAgentKey(
+                &charter.agent_contract,
+                key,
+                val,
+            ),
         }
     }
 

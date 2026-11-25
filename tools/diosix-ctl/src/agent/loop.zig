@@ -10,7 +10,9 @@ const autonomy = @import("autonomy.zig");
 const charter = @import("../charter.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
+const fence = @import("fence.zig");
 const net_http = @import("../net/http.zig");
+const pkg_mission = @import("../pkg/mission.zig");
 const registry = @import("../registry.zig");
 const ssh = @import("../ssh.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
@@ -23,14 +25,7 @@ const PAGE_BYTES: u64 = 4096;
 pub const StepReport = vote.StepReport;
 pub const spawnLoggedSubprocess = vote.spawnLoggedSubprocess;
 
-fn resolveDsxBin() [:0]const u8 {
-    const cands = [_][:0]const u8{
-        "/usr/sbin/dsx",
-        "/usr/bin/dsx",
-        "/usr/sbin/diosix-ctl",
-    };
-    return sysconfig.resolveFirstBin(&cands);
-}
+const resolveDsxBin = sysconfig.resolveDsxBin;
 
 fn trySealPendingAmendmentOnRoot(
     allocator: std.mem.Allocator,
@@ -124,7 +119,32 @@ fn reconcileCharterUnitsOnRoot(
     const m_info = client.getMission(null) catch
         std.mem.zeroes(api.MissionArgs);
     const c_info = client.getCharter() catch std.mem.zeroes(api.CharterArgs);
-    if (m_info.is_sealed == 0 and c_info.is_sealed == 0) return;
+    const hv_info = client.getHypervisorInfo() catch
+        std.mem.zeroes(api.HypervisorInfo);
+    const hv_sealed =
+        (hv_info.features & api.HypervisorFeature.CHARTER_SEALED) != 0;
+    if (m_info.is_sealed == 0 and c_info.is_sealed == 0 and !hv_sealed) return;
+    const c_match = c_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha256_bytes, &c_info.charter_hash);
+    const m_match = m_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha256_bytes, &m_info.charter_hash);
+    if (m_info.is_sealed != 0 and !m_match) return;
+    if ((c_info.is_sealed != 0 or hv_sealed) and !c_match and !m_match) {
+        return;
+    }
+
+    const contract_audit = charter.contract.evaluatePrincipalContract(
+        allocator,
+        client,
+        &active,
+    );
+    _ = charter.contract.reconcileContractOnBoard(
+        allocator,
+        &active,
+        &contract_audit,
+        sysconfig.DEFAULT_BOARD_PORT,
+    );
+    if (!contract_audit.fulfilled) return;
 
     const id = swarm_proto.ensureNodeIdentity() catch return;
     const now = swarm_proto.nowUnixSec();
@@ -181,17 +201,20 @@ fn reconcileCharterUnitsOnRoot(
             else
                 "local";
 
-            const argv: [*:null]const ?[*:0]const u8 =
-                &[_:null]?[*:0]const u8{
-                    dsx_bin.ptr,      "run",              art_z.ptr,
-                    "--name",         name_z.ptr,         "--vcpus",
-                    vc_z.ptr,         "--ram",            ram_z.ptr,
-                    "--packages",     pkg_z.ptr,          "--net",
-                    net_z.ptr,        "--delegate-stake", "--tokens",
-                    "100000",         "--budget-usd",     "1.00",
-                    "--max-thinking", "low",              null,
-                };
-            if (spawnLoggedSubprocess(argv) == 0) {
+            var argv: [22:null]?[*:0]const u8 = .{
+                dsx_bin.ptr,      "run",              art_z.ptr,
+                "--name",         name_z.ptr,         "--vcpus",
+                vc_z.ptr,         "--ram",            ram_z.ptr,
+                "--packages",     pkg_z.ptr,          "--net",
+                net_z.ptr,        "--delegate-stake", "--tokens",
+                "100000",         "--budget-usd",     "1.00",
+                "--max-thinking", "low",              null,
+                null,
+            };
+            if (u.confidential_memory) {
+                argv[20] = "--confidential";
+            }
+            if (spawnLoggedSubprocess(&argv) == 0) {
                 report.replicas_spawned += 1;
                 avail_mb -|= u.ram_mb;
                 needed -= 1;
@@ -200,12 +223,53 @@ fn reconcileCharterUnitsOnRoot(
     }
 }
 
+fn consumeSelfWipeDirective(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+) void {
+    const mbuf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch return;
+    defer allocator.free(mbuf);
+    const mlen = client.getManifest(common.CID_SELF, mbuf) catch return;
+    var wipe_ts: i64 = 0;
+    var it = std.mem.splitScalar(u8, mbuf[0..mlen], '\n');
+    while (it.next()) |raw| {
+        const line = common.trimWhitespace(raw);
+        if (std.mem.startsWith(u8, line, fence.AGENT_WIPE_TS_PREFIX)) {
+            const val = common.trimWhitespace(
+                line[fence.AGENT_WIPE_TS_PREFIX.len..],
+            );
+            wipe_ts = std.fmt.parseInt(i64, val, 10) catch 0;
+        }
+    }
+    if (wipe_ts <= 0) return;
+    const prev_ts: i64 = blk: {
+        const raw = common.readBinaryFile(fence.LAST_WIPE_TS_PATH, 64) catch
+            break :blk 0;
+        defer common.unmapBinaryFile(raw);
+        break :blk std.fmt.parseInt(i64, common.trimWhitespace(raw), 10) catch
+            0;
+    };
+    if (wipe_ts <= prev_ts) return;
+
+    fence.wipeStatePaths(&.{
+        sysconfig.AGENT_VOTED_PATH,
+        sysconfig.AGENT_DONE_TASKS_PATH,
+        sysconfig.AGENT_ALERT_SEQ_PATH,
+    });
+    common.ensureParentDir(fence.LAST_WIPE_TS_PATH);
+    const out = allocator.print("{d}\n", .{wipe_ts}) catch return;
+    defer allocator.free(out);
+    common.writePrivateFile(fence.LAST_WIPE_TS_PATH, out) catch {};
+}
+
 pub fn runAgentStep(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
 ) StepReport {
     var report = StepReport{};
+    consumeSelfWipeDirective(allocator, client);
     if (net_http.isHasParent(client)) {
+        pkg_mission.syncFromParentMission(allocator, client);
         vote.processParentBoardProposals(allocator, client, &report);
         autonomy.processBoardTasks(allocator, client, &report);
         return report;

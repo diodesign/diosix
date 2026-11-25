@@ -12,6 +12,7 @@ pub const elf = @import("elf.zig");
 test {
     _ = riscv;
     _ = sbi;
+    _ = @import("sbi/containment.zig");
     _ = @import("sbi/governance.zig");
     _ = @import("sbi/passthrough.zig");
     _ = elf;

@@ -1,0 +1,329 @@
+// Zero-TOCTOU Directory Mission Bundle Signer, Verifier, and Atomic Stager.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const linux = std.os.linux;
+const api = @import("../api.zig");
+const skills = @import("../agent/skills.zig");
+const charter_mod = @import("../charter.zig");
+const common = @import("../common.zig");
+const net_http = @import("../net/http.zig");
+const confined = @import("../storage/seed/confined.zig");
+const sysconfig = @import("../sysconfig.zig");
+const crypto = @import("crypto.zig");
+const ops = @import("ops.zig");
+pub const reader = @import("bundle/reader.zig");
+
+pub const MAX_BUNDLE_TOTAL_BYTES = reader.MAX_BUNDLE_TOTAL_BYTES;
+pub const MAX_BUNDLE_FILE_BYTES = reader.MAX_BUNDLE_FILE_BYTES;
+pub const BundleFile = reader.BundleFile;
+pub const LoadedBundle = reader.LoadedBundle;
+pub const readBundleDirectoryOnce = reader.readBundleDirectoryOnce;
+pub const unlinkTree = reader.unlinkTree;
+
+fn rewriteTomlWithBundleSection(
+    allocator: std.mem.Allocator,
+    raw_toml: []const u8,
+    files: []const BundleFile,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    var in_bundle = false;
+    var lines = std.mem.splitScalar(u8, raw_toml, '\n');
+    while (lines.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len > 1 and
+            trimmed[0] == '[' and
+            trimmed[trimmed.len - 1] == ']')
+        {
+            in_bundle = std.mem.eql(u8, trimmed, "[bundle]");
+            if (in_bundle) continue;
+        }
+        if (in_bundle) continue;
+        try out.appendSlice(allocator, raw_line);
+        try out.append(allocator, '\n');
+    }
+
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
+        try out.append(allocator, '\n');
+    }
+    try out.appendSlice(allocator, "[bundle]\n");
+    for (files) |f| {
+        const line = try allocator.print(
+            "\"{s}\" = \"{s}\"\n",
+            .{ f.rel_path, &f.sha256_hex },
+        );
+        defer allocator.free(line);
+        try out.appendSlice(allocator, line);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn verifyBundleInMemory(
+    bundle: *const LoadedBundle,
+    pub_override: ?[api.MISSION_PUBKEY_LEN]u8,
+) !charter_mod.ParsedCharter {
+    const parsed = try charter_mod.parseCharterToml(bundle.charter_bytes);
+    if (!crypto.verifyCharterSignature(&parsed, pub_override)) {
+        return error.InvalidBundleSignature;
+    }
+    if (parsed.bundle_file_count != bundle.files.items.len) {
+        return error.BundleManifestMismatch;
+    }
+    for (parsed.bundle_files[0..parsed.bundle_file_count]) |entry| {
+        const actual = bundle.findFile(entry.path()) orelse
+            return error.BundleFileMissing;
+        if (!std.mem.eql(u8, &actual.sha256_hex, &entry.sha256_hex)) {
+            return error.BundleDigestMismatch;
+        }
+    }
+    return parsed;
+}
+
+pub fn signBundleDir(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    priv_key_path: []const u8,
+    rotate_path: ?[]const u8,
+) !charter_mod.ParsedCharter {
+    const root_fd = try skills.openDirNoFollow(linux.AT.FDCWD, dir_path);
+    defer _ = linux.close(root_fd);
+
+    var bundle = try readBundleDirectoryOnce(allocator, dir_path);
+    defer bundle.deinit(allocator);
+
+    const key_raw = try common.readBinaryFile(priv_key_path, 4096);
+    defer common.unmapBinaryFile(key_raw);
+    const old_raw = if (rotate_path) |rp|
+        try common.readBinaryFile(rp, 4096)
+    else
+        null;
+    defer if (old_raw) |oraw| common.unmapBinaryFile(oraw);
+
+    const with_bundle = try rewriteTomlWithBundleSection(
+        allocator,
+        bundle.charter_bytes,
+        bundle.files.items,
+    );
+    defer allocator.free(with_bundle);
+
+    const signed = try crypto.signCharterContent(
+        allocator,
+        with_bundle,
+        key_raw,
+        old_raw,
+    );
+    defer allocator.free(signed);
+
+    if (!confined.writeFileRelConfined(
+        root_fd,
+        "charter.toml",
+        signed,
+        0o644,
+    )) {
+        return error.WriteFailed;
+    }
+    return charter_mod.parseCharterToml(signed);
+}
+
+pub fn stageVerifiedBundle(bundle: *const LoadedBundle) !void {
+    unlinkTree(sysconfig.MISSION_BUNDLE_TMP_DIR);
+    unlinkTree(sysconfig.MISSION_BUNDLE_OLD_DIR);
+    net_http.ensureDirRecursive(sysconfig.MISSION_BUNDLE_TMP_DIR);
+
+    const tmp_fd = confined.openRootDirFd(
+        sysconfig.MISSION_BUNDLE_TMP_DIR,
+    ) orelse return error.StageFailed;
+    defer _ = linux.close(tmp_fd);
+
+    if (!confined.writeFileRelConfined(
+        tmp_fd,
+        "charter.toml",
+        bundle.charter_bytes,
+        0o644,
+    )) return error.StageFailed;
+
+    for (bundle.files.items) |f| {
+        if (!confined.writeFileRelConfined(
+            tmp_fd,
+            f.rel_path,
+            f.bytes,
+            0o644,
+        )) {
+            return error.StageFailed;
+        }
+    }
+
+    var cur_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    var tmp_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    var old_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const cur_z = common.toPathZ(sysconfig.MISSION_BUNDLE_DIR, &cur_z_buf).?;
+    const tmp_z = common.toPathZ(
+        sysconfig.MISSION_BUNDLE_TMP_DIR,
+        &tmp_z_buf,
+    ).?;
+    const old_z = common.toPathZ(
+        sysconfig.MISSION_BUNDLE_OLD_DIR,
+        &old_z_buf,
+    ).?;
+
+    const had_cur = common.fileExistsPath(cur_z.ptr);
+    if (had_cur) {
+        if (@as(isize, @bitCast(linux.rename(cur_z.ptr, old_z.ptr))) < 0) {
+            return error.StageFailed;
+        }
+    }
+    if (@as(isize, @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr))) < 0) {
+        if (had_cur) _ = linux.rename(old_z.ptr, cur_z.ptr);
+        return error.StageFailed;
+    }
+    if (had_cur) unlinkTree(sysconfig.MISSION_BUNDLE_OLD_DIR);
+}
+
+pub fn deployBundleDir(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    dir_path: []const u8,
+    json_mode: bool,
+) void {
+    var lock = common.FileLock.acquireExclusive(
+        "/run/diosix/charter/bundle.lock",
+    ) catch |err| {
+        common.printApiError("Acquire charter bundle lock", err);
+        return;
+    };
+    defer lock.release();
+
+    var bundle = readBundleDirectoryOnce(allocator, dir_path) catch |err| {
+        common.printApiError("Read mission bundle directory", err);
+        return;
+    };
+    defer bundle.deinit(allocator);
+
+    const parsed = verifyBundleInMemory(&bundle, null) catch |err| {
+        common.printApiError("Verify signed mission bundle", err);
+        return;
+    };
+
+    const m_args = parsed.toMissionArgs(true) catch |err| {
+        common.printApiError("Encode signed Mission parameters", err);
+        return;
+    };
+    const sealed_m = client.sealMission(&m_args) catch |err| {
+        common.printApiError("Seal signed Mission Charter in M-mode", err);
+        return;
+    };
+
+    stageVerifiedBundle(&bundle) catch |err| {
+        common.printApiError("Stage verified mission bundle", err);
+        return;
+    };
+    ops.saveActiveCharterFile(bundle.charter_bytes);
+
+    if (json_mode) {
+        const safe_id = common.escapeJsonAlloc(allocator, parsed.id()) catch
+            return;
+        defer allocator.free(safe_id);
+        common.printFmt(
+            "{{\"status\":\"sealed\",\"mode\":\"mission\",\"bundle\":true," ++
+                "\"id\":\"{s}\",\"version\":{d},\"sha256\":\"{s}\"," ++
+                "\"files\":{d},\"stake_quorum_pct\":{d}}}\n",
+            .{
+                safe_id,
+                sealed_m.version,
+                &parsed.sha256_hex,
+                bundle.files.items.len + 1,
+                sealed_m.stake_quorum_pct,
+            },
+        );
+    } else {
+        common.printFmt(
+            "✓ Sealed verified mission bundle '{s}' v{d} " ++
+                "({d} files, SHA-256: {s}).\n",
+            .{
+                parsed.id(),
+                sealed_m.version,
+                bundle.files.items.len + 1,
+                &parsed.sha256_hex,
+            },
+        );
+    }
+}
+
+test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
+    std.testing.refAllDecls(@This());
+    _ = reader;
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const bdir = ".zig-cache/test-charter-bundle";
+    unlinkTree(bdir);
+    defer unlinkTree(bdir);
+    common.ensureDirRecursive(bdir ++ "/skills/db-ops");
+
+    const base_toml =
+        \\[charter]
+        \\id = "bundle-test"
+        \\version = 1
+        \\quorum = { required = 2, total = 3 }
+        \\[contract.principal_provides]
+        \\llm_provider_configured = true
+        \\min_daily_tokens = 1000
+        \\[contract.agent_delivers]
+        \\summary = "Keep DB alive"
+        \\[[units]]
+        \\id = "db"
+        \\skills = "db-ops"
+    ;
+    try common.writeFile(bdir ++ "/charter.toml", base_toml);
+    try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Deploy primary DB\n");
+    try common.writeFile(
+        bdir ++ "/skills/db-ops/SKILL.md",
+        "---\nname: db-ops\ndescription: Manage DB ops.\n---\nRun db check.\n",
+    );
+
+    const priv = ".zig-cache/test-bundle-priv.key";
+    const pubk = ".zig-cache/test-bundle-pub.key";
+    _ = linux.unlink(priv);
+    _ = linux.unlink(pubk);
+    defer _ = linux.unlink(priv);
+    defer _ = linux.unlink(pubk);
+    _ = try crypto.generatePrincipalKeypair(priv, pubk);
+
+    const signed_parsed = try signBundleDir(alloc, bdir, priv, null);
+    try t.expectEqual(@as(usize, 2), signed_parsed.bundle_file_count);
+    try t.expect(signed_parsed.principal_contract.llm_provider_configured);
+
+    var b1 = try readBundleDirectoryOnce(alloc, bdir);
+    defer b1.deinit(alloc);
+    const v_parsed = try verifyBundleInMemory(&b1, null);
+    try t.expectEqualStrings("db-ops", v_parsed.findUnit("db").?.skills());
+
+    // Tamper INSTRUCTIONS.md -> digest mismatch.
+    try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Evil overwrite\n");
+    var b2 = try readBundleDirectoryOnce(alloc, bdir);
+    defer b2.deinit(alloc);
+    try t.expectError(
+        error.BundleDigestMismatch,
+        verifyBundleInMemory(&b2, null),
+    );
+
+    // Symlink inside bundle -> rejected cleanly during directory load.
+    _ = linux.symlink("/etc/passwd", bdir ++ "/RULES.md");
+    try t.expectError(
+        error.FileNotFound,
+        readBundleDirectoryOnce(alloc, bdir),
+    );
+    _ = linux.unlink(bdir ++ "/RULES.md");
+
+    // Unlisted extra file -> rejected.
+    try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Deploy primary DB\n");
+    try common.writeFile(bdir ++ "/ROGUE.txt", "extra");
+    try t.expectError(
+        error.UnexpectedBundleEntry,
+        readBundleDirectoryOnce(alloc, bdir),
+    );
+}

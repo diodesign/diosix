@@ -14,7 +14,6 @@ const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
 const physmem = @import("../physmem.zig");
-const scheduler = @import("../scheduler.zig");
 const pcore = @import("../pcore.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
@@ -31,19 +30,13 @@ fn canAccessGuestConsole(
     }
     if (target != caller) {
         if (target.is_confidential) return false;
-        if (target.is_steward and charter.isCharterSealed()) return false;
-    }
-    return true;
-}
-
-fn wakeTargetVcores(target: *guest.Guest) void {
-    var it = target.vcores.start;
-    while (it) |node| : (it = node.next) {
-        if (node.contents.tryWake()) {
-            scheduler.queue(node.contents);
-            pcore.wakeIdleCores();
+        if ((target.is_steward or target.is_standby_root) and
+            charter.isCharterSealed())
+        {
+            return false;
         }
     }
+    return true;
 }
 
 pub fn handleConsoleRead(
@@ -183,7 +176,7 @@ pub fn handleConsoleWrite(
             }
         }
     }
-    wakeTargetVcores(target);
+    target.wakeBlockedVcores();
     cargs.actual_len = written;
     g.space.writeGuestStruct(interface.ConsoleArgs, a0, cargs) catch {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
@@ -197,6 +190,7 @@ test "SBI parent-child console read, write, and confidential isolation" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const arch = @import("interface").riscv;
+    const scheduler = @import("../scheduler.zig");
     scheduler.init();
     scheduler.initCpu();
     var phys_test = try physmem.initForTest(alloc, 128);

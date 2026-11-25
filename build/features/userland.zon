@@ -29,6 +29,10 @@
             "tools/overlay-swarm/etc/diosix/constitution.md",
             "tools/overlay-swarm/etc/diosix/edition",
             "tools/overlay-swarm/usr/sbin/diosix-agent-start",
+            "tools/overlay-swarm/usr/share/diosix/skills/diosix-board-protocol/SKILL.md",
+            "tools/overlay-swarm/usr/share/diosix/skills/diosix-charter-and-contracts/SKILL.md",
+            "tools/overlay-swarm/usr/share/diosix/skills/diosix-incident-containment/SKILL.md",
+            "tools/overlay-swarm/usr/share/diosix/skills/diosix-vm-hierarchy/SKILL.md",
             "tools/overlay-personal/etc/diosix/edition",
             "tools/overlay-personal/etc/diosix/personal.toml",
             "tools/overlay-cli/etc/diosix/guest-profile",
@@ -60,10 +64,13 @@
         .status = .active,
         .files = .{
             "tools/libdiosix/include/diosix.h",
+            "tools/libdiosix/src/containment.zig",
             "tools/libdiosix/src/lib.zig",
             "tools/libdiosix/src/governance.zig",
             "tools/libdiosix/src/passthrough.zig",
             "tools/libdiosix/src/c_abi.zig",
+            "tools/libdiosix/src/c_abi/containment.zig",
+            "tools/libdiosix/src/c_abi/governance.zig",
             "tools/libdiosix/src/c_abi_passthrough.zig",
             "tools/libdiosix/examples/vm_info.c",
         },
@@ -89,10 +96,12 @@
             "tools/diosix-ctl/src/main.zig",
             "tools/diosix-ctl/src/api.zig",
             "tools/diosix-ctl/src/common.zig",
+            "tools/diosix-ctl/src/common/flock.zig",
             "tools/diosix-ctl/src/common/output.zig",
             "tools/diosix-ctl/src/sysconfig.zig",
             "tools/diosix-ctl/src/sysconfig/parser.zig",
             "tools/diosix-ctl/src/registry.zig",
+            "tools/diosix-ctl/src/registry/iter.zig",
         },
         .summary =
         \\Top-level CLI command dispatcher, libdiosix client re-export
@@ -139,6 +148,7 @@
         .status = .active,
         .files = .{
             "tools/diosix-ctl/src/vm.zig",
+            "tools/diosix-ctl/src/vm/clone.zig",
             "tools/diosix-ctl/src/vm/run.zig",
             "tools/diosix-ctl/src/vm/run/policy.zig",
             "tools/diosix-ctl/src/vm/run_opts.zig",
@@ -190,6 +200,7 @@
             "tools/diosix-ctl/src/net/http.zig",
             "tools/diosix-ctl/src/net/http/peer.zig",
             "tools/diosix-ctl/src/ssh.zig",
+            "tools/diosix-ctl/src/ssh/quote.zig",
             "tools/diosix-ctl/src/ssh/sync.zig",
         },
         .summary =
@@ -216,6 +227,7 @@
             "tools/diosix-ctl/src/storage.zig",
             "tools/diosix-ctl/src/storage/disk.zig",
             "tools/diosix-ctl/src/storage/seed.zig",
+            "tools/diosix-ctl/src/storage/seed/confined.zig",
             "tools/diosix-ctl/src/image.zig",
             "tools/diosix-ctl/src/image/pull.zig",
             "tools/diosix-ctl/src/image/import.zig",
@@ -223,11 +235,11 @@
             "tools/diosix-ctl/src/catalog/format.zig",
             "tools/diosix-ctl/src/snapshot.zig",
             "tools/diosix-ctl/src/snapshot/memory.zig",
+            "tools/diosix-ctl/src/snapshot/restore.zig",
         },
         .summary =
         \\Virtual disk creation and NoCloud seeding, SHA-256-verified
-        \\catalog and ISO management, and live 64 MiB child RAM
-        \\checkpointing.
+        \\catalog and ISO management, and live child RAM checkpointing.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -254,11 +266,16 @@
             "tools/diosix-ctl/src/passkey.zig",
             "tools/diosix-ctl/src/manifest.zig",
             "tools/diosix-ctl/src/manifest/cmd.zig",
+            "tools/diosix-ctl/src/manifest/headers.zig",
             "tools/diosix-ctl/src/manifest/lexer.zig",
             "tools/diosix-ctl/src/manifest/policy.zig",
             "tools/diosix-ctl/src/charter.zig",
             "tools/diosix-ctl/src/charter/amend.zig",
+            "tools/diosix-ctl/src/charter/bundle.zig",
+            "tools/diosix-ctl/src/charter/bundle/reader.zig",
             "tools/diosix-ctl/src/charter/cmd.zig",
+            "tools/diosix-ctl/src/charter/contract.zig",
+            "tools/diosix-ctl/src/charter/contract/board.zig",
             "tools/diosix-ctl/src/charter/crypto.zig",
             "tools/diosix-ctl/src/charter/ops.zig",
             "tools/diosix-ctl/src/charter/sign.zig",
@@ -291,6 +308,7 @@
         .files = .{
             "tools/diosix-ctl/src/pkg.zig",
             "tools/diosix-ctl/src/pkg/index.zig",
+            "tools/diosix-ctl/src/pkg/mission.zig",
             "tools/diosix-ctl/src/pkg/policy.zig",
             "tools/diosix-ctl/src/pkg/server.zig",
         },
@@ -315,9 +333,12 @@
         .status = .active,
         .files = .{
             "tools/diosix-ctl/src/board.zig",
+            "tools/diosix-ctl/src/board/admin.zig",
+            "tools/diosix-ctl/src/board/provenance.zig",
             "tools/diosix-ctl/src/board/server.zig",
             "tools/diosix-ctl/src/board/store.zig",
             "tools/diosix-ctl/src/board/store/policy.zig",
+            "tools/diosix-ctl/src/board/visibility.zig",
         },
         .summary =
         \\Append-only SHA-256 hash-chained message board hosted by each
@@ -344,18 +365,28 @@
             "tools/diosix-ctl/src/agent/admin/quota.zig",
             "tools/diosix-ctl/src/agent/autonomy.zig",
             "tools/diosix-ctl/src/agent/autonomy/actions.zig",
+            "tools/diosix-ctl/src/agent/autonomy/alert.zig",
+            "tools/diosix-ctl/src/agent/autonomy/exec.zig",
+            "tools/diosix-ctl/src/agent/autonomy/prompt.zig",
             "tools/diosix-ctl/src/agent/autonomy/telemetry.zig",
+            "tools/diosix-ctl/src/agent/chat.zig",
             "tools/diosix-ctl/src/agent/config.zig",
             "tools/diosix-ctl/src/agent/config/parser.zig",
+            "tools/diosix-ctl/src/agent/fence.zig",
+            "tools/diosix-ctl/src/agent/fence/store.zig",
             "tools/diosix-ctl/src/agent/gateway.zig",
             "tools/diosix-ctl/src/agent/gateway/backend.zig",
+            "tools/diosix-ctl/src/agent/gateway/diversity.zig",
             "tools/diosix-ctl/src/agent/ledger.zig",
+            "tools/diosix-ctl/src/agent/ledger/parse.zig",
             "tools/diosix-ctl/src/agent/ledger/store.zig",
             "tools/diosix-ctl/src/agent/llm.zig",
             "tools/diosix-ctl/src/agent/llm/policy.zig",
             "tools/diosix-ctl/src/agent/loop.zig",
             "tools/diosix-ctl/src/agent/loop/vote.zig",
             "tools/diosix-ctl/src/agent/proxy.zig",
+            "tools/diosix-ctl/src/agent/skills.zig",
+            "tools/diosix-ctl/src/agent/skills/loader.zig",
         },
         .summary =
         \\Autonomous VM reconciliation loop supporting OpenRouter, OpenCode,
@@ -370,6 +401,7 @@
         .docs = .{
             "docs/cli.md#dsx-agent",
             "docs/security.md#autonomous-node-agents-and-mission-consensus",
+            "docs/security.md#academic-security-references",
         },
     },
     .{
@@ -379,6 +411,7 @@
         .status = .active,
         .files = .{
             "tools/diosix-ctl/src/swarm.zig",
+            "tools/diosix-ctl/src/swarm/fencing.zig",
             "tools/diosix-ctl/src/swarm/protocol.zig",
             "tools/diosix-ctl/src/swarm/server.zig",
         },

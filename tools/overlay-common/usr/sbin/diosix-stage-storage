@@ -86,8 +86,8 @@ stage_diskless() {
         "${STATE_DIR}/images/diosix-node.elf" \
         0755 "$sha_file" 1 || return 1
 
-    if grep -qE "diosix\.mode=dev|diosix\.dev_keys=1" /proc/cmdline \
-       2>/dev/null; then
+    if grep -Eq '(^|[[:space:]])(diosix\.mode=dev|diosix\.dev_keys=1)($|[[:space:]])' \
+       /proc/cmdline 2>/dev/null; then
         fetch_verified_file \
             "${boot_srv}/keys/dev_authorized_keys" \
             "keys/dev_authorized_keys" \
@@ -97,12 +97,14 @@ stage_diskless() {
     echo "Staged SHA-256-verified diskless RAM storage from ${boot_srv}."
 }
 
-if grep -q "diosix\.mode=diskless" /proc/cmdline 2>/dev/null; then
+if grep -Eq '(^|[[:space:]])diosix\.mode=diskless($|[[:space:]])' \
+   /proc/cmdline 2>/dev/null; then
     stage_diskless
     exit $?
 fi
 
-if grep -q "diosix\.mode=live" /proc/cmdline 2>/dev/null; then
+if grep -Eq '(^|[[:space:]])diosix\.mode=live($|[[:space:]])' \
+   /proc/cmdline 2>/dev/null; then
     mount -t tmpfs -o size=256M tmpfs "$STATE_DIR" 2>/dev/null || true
     LIVE_MNT="/run/diosix-live"
     mkdir -p "$LIVE_MNT"
@@ -134,8 +136,8 @@ if grep -q "diosix\.mode=live" /proc/cmdline 2>/dev/null; then
         fi
     done
     [ "$LIVE_OK" -eq 0 ] && rmdir "$LIVE_MNT" 2>/dev/null || true
-elif grep -qE "diosix\.mode=(ephemeral|install)" /proc/cmdline \
-   2>/dev/null; then
+elif grep -Eq '(^|[[:space:]])diosix\.mode=(ephemeral|install)($|[[:space:]])' \
+   /proc/cmdline 2>/dev/null; then
     mount -t tmpfs -o size=768M tmpfs "$STATE_DIR" 2>/dev/null || true
     LIVE_MNT="/run/diosix-live"
     mkdir -p "$LIVE_MNT"

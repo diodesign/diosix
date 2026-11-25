@@ -9,6 +9,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const common = @import("common.zig");
 const console = @import("console.zig");
 const sysconfig = @import("sysconfig.zig");
 const apply = @import("installer/apply.zig");
@@ -64,20 +65,8 @@ pub fn isValidEdition(edition: []const u8) bool {
         std.mem.eql(u8, edition, "personal");
 }
 
-fn trimAscii(s: []const u8) []const u8 {
-    return std.mem.trim(u8, s, " \t\r\n");
-}
-
-fn unquoteTomlValue(raw: []const u8) []const u8 {
-    const trimmed = trimAscii(raw);
-    if (trimmed.len >= 2 and
-        trimmed[0] == '"' and
-        trimmed[trimmed.len - 1] == '"')
-    {
-        return trimmed[1 .. trimmed.len - 1];
-    }
-    return trimmed;
-}
+const trimAscii = common.trimAscii;
+const unquoteTomlValue = common.unquoteToml;
 
 /// Validates that a block device or disk image path is safe (starts with
 /// `/dev/`, `/tmp/`, or `/var/lib/diosix/`, contains no `..`, whitespace, or
@@ -185,7 +174,9 @@ pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
                     .edition => if (isValidEdition(val)) {
                         plan.edition = val;
                     },
-                    .personal_image => if (val.len > 0) {
+                    .personal_image => if (val.len > 0 and
+                        common.isSafeTomlBasicStr(val))
+                    {
                         plan.personal_image = val;
                     },
                     .personal_dma_trusted => {
@@ -209,6 +200,13 @@ pub fn allocInstallReceiptToml(
     allocator: std.mem.Allocator,
     plan: InstallPlan,
 ) ![]u8 {
+    if (!common.isSafeTomlBasicStr(plan.target_disk) or
+        !common.isSafeTomlBasicStr(plan.hostname) or
+        !common.isSafeTomlBasicStr(plan.seat_profile) or
+        !common.isSafeTomlBasicStr(plan.personal_image))
+    {
+        return error.InvalidConfigValue;
+    }
     return allocator.print(
         \\# Diosix Host Installation Receipt
         \\[install]

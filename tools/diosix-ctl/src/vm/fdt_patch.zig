@@ -9,6 +9,7 @@
 const std = @import("std");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
+const bootargs = @import("bootargs.zig");
 
 pub const FDT_MAGIC_BE: u32 = 0xd00dfeed;
 pub const FDT_OFF_DT_STRUCT: usize = 8;
@@ -414,17 +415,14 @@ pub fn patchChildDtbWithExclusions(
                                 var args_buf: [256]u8 = undefined;
                                 const child_args = std.fmt.bufPrint(
                                     &args_buf,
-                                    "console=tty0 console=hvc0 " ++
-                                        "earlycon=sbi rootfstype=ramfs " ++
-                                        "cma=0M no4lvl maxcpus={d} " ++
-                                        "lpj=50000 " ++
-                                        "rcupdate.rcu_cpu_stall_suppress=1 " ++
-                                        "unaligned_scalar_speed=fast",
+                                    bootargs.DEFAULT_ELF_CONSOLE ++
+                                        " rootfstype=ramfs cma=0M no4lvl " ++
+                                        "maxcpus={d} " ++
+                                        bootargs.ELF_BOOTARGS_TAIL,
                                     .{@max(@as(usize, 1), vcpus)},
                                 ) catch
-                                    "console=tty0 console=hvc0 " ++
-                                        "earlycon=sbi rootfstype=ramfs " ++
-                                        "cma=0M no4lvl";
+                                    bootargs.DEFAULT_ELF_CONSOLE ++
+                                        " rootfstype=ramfs cma=0M no4lvl";
                                 if (prop_len > child_args.len) {
                                     const prop_slice =
                                         dtb[offset .. offset + prop_len];

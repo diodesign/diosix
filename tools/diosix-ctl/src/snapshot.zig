@@ -9,6 +9,7 @@ const api = @import("api.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
+const restore = @import("snapshot/restore.zig");
 const snap_mem = @import("snapshot/memory.zig");
 
 const SNAP_EXT = ".snap";
@@ -109,7 +110,7 @@ pub fn findMatchingSnapshotPathZ(
     return null;
 }
 
-fn parseTargetAndSnapArgs(
+pub fn parseTargetAndSnapArgs(
     args: []const [*:0]const u8,
 ) struct { vm_target: ?[]const u8, snap_id: []const u8 } {
     const first = std.mem.span(args[1]);
@@ -170,8 +171,13 @@ fn snapSave(
         client,
         meta.cid,
         meta.ram_mb,
+        meta.base_gpa,
         mem_path,
-    );
+    ) catch |err| {
+        common.printApiError("Dump VM RAM pages", err);
+        if (!@import("builtin").is_test) std.process.exit(1);
+        return;
+    };
 
     const snap_header = try allocator.print(
         \\[snapshot]
@@ -181,6 +187,7 @@ fn snapSave(
         \\snap_id = "{s}"
         \\vcpus = {d}
         \\ram_mb = {d}
+        \\base_gpa = 0x{x}
         \\pcpu_quota_pct = {d}
         \\saved_pages = {d}
         \\status = "saved"
@@ -191,6 +198,7 @@ fn snapSave(
         snap_id,
         meta.vcpus,
         meta.ram_mb,
+        meta.base_gpa,
         meta.pcpu_quota_pct,
         meta.saved_pages,
     });
@@ -345,36 +353,10 @@ fn snapRestore(
         );
         return;
     };
-
-    var restored_pages: usize = 0;
-    if (common.readBinaryFile(snap_z, common.MAX_MANIFEST_SIZE)) |content| {
-        defer common.unmapBinaryFile(content);
-        const meta = snap_mem.parseSnapMetadata(content);
-        if (meta.cid >= common.CID_FIRST_CHILD and client.dev_fd != null) {
-            client.setQuotaWithPcpu(
-                meta.cid,
-                (meta.ram_mb * 1024) / 4,
-                meta.vcpus,
-                0,
-                0,
-                meta.pcpu_quota_pct,
-                0,
-            ) catch {};
-            var mem_buf: [common.MAX_PATH_LEN]u8 = undefined;
-            if (std.fmt.bufPrint(&mem_buf, "{s}.mem", .{snap_z})) |mem_path| {
-                restored_pages = snap_mem.restoreChildRamPages(
-                    client,
-                    meta.cid,
-                    mem_path,
-                );
-            } else |_| {}
-        }
-    } else |_| {}
-
-    common.printFmt(
-        "✓ VM state restored from snapshot '{s}' ({d} RAM pages).\n",
-        .{ parsed.snap_id, restored_pages },
-    );
+    restore.restoreSnapshotAtPath(client, parsed.snap_id, snap_z) catch |err| {
+        common.printApiError("Restore snapshot", err);
+        if (!@import("builtin").is_test) std.process.exit(1);
+    };
 }
 
 fn snapDelete(snaps_dir: []const u8, args: []const [*:0]const u8) void {
@@ -462,6 +444,7 @@ pub fn cmdSnapshot(
 
 test "snapshot: resolveSnapshotPath rejects traversal and resolves names" {
     std.testing.refAllDecls(@This());
+    _ = restore;
     _ = snap_mem;
     var buf: [common.MAX_PATH_LEN]u8 = undefined;
     try std.testing.expectEqualStrings(

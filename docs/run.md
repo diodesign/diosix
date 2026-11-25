@@ -2,9 +2,10 @@
 
 When Diosix boots, the machine-mode (M-mode) hypervisor sets up hardware memory
 and CPU isolation and starts a privileged Linux virtual machine (VM) called the
-root VM. From the root VM, you launch and manage isolated child VMs over SSH
-and the serial console (while guests needing user interfaces serve web or
-network services over the virtual switch).
+root VM. From the root VM, you launch and manage isolated child VMs strictly
+over Secure Shell (SSH) (while guests needing user interfaces serve web or
+network services over the virtual switch). Guests never mirror output to the
+physical host serial port.
 
 This guide walks through booting Diosix in QEMU, connecting over SSH, and
 provisioning a target disk.
@@ -37,10 +38,10 @@ tar -xf diosix-26.1-swarm-riscv64.tar.xz
 cd diosix-26.1-swarm-riscv64
 sha256sum -c SHA256SUMS
 
-# Boot the hypervisor and root VM headless (SSH forwarded on localhost:2222)
+# Boot QEMU headless (serial -> ./serial.log) and attach over SSH
 ./run-diosix.sh
 
-# Or boot straight into an interactive CLI RISC-V VM
+# Or attach over SSH straight into the cli-guest RISC-V VM
 ./run-diosix.sh --cli
 ```
 
@@ -48,10 +49,11 @@ sha256sum -c SHA256SUMS
 
 Once you have the [build dependencies](build.md#build-process-and-dependencies)
 installed (or are inside one of the Docker containers in `dockerfiles/`), run
-`./scripts/build.sh` to compile and boot Diosix:
+`./scripts/build.sh` to compile, boot QEMU in the background with serial output
+logged to `zig-out/serial.log`, and attach over SSH automatically:
 
 ```bash
-# Boot headless serial console with SSH forwarded on host port 2222
+# Build and attach to the root VM over SSH (serial -> zig-out/serial.log)
 ./scripts/build.sh run
 
 # Select a different edition before building or booting (core|swarm|personal)
@@ -60,7 +62,7 @@ installed (or are inside one of the Docker containers in `dockerfiles/`), run
 # Boot two networked QEMU hosts for multi-host swarm collaboration
 ./scripts/build.sh run-swarm
 
-# Optionally build and boot the standalone CLI demo VM
+# Build, boot cli-guest automatically, and attach over SSH
 ./scripts/build.sh run-cli
 ```
 
@@ -71,7 +73,7 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys into a temporary overlay and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
+| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_ed25519=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
 | **Live** | `diosix.mode=live` | Copies pre-loaded guest images into a 768 MiB RAM-backed filesystem and leaves physical disks unmounted so you can run `dsx host install`. |
 | **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
 | **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a Trivial File Transfer Protocol (TFTP) or HTTP boot server without touching local storage. |
@@ -84,13 +86,13 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
   large language model (LLM) proxy (`diosix0:8081`), `dsx agent`, and
   multi-host `dsx swarm` daemons alongside optional `diosix.swarm_peers=` and
   `diosix.agent_mode=<off|root|sudoer|non-sudoer>` flags.
-* Passing `diosix.demo=cli` spawns the built-in interactive CLI VM at boot and
-  attaches directly to its serial console.
+* Passing `diosix.demo=cli` spawns the built-in interactive `cli-guest` VM at
+  boot so `run_qemu_ssh.sh` (`--cli`) connects you into it over SSH.
 
 To try the 640 MiB hybrid GPT live image in QEMU:
 
 ```bash
-# Headless serial live session with SSH forwarded on port 2222
+# Boot live image in background (serial -> zig-out/serial.log) and attach SSH
 ./scripts/build.sh run-live
 ```
 
@@ -103,11 +105,21 @@ invoking the build system:
     [--mode live|install|persistent|dev]
 ```
 
-### Controlling QEMU from your terminal
+### Monitoring serial telemetry and disconnecting
 
-In headless serial mode, press `Ctrl-a` then `x` to exit QEMU, or press
-`Ctrl-a` then `c` to switch to the QEMU monitor (press `Ctrl-a` then `c` again
-to return to the Diosix console).
+Neither the root VM nor any child guest emits output to the physical host
+serial port. Release hypervisor builds write zero serial bytes; Debug builds
+write only the boot banner, hardware summary, root VM start line, periodic
+status lines, and hypervisor crashes to `zig-out/serial.log` (or `./serial.log`
+from `run-diosix.sh`):
+
+```bash
+# Watch Debug M-mode boot and 5-minute status lines in a second terminal
+tail -f zig-out/serial.log
+```
+
+Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
+VM to shut down QEMU cleanly.
 
 ---
 

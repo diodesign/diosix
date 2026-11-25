@@ -25,6 +25,12 @@ import tomllib
 import urllib.request
 import pexpect
 
+from lib.swarm_harness import (  # noqa: E402
+    login_host,
+    pick_free_port,
+    spawn_qemu_ssh,
+)
+
 CATALOG_PATH = "tools/overlay-common/etc/diosix/catalog.toml"
 LAYOUT_PATH = "build/layout.zon"
 CATALOG_IMAGE_ID = "alpine-riscv64"
@@ -115,7 +121,7 @@ def ensure_verified_iso(cache_dir):
     return filename
 
 
-def build_qemu_cmd(layout, args):
+def build_qemu_cmd(layout, args, ssh_port, serial_log):
     cmd = [
         layout["qemu_bin"],
         "-machine",
@@ -131,19 +137,19 @@ def build_qemu_cmd(layout, args):
         "-device",
         "virtio-blk-device,drive=hd0",
         "-netdev",
-        "user,id=net0",
+        f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
         "-device",
         "virtio-net-device,netdev=net0",
     ]
     if args.headless_verify:
-        cmd.append("-nographic")
+        cmd.extend(["-nographic", "-serial", f"file:{serial_log}"])
     else:
         w = layout["display_w"]
         h = layout["display_h"]
         cmd.extend(
             [
                 "-serial",
-                "mon:stdio",
+                f"file:{serial_log}",
                 "-display",
                 "gtk,zoom-to-fit=off",
                 "-device",
@@ -415,26 +421,16 @@ def main():
         check=True,
     )
 
-    qemu_cmd = build_qemu_cmd(layout, args)
-    print(f"==> Launching QEMU: {' '.join(qemu_cmd)}")
-    child = pexpect.spawn(
-        qemu_cmd[0], qemu_cmd[1:], timeout=180, encoding="utf-8"
-    )
+    ssh_port = pick_free_port()
+    serial_log = ".zig-cache/serial-external-guests.log"
+    qemu_cmd = build_qemu_cmd(layout, args, ssh_port, serial_log)
+    print(f"==> Launching QEMU (SSH-first): {' '.join(qemu_cmd)}")
+    child = spawn_qemu_ssh(qemu_cmd, serial_log, ssh_port)
     child.logfile_read = sys.stdout
-    child.delaybeforesend = 0.08
 
     try:
-        print("\n==> [1/5] Waiting for Diosix Hypervisor & Root VM login...")
-        child.expect(r"login:\s*", timeout=120)
-        child.sendline("root")
-        child.expect(r"#[ \t]*", timeout=30)
-        child.sendline(
-            "bind 'set enable-bracketed-paste off' 2>/dev/null || true"
-        )
-        child.expect(r"#[ \t]*", timeout=10)
-        root_prompt = r"diosix-rootvm#\s*"
-        child.sendline("export PS1='diosix-rootvm''# '")
-        child.expect(root_prompt, timeout=10)
+        print("\n==> [1/5] Waiting for Diosix Hypervisor & Root VM SSH...")
+        root_prompt = login_host(child, "diosix-rootvm")
 
         web_ip = None
         expected_vms = []

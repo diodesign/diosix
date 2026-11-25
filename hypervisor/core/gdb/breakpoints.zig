@@ -43,11 +43,11 @@ pub const X86_64_TARGET_XML =
 pub const STATIC_BREAKPOINTS: usize = 32;
 pub const DYNAMIC_HASH_BUCKETS: usize = 32;
 pub const MAX_DYNAMIC_BREAKPOINTS: usize = 1024;
-const INT3_OPCODE: u8 = 0xcc;
+const C_EBREAK_OPCODE: u16 = 0x9002;
 
 pub const SwBreakpoint = struct {
     addr: u64 = 0,
-    orig_byte: u8 = 0,
+    orig_half: u16 = 0,
     active: bool = false,
     next: ?*SwBreakpoint = null,
 };
@@ -85,7 +85,7 @@ pub const BreakpointTable = struct {
     pub fn allocate(
         self: *BreakpointTable,
         addr: u64,
-        orig_byte: u8,
+        orig_half: u16,
     ) ?*SwBreakpoint {
         if (self.find(addr) != null) return null;
 
@@ -93,7 +93,7 @@ pub const BreakpointTable = struct {
             if (!bp.active) {
                 bp.* = .{
                     .addr = addr,
-                    .orig_byte = orig_byte,
+                    .orig_half = orig_half,
                     .active = true,
                     .next = null,
                 };
@@ -106,7 +106,7 @@ pub const BreakpointTable = struct {
         while (curr) |bp| : (curr = bp.next) {
             if (!bp.active) {
                 bp.addr = addr;
-                bp.orig_byte = orig_byte;
+                bp.orig_half = orig_half;
                 bp.active = true;
                 return bp;
             }
@@ -117,7 +117,7 @@ pub const BreakpointTable = struct {
             self.dynamic_count += 1;
             bp.* = .{
                 .addr = addr,
-                .orig_byte = orig_byte,
+                .orig_half = orig_half,
                 .active = true,
                 .next = self.dynamic_buckets[bucket],
             };
@@ -131,29 +131,37 @@ pub const BreakpointTable = struct {
 
 pub var sw_breakpoints: BreakpointTable = .{};
 
-fn readByte(vc: *vcore.VirtualCore, addr: u64) ?u8 {
-    const target_gpa: usize = std.math.cast(usize, addr) orelse return null;
-    var b: [1]u8 = undefined;
-    vc.guest.space.copyFromGuest(&b, target_gpa) catch return null;
-    return b[0];
+pub fn isProtectedGuest(vc: *const vcore.VirtualCore) bool {
+    const charter = @import("../sbi/charter.zig");
+    return vc.guest.is_confidential or
+        ((vc.guest.is_steward or vc.guest.is_standby_root) and
+            charter.isCharterSealed());
 }
 
-fn writeByte(vc: *vcore.VirtualCore, addr: u64, val: u8) bool {
+fn readHalf(vc: *vcore.VirtualCore, addr: u64) ?u16 {
+    const target_gpa: usize = std.math.cast(usize, addr) orelse return null;
+    var b: [2]u8 = undefined;
+    vc.guest.space.copyFromGuest(&b, target_gpa) catch return null;
+    return std.mem.readInt(u16, &b, .little);
+}
+
+fn writeHalf(vc: *vcore.VirtualCore, addr: u64, val: u16) bool {
     const target_gpa: usize = std.math.cast(usize, addr) orelse return false;
-    const b = [1]u8{val};
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, val, .little);
     vc.guest.space.copyToGuest(target_gpa, &b) catch return false;
     return true;
 }
 
 pub fn insertSwBreakpoint(active_vc: ?*vcore.VirtualCore, addr: u64) bool {
     const vc = active_vc orelse return false;
-    if (vc.exec_path != .emulated) return false;
+    if (vc.exec_path != .emulated or isProtectedGuest(vc)) return false;
 
     if (sw_breakpoints.find(addr) != null) return true;
 
-    const orig = readByte(vc, addr) orelse return false;
+    const orig = readHalf(vc, addr) orelse return false;
     const bp = sw_breakpoints.allocate(addr, orig) orelse return false;
-    if (!writeByte(vc, addr, INT3_OPCODE)) {
+    if (!writeHalf(vc, addr, C_EBREAK_OPCODE)) {
         bp.active = false;
         return false;
     }
@@ -162,9 +170,9 @@ pub fn insertSwBreakpoint(active_vc: ?*vcore.VirtualCore, addr: u64) bool {
 
 pub fn removeSwBreakpoint(active_vc: ?*vcore.VirtualCore, addr: u64) bool {
     const vc = active_vc orelse return false;
-    if (vc.exec_path != .emulated) return false;
+    if (vc.exec_path != .emulated or isProtectedGuest(vc)) return false;
     if (sw_breakpoints.find(addr)) |bp| {
-        _ = writeByte(vc, addr, bp.orig_byte);
+        if (!writeHalf(vc, addr, bp.orig_half)) return false;
         bp.active = false;
         return true;
     }
@@ -173,18 +181,16 @@ pub fn removeSwBreakpoint(active_vc: ?*vcore.VirtualCore, addr: u64) bool {
 
 pub fn removeAllBreakpoints(active_vc: ?*vcore.VirtualCore) void {
     const vc = active_vc orelse return;
-    if (vc.exec_path != .emulated) return;
+    if (vc.exec_path != .emulated or isProtectedGuest(vc)) return;
     for (&sw_breakpoints.static_slots) |*bp| {
-        if (bp.active) {
-            _ = writeByte(vc, bp.addr, bp.orig_byte);
+        if (bp.active and writeHalf(vc, bp.addr, bp.orig_half)) {
             bp.active = false;
         }
     }
     for (sw_breakpoints.dynamic_buckets) |head| {
         var curr = head;
         while (curr) |bp| : (curr = bp.next) {
-            if (bp.active) {
-                _ = writeByte(vc, bp.addr, bp.orig_byte);
+            if (bp.active and writeHalf(vc, bp.addr, bp.orig_half)) {
                 bp.active = false;
             }
         }
@@ -199,10 +205,13 @@ test "GDB RSP BreakpointTable static and dynamic hash buckets" {
     var i: u64 = 0;
     while (i < STATIC_BREAKPOINTS) : (i += 1) {
         const addr = 0x1000 + i * 4;
-        const bp = table.allocate(addr, @as(u8, @intCast(i & 0xff)));
+        const bp = table.allocate(addr, @as(u16, @intCast(i & 0xffff)));
         try testing.expect(bp != null);
         try testing.expectEqual(addr, bp.?.addr);
-        try testing.expectEqual(@as(u8, @intCast(i & 0xff)), bp.?.orig_byte);
+        try testing.expectEqual(
+            @as(u16, @intCast(i & 0xffff)),
+            bp.?.orig_half,
+        );
     }
 
     i = 0;

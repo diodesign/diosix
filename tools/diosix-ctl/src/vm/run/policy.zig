@@ -10,9 +10,11 @@ const agent_cfg = @import("../../agent/config.zig");
 const ledger = @import("../../agent/ledger.zig");
 const common = @import("../../common.zig");
 const fdt_guest = @import("../fdt_guest.zig");
+const manifest = @import("../../manifest.zig");
 const net = @import("../../net.zig");
 const net_http = @import("../../net/http.zig");
 const pkg_policy = @import("../../pkg/policy.zig");
+const registry = @import("../../registry.zig");
 const run_opts = @import("../run_opts.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const vm_stage = @import("../stage.zig");
@@ -87,49 +89,12 @@ pub fn computeDescendantQuota(opts: run_opts.ParsedRunOptions) u64 {
     return 0;
 }
 
-fn upsertManifestDirective(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    child_cid: usize,
-    prefix: []const u8,
-    directive_line: []const u8,
-) void {
-    const buf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch return;
-    defer allocator.free(buf);
-    const mlen = client.getManifest(child_cid, buf) catch return;
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, buf[0..mlen], '\n');
-    while (lines.next()) |raw| {
-        const line = common.trimWhitespace(raw);
-        if (std.mem.startsWith(u8, line, prefix)) continue;
-        if (raw.len == 0 and out.items.len == 0) continue;
-        out.appendSlice(allocator, raw) catch return;
-        out.append(allocator, '\n') catch return;
-    }
-    out.appendSlice(allocator, directive_line) catch return;
-    client.setManifest(child_cid, out.items) catch {};
-}
-
-fn appendAgentModeDirective(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    child_cid: usize,
-    mode_str: []const u8,
-) void {
-    const hdr = allocator.print(
-        "# diosix-agent-mode: {s}\n",
-        .{mode_str},
-    ) catch return;
-    defer allocator.free(hdr);
-    upsertManifestDirective(
-        allocator,
-        client,
-        child_cid,
-        "# diosix-agent-mode:",
-        hdr,
-    );
+fn isConfidentialLockSkip(
+    opts: run_opts.ParsedRunOptions,
+    err: anyerror,
+) bool {
+    return err == error.PermissionDenied and
+        (opts.is_confidential or opts.is_steward or opts.is_standby_root);
 }
 
 pub fn applyChildPoliciesAndQuotas(
@@ -141,7 +106,9 @@ pub fn applyChildPoliciesAndQuotas(
     eff_net_mode: net.NetMode,
     upstream_cid: usize,
 ) !void {
-    const inject_key = !opts.is_confidential and !opts.is_steward;
+    const inject_key = !opts.is_confidential and
+        !opts.is_steward and
+        !opts.is_standby_root;
     vm_stage.stageChildVmManifest(
         allocator,
         client,
@@ -150,7 +117,9 @@ pub fn applyChildPoliciesAndQuotas(
         opts.domain_name,
         opts.manifest_path,
         inject_key,
-    );
+    ) catch |err| {
+        if (!isConfidentialLockSkip(opts, err)) return err;
+    };
     net.applyVmNetConfig(
         allocator,
         client,
@@ -158,13 +127,17 @@ pub fn applyChildPoliciesAndQuotas(
         final_ip,
         eff_net_mode,
         upstream_cid,
-    );
+    ) catch |err| {
+        if (!isConfidentialLockSkip(opts, err)) return err;
+    };
     pkg_policy.applyRunPackagesPolicy(
         allocator,
         client,
         child_cid,
         opts.packages_str,
-    );
+    ) catch |err| {
+        if (!isConfidentialLockSkip(opts, err)) return err;
+    };
 
     ledger.resetChildQuota(allocator, child_cid, null);
     if (opts.tokens_str != null or
@@ -203,20 +176,24 @@ pub fn applyChildPoliciesAndQuotas(
             client,
             child_cid,
             entry,
-        );
+        ) catch |err| {
+            if (!isConfidentialLockSkip(opts, err)) return err;
+        };
     }
 
     if (opts.agent_mode_str) |am| {
-        appendAgentModeDirective(allocator, client, child_cid, am);
+        manifest.upsertManifestHeaders(allocator, client, child_cid, &.{
+            .{ .prefix = "# diosix-agent-mode:", .value = am },
+        }) catch |err| {
+            if (!isConfidentialLockSkip(opts, err)) return err;
+        };
     }
     if (opts.is_leaf) {
-        upsertManifestDirective(
-            allocator,
-            client,
-            child_cid,
-            pkg_policy.LEAF_POLICY_PREFIX,
-            "# diosix-leaf: true\n",
-        );
+        manifest.upsertManifestHeaders(allocator, client, child_cid, &.{
+            .{ .prefix = pkg_policy.LEAF_POLICY_PREFIX, .value = "true" },
+        }) catch |err| {
+            if (!isConfidentialLockSkip(opts, err)) return err;
+        };
     }
 }
 
@@ -256,6 +233,21 @@ pub fn buildIpAutoconfig(
             dns_sfx orelse "",
         },
     ) catch null;
+}
+
+pub fn securityFlagsFromOpts(
+    opts: run_opts.ParsedRunOptions,
+    eff_net_mode: net.NetMode,
+    upstream_cid: usize,
+) registry.GuestSecurityFlags {
+    return .{
+        .confidential = opts.is_confidential,
+        .steward = opts.is_steward,
+        .standby_root = opts.is_standby_root,
+        .leaf = opts.is_leaf,
+        .net_mode = eff_net_mode.asStr(),
+        .upstream_cid = upstream_cid,
+    };
 }
 
 test "vm/run/policy: leaf flags and zero sentinel computation" {

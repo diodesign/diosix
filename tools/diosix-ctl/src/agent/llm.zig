@@ -76,6 +76,10 @@ fn readAllSocket(allocator: std.mem.Allocator, fd: i32) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+fn hasHttpCtlChars(s: []const u8) bool {
+    return net_http.hasControlOrCrlf(s);
+}
+
 fn parseStatusCode(hdr: []const u8) ?u16 {
     const le = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
     var tok = std.mem.tokenizeScalar(u8, hdr[0..le], ' ');
@@ -91,6 +95,11 @@ pub fn httpPostJson(
     bearer_key: []const u8,
     req_json: []const u8,
 ) ![]u8 {
+    if (hasHttpCtlChars(parsed.path) or hasHttpCtlChars(parsed.host) or
+        hasHttpCtlChars(bearer_key))
+    {
+        return error.InvalidHttpHeader;
+    }
     const ip_be = resolveUrlHostIp(client, parsed.host) orelse
         return error.UnsupportedHost;
     const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
@@ -144,7 +153,8 @@ pub fn httpPostJson(
     const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse
         return error.InvalidHttpResponse;
     const body = raw[sep + 4 ..];
-    const code = parseStatusCode(raw[0..sep]) orelse 200;
+    const code = parseStatusCode(raw[0..sep]) orelse
+        return error.InvalidHttpResponse;
     if (code == 429) {
         if (std.mem.indexOf(u8, body, "rate_limited") != null) {
             return error.RateLimited;
@@ -162,6 +172,9 @@ pub fn httpsPostJsonViaTool(
     bearer_key: []const u8,
     req_json: []const u8,
 ) ![]u8 {
+    if (hasHttpCtlChars(url) or hasHttpCtlChars(bearer_key)) {
+        return error.InvalidHttpHeader;
+    }
     net_http.ensureDirRecursive(sysconfig.CHARTER_SECRETS_DIR);
     var pid = linux.getpid();
     const cfg_p = try allocator.print(
@@ -258,45 +271,6 @@ pub fn buildChatRequestJsonWithSystem(
     );
 }
 
-pub fn buildChatRequestJson(
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    prompt: []const u8,
-    max_tokens: u32,
-) ![]u8 {
-    return buildChatRequestJsonWithSystem(
-        allocator,
-        model,
-        "",
-        prompt,
-        max_tokens,
-    );
-}
-
-pub fn invokeRawChatCompletion(
-    allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
-    cfg: *const AgentConfig,
-    req_json: []const u8,
-) ![]u8 {
-    if (cfg.resolved_provider == .policy) {
-        return evaluatePolicyBrain(allocator, cfg.model(), req_json);
-    }
-    const url = cfg.endpoint();
-    const parsed = parseHttpUrl(url) orelse
-        return evaluatePolicyBrain(allocator, cfg.model(), req_json);
-    if (!parsed.is_https and resolveUrlHostIp(client, parsed.host) != null) {
-        return httpPostJson(
-            allocator,
-            client,
-            parsed,
-            cfg.apiKey(),
-            req_json,
-        );
-    }
-    return httpsPostJsonViaTool(allocator, url, cfg.apiKey(), req_json);
-}
-
 pub fn extractAssistantContentAlloc(
     allocator: std.mem.Allocator,
     resp_json: []const u8,
@@ -309,13 +283,12 @@ pub fn extractAssistantContentAlloc(
         allocator,
         resp_json,
         .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    ) catch return allocator.dupe(u8, resp_json);
+    ) catch return error.InvalidLlmResponse;
     defer p.deinit();
-    if (p.value.choices.len > 0) {
-        const content = p.value.choices[0].message.content;
-        if (content.len > 0) return allocator.dupe(u8, content);
-    }
-    return allocator.dupe(u8, resp_json);
+    if (p.value.choices.len == 0) return error.InvalidLlmResponse;
+    const content = p.value.choices[0].message.content;
+    if (content.len == 0) return error.InvalidLlmResponse;
+    return allocator.dupe(u8, content);
 }
 
 test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
@@ -338,4 +311,37 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
     const content = try extractAssistantContentAlloc(t.allocator, out);
     defer t.allocator.free(content);
     try t.expect(std.mem.indexOf(u8, content, "AUTONOMOUS_OK") != null);
+
+    try t.expectError(
+        error.InvalidLlmResponse,
+        extractAssistantContentAlloc(t.allocator, "not valid json"),
+    );
+    try t.expectError(
+        error.InvalidLlmResponse,
+        extractAssistantContentAlloc(t.allocator, "{\"choices\":[]}"),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpPostJson(
+            t.allocator,
+            null,
+            .{
+                .is_https = false,
+                .host = "localhost",
+                .port = 8081,
+                .path = "/v1\r\nX: 1",
+            },
+            "",
+            "{}",
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpsPostJsonViaTool(
+            t.allocator,
+            "https://example.org/v1",
+            "sk\nX-Inject: 1",
+            "{}",
+        ),
+    );
 }

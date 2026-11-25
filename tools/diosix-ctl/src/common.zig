@@ -8,8 +8,15 @@ const linux = std.os.linux;
 const api = @import("api.zig");
 const registry = @import("registry.zig");
 const sysconfig = @import("sysconfig.zig");
+const flock = @import("common/flock.zig");
 const output = @import("common/output.zig");
 
+pub const FileLock = flock.FileLock;
+pub const ensureDirRecursive = flock.ensureDirRecursive;
+pub const ensureParentDir = flock.ensureParentDir;
+pub const writeFileWithMode = flock.writeFileWithMode;
+pub const writeFile = flock.writeFile;
+pub const writePrivateFile = flock.writePrivateFile;
 pub const GUEST_REGISTRY_PATH = registry.GUEST_REGISTRY_PATH;
 pub const GuestRegistryKey = registry.GuestRegistryKey;
 pub const GuestRegistryEntry = registry.GuestRegistryEntry;
@@ -18,6 +25,7 @@ pub const matchTarget = registry.matchTarget;
 pub const findAttachedGuest = registry.findAttachedGuest;
 pub const removeGuestFromRegistry = registry.removeGuestFromRegistry;
 pub const saveGuestRegistry = registry.saveGuestRegistry;
+pub const updateGuestNetModeInRegistry = registry.updateGuestNetModeInRegistry;
 pub const printGuestLine = registry.printGuestLine;
 
 pub const printStr = output.printStr;
@@ -32,11 +40,16 @@ pub const writeJsonEscaped = output.writeJsonEscaped;
 pub const escapeJsonAlloc = output.escapeJsonAlloc;
 pub const trimAscii = output.trimAscii;
 pub const trimWhitespace = output.trimWhitespace;
+pub const nowUnixSec = output.nowUnixSec;
+pub const isSafeTomlBasicStr = output.isSafeTomlBasicStr;
+pub const stripTomlComment = output.stripTomlComment;
 pub const unquoteToml = output.unquoteToml;
 pub const copyStr = output.copyStr;
 pub const setFixedBuf = output.setFixedBuf;
 pub const bytesToHex = output.bytesToHex;
 pub const sha256Hex = output.sha256Hex;
+pub const extractJsonObject = output.extractJsonObject;
+pub const sanitizeForTtyAlloc = output.sanitizeForTtyAlloc;
 pub const toPathZ = output.toPathZ;
 
 pub const CID_PARENT: usize = api.CID_PARENT;
@@ -45,7 +58,7 @@ pub const CID_FIRST_CHILD: usize = api.CID_FIRST_CHILD;
 
 pub const MAX_POSITIONAL_ARGS: usize = 8;
 pub const MAX_IPC_BUF_LEN: usize = 4096;
-pub const MAX_PATH_LEN: usize = 4096;
+pub const MAX_PATH_LEN: usize = output.MAX_PATH_LEN;
 pub const MAX_ELF_FILE_SIZE: usize = 256 * 1024 * 1024;
 pub const MAX_MEDIA_FILE_SIZE: usize = 2048 * 1024 * 1024;
 pub const MAX_DTB_FILE_SIZE: usize = 2 * 1024 * 1024;
@@ -54,8 +67,8 @@ pub const MAX_MANIFEST_SIZE: usize = 1024 * 1024;
 pub const PAGE_SIZE_KB: usize = 4;
 pub const KB_PER_MB: usize = 1024;
 pub const DEV_MEM_PAGE_SIZE: usize = 4096;
-pub const DEFAULT_FILE_MODE: usize = 0o644;
-pub const PRIVATE_FILE_MODE: usize = 0o600;
+pub const DEFAULT_FILE_MODE: usize = flock.DEFAULT_FILE_MODE;
+pub const PRIVATE_FILE_MODE: usize = flock.PRIVATE_FILE_MODE;
 pub const CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;
 
 const CMDLINE_READ_MAX: usize = 4096;
@@ -106,6 +119,21 @@ pub fn isSafeIdentifier(name: []const u8) bool {
     if (std.mem.indexOf(u8, name, "..") != null) return false;
     for (name) |c| {
         if (c == '/' or c == '\\' or c <= 0x20 or c >= 0x7f) return false;
+    }
+    return true;
+}
+
+/// Validates VM and domain identifiers used in config/manifest/network headers.
+pub fn isValidVmIdentifier(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64 or name[0] == '-') return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+        return false;
+    }
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or
+            c == '-' or c == '_' or c == '.';
+        if (!ok) return false;
     }
     return true;
 }
@@ -167,7 +195,9 @@ pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
     const end_signed: isize = @bitCast(end_offset);
     var file_size: usize = max_size;
     if (end_signed > 0) {
-        file_size = @min(@as(usize, @intCast(end_signed)), max_size);
+        const actual_size: usize = @intCast(end_signed);
+        if (actual_size > max_size) return error.FileTooLarge;
+        file_size = actual_size;
     }
     const alloc_size = std.mem.alignForward(
         usize,
@@ -235,64 +265,6 @@ pub fn unmapBinaryFile(slice: []const u8) void {
     }
 }
 
-pub fn writeFileWithMode(
-    path: []const u8,
-    content: []const u8,
-    mode: usize,
-) !void {
-    var path_buf: [MAX_PATH_LEN]u8 = undefined;
-    const zpath = toPathZ(path, &path_buf) orelse return error.PathTooLong;
-
-    var raw_tmp_buf: [MAX_PATH_LEN]u8 = undefined;
-    const pid = linux.getpid();
-    const raw_tmp = std.fmt.bufPrint(
-        &raw_tmp_buf,
-        "{s}.tmp.{d}",
-        .{ path, pid },
-    ) catch return error.PathTooLong;
-    var tmp_buf: [MAX_PATH_LEN]u8 = undefined;
-    const tmp_slice = toPathZ(raw_tmp, &tmp_buf) orelse
-        return error.PathTooLong;
-
-    const flags: linux.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .TRUNC = true,
-    };
-    const fd_res = linux.open(tmp_slice.ptr, flags, @intCast(mode));
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return error.CannotOpenFile;
-    const fd: i32 = @intCast(fd_signed);
-    var renamed = false;
-    defer if (!renamed) {
-        _ = linux.unlink(tmp_slice.ptr);
-    };
-    {
-        defer _ = linux.close(fd);
-        _ = linux.fchmod(fd, @intCast(mode));
-        var written: usize = 0;
-        while (written < content.len) {
-            const rem = content.len - written;
-            const rc = linux.write(fd, content.ptr + written, rem);
-            const signed_rc: isize = @bitCast(rc);
-            if (signed_rc <= 0) return error.WriteFailed;
-            written += @intCast(signed_rc);
-        }
-        _ = linux.fsync(fd);
-    }
-    const ren_rc: isize = @bitCast(linux.rename(tmp_slice.ptr, zpath.ptr));
-    if (ren_rc < 0) return error.WriteFailed;
-    renamed = true;
-}
-
-pub fn writeFile(path: []const u8, content: []const u8) !void {
-    return writeFileWithMode(path, content, DEFAULT_FILE_MODE);
-}
-
-pub fn writePrivateFile(path: []const u8, content: []const u8) !void {
-    return writeFileWithMode(path, content, PRIVATE_FILE_MODE);
-}
-
 pub fn fileExistsPath(path: [*:0]const u8) bool {
     const fd_res = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
     const fd_signed: isize = @bitCast(fd_res);
@@ -315,17 +287,27 @@ pub fn appendFileLine(path: [*:0]const u8, line: []const u8) !void {
     const fd: i32 = @intCast(fd_signed);
     defer _ = linux.close(fd);
 
+    const need_nl = line.len == 0 or line[line.len - 1] != '\n';
+    var owned: ?[]u8 = null;
+    defer if (owned) |buf| std.heap.page_allocator.free(buf);
+    const payload: []const u8 = if (need_nl) blk: {
+        const b = try std.heap.page_allocator.alloc(u8, line.len + 1);
+        owned = b;
+        @memcpy(b[0..line.len], line);
+        b[line.len] = '\n';
+        break :blk b;
+    } else line;
+
     var written: usize = 0;
-    while (written < line.len) {
-        const rc = linux.write(fd, line.ptr + written, line.len - written);
+    while (written < payload.len) {
+        const rc = linux.write(
+            fd,
+            payload.ptr + written,
+            payload.len - written,
+        );
         const signed_rc: isize = @bitCast(rc);
         if (signed_rc <= 0) return error.WriteFailed;
         written += @intCast(signed_rc);
-    }
-    if (line.len == 0 or line[line.len - 1] != '\n') {
-        const nl_rc = linux.write(fd, "\n", 1);
-        const nl_signed: isize = @bitCast(nl_rc);
-        if (nl_signed <= 0) return error.WriteFailed;
     }
 }
 
@@ -440,6 +422,7 @@ pub fn loadRuntimeSystemConfig() sysconfig.SystemConfig {
 
 test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     std.testing.refAllDecls(@This());
+    _ = flock;
     _ = registry;
     _ = output;
 
@@ -460,4 +443,7 @@ test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
         !isSafeStoragePath("/var/lib/diosix/disks-evil/a.img", dir),
     );
     try std.testing.expect(!isSafeStoragePath("/tmp-evil/a.img", dir));
+    try std.testing.expect(isValidVmIdentifier("worker-1.prod"));
+    try std.testing.expect(!isValidVmIdentifier("bad'$(id)"));
+    try std.testing.expect(!isValidVmIdentifier("-flag"));
 }

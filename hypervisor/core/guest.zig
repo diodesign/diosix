@@ -18,7 +18,6 @@ const vm_space = @import("vm.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const scheduler = @import("scheduler.zig");
 const pcore = @import("pcore.zig");
-const debug = @import("debug.zig");
 const sbi = @import("interface").sbi;
 const emulation = @import("emulation");
 const config = @import("config");
@@ -27,6 +26,7 @@ pub const queues_mod = @import("guest/queues.zig");
 pub const quota_mod = @import("guest/quota.zig");
 pub const lineage_mod = @import("guest/lineage.zig");
 pub const manifest_mod = @import("guest/manifest.zig");
+pub const containment_mod = @import("guest/containment.zig");
 
 pub const GuestID = usize;
 pub const GuestState = enum(u8) {
@@ -43,6 +43,13 @@ pub const TargetArch = sbi.TargetArch;
 pub const CID_PARENT: usize = sbi.CID_PARENT;
 pub const CID_SELF: usize = sbi.CID_SELF;
 pub const CID_FIRST_CHILD: usize = sbi.CID_FIRST_CHILD;
+
+var active_guest_count = std.atomic.Value(usize).init(0);
+
+/// Returns the current number of active guests in the hypervisor tree.
+pub fn getActiveGuestCount() usize {
+    return active_guest_count.load(.acquire);
+}
 
 pub const STATIC_CHILD_HANDLES: usize = lineage_mod.STATIC_CHILD_HANDLES;
 pub const DYNAMIC_CHILD_BUCKETS: usize = lineage_mod.DYNAMIC_CHILD_BUCKETS;
@@ -83,6 +90,7 @@ pub const Guest = struct {
     has_voting_stake: bool = false,
     net_isolated: bool = false,
     net_upstream_cid: usize = 0,
+    containment_mode: u8 = 0,
     target_arch: TargetArch,
     quotas: QuotaSet,
     parent: ?*Guest,
@@ -121,6 +129,7 @@ pub const Guest = struct {
     timer: emulation.VirtualTimer = .{},
     pic: emulation.VirtualPlic = .{},
     allocator: std.mem.Allocator,
+    counted_active: bool = true,
 
     pub inline fn hasParent(self: *const Guest) bool {
         return self.parent != null;
@@ -136,7 +145,6 @@ pub const Guest = struct {
     pub const findStandbyRoot = lineage_mod.findStandbyRoot;
     pub const promoteStandbyRoot = lineage_mod.promoteStandbyRoot;
     pub const setQuota = quota_mod.setQuota;
-    pub const reduceQuota = quota_mod.reduceQuota;
     pub const onMemoryPoolExhausted = quota_mod.onMemoryPoolExhausted;
     pub const checkQuota = quota_mod.checkQuota;
     pub const checkRamQuota = quota_mod.checkRamQuota;
@@ -170,10 +178,7 @@ pub const Guest = struct {
         if (ctx) |ptr| {
             const g: *Guest = @ptrCast(@alignCast(ptr));
             g.console_tx.pushByte(char);
-            if (!g.hasParent()) debug.putchar(char);
-            return;
         }
-        debug.putchar(char);
     }
 
     pub fn guestUartInputCtx(ctx: ?*anyopaque) ?u8 {
@@ -260,12 +265,19 @@ pub const Guest = struct {
             self.quotas.current_depth = p.quotas.current_depth + 1;
             var p_anc: ?*Guest = p;
             while (p_anc) |anc| : (p_anc = anc.parent) {
-                anc.quotas.used_descendants += 1;
+                quota_mod.atomicAddUsize(&anc.quotas.used_descendants, 1);
             }
         }
 
         quota_mod.manifest_mod.initVirtualDevices(self);
+        _ = active_guest_count.fetchAdd(1, .release);
         return self;
+    }
+
+    fn releaseActiveCount(self: *Guest) void {
+        if (@atomicRmw(bool, &self.counted_active, .Xchg, false, .acq_rel)) {
+            _ = active_guest_count.fetchSub(1, .release);
+        }
     }
 
     pub fn terminate(self: *Guest) void {
@@ -274,10 +286,23 @@ pub const Guest = struct {
 
     pub fn dropTrust(self: *Guest) void {
         self.is_trusted = false;
-        self.space.is_trusted = false;
+        self.space.dropTrustUnmapMmio();
+    }
+
+    pub fn wakeBlockedVcores(self: *Guest) void {
+        var woke = false;
+        var it = self.vcores.start;
+        while (it) |node| : (it = node.next) {
+            if (node.contents.tryWake()) {
+                scheduler.queue(node.contents);
+                woke = true;
+            }
+        }
+        if (woke) pcore.wakeIdleCores();
     }
 
     pub fn unregisterResources(self: *Guest) void {
+        self.releaseActiveCount();
         const old_manifest = blk: {
             const s = self.manifest_lock.lock();
             defer self.manifest_lock.unlock(s);
@@ -300,6 +325,7 @@ pub const Guest = struct {
     }
 
     pub fn deinit(self: *Guest) void {
+        self.releaseActiveCount();
         var it_vcore = self.vcores.start;
         while (it_vcore) |node| {
             const next = node.next;
@@ -320,7 +346,7 @@ pub const Guest = struct {
         var it_child = self.children.start;
         while (it_child) |node| {
             const next = node.next;
-            node.contents.parent = null;
+            @atomicStore(?*Guest, &node.contents.parent, null, .release);
             node.contents.child_node = null;
             self.allocator.destroy(node);
             it_child = next;
@@ -369,20 +395,10 @@ pub const Guest = struct {
         const node = try self.allocator.create(VcNode);
         node.* = .{ .next = null, .previous = null, .contents = vc };
         self.vcores.pushEnd(node);
-        self.quotas.used_vcpus = self.vcores.count();
+        _ = @atomicRmw(usize, &self.quotas.used_vcpus, .Add, 1, .monotonic);
         lineage_mod.registerVcoreLookup(self, vid, vc);
         if (sched_queue) |q| q(vc);
         return vc;
-    }
-
-    pub fn addMemoryRegion(
-        self: *Guest,
-        gpa: usize,
-        hpa: usize,
-        size: usize,
-        flags: u64,
-    ) !void {
-        try self.space.map(gpa, hpa, size, flags);
     }
 };
 
@@ -415,6 +431,7 @@ test "guest lifecycle, cascading termination, and multicore reset" {
     _ = queues_mod;
     _ = quota_mod;
     _ = lineage_mod;
+    _ = containment_mod;
     _ = @import("guest/failover.zig");
     _ = @import("guest/dtb.zig");
     std.testing.refAllDecls(@This());

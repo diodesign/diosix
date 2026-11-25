@@ -14,9 +14,11 @@ pub export fn diosix_map_child_mmio(
     flags: u64,
 ) callconv(.c) c_int {
     const c = c_abi.getClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    const cid = @import("std").math.cast(usize, target_cid) orelse
+        return c_abi.ERR_INVALID_ARG;
     if (size == 0) return c_abi.ERR_INVALID_ARG;
     c.mapChildMmio(
-        @intCast(target_cid),
+        cid,
         host_pa,
         child_gpa,
         size,
@@ -36,7 +38,9 @@ pub export fn diosix_query_child_ram(
     if (out_gpa_base == null and out_hpa_base == null and out_size == null) {
         return c_abi.ERR_INVALID_ARG;
     }
-    const info = c.queryChildRam(@intCast(target_cid)) catch |err|
+    const cid = @import("std").math.cast(usize, target_cid) orelse
+        return c_abi.ERR_INVALID_ARG;
+    const info = c.queryChildRam(cid) catch |err|
         return c_abi.mapErr(err);
     if (out_gpa_base) |p| p.* = info.gpa_base;
     if (out_hpa_base) |p| p.* = info.hpa_base;
@@ -52,8 +56,10 @@ pub export fn diosix_delegate_child_irq(
     flags: u64,
 ) callconv(.c) c_int {
     const c = c_abi.getClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    const cid = @import("std").math.cast(usize, target_cid) orelse
+        return c_abi.ERR_INVALID_ARG;
     _ = c.delegateChildIrq(
-        @intCast(target_cid),
+        cid,
         phys_irq,
         virt_irq,
         flags,

@@ -22,6 +22,7 @@ const sbi_iface = @import("interface").sbi;
 const elf_spec = @import("interface").elf;
 const emulation = @import("emulation.zig");
 const drivers = @import("drivers.zig");
+const status = @import("status.zig");
 const config = @import("config");
 
 extern const banner: [*:0]const u8;
@@ -118,19 +119,6 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
         try discoverHostPeripherals(device_tree);
     }
 
-    if (riscv.clint_base) |addr| {
-        debug.printf("Discovered CLINT at HPA 0x{x}\n", .{addr});
-    }
-    if (riscv.uart_base) |addr| {
-        debug.printf("Discovered UART at HPA 0x{x}\n", .{addr});
-    }
-    if (riscv.test_device_base) |addr| {
-        debug.printf("Discovered Test/Poweroff device at HPA 0x{x}\n", .{addr});
-    }
-    if (riscv.plic_base) |addr| {
-        debug.printf("Discovered PLIC at HPA 0x{x}\n", .{addr});
-    }
-
     const host_cpu_count = device_tree.countCpus();
     var rootvm_ram_size: usize = TEST_ROOT_VM_RAM_SIZE_BYTES;
     var rootvm_hpa_base: usize = 0;
@@ -156,6 +144,16 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     if (!builtin.is_test) {
         try physmem.init(device_tree, rootvm_region);
     }
+    debug.printf(
+        "Hardware: {} pCPU(s), {} MB RAM, H={}, Smstateen={}, Sstc={}\n",
+        .{
+            host_cpu_count,
+            physmem.getDiscoveredRamBytes() / (1024 * 1024),
+            riscv.hasHExtension(),
+            riscv.riscv_supports_smstateen,
+            riscv.riscv_supports_sstc,
+        },
+    );
 
     scheduler.init();
 
@@ -177,10 +175,6 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
         DEFAULT_GUEST_GPA_BASE
     else
         rootvm_hpa_base;
-    debug.printf(
-        "Detected guest VM target architecture: {s}\n",
-        .{@tagName(guest_arch)},
-    );
     const root_vm = try guest.createGuest(
         cpu_allocator,
         true,
@@ -198,10 +192,6 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     const entry_point = try loader.Loader.load(root_vm, rootvm_elf);
 
     const cpu_count: usize = computeRootVmVcpuCount(host_cpu_count);
-    debug.printf(
-        "Provisioning Root VM with {} virtual CPUs ({} MB RAM)\n",
-        .{ cpu_count, rootvm_ram_size / (1024 * 1024) },
-    );
 
     var host_bootargs_buf: [MAX_HOST_BOOTARGS_LEN]u8 = undefined;
     var host_bootargs: []const u8 = "";
@@ -240,10 +230,15 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     );
     try root_vm.space.copyToGuest(guest_dtb_gpa, guest_dtb_slice);
 
-    debug.printf(
-        "Using Root VM image at HPA 0x{x} ({} bytes), entry at GPA 0x{x}\n",
-        .{ rootvm_elf_base, rootvm_elf_size, entry_point },
-    );
+    const timer_freq: u64 = blk: {
+        if (device_tree.getProperty("/cpus", "timebase-frequency")) |p| {
+            if (p.asU32()) |hz| {
+                if (hz > 0) break :blk @as(u64, hz);
+            } else |_| {}
+        } else |_| {}
+        break :blk sbi_iface.HOST_TIMER_FREQ_HZ;
+    };
+    status.init(timer_freq);
 
     const is_emulated = (guest_arch != .riscv64);
     for (0..cpu_count) |i| {
@@ -275,6 +270,17 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
         vc0_node.contents.state = .ready;
         scheduler.queue(vc0_node.contents);
     }
+    debug.printf(
+        "Root VM: arch={s}, image={} KB, {} vCPU(s), {} MB RAM, " ++
+            "entry=0x{x}, started\n",
+        .{
+            @tagName(guest_arch),
+            rootvm_elf_size / 1024,
+            cpu_count,
+            rootvm_ram_size / (1024 * 1024),
+            entry_point,
+        },
+    );
 
     main.global_root_vm = root_vm;
     system_ctx_ptr.* = ctx;

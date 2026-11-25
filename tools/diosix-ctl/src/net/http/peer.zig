@@ -22,20 +22,15 @@ const KernelTimeval = extern struct {
 
 pub fn setSocketTimeouts(fd: i32, sec: i64) void {
     const tv = KernelTimeval{ .sec = @intCast(sec), .usec = 0 };
-    _ = linux.setsockopt(
-        fd,
-        linux.SOL.SOCKET,
-        linux.SO.RCVTIMEO,
-        @ptrCast(&tv),
-        @sizeOf(KernelTimeval),
-    );
-    _ = linux.setsockopt(
-        fd,
-        linux.SOL.SOCKET,
-        linux.SO.SNDTIMEO,
-        @ptrCast(&tv),
-        @sizeOf(KernelTimeval),
-    );
+    for ([_]u32{ linux.SO.RCVTIMEO, linux.SO.SNDTIMEO }) |opt| {
+        _ = linux.setsockopt(
+            fd,
+            linux.SOL.SOCKET,
+            opt,
+            @ptrCast(&tv),
+            @sizeOf(KernelTimeval),
+        );
+    }
 }
 
 pub fn formatIpv4(addr_be: u32, buf: *[16]u8) []const u8 {
@@ -111,16 +106,41 @@ fn ipMatchesExpectedCid(peer_ip: []const u8, cid: usize) bool {
     } else |_| {}
 
     const sys_cfg = common.loadRuntimeSystemConfig();
-    var exp_buf: [32]u8 = undefined;
+    var exp_buf: [64]u8 = undefined;
     const exp = std.fmt.bufPrint(&exp_buf, "{s}{d}", .{
         sys_cfg.subnetPrefix(),
         cid,
-    }) catch return true;
+    }) catch return false;
     return std.mem.eql(u8, peer_ip, exp);
+}
+
+pub fn hasGatewayRouteOnDev(
+    route_text: []const u8,
+    dest_be: u32,
+    dev_name: []const u8,
+) bool {
+    var lines = std.mem.splitScalar(u8, route_text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = common.trimWhitespace(raw_line);
+        if (line.len == 0) continue;
+        var tok = std.mem.tokenizeAny(u8, line, " \t");
+        const iface = tok.next() orelse continue;
+        const dst_h = tok.next() orelse continue;
+        const gw_h = tok.next() orelse continue;
+        if (!std.mem.eql(u8, iface, dev_name)) continue;
+        const dst = std.fmt.parseInt(u32, dst_h, 16) catch continue;
+        const gw = std.fmt.parseInt(u32, gw_h, 16) catch continue;
+        if (dst == dest_be and gw != 0) return true;
+    }
+    return false;
 }
 
 pub fn resolvePeerChildCid(peer_addr_be: u32) ?usize {
     if (peer_addr_be == (ssh.parseIpv4("127.0.0.1") orelse 0)) return 0;
+    if (common.readBinaryFile("/proc/net/route", PROC_READ_MAX)) |rt| {
+        defer common.unmapBinaryFile(rt);
+        if (hasGatewayRouteOnDev(rt, peer_addr_be, "diosix0")) return null;
+    } else |_| {}
     var ip_buf: [16]u8 = undefined;
     const ip_str = formatIpv4(peer_addr_be, &ip_buf);
     const arp_raw = common.readBinaryFile(
@@ -228,25 +248,8 @@ pub fn isHasParent(client: *api.DiosixClient) bool {
     return false;
 }
 
-pub fn ensureDirRecursive(path: []const u8) void {
-    if (path.len == 0 or path.len >= common.MAX_PATH_LEN) return;
-    var buf: [common.MAX_PATH_LEN]u8 = undefined;
-    var i: usize = 1;
-    while (i <= path.len) : (i += 1) {
-        if (i == path.len or path[i] == '/') {
-            @memcpy(buf[0..i], path[0..i]);
-            buf[i] = 0;
-            const z: [*:0]const u8 = @ptrCast(buf[0..i :0]);
-            _ = linux.mkdir(z, 0o755);
-        }
-    }
-}
-
-pub fn ensureParentDir(file_path: []const u8) void {
-    if (std.mem.lastIndexOfScalar(u8, file_path, '/')) |slash| {
-        if (slash > 0) ensureDirRecursive(file_path[0..slash]);
-    }
-}
+pub const ensureDirRecursive = common.ensureDirRecursive;
+pub const ensureParentDir = common.ensureParentDir;
 
 const SIOCGIFADDR: u32 = 0x8915;
 
@@ -470,4 +473,9 @@ test "net/http/peer: ARP bridge check, CID lookup, and hosts parser" {
     try t.expect(!isArpPeerOnDev(arp, "10.0.2.2", "diosix0"));
     try t.expectEqual(ssh.parseIpv4("127.0.0.1"), queryIfaceIpv4("lo"));
     try t.expectEqual(@as(?u32, null), queryIfaceIpv4("nonexistent99"));
+    const ip3 = ssh.parseIpv4("10.0.3.3").?;
+    const ip2 = ssh.parseIpv4("10.0.3.2").?;
+    const rt = "Iface\tDestination\tGateway\ndiosix0\t0303000A\t0203000A\n";
+    try t.expect(hasGatewayRouteOnDev(rt, ip3, "diosix0"));
+    try t.expect(!hasGatewayRouteOnDev(rt, ip2, "diosix0"));
 }

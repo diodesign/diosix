@@ -9,20 +9,25 @@ services required for its deployment model.
 
 ## SSH-first interaction model
 
-Mainline Diosix treats SSH and the serial console as the primary administrative
-and operator interfaces:
+Mainline Diosix uses Secure Shell (SSH) as its sole operator and administrative
+interface across hosts and guest virtual machines (VMs):
 
-* Every host and child virtual machine (VM) boots headless with key-only SSH
-  and serial console access, avoiding heavyweight graphical display stacks in
-  the root VM.
-* Workloads that need a graphical user interface serve web applications or
-  remote network protocols over their isolated virtual network rather than
-  relying on hypervisor framebuffer rendering.
-* Removing VirtIO-GPU and VirtIO-Input emulation from mainline M-mode shrinks
-  the trusted computing base (TCB) of both the hypervisor and the root VM.
-* The legacy native desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU
-  scanout bridge remain preserved on the repository's `gui` branch (`git
-  checkout gui`).
+* Every host and child VM boots headless with key-only SSH access, avoiding
+  heavyweight graphical display stacks in the root VM. Neither the root VM nor
+  any child guest reads or writes the physical host universal asynchronous
+  receiver-transmitter (UART).
+* Release hypervisor builds emit zero bytes on the physical host serial port.
+  Debug builds stream only the boot banner and version, detected hardware
+  summary, embedded root VM summary and start confirmation, a tunable 5-minute
+  (`STATUS_INTERVAL_SEC`) one-line telemetry update, and M-mode crash or
+  diagnostic messages directly to serial without log buffering.
+* QEMU launchers (`run_qemu_ssh.sh`, `run-diosix.sh`, and `run-qemu.sh`) direct
+  serial output to `zig-out/serial.log` (or `./serial.log`) for `tail -f`
+  monitoring and connect automatically via SSH once the guest comes online.
+* Workloads requiring graphical or browser interfaces serve web apps or remote
+  network protocols over their isolated virtual network. The legacy native
+  desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU scanout bridge remain
+  preserved on the `gui` branch (`git checkout gui`).
 
 ---
 

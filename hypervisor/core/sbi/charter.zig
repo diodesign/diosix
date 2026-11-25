@@ -140,6 +140,11 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         return;
     }
 
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+
     const in_args = g.space.readGuestStruct(interface.CharterArgs, a0) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
@@ -187,7 +192,8 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleRatifyCharter(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (!g.is_steward or
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
+        !g.is_steward or
         g.local_cid < guest.CID_FIRST_CHILD or
         g.local_cid >= MAX_STEWARD_CID_EXCL)
     {
@@ -302,12 +308,75 @@ test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
     try testing.expect(isCharterSealed());
 
+    const a0_idx = @backingInt(arch.Register.a0);
     ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.TERMINATE;
-    ctx[@backingInt(arch.Register.a0)] = steward1.local_cid;
+    ctx[a0_idx] = steward1.local_cid;
     ctx[@backingInt(arch.Register.a1)] = 1;
     sbi_core.handle(&root_vc, &ctx);
     const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
+    const inv_param: usize = @bitCast(sbi_core.SBI_ERR_INVALID_PARAM);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    // Sealed charter grants standby_root identical protections as a Steward.
+    ctx[a0_idx] = standby_root.local_cid;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&root_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    try root_vm.space.writeGuestStruct(interface.ContainmentArgs, 0x80000000, .{
+        .target_cid = standby_root.local_cid,
+        .mode = @backingInt(interface.ContainmentMode.jail),
+    });
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.CONTAINMENT;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] =
+        @backingInt(interface.ContainmentOp.set_mode);
+    sbi_core.handle(&root_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.SET_NET_POLICY;
+    ctx[a0_idx] = standby_root.local_cid;
+    ctx[@backingInt(arch.Register.a1)] = interface.NetPolicyFlags.ISOLATED;
+    ctx[@backingInt(arch.Register.a2)] = 0;
+    sbi_core.handle(&root_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    try root_vm.space.writeGuestStruct(interface.ConsoleArgs, 0x80000000, .{
+        .target_cid = standby_root.local_cid,
+        .data_ptr = 0,
+        .max_len = 0,
+    });
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.CONSOLE_READ;
+    ctx[a0_idx] = 0x80000000;
+    sbi_core.handle(&root_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    // Reject non-steward leaves and unprefixed whispers in WHISPER_SEND.
+    const leaf_p = try physmem.allocPage();
+    try leaf_vm.space.map(0x80000000, leaf_p, physmem.PageSize, rw);
+    physmem.decrementPageRef(leaf_p);
+    var leaf_vc = vcore.VirtualCore.init(0, leaf_vm, 0x80000000, 0, .normal);
+    var leaf_buf: [64]u8 = undefined;
+    const leaf_msg = try std.fmt.bufPrint(
+        &leaf_buf,
+        "whisper:v1:heartbeat:{d}:0:spoof",
+        .{leaf_vm.local_cid},
+    );
+    try leaf_vm.space.copyToGuest(0x80000000, leaf_msg);
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.WHISPER_SEND;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = leaf_msg.len;
+    ctx[@backingInt(arch.Register.a2)] = guest.CID_PARENT;
+    sbi_core.handle(&leaf_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    const raw_msg = "raw-unprefixed-whisper";
+    try steward1.space.copyToGuest(0x80000000, raw_msg);
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = raw_msg.len;
+    ctx[@backingInt(arch.Register.a2)] = guest.CID_PARENT;
+    sbi_core.handle(&s1_vc, &ctx);
+    try testing.expectEqual(inv_param, ctx[a0_idx]);
 
     var up_buf: [64]u8 = undefined;
     const up_msg = try std.fmt.bufPrint(
@@ -362,6 +431,18 @@ test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     ctx[@backingInt(arch.Register.a0)] = steward1.local_cid;
     sbi_core.handle(&s2_vc, &ctx);
     try testing.expectEqual(@as(usize, 2), ctx[a1_idx]);
+
+    // Sealed RESET_STEWARD refuses Root caller and any non-zero override_entry
+    // without consuming the Steward quorum ratification.
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.RESET_STEWARD;
+    ctx[@backingInt(arch.Register.a0)] = steward1.local_cid;
+    ctx[@backingInt(arch.Register.a1)] = 0;
+    sbi_core.handle(&root_vc, &ctx);
+    try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
+    ctx[@backingInt(arch.Register.a1)] = 0x8000_0000;
+    sbi_core.handle(&s2_vc, &ctx);
+    try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
+    try testing.expectEqual(@as(usize, 0), steward1.steward_reset_count);
 
     ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.RESET_STEWARD;
     ctx[@backingInt(arch.Register.a0)] = steward1.local_cid;

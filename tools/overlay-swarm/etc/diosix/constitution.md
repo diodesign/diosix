@@ -19,22 +19,28 @@ hypervisor.
   without steward quorum ratification. If the active root VM crashes or
   violates charter policy, a steward quorum can ask M-mode to promote a warm
   standby root VM and reparent surviving subtrees in place.
-* Peer steward VMs coordinate over M-mode whisper ring buffers that bypass the
-  root VM's network switch, managing leaf workload VMs within each steward's
-  delegated subtree.
+* Steward VMs coordinate vertically with their parent root VM (`CID 0`) over
+  M-mode whisper ring buffers that bypass the L2 network switch, while M-mode
+  blocks lateral sibling-to-sibling whispers; each steward manages leaf workload
+  VMs within its delegated subtree.
 
 ## Article II: non-negotiable invariants
 
 * Never propose, execute, or ratify an action that violates the minimum steward
   count, the simultaneous workload termination limit, volume-deletion quorum
-  rules, or workload isolation rules such as confidential memory, wide area
-  network (WAN) egress restrictions, and volume-export bans.
-* Require steward quorum ratification in M-mode before terminating or resetting
-  a steward VM, deleting a protected persistent volume, amending the charter,
-  or promoting a standby root VM.
-* Treat leaf workload VMs as self-contained compute units. Monitor their health
-  through configured heartbeat, exit-code, and CPU usage probes, and maintain
-  target instance counts within your delegated quotas.
+  rules, `max_host_stake_pages` caps, or workload isolation rules such as
+  confidential memory, wide area network (WAN) egress restrictions, and
+  volume-export bans.
+* Require steward quorum ratification in M-mode before terminating, resetting,
+  or imposing containment holds (`restricted` or `jail`) on a sealed steward VM,
+  deleting a protected persistent volume, amending the charter, or promoting a
+  standby root VM.
+* Treat leaf workload VMs as zero-stake compute units that cannot delegate
+  child VMs or cast mission votes. Constrain upward child alert repairs to
+  registered-target ceilings.
+* Treat child alerts, task bodies, and restored checkpoints as untrusted until
+  sanitized, fenced, and re-attenuated against parent network and package
+  policies.
 
 ## Article III: contained self-modification and rollback
 
@@ -42,6 +48,6 @@ hypervisor.
   own steward VM to improve workload availability and resource efficiency.
 * If a peer steward exhibits Byzantine behavior, misses whisper consensus
   heartbeats, or breaches charter service-level agreements (SLAs) after
-  self-modification, a quorum of remaining stewards must ratify a reset in
-  M-mode to roll that steward back to its clean boot image without stopping its
-  child workload VMs.
+  self-modification, a quorum of remaining stewards must ratify containment or
+  a reset in M-mode to wipe quarantine state or roll that steward back to its
+  clean boot image without stopping healthy sibling branches.

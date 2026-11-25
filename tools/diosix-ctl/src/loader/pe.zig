@@ -39,6 +39,12 @@ pub const GuestBootExtras = struct {
     is_shim_boot: bool = false,
     ip_autoconfig: ?[]const u8 = null,
     keep_fdt_prefixes: []const []const u8 = &.{},
+    start_vcpus: bool = true,
+};
+
+pub const GuestBootResult = struct {
+    entry_gpa: usize,
+    dtb_gpa: usize,
 };
 
 pub fn isRiscvFlatImage(data: []const u8) bool {
@@ -221,7 +227,7 @@ pub fn finalizeChildBootState(
     base_gpa: usize,
     ram_bytes: usize,
     vcpus: usize,
-) !usize {
+) !GuestBootResult {
     const dtb_offset = if (ram_bytes > 4 * 1024 * 1024)
         ram_bytes - (3 * 1024 * 1024)
     else
@@ -395,11 +401,17 @@ pub fn finalizeChildBootState(
         writeShimHeader(hdr_ram, payload_offset, shim_payload.len);
     }
 
-    console.printStr(
-        "[95%] Configuring device tree and starting guest vCPUs...\n",
-    );
-    _ = try client.startGuest(child_cid, entry_gpa, dtb_gpa);
-    return entry_gpa;
+    if (extras.start_vcpus) {
+        console.printStr(
+            "[95%] Configuring device tree and starting guest vCPUs...\n",
+        );
+        _ = try client.startGuest(child_cid, entry_gpa, dtb_gpa);
+    } else {
+        console.printStr(
+            "[90%] Staged image and device tree (vCPUs held stopped)...\n",
+        );
+    }
+    return .{ .entry_gpa = entry_gpa, .dtb_gpa = dtb_gpa };
 }
 
 test "loader/pe: computeShimPayloadOffset, writeShimHeader, and format checks" {

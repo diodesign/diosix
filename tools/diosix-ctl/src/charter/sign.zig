@@ -10,6 +10,7 @@ const common = @import("../common.zig");
 const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
 const amend = @import("amend.zig");
+const bundle = @import("bundle.zig");
 const crypto = @import("crypto.zig");
 
 const KeygenOption = enum {
@@ -23,6 +24,8 @@ const KeygenOption = enum {
 const SignOption = enum {
     @"--file",
     @"-f",
+    @"--bundle",
+    @"-b",
     @"--key",
     @"-k",
     @"--rotate-from",
@@ -35,6 +38,8 @@ const SignOption = enum {
 const VerifyOption = enum {
     @"--file",
     @"-f",
+    @"--bundle",
+    @"-b",
     @"--against",
     @"--pubkey",
     @"--json",
@@ -95,6 +100,7 @@ pub fn cmdCharterSign(
 ) void {
     const alloc = std.heap.page_allocator;
     var file_path = default_file;
+    var bundle_dir: ?[]const u8 = null;
     var key_path: []const u8 = sysconfig.PRINCIPAL_PRIVKEY_PATH;
     var rotate_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
@@ -107,6 +113,10 @@ pub fn cmdCharterSign(
             .@"--file", .@"-f" => if (i + 1 < args.len) {
                 i += 1;
                 file_path = std.mem.span(args[i]);
+            },
+            .@"--bundle", .@"-b" => if (i + 1 < args.len) {
+                i += 1;
+                bundle_dir = std.mem.span(args[i]);
             },
             .@"--key", .@"-k" => if (i + 1 < args.len) {
                 i += 1;
@@ -122,6 +132,43 @@ pub fn cmdCharterSign(
             },
             .@"--json", .@"-j" => json_f = true,
         }
+    }
+
+    if (bundle_dir) |bdir| {
+        const parsed = bundle.signBundleDir(
+            alloc,
+            bdir,
+            key_path,
+            rotate_path,
+        ) catch |e| {
+            common.printApiError("Sign mission bundle", e);
+            return;
+        };
+        if (json_f) {
+            common.printFmt(
+                "{{\"status\":\"signed\",\"bundle\":true," ++
+                    "\"dir\":\"{s}\",\"version\":{d},\"sha256\":\"{s}\"," ++
+                    "\"files\":{d}}}\n",
+                .{
+                    bdir,
+                    parsed.version,
+                    &parsed.sha256_hex,
+                    parsed.bundle_file_count + 1,
+                },
+            );
+        } else {
+            common.printFmt(
+                "✓ Signed mission bundle '{s}' v{d} ({d} files, " ++
+                    "SHA-256: {s}).\n",
+                .{
+                    parsed.id(),
+                    parsed.version,
+                    parsed.bundle_file_count + 1,
+                    &parsed.sha256_hex,
+                },
+            );
+        }
+        return;
     }
 
     const content = common.readBinaryFile(
@@ -186,6 +233,7 @@ pub fn cmdCharterVerify(
     json_mode: bool,
 ) void {
     var file_path = default_file;
+    var bundle_dir: ?[]const u8 = null;
     var against_path: ?[]const u8 = null;
     var pub_override: ?[api.MISSION_PUBKEY_LEN]u8 = null;
     var json_f = json_mode;
@@ -197,6 +245,10 @@ pub fn cmdCharterVerify(
             .@"--file", .@"-f" => if (i + 1 < args.len) {
                 i += 1;
                 file_path = std.mem.span(args[i]);
+            },
+            .@"--bundle", .@"-b" => if (i + 1 < args.len) {
+                i += 1;
+                bundle_dir = std.mem.span(args[i]);
             },
             .@"--against" => if (i + 1 < args.len) {
                 i += 1;
@@ -211,6 +263,43 @@ pub fn cmdCharterVerify(
             },
             .@"--json", .@"-j" => json_f = true,
         }
+    }
+    if (bundle_dir) |bdir| {
+        const alloc = std.heap.page_allocator;
+        var b = bundle.readBundleDirectoryOnce(alloc, bdir) catch |e| {
+            common.printApiError("Read mission bundle", e);
+            return;
+        };
+        defer b.deinit(alloc);
+        const vp = bundle.verifyBundleInMemory(&b, pub_override) catch |e| {
+            if (json_f) {
+                common.printFmt(
+                    "{{\"signature_valid\":false,\"allowed\":false," ++
+                        "\"bundle\":true,\"reason\":\"{s}\"}}\n",
+                    .{@errorName(e)},
+                );
+            } else {
+                common.printFmt(
+                    "✗ Verify bundle: {s}\n",
+                    .{@errorName(e)},
+                );
+            }
+            return;
+        };
+        if (json_f) {
+            common.printFmt(
+                "{{\"signature_valid\":true,\"allowed\":true," ++
+                    "\"bundle\":true,\"version\":{d},\"sha256\":\"{s}\"," ++
+                    "\"files\":{d}}}\n",
+                .{ vp.version, &vp.sha256_hex, b.files.items.len + 1 },
+            );
+        } else {
+            common.printFmt(
+                "✓ Verify bundle v{d}: valid Ed25519 & SHA-256 ({d} files)\n",
+                .{ vp.version, b.files.items.len + 1 },
+            );
+        }
+        return;
     }
     const content = common.readBinaryFile(
         file_path,

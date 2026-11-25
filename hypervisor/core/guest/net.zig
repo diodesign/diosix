@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const scheduler = @import("../scheduler.zig");
+const emulation = @import("emulation");
 const guest_mod = @import("../guest.zig");
 const sbi_core = @import("../sbi.zig");
-const pcore = @import("../pcore.zig");
+const sbi = @import("interface").sbi;
 
-const ETH_HEADER_LEN: usize = 14;
+pub const ETH_HEADER_LEN: usize = 14;
 const ETH_SRC_MAC_OFFSET: usize = 6;
 const ETH_TYPE_OFFSET: usize = 12;
 const ETH_TYPE_ARP: u16 = 0x0806;
@@ -51,16 +51,6 @@ fn sanitizeUpwardChildFrame(
     return out[0..raw.len];
 }
 
-fn wakeNetVcores(target: *guest_mod.Guest) void {
-    var it = target.vcores.start;
-    while (it) |node| : (it = node.next) {
-        if (node.contents.tryWake()) {
-            scheduler.queue(node.contents);
-            pcore.wakeIdleCores();
-        }
-    }
-}
-
 pub fn deliverToChildUpstream(
     target: *guest_mod.Guest,
     frame: []const u8,
@@ -76,7 +66,7 @@ pub fn deliverToChildUpstream(
                     vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
                 }
             }
-            wakeNetVcores(target);
+            target.wakeBlockedVcores();
         }
         return;
     }
@@ -96,17 +86,38 @@ pub fn routeEthernetFrameOnPort(
     dest_cid: usize,
     port: NetPort,
 ) bool {
+    if (pkt_buf.len < ETH_HEADER_LEN or
+        pkt_buf.len > guest_mod.MAX_PACKET_LEN)
+    {
+        return false;
+    }
     if (g.isNetIsolated()) return false;
+    const is_jailed = guest_mod.containment_mod.effectiveContainmentMode(g) ==
+        .jail;
     const self_upstream = g.getNetUpstreamCid();
     const allow_up = (port == .upstream_nic) or !g.net_dev.isRxReady();
     var up_scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
+    if (is_jailed) {
+        const up_ok = allow_up and (dest_cid == 0 or
+            dest_cid == guest_mod.CID_SELF);
+        if (!up_ok or self_upstream != 0) return false;
+        const p = g.parent orelse return false;
+        if (p.isNetIsolated()) return false;
+        const up_pkt = sanitizeUpwardChildFrame(g, pkt_buf, &up_scratch) orelse
+            return false;
+        deliverToParentDownstream(p, up_pkt);
+        return true;
+    }
     if (dest_cid == 0) {
+        const cmod = guest_mod.containment_mod;
         if (port == .downstream_switch) {
             const s = g.tree_lock.lock();
             var it = g.children.start;
             while (it) |node| : (it = node.next) {
                 const ch = node.contents;
-                if (!ch.isNetIsolated() and ch.getNetUpstreamCid() == 0) {
+                if (!ch.isNetIsolated() and ch.getNetUpstreamCid() == 0 and
+                    cmod.effectiveContainmentMode(ch) != .jail)
+                {
                     deliverToChildUpstream(ch, pkt_buf);
                 }
             }
@@ -126,6 +137,7 @@ pub fn routeEthernetFrameOnPort(
             while (pit) |node| : (pit = node.next) {
                 const sib = node.contents;
                 if (sib != g and !sib.isNetIsolated() and
+                    cmod.effectiveContainmentMode(sib) != .jail and
                     (sib.local_cid == self_upstream or
                         sib.getNetUpstreamCid() == g.local_cid))
                 {
@@ -147,10 +159,12 @@ pub fn routeEthernetFrameOnPort(
         }
         return true;
     } else if (dest_cid >= guest_mod.CID_FIRST_CHILD) {
+        const cmod = guest_mod.containment_mod;
         if (port == .downstream_switch) {
             if (g.getGuestByCid(dest_cid)) |target| {
                 const ok = !target.isNetIsolated() and
-                    target.getNetUpstreamCid() == 0;
+                    target.getNetUpstreamCid() == 0 and
+                    cmod.effectiveContainmentMode(target) != .jail;
                 if (!ok) return false;
                 deliverToChildUpstream(target, pkt_buf);
                 return true;
@@ -159,6 +173,7 @@ pub fn routeEthernetFrameOnPort(
         if (allow_up) if (g.parent) |p| {
             if (p.getGuestByCid(dest_cid)) |target| {
                 const allowed = target != g and !target.isNetIsolated() and
+                    cmod.effectiveContainmentMode(target) != .jail and
                     (dest_cid == self_upstream or
                         target.getNetUpstreamCid() == g.local_cid);
                 if (!allowed) return false;
@@ -185,7 +200,9 @@ pub fn routeEthernetFrame(
 
 pub fn onVirtioNetTx(ctx: *anyopaque, frame: []const u8) void {
     const g: *guest_mod.Guest = @ptrCast(@alignCast(ctx));
-    if (frame.len == 0 or frame.len > guest_mod.MAX_PACKET_LEN) return;
+    if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
+        return;
+    }
     var scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
     @memcpy(scratch[0..frame.len], frame);
     var dst_cid: usize = 0;
@@ -203,11 +220,45 @@ pub fn onVirtioNetTx(ctx: *anyopaque, frame: []const u8) void {
     );
 }
 
+/// Validates and delivers VirtIO-vsock packets on direct parent-child edges.
+pub fn routeVsockPacket(
+    src_dev: *emulation.VirtioVsock,
+    hdr: *const emulation.VirtioVsockHdr,
+    payload: []const u8,
+) bool {
+    const mem = src_dev.mem orelse return false;
+    const g: *guest_mod.Guest = @ptrCast(@alignCast(mem.ctx));
+    if (g.isNetIsolated()) return false;
+    const cmod = guest_mod.containment_mod;
+    const jailed = cmod.effectiveContainmentMode(g) == .jail;
+    const self_upstream = g.getNetUpstreamCid();
+    const dst: usize = std.math.cast(usize, hdr.dst_cid) orelse return false;
+    var target: ?*guest_mod.Guest = null;
+    var auth_src_cid: u64 = g.local_cid;
+    if (dst == sbi.CID_PARENT or (dst == sbi.CID_SELF and g.hasParent())) {
+        if (self_upstream != 0) return false;
+        target = g.parent;
+    } else if (!jailed and dst >= sbi.CID_FIRST_CHILD) {
+        if (g.getGuestByCid(dst)) |child| {
+            if (child.getNetUpstreamCid() != 0) return false;
+            target = child;
+            auth_src_cid = sbi.CID_PARENT;
+        }
+    }
+    const tgt = target orelse return false;
+    if (tgt.isNetIsolated()) return false;
+    var authentic_hdr = hdr.*;
+    authentic_hdr.src_cid = auth_src_cid;
+    authentic_hdr.len = @truncate(payload.len);
+    return tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
+}
+
 test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const physmem = @import("../physmem.zig");
     const quota_mod = @import("quota.zig");
+    const scheduler = @import("../scheduler.zig");
     scheduler.init();
     scheduler.initCpu();
     quota_mod.resetGuestManagerForTest();
@@ -245,9 +296,37 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     try testing.expectEqual(@as(u8, @truncate(child.local_cid)), rx[11]);
     try testing.expectEqualSlices(u8, rx[6..12], rx[22..28]);
 
-    // 802.1Q VLAN frame is rejected.
+    // 802.1Q VLAN and sub-Ethernet runt frames are rejected.
     var vlan: [32]u8 = @splat(0);
     vlan[12] = 0x81;
     vlan[13] = 0x00;
     try testing.expect(!routeEthernetFrame(child, &vlan, 0));
+    var runt: [13]u8 = @splat(0);
+    try testing.expect(!routeEthernetFrame(parent, &runt, child.local_cid));
+    onVirtioNetTx(parent, &runt);
+    try testing.expectEqual(@as(usize, 0), child.net_rx.getCount());
+
+    var hdr = emulation.VirtioVsockHdr{
+        .src_cid = 999,
+        .dst_cid = child.local_cid,
+        .src_port = 100,
+        .dst_port = 200,
+        .len = 2,
+        .type = 1,
+        .op = 5,
+        .flags = 0,
+        .buf_alloc = 4096,
+        .fwd_cnt = 0,
+    };
+    const peer = try parent.createChild(false, .riscv64, 1);
+    defer peer.deinit();
+    child.setNetUpstreamCid(peer.local_cid);
+    hdr.dst_cid = peer.local_cid;
+    try testing.expect(!routeVsockPacket(&child.vsock, &hdr, "no"));
+
+    child.setNetUpstreamCid(0);
+    hdr.dst_cid = sbi.CID_PARENT;
+    _ = routeVsockPacket(&child.vsock, &hdr, "up");
+    hdr.dst_cid = child.local_cid;
+    _ = routeVsockPacket(&parent.vsock, &hdr, "dn");
 }

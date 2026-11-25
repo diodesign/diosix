@@ -1,0 +1,329 @@
+// Bidirectional Containment Holds, Quarantine Fencing & Release CLI.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const api = @import("../api.zig");
+const common = @import("../common.zig");
+const manifest = @import("../manifest.zig");
+const pkg = @import("../pkg.zig");
+const sysconfig = @import("../sysconfig.zig");
+const quota = @import("admin/quota.zig");
+pub const store = @import("fence/store.zig");
+
+pub const AGENT_WIPE_TS_PREFIX = "# diosix-agent-wipe-ts:";
+pub const LAST_WIPE_TS_PATH = sysconfig.AGENT_STATE_DIR ++ "/last-wipe-ts.txt";
+
+pub const HoldRecord = store.HoldRecord;
+pub const modeName = store.modeName;
+pub const parseModeStr = store.parseModeStr;
+pub const queryHoldAtPath = store.queryHoldAtPath;
+pub const recordHoldAtPath = store.recordHoldAtPath;
+pub const releaseHoldAtPath = store.releaseHoldAtPath;
+pub const wipeStatePaths = store.wipeStatePaths;
+pub const resolveCallerModeWithState = store.resolveCallerModeWithState;
+pub const checkCallerPermittedWithState = store.checkCallerPermittedWithState;
+pub const resolveSelfModeWithState = store.resolveSelfModeWithState;
+
+const HoldOption = enum {
+    @"--mode",
+    @"--json",
+    @"-j",
+};
+
+const ReleaseOption = enum {
+    @"--ack-seq",
+    @"--wipe-agent-state",
+    @"--json",
+    @"-j",
+};
+
+/// Evaluates gateway admission/settle permission for `caller_cid` using both
+/// M-mode effective containment state and the local quarantine hold ledger.
+pub fn checkCallerPermitted(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    caller_cid: usize,
+) bool {
+    const k_mode: ?api.ContainmentMode =
+        if (caller_cid >= common.CID_FIRST_CHILD)
+            if (client.queryContainment(caller_cid)) |info|
+                info.effectiveMode()
+            else |_|
+                null
+        else if (client.queryContainment(common.CID_SELF)) |info|
+            info.effectiveMode()
+        else |_|
+            null;
+    const mode = resolveCallerModeWithState(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        caller_cid,
+        k_mode,
+    );
+    if (mode == .jail) return false;
+    if (mode == .restricted) {
+        if (caller_cid >= common.CID_FIRST_CHILD) return false;
+        const self_trusted = if (client.getInfo(common.CID_SELF)) |si|
+            si.is_trusted != 0
+        else |_|
+            false;
+        if (!self_trusted) return false;
+    }
+    return true;
+}
+
+/// Resolves this VM's effective containment mode from M-mode and hold ledger.
+pub fn resolveSelfMode(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+) api.ContainmentMode {
+    const k_mode: ?api.ContainmentMode = if (client.queryContainment(
+        common.CID_SELF,
+    )) |info|
+        info.effectiveMode()
+    else |_|
+        null;
+    return resolveSelfModeWithState(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        k_mode,
+    );
+}
+
+pub fn cmdHold(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    var target_opt: ?[]const u8 = null;
+    var mode: api.ContainmentMode = .jail;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.mem.startsWith(u8, s, "-")) {
+            const opt = std.meta.stringToEnum(HoldOption, s) orelse continue;
+            switch (opt) {
+                .@"--mode" => {
+                    const v = quota.takeArg(args, &i) orelse
+                        return quota.failExit();
+                    mode = parseModeStr(v) orelse {
+                        common.printFmt(
+                            "Error: Invalid containment mode '{s}'.\n",
+                            .{v},
+                        );
+                        return quota.failExit();
+                    };
+                },
+                .@"--json", .@"-j" => {},
+            }
+        } else if (target_opt == null) {
+            target_opt = s;
+        }
+    }
+
+    const ts = target_opt orelse {
+        common.printStr(
+            "Usage: dsx agent hold <vm|cid> [--mode restricted|jail] " ++
+                "[--json]\n",
+        );
+        return quota.failExit();
+    };
+    if (mode == .normal) {
+        common.printStr("Error: Use `dsx agent release` to clear holds.\n");
+        return quota.failExit();
+    }
+    const target_cid = pkg.resolveChildTargetCid(ts) orelse {
+        common.printFmt("Error: Unknown child VM '{s}'.\n", .{ts});
+        return quota.failExit();
+    };
+
+    const k_res = client.setContainmentMode(target_cid, mode) catch |e| {
+        common.printApiError("Set containment hold", e);
+        return quota.failExit();
+    };
+    const rec = recordHoldAtPath(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        target_cid,
+        mode,
+    ) catch |e| {
+        common.printApiError("Persist quarantine fence record", e);
+        return quota.failExit();
+    };
+
+    if (json_f) {
+        common.printFmt(
+            "{{\"cid\":{d},\"mode\":\"{s}\",\"effective_mode\":\"{s}\"," ++
+                "\"fence_seq\":{d},\"containment_epoch\":{d}}}\n",
+            .{
+                rec.cid,
+                modeName(rec.mode),
+                modeName(k_res.effectiveMode()),
+                rec.fence_seq,
+                k_res.containment_epoch,
+            },
+        );
+        return;
+    }
+    common.printFmt(
+        "✓ Containment hold on CID {d}: mode={s} effective={s} " ++
+            "fence_seq={d}.\n",
+        .{
+            rec.cid,
+            modeName(rec.mode),
+            modeName(k_res.effectiveMode()),
+            rec.fence_seq,
+        },
+    );
+}
+
+pub fn cmdRelease(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    var target_opt: ?[]const u8 = null;
+    var ack_seq_opt: ?u64 = null;
+    var wipe_state = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.mem.startsWith(u8, s, "-")) {
+            const opt = std.meta.stringToEnum(ReleaseOption, s) orelse
+                continue;
+            switch (opt) {
+                .@"--ack-seq" => {
+                    const v = quota.takeArg(args, &i) orelse
+                        return quota.failExit();
+                    ack_seq_opt = std.fmt.parseInt(u64, v, 10) catch {
+                        common.printStr("Error: Invalid --ack-seq integer.\n");
+                        return quota.failExit();
+                    };
+                },
+                .@"--wipe-agent-state" => wipe_state = true,
+                .@"--json", .@"-j" => {},
+            }
+        } else if (target_opt == null) {
+            target_opt = s;
+        }
+    }
+
+    const ts = target_opt orelse {
+        common.printStr(
+            "Usage: dsx agent release <vm|cid> [--ack-seq N] " ++
+                "[--wipe-agent-state] [--json]\n",
+        );
+        return quota.failExit();
+    };
+    const target_cid = pkg.resolveChildTargetCid(ts) orelse {
+        common.printFmt("Error: Unknown child VM '{s}'.\n", .{ts});
+        return quota.failExit();
+    };
+
+    const existing = queryHoldAtPath(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        target_cid,
+    );
+    if (existing) |rec| {
+        if (rec.fence_seq > 0) {
+            const ack = ack_seq_opt orelse {
+                common.printFmt(
+                    "Error: Release requires --ack-seq {d} for CID {d}.\n",
+                    .{ rec.fence_seq, target_cid },
+                );
+                return quota.failExit();
+            };
+            if (ack != rec.fence_seq) {
+                common.printFmt(
+                    "Error: --ack-seq {d} does not match fence_seq {d}.\n",
+                    .{ ack, rec.fence_seq },
+                );
+                return quota.failExit();
+            }
+        }
+    }
+
+    if (wipe_state) {
+        if (target_cid == common.CID_SELF) {
+            wipeStatePaths(&.{
+                sysconfig.AGENT_VOTED_PATH,
+                sysconfig.AGENT_DONE_TASKS_PATH,
+                sysconfig.AGENT_ALERT_SEQ_PATH,
+            });
+        } else {
+            const ts_str = allocator.print(
+                "{d}",
+                .{common.nowUnixSec()},
+            ) catch return quota.failExit();
+            defer allocator.free(ts_str);
+            manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
+                .{ .prefix = AGENT_WIPE_TS_PREFIX, .value = ts_str },
+            }) catch |e| {
+                if (e == error.PermissionDenied) {
+                    common.printStr(
+                        "Warning: Target manifest locked; child wipe " ++
+                            "directive not stamped.\n",
+                    );
+                } else {
+                    common.printApiError("Stamp child agent wipe directive", e);
+                    return quota.failExit();
+                }
+            };
+        }
+    }
+
+    const k_res = client.setContainmentMode(target_cid, .normal) catch |e| {
+        common.printApiError("Release child containment hold", e);
+        return quota.failExit();
+    };
+    const prev = releaseHoldAtPath(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        target_cid,
+        ack_seq_opt,
+    ) catch |e| {
+        common.printApiError("Clear quarantine fence record", e);
+        return quota.failExit();
+    };
+
+    if (json_f) {
+        common.printFmt(
+            "{{\"cid\":{d},\"mode\":\"normal\",\"effective_mode\":\"{s}\"," ++
+                "\"acked_seq\":{d},\"wiped_state\":{}," ++
+                "\"containment_epoch\":{d}}}\n",
+            .{
+                target_cid,
+                modeName(k_res.effectiveMode()),
+                prev.fence_seq,
+                wipe_state,
+                k_res.containment_epoch,
+            },
+        );
+        return;
+    }
+    common.printFmt(
+        "✓ Released hold on CID {d} (acked fence_seq={d}, effective={s}).\n",
+        .{ target_cid, prev.fence_seq, modeName(k_res.effectiveMode()) },
+    );
+}
+
+test "agent/fence: CLI declaration and mode string helpers" {
+    _ = store;
+    std.testing.refAllDecls(@This());
+    try std.testing.expectEqualStrings("jail", modeName(.jail));
+    try std.testing.expectEqual(
+        api.ContainmentMode.restricted,
+        parseModeStr("restricted").?,
+    );
+    try std.testing.expect(parseModeStr("bogus") == null);
+}

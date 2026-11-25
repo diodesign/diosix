@@ -139,97 +139,6 @@ pub fn emitAmo(
     );
 }
 
-pub fn emitFastLoad(
-    tb: *TranslationBlock,
-    off: *usize,
-    op: u3,
-    rd: u5,
-    rs1: u5,
-    imm: i12,
-    delta: i64,
-) void {
-    const is_fp = (op == MemOp.FLW or op == MemOp.FLD);
-    if (!is_fp and rd == 0) return;
-
-    const total_offset = @as(i64, @intCast(imm)) + delta;
-    const needs_t1 = (rs1 == T0 or rs1 == S11 or
-        (!is_fp and (rd == T0 or rd == S11)));
-
-    emit(tb, off, rv64.sd(S11, T0, OFF_T0));
-    if (needs_t1) emit(tb, off, rv64.sd(S11, T1, OFF_T1));
-
-    const sp = rv64.splitImm32(@bitCast(@as(i32, @truncate(total_offset))));
-    emit(tb, off, rv64.lui(T0, sp.upper));
-    emit(tb, off, rv64.addiw(T0, T0, sp.lower));
-
-    if (rs1 == T0) {
-        emit(tb, off, rv64.ld(T1, S11, OFF_T0));
-        emit(tb, off, rv64.add(T0, T0, T1));
-    } else if (rs1 == S11) {
-        emit(tb, off, rv64.ld(T1, S11, OFF_S11));
-        emit(tb, off, rv64.add(T0, T0, T1));
-    } else if (rs1 != 0) {
-        emit(tb, off, rv64.add(T0, T0, rs1));
-    }
-
-    emit(tb, off, rv64.slli(T0, T0, WORD_BITS));
-    emit(tb, off, rv64.srli(T0, T0, WORD_BITS));
-
-    emit_tlb.emitLoadFromT0(tb, off, op, rd, T1);
-    if (!is_fp) {
-        if (rd == T0) {
-            emit(tb, off, rv64.addi(T0, T1, 0));
-            emit(tb, off, rv64.sd(S11, T0, OFF_T0));
-        } else if (rd == S11) {
-            emit(tb, off, rv64.sd(S11, T1, OFF_S11));
-        }
-    }
-
-    if (needs_t1 and (is_fp or rd != T1)) {
-        emit(tb, off, rv64.ld(T1, S11, OFF_T1));
-    }
-    if (is_fp or rd != T0) emit(tb, off, rv64.ld(T0, S11, OFF_T0));
-}
-
-pub fn emitFastStore(
-    tb: *TranslationBlock,
-    off: *usize,
-    op: u3,
-    rs1: u5,
-    rs2: u5,
-    imm: i12,
-    delta: i64,
-) void {
-    const total_offset = @as(i64, @intCast(imm)) + delta;
-    const needs_t1 = (rs1 == T0 or rs1 == S11 or
-        (op != MemOp.FSW and op != MemOp.FSD and (rs2 == T0 or rs2 == S11)));
-
-    emit(tb, off, rv64.sd(S11, T0, OFF_T0));
-    if (needs_t1) emit(tb, off, rv64.sd(S11, T1, OFF_T1));
-
-    const sp = rv64.splitImm32(@bitCast(@as(i32, @truncate(total_offset))));
-    emit(tb, off, rv64.lui(T0, sp.upper));
-    emit(tb, off, rv64.addiw(T0, T0, sp.lower));
-
-    if (rs1 == T0) {
-        emit(tb, off, rv64.ld(T1, S11, OFF_T0));
-        emit(tb, off, rv64.add(T0, T0, T1));
-    } else if (rs1 == S11) {
-        emit(tb, off, rv64.ld(T1, S11, OFF_S11));
-        emit(tb, off, rv64.add(T0, T0, T1));
-    } else if (rs1 != 0) {
-        emit(tb, off, rv64.add(T0, T0, rs1));
-    }
-
-    emit(tb, off, rv64.slli(T0, T0, WORD_BITS));
-    emit(tb, off, rv64.srli(T0, T0, WORD_BITS));
-
-    emit_tlb.emitStoreToT0(tb, off, op, rs2, false);
-
-    if (needs_t1) emit(tb, off, rv64.ld(T1, S11, OFF_T1));
-    emit(tb, off, rv64.ld(T0, S11, OFF_T0));
-}
-
 fn emitFastRangeCheckAndHpa(
     tb: *TranslationBlock,
     off: *usize,
@@ -420,19 +329,19 @@ pub fn emitFastStoreWithFallback(
     );
 }
 
-test "emitFastLoad and emitFastStore emit valid sequences" {
+test "emitSoftTlbLoadWithFallback emits valid sequence" {
     _ = emit_tlb;
     const cache_inst = try std.testing.allocator.create(cache_mod.Cache);
     defer std.testing.allocator.destroy(cache_inst);
-    var raw_pool: [512]u8 align(4096) = undefined;
+    var raw_pool: [4096]u8 align(4096) = undefined;
     cache_inst.initOnPtr(&raw_pool);
-    const tb = try cache_inst.allocateBlock(0x8000_0000, 0, false, 256);
+    const tb = try cache_inst.allocateBlock(0x8000_0000, 0, false, 1024);
     var off: usize = 0;
 
-    emitFastLoad(tb, &off, MemOp.LW, 10, 2, 8, 0);
+    emitSoftTlbLoad(0, tb, &off, 0x8000_0000, MemOp.LW, 10, 2, 8);
     const after_load = off;
     try std.testing.expect(after_load > 0);
-    emitFastStore(tb, &off, MemOp.SW, 2, 10, 8, 0);
+    emitSoftTlbStore(0, tb, &off, 0x8000_0004, MemOp.SW, 2, 10, 8);
     try std.testing.expect(off > after_load);
     std.testing.refAllDecls(@This());
 }

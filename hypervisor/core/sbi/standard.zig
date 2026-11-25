@@ -6,7 +6,6 @@
 const std = @import("std");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("../vcore.zig");
-const debug = @import("../debug.zig");
 const scheduler = @import("../scheduler.zig");
 const pcore = @import("../pcore.zig");
 const glue = @import("../emulation.zig");
@@ -376,9 +375,6 @@ pub fn handleDebugConsole(
                     return;
                 };
                 _ = g.console_tx.pushSlice(buf[0..chunk]);
-                if (!g.hasParent()) {
-                    debug.write(buf[0..chunk]);
-                }
                 written += chunk;
             }
             sbi_core.setResult(vc, context, sbi_core.SBI_SUCCESS, written);
@@ -396,13 +392,7 @@ pub fn handleDebugConsole(
             };
             var read: usize = 0;
             while (read < num_bytes) : (read += 1) {
-                const next_byte: ?u8 = g.console_rx.popByte() orelse
-                    if (!g.hasParent()) blk: {
-                        const c = debug.getchar();
-                        if (c < 0) break :blk null;
-                        break :blk @truncate(@as(u16, @bitCast(c)));
-                    } else null;
-                const b = next_byte orelse break;
+                const b = g.console_rx.popByte() orelse break;
                 const char_byte: [1]u8 = .{b};
                 g.space.copyToGuest(gpa + read, &char_byte) catch {
                     sbi_core.setResult(
@@ -419,7 +409,6 @@ pub fn handleDebugConsole(
         interface.DBCN.CONSOLE_WRITE_BYTE => {
             const b: u8 = @truncate(a0);
             g.console_tx.pushByte(b);
-            if (!g.hasParent()) debug.putchar(b);
             sbi_core.setResult(vc, context, sbi_core.SBI_SUCCESS, 0);
         },
         else => sbi_core.setResult(

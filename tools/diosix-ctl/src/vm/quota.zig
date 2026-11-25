@@ -66,7 +66,12 @@ pub fn cmdQuota(
                         }
                         break :blk parsed;
                     };
-                    ram_pages = (mb * KB_PER_MB) / PAGE_SIZE_KB;
+                    const ram_kb = std.math.mul(usize, mb, KB_PER_MB) catch {
+                        return printStr(
+                            "Error: Requested '--ram' size overflows.\n",
+                        );
+                    };
+                    ram_pages = ram_kb / PAGE_SIZE_KB;
                     has_update = true;
                 },
                 .@"--pcpu", .@"--pcpu-quota" => {

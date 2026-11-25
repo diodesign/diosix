@@ -116,6 +116,7 @@ for the optional `gui` branch and return `SBI_ERR_NOT_SUPPORTED` on mainline.
 | `VOTE_MISSION` | `32` | Cast conserved RAM quota-stake vote (`MissionVoteArgs`) |
 | `MAP_CHILD_MMIO` | `33` | Map scoped host physical MMIO or query contiguous identity RAM |
 | `DELEGATE_CHILD_IRQ` | `34` | Delegate or release a physical PLIC IRQ to a child VM |
+| `CONTAINMENT` | `35` | Query or update bidirectional subtree containment mode |
 
 ---
 
@@ -176,10 +177,11 @@ code.
 #### `GET_INFO` (`FID 5`)
 Queries runtime state, quotas, and child counts for the calling VM or a direct
 child VM.
-* `a0`: Target CID (`1` for self, `2..N` for a direct child; `0` returns
-  `SBI_ERR_DENIED`).
-* `a1`: GPA pointer to `struct guest_info` (`GuestInfo`).
-* `a2`: Destination buffer size in bytes.
+* `a0`: Target CID (`1` for self, `2..4097` for a direct child; `0` returns
+  `SBI_ERR_DENIED`). Values `>= 4098` select the two-argument self-query form
+  (`a0` = GPA of `struct guest_info`, `a1` = buffer size in bytes).
+* `a1`: GPA pointer to `struct guest_info` (`GuestInfo`) when `a0 < 4098`.
+* `a2`: Destination buffer size in bytes when `a0 < 4098`.
 
 Returns `SBI_SUCCESS` on success, `SBI_ERR_DENIED` if `a0` is `0`,
 `SBI_ERR_INVALID_PARAM` if the CID is invalid or buffer too small, or
@@ -268,10 +270,11 @@ M-mode virtual switch:
 
 #### `WHISPER_SEND` (`FID 21`) and `WHISPER_RECV` (`FID 22`)
 Send and receive steward whisper consensus messages (1 to 1,536 bytes) through
-M-mode ring buffers:
+M-mode ring buffers connecting parents with direct child stewards:
 * `WHISPER_SEND`: `a0` holds the message GPA, `a1` the byte length, and `a2`
-  the destination CID (`0` broadcast to sibling stewards, `1` root VM, `>= 2`
-  specific steward). Returns sent byte count in `a1`.
+  the destination CID (`0` sends upward to `CID_PARENT`, `>= 2` sends downward
+  to a direct child steward; `1` or lateral sibling CIDs fail with
+  `SBI_ERR_DENIED`). Returns sent byte count in `a1`.
 * `WHISPER_RECV`: `a0` holds the buffer GPA and `a1` the maximum length.
   Returns received byte count in `a1` (`0` when empty).
 
@@ -303,7 +306,7 @@ M-mode ring buffers:
 * `SEAL_MISSION`: Reads, verifies, seals, or amends a Principal-signed
   `MissionArgs` descriptor (`176` bytes at GPA `a0`). When `a1` is `1` (seal or
   amend), M-mode verifies the Edwards-curve digital signature algorithm
-  (Ed25519) signature over the canonical 92-byte mission header, enforces
+  (Ed25519) signature over the canonical 96-byte mission preimage, enforces
   monotonic anti-rollback version numbers, rejects anti-ransomware threshold
   violations (zero-replica step-downs or unratified volume encryption/wipe
   flags), and—when amending an existing sealed Mission—requires both a valid
@@ -351,6 +354,21 @@ requests (IRQs) when a child VM exits or is terminated.
     to its virtual PLIC. Returns the assigned virtual IRQ in `a1`.
   * With `IRQ_PASS_RELEASE` (`1 << 0`), disables M-mode routing and releases the
     delegation entry.
+
+#### Subtree containment
+`CONTAINMENT` (`FID 35`) enforces bidirectional subtree containment:
+* `a0`: Points to a 32-byte `ContainmentArgs` (`struct containment_args`)
+  buffer.
+* `a1`: Selects `ContainmentOp` (`0 = query`, `1 = set_mode`).
+* Containment modes (`normal = 0`, `restricted = 1`, `jail = 2`) propagate down
+  subtrees by ancestor maximum (`effective_mode`). Under `restricted` or `jail`,
+  M-mode blocks child creation (`RUN`), child startup/mapping/passthrough
+  (`START`, `MAP_CHILD_MEM`, `MAP_CHILD_MMIO`, `DELEGATE_CHILD_IRQ`), and
+  governance operations (`SEAL_MISSION`); under `jail`, M-mode also drops all L2
+  and virtual socket traffic, blocks `VOTE_MISSION`, and excludes the VM from
+  standby root failover. Calling on `CID 1` permits monotonic self-escalation,
+  and modifying a sealed steward VM (`>= 2`) requires steward quorum
+  ratification (`RATIFY_CHARTER`).
 
 ---
 
@@ -498,7 +516,7 @@ struct charter_args {
 struct mission_args {
     uint8_t  charter_hash[32];     /* SHA-256 digest of canonical mission */
     uint8_t  principal_pubkey[32]; /* Ed25519 public key of principal */
-    uint8_t  signature[64];        /* Ed25519 signature over 92-byte header */
+    uint8_t  signature[64];        /* Ed25519 signature over 96-byte preimage */
     uint32_t version;              /* Monotonic anti-rollback sequence */
     uint32_t min_total_replicas;   /* Constitutional minimum total replicas */
     uint32_t flags;                /* Bitmask: enc, wipe, zero, unratified */
@@ -600,6 +618,16 @@ struct delegate_child_irq_args {
     uint32_t virt_irq; /* Virtual PLIC IRQ (16..127, 0 = match phys) */
     uint64_t flags;    /* IrqPassFlags (bit 0 = RELEASE) */
 };
+
+struct containment_args {
+    uint64_t target_cid;           /* 1 for self, >= 2 for direct child */
+    uint8_t  mode;                 /* Own ContainmentMode (0..2) */
+    uint8_t  effective_mode;       /* Output: ancestor-max mode (0..2) */
+    uint8_t  _pad0[2];
+    uint32_t flags;                /* Bit 0: SUBTREE_INHERITED */
+    uint64_t containment_epoch;    /* Output: monotonic global epoch */
+    uint64_t root_heartbeat_ticks; /* Output: monotonic root M-mode ticks */
+};
 ```
 
 ---
@@ -642,6 +670,8 @@ hypercalls:
 | `IOCTL_VOTE_MISSION` | `0x1020` | Casts caller VM's conserved RAM quota-stake vote (`VOTE_MISSION`) |
 | `IOCTL_MAP_CHILD_MMIO` | `0x1021` | Maps scoped host MMIO or queries child identity RAM (`MAP_CHILD_MMIO`) |
 | `IOCTL_DELEGATE_CHILD_IRQ` | `0x1022` | Delegates or releases a physical PLIC IRQ to a child (`DELEGATE_CHILD_IRQ`) |
+| `IOCTL_GET_CONTAINMENT` | `0x1023` | Queries `ContainmentArgs` state and root heartbeat (`CONTAINMENT` op `0`) |
+| `IOCTL_SET_CONTAINMENT` | `0x1024` | Updates containment mode (`normal`, `restricted`, `jail`) (`CONTAINMENT` op `1`) |
 
 Legacy desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved
 and return `-EOPNOTSUPP` on mainline Linux guest kernels.
@@ -662,7 +692,7 @@ Key C API functions:
 | Context lifecycle | `diosix_open()`, `diosix_open_path()`, `diosix_open_status()`, `diosix_close()`, `diosix_fd()`, `diosix_strerror()` |
 | Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()` |
 | Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()` |
-| Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()` |
+| Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
 
 See [`vm_info.c`](../tools/libdiosix/examples/vm_info.c) for a complete
 example:

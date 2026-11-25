@@ -6,36 +6,35 @@
 const std = @import("std");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
+const manifest = @import("../manifest.zig");
 const net = @import("../net.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 const CID_FIRST_CHILD = common.CID_FIRST_CHILD;
-const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const NetMode = net.NetMode;
 
-const MAX_IPTABLES_FLUSH_TRIES: usize = 4;
+const MAX_IPTABLES_FLUSH_TRIES: usize = 64;
 
 pub fn applyHostFirewall(
     cid: usize,
     ip_str: []const u8,
     mode: NetMode,
     upstream_cid: usize,
-) void {
+) !void {
     if (@import("builtin").is_test) return;
+    if (ip_str.len > 0 and ssh.parseIpv4(ip_str) == null) {
+        return error.InvalidIpAddress;
+    }
     const allocator = std.heap.page_allocator;
     const sys_cfg = common.loadRuntimeSystemConfig();
     const prefix = sys_cfg.subnetPrefix();
     const z_ip = if (ip_str.len > 0)
-        allocator.printSentinel("{s}", .{ip_str}, 0) catch return
+        try allocator.printSentinel("{s}", .{ip_str}, 0)
     else
-        allocator.printSentinel("{s}{d}", .{ prefix, cid }, 0) catch return;
+        try allocator.printSentinel("{s}{d}", .{ prefix, cid }, 0);
     defer allocator.free(z_ip);
-    const z_subnet = allocator.printSentinel(
-        "{s}0/24",
-        .{prefix},
-        0,
-    ) catch return;
+    const z_subnet = try allocator.printSentinel("{s}0/24", .{prefix}, 0);
     defer allocator.free(z_subnet);
 
     const ipt_bin = sysconfig.resolveFirstBin(&.{
@@ -58,7 +57,9 @@ pub fn applyHostFirewall(
             ipt_bin.ptr, "-I", "FORWARD",    "1",  "-s",     z_ip.ptr,
             "!",         "-d", z_subnet.ptr, "-j", "ACCEPT", null,
         };
-        _ = common.runSubprocess(&ins_argv);
+        if (common.runSubprocess(&ins_argv) != 0) {
+            return error.FirewallRuleFailed;
+        }
     }
     const ip_bin = sysconfig.resolveFirstBin(&.{
         sysconfig.IP_BIN,
@@ -70,20 +71,22 @@ pub fn applyHostFirewall(
     };
     _ = common.runSubprocess(&rt_del);
     if (mode != .none and upstream_cid >= CID_FIRST_CHILD) {
-        const z_gw = allocator.printSentinel(
+        const z_gw = try allocator.printSentinel(
             "{s}{d}",
             .{ prefix, upstream_cid },
             0,
-        ) catch return;
+        );
         defer allocator.free(z_gw);
         const rt_add = [_:null]?[*:0]const u8{
             ip_bin.ptr, "route", "replace", z_ip.ptr, "via",
             z_gw.ptr,   "dev",   "diosix0", null,
         };
-        _ = common.runSubprocess(&rt_add);
+        if (common.runSubprocess(&rt_add) != 0) {
+            return error.RouteRuleFailed;
+        }
     }
     if (cid >= CID_FIRST_CHILD and cid <= 65535) {
-        if (mode == .none) {
+        if (mode == .none or upstream_cid >= CID_FIRST_CHILD) {
             const neigh_del = [_:null]?[*:0]const u8{
                 ip_bin.ptr, "neigh", "del", z_ip.ptr, "dev", "diosix0", null,
             };
@@ -91,11 +94,11 @@ pub fn applyHostFirewall(
         } else {
             const hi: u8 = @intCast((cid >> 8) & 0xff);
             const lo: u8 = @intCast(cid & 0xff);
-            const z_mac = allocator.printSentinel(
+            const z_mac = try allocator.printSentinel(
                 "02:00:00:00:{x:0>2}:{x:0>2}",
                 .{ hi, lo },
                 0,
-            ) catch return;
+            );
             defer allocator.free(z_mac);
             const neigh_rep = [_:null]?[*:0]const u8{
                 ip_bin.ptr, "neigh", "replace", z_ip.ptr, "lladdr",
@@ -114,47 +117,31 @@ pub fn updateManifestNetHeaders(
     ip_str: []const u8,
     mode: NetMode,
     upstream_cid: usize,
-) void {
+) !void {
+    if (ip_str.len > 0 and ssh.parseIpv4(ip_str) == null) {
+        return error.InvalidIpAddress;
+    }
     const sys_cfg = common.loadRuntimeSystemConfig();
     const prefix = sys_cfg.subnetPrefix();
-    const raw_buf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch return;
-    defer allocator.free(raw_buf);
-    const len = client.getManifest(cid, raw_buf) catch 0;
-    const existing = raw_buf[0..len];
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
     const gw_cid: usize =
         if (upstream_cid >= CID_FIRST_CHILD) upstream_cid else 1;
     const fallback_ip = if (ip_str.len == 0)
-        allocator.print("{s}{d}", .{ prefix, cid }) catch return
+        try allocator.print("{s}{d}", .{ prefix, cid })
     else
         null;
     defer if (fallback_ip) |fip| allocator.free(fip);
     const eff_ip = if (ip_str.len > 0) ip_str else fallback_ip.?;
-    const hdr = allocator.print(
-        "# diosix-net-mode: {s}\n" ++
-            "# diosix-net-ip: {s}\n" ++
-            "# diosix-net-gateway: {s}{d}\n" ++
-            "# diosix-net-upstream-cid: {d}\n",
-        .{ mode.asStr(), eff_ip, prefix, gw_cid, upstream_cid },
-    ) catch return;
-    defer allocator.free(hdr);
-    out.appendSlice(allocator, hdr) catch return;
-    var lines = std.mem.splitScalar(u8, existing, '\n');
-    while (lines.next()) |line| {
-        const trimmed = common.trimWhitespace(line);
-        if (std.mem.startsWith(u8, trimmed, "# diosix-net-mode:") or
-            std.mem.startsWith(u8, trimmed, "# diosix-net-ip:") or
-            std.mem.startsWith(u8, trimmed, "# diosix-net-gateway:") or
-            std.mem.startsWith(u8, trimmed, "# diosix-net-upstream-cid:"))
-        {
-            continue;
-        }
-        if (line.len == 0 and out.items.len == hdr.len) continue;
-        out.appendSlice(allocator, line) catch return;
-        out.append(allocator, '\n') catch return;
-    }
-    _ = client.setManifest(cid, out.items) catch {};
+    const gw_str = try allocator.print("{s}{d}", .{ prefix, gw_cid });
+    defer allocator.free(gw_str);
+    const up_str = try allocator.print("{d}", .{upstream_cid});
+    defer allocator.free(up_str);
+
+    try manifest.upsertManifestHeaders(allocator, client, cid, &.{
+        .{ .prefix = "# diosix-net-mode:", .value = mode.asStr() },
+        .{ .prefix = "# diosix-net-ip:", .value = eff_ip },
+        .{ .prefix = "# diosix-net-gateway:", .value = gw_str },
+        .{ .prefix = "# diosix-net-upstream-cid:", .value = up_str },
+    });
 }
 
 pub fn updateLiveGuestRoute(
@@ -163,6 +150,9 @@ pub fn updateLiveGuestRoute(
     upstream_cid: usize,
 ) void {
     if (@import("builtin").is_test or ip_str.len == 0) return;
+    if (upstream_cid >= CID_FIRST_CHILD and !ssh.hasKnownHostEntry(ip_str)) {
+        return;
+    }
     const sys_cfg = common.loadRuntimeSystemConfig();
     const prefix = sys_cfg.subnetPrefix();
     const cmd_str = if (upstream_cid >= CID_FIRST_CHILD)
@@ -199,10 +189,11 @@ pub fn applyVmNetConfig(
     ip_str: []const u8,
     mode: NetMode,
     upstream_cid: usize,
-) void {
+) !void {
     const flags: u64 = if (mode == .none) api.NetPolicyFlags.ISOLATED else 0;
-    _ = client.setNetPolicy(cid, flags, upstream_cid) catch {};
-    updateManifestNetHeaders(
+    try client.setNetPolicy(cid, flags, upstream_cid);
+    try applyHostFirewall(cid, ip_str, mode, upstream_cid);
+    try updateManifestNetHeaders(
         allocator,
         client,
         cid,
@@ -210,8 +201,6 @@ pub fn applyVmNetConfig(
         mode,
         upstream_cid,
     );
-    ssh.pruneKnownHost(ip_str);
-    applyHostFirewall(cid, ip_str, mode, upstream_cid);
 }
 
 test "net/firewall: declarations compile cleanly" {

@@ -19,6 +19,43 @@ pub inline fn readHostTime() u64 {
     return host_time;
 }
 
+fn genFpTransferAsm(comptime op: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = ".option push\n.option arch, +f, +d\n";
+        for (0..FPREG_COUNT) |i| {
+            out = out ++ std.fmt.comptimePrint(
+                "{s} f{d}, {d}(a0)\n",
+                .{ op, i, i * 8 },
+            );
+        }
+        return out;
+    }
+}
+
+pub fn loadVcpuFpToHost(vcpu: *const VCpu) void {
+    if (comptime !builtin.is_test and builtin.target.cpu.arch.isRISCV()) {
+        const fpregs = &vcpu.fpregs;
+        const fcsr_val: usize = vcpu.fcsr;
+        asm volatile (genFpTransferAsm("fld") ++ "fscsr a1\n.option pop"
+            :
+            : [fpregs] "{a0}" (fpregs),
+              [fcsr] "{a1}" (fcsr_val),
+            : .{ .memory = true });
+    }
+}
+
+pub fn saveHostFpToVcpu(vcpu: *VCpu) void {
+    if (comptime !builtin.is_test and builtin.target.cpu.arch.isRISCV()) {
+        const fpregs = &vcpu.fpregs;
+        var fcsr_val: usize = 0;
+        asm volatile (genFpTransferAsm("fsd") ++ "frcsr a1\n.option pop"
+            : [fcsr] "={a1}" (fcsr_val),
+            : [fpregs] "{a0}" (fpregs),
+            : .{ .memory = true });
+        vcpu.fcsr = @truncate(fcsr_val & FCSR_MASK);
+    }
+}
+
 /// Privilege levels for virtual CPU.
 pub const PrivilegeMode = enum(u2) {
     user = riscv.PRIV_USER,

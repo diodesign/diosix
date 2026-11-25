@@ -74,6 +74,8 @@ pub fn reserveInference(
     max_out_tok: u32,
     custom_path: ?[]const u8,
 ) !Reservation {
+    var lk = try store.acquireLock(allocator, custom_path);
+    defer lk.release();
     var ml = try store.readManagedLedger(allocator, custom_path);
     defer ml.deinit(allocator);
     try store.syncNodeCeiling(allocator, &ml, client, cfg, has_parent);
@@ -189,6 +191,8 @@ pub fn settleInference(
     actual_out_tok: u64,
     custom_path: ?[]const u8,
 ) !UsageSummary {
+    var lk = try store.acquireLock(allocator, custom_path);
+    defer lk.release();
     var ml = try store.readManagedLedger(allocator, custom_path);
     defer ml.deinit(allocator);
 
@@ -257,6 +261,8 @@ pub fn abortInference(
     res: Reservation,
     custom_path: ?[]const u8,
 ) void {
+    var lk = store.acquireLock(allocator, custom_path) catch return;
+    defer lk.release();
     var ml = store.readManagedLedger(allocator, custom_path) catch return;
     defer ml.deinit(allocator);
     if (res.caller_cid == common.CID_PARENT) {
@@ -279,6 +285,8 @@ pub fn grantChildQuota(
     custom_path: ?[]const u8,
 ) !ChildQuotaEntry {
     if (target_cid < common.CID_FIRST_CHILD) return error.InvalidChildCid;
+    var lk = try store.acquireLock(allocator, custom_path);
+    defer lk.release();
     var ml = try store.readManagedLedger(allocator, custom_path);
     defer ml.deinit(allocator);
     try store.syncNodeCeiling(allocator, &ml, client, cfg, has_parent);
@@ -362,10 +370,14 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
     const alloc = t.allocator;
 
     const path = ".zig-cache/test-gw-ledger.json";
+    const lock_path = ".zig-cache/test-gw-ledger.json.lock";
     var pz: [common.MAX_PATH_LEN]u8 = undefined;
+    var lzp: [common.MAX_PATH_LEN]u8 = undefined;
     const pzs = common.toPathZ(path, &pz).?;
+    const lzps = common.toPathZ(lock_path, &lzp).?;
     _ = linux.unlink(pzs.ptr);
     defer _ = linux.unlink(pzs.ptr);
+    defer _ = linux.unlink(lzps.ptr);
 
     var cfg = cfg_mod.AgentConfig.initDefaults();
     defer cfg.deinit();

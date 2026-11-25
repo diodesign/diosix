@@ -10,97 +10,22 @@ const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const parse = @import("parse.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
 const MAX_LEDGER_BYTES: usize = 512 * 1024;
 pub const STALE_RESERVE_SEC: i64 = 120;
 
-pub const ChildQuotaEntry = struct {
-    cid: usize = 0,
-    max_tokens: u64 = 0,
-    used_tokens: u64 = 0,
-    reserved_tokens: u64 = 0,
-    max_cost_micros: u64 = 0,
-    used_cost_micros: u64 = 0,
-    reserved_cost_micros: u64 = 0,
-    max_thinking: []const u8 = "low",
-    rpm_limit: u32 = 30,
-    tpm_limit: u32 = 60_000,
-    window_min: i64 = 0,
-    window_reqs: u32 = 0,
-    window_tokens: u64 = 0,
-    last_reserve_sec: i64 = 0,
-};
-
-pub const LedgerState = struct {
-    self_max_tokens: u64 = 0,
-    self_used_tokens: u64 = 0,
-    self_reserved_tokens: u64 = 0,
-    self_max_cost_micros: u64 = 0,
-    self_used_cost_micros: u64 = 0,
-    self_reserved_cost_micros: u64 = 0,
-    self_max_thinking: []const u8 = "high",
-    rpm_limit: u32 = 60,
-    tpm_limit: u32 = 120_000,
-    window_min: i64 = 0,
-    window_reqs: u32 = 0,
-    window_tokens: u64 = 0,
-    last_reserve_sec: i64 = 0,
-    children: []const ChildQuotaEntry = &.{},
-};
-
-pub const Reservation = struct {
-    caller_cid: usize,
-    thinking: ThinkingLevel,
-    reserved_tokens: u64,
-    reserved_cost_micros: u64,
-    window_min: i64,
-};
-
-pub const UsageSummary = struct {
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    total_tokens: u64 = 0,
-    cost_micros_usd: u64 = 0,
-    remaining_tokens: u64 = 0,
-    remaining_cost_micros_usd: u64 = 0,
-};
-
-pub const QuotaView = struct {
-    cid: usize = 0,
-    max_tokens: u64 = 0,
-    used_tokens: u64 = 0,
-    reserved_tokens: u64 = 0,
-    delegated_tokens: u64 = 0,
-    remaining_tokens: u64 = 0,
-    max_cost_micros: u64 = 0,
-    used_cost_micros: u64 = 0,
-    reserved_cost_micros: u64 = 0,
-    delegated_cost_micros: u64 = 0,
-    remaining_cost_micros: u64 = 0,
-    max_thinking: ThinkingLevel = .low,
-    rpm_limit: u32 = 0,
-    tpm_limit: u32 = 0,
-};
-
-pub const ParsedAmount = struct {
-    is_delta: bool = false,
-    value: u64 = 0,
-};
-
-pub const ChildGrantReq = struct {
-    tokens: ?ParsedAmount = null,
-    cost_micros: ?ParsedAmount = null,
-    max_thinking: ?ThinkingLevel = null,
-    rpm_limit: ?u32 = null,
-    tpm_limit: ?u32 = null,
-};
-
-/// Map a thinking-tier name to a static literal slice, defaulting to "low".
-pub fn canonicalThinkingName(str: []const u8) []const u8 {
-    const lvl = cfg_mod.parseThinkingLevel(str) orelse .low;
-    return @tagName(lvl);
-}
+pub const ChildQuotaEntry = parse.ChildQuotaEntry;
+pub const LedgerState = parse.LedgerState;
+pub const Reservation = parse.Reservation;
+pub const UsageSummary = parse.UsageSummary;
+pub const QuotaView = parse.QuotaView;
+pub const ParsedAmount = parse.ParsedAmount;
+pub const ChildGrantReq = parse.ChildGrantReq;
+pub const canonicalThinkingName = parse.canonicalThinkingName;
+pub const parseTokenAmount = parse.parseTokenAmount;
+pub const parseUsdToMicros = parse.parseUsdToMicros;
 
 pub const ManagedLedger = struct {
     parsed: ?std.json.Parsed(LedgerState) = null,
@@ -147,15 +72,17 @@ pub const ManagedLedger = struct {
     }
 
     pub fn recoverStale(self: *ManagedLedger, now_sec: i64) void {
-        if (self.state.last_reserve_sec > 0 and
-            now_sec - self.state.last_reserve_sec > STALE_RESERVE_SEC)
+        const last_self = self.state.last_reserve_sec;
+        if (last_self > 0 and now_sec > last_self and
+            now_sec - last_self > STALE_RESERVE_SEC)
         {
             self.state.self_reserved_tokens = 0;
             self.state.self_reserved_cost_micros = 0;
         }
         for (self.children_list.items) |*c| {
-            if (c.last_reserve_sec > 0 and
-                now_sec - c.last_reserve_sec > STALE_RESERVE_SEC)
+            const last_c = c.last_reserve_sec;
+            if (last_c > 0 and now_sec > last_c and
+                now_sec - last_c > STALE_RESERVE_SEC)
             {
                 c.reserved_tokens = 0;
                 c.reserved_cost_micros = 0;
@@ -164,57 +91,18 @@ pub const ManagedLedger = struct {
     }
 };
 
-pub fn nowUnixSec() i64 {
-    var tv: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &tv);
-    return @intCast(tv.sec);
-}
+pub const nowUnixSec = common.nowUnixSec;
 
-pub fn parseTokenAmount(str: []const u8) !ParsedAmount {
-    var s = common.trimWhitespace(str);
-    if (s.len == 0) return error.InvalidAmount;
-    var is_delta = false;
-    if (s[0] == '+') {
-        is_delta = true;
-        s = common.trimWhitespace(s[1..]);
+pub fn acquireLock(
+    allocator: std.mem.Allocator,
+    custom_path: ?[]const u8,
+) !common.FileLock {
+    if (custom_path) |p| {
+        const lp = try std.fmt.allocPrint(allocator, "{s}.lock", .{p});
+        defer allocator.free(lp);
+        return common.FileLock.acquireExclusive(lp);
     }
-    const val = std.fmt.parseInt(u64, s, 10) catch return error.InvalidAmount;
-    return .{ .is_delta = is_delta, .value = val };
-}
-
-pub fn parseUsdToMicros(str: []const u8) !ParsedAmount {
-    var s = common.trimWhitespace(str);
-    if (s.len == 0) return error.InvalidAmount;
-    var is_delta = false;
-    if (s[0] == '+') {
-        is_delta = true;
-        s = common.trimWhitespace(s[1..]);
-    }
-    if (s.len == 0) return error.InvalidAmount;
-    const dot = std.mem.indexOfScalar(u8, s, '.');
-    const whole_s = if (dot) |d| s[0..d] else s;
-    const frac_s = if (dot) |d| s[d + 1 ..] else "";
-    if (std.mem.indexOfScalar(u8, frac_s, '.') != null or
-        (whole_s.len == 0 and frac_s.len == 0) or frac_s.len > 6)
-    {
-        return error.InvalidAmount;
-    }
-    const whole: u64 = if (whole_s.len == 0)
-        0
-    else
-        std.fmt.parseInt(u64, whole_s, 10) catch return error.InvalidAmount;
-    var frac_micros: u64 = 0;
-    var mult: u64 = 100_000;
-    for (frac_s) |ch| {
-        if (!std.ascii.isDigit(ch)) return error.InvalidAmount;
-        frac_micros += @as(u64, ch - '0') * mult;
-        mult /= 10;
-    }
-    const base = std.math.mul(u64, whole, 1_000_000) catch
-        return error.InvalidAmount;
-    const total = std.math.add(u64, base, frac_micros) catch
-        return error.InvalidAmount;
-    return .{ .is_delta = is_delta, .value = total };
+    return common.FileLock.acquireExclusive(sysconfig.GATEWAY_LEDGER_LOCK_PATH);
 }
 
 pub fn readManagedLedger(
@@ -225,19 +113,28 @@ pub fn readManagedLedger(
     errdefer ml.deinit(allocator);
     const raw = blk: {
         if (custom_path) |p| {
-            break :blk common.readBinaryFile(p, MAX_LEDGER_BYTES) catch
-                return ml;
+            break :blk common.readBinaryFile(p, MAX_LEDGER_BYTES) catch |err|
+                switch (err) {
+                    error.FileNotFound => return ml,
+                    else => return err,
+                };
         }
         break :blk common.readBinaryFile(
-            sysconfig.GATEWAY_LEDGER_PATH,
-            MAX_LEDGER_BYTES,
-        ) catch common.readBinaryFile(
             sysconfig.GATEWAY_LEDGER_RUN_PATH,
             MAX_LEDGER_BYTES,
-        ) catch return ml;
+        ) catch |run_err| switch (run_err) {
+            error.FileNotFound => common.readBinaryFile(
+                sysconfig.GATEWAY_LEDGER_PATH,
+                MAX_LEDGER_BYTES,
+            ) catch |var_err| switch (var_err) {
+                error.FileNotFound => return ml,
+                else => return var_err,
+            },
+            else => return run_err,
+        };
     };
     defer common.unmapBinaryFile(raw);
-    if (raw.len == 0) return ml;
+    if (common.trimWhitespace(raw).len == 0) return ml;
 
     const opts = std.json.ParseOptions{
         .ignore_unknown_fields = true,
@@ -248,7 +145,7 @@ pub fn readManagedLedger(
         allocator,
         raw,
         opts,
-    ) catch return ml;
+    ) catch return error.CorruptLedger;
     ml.parsed = parsed;
     ml.state = parsed.value;
     ml.state.self_max_thinking =
@@ -334,18 +231,20 @@ pub fn writeManagedLedger(
     try buf.appendSlice(allocator, "]}\n");
 
     if (custom_path) |p| {
-        net_http.ensureParentDir(p);
+        common.ensureParentDir(p);
         try common.writePrivateFile(p, buf.items);
         return;
     }
-    net_http.ensureParentDir(sysconfig.GATEWAY_LEDGER_PATH);
-    common.writePrivateFile(sysconfig.GATEWAY_LEDGER_PATH, buf.items) catch {
-        net_http.ensureParentDir(sysconfig.GATEWAY_LEDGER_RUN_PATH);
+    common.ensureParentDir(sysconfig.GATEWAY_LEDGER_PATH);
+    if (common.writePrivateFile(sysconfig.GATEWAY_LEDGER_PATH, buf.items)) {
+        _ = linux.unlink(sysconfig.GATEWAY_LEDGER_RUN_PATH);
+    } else |_| {
+        common.ensureParentDir(sysconfig.GATEWAY_LEDGER_RUN_PATH);
         try common.writePrivateFile(
             sysconfig.GATEWAY_LEDGER_RUN_PATH,
             buf.items,
         );
-    };
+    }
 }
 
 fn parseManifestDirective(line: []const u8, pfx: []const u8) ?[]const u8 {
@@ -413,6 +312,8 @@ pub fn resetChildQuota(
     custom_path: ?[]const u8,
 ) void {
     if (target_cid < common.CID_FIRST_CHILD) return;
+    var lk = acquireLock(allocator, custom_path) catch return;
+    defer lk.release();
     var ml = readManagedLedger(allocator, custom_path) catch return;
     defer ml.deinit(allocator);
     if (ml.findChildMut(target_cid)) |c| {
@@ -478,9 +379,20 @@ pub fn queryQuotaView(
     };
 }
 
-test "agent/ledger/store: USD parsing" {
+test "agent/ledger/store: USD parsing and corrupt ledger rejection" {
+    _ = parse;
     std.testing.refAllDecls(@This());
     const usd1 = try parseUsdToMicros("1.25");
     try std.testing.expect(!usd1.is_delta);
     try std.testing.expectEqual(@as(u64, 1_250_000), usd1.value);
+
+    const bad_p = ".zig-cache/test-corrupt-ledger.json";
+    var pz: [common.MAX_PATH_LEN]u8 = undefined;
+    const z = common.toPathZ(bad_p, &pz).?;
+    defer _ = linux.unlink(z.ptr);
+    try common.writePrivateFile(bad_p, "{corrupt json");
+    try std.testing.expectError(
+        error.CorruptLedger,
+        readManagedLedger(std.testing.allocator, bad_p),
+    );
 }

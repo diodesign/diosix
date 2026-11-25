@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const console = @import("../console.zig");
 
+pub const MAX_PATH_LEN: usize = 4096;
 pub const printStr = console.printStr;
 pub const printFmt = console.printFmt;
 
@@ -134,15 +136,49 @@ pub fn trimWhitespace(s: []const u8) []const u8 {
     return trimAscii(s);
 }
 
-pub fn unquoteToml(raw: []const u8) []const u8 {
-    var s = trimAscii(raw);
-    if (std.mem.indexOfScalar(u8, s, '#')) |c_idx| {
-        if (s.len == 0 or (s[0] != '"' and s[0] != '\'')) {
-            s = trimAscii(s[0..c_idx]);
-        } else if (std.mem.indexOfScalarPos(u8, s, 1, s[0])) |close_q| {
-            if (c_idx > close_q) s = trimAscii(s[0..c_idx]);
+pub fn nowUnixSec() i64 {
+    var tv: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &tv);
+    return @intCast(tv.sec);
+}
+
+pub fn isSafeTomlBasicStr(s: []const u8) bool {
+    for (s) |ch| {
+        if (ch < 0x20 or ch == 0x7f or ch == '"' or ch == '\\') {
+            return false;
         }
     }
+    return true;
+}
+
+/// Strips trailing `# ...` TOML comments outside `'...'` and `"..."` quotes.
+pub fn stripTomlComment(raw: []const u8) []const u8 {
+    var in_quote = false;
+    var quote_ch: u8 = 0;
+    var escaped = false;
+    for (raw, 0..) |ch, idx| {
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (in_quote) {
+            if (quote_ch == '"' and ch == '\\') {
+                escaped = true;
+            } else if (ch == quote_ch) {
+                in_quote = false;
+            }
+        } else if (ch == '"' or ch == '\'') {
+            in_quote = true;
+            quote_ch = ch;
+        } else if (ch == '#') {
+            return trimAscii(raw[0..idx]);
+        }
+    }
+    return trimAscii(raw);
+}
+
+pub fn unquoteToml(raw: []const u8) []const u8 {
+    const s = stripTomlComment(raw);
     if (s.len >= 2 and
         ((s[0] == '"' and s[s.len - 1] == '"') or
             (s[0] == '\'' and s[s.len - 1] == '\'')))
@@ -183,6 +219,65 @@ pub fn sha256Hex(
     return bytesToHex(&digest, out);
 }
 
+/// Extracts the first balanced top-level `{ ... }` JSON object from `raw`
+/// while ignoring braces inside JSON string literals.
+pub fn extractJsonObject(raw: []const u8) []const u8 {
+    const start = std.mem.indexOfScalar(u8, raw, '{') orelse return raw;
+    var depth: usize = 0;
+    var in_str = false;
+    var esc = false;
+    var i: usize = start;
+    while (i < raw.len) : (i += 1) {
+        const c = raw[i];
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return raw[start .. i + 1];
+        }
+    }
+    return raw;
+}
+
+/// Replaces ANSI/C0/C1 control sequences with `?` and control whitespace
+/// with `' '` before printing untrusted guest text to an operator TTY.
+pub fn sanitizeForTtyAlloc(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+) ![]u8 {
+    var out = try allocator.alloc(u8, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const c = raw[i];
+        if (c == '\t' or c == '\n' or c == '\r') {
+            out[i] = ' ';
+        } else if (c < 0x20 or c == 0x7f) {
+            out[i] = '?';
+        } else if (c == 0xc2 and i + 1 < raw.len and
+            raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f)
+        {
+            out[i] = '?';
+            i += 1;
+            out[i] = '?';
+        } else {
+            out[i] = c;
+        }
+    }
+    return out;
+}
+
 pub fn toPathZ(path: []const u8, buf: []u8) ?[:0]const u8 {
     if (path.len == 0 or path.len >= buf.len) return null;
     @memcpy(buf[0..path.len], path);
@@ -190,10 +285,25 @@ pub fn toPathZ(path: []const u8, buf: []u8) ?[:0]const u8 {
     return buf[0..path.len :0];
 }
 
-test "common/output: writeJsonEscaped escapes quotes, slashes, and control" {
+test "common/output: writeJsonEscaped and quote-aware TOML unquoting" {
     std.testing.refAllDecls(@This());
     const alloc = std.testing.allocator;
     const escaped = try escapeJsonAlloc(alloc, "a\"b\\c\nd\x01");
     defer alloc.free(escaped);
     try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd\\u0001", escaped);
+    try std.testing.expectEqualStrings(
+        "https://a.example/b#frag",
+        unquoteToml("  \"https://a.example/b#frag\" # inline comment "),
+    );
+    try std.testing.expectEqualStrings("val", unquoteToml("val # trailing"));
+    try std.testing.expect(isSafeTomlBasicStr("worker-1"));
+    try std.testing.expect(!isSafeTomlBasicStr("bad\"quote"));
+    try std.testing.expect(!isSafeTomlBasicStr("bad\nline"));
+
+    const s1 = try sanitizeForTtyAlloc(alloc, "ok \x1b[31mhi\x07 \xc2\x9b2J");
+    defer alloc.free(s1);
+    try std.testing.expectEqualStrings("ok ?[31mhi? ??2J", s1);
+    const s2 = try sanitizeForTtyAlloc(alloc, "a\tb\nc © café");
+    defer alloc.free(s2);
+    try std.testing.expectEqualStrings("a b c © café", s2);
 }

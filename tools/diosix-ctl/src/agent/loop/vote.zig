@@ -45,27 +45,72 @@ const CharterProposalMsg = struct {
     toml: []const u8 = "",
 };
 
+fn hasVotedSha256InText(raw: []const u8, sha_hex: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_l| {
+        const line = common.trimWhitespace(raw_l);
+        if (std.mem.eql(u8, line, sha_hex)) return true;
+    }
+    return false;
+}
+
 fn hasVotedSha256(sha_hex: []const u8) bool {
     const raw = common.readBinaryFile(
         AGENT_VOTED_PATH,
         MAX_VOTED_FILE_BYTES,
     ) catch return false;
     defer common.unmapBinaryFile(raw);
-    return std.mem.indexOf(u8, raw, sha_hex) != null;
+    return hasVotedSha256InText(raw, sha_hex);
 }
 
 fn recordVotedSha256(allocator: std.mem.Allocator, sha_hex: []const u8) void {
-    net_http.ensureParentDir(AGENT_VOTED_PATH);
+    var lk = common.FileLock.acquireExclusive(
+        sysconfig.AGENT_STATE_LOCK_PATH,
+    ) catch return;
+    defer lk.release();
+    common.ensureParentDir(AGENT_VOTED_PATH);
     const old = common.readBinaryFile(
         AGENT_VOTED_PATH,
         MAX_VOTED_FILE_BYTES,
     ) catch null;
     defer if (old) |o| common.unmapBinaryFile(o);
     const prev = if (old) |o| o else "";
-    if (std.mem.indexOf(u8, prev, sha_hex) != null) return;
+    if (hasVotedSha256InText(prev, sha_hex)) return;
     const next = allocator.print("{s}{s}\n", .{ prev, sha_hex }) catch return;
     defer allocator.free(next);
-    common.writeFile(AGENT_VOTED_PATH, next) catch {};
+    common.writePrivateFile(AGENT_VOTED_PATH, next) catch {};
+}
+
+const VoteBrainJson = struct {
+    decision: []const u8 = "",
+    summary: []const u8 = "",
+};
+
+const BrainDecisionStr = enum {
+    approve,
+    reject,
+};
+
+pub fn parseVoteDecisionAnswer(
+    allocator: std.mem.Allocator,
+    raw_answer: []const u8,
+) api.MissionVoteDecision {
+    const obj_slice = common.extractJsonObject(raw_answer);
+    const parsed = std.json.parseFromSlice(
+        VoteBrainJson,
+        allocator,
+        obj_slice,
+        .{ .ignore_unknown_fields = false },
+    ) catch return .none;
+    defer parsed.deinit();
+    const mapped = std.meta.stringToEnum(
+        BrainDecisionStr,
+        common.trimWhitespace(parsed.value.decision),
+    ) orelse return .none;
+    return switch (mapped) {
+        .approve => .approve,
+        .reject => .reject,
+    };
 }
 
 fn consultAgentBrain(
@@ -80,7 +125,7 @@ fn consultAgentBrain(
     const prompt = allocator.print(
         "Review signed Mission v{d} (sha256={s}, goal={s}, " ++
             "min={d}, encrypt_volumes={}, wipe_volumes={}). " ++
-            "Respond JSON with decision approve or reject.",
+            "Respond JSON {{\"decision\":\"approve\"|\"reject\"}}.",
         .{
             parsed.version,
             &parsed.sha256_hex,
@@ -89,7 +134,7 @@ fn consultAgentBrain(
             parsed.encrypt_volumes,
             parsed.wipe_volumes,
         },
-    ) catch return .approve;
+    ) catch return .none;
     defer allocator.free(prompt);
 
     const res = gateway.queryLocalGatewayOrDirect(
@@ -100,15 +145,10 @@ fn consultAgentBrain(
         null,
         cfg.max_tokens,
         "json",
-    ) catch return .approve;
+    ) catch return .none;
     defer res.deinit(allocator);
 
-    if (std.mem.indexOf(u8, res.answer, "\"reject\"") != null or
-        std.mem.indexOf(u8, res.answer, "REJECT") != null)
-    {
-        return .reject;
-    }
-    return .approve;
+    return parseVoteDecisionAnswer(allocator, res.answer);
 }
 
 pub fn processParentBoardProposals(
@@ -145,6 +185,7 @@ pub fn processParentBoardProposals(
     const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
 
     for (msgs.value) |m| {
+        if (m.author_cid >= common.CID_FIRST_CHILD) continue;
         const prop = std.json.parseFromSlice(
             CharterProposalMsg,
             allocator,
@@ -201,12 +242,14 @@ pub fn processParentBoardProposals(
         }
 
         // Deterministic constitutional guardrail vetoes before LLM brain runs.
+        // Fail closed (abstain without recording vote) on gateway/parse error.
         const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
         const mode: charter_ops.VoteMode = if (!chk.allowed)
             .reject
         else switch (consultAgentBrain(allocator, client, &parsed)) {
             .reject => .reject,
-            else => .approve,
+            .approve => .approve,
+            .none => continue,
         };
         const out = charter_ops.castMissionVote(
             allocator,
@@ -309,4 +352,38 @@ test "agent/loop/vote: StepReport defaults and proposal JSON decoding" {
     try t.expectEqual(@as(u32, 2), p.value.version);
     const r = StepReport{};
     try t.expectEqual(@as(usize, 0), r.votes_cast);
+
+    try t.expectEqual(
+        api.MissionVoteDecision.approve,
+        parseVoteDecisionAnswer(t.allocator, "{\"decision\":\"approve\"}"),
+    );
+    try t.expectEqual(
+        api.MissionVoteDecision.reject,
+        parseVoteDecisionAnswer(
+            t.allocator,
+            "```json\n{\"decision\":\"reject\"}\n```",
+        ),
+    );
+    try t.expectEqual(
+        api.MissionVoteDecision.none,
+        parseVoteDecisionAnswer(t.allocator, "not-json"),
+    );
+    try t.expectEqual(
+        api.MissionVoteDecision.none,
+        parseVoteDecisionAnswer(t.allocator, "{\"decision\":\"maybe\"}"),
+    );
+    try t.expectEqual(
+        api.MissionVoteDecision.approve,
+        parseVoteDecisionAnswer(
+            t.allocator,
+            "{\"decision\":\"approve\",\"summary\":\"ok\"} tail {\"x\":1}",
+        ),
+    );
+    try t.expectEqual(
+        api.MissionVoteDecision.none,
+        parseVoteDecisionAnswer(
+            t.allocator,
+            "{\"decision\":\"approve\",\"rogue\":1}",
+        ),
+    );
 }

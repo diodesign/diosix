@@ -237,4 +237,19 @@ test "interpreter mem load and store helpers" {
         execLw(&env, 0x8000_0004, .{ .rd = 12, .rs1 = 10, .offset = 4 }),
     );
     try testing.expectEqual(@as(u32, 0xdead_beef), u32Gpr(&env, 12));
+
+    // Verify AMO trap injects exception to stvec without advancing to next_pc.
+    vcpu.privilege_mode = vcpu_mod.PRIV_USER;
+    vcpu.stvec = 0x8000_1234;
+    vcpu.pc = 0x8000_0010;
+    vcpu.setGpr(10, 0x0000_0000);
+    execAmo(
+        &env,
+        0x8000_0010,
+        0x8000_0014,
+        .{ .rd = 11, .rs1 = 10, .rs2 = 0, .aq = 0, .rl = 0 },
+        .swap,
+    );
+    try testing.expectEqual(@as(u32, 0x8000_1234), vcpu.pc);
+    try testing.expectEqual(vcpu_mod.PRIV_SUPERVISOR, vcpu.privilege_mode);
 }

@@ -276,4 +276,31 @@ test "mission/tally: zero-byte and ransomware stepdown guards" {
     try testing.expectEqual(@as(u64, 0), computeRetainedStakePages(web_leaf));
     try testing.expectEqual(@as(u64, 0), computeRetainedStakePages(sybil_zero));
     try testing.expectEqual(@as(u64, 100), computeRetainedStakePages(steward));
+
+    // Tampering with max_stepdown_pct or upper flags invalidates Ed25519 sig.
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x44));
+    var signed = interface.MissionArgs{
+        .version = 1,
+        .min_total_replicas = 3,
+        .stake_quorum_pct = 67,
+        .max_stepdown_pct = 25,
+        .flags = interface.MissionFlags.PROTECT_REPLICAS | (1 << 24),
+        .principal_pubkey = kp.public_key.toBytes(),
+    };
+    @memset(&signed.charter_hash, 0xaa);
+    const pre = interface.buildMissionSignMessage(&signed);
+    signed.signature = (try kp.sign(&pre, null)).toBytes();
+    try testing.expect(
+        verifyMissionEd25519(&signed, kp.public_key.toBytes()),
+    );
+    var tampered_step = signed;
+    tampered_step.max_stepdown_pct = 99;
+    try testing.expect(
+        !verifyMissionEd25519(&tampered_step, kp.public_key.toBytes()),
+    );
+    var tampered_flags = signed;
+    tampered_flags.flags |= (1 << 25);
+    try testing.expect(
+        !verifyMissionEd25519(&tampered_flags, kp.public_key.toBytes()),
+    );
 }

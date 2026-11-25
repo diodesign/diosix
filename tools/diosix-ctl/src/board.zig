@@ -8,19 +8,25 @@ const api = @import("api.zig");
 const common = @import("common.zig");
 const net_http = @import("net/http.zig");
 const pkg = @import("pkg.zig");
-const ssh = @import("ssh.zig");
 const sysconfig = @import("sysconfig.zig");
+const board_admin = @import("board/admin.zig");
+const board_provenance = @import("board/provenance.zig");
 const board_server = @import("board/server.zig");
 const board_store = @import("board/store.zig");
+const board_visibility = @import("board/visibility.zig");
 
+pub const admin = board_admin;
 pub const store = board_store;
 pub const server = board_server;
+pub const provenance = board_provenance;
+pub const visibility = board_visibility;
 
 const MAX_BOARD_HTTP_BYTES: usize = 4 * 1024 * 1024;
 
 const BoardSubcmd = enum {
     post,
     list,
+    trace,
     status,
     policy,
     serve,
@@ -34,6 +40,9 @@ const BoardOption = enum {
     @"-t",
     @"--to",
     @"--since",
+    @"--inputs",
+    @"--forward",
+    @"--backward",
     @"--parent",
     @"--local",
     @"--port",
@@ -58,19 +67,15 @@ fn printBoardUsage() void {
     common.printFmt(
         \\Usage:
         \\  {s} board post <msg> [--topic T] [--to all|parent|vm|cid]
-        \\      [--parent|--local]
+        \\      [--inputs h1,#seq,...] [--parent|--local]
         \\  {s} board list [--topic T] [--since seq] [--parent|--local]
+        \\  {s} board trace <seq|hash> [--forward|--backward] [--json]
         \\  {s} board status [--parent|--local] [--json]
         \\  {s} board policy [--allow-topics *|csv] [--mute vm]
         \\      [--unmute vm]
         \\  {s} board serve [--port P] [--daemon]
         \\
-    , .{ exe, exe, exe, exe, exe });
-}
-
-fn resolveEndpointIp(client: *api.DiosixClient, use_parent: bool) u32 {
-    if (!use_parent) return ssh.parseIpv4("127.0.0.1") orelse 0;
-    return net_http.resolveParentIpv4(client);
+    , .{ exe, exe, exe, exe, exe, exe });
 }
 
 fn resolveBoardTargetCid(target: []const u8) ?usize {
@@ -95,6 +100,7 @@ fn cmdPost(
 ) void {
     var topic: []const u8 = "general";
     var to_str: ?[]const u8 = null;
+    var inputs_csv: []const u8 = "";
     var parent_override: ?bool = null;
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
     var json_flag = false;
@@ -112,6 +118,10 @@ fn cmdPost(
                 .@"--to" => if (i + 1 < args.len) {
                     i += 1;
                     to_str = std.mem.span(args[i]);
+                },
+                .@"--inputs" => if (i + 1 < args.len) {
+                    i += 1;
+                    inputs_csv = std.mem.span(args[i]);
                 },
                 .@"--parent" => parent_override = true,
                 .@"--local" => parent_override = false,
@@ -150,17 +160,24 @@ fn cmdPost(
     else
         net_http.isHasParent(client);
 
-    const t_esc = common.escapeJsonAlloc(allocator, topic) catch return;
-    defer allocator.free(t_esc);
-    const b_esc = common.escapeJsonAlloc(allocator, body) catch return;
-    defer allocator.free(b_esc);
-    const req_json = allocator.print(
-        "{{\"topic\":\"{s}\",\"target_cid\":{d},\"body\":\"{s}\"}}",
-        .{ t_esc, target_cid, b_esc },
+    const inputs = board_provenance.parseInputCsvAlloc(
+        allocator,
+        inputs_csv,
+    ) catch |err| {
+        common.printApiError("Parse board --inputs", err);
+        return failExit();
+    };
+    defer board_provenance.freeInputRefs(allocator, inputs);
+    const req_json = board_provenance.buildPostBodyAlloc(
+        allocator,
+        topic,
+        target_cid,
+        body,
+        inputs,
     ) catch return;
     defer allocator.free(req_json);
 
-    const ip_be = resolveEndpointIp(client, use_parent);
+    const ip_be = board_admin.resolveEndpointIp(client, use_parent);
     const resp = net_http.httpClientRequest(
         allocator,
         ip_be,
@@ -177,10 +194,13 @@ fn cmdPost(
     defer resp.deinit(allocator);
 
     if (resp.status >= 400) {
+        const sb = common.sanitizeForTtyAlloc(allocator, resp.body) catch null;
+        defer if (sb) |s| allocator.free(s);
+        const msg = sb orelse "";
         common.printFmt("Error: Board rejected post (HTTP {d}): {s}", .{
-            resp.status, resp.body,
+            resp.status, msg,
         });
-        if (resp.body.len == 0 or resp.body[resp.body.len - 1] != '\n') {
+        if (msg.len == 0 or msg[msg.len - 1] != '\n') {
             common.printStr("\n");
         }
         return failExit();
@@ -252,7 +272,7 @@ fn cmdList(
         allocator.print("/v1/messages?since={d}", .{since_seq}) catch return;
     defer allocator.free(path);
 
-    const ip_be = resolveEndpointIp(client, use_parent);
+    const ip_be = board_admin.resolveEndpointIp(client, use_parent);
     const resp = net_http.httpClientRequest(
         allocator,
         ip_be,
@@ -283,7 +303,13 @@ fn cmdList(
         resp.body,
         .{ .ignore_unknown_fields = true },
     ) catch {
-        common.printStr(resp.body);
+        const raw_s = common.sanitizeForTtyAlloc(
+            allocator,
+            resp.body,
+        ) catch return failExit();
+        defer allocator.free(raw_s);
+        common.printStr(raw_s);
+        common.printStr("\n");
         return;
     };
     defer parsed.deinit();
@@ -293,141 +319,22 @@ fn cmdList(
         return;
     }
     for (parsed.value) |m| {
-        const tgt_lbl = if (m.target_cid == 0) "all" else "cid";
+        const st = common.sanitizeForTtyAlloc(allocator, m.topic) catch
+            continue;
+        defer allocator.free(st);
+        const sb = common.sanitizeForTtyAlloc(allocator, m.body) catch
+            continue;
+        defer allocator.free(sb);
         if (m.target_cid == 0) {
-            common.printFmt("#{d} [{s}] cid {d} -> {s}: {s}\n", .{
-                m.seq, m.topic, m.author_cid, tgt_lbl, m.body,
+            common.printFmt("#{d} [{s}] cid {d} -> all: {s}\n", .{
+                m.seq, st, m.author_cid, sb,
             });
         } else {
             common.printFmt("#{d} [{s}] cid {d} -> cid {d}: {s}\n", .{
-                m.seq, m.topic, m.author_cid, m.target_cid, m.body,
+                m.seq, st, m.author_cid, m.target_cid, sb,
             });
         }
     }
-}
-
-fn cmdStatus(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    args: []const [*:0]const u8,
-) void {
-    var parent_override: ?bool = null;
-    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
-    var json_flag = false;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
-        switch (opt) {
-            .@"--parent" => parent_override = true,
-            .@"--local" => parent_override = false,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_BOARD_PORT;
-            },
-            .@"--json", .@"-j" => json_flag = true,
-            else => {},
-        }
-    }
-
-    const use_parent = parent_override orelse net_http.isHasParent(client);
-    const ip_be = resolveEndpointIp(client, use_parent);
-    const resp = net_http.httpClientRequest(
-        allocator,
-        ip_be,
-        port,
-        "GET",
-        "/v1/status",
-        null,
-        "",
-        MAX_BOARD_HTTP_BYTES,
-    ) catch |err| {
-        common.printApiError("Query board status", err);
-        return failExit();
-    };
-    defer resp.deinit(allocator);
-    if (resp.status >= 400) {
-        common.printFmt("Error: Board returned HTTP {d}.\n", .{resp.status});
-        return failExit();
-    }
-    if (json_flag) {
-        common.printStr(resp.body);
-        return;
-    }
-    const local_pid = net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH);
-    common.printFmt("Local board daemon: {s}\nBoard response    : {s}", .{
-        if (local_pid != null) "running" else "stopped",
-        resp.body,
-    });
-}
-
-fn cmdPolicy(allocator: std.mem.Allocator, args: []const [*:0]const u8) void {
-    var pol = board_store.loadPolicy(
-        allocator,
-        sysconfig.BOARD_POLICY_PATH,
-    ) catch return;
-    defer pol.deinit(allocator);
-    var changed = false;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
-        switch (opt) {
-            .@"--allow-topics" => if (i + 1 < args.len) {
-                i += 1;
-                const val = std.mem.span(args[i]);
-                for (pol.allowed_topics.items) |t| allocator.free(t);
-                pol.allowed_topics.clearRetainingCapacity();
-                if (std.mem.eql(u8, val, "*")) {
-                    pol.allow_all_topics = true;
-                } else {
-                    pol.allow_all_topics = false;
-                    var it = std.mem.splitScalar(u8, val, ',');
-                    while (it.next()) |raw_t| {
-                        const t = common.trimWhitespace(raw_t);
-                        if (board_store.isValidTopic(t)) {
-                            const dt = allocator.dupe(u8, t) catch return;
-                            pol.allowed_topics.append(allocator, dt) catch
-                                return;
-                        }
-                    }
-                }
-                changed = true;
-            },
-            .@"--mute" => if (i + 1 < args.len) {
-                i += 1;
-                if (pkg.resolveChildTargetCid(std.mem.span(args[i]))) |c| {
-                    pol.muteCid(allocator, c) catch return;
-                    changed = true;
-                }
-            },
-            .@"--unmute" => if (i + 1 < args.len) {
-                i += 1;
-                if (pkg.resolveChildTargetCid(std.mem.span(args[i]))) |c| {
-                    pol.unmuteCid(c);
-                    changed = true;
-                }
-            },
-            else => {},
-        }
-    }
-    if (changed) {
-        board_store.savePolicy(
-            allocator,
-            sysconfig.BOARD_POLICY_PATH,
-            &pol,
-        ) catch return;
-        common.printStr("✓ Updated local board policy.\n");
-        return;
-    }
-    common.printFmt("max_body_bytes = {d}\nallow_all_topics = {}\n", .{
-        pol.max_body_bytes, pol.allow_all_topics,
-    });
 }
 
 pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
@@ -461,8 +368,9 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     switch (sub) {
         .post => cmdPost(allocator, client, args),
         .list => cmdList(allocator, client, args),
-        .status => cmdStatus(allocator, client, args),
-        .policy => cmdPolicy(allocator, args),
+        .trace => cmdTraceSubcmd(allocator, client, args),
+        .status => board_admin.cmdStatus(allocator, client, args),
+        .policy => board_admin.cmdPolicy(allocator, args),
         .serve => board_server.runServer(port, daemon) catch |err| {
             common.printApiError("Start message board server", err);
             failExit();
@@ -471,8 +379,61 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
 }
 
+fn cmdTraceSubcmd(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) void {
+    var tgt_opt: ?[]const u8 = null;
+    var dir: board_provenance.TraceDirection = .forward;
+    var parent_override: ?bool = null;
+    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
+    var json_flag = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.meta.stringToEnum(BoardOption, s)) |opt| {
+            switch (opt) {
+                .@"--forward" => dir = .forward,
+                .@"--backward" => dir = .backward,
+                .@"--parent" => parent_override = true,
+                .@"--local" => parent_override = false,
+                .@"--port", .@"-p" => if (i + 1 < args.len) {
+                    i += 1;
+                    const p_raw = std.mem.span(args[i]);
+                    port = std.fmt.parseInt(u16, p_raw, 10) catch
+                        sysconfig.DEFAULT_BOARD_PORT;
+                },
+                .@"--json", .@"-j" => json_flag = true,
+                else => {},
+            }
+        } else if (!std.mem.startsWith(u8, s, "-") and tgt_opt == null) {
+            tgt_opt = s;
+        }
+    }
+    const target = tgt_opt orelse {
+        common.printStr("Usage: dsx board trace <seq|hash> [options]\n");
+        return failExit();
+    };
+    board_provenance.cmdTrace(
+        allocator,
+        client,
+        target,
+        dir,
+        parent_override,
+        port,
+        json_flag,
+    ) catch |err| {
+        common.printApiError("Trace board provenance", err);
+        failExit();
+    };
+}
+
 test "board: submodule declarations compile cleanly" {
     std.testing.refAllDecls(@This());
+    _ = admin;
     _ = store;
     _ = server;
+    _ = provenance;
+    _ = visibility;
 }

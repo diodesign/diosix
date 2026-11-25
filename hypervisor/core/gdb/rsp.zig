@@ -103,7 +103,7 @@ fn handleMemoryRead(payload: []const u8) void {
     }
 
     if (active_vc) |vc| {
-        if (vc.guest.is_confidential) {
+        if (bp_mod.isProtectedGuest(vc)) {
             sendPacket("E01");
             return;
         }
@@ -161,7 +161,7 @@ fn handleMemoryWrite(payload: []const u8) void {
     }
 
     if (active_vc) |vc| {
-        if (vc.guest.is_confidential) {
+        if (bp_mod.isProtectedGuest(vc)) {
             sendPacket("E01");
             return;
         }
@@ -228,7 +228,7 @@ pub fn handlePacketPayload(payload: []const u8) void {
                 return;
             }
             if (active_vc) |vc| {
-                if (vc.guest.is_confidential) {
+                if (bp_mod.isProtectedGuest(vc)) {
                     sendPacket("E01");
                     return;
                 }
@@ -260,7 +260,11 @@ pub fn handlePacketPayload(payload: []const u8) void {
                 sendPacket("E01");
                 return;
             };
-            if (active_vc) |vc| if (!vc.guest.is_confidential) {
+            if (active_vc) |vc| {
+                if (bp_mod.isProtectedGuest(vc)) {
+                    sendPacket("E01");
+                    return;
+                }
                 switch (vc.exec_path) {
                     .emulated => |emu| if (reg_num == 16) {
                         if (emu.vcpu) |vcpu| {
@@ -275,7 +279,7 @@ pub fn handlePacketPayload(payload: []const u8) void {
                     },
                     .native => {},
                 }
-            };
+            }
             sendPacket("OK");
         },
         'm' => handleMemoryRead(payload),
@@ -312,14 +316,20 @@ pub fn handlePacketPayload(payload: []const u8) void {
             }
         },
         's' => {
-            if (active_vc) |vc| switch (vc.exec_path) {
-                .emulated => |emu| {
-                    if (emu.vcpu != null) {
-                        if (emu.engine) |eng| _ = eng.step();
-                    }
-                },
-                .native => {},
-            };
+            if (active_vc) |vc| {
+                if (bp_mod.isProtectedGuest(vc)) {
+                    sendPacket("E01");
+                    return;
+                }
+                switch (vc.exec_path) {
+                    .emulated => |emu| {
+                        if (emu.vcpu != null) {
+                            if (emu.engine) |eng| _ = eng.step();
+                        }
+                    },
+                    .native => {},
+                }
+            }
             sendPacket("S05");
         },
         else => sendPacket(""),
@@ -352,17 +362,27 @@ pub fn init() void {
 pub fn handleSerialByte(ch: u8) void {
     gdb_connected = true;
     if (active_vc) |vc| {
-        @atomicStore(bool, &vc.wfi_blocked, false, .release);
+        if (!bp_mod.isProtectedGuest(vc)) {
+            @atomicStore(bool, &vc.wfi_blocked, false, .release);
+        }
     }
 
     if (ch == 0x03) {
-        if (active_vc) |vc| switch (vc.exec_path) {
-            .emulated => |emu| {
-                if (emu.vcpu) |vcpu| vcpu.running = false;
-            },
-            .native => {},
-        };
-        sendPacket("S02");
+        if (active_vc) |vc| {
+            if (!bp_mod.isProtectedGuest(vc)) {
+                switch (vc.exec_path) {
+                    .emulated => |emu| {
+                        if (emu.vcpu) |vcpu| vcpu.running = false;
+                    },
+                    .native => {},
+                }
+                sendPacket("S02");
+            } else {
+                sendPacket("E01");
+            }
+        } else {
+            sendPacket("S02");
+        }
         pkt_state = .idle;
         return;
     }

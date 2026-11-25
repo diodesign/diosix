@@ -367,7 +367,7 @@ def main():
             hosts.append(h)
         print(
             f"Started {args.hosts} swarm hosts on switch port {sw.port}. "
-            "Attaching to Host 1 serial (Ctrl-C exits cluster)..."
+            "Connecting to Host 1 over SSH (Ctrl-C exits cluster)..."
         )
         hosts[0].logfile_read = None
         hosts[0].interact()

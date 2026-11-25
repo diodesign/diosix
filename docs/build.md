@@ -73,12 +73,12 @@ Zig:
 | `./scripts/build.sh test --summary all` | Runs all host-native unit test suites and verifies the feature graph, Markdown links, and support matrix. |
 | `./scripts/build.sh features` | Verifies the feature graph and Markdown links and regenerates `docs/support-matrix.md`. |
 | `./scripts/build.sh test-integration` | Builds the system and runs the live 4-hart QEMU integration suite. |
-| `./scripts/build.sh run` | Builds and boots Diosix headless with serial console and SSH forwarded on host port `2222`. |
-| `./scripts/build.sh run-personal` | Builds and boots **Diosix Personal** headless with serial console, storage volume, and SSH forwarded on host port `2222`. |
-| `./scripts/build.sh run-cli` | Builds and boots straight into an interactive CLI RISC-V guest VM over the serial console. |
-| `./scripts/build.sh run-tpm` | Builds and boots Diosix headless in QEMU with an emulated trusted platform module (TPM) 2.0. |
-| `./scripts/build.sh live-image` | Builds the 640 MiB hybrid GPT live disk image, flat M-mode binary, U-Boot image source, and `zig-out/run-qemu.sh`. |
-| `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image in headless QEMU with SSH on port `2222`. |
+| `./scripts/build.sh run` | Builds and boots Diosix headless (`zig-out/serial.log`), waits for SSH on `2222`, and attaches automatically. |
+| `./scripts/build.sh run-personal` | Builds and boots **Diosix Personal** headless with storage volume, `zig-out/serial.log`, and SSH auto-attach on `2222`. |
+| `./scripts/build.sh run-cli` | Builds, boots `cli-guest`, logs M-mode serial to `zig-out/serial.log`, and attaches into `cli-guest` over SSH. |
+| `./scripts/build.sh run-tpm` | Builds and boots Diosix headless with an emulated trusted platform module (TPM) 2.0, `zig-out/serial.log`, and SSH auto-attach. |
+| `./scripts/build.sh live-image` | Builds the 640 MiB hybrid GPT live disk image, flat M-mode binary, U-Boot image source, and SSH-first `zig-out/run-qemu.sh`. |
+| `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image headless (`zig-out/serial.log`) and attaches via SSH on port `2222`. |
 | `./scripts/build.sh release` | Packages edition and `libdiosix` SDK release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA256SUMS`. |
 | `./scripts/build.sh -h` | Lists all build targets and build-time `-D` options. |
 
@@ -100,8 +100,11 @@ Pass Zig build flags directly to `./scripts/build.sh`:
 # Override DRAM base address (for example Allwinner D1 / ClockworkPi R-01)
 ./scripts/build.sh -Dram-base=0x40200000 -Dpmp=true -Dlegacy-cpu=true
 
-# Build with ReleaseSafe optimizations
+# Build with ReleaseSafe optimizations (emits zero serial bytes)
 ./scripts/build.sh -Doptimize=ReleaseSafe
+
+# Tune Debug M-mode periodic status interval in seconds (default 300)
+./scripts/build.sh -Dstatus-interval-sec=300
 
 # Change QEMU symmetric multiprocessing (SMP) core count and host RAM
 ./scripts/build.sh run -Dsmp=8 -Dmem=4G
@@ -120,7 +123,7 @@ sizing defaults in declarative files outside the build logic:
 | :--- | :--- | :--- |
 | [`build/layout.zon`](../build/layout.zon) | `0644` | Module roots, assembly source paths, and unit test suite definitions read by `build.zig`. |
 | [`build/features.zon`](../build/features.zon) | `0644` | Directed feature graph mapping every tracked file from the M-mode entry point and build graph to its callers and documentation headings. |
-| [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware and emulation sizing defaults (root VM RAM bounds, vCPU ceiling, and emulation batch limits). |
+| [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware, emulation sizing, and `STATUS_INTERVAL_SEC` (default `300`) telemetry interval settings. |
 
 ### Metadata injection and multi-tier caching
 
@@ -162,10 +165,12 @@ During early boot, the bootstrap hart parses the host device tree blob (DTB)
 passed by firmware to locate memory-mapped input/output (MMIO) devices at
 runtime:
 
-* It resolves `/chosen/stdout-path` (including `/aliases` expansion) and falls
-  back to enabled `ns16550a`, `snps,dw-apb-uart`, `mrvl,pxa-uart`, or
-  `sifive,uart0` nodes, honoring `reg-shift` and `reg-io-width` for the M-mode
-  console.
+* In Debug builds, M-mode resolves `/chosen/stdout-path` (including `/aliases`
+  expansion) and falls back to enabled `ns16550a`, `snps,dw-apb-uart`,
+  `mrvl,pxa-uart`, or `sifive,uart0` nodes, honoring `reg-shift` and
+  `reg-io-width` exclusively for M-mode boot, status, and crash output (never
+  for guests; scrubbed alongside `console=`/`earlycon` from guest DTBs).
+  Release builds emit zero serial bytes.
 * It accepts `/memory` nodes with or without an `@addr` unit suffix and skips
   CPU nodes whose `status` is disabled or whose `mmu-type` is `riscv,none`.
 * It enables hardware timer comparator registers when advertised in the
@@ -250,8 +255,10 @@ gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote localhost:1234"
 
 ### Debugging over serial RSP
 
-When compiled with `-Dgdb=true`, the M-mode serial stub frames debug output as
-RSP packets and polls the physical UART for incoming debugger commands:
+When compiled in Debug mode with `-Dgdb=true` (automatically compiled out in
+Release builds, which keep serial silent), the M-mode serial stub frames debug
+output as RSP packets and polls the physical UART for incoming debugger
+commands:
 
 ```bash
 gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote /dev/ttyUSB0"

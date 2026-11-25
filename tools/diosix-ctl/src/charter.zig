@@ -14,6 +14,8 @@ const crypto = @import("charter/crypto.zig");
 const amend = @import("charter/amend.zig");
 const ops = @import("charter/ops.zig");
 const sign = @import("charter/sign.zig");
+pub const contract = @import("charter/contract.zig");
+pub const bundle = @import("charter/bundle.zig");
 
 pub const ProposalAction = whisper.ProposalAction;
 pub const ProposalCheckResult = whisper.ProposalCheckResult;
@@ -44,6 +46,7 @@ pub const MAX_ARTIFACT_LEN: usize = 128;
 pub const MAX_PUBKEY_LEN: usize = 256;
 pub const MAX_GOAL_LEN: usize = 128;
 pub const MAX_SIG_HEX_LEN: usize = 128;
+pub const MAX_BUNDLE_FILES = contract.MAX_BUNDLE_FILES;
 
 /// SHA-256 always yields a 32-byte digest, i.e. 64 lowercase hex characters.
 pub const SHA256_DIGEST_LEN: usize = std.crypto.hash.sha2.Sha256.digest_length;
@@ -64,6 +67,8 @@ pub const WorkloadUnit = struct {
     artifact_len: usize = 0,
     packages_buf: [MAX_ARTIFACT_LEN]u8 = @splat(0),
     packages_len: usize = 0,
+    skills_buf: [MAX_ARTIFACT_LEN]u8 = @splat(0),
+    skills_len: usize = 0,
     min_instances: u16 = 1,
     target_instances: u16 = 1,
     max_instances: u16 = 4,
@@ -84,6 +89,10 @@ pub const WorkloadUnit = struct {
     pub fn packages(self: *const WorkloadUnit) []const u8 {
         if (self.packages_len == 0) return "none";
         return self.packages_buf[0..self.packages_len];
+    }
+
+    pub fn skills(self: *const WorkloadUnit) []const u8 {
+        return self.skills_buf[0..self.skills_len];
     }
 };
 
@@ -115,10 +124,18 @@ pub const ParsedCharter = struct {
     volume_deletion_timelock_sec: u32 = 86400,
     forbid_zero_replicas: bool = true,
     forbid_unratified_encryption: bool = true,
+    max_host_stake_pages: u64 = 1_048_576,
 
     // Workload units ([[units]]).
     units: [MAX_CHARTER_UNITS]WorkloadUnit = @splat(.{}),
     unit_count: usize = 0,
+
+    // Bilateral contract & verified directory bundle digests.
+    principal_contract: contract.PrincipalContract = .{},
+    agent_contract: contract.AgentDeliveryContract = .{},
+    bundle_files: [contract.MAX_BUNDLE_FILES]contract.BundleDigestEntry =
+        @splat(.{}),
+    bundle_file_count: usize = 0,
 
     // Computed 256-bit SHA-256 digest of the unsigned canonical Charter text.
     sha256_bytes: [SHA256_DIGEST_LEN]u8 = @splat(0),
@@ -269,6 +286,8 @@ test "parseCharterToml parses Charter, spec, and unit packages" {
     _ = amend;
     _ = ops;
     _ = sign;
+    _ = contract;
+    _ = bundle;
     _ = @import("charter/cmd.zig");
     _ = @import("charter/status.zig");
     _ = @import("charter/whisper.zig");

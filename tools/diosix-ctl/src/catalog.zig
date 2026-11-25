@@ -198,9 +198,7 @@ pub fn parseCatalogToml(
 
     var line_it = std.mem.splitScalar(u8, content, '\n');
     while (line_it.next()) |raw_line| {
-        const comment_idx = std.mem.indexOfScalar(u8, raw_line, '#') orelse
-            raw_line.len;
-        const line = trimAscii(raw_line[0..comment_idx]);
+        const line = common.stripTomlComment(raw_line);
         if (line.len == 0) continue;
 
         if (std.mem.eql(u8, line, "[[image]]")) {
@@ -303,11 +301,6 @@ pub fn findEntryInSlice(
         }
     }
     return null;
-}
-
-/// Finds an official catalog entry by ID, short alias, or filename.
-pub fn findEntry(query: []const u8) ?CatalogEntry {
-    return findEntryInSlice(&OFFICIAL_CATALOG, query);
 }
 
 pub const ImageMetadata = struct {
@@ -425,9 +418,7 @@ const format = @import("catalog/format.zig");
 
 pub const computeSha256Hex = format.computeSha256Hex;
 pub const writeCatalogTable = format.writeCatalogTable;
-pub const formatCatalogTable = format.formatCatalogTable;
 pub const writeCatalogJson = format.writeCatalogJson;
-pub const formatCatalogJson = format.formatCatalogJson;
 
 /// Verifies `data` against an expected 64-character hexadecimal SHA-256 digest.
 pub fn verifySha256Hex(data: []const u8, expected_hex: []const u8) bool {
@@ -449,11 +440,13 @@ pub fn extractSafeFilename(url_or_path: []const u8) ?[]const u8 {
     return base;
 }
 
-test "catalog: findEntry and filename/URL validation" {
+test "catalog: findEntryInSlice and filename/URL validation" {
     std.testing.refAllDecls(@This());
     _ = format;
     _ = @import("tests/catalog.zig");
-    try std.testing.expect(findEntry("steward") != null);
+    try std.testing.expect(
+        findEntryInSlice(&OFFICIAL_CATALOG, "steward") != null,
+    );
     try std.testing.expect(isValidImageName("debian-12.iso"));
     try std.testing.expect(!isValidImageName("../bad.iso"));
 }

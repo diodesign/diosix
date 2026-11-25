@@ -10,7 +10,7 @@ pub const MISSION_PUBKEY_LEN: usize = 32;
 pub const MISSION_SIG_LEN: usize = 64;
 pub const MISSION_SIGN_DOMAIN = "diosix-mission-v1:";
 pub const MISSION_SIGN_MSG_LEN: usize = MISSION_SIGN_DOMAIN.len +
-    CHARTER_HASH_LEN + MISSION_PUBKEY_LEN + 4 + 4 + 1 + 1;
+    CHARTER_HASH_LEN + MISSION_PUBKEY_LEN + 4 + 4 + 1 + 1 + 4;
 
 pub const CharterArgs = extern struct {
     charter_hash: [CHARTER_HASH_LEN]u8 = @splat(0),
@@ -65,7 +65,7 @@ pub const MissionVoteArgs = extern struct {
     rejected_stake_pages: u64 = 0,
 };
 
-/// Build the canonical 92-byte preimage signed by the Principal Ed25519 key.
+/// Build the canonical 96-byte preimage signed by the Principal Ed25519 key.
 pub fn buildMissionSignMessage(
     args: *const MissionArgs,
 ) [MISSION_SIGN_MSG_LEN]u8 {
@@ -87,12 +87,13 @@ pub fn buildMissionSignMessage(
         .little,
     );
     msg[v_off + 8] = args.stake_quorum_pct;
-    msg[v_off + 9] = @truncate(args.flags);
+    msg[v_off + 9] = args.max_stepdown_pct;
+    std.mem.writeInt(u32, msg[v_off + 10 ..][0..4], args.flags, .little);
     return msg;
 }
 
 comptime {
-    std.debug.assert(MISSION_SIGN_MSG_LEN == 92);
+    std.debug.assert(MISSION_SIGN_MSG_LEN == 96);
     std.debug.assert(@sizeOf(CharterArgs) == 64);
     std.debug.assert(@sizeOf(MissionArgs) == 176);
     std.debug.assert(@sizeOf(MissionVoteArgs) == 72);
@@ -103,19 +104,27 @@ test "sbi/governance: ABI sizes and canonical signing preimage" {
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(CharterArgs));
     try std.testing.expectEqual(@as(usize, 176), @sizeOf(MissionArgs));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(MissionVoteArgs));
+    const flag_high: u32 = 1 << 24;
     var args = MissionArgs{
         .version = 7,
         .min_total_replicas = 3,
         .stake_quorum_pct = 67,
+        .max_stepdown_pct = 25,
         .flags = MissionFlags.PROTECT_REPLICAS |
-            MissionFlags.DESTRUCTIVE_ENCRYPT,
+            MissionFlags.DESTRUCTIVE_ENCRYPT |
+            flag_high,
     };
     @memset(&args.charter_hash, 0xaa);
     @memset(&args.principal_pubkey, 0xbb);
     const msg = buildMissionSignMessage(&args);
+    try std.testing.expectEqual(@as(usize, 96), msg.len);
     try std.testing.expectEqualStrings(MISSION_SIGN_DOMAIN, msg[0..18]);
     try std.testing.expectEqual(@as(u8, 7), msg[82]);
     try std.testing.expectEqual(@as(u8, 3), msg[86]);
     try std.testing.expectEqual(@as(u8, 67), msg[90]);
-    try std.testing.expectEqual(@as(u8, 0x05), msg[91]);
+    try std.testing.expectEqual(@as(u8, 25), msg[91]);
+    try std.testing.expectEqual(
+        args.flags,
+        std.mem.readInt(u32, msg[92..96], .little),
+    );
 }

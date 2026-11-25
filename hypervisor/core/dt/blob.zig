@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const debug = @import("../debug.zig");
 const dt = @import("../dt.zig");
 const prop = @import("prop.zig");
 
@@ -106,10 +105,6 @@ pub const DeviceTreeBlob = struct {
         errdefer allocator.free(new_dtb.blob);
         @memcpy(new_dtb.blob, blob[0..blob_size]);
 
-        debug.printf(
-            "Device tree blob at HPA 0x{x}, size = 0x{x}\n",
-            .{ @intFromPtr(blob), blob_size },
-        );
         return new_dtb;
     }
 

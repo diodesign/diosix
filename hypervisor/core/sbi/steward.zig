@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
+const passthrough = @import("../passthrough.zig");
 const debug = @import("../debug.zig");
 const scheduler = @import("../scheduler.zig");
 const sbi_core = @import("../sbi.zig");
@@ -27,6 +29,12 @@ pub fn handleWhisperSend(
     a2: usize,
 ) void {
     const g = vc.getGuest();
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
+        (g.hasParent() and !g.is_steward))
+    {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     if (a1 == 0 or a1 > guest.MAX_PACKET_LEN) {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
@@ -49,39 +57,46 @@ pub fn handleWhisperSend(
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
-    var has_v1 = false;
-    var claimed_cid: usize = 0;
-    if (std.mem.startsWith(u8, msg_buf, "whisper:v1:")) {
-        var it = std.mem.splitScalar(u8, msg_buf["whisper:v1:".len..], ':');
-        _ = it.next();
-        const sender_str = it.next() orelse {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
-        };
-        claimed_cid = std.fmt.parseInt(usize, sender_str, 10) catch {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
-        };
-        has_v1 = true;
+    if (!std.mem.startsWith(u8, msg_buf, "whisper:v1:")) {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
     }
+    var it = std.mem.splitScalar(u8, msg_buf["whisper:v1:".len..], ':');
+    _ = it.next();
+    const sender_str = it.next() orelse {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
+    const claimed_cid = std.fmt.parseInt(usize, sender_str, 10) catch {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
     const dest_cid = a2;
     if (dest_cid == guest.CID_PARENT) {
         const parent = g.parent orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         };
-        if (has_v1 and claimed_cid != g.local_cid) {
+        if (claimed_cid != g.local_cid) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
         sbi_core.deliverToQueue(parent, &parent.whisper_rx, msg_buf);
         reply(vc, ctx, sbi_core.SBI_SUCCESS, msg_len);
     } else if (dest_cid >= guest.CID_FIRST_CHILD) {
+        if (g.hasParent()) {
+            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+            return;
+        }
         const child = g.getGuestByCid(dest_cid) orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         };
-        if (has_v1 and claimed_cid != guest.CID_PARENT and
+        if (!child.is_steward and !child.is_standby_root) {
+            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+            return;
+        }
+        if (claimed_cid != guest.CID_PARENT and
             claimed_cid != guest.CID_SELF)
         {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -106,10 +121,20 @@ pub fn handleWhisperRecv(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     const target_cid = a0;
     const override_entry = a1;
     if ((override_entry & 1) != 0) {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    }
+    if (charter.isCharterSealed() and
+        (!g.is_steward or override_entry != 0))
+    {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
     const root_parent: ?*guest.Guest =
@@ -142,6 +167,10 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     const requested_standby_cid = a0;
     const root_vm: ?*guest.Guest =
         if (!g.hasParent()) g else if (g.is_steward) g.parent else null;
@@ -165,12 +194,19 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        guest.Guest.promoteStandbyRoot(root_vm.?, standby) catch {
+        const old_root = root_vm.?;
+        guest.Guest.promoteStandbyRoot(old_root, standby) catch {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
             return;
         };
         const new_epoch = charter.incrementFailoverEpoch();
+        passthrough.releaseAllForGuest(old_root);
+        const self_terminated = g == old_root;
+        old_root.terminateWithCode(1);
         reply(vc, ctx, sbi_core.SBI_SUCCESS, new_epoch);
+        if (self_terminated and !builtin.is_test) {
+            scheduler.schedule();
+        }
     } else {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }

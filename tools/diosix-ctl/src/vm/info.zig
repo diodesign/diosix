@@ -30,7 +30,6 @@ const InfoOption = enum {
 const TargetAlias = common.TargetAlias;
 
 const OOM_MSG = "Error: Out of memory formatting output.\n";
-const BUF_TOO_SMALL_MSG = "Error: Output buffer too small.\n";
 
 const GUEST_JSON_FMT =
     "{{\"name\":\"{s}\",\"cid\":{d},\"status\":\"{s}\"," ++
@@ -95,16 +94,6 @@ const JsonScratch = struct {
     }
 };
 
-/// Copies `text` into `buf` when it fits; otherwise writes a visible error
-/// message instead of silently truncating or returning nothing.
-fn fitOrReport(buf: []u8, text: []const u8) []const u8 {
-    if (text.len <= buf.len) {
-        @memcpy(buf[0..text.len], text);
-        return buf[0..text.len];
-    }
-    return common.copyStr(buf, BUF_TOO_SMALL_MSG);
-}
-
 /// Formats guest details into a heap string owned by the caller.
 fn allocGuestDetail(
     allocator: std.mem.Allocator,
@@ -146,39 +135,6 @@ fn allocGuestDetail(
     });
 }
 
-/// Fixed-buffer entry point kept for existing callers; when `buf` is too
-/// small (or memory is exhausted) it returns a visible error message.
-pub fn formatGuestDetail(
-    buf: []u8,
-    cid: usize,
-    name: []const u8,
-    vcpus: usize,
-    ram: []const u8,
-    ip: []const u8,
-    trust: []const u8,
-    status: []const u8,
-    disk: []const u8,
-    cdrom: []const u8,
-    json_mode: bool,
-) []const u8 {
-    const allocator = std.heap.page_allocator;
-    const text = allocGuestDetail(
-        allocator,
-        cid,
-        name,
-        vcpus,
-        ram,
-        ip,
-        trust,
-        status,
-        disk,
-        cdrom,
-        json_mode,
-    ) catch return common.copyStr(buf, OOM_MSG);
-    defer allocator.free(text);
-    return fitOrReport(buf, text);
-}
-
 fn printGuestDetail(
     cid: usize,
     name: []const u8,
@@ -213,7 +169,7 @@ fn printGuestDetail(
 }
 
 /// Formats this VM's own info into a heap string owned by the caller.
-fn allocSelfInfo(
+pub fn allocSelfInfo(
     allocator: std.mem.Allocator,
     info: api.GuestInfo,
     json_mode: bool,
@@ -291,21 +247,6 @@ fn allocSelfInfo(
         avail_ram_mb,
         info.child_count,
     });
-}
-
-/// Fixed-buffer entry point kept for existing callers; when `buf` is too
-/// small (or memory is exhausted) it returns a visible error message.
-pub fn formatSelfInfo(
-    buf: []u8,
-    info: api.GuestInfo,
-    json_mode: bool,
-) []const u8 {
-    const allocator = std.heap.page_allocator;
-    const text = allocSelfInfo(allocator, info, json_mode) catch {
-        return common.copyStr(buf, OOM_MSG);
-    };
-    defer allocator.free(text);
-    return fitOrReport(buf, text);
 }
 
 pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
@@ -440,25 +381,14 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
 }
 
-/// Roomy enough for any self-info output in the tests below.
-const TEST_BUF_BYTES: usize = 512;
-
-test "vm_info: formatSelfInfo handles zero and unknown target_arch safely" {
+test "vm_info: allocSelfInfo handles zero and unknown target_arch safely" {
     std.testing.refAllDecls(@This());
-    var buf: [TEST_BUF_BYTES]u8 = undefined;
     const info = std.mem.zeroes(api.GuestInfo);
-    const out = formatSelfInfo(&buf, info, true);
+    const out = try allocSelfInfo(std.testing.allocator, info, true);
+    defer std.testing.allocator.free(out);
     try std.testing.expect(
         std.mem.indexOf(u8, out, "\"architecture\":\"riscv64\"") != null,
     );
-}
-
-test "vm_info: fitOrReport reports instead of truncating silently" {
-    var buf: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("abc", fitOrReport(&buf, "abc"));
-    const out = fitOrReport(&buf, "far too long for the buffer");
-    try std.testing.expect(out.len > 0);
-    try std.testing.expect(std.mem.startsWith(u8, BUF_TOO_SMALL_MSG, out));
 }
 
 test "vm_info: JSON guest detail is never truncated" {

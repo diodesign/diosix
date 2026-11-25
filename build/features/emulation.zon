@@ -124,6 +124,8 @@
         .layer = .rootvm_kernel,
         .status = .active,
         .files = .{
+            "tools/driver/child_mem.c",
+            "tools/driver/containment.h",
             "tools/driver/diosix.h",
             "tools/driver/diosix.c",
             "tools/driver/governance.c",

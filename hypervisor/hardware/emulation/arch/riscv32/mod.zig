@@ -13,13 +13,6 @@ pub const Engine = emulation_native.Engine;
 const riscv = @import("../../../native/cpu/riscv64/mod.zig");
 const riscv_if = @import("interface").riscv;
 
-pub const ExceptionAction = enum {
-    emulated,
-    delivered,
-    unhandled,
-    wfi,
-};
-
 /// Exception delegation mask for medeleg.
 const MEDELEG_DEFAULT: u32 = @truncate(
     riscv_if.DELEGATED_EXCEPTIONS |

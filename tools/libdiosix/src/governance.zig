@@ -116,16 +116,17 @@ pub fn whisperSend(
 pub fn whisperRecv(client: *api.DiosixClient, buffer: []u8) !usize {
     if (buffer.len == 0) return 0;
     const fd = try client.getFd();
+    const req_len: usize = @min(buffer.len, api.MAX_WHISPER_BYTES);
     var args = api.ConsoleArgs{
         .target_cid = 0,
         .data_ptr = @intFromPtr(buffer.ptr),
-        .max_len = buffer.len,
+        .max_len = req_len,
         .actual_len = 0,
     };
     _ = try api.checkIoctlRc(
         linux.ioctl(fd, api.IOCTL_WHISPER_RECV, @intFromPtr(&args)),
     );
-    return @min(@as(usize, @intCast(args.actual_len)), buffer.len);
+    return @min(@as(usize, @intCast(args.actual_len)), req_len);
 }
 
 test "api/governance: mission ioctl constants match ABI offsets" {

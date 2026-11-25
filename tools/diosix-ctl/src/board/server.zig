@@ -16,6 +16,7 @@ const PostPayload = struct {
     topic: []const u8 = "general",
     target_cid: usize = 0,
     body: []const u8,
+    inputs: []const []const u8 = &.{},
 };
 
 pub fn extractQueryParam(query: []const u8, key: []const u8) ?[]const u8 {
@@ -116,12 +117,12 @@ fn handlePostMessage(
         PostPayload,
         allocator,
         req_body,
-        .{ .ignore_unknown_fields = true },
+        .{ .ignore_unknown_fields = false },
     ) catch return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
     defer parsed.deinit();
 
     const p = parsed.value;
-    const rcpt = store.appendPost(
+    const rcpt = store.appendPostWithInputs(
         allocator,
         policy_path,
         store_path,
@@ -129,6 +130,7 @@ fn handlePostMessage(
         p.target_cid,
         p.topic,
         p.body,
+        p.inputs,
     ) catch |err| {
         switch (err) {
             error.LateralMessagingDenied => writeJsonErr(
@@ -136,6 +138,12 @@ fn handlePostMessage(
                 403,
                 "Forbidden",
                 "lateral_messaging_denied",
+            ),
+            error.ParentOnlyTopic => writeJsonErr(
+                cfd,
+                403,
+                "Forbidden",
+                "parent_only_topic",
             ),
             error.SenderMuted => writeJsonErr(
                 cfd,
@@ -154,6 +162,18 @@ fn handlePostMessage(
                 400,
                 "Bad Request",
                 "invalid_topic",
+            ),
+            error.InvalidBodyChars => writeJsonErr(
+                cfd,
+                400,
+                "Bad Request",
+                "invalid_body_chars",
+            ),
+            error.InvalidInputRef, error.TooManyInputRefs => writeJsonErr(
+                cfd,
+                400,
+                "Bad Request",
+                "invalid_inputs",
             ),
             error.EmptyBody => writeJsonErr(
                 cfd,
@@ -256,9 +276,7 @@ pub fn handleBoardClient(
 }
 
 pub fn runServer(port: u16, daemon: bool) !void {
-    if (daemon) {
-        if (net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH) != null) return;
-    }
+    if (net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH) != null) return;
     const listener = try net_http.DownstreamListener.open(port);
     if (daemon) {
         const is_child = try net_http.daemonizeDualServer(
@@ -273,7 +291,7 @@ pub fn runServer(port: u16, daemon: bool) !void {
 
     const allocator = std.heap.page_allocator;
     while (true) {
-        const acc = listener.accept(10) orelse continue;
+        const acc = listener.accept(3) orelse continue;
         defer _ = linux.close(acc.cfd);
         handleBoardClient(
             allocator,

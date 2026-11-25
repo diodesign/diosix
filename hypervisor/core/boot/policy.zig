@@ -40,26 +40,41 @@ pub fn computeRootVmVcpuCount(host_cpu_count: usize) usize {
     );
 }
 
+fn isForbiddenConsoleArg(tok: []const u8) bool {
+    return std.mem.startsWith(u8, tok, "console=") or
+        std.mem.eql(u8, tok, "earlycon") or
+        std.mem.startsWith(u8, tok, "earlycon=");
+}
+
 /// Sanitizes host-supplied `/chosen/bootargs` by stripping control characters,
-/// collapsing consecutive whitespace, and bounding length to `buf.len`.
+/// collapsing consecutive whitespace, dropping host console/earlycon flags,
+/// and bounding length to `buf.len`.
 pub fn sanitizeBootargs(buf: []u8, raw: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     var out_len: usize = 0;
-    var prev_space: bool = false;
-    for (trimmed) |ch| {
-        if (out_len >= buf.len) break;
-        const norm: u8 =
-            if (!std.ascii.isControl(ch) and ch != ' ') ch else ' ';
-        if (norm == ' ') {
-            if (prev_space) continue;
-            prev_space = true;
-        } else {
-            prev_space = false;
+    var i: usize = 0;
+    while (i < raw.len and out_len < buf.len) {
+        while (i < raw.len and
+            (std.ascii.isControl(raw[i]) or raw[i] == ' ')) : (i += 1)
+        {}
+        const start = i;
+        while (i < raw.len and
+            !std.ascii.isControl(raw[i]) and raw[i] != ' ') : (i += 1)
+        {}
+        if (i == start) break;
+        const tok = raw[start..i];
+        if (isForbiddenConsoleArg(tok)) continue;
+        const need_space: usize = if (out_len > 0) 1 else 0;
+        if (out_len + need_space >= buf.len) break;
+        if (need_space > 0) {
+            buf[out_len] = ' ';
+            out_len += 1;
         }
-        buf[out_len] = norm;
-        out_len += 1;
+        const take = @min(buf.len - out_len, tok.len);
+        @memcpy(buf[out_len .. out_len + take], tok[0..take]);
+        out_len += take;
+        if (take < tok.len) break;
     }
-    return std.mem.trimEnd(u8, buf[0..out_len], " ");
+    return buf[0..out_len];
 }
 
 fn isNodeEnabled(device_tree: *const dt.DeviceTree, path: []const u8) bool {
@@ -264,6 +279,11 @@ test "boot policy RAM scaling, vCPU clamping, and bootargs sanitization" {
     const raw2 = "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui";
     const s2 = sanitizeBootargs(&buf, raw2);
     try testing.expectEqualStrings("diosix.mode=live [2J diosix.ui=t", s2);
+
+    var sbuf: [64]u8 = undefined;
+    const raw3 = "console=ttyS0,115200 earlycon earlycon=sbi diosix.mode=live";
+    const s3 = sanitizeBootargs(&sbuf, raw3);
+    try testing.expectEqualStrings("diosix.mode=live", s3);
 
     const mib: usize = 1024 * 1024;
     const gib: usize = 1024 * mib;
