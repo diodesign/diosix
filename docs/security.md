@@ -215,8 +215,8 @@ enforces monotonic allowlists (`# diosix-pkg-allow:`) and denylists
 * On `:8080`, `dsx pkg serve` also exposes attenuated `/v1/mission/` endpoints
   (`manifest.json`, `instructions.md`, `rules.md`, and `skills/<name>/...`)
   scoped strictly to the caller VM's MAC-bound unit allowlist (`skills` CSV)
-  while reserving all built-in `diosix-*` platform skills under
-  `/usr/share/diosix/skills/`.
+  while reserving the `diosix-*` namespace (seven built-in platform skills plus
+  `references/action-schemas.md`) under `/usr/share/diosix/skills/`.
 
 ---
 

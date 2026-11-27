@@ -43,6 +43,7 @@ const HostInstallOption = enum {
     @"--hostname",
     @"--edition",
     @"--personal-image",
+    @"--llm-key-file",
     @"--dma-trusted",
     @"--auto-start",
     @"--stewards",
@@ -152,6 +153,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     var hostname_opt: ?[]const u8 = null;
     var edition_opt: ?[]const u8 = null;
     var personal_img_opt: ?[]const u8 = null;
+    var llm_key_file_opt: ?[]const u8 = null;
     var personal_dma_trusted = false;
     var personal_auto_start = false;
     var enable_stewards = false;
@@ -245,6 +247,17 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                     i += 1;
                     personal_img_opt = std.mem.span(args[i]);
                 },
+                .@"--llm-key-file" => {
+                    if (i + 1 >= args.len) {
+                        printStr(
+                            "Error: Option '--llm-key-file' requires " ++
+                                "a credential file path.\n",
+                        );
+                        return;
+                    }
+                    i += 1;
+                    llm_key_file_opt = std.mem.span(args[i]);
+                },
                 .@"--dma-trusted" => personal_dma_trusted = true,
                 .@"--auto-start" => personal_auto_start = true,
                 .@"--stewards" => enable_stewards = true,
@@ -256,9 +269,9 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                         \\Usage: {s} host install [--mode basic|expert]
                         \\  [--disk <dev>] [--config <diosix-install.toml>]
                         \\  [--edition core|swarm|personal]
-                        \\  [--personal-image <path>] [--dma-trusted]
-                        \\  [--auto-start] [--stewards] [--standby-root]
-                        \\  [--dry-run] [--json]
+                        \\  [--personal-image <path>] [--llm-key-file <path>]
+                        \\  [--dma-trusted] [--auto-start] [--stewards]
+                        \\  [--standby-root] [--dry-run] [--json]
                         \\
                     , .{exe_name});
                     return;
@@ -337,6 +350,15 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     }
     if (edition_opt) |ed| plan.edition = ed;
     if (personal_img_opt) |img| plan.personal_image = img;
+    if (llm_key_file_opt) |kf| {
+        if (!common.isSafeTomlBasicStr(kf) or
+            std.mem.indexOf(u8, kf, "..") != null)
+        {
+            printStr("Error: Invalid '--llm-key-file' path.\n");
+            return;
+        }
+        plan.llm_key_file = kf;
+    }
     if (personal_dma_trusted) plan.personal_dma_trusted = true;
     if (personal_auto_start) plan.personal_auto_start = true;
 

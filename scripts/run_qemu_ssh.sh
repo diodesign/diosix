@@ -7,6 +7,8 @@
 set -eo pipefail
 
 CLI_MODE=0
+NO_RC=0
+RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 SERIAL_LOG="${DIOSIX_SERIAL_LOG:-zig-out/serial.log}"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 SSH_KEY="${DIOSIX_SSH_KEY:-.zig-cache/ssh/id_ed25519}"
@@ -15,6 +17,8 @@ BOOT_TIMEOUT="${DIOSIX_BOOT_TIMEOUT:-120}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) CLI_MODE=1; shift ;;
+        --no-rc) NO_RC=1; shift ;;
+        --rc-file) RC_FILE_ARG="$2"; shift 2 ;;
         --serial-log) SERIAL_LOG="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
         --ssh-key) SSH_KEY="$2"; shift 2 ;;
@@ -23,6 +27,39 @@ while [ $# -gt 0 ]; do
         *) break ;;
     esac
 done
+
+find_diosixrc() {
+    if [ "$NO_RC" -eq 1 ] || [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+        return 1
+    fi
+    if [ -n "$RC_FILE_ARG" ]; then
+        if [ -f "$RC_FILE_ARG" ]; then
+            printf '%s\n' "$RC_FILE_ARG"
+            return 0
+        fi
+        echo "Warning: Credentials file not found: ${RC_FILE_ARG}" >&2
+        return 1
+    fi
+    local dir="$PWD"
+    while true; do
+        if [ -f "${dir}/.diosixrc" ]; then
+            printf '%s\n' "${dir}/.diosixrc"
+            return 0
+        fi
+        [ "$dir" = "/" ] && break
+        dir="$(dirname "$dir")"
+    done
+    if [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ]; then
+        printf '%s\n' "${HOME}/.diosixrc"
+        return 0
+    fi
+    local xdg="${XDG_CONFIG_HOME:-${HOME:-}/.config}/diosix/diosixrc"
+    if [ -n "${HOME:-}" ] && [ -f "$xdg" ]; then
+        printf '%s\n' "$xdg"
+        return 0
+    fi
+    return 1
+}
 
 if [ $# -lt 1 ]; then
     echo "Usage: $0 [--cli] [--serial-log PATH] [--ssh-port PORT] -- QEMU_CMD..." >&2
@@ -88,18 +125,31 @@ QEMU_ERR="${SERIAL_LOG}.stderr"
 : > "$QEMU_ERR"
 QEMU_PID=""
 
+qemu_has_exited() {
+    [ -z "$QEMU_PID" ] && return 0
+    kill -0 "$QEMU_PID" 2>/dev/null || return 0
+    local st
+    st=$(ps -o stat= -p "$QEMU_PID" 2>/dev/null | tr -d ' \t')
+    case "$st" in
+        ""|Z*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 cleanup() {
-    if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    if [ -n "$QEMU_PID" ] && ! qemu_has_exited; then
         # Wait briefly in case dsx host poweroff already initiated shutdown.
         for _ in 1 2 3 4 5; do
-            kill -0 "$QEMU_PID" 2>/dev/null || break
+            qemu_has_exited && break
             sleep 0.2
         done
-        if kill -0 "$QEMU_PID" 2>/dev/null; then
+        if ! qemu_has_exited; then
             kill "$QEMU_PID" 2>/dev/null || true
             sleep 0.2
             kill -9 "$QEMU_PID" 2>/dev/null || true
         fi
+    fi
+    if [ -n "$QEMU_PID" ]; then
         wait "$QEMU_PID" 2>/dev/null || true
     fi
 }
@@ -124,7 +174,7 @@ SSH_OPTS=(
 DEADLINE=$(($(date +%s) + BOOT_TIMEOUT))
 READY=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    if qemu_has_exited; then
         echo "Error: QEMU exited prematurely before SSH became ready." >&2
         cat "$QEMU_ERR" >&2 || true
         exit 1
@@ -143,6 +193,13 @@ if [ "$READY" -ne 1 ]; then
     exit 1
 fi
 
+if RC_FILE=$(find_diosixrc); then
+    echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
+    ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
+        "dsx agent set-key --stdin >/dev/null" < "$RC_FILE" || \
+        echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
+fi
+
 set +e
 if [ "$CLI_MODE" -eq 1 ]; then
     ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 \
@@ -153,7 +210,30 @@ fi
 SSH_RC=$?
 set -e
 
-if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-    exit 0
+if qemu_has_exited; then
+    set +e
+    wait "$QEMU_PID" 2>/dev/null
+    QEMU_RC=$?
+    set -e
+    QEMU_PID=""
+    if [ "$QEMU_RC" -eq 0 ]; then
+        exit 0
+    fi
+fi
+if [ "$SSH_RC" -eq 255 ] && [ -n "$QEMU_PID" ]; then
+    for _ in $(seq 1 25); do
+        if qemu_has_exited; then
+            set +e
+            wait "$QEMU_PID" 2>/dev/null
+            QEMU_RC=$?
+            set -e
+            QEMU_PID=""
+            if [ "$QEMU_RC" -eq 0 ]; then
+                exit 0
+            fi
+            break
+        fi
+        sleep 0.1
+    done
 fi
 exit "$SSH_RC"

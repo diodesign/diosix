@@ -27,6 +27,9 @@ pub const PLATFORM_RESERVED_SKILLS = [_][]const u8{
     "diosix-vm-hierarchy",
     "diosix-charter-and-contracts",
     "diosix-incident-containment",
+    "diosix-quotas-and-budgets",
+    "diosix-workload-provisioning",
+    "diosix-swarm-and-failover",
 };
 
 pub const SkillSource = enum {
@@ -54,6 +57,7 @@ pub const SkillEntry = struct {
 };
 
 pub fn isReservedPlatformSkill(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "diosix-")) return true;
     for (PLATFORM_RESERVED_SKILLS) |res| {
         if (std.mem.eql(u8, res, name)) return true;
     }
@@ -148,6 +152,43 @@ fn unquoteYamlValue(raw: []const u8) []const u8 {
     return trimmed;
 }
 
+const FmKey = enum {
+    name,
+    description,
+    license,
+    compatibility,
+    @"allowed-tools",
+};
+
+fn isBlockScalarIndicator(raw: []const u8) ?bool {
+    const t = common.trimWhitespace(raw);
+    if (std.mem.eql(u8, t, "|") or std.mem.eql(u8, t, "|-") or
+        std.mem.eql(u8, t, "|+"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, t, ">") or std.mem.eql(u8, t, ">-") or
+        std.mem.eql(u8, t, ">+"))
+    {
+        return false;
+    }
+    return null;
+}
+
+fn appendYamlPiece(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    piece: []const u8,
+    literal_newlines: bool,
+) !void {
+    if (piece.len == 0) return;
+    if (buf.items.len + piece.len + 1 > MAX_SKILL_DESC_LEN * 2) return;
+    if (buf.items.len > 0) {
+        try buf.append(allocator, if (literal_newlines) '\n' else ' ');
+    }
+    try buf.appendSlice(allocator, piece);
+}
+
 /// Parses and validates an agentskills.io `SKILL.md` file.
 pub fn parseSkillMd(
     allocator: std.mem.Allocator,
@@ -185,36 +226,52 @@ pub fn parseSkillMd(
     const body_slice = common.trimWhitespace(rest_after_open[body_start..]);
     if (hasControlChars(body_slice, true)) return error.InvalidControlChars;
 
-    var name_val: []const u8 = "";
-    var desc_val: []const u8 = "";
-    var lic_val: []const u8 = "";
-    var compat_val: []const u8 = "";
-    var tools_val: []const u8 = "";
+    var bufs: [5]std.ArrayList(u8) = @splat(.empty);
+    defer for (&bufs) |*b| b.deinit(allocator);
 
-    const FmKey = enum {
-        name,
-        description,
-        license,
-        compatibility,
-        @"allowed-tools",
-    };
+    var active_key: ?FmKey = null;
+    var literal_nl = false;
 
     var lines = std.mem.splitScalar(u8, fm, '\n');
     while (lines.next()) |raw_line| {
-        const line = common.trimWhitespace(raw_line);
-        if (line.len == 0 or line[0] == '#') continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const key = common.trimWhitespace(line[0..colon]);
-        const val = unquoteYamlValue(line[colon + 1 ..]);
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        const indented = no_cr.len > 0 and
+            (no_cr[0] == ' ' or no_cr[0] == '\t');
+        const trimmed = common.trimWhitespace(no_cr);
+        if (trimmed.len == 0) continue;
+        if (!indented and trimmed[0] == '#') {
+            active_key = null;
+            continue;
+        }
+        if (indented) {
+            if (active_key) |ak| {
+                const idx = @backingInt(ak);
+                try appendYamlPiece(allocator, &bufs[idx], trimmed, literal_nl);
+            }
+            continue;
+        }
+        active_key = null;
+        literal_nl = false;
+        const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse continue;
+        const key = common.trimWhitespace(trimmed[0..colon]);
         const fk = std.meta.stringToEnum(FmKey, key) orelse continue;
-        switch (fk) {
-            .name => name_val = val,
-            .description => desc_val = val,
-            .license => lic_val = val,
-            .compatibility => compat_val = val,
-            .@"allowed-tools" => tools_val = val,
+        const idx = @backingInt(fk);
+        bufs[idx].clearRetainingCapacity();
+        active_key = fk;
+        const raw_rhs = trimmed[colon + 1 ..];
+        if (isBlockScalarIndicator(raw_rhs)) |lit| {
+            literal_nl = lit;
+        } else {
+            const val = unquoteYamlValue(raw_rhs);
+            try appendYamlPiece(allocator, &bufs[idx], val, false);
         }
     }
+
+    const name_val = bufs[@backingInt(FmKey.name)].items;
+    const desc_val = bufs[@backingInt(FmKey.description)].items;
+    const lic_val = bufs[@backingInt(FmKey.license)].items;
+    const compat_val = bufs[@backingInt(FmKey.compatibility)].items;
+    const tools_val = bufs[@backingInt(FmKey.@"allowed-tools")].items;
 
     if (!isValidSkillName(name_val)) return error.InvalidSkillName;
     if (expected_dir_name) |exp| {
@@ -235,15 +292,23 @@ pub fn parseSkillMd(
         return error.InvalidSkillTools;
     }
 
-    const n_copy = try allocator.dupe(u8, name_val);
+    const n_copy = try bufs[@backingInt(FmKey.name)].toOwnedSlice(allocator);
     errdefer allocator.free(n_copy);
-    const d_copy = try allocator.dupe(u8, desc_val);
+    const d_copy = try bufs[@backingInt(FmKey.description)].toOwnedSlice(
+        allocator,
+    );
     errdefer allocator.free(d_copy);
-    const l_copy = try allocator.dupe(u8, lic_val);
+    const l_copy = try bufs[@backingInt(FmKey.license)].toOwnedSlice(
+        allocator,
+    );
     errdefer allocator.free(l_copy);
-    const c_copy = try allocator.dupe(u8, compat_val);
+    const c_copy = try bufs[@backingInt(FmKey.compatibility)].toOwnedSlice(
+        allocator,
+    );
     errdefer allocator.free(c_copy);
-    const t_copy = try allocator.dupe(u8, tools_val);
+    const t_copy = try bufs[@backingInt(FmKey.@"allowed-tools")].toOwnedSlice(
+        allocator,
+    );
     errdefer allocator.free(t_copy);
     const b_copy = try allocator.dupe(u8, body_slice);
 
@@ -317,4 +382,38 @@ test "skills: agentskills.io parser, validation, and XML index" {
     const xml = try renderAvailableSkillsXml(alloc, &.{parsed});
     defer alloc.free(xml);
     try t.expect(std.mem.indexOf(u8, xml, "<name>web-ops</name>") != null);
+
+    const folded_md =
+        \\---
+        \\name: web-ops
+        \\description: >-
+        \\  First clause,
+        \\  second clause.
+        \\---
+        \\Body
+    ;
+    var f_parsed = try parseSkillMd(alloc, "web-ops", folded_md, .mission);
+    defer f_parsed.deinit(alloc);
+    try t.expectEqualStrings(
+        "First clause, second clause.",
+        f_parsed.description,
+    );
+
+    const wrapped_md =
+        \\---
+        \\name: web-ops
+        \\description: Relative CID addressing,
+        \\  child lifecycle.
+        \\---
+        \\Body
+    ;
+    var w_parsed = try parseSkillMd(alloc, "web-ops", wrapped_md, .mission);
+    defer w_parsed.deinit(alloc);
+    try t.expectEqualStrings(
+        "Relative CID addressing, child lifecycle.",
+        w_parsed.description,
+    );
+    try t.expect(isReservedPlatformSkill("diosix-quotas-and-budgets"));
+    try t.expect(isReservedPlatformSkill("diosix-future"));
+    try t.expect(!isReservedPlatformSkill("web-ops"));
 }

@@ -17,6 +17,10 @@ const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 /// Tunable periodic Debug serial status interval in seconds (default: 5 min).
 pub const STATUS_INTERVAL_SEC: u64 = config.status_interval_sec;
 
+pub const STATUS_FMT =
+    "Status: vms={} | vcpus={} ({} run, {} wait, {} sleep) | " ++
+    "vm_ram={}{s} used, {}{s} free | hv_ram={}{s} used, {}{s} free\n";
+
 pub const MemFmt = struct {
     val: usize,
     unit: []const u8,
@@ -79,6 +83,36 @@ pub fn formatMem(bytes: usize) MemFmt {
     return .{ .val = bytes / 1024, .unit = "KB" };
 }
 
+/// Formats `snap` into a single telemetry line matching `STATUS_FMT`.
+pub fn formatStatusLine(buf: []u8, snap: Snapshot) ![]const u8 {
+    const vcpus_total = snap.vcpus_running +
+        snap.vcpus_waiting +
+        snap.vcpus_sleeping;
+    const vm_u = formatMem(snap.vm_mem_used_bytes);
+    const vm_a = formatMem(snap.vm_mem_avail_bytes);
+    const hv_u = formatMem(snap.hv_mem_used_bytes);
+    const hv_a = formatMem(snap.hv_mem_avail_bytes);
+    return std.fmt.bufPrint(
+        buf,
+        STATUS_FMT,
+        .{
+            snap.vms_running,
+            vcpus_total,
+            snap.vcpus_running,
+            snap.vcpus_waiting,
+            snap.vcpus_sleeping,
+            vm_u.val,
+            vm_u.unit,
+            vm_a.val,
+            vm_a.unit,
+            hv_u.val,
+            hv_u.unit,
+            hv_a.val,
+            hv_a.unit,
+        },
+    );
+}
+
 /// Collects a point-in-time snapshot of live VMs, vCPUs, and memory usage.
 pub fn collectSnapshot() Snapshot {
     const vc_counts = scheduler.getVcpuCounts();
@@ -102,11 +136,10 @@ pub fn collectSnapshot() Snapshot {
         .vcpus_sleeping = vc_counts.sleeping,
         .vm_mem_used_bytes = acc.rootvm_bytes + child_vm_bytes,
         .vm_mem_avail_bytes = acc.free_pool_bytes,
-        .hv_mem_used_bytes = acc.hv_region_bytes +
+        .hv_mem_used_bytes = (acc.hv_region_bytes -| heap.free_bytes) +
             acc.meta_bytes +
-            heap.inuse_bytes +
             pool_hv_pt_bytes,
-        .hv_mem_avail_bytes = heap.free_bytes + acc.free_pool_bytes,
+        .hv_mem_avail_bytes = heap.free_bytes,
     };
 }
 
@@ -133,16 +166,18 @@ pub fn maybeEmit(now: u64) void {
             cur_dl = observed;
         } else {
             const snap = collectSnapshot();
+            const vcpus_total = snap.vcpus_running +
+                snap.vcpus_waiting +
+                snap.vcpus_sleeping;
             const vm_u = formatMem(snap.vm_mem_used_bytes);
             const vm_a = formatMem(snap.vm_mem_avail_bytes);
             const hv_u = formatMem(snap.hv_mem_used_bytes);
             const hv_a = formatMem(snap.hv_mem_avail_bytes);
             debug.printf(
-                "Status: vms={} vcpus={} run/{} wait/{} sleep " ++
-                    "vm_mem={}{s} used/{}{s} avail " ++
-                    "hv_mem={}{s} used/{}{s} avail\n",
+                STATUS_FMT,
                 .{
                     snap.vms_running,
+                    vcpus_total,
                     snap.vcpus_running,
                     snap.vcpus_waiting,
                     snap.vcpus_sleeping,
@@ -173,6 +208,24 @@ test "status timer clamping, memory formatting, and snapshot accounting" {
     try testing.expectEqual(@as(usize, 512), kib_fmt.val);
     try testing.expectEqualStrings("KB", kib_fmt.unit);
 
+    const mib: usize = 1024 * 1024;
+    var line_buf: [192]u8 = undefined;
+    const line = try formatStatusLine(&line_buf, .{
+        .vms_running = 1,
+        .vcpus_running = 1,
+        .vcpus_waiting = 0,
+        .vcpus_sleeping = 3,
+        .vm_mem_used_bytes = 512 * mib,
+        .vm_mem_avail_bytes = 1318 * mib,
+        .hv_mem_used_bytes = 203 * mib,
+        .hv_mem_avail_bytes = 14 * mib,
+    });
+    try testing.expectEqualStrings(
+        "Status: vms=1 | vcpus=4 (1 run, 0 wait, 3 sleep) | " ++
+            "vm_ram=512MB used, 1318MB free | hv_ram=203MB used, 14MB free\n",
+        line,
+    );
+
     init(0);
     try testing.expectEqual(riscv.TIMER_INFINITY, nextDeadlineTicks());
     try testing.expectEqual(@as(u64, 5000), clampTimer(5000));
@@ -193,6 +246,10 @@ test "status timer clamping, memory formatting, and snapshot accounting" {
     try testing.expectEqual(
         @as(usize, 32 * physmem.PageSize),
         snap.vm_mem_avail_bytes,
+    );
+    try testing.expectEqual(
+        pcore.getHeapStats().free_bytes,
+        snap.hv_mem_avail_bytes,
     );
     init(0);
 }

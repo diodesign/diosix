@@ -57,6 +57,7 @@ pub const InstallPlan = struct {
     personal_image: []const u8 = "",
     personal_dma_trusted: bool = false,
     personal_auto_start: bool = false,
+    llm_key_file: []const u8 = "",
 };
 
 pub fn isValidEdition(edition: []const u8) bool {
@@ -125,6 +126,7 @@ pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
         personal_image,
         personal_dma_trusted,
         personal_auto_start,
+        llm_key_file,
     };
 
     var plan = InstallPlan{ .mode = .expert };
@@ -186,6 +188,13 @@ pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
                     .personal_auto_start => {
                         plan.personal_auto_start =
                             std.mem.eql(u8, val, "true");
+                    },
+                    .llm_key_file => if (val.len > 0 and
+                        val.len < common.MAX_PATH_LEN and
+                        common.isSafeTomlBasicStr(val) and
+                        std.mem.indexOf(u8, val, "..") == null)
+                    {
+                        plan.llm_key_file = val;
                     },
                 }
             }

@@ -10,6 +10,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const cfg_mod = @import("../agent/config.zig");
+const skills = @import("../agent/skills.zig");
 const common = @import("../common.zig");
 const installer = @import("../installer.zig");
 const sysconfig = @import("../sysconfig.zig");
@@ -124,7 +126,12 @@ fn copyFileIfPresentWithMode(
         src_path,
         common.MAX_ELF_FILE_SIZE * 2,
     ) catch return;
-    defer common.unmapBinaryFile(data);
+    defer {
+        if (mode == common.PRIVATE_FILE_MODE and data.len > 0) {
+            std.crypto.secureZero(u8, data);
+        }
+        common.unmapBinaryFile(data);
+    }
     common.writeFileWithMode(dst_path, data, mode) catch {};
 }
 
@@ -132,9 +139,45 @@ fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
     copyFileIfPresentWithMode(src_path, dst_path, common.DEFAULT_FILE_MODE);
 }
 
+fn seedExplicitLlmKey(
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+    src_path: []const u8,
+) !void {
+    const raw = try skills.readRegularFileNoFollow(
+        allocator,
+        linux.AT.FDCWD,
+        src_path,
+        16 * 1024,
+    );
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    var creds = cfg_mod.parseCredentialsText(raw);
+    defer creds.deinit();
+    const prov = creds.provider orelse if (creds.apiKey().len > 0)
+        cfg_mod.AgentProvider.openrouter
+    else
+        return;
+    if (prov == .parent or prov == .auto) return error.InvalidConfigValue;
+    const dst = try allocator.print("{s}/keys/llm.secret", .{root_dir});
+    defer allocator.free(dst);
+    try cfg_mod.writeSecretCredentialsToPath(
+        allocator,
+        dst,
+        prov,
+        creds.apiKey(),
+        if (creds.endpoint().len > 0) creds.endpoint() else null,
+        if (creds.model().len > 0) creds.model() else null,
+        creds.default_thinking,
+    );
+}
+
 fn seedKeyFiles(
     allocator: std.mem.Allocator,
     root_dir: []const u8,
+    llm_key_file: []const u8,
 ) !void {
     const KeySeed = struct {
         name: []const u8,
@@ -148,6 +191,7 @@ fn seedKeyFiles(
             .name = "dropbear_ed25519_host_key",
             .mode = common.PRIVATE_FILE_MODE,
         },
+        .{ .name = "llm.secret", .mode = common.PRIVATE_FILE_MODE },
     };
     for (key_files) |kf| {
         const src = try allocator.print(
@@ -163,6 +207,9 @@ fn seedKeyFiles(
         if (!std.mem.eql(u8, src, dst)) {
             copyFileIfPresentWithMode(src, dst, kf.mode);
         }
+    }
+    if (llm_key_file.len > 0) {
+        try seedExplicitLlmKey(allocator, root_dir, llm_key_file);
     }
 }
 
@@ -253,7 +300,7 @@ fn seedTargetRoot(
     );
     defer allocator.free(slot_a_elf);
     copyFileIfPresent(sysconfig.DEFAULT_GUEST_IMAGE_PATH, slot_a_elf);
-    try seedKeyFiles(allocator, root_dir);
+    try seedKeyFiles(allocator, root_dir, plan.llm_key_file);
 }
 
 /// Applies `plan` to `plan.target_disk`, partitioning and formatting unmounted
@@ -336,77 +383,50 @@ pub fn applyInstallPlan(
                 "p"
             else
                 "";
-        const part1_z = try allocator.printSentinel(
-            "{s}{s}1",
-            .{ plan.target_disk, p_sep },
-            0,
-        );
-        defer allocator.free(part1_z);
-        const part2_z = try allocator.printSentinel(
-            "{s}{s}2",
-            .{ plan.target_disk, p_sep },
-            0,
-        );
-        defer allocator.free(part2_z);
-        const part3_z = try allocator.printSentinel(
-            "{s}{s}3",
-            .{ plan.target_disk, p_sep },
-            0,
-        );
-        defer allocator.free(part3_z);
+        var parts: [3][:0]u8 = undefined;
+        var p_cnt: usize = 0;
+        defer for (parts[0..p_cnt]) |pz| allocator.free(pz);
+        for (0..3) |idx| {
+            parts[idx] = try allocator.printSentinel(
+                "{s}{s}{d}",
+                .{ plan.target_disk, p_sep, idx + 1 },
+                0,
+            );
+            p_cnt += 1;
+        }
 
         const mkfs_vfat_bin = sysconfig.resolveBin(
             sysconfig.MKFS_VFAT_BIN,
             sysconfig.MKFS_VFAT_LOCAL_BIN,
         );
         if (common.fileExistsPath(mkfs_vfat_bin.ptr) and
-            common.fileExistsPath(part1_z.ptr))
+            common.fileExistsPath(parts[0].ptr))
         {
-            const vfat_argv: [*:null]const ?[*:0]const u8 =
-                &[_:null]?[*:0]const u8{
-                    mkfs_vfat_bin.ptr,
-                    "-n",
-                    "DIOSIX_BOOT",
-                    part1_z.ptr,
-                    null,
-                };
-            _ = common.runSubprocess(vfat_argv);
+            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+                mkfs_vfat_bin.ptr, "-n", "DIOSIX_BOOT", parts[0].ptr, null,
+            });
         }
         const mkfs_ext4_bin = sysconfig.resolveBin(
             sysconfig.MKFS_EXT4_BIN,
             sysconfig.MKFS_EXT4_LOCAL_BIN,
         );
         if (common.fileExistsPath(mkfs_ext4_bin.ptr) and
-            common.fileExistsPath(part2_z.ptr))
+            common.fileExistsPath(parts[1].ptr))
         {
-            const state_argv: [*:null]const ?[*:0]const u8 =
-                &[_:null]?[*:0]const u8{
-                    mkfs_ext4_bin.ptr,
-                    "-F",
-                    "-q",
-                    "-L",
-                    "DIOSIX_STATE",
-                    part2_z.ptr,
-                    null,
-                };
-            _ = common.runSubprocess(state_argv);
+            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+                mkfs_ext4_bin.ptr, "-F",         "-q", "-L",
+                "DIOSIX_STATE",    parts[1].ptr, null,
+            });
         }
         if (common.fileExistsPath(mkfs_ext4_bin.ptr)) {
-            const data_dev = if (common.fileExistsPath(part3_z.ptr))
-                part3_z.ptr
+            const data_dev = if (common.fileExistsPath(parts[2].ptr))
+                parts[2].ptr
             else
                 target_z.ptr;
-            const data_argv: [*:null]const ?[*:0]const u8 =
-                &[_:null]?[*:0]const u8{
-                    mkfs_ext4_bin.ptr,
-                    "-F",
-                    "-q",
-                    "-L",
-                    "DIOSIX_DATA",
-                    data_dev,
-                    null,
-                };
-            _ = common.runSubprocess(data_argv);
+            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+                mkfs_ext4_bin.ptr, "-F",     "-q", "-L",
+                "DIOSIX_DATA",     data_dev, null,
+            });
 
             makeDirPath(sysconfig.RUN_DIOSIX_DIR, 0o755);
             const pid_val: u32 = @bitCast(linux.getpid());
@@ -419,23 +439,12 @@ pub fn applyInstallPlan(
             _ = linux.mkdir(mnt_z.ptr, 0o700);
             defer _ = linux.rmdir(mnt_z.ptr);
 
-            const mount_argv: [*:null]const ?[*:0]const u8 =
-                &[_:null]?[*:0]const u8{
-                    sysconfig.MOUNT_BIN,
-                    data_dev,
-                    mnt_z.ptr,
-                    null,
-                };
-            if (common.runSubprocess(mount_argv) == 0) {
-                defer {
-                    const umount_argv: [*:null]const ?[*:0]const u8 =
-                        &[_:null]?[*:0]const u8{
-                            sysconfig.UMOUNT_BIN,
-                            mnt_z.ptr,
-                            null,
-                        };
-                    _ = common.runSubprocess(umount_argv);
-                }
+            if (common.runSubprocess(&[_:null]?[*:0]const u8{
+                sysconfig.MOUNT_BIN, data_dev, mnt_z.ptr, null,
+            }) == 0) {
+                defer _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+                    sysconfig.UMOUNT_BIN, mnt_z.ptr, null,
+                });
                 try seedTargetRoot(allocator, mnt_z, plan, rec_toml);
                 return;
             }

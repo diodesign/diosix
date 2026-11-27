@@ -113,13 +113,25 @@ write only the boot banner, hardware summary, root VM start line, periodic
 status lines, and hypervisor crashes to `zig-out/serial.log` (or `./serial.log`
 from `run-diosix.sh`):
 
+```text
+Status: vms=1 | vcpus=4 (1 run, 0 wait, 3 sleep) |
+  vm_ram=512MB used, 1318MB free | hv_ram=203MB used, 14MB free
+```
+
 ```bash
 # Watch Debug M-mode boot and 5-minute status lines in a second terminal
 tail -f zig-out/serial.log
 ```
 
+The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) also
+search upward from `$PWD` to `/` (then `~/.diosixrc` and
+`~/.config/diosix/diosixrc`) for a gitignored `.diosixrc` credential file. When
+found, the launcher pipes it over SSH into `dsx agent set-key --stdin`
+(`/var/lib/diosix/keys/llm.secret`, mode `0600`) instead of passing secrets on
+`/proc/cmdline`. Pass `--no-rc` (or set `DIOSIX_NO_RC=1`) to skip auto-loading.
+
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
-VM to shut down QEMU cleanly.
+VM to shut down QEMU cleanly with exit status `0`.
 
 ---
 
@@ -152,8 +164,9 @@ branch (`git checkout gui`).
 
 From a live session, `dsx host install` partitions an NVMe, VirtIO, or SATA
 disk with GPT boot, state, and data partitions and initializes the persistent
-data volume. To flash a bootable standalone image onto raw media for physical
-boards, see [Booting on physical RISC-V boards][phys-boards].
+data volume (preserving `/var/lib/diosix/keys/llm.secret` when present, or
+importing `--llm-key-file`). To flash a bootable standalone image onto raw media
+for physical boards, see [Booting on physical RISC-V boards][phys-boards].
 
 [phys-boards]: build.md#booting-on-physical-risc-v-boards
 

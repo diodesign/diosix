@@ -19,11 +19,13 @@ interface across hosts and guest virtual machines (VMs):
 * Release hypervisor builds emit zero bytes on the physical host serial port.
   Debug builds stream only the boot banner and version, detected hardware
   summary, embedded root VM summary and start confirmation, a tunable 5-minute
-  (`STATUS_INTERVAL_SEC`) one-line telemetry update, and M-mode crash or
-  diagnostic messages directly to serial without log buffering.
+  (`STATUS_INTERVAL_SEC`) one-line telemetry update (`Status: vms=1 | vcpus=4`
+  `... | vm_ram=... | hv_ram=...`), and M-mode crash or diagnostic messages
+  directly to serial without log buffering.
 * QEMU launchers (`run_qemu_ssh.sh`, `run-diosix.sh`, and `run-qemu.sh`) direct
   serial output to `zig-out/serial.log` (or `./serial.log`) for `tail -f`
-  monitoring and connect automatically via SSH once the guest comes online.
+  monitoring, inject any discovered `.diosixrc` credentials over SSH stdin into
+  `/var/lib/diosix/keys/llm.secret`, and exit cleanly on `dsx host poweroff`.
 * Workloads requiring graphical or browser interfaces serve web apps or remote
   network protocols over their isolated virtual network. The legacy native
   desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU scanout bridge remain

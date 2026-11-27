@@ -6,19 +6,18 @@
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../api.zig");
-const charter_mod = @import("../charter.zig");
-const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
+const console = @import("../console.zig");
 const net_http = @import("../net/http.zig");
-const registry = @import("../registry.zig");
-const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const admin = @import("admin.zig");
 const cfg_mod = @import("config.zig");
 const gateway = @import("gateway.zig");
+const ledger = @import("ledger.zig");
 const skills = @import("skills.zig");
-
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+pub const context = @import("chat/context.zig");
+pub const editor = @import("chat/editor.zig");
+pub const tui = @import("chat/tui.zig");
 
 const SkillOption = enum {
     @"--ref",
@@ -165,79 +164,7 @@ pub fn buildChatContextAlloc(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
 ) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-
-    if (charter_ops.loadActiveCharterFile()) |active| {
-        const audit = charter_mod.contract.evaluatePrincipalContract(
-            allocator,
-            client,
-            &active,
-        );
-        const ln = try allocator.print(
-            "Charter: {s} v{d} (goal: {s})\n" ++
-                "Contract: {s} ({s}) - {s}\n",
-            .{
-                active.id(),
-                active.version,
-                active.goal(),
-                if (audit.fulfilled) "FULFILLED" else "BREACHED",
-                audit.reasonCode(),
-                audit.details(),
-            },
-        );
-        defer allocator.free(ln);
-        try out.appendSlice(allocator, ln);
-    } else {
-        try out.appendSlice(allocator, "Charter: none deployed\n");
-    }
-
-    if (common.readBinaryFile(
-        sysconfig.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    )) |reg| {
-        defer common.unmapBinaryFile(reg);
-        var cnt: usize = 0;
-        var it = registry.GuestRegistryIter.init(reg);
-        while (it.next()) |_| cnt += 1;
-        const gl = try allocator.print("Child VMs registered: {d}\n", .{cnt});
-        defer allocator.free(gl);
-        try out.appendSlice(allocator, gl);
-    } else |_| {}
-
-    const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
-    if (lo_ip != 0) {
-        if (net_http.httpClientRequest(
-            allocator,
-            lo_ip,
-            sysconfig.DEFAULT_BOARD_PORT,
-            "GET",
-            "/v1/messages?topic=contract",
-            null,
-            "",
-            16 * 1024,
-        )) |resp| {
-            defer resp.deinit(allocator);
-            if (resp.status == 200 and resp.body.len > 2) {
-                const clip = @min(resp.body.len, 1024);
-                try out.appendSlice(allocator, "Contract board events: ");
-                try out.appendSlice(allocator, resp.body[0..clip]);
-                try out.append(allocator, '\n');
-            }
-        } else |_| {}
-    }
-
-    if (skills.listSkills(allocator, null)) |items| {
-        defer skills.freeSkills(allocator, items);
-        if (items.len > 0) {
-            const xml = try skills.renderAvailableSkillsXml(allocator, items);
-            defer allocator.free(xml);
-            try out.appendSlice(allocator, xml);
-            try out.append(allocator, '\n');
-        }
-    } else |_| {}
-
-    return out.toOwnedSlice(allocator);
+    return context.buildChatContextAlloc(allocator, client, "", "");
 }
 
 fn appendChatHistory(
@@ -284,74 +211,154 @@ fn appendChatHistory(
         {};
 }
 
+fn printJsonChatTurn(
+    allocator: std.mem.Allocator,
+    prov: []const u8,
+    ans: []const u8,
+) void {
+    const a_esc = common.escapeJsonAlloc(allocator, ans) catch return;
+    defer allocator.free(a_esc);
+    const p_esc = common.escapeJsonAlloc(allocator, prov) catch return;
+    defer allocator.free(p_esc);
+    common.printFmt(
+        "{{\"provider\":\"{s}\",\"response\":\"{s}\"}}\n",
+        .{ p_esc, a_esc },
+    );
+}
+
 fn answerChatTurn(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     question: []const u8,
+    thinking_override: ?cfg_mod.ThinkingLevel,
     json_f: bool,
 ) void {
-    const ctx_sys = buildChatContextAlloc(allocator, client) catch
-        (allocator.dupe(u8, "") catch return);
-    defer allocator.free(ctx_sys);
-
+    const tty = console.isTty(linux.STDOUT_FILENO) and !json_f;
     var cfg = cfg_mod.loadAgentConfig(allocator, net_http.isHasParent(client));
     defer cfg.deinit();
 
-    var prov_used: []const u8 = @tagName(cfg.resolved_provider);
-    var ans_owned: []u8 = undefined;
     if (cfg.resolved_provider == .policy) {
-        ans_owned = allocator.print(
-            "Diosix Supervisor Status:\n{s}",
-            .{ctx_sys},
-        ) catch return;
-    } else {
-        const res = gateway.queryLocalGatewayOrDirect(
+        const st = tui.formatSupervisorStatusAlloc(
             allocator,
             client,
-            ctx_sys,
+            thinking_override,
+        ) catch return;
+        defer allocator.free(st);
+        const offline_msg = allocator.print(
+            "[Offline policy mode — no LLM configured; add " ++
+                "OPENROUTER_API_KEY to .diosixrc or run " ++
+                "'dsx agent set-key --stdin']\n{s}",
+            .{st},
+        ) catch return;
+        defer allocator.free(offline_msg);
+        if (json_f) {
+            printJsonChatTurn(allocator, "policy", offline_msg);
+        } else {
+            const ren = tui.renderMarkdownAlloc(
+                allocator,
+                offline_msg,
+                tty,
+            ) catch offline_msg;
+            defer if (ren.ptr != offline_msg.ptr) allocator.free(ren);
+            common.printFmt("{s}\n", .{ren});
+        }
+        return;
+    }
+
+    const ctx_sys = context.buildChatContextAlloc(
+        allocator,
+        client,
+        question,
+        "",
+    ) catch (allocator.dupe(u8, "") catch return);
+    defer allocator.free(ctx_sys);
+
+    const eff_tier = thinking_override orelse cfg.default_thinking;
+    tui.showProgress(tty, "Thinking...");
+    const res = gateway.queryLocalGatewayOrDirect(
+        allocator,
+        client,
+        ctx_sys,
+        question,
+        eff_tier,
+        512,
+        "text",
+    ) catch |e| {
+        tui.clearProgress(tty);
+        common.printApiError("Query agent chat", e);
+        return;
+    };
+    tui.clearProgress(tty);
+    defer res.deinit(allocator);
+
+    var prov_owned: []u8 = undefined;
+    var ans_owned: []u8 = undefined;
+    var final_tier: cfg_mod.ThinkingLevel = res.thinking_used;
+    var final_usage: ledger.UsageSummary = res.usage;
+
+    var scratchpad = std.ArrayList(u8).empty;
+    defer scratchpad.deinit(allocator);
+    var loaded_labels = std.ArrayList(u8).empty;
+    defer loaded_labels.deinit(allocator);
+
+    if (context.parseSkillDirectivesAlloc(
+        allocator,
+        res.answer,
+        &scratchpad,
+        &loaded_labels,
+    )) {
+        if (!json_f) tui.printSkillTrace(tty, loaded_labels.items);
+        const ctx2 = context.buildChatContextAlloc(
+            allocator,
+            client,
             question,
-            cfg.default_thinking,
+            scratchpad.items,
+        ) catch (allocator.dupe(u8, ctx_sys) catch return);
+        defer allocator.free(ctx2);
+
+        tui.showProgress(tty, "Synthesizing answer...");
+        const res2 = gateway.queryLocalGatewayOrDirect(
+            allocator,
+            client,
+            ctx2,
+            question,
+            eff_tier,
             512,
             "text",
         ) catch |e| {
+            tui.clearProgress(tty);
             common.printApiError("Query agent chat", e);
             return;
         };
-        defer res.deinit(allocator);
-        prov_used = res.provider;
-        ans_owned = allocator.dupe(u8, res.answer) catch return;
-    }
-    defer allocator.free(ans_owned);
-    appendChatHistory(allocator, question, ans_owned);
-
-    if (json_f) {
-        const a_esc = common.escapeJsonAlloc(allocator, ans_owned) catch return;
-        defer allocator.free(a_esc);
-        const p_esc = common.escapeJsonAlloc(allocator, prov_used) catch return;
-        defer allocator.free(p_esc);
-        common.printFmt(
-            "{{\"provider\":\"{s}\",\"response\":\"{s}\"}}\n",
-            .{ p_esc, a_esc },
-        );
+        tui.clearProgress(tty);
+        defer res2.deinit(allocator);
+        prov_owned = allocator.dupe(u8, res2.provider) catch return;
+        ans_owned = allocator.dupe(u8, res2.answer) catch {
+            allocator.free(prov_owned);
+            return;
+        };
+        final_tier = res2.thinking_used;
+        final_usage = res2.usage;
     } else {
-        common.printFmt("{s}\n", .{ans_owned});
+        prov_owned = allocator.dupe(u8, res.provider) catch return;
+        ans_owned = allocator.dupe(u8, res.answer) catch {
+            allocator.free(prov_owned);
+            return;
+        };
     }
-}
+    defer allocator.free(prov_owned);
+    defer allocator.free(ans_owned);
 
-fn readStdinLine(buf: []u8) ?[]const u8 {
-    var len: usize = 0;
-    while (len < buf.len) {
-        var ch: [1]u8 = undefined;
-        const rc: isize = @bitCast(linux.read(0, &ch, 1));
-        if (rc == E_INTR) continue;
-        if (rc <= 0) return if (len == 0) null else buf[0..len];
-        if (ch[0] == '\n') return buf[0..len];
-        if (ch[0] != '\r') {
-            buf[len] = ch[0];
-            len += 1;
-        }
+    appendChatHistory(allocator, question, ans_owned);
+    if (json_f) {
+        printJsonChatTurn(allocator, prov_owned, ans_owned);
+    } else {
+        const ren = tui.renderMarkdownAlloc(allocator, ans_owned, tty) catch
+            ans_owned;
+        defer if (ren.ptr != ans_owned.ptr) allocator.free(ren);
+        common.printFmt("{s}\n", .{ren});
+        tui.printUsageFooter(tty, prov_owned, final_tier, final_usage);
     }
-    return buf[0..len];
 }
 
 pub fn cmdChat(
@@ -380,29 +387,73 @@ pub fn cmdChat(
     }
 
     if (once_msg) |msg| {
-        answerChatTurn(allocator, client, msg, json_f);
+        answerChatTurn(allocator, client, msg, null, json_f);
         return;
     }
 
-    common.printStr(
-        "Diosix Agent Chat (type 'exit' or Ctrl-D to quit).\n",
-    );
-    var line_buf: [2048]u8 = undefined;
+    const tty_in = console.isTty(linux.STDIN_FILENO);
+    const tty_out = console.isTty(linux.STDOUT_FILENO) and !json_f;
+    var session_thinking: ?cfg_mod.ThinkingLevel = null;
+    if (!json_f) {
+        tui.printWelcomeBanner(allocator, client, session_thinking);
+    }
+
+    const sk_items = skills.listSkills(allocator, null) catch null;
+    defer if (sk_items) |items| skills.freeSkills(allocator, items);
+    var sk_names = std.ArrayList([]const u8).empty;
+    defer sk_names.deinit(allocator);
+    if (sk_items) |items| {
+        for (items) |s| sk_names.append(allocator, s.name) catch break;
+    }
+
+    var ed = editor.ChatEditor{};
+    defer ed.deinit(allocator);
+    ed.seedFromHistoryFile(allocator, sysconfig.AGENT_CHAT_HISTORY_PATH);
+
+    const prompt: []const u8 = if (tty_in and tty_out)
+        "\x1b[1;36m❯\x1b[0m "
+    else
+        "diosix> ";
+
     while (true) {
-        common.printStr("diosix> ");
-        const raw = readStdinLine(&line_buf) orelse break;
-        const trimmed = common.trimWhitespace(raw);
-        if (trimmed.len == 0) continue;
-        if (std.mem.eql(u8, trimmed, "exit") or
-            std.mem.eql(u8, trimmed, "/quit"))
-        {
-            break;
+        const outcome = ed.readLineAlloc(
+            allocator,
+            prompt,
+            sk_names.items,
+        ) catch break;
+        switch (outcome) {
+            .eof => break,
+            .interrupted => continue,
+            .line => |raw| {
+                defer allocator.free(raw);
+                const trimmed = common.trimWhitespace(raw);
+                if (trimmed.len == 0) continue;
+                if (tui.isExitCommand(trimmed)) break;
+                if (tui.tryHandleSlashCommand(
+                    allocator,
+                    client,
+                    trimmed,
+                    &session_thinking,
+                )) {
+                    continue;
+                }
+                ed.pushHistory(allocator, trimmed);
+                answerChatTurn(
+                    allocator,
+                    client,
+                    trimmed,
+                    session_thinking,
+                    json_f,
+                );
+            },
         }
-        answerChatTurn(allocator, client, trimmed, json_f);
     }
 }
 
 test "agent/chat: builds supervisor context on mock client" {
+    _ = context;
+    _ = editor;
+    _ = tui;
     std.testing.refAllDecls(@This());
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
     const ctx = try buildChatContextAlloc(std.testing.allocator, &client);

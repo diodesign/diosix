@@ -9,7 +9,11 @@ const sysconfig = @import("../sysconfig.zig");
 pub const parser = @import("config/parser.zig");
 
 pub const parseAgentToml = parser.parseAgentToml;
+pub const ParsedCredentials = parser.ParsedCredentials;
+pub const parseCredentialsText = parser.parseCredentialsText;
 pub const applySecretFileContent = parser.applySecretFileContent;
+pub const formatSecretKeyFileAlloc = parser.formatSecretKeyFileAlloc;
+pub const writeSecretCredentialsToPath = parser.writeSecretCredentialsToPath;
 pub const writeSecretKeyFile = parser.writeSecretKeyFile;
 pub const applyEnvironBufferWithPolicy = parser.applyEnvironBufferWithPolicy;
 

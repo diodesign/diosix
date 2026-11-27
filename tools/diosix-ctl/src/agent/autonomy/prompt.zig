@@ -38,10 +38,33 @@ pub fn buildSystemPromptAlloc(
 
     try out.appendSlice(
         allocator,
-        "Return JSON: {\"summary\":\"...\",\"actions\":[{\"action\":" ++
-            "\"write_file|install_pkg|spawn_vm|stop_vm|run_cmd|sync_http|" ++
-            "report_board|delegate_task|ssh_child|grant_quota|" ++
-            "read_skill|read_skill_ref|noop\",...}]}\n",
+        "Role: Autonomous Diosix VM agent in a hardware-isolated capability " ++
+            "tree.\n" ++
+            "Topology: CID 0=parent, CID 1=self, CID>=2=direct children. " ++
+            "Use :8485 board & SSH; no sibling/host-serial access.\n" ++
+            "Progressive skills: on Turn 1, inspect <available_skills>; if " ++
+            "<loaded_skills> lacks needed runbooks or schemas, emit ONLY " ++
+            "`read_skill` or `read_skill_ref` actions with NO mutating " ++
+            "actions and you will be invoked again with them loaded.\n" ++
+            "Once a turn executes any mutating action, the step finishes " ++
+            "and posts `task_receipt`.\n" ++
+            "When [CONTRACT] status=BREACHED, do not thrash provisioning; " ++
+            "report the breach clause on topic=\"ops\" and keep healthy " ++
+            "VMs running.\n" ++
+            "Return strict JSON (max 8 actions): " ++
+            "{\"summary\":\"...\",\"actions\":[{\"action\":\"...\",...}]}\n" ++
+            "Action fields:\n" ++
+            "- read_skill: {\"action\":\"read_skill\",\"skill\":\"NAME\"}\n" ++
+            "- read_skill_ref: {\"action\":\"read_skill_ref\"," ++
+            "\"skill\":\"NAME\",\"ref\":\"references/action-schemas.md\"}\n" ++
+            "- spawn_vm: name, [image, ram, leaf, tokens, budget_usd, " ++
+            "max_thinking]\n" ++
+            "- stop_vm: target | delegate_task: target, body\n" ++
+            "- grant_quota: target, [tokens, budget_usd, max_thinking]\n" ++
+            "- ssh_child: target, argv|cmd | run_cmd: argv (no shells)\n" ++
+            "- write_file: path (/var/lib/diosix/agent/ or /tmp/), content\n" ++
+            "- install_pkg: package | sync_http: from_vm, to_vm, port, key\n" ++
+            "- report_board: topic (ops|alert|task_status), body | noop\n",
     );
 
     if (readClippedDoc(

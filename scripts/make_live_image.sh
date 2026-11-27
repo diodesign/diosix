@@ -233,12 +233,16 @@ MODE="live"
 SSH_PORT="2222"
 SERIAL_LOG="${DIR}/serial.log"
 SSH_KEY="${DIR}/.diosix-ssh-id_ed25519"
+NO_RC=0
+RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 DEMO=""
 EXTRA=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) DEMO="cli"; shift ;;
+        --no-rc) NO_RC=1; shift ;;
+        --rc-file) RC_FILE_ARG="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
         --serial-log) SERIAL_LOG="$2"; shift 2 ;;
         --ssh-key) SSH_KEY="$2"; shift 2 ;;
@@ -248,6 +252,38 @@ while [ $# -gt 0 ]; do
         *) EXTRA+=("$1"); shift ;;
     esac
 done
+
+find_diosixrc() {
+    if [ "$NO_RC" -eq 1 ] || [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+        return 1
+    fi
+    if [ -n "$RC_FILE_ARG" ]; then
+        [ -f "$RC_FILE_ARG" ] && { printf '%s\n' "$RC_FILE_ARG"; return 0; }
+        echo "Warning: Credentials file not found: ${RC_FILE_ARG}" >&2
+        return 1
+    fi
+    local dir="$PWD"
+    while true; do
+        [ -f "${dir}/.diosixrc" ] && { printf '%s\n' "${dir}/.diosixrc"; return 0; }
+        [ "$dir" = "/" ] && break
+        dir="$(dirname "$dir")"
+    done
+    [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ] && { printf '%s\n' "${HOME}/.diosixrc"; return 0; }
+    local xdg="${XDG_CONFIG_HOME:-${HOME:-}/.config}/diosix/diosixrc"
+    [ -n "${HOME:-}" ] && [ -f "$xdg" ] && { printf '%s\n' "$xdg"; return 0; }
+    return 1
+}
+
+qemu_has_exited() {
+    [ -z "$QEMU_PID" ] && return 0
+    kill -0 "$QEMU_PID" 2>/dev/null || return 0
+    local st
+    st=$(ps -o stat= -p "$QEMU_PID" 2>/dev/null | tr -d ' \t')
+    case "$st" in
+        ""|Z*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 mkdir -p "$(dirname "$SSH_KEY")" "$(dirname "$SERIAL_LOG")"
 if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
@@ -261,8 +297,10 @@ APPEND="diosix.mode=${MODE} diosix.ssh_ed25519=${PUB_B64}"
 : > "$SERIAL_LOG"
 QEMU_PID=""
 cleanup() {
-    if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    if [ -n "$QEMU_PID" ] && ! qemu_has_exited; then
         kill "$QEMU_PID" 2>/dev/null || true
+    fi
+    if [ -n "$QEMU_PID" ]; then
         wait "$QEMU_PID" 2>/dev/null || true
     fi
 }
@@ -285,19 +323,47 @@ SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2)
 DEADLINE=$(($(date +%s) + 120))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-    kill -0 "$QEMU_PID" 2>/dev/null || exit 1
+    qemu_has_exited && exit 1
     if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
 
+if RC_FILE=$(find_diosixrc); then
+    echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
+    ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
+        "dsx agent set-key --stdin >/dev/null" < "$RC_FILE" || \
+        echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
+fi
+
+set +e
 if [ "$DEMO" = "cli" ]; then
     ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 \
         "dsx run /var/lib/diosix/images/default.elf --name cli-guest --vcpus 2 --ram 256M >/dev/null 2>&1 || true; exec dsx console cli-guest"
 else
     ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1
 fi
+SSH_RC=$?
+set -e
+
+if qemu_has_exited; then
+    set +e; wait "$QEMU_PID" 2>/dev/null; QEMU_RC=$?; set -e
+    QEMU_PID=""
+    [ "$QEMU_RC" -eq 0 ] && exit 0
+fi
+if [ "$SSH_RC" -eq 255 ] && [ -n "$QEMU_PID" ]; then
+    for _ in $(seq 1 25); do
+        if qemu_has_exited; then
+            set +e; wait "$QEMU_PID" 2>/dev/null; QEMU_RC=$?; set -e
+            QEMU_PID=""
+            [ "$QEMU_RC" -eq 0 ] && exit 0
+            break
+        fi
+        sleep 0.1
+    done
+fi
+exit "$SSH_RC"
 EOF
 chmod +x "$RUN_QEMU_SH"
 

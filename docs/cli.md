@@ -122,6 +122,10 @@ dsx host <info [--json]|install [options]|reboot|poweroff|shutdown>
     `/var/lib/diosix/state/edition` (adopted on persistent boots).
   * `--personal-image <path>`: Configures the desktop image path stored in
     `/var/lib/diosix/etc/personal.toml` for Personal edition hosts.
+  * `--llm-key-file <path>`: Imports `.diosixrc`, TOML, or raw upstream LLM
+    credentials into the installed `DIOSIX_DATA` volume (`/keys/llm.secret`,
+    mode `0600`). Live `/var/lib/diosix/keys/llm.secret` credentials also
+    carry over automatically when present.
   * `--dma-trusted`: Enables `dma_trusted = true` direct memory access (DMA)
     trust in the written Personal profile configuration.
   * `--auto-start`: Enables `auto_start = true` so `S50diosix` starts the
@@ -914,19 +918,30 @@ Subcommands:
   Queries the local or parent thinking gateway (`POST /v1/infer`) using the
   requested thinking level (`minimal`, `low`, `medium`, or `high`) and reports
   exact token and micro-USD usage.
-* `chat [<message>] [--once <msg>] [--json]`: Opens an interactive operator
-  chat session (or answers one turn with `--once`) grounded on live hypervisor
-  VM/RAM telemetry, charter and `[contract.*]` status, `:8485` board state, and
-  loaded skills, persisting history to `/var/lib/diosix/agent/chat.jsonl`.
-* `skills [--json]`: Lists available `agentskills.io` `SKILL.md` bundles from
-  built-in platform skills (`/usr/share/diosix/skills/`) and deployed mission
-  skills filtered by caller unit allowlists.
+* `chat [<message>] [--once <msg>] [--json]`: Opens an interactive terminal
+  user interface (TUI) operator session (or answers one turn with `--once`)
+  grounded on live VM telemetry, charter and `[contract.*]` status, `:8485`
+  board events, rolling `/var/lib/diosix/agent/chat_history.jsonl` context,
+  and on-demand `agentskills.io` skill bodies and references (`READ_SKILL:` /
+  `READ_SKILL_REF:`). Supports Up/Down prompt history, Tab completion, slash
+  commands (`/help`, `/status`, `/skills`, `/skill <name> [ref]`, `/contract`,
+  `/board [topic]`, `/thinking [tier]`, `/clear`), and exiting via `quit`,
+  `exit`, `:q`, or `Ctrl-D`. In offline `policy` mode, `chat` prints a concise
+  supervisor status card without exposing raw prompt markup.
+* `skills [--json]`: Lists all seven built-in `diosix-*` platform skills under
+  `/usr/share/diosix/skills/` alongside any deployed mission skills filtered by
+  caller unit allowlists.
 * `skill <name> [--ref <subpath>] [--json]`: Prints a skill's parsed `SKILL.md`
-  body or a specific safe sub-document (`references/`, `scripts/`, `assets/`)
-  opened with `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)`.
-* `set-key --provider <P> [--key <secret>] [--endpoint <url>] [--json]`: Stores
-  upstream provider credentials atomically (`0600`) on a root VM; rejected on
-  child VMs.
+  body or a specific safe sub-document (such as `references/action-schemas.md`
+  on `diosix-workload-provisioning`) opened with `openat(O_NOFOLLOW)` +
+  `statx(AT.EMPTY_PATH)`.
+* `set-key [--provider <P>] [--key-file <path> | --stdin | --key <secret>]`
+  `[--endpoint <url>] [--model <id>] [--thinking <tier>] [--json]`: Stores
+  upstream provider credentials atomically (`0600`) on a root VM at
+  `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. `--key-file` and
+  `--stdin` parse `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
+  `MODEL=...`, `THINKING=...`) or raw key files without exposing secrets in
+  command arguments.
 * `quota [<vm|cid|self>] [--json]`: Displays conserved token, micro-USD,
   thinking-tier, and per-minute rate limits (`rpm`, `tpm`) from `GET /v1/quota`
   or the gateway ledger.
@@ -959,8 +974,10 @@ Subcommands:
 
 Examples:
 ```bash
-dsx agent set-key --provider openrouter --key sk-or-...
+dsx agent set-key --stdin < .diosixrc
+dsx agent set-key --key-file /tmp/.diosixrc
 dsx agent skills --json
+dsx agent chat
 dsx agent chat --once "summarize fleet health and contract state"
 dsx agent grant web-leaf --tokens 4096 --budget-usd 0.05 --max-thinking low
 dsx agent ask "verify database replica health" --thinking low --json

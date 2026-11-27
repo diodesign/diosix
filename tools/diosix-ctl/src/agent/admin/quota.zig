@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
@@ -12,15 +13,24 @@ const ledger = @import("../ledger.zig");
 const manifest = @import("../../manifest.zig");
 const net_http = @import("../../net/http.zig");
 const pkg = @import("../../pkg.zig");
+const skills = @import("../skills.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+
+const MAX_CRED_INPUT_BYTES: usize = 16 * 1024;
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 const KeyOption = enum {
     @"--provider",
     @"--key",
     @"-k",
+    @"--key-file",
+    @"-f",
+    @"--stdin",
     @"--endpoint",
     @"-e",
+    @"--model",
+    @"--thinking",
     @"--json",
     @"-j",
 };
@@ -45,6 +55,48 @@ pub fn takeArg(args: []const [*:0]const u8, idx: *usize) ?[]const u8 {
     return std.mem.span(args[idx.*]);
 }
 
+fn readStdinLimitedAlloc(
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
+    var buf: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    while (true) {
+        const rc: isize = @bitCast(
+            linux.read(linux.STDIN_FILENO, &buf, buf.len),
+        );
+        if (rc == E_INTR) continue;
+        if (rc < 0) return error.ReadFailed;
+        if (rc == 0) break;
+        const n: usize = @intCast(rc);
+        if (out.items.len + n > max_bytes) return error.FileTooLarge;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn readCredInputAlloc(
+    allocator: std.mem.Allocator,
+    use_stdin: bool,
+    key_file_opt: ?[]const u8,
+) ![]u8 {
+    if (use_stdin) {
+        return readStdinLimitedAlloc(allocator, MAX_CRED_INPUT_BYTES);
+    }
+    const path = key_file_opt orelse return error.MissingInput;
+    return skills.readRegularFileNoFollow(
+        allocator,
+        linux.AT.FDCWD,
+        path,
+        MAX_CRED_INPUT_BYTES,
+    );
+}
+
 pub fn cmdSetKey(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -59,7 +111,11 @@ pub fn cmdSetKey(
     }
     var prov_opt: ?cfg_mod.AgentProvider = null;
     var key_val: []const u8 = "";
+    var key_file_opt: ?[]const u8 = null;
+    var use_stdin = false;
     var endpoint_opt: ?[]const u8 = null;
+    var model_opt: ?[]const u8 = null;
+    var thinking_opt: ?cfg_mod.ThinkingLevel = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -71,26 +127,68 @@ pub fn cmdSetKey(
                 prov_opt = std.meta.stringToEnum(cfg_mod.AgentProvider, v);
             },
             .@"--key", .@"-k" => key_val = takeArg(args, &i) orelse "",
+            .@"--key-file", .@"-f" => key_file_opt = takeArg(args, &i),
+            .@"--stdin" => use_stdin = true,
             .@"--endpoint", .@"-e" => endpoint_opt = takeArg(args, &i),
+            .@"--model" => model_opt = takeArg(args, &i),
+            .@"--thinking" => {
+                const v = takeArg(args, &i) orelse return failExit();
+                thinking_opt = cfg_mod.parseThinkingLevel(v) orelse {
+                    common.printStr("Error: Invalid thinking tier.\n");
+                    return failExit();
+                };
+            },
             .@"--json", .@"-j" => {},
         }
     }
-    const prov = prov_opt orelse {
-        common.printStr(
-            "Usage: dsx agent set-key --provider <openrouter|opencode|" ++
-                "local|policy> [--key <secret>] [--endpoint <url>]\n",
-        );
-        return failExit();
-    };
+
+    var file_creds = cfg_mod.ParsedCredentials{};
+    defer file_creds.deinit();
+    if (use_stdin or key_file_opt != null) {
+        const raw = readCredInputAlloc(
+            allocator,
+            use_stdin,
+            key_file_opt,
+        ) catch |e| {
+            common.printApiError("Read credential input", e);
+            return failExit();
+        };
+        defer {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+        }
+        file_creds = cfg_mod.parseCredentialsText(raw);
+    }
+
+    const eff_key = if (key_val.len > 0) key_val else file_creds.apiKey();
+    const eff_ep = endpoint_opt orelse
+        if (file_creds.endpoint().len > 0) file_creds.endpoint() else null;
+    const eff_mdl = model_opt orelse
+        if (file_creds.model().len > 0) file_creds.model() else null;
+    const eff_th = thinking_opt orelse file_creds.default_thinking;
+    const prov = prov_opt orelse file_creds.provider orelse
+        (if (eff_key.len > 0) cfg_mod.AgentProvider.openrouter else {
+            common.printStr(
+                "Usage: dsx agent set-key [--provider <openrouter|" ++
+                    "opencode|local|policy>] [--key-file <path> | --stdin " ++
+                    "| --key <secret>] [--endpoint <url>] [--model <id>] " ++
+                    "[--thinking <tier>]\n",
+            );
+            return failExit();
+        });
+
     if (prov == .parent or prov == .auto) {
         common.printStr("Error: Invalid upstream secret provider.\n");
         return failExit();
     }
-    cfg_mod.writeSecretKeyFile(
+    cfg_mod.writeSecretCredentialsToPath(
         allocator,
+        sysconfig.LLM_SECRET_KEY_PATH,
         prov,
-        key_val,
-        endpoint_opt,
+        eff_key,
+        eff_ep,
+        eff_mdl,
+        eff_th,
     ) catch |e| {
         common.printApiError("Store gateway API secret", e);
         return failExit();

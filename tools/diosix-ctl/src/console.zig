@@ -5,7 +5,82 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+
+pub const TCGETS: u32 = 0x5401;
+pub const TCSETS: u32 = 0x5402;
+pub const TIOCGWINSZ: u32 = 0x5413;
+
+pub const Winsize = extern struct {
+    ws_row: u16 = 24,
+    ws_col: u16 = 80,
+    ws_xpixel: u16 = 0,
+    ws_ypixel: u16 = 0,
+};
+
+pub const RawTermiosGuard = struct {
+    saved: linux.termios = undefined,
+    active: bool = false,
+
+    pub fn enter() RawTermiosGuard {
+        var guard = RawTermiosGuard{};
+        if (builtin.is_test) return guard;
+        const rc = linux.ioctl(
+            linux.STDIN_FILENO,
+            TCGETS,
+            @intFromPtr(&guard.saved),
+        );
+        if (@as(isize, @bitCast(rc)) < 0) return guard;
+
+        var raw = guard.saved;
+        raw.iflag.ICRNL = false;
+        raw.iflag.IXON = false;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.ISIG = false;
+        raw.lflag.IEXTEN = false;
+        const set_rc = linux.ioctl(
+            linux.STDIN_FILENO,
+            TCSETS,
+            @intFromPtr(&raw),
+        );
+        if (@as(isize, @bitCast(set_rc)) == 0) {
+            guard.active = true;
+        }
+        return guard;
+    }
+
+    pub fn restore(self: *RawTermiosGuard) void {
+        if (!self.active) return;
+        _ = linux.ioctl(
+            linux.STDIN_FILENO,
+            TCSETS,
+            @intFromPtr(&self.saved),
+        );
+        self.active = false;
+    }
+};
+
+/// Returns `true` when `fd` refers to a TTY device (always `false` in tests).
+pub fn isTty(fd: i32) bool {
+    if (builtin.is_test) return false;
+    var tio: linux.termios = undefined;
+    const rc: isize = @bitCast(linux.ioctl(fd, TCGETS, @intFromPtr(&tio)));
+    return rc == 0;
+}
+
+/// Returns terminal column width clamped to `[60, 100]` (defaults to `80`).
+pub fn getTerminalCols() usize {
+    if (builtin.is_test) return 80;
+    var ws: Winsize = .{};
+    const rc: isize = @bitCast(
+        linux.ioctl(linux.STDOUT_FILENO, TIOCGWINSZ, @intFromPtr(&ws)),
+    );
+    if (rc < 0 or ws.ws_col == 0) return 80;
+    const cols: usize = @intCast(ws.ws_col);
+    return std.math.clamp(cols, 60, 100);
+}
 
 /// Stack scratch space tried first when formatting a message. Messages that
 /// do not fit spill to the heap instead of being truncated or dropped.

@@ -7,8 +7,14 @@ const std = @import("std");
 const linux = std.os.linux;
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const creds = @import("creds.zig");
+
+pub const ParsedCredentials = creds.ParsedCredentials;
+pub const parseCredentialsText = creds.parseCredentialsText;
+pub const formatSecretKeyFileAlloc = creds.formatSecretKeyFileAlloc;
+pub const writeSecretCredentialsToPath = creds.writeSecretCredentialsToPath;
+pub const writeSecretKeyFile = creds.writeSecretKeyFile;
 
 const AgentConfig = cfg_mod.AgentConfig;
 const AgentProvider = cfg_mod.AgentProvider;
@@ -175,6 +181,8 @@ const SecretKeyField = enum {
     provider,
     api_key,
     endpoint,
+    model,
+    default_thinking,
 };
 
 pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
@@ -190,6 +198,10 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
             .provider => {
                 if (std.meta.stringToEnum(AgentProvider, val)) |p| {
                     cfg.provider = p;
+                    if (p == .opencode and cfg.api_key_len > 0) {
+                        cfg.has_opencode_key = true;
+                        cfg.has_openrouter_key = false;
+                    }
                 }
             },
             .api_key => if (val.len > 0) {
@@ -203,27 +215,16 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
             .endpoint => if (val.len > 0) {
                 common.setFixedBuf(&cfg.endpoint_buf, &cfg.endpoint_len, val);
             },
+            .model => if (val.len > 0) {
+                common.setFixedBuf(&cfg.model_buf, &cfg.model_len, val);
+            },
+            .default_thinking => {
+                if (cfg_mod.parseThinkingLevel(val)) |lvl| {
+                    cfg.default_thinking = lvl;
+                }
+            },
         }
     }
-}
-
-pub fn writeSecretKeyFile(
-    allocator: std.mem.Allocator,
-    provider: AgentProvider,
-    api_key: []const u8,
-    endpoint_opt: ?[]const u8,
-) !void {
-    net_http.ensureParentDir(sysconfig.LLM_SECRET_KEY_PATH);
-    const ep = endpoint_opt orelse "";
-    const content = try allocator.print(
-        "provider = \"{s}\"\napi_key = \"{s}\"\nendpoint = \"{s}\"\n",
-        .{ @tagName(provider), api_key, ep },
-    );
-    defer {
-        std.crypto.secureZero(u8, content);
-        allocator.free(content);
-    }
-    try common.writePrivateFile(sysconfig.LLM_SECRET_KEY_PATH, content);
 }
 
 pub fn readProcEnvironAlloc(allocator: std.mem.Allocator) ![]u8 {
@@ -305,8 +306,20 @@ pub fn applyEnvironBufferWithPolicy(
     }
 }
 
-test "agent/config/parser: TOML sections and secret parser compile" {
+test "agent/config/parser: TOML sections and secret file fields" {
+    _ = creds;
     std.testing.refAllDecls(@This());
+    const t = std.testing;
     const cfg = parseAgentToml("[agent]\nrequests_per_min = 42\n");
-    try std.testing.expectEqual(@as(u32, 42), cfg.requests_per_min);
+    try t.expectEqual(@as(u32, 42), cfg.requests_per_min);
+
+    var cfg2 = cfg_mod.AgentConfig.initDefaults();
+    defer cfg2.deinit();
+    applySecretFileContent(
+        &cfg2,
+        "provider = \"openrouter\"\napi_key = \"sk-1\"\n" ++
+            "model = \"openai/o3\"\ndefault_thinking = \"high\"\n",
+    );
+    try t.expectEqualStrings("openai/o3", cfg2.model());
+    try t.expectEqual(cfg_mod.ThinkingLevel.high, cfg2.default_thinking);
 }

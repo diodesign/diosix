@@ -22,3 +22,8 @@ tools/overlay-common/etc/diosix/keys/*
 
 # Local developer custom agent configurations.
 .agents
+
+# Local LLM gateway credentials (never commit API keys).
+.diosixrc
+.diosix.env
+*.secret

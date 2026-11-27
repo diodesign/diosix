@@ -7,58 +7,13 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
+const console = @import("../console.zig");
 
 pub const DETACH_KEY_CTRL_BRACKET: u8 = 0x1d;
 const CONSOLE_POLL_TIMEOUT_MS: i32 = 20;
 const CONSOLE_READ_CHUNK_BYTES: usize = 1024;
 const STDIN_READ_CHUNK_BYTES: usize = 64;
-
-const TCGETS: u32 = 0x5401;
-const TCSETS: u32 = 0x5402;
-
-const RawTermiosGuard = struct {
-    saved: linux.termios = undefined,
-    active: bool = false,
-
-    pub fn enter() RawTermiosGuard {
-        var guard = RawTermiosGuard{};
-        const rc = linux.ioctl(
-            linux.STDIN_FILENO,
-            TCGETS,
-            @intFromPtr(&guard.saved),
-        );
-        if (@as(isize, @bitCast(rc)) < 0) return guard;
-
-        var raw = guard.saved;
-        // Disable canonical mode, echo, and signal generation so Ctrl+C /
-        // arrow keys / Enter pass directly to the guest's hvc0 console.
-        raw.iflag.ICRNL = false;
-        raw.iflag.IXON = false;
-        raw.lflag.ICANON = false;
-        raw.lflag.ECHO = false;
-        raw.lflag.ISIG = false;
-        raw.lflag.IEXTEN = false;
-        const set_rc = linux.ioctl(
-            linux.STDIN_FILENO,
-            TCSETS,
-            @intFromPtr(&raw),
-        );
-        if (@as(isize, @bitCast(set_rc)) == 0) {
-            guard.active = true;
-        }
-        return guard;
-    }
-
-    pub fn restore(self: *RawTermiosGuard) void {
-        if (!self.active) return;
-        _ = linux.ioctl(
-            linux.STDIN_FILENO,
-            TCSETS,
-            @intFromPtr(&self.saved),
-        );
-        self.active = false;
-    }
-};
+const RawTermiosGuard = console.RawTermiosGuard;
 
 pub const ResolvedConsoleTarget = struct {
     cid: usize,
