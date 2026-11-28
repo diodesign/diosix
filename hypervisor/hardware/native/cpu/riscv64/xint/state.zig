@@ -8,6 +8,7 @@ const riscv = @import("../mod.zig");
 const fp = @import("fp.zig");
 const interrupt = @import("interrupt.zig");
 const mmio = @import("mmio.zig");
+const passthrough = @import("../../../../../core/passthrough.zig");
 const pcore = @import("../../../../../core/pcore.zig");
 const vcore = @import("../../../../../core/vcore.zig");
 const scheduler = @import("../../../../../core/scheduler.zig");
@@ -74,8 +75,14 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
             }
             pcpu.gstage_dirty = true;
         }
-        const ext_pending =
-            (mip_now & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0;
+        if ((mip_now & riscv.MIP.MEIP) != 0 and
+            passthrough.hasActiveDelegatedIrqs())
+        {
+            _ = passthrough.handleMachineExternalIrq(pcpu);
+        }
+        const post_mip = riscv.readMip();
+        const ext_pending = interrupt.passthroughRootGuest() != null and
+            ((post_mip & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0);
         if (ext_pending) {
             _ = interrupt.deliverRootExternalIrq(pcpu);
         }
@@ -121,13 +128,18 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
         if (pcpu.active_vcore != null) break;
 
         if ((riscv.readMip() & riscv.MIP.MSIP) == 0) {
+            const base_mie = interrupt.basePhysicalMie(false);
             if (ext_pending) {
-                const ext_mask = ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
-                riscv.writeMie(riscv.MIE.ALL_PHYSICAL & ext_mask);
+                const ext_mask: usize =
+                    if (passthrough.hasActiveDelegatedIrqs())
+                        ~@as(usize, riscv.MIE.SEIE)
+                    else
+                        ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
+                riscv.writeMie(base_mie & ext_mask);
                 const ext_poll = now_time + riscv.EXT_IRQ_POLL_TICKS;
                 if (ext_poll < min_timer) min_timer = ext_poll;
             } else {
-                riscv.writeMie(riscv.MIE.ALL_PHYSICAL);
+                riscv.writeMie(base_mie);
             }
             riscv.setTimer(status.clampTimer(min_timer));
             riscv.pause();

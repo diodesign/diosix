@@ -45,8 +45,12 @@ pub fn resolveEffectiveMode(
 ) cfg_mod.AgentUserMode {
     if (as_root) return .root;
     if (override_opt) |m| return if (m == .off) .sudoer else m;
-    if (readRecordedMode()) |m| {
-        if (m != .off) return m;
+    if (!builtin.is_test and
+        net_http.isPidFileRunning(sysconfig.AGENT_PID_PATH) != null)
+    {
+        if (readRecordedMode()) |m| {
+            if (m != .off) return m;
+        }
     }
     return if (cfg.user_mode == .off) .sudoer else cfg.user_mode;
 }
@@ -296,6 +300,10 @@ pub fn stopDaemon() bool {
     if (common.toPathZ(sysconfig.AGENT_PID_PATH, &p_buf)) |pz| {
         _ = linux.unlink(pz.ptr);
     }
+    var m_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(sysconfig.AGENT_MODE_PATH, &m_buf)) |mz| {
+        _ = linux.unlink(mz.ptr);
+    }
     return stopped;
 }
 
@@ -370,6 +378,10 @@ test "agent/daemon: resolves effective user modes and constants" {
     try t.expectEqual(
         cfg_mod.AgentUserMode.@"non-sudoer",
         resolveEffectiveMode(&cfg, .@"non-sudoer", false),
+    );
+    try t.expectEqual(
+        cfg_mod.AgentUserMode.sudoer,
+        resolveEffectiveMode(&cfg, null, false),
     );
     try t.expectEqual(@as(linux.uid_t, 1000), AGENT_UID);
     const eintr_expected: isize = -@as(isize, @backingInt(linux.E.INTR));

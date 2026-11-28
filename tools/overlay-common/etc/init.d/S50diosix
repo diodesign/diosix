@@ -5,7 +5,7 @@
 # Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 # SPDX-License-Identifier: MIT
 
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 STATE_DIR="/var/lib/diosix"
 ETC_DIR="/etc/diosix"
@@ -125,7 +125,9 @@ configure_downstream_switch() {
         fi
     fi
 
-    sysctl -w net.ipv4.ip_forward=0 >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.ip_forward=0 \
+        net.ipv4.conf.all.accept_redirects=0 \
+        net.ipv4.conf.all.send_redirects=0 >/dev/null 2>&1 || true
 
     if ip link show diosix0 >/dev/null 2>&1; then
         ip addr flush dev diosix0 2>/dev/null || true
@@ -150,7 +152,8 @@ configure_downstream_switch() {
     if [ "$NET_MODE" = "none" ]; then
         return 0
     fi
-    if ! command -v iptables >/dev/null 2>&1 || [ ! -f /etc/iptables.conf ]; then
+    if ! command -v iptables >/dev/null 2>&1 || \
+       [ ! -f /etc/iptables.conf ]; then
         return 0
     fi
     if [ "$NET_MODE" = "router" ]; then
@@ -241,11 +244,12 @@ case "$1" in
                 sed -n "$NSED" | head -n 1 | tr -cd 'A-Za-z0-9-')
             M_MODE=$(printf "%s\n" "$MRAW" | \
                 sed -n 's/^# diosix-net-mode: \([a-z]*\).*/\1/p' | head -n 1)
+            RE_IP='\([0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}\)'
             M_GW=$(printf "%s\n" "$MRAW" | \
-                sed -n 's/^# diosix-net-gateway: \([0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}\).*/\1/p' | \
+                sed -n 's/^# diosix-net-gateway: '"$RE_IP"'.*/\1/p' | \
                 head -n 1)
             M_IP=$(printf "%s\n" "$MRAW" | \
-                sed -n 's/^# diosix-net-ip: \([0-9]\{1,3\}\(\.[0-9]\{1,3\}\)\{3\}\).*/\1/p' | \
+                sed -n 's/^# diosix-net-ip: '"$RE_IP"'.*/\1/p' | \
                 head -n 1)
             M_CLONE=$(printf "%s\n" "$MRAW" | \
                 sed -n 's/^# diosix-clone-id: \([0-9a-fA-F]*\).*/\1/p' | \
@@ -274,9 +278,15 @@ case "$1" in
             fi
         fi
         UP_IF=""
-        if ip link show eth0 >/dev/null 2>&1; then
-            UP_IF="eth0"
-        elif ip link show diosix0 >/dev/null 2>&1; then
+        for nif in /sys/class/net/*; do
+            [ -r "${nif}/address" ] || continue
+            nname=$(basename "$nif")
+            [ "$nname" = "lo" ] || [ "$nname" = "diosix0" ] && continue
+            case "$(cat "${nif}/address" 2>/dev/null)" in
+                02:00:00:00:*) UP_IF="$nname"; break ;;
+            esac
+        done
+        if [ -z "$UP_IF" ] && ip link show diosix0 >/dev/null 2>&1; then
             UP_IF="diosix0"
         fi
         if [ -z "$NET_IP" ] && [ -n "$UP_IF" ] && \
@@ -288,7 +298,7 @@ case "$1" in
                 [ -n "$UP_PFX" ] && NET_IP="${UP_PFX}.${UP_CID}"
             fi
         fi
-        if [ "$UP_IF" = "eth0" ]; then
+        if [ -n "$UP_IF" ] && [ "$UP_IF" != "diosix0" ]; then
             UP_OCT=$(printf '%s\n' "${NET_IP:-10.0.3.2}" | \
                 cut -s -d. -f3 | sed 's/^0*//')
             case "$UP_OCT" in
@@ -304,7 +314,9 @@ case "$1" in
         hostname "$GUEST_HOST" 2>/dev/null || true
         if [ -n "$UP_IF" ]; then
             sysctl -w net.ipv4.conf.all.accept_redirects=0 \
+                net.ipv4.conf.all.send_redirects=0 \
                 "net.ipv4.conf.${UP_IF}.accept_redirects=0" \
+                "net.ipv4.conf.${UP_IF}.send_redirects=0" \
                 >/dev/null 2>&1 || true
             if [ "$NET_MODE" = "none" ]; then
                 ip addr flush dev "$UP_IF" 2>/dev/null || true
@@ -437,14 +449,17 @@ case "$1" in
     if [ "$HAS_PARENT" -eq 0 ]; then
         [ -s "${MGT_KEY}.pub" ] && \
             cat "${MGT_KEY}.pub" >> "$AUTH_KEYS" 2>/dev/null || true
-        CMD_SSH_KEY=$(sed -n 's/.*diosix\.ssh_ed25519=\([A-Za-z0-9+/=]*\).*/\1/p' \
-            /proc/cmdline 2>/dev/null | head -n 1)
+        RE_SSH='s/.*diosix\.ssh_ed25519=\([A-Za-z0-9+/=]*\).*/\1/p'
+        CMD_SSH_KEY=$(sed -n "$RE_SSH" /proc/cmdline 2>/dev/null | head -n 1)
         if [ "${#CMD_SSH_KEY}" -ge 32 ]; then
             printf 'ssh-ed25519 %s host-runner\n' "$CMD_SSH_KEY" \
                 >> "$AUTH_KEYS" 2>/dev/null || true
         fi
-        if grep -Eq '(^|[[:space:]])(diosix\.mode=dev|diosix\.dev_keys=1)($|[[:space:]])' \
-           /proc/cmdline 2>/dev/null && [ -s "$DEV_KEYS" ]; then
+        RE_SPC='(^|[[:space:]])'
+        RE_END='($|[[:space:]])'
+        RE_DEV="${RE_SPC}"'(diosix\.mode=dev|diosix\.dev_keys=1)'"${RE_END}"
+        if grep -Eq "$RE_DEV" /proc/cmdline 2>/dev/null && \
+           [ -s "$DEV_KEYS" ]; then
             cat "$DEV_KEYS" >> "$AUTH_KEYS" 2>/dev/null || true
         fi
     elif [ -n "$DSX_BIN" ]; then
@@ -469,17 +484,18 @@ case "$1" in
     if [ -n "$DSX_BIN" ]; then
         "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
         IS_SWARM_MODE=0
+        RE_SW_A='(^|[[:space:]])(diosix\.swarm=1|'
+        RE_SW_B='diosix\.swarm_ip=[^[:space:]]*)($|[[:space:]])'
+        RE_SWARM="${RE_SW_A}${RE_SW_B}"
         if [ "$EDITION" = "swarm" ] || \
-           grep -Eq '(^|[[:space:]])(diosix\.swarm=1|diosix\.swarm_ip=[^[:space:]]*)($|[[:space:]])' \
-           /proc/cmdline 2>/dev/null; then
+           grep -Eq "$RE_SWARM" /proc/cmdline 2>/dev/null; then
             IS_SWARM_MODE=1
         fi
         if [ "$IS_SWARM_MODE" -eq 1 ]; then
             "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
             "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
             if [ "$HAS_PARENT" -eq 0 ] && \
-               grep -Eq '(^|[[:space:]])(diosix\.swarm=1|diosix\.swarm_ip=[^[:space:]]*)($|[[:space:]])' \
-               /proc/cmdline 2>/dev/null; then
+               grep -Eq "$RE_SWARM" /proc/cmdline 2>/dev/null; then
                 "$DSX_BIN" swarm serve --daemon >/dev/null 2>&1 || true
                 SPEERS=$(sed -n 's/.*diosix\.swarm_peers=\([^ ]*\).*/\1/p' \
                     /proc/cmdline 2>/dev/null | head -n 1)
@@ -504,6 +520,9 @@ case "$1" in
            grep -Eq '^[[:space:]]*auto_start[[:space:]]*=[[:space:]]*true' \
                "${ETC_DIR}/personal.toml" 2>/dev/null; then
             "$DSX_BIN" personal start >> /var/log/diosix-personal.log 2>&1 &
+        fi
+        if [ "$HAS_PARENT" -eq 1 ] && [ -x /usr/sbin/diosix-clone-watch ]; then
+            /usr/sbin/diosix-clone-watch >/dev/null 2>&1 </dev/null &
         fi
     fi
     echo "Diosix guest services: OK"

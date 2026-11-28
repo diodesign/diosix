@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const emulation = @import("emulation");
+const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
 const physmem = @import("../physmem.zig");
@@ -19,12 +21,17 @@ pub fn resetSteward(self: *guest_mod.Guest, override_entry: usize) void {
     self.steward_reset_count += 1;
     @import("../sbi/mission.zig").clearGuestMissionVote(self);
     self.events = .{};
+    self.net_rx = .{};
     self.whisper_rx = .{};
+    self.console_tx.clear();
     const entry = if (override_entry != 0)
         override_entry
     else
         self.initial_entry_point;
     self.resetForRun(entry, self.initial_dtb_ptr);
+    if (!builtin.is_test) {
+        if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+    }
 }
 
 /// Locate a healthy warm Standby Root VM among this Root VM's direct children.
@@ -54,13 +61,16 @@ pub fn promoteStandbyRoot(
     old_root: *guest_mod.Guest,
     standby: *guest_mod.Guest,
 ) !void {
-    if (old_root.hasParent() or
+    if (!old_root.isActiveRoot() or
+        old_root.hasParent() or
         !standby.is_standby_root or
         standby.parent != old_root or
         guest_mod.containment_mod.effectiveContainmentMode(standby) == .jail)
     {
         return error.InvalidParam;
     }
+
+    old_root.stop();
 
     old_root.freeChildHandle(standby);
     if (standby.child_node) |stby_node| {
@@ -232,9 +242,19 @@ test "Steward reset and Standby Root failover promotion" {
     try promoteStandbyRoot(root, standby);
 
     try testing.expect(!standby.hasParent());
+    try testing.expect(standby.isActiveRoot());
+    try testing.expect(!root.isActiveRoot());
     try testing.expect(!root.has_host_passthrough);
     try testing.expect(standby.is_trusted);
     try testing.expect(!root.is_trusted);
     try testing.expectEqual(standby, main.global_root_vm);
     try testing.expectEqual(standby, steward.parent);
+
+    @import("../sbi.zig").terminateOrRestart(root, 1);
+    try testing.expectEqual(guest_mod.GuestLifecycleState.dying, root.state);
+    try testing.expectEqual(standby, main.global_root_vm);
+    try testing.expectEqual(
+        guest_mod.GuestLifecycleState.valid,
+        standby.state,
+    );
 }

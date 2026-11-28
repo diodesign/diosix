@@ -26,43 +26,8 @@ pub const resetChildQuota = store.resetChildQuota;
 pub const queryQuotaView = store.queryQuotaView;
 pub const queryLocalQuotaHttp = store.queryLocalQuotaHttp;
 
-fn checkAndBumpWindow(
-    w_min: *i64,
-    w_reqs: *u32,
-    w_tok: *u64,
-    cur_min: i64,
-    rpm: u32,
-    tpm: u32,
-    res_tok: u64,
-) !void {
-    if (w_min.* != cur_min) {
-        w_min.* = cur_min;
-        w_reqs.* = 0;
-        w_tok.* = 0;
-    }
-    if (rpm > 0 and w_reqs.* >= rpm) return error.RateLimited;
-    if (tpm > 0 and w_tok.* +| res_tok > tpm) return error.RateLimited;
-    w_reqs.* += 1;
-    w_tok.* +|= res_tok;
-}
-
-pub fn resolveTier(
-    requested: ?ThinkingLevel,
-    max_allowed: ThinkingLevel,
-    default_lvl: ThinkingLevel,
-) !ThinkingLevel {
-    if (requested) |req| {
-        if (@backingInt(req) > @backingInt(max_allowed)) {
-            return error.ThinkingTierDenied;
-        }
-        return req;
-    }
-    const clamped: u8 = @min(
-        @backingInt(default_lvl),
-        @backingInt(max_allowed),
-    );
-    return @fromBackingInt(@intCast(clamped));
-}
+pub const resolveTier = store.parse.resolveTier;
+const checkAndBumpWindow = store.parse.checkAndBumpWindow;
 
 pub fn reserveInference(
     allocator: std.mem.Allocator,
@@ -75,14 +40,38 @@ pub fn reserveInference(
     max_out_tok: u32,
     custom_path: ?[]const u8,
 ) !Reservation {
+    return reserveInferenceAt(
+        allocator,
+        client,
+        cfg,
+        has_parent,
+        caller_cid,
+        req_thinking,
+        est_in_tok,
+        max_out_tok,
+        nowUnixSec(),
+        custom_path,
+    );
+}
+
+pub fn reserveInferenceAt(
+    allocator: std.mem.Allocator,
+    client: ?*api.DiosixClient,
+    cfg: *const cfg_mod.AgentConfig,
+    has_parent: bool,
+    caller_cid: usize,
+    req_thinking: ?ThinkingLevel,
+    est_in_tok: u64,
+    max_out_tok: u32,
+    now_sec: i64,
+    custom_path: ?[]const u8,
+) !Reservation {
     var lk = try store.acquireLock(allocator, custom_path);
     defer lk.release();
     var ml = try store.readManagedLedger(allocator, custom_path);
     defer ml.deinit(allocator);
     try store.syncNodeCeiling(allocator, &ml, client, cfg, has_parent);
 
-    const now_sec = nowUnixSec();
-    const cur_min = @divFloor(now_sec, 60);
     ml.recoverStale(now_sec);
 
     const res_tok = est_in_tok +| @as(u64, max_out_tok);
@@ -116,7 +105,7 @@ pub fn reserveInference(
             &ml.state.window_min,
             &ml.state.window_reqs,
             &ml.state.window_tokens,
-            cur_min,
+            now_sec,
             ml.state.rpm_limit,
             ml.state.tpm_limit,
             res_tok,
@@ -130,7 +119,8 @@ pub fn reserveInference(
             .thinking = eff_lvl,
             .reserved_tokens = res_tok,
             .reserved_cost_micros = res_cost,
-            .window_min = cur_min,
+            .window_min = ml.state.window_min,
+            .global_window_min = ml.state.window_min,
         };
     }
 
@@ -157,7 +147,7 @@ pub fn reserveInference(
         &c.window_min,
         &c.window_reqs,
         &c.window_tokens,
-        cur_min,
+        now_sec,
         c.rpm_limit,
         c.tpm_limit,
         res_tok,
@@ -166,7 +156,7 @@ pub fn reserveInference(
         &ml.state.window_min,
         &ml.state.window_reqs,
         &ml.state.window_tokens,
-        cur_min,
+        now_sec,
         ml.state.rpm_limit,
         ml.state.tpm_limit,
         res_tok,
@@ -180,7 +170,8 @@ pub fn reserveInference(
         .thinking = eff_lvl,
         .reserved_tokens = res_tok,
         .reserved_cost_micros = res_cost,
-        .window_min = cur_min,
+        .window_min = c.window_min,
+        .global_window_min = ml.state.window_min,
     };
 }
 
@@ -210,7 +201,7 @@ pub fn settleInferenceWithCost(
         ml.state.self_reserved_cost_micros -|= res.reserved_cost_micros;
         ml.state.self_used_tokens +|= actual_tok;
         ml.state.self_used_cost_micros +|= actual_cost;
-        if (ml.state.window_min == res.window_min and
+        if (ml.state.window_min == res.global_window_min and
             res.reserved_tokens > actual_tok)
         {
             ml.state.window_tokens -|= (res.reserved_tokens - actual_tok);
@@ -240,7 +231,7 @@ pub fn settleInferenceWithCost(
     if (c.window_min == res.window_min and res.reserved_tokens > actual_tok) {
         c.window_tokens -|= (res.reserved_tokens - actual_tok);
     }
-    if (ml.state.window_min == res.window_min and
+    if (ml.state.window_min == res.global_window_min and
         res.reserved_tokens > actual_tok)
     {
         ml.state.window_tokens -|= (res.reserved_tokens - actual_tok);
@@ -405,7 +396,7 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
     cfg.root_token_budget = 5000;
     cfg.root_cost_budget_micros = 100_000;
 
-    try t.expectError(error.QuotaExceeded, reserveInference(
+    try t.expectError(error.QuotaExceeded, reserveInferenceAt(
         alloc,
         null,
         &cfg,
@@ -414,12 +405,14 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         .low,
         10,
         100,
+        50,
         path,
     ));
     const granted = try grantChildQuota(alloc, null, &cfg, false, 2, .{
         .tokens = .{ .value = 4096 },
         .cost_micros = .{ .value = 50_000 },
         .max_thinking = .low,
+        .rpm_limit = 1,
     }, path);
     try t.expectEqualStrings("low", granted.max_thinking);
     const granted2 = try grantChildQuota(alloc, null, &cfg, false, 2, .{
@@ -435,7 +428,7 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         .{ .tokens = .{ .value = 1000 }, .cost_micros = .{ .value = 10_000 } },
         path,
     ));
-    try t.expectError(error.ThinkingTierDenied, reserveInference(
+    try t.expectError(error.ThinkingTierDenied, reserveInferenceAt(
         alloc,
         null,
         &cfg,
@@ -444,9 +437,11 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         .high,
         10,
         100,
+        59,
         path,
     ));
-    const res = try reserveInference(
+    // Test elapsed 60s RPM window across :00 minute boundary (59 -> 61 -> 119).
+    const res = try reserveInferenceAt(
         alloc,
         null,
         &cfg,
@@ -455,14 +450,27 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         .low,
         10,
         100,
+        59,
         path,
     );
+    try t.expectError(error.RateLimited, reserveInferenceAt(
+        alloc,
+        null,
+        &cfg,
+        false,
+        2,
+        .low,
+        10,
+        100,
+        61,
+        path,
+    ));
     const sum = try settleInference(alloc, &cfg, res, 12, 20, path);
     try t.expectEqual(@as(u64, 32), sum.total_tokens);
     try t.expect(sum.cost_micros_usd > 0);
     try t.expectEqual(@as(u64, 4064), sum.remaining_tokens);
 
-    const res2 = try reserveInference(
+    const res2 = try reserveInferenceAt(
         alloc,
         null,
         &cfg,
@@ -471,6 +479,7 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         null,
         10,
         50,
+        119,
         path,
     );
     abortInference(alloc, res2, path);

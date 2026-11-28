@@ -188,7 +188,7 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
                     @ptrCast(@alignCast(vc_raw));
                 if (!vc_term.getGuest().has_host_passthrough) {
                     const g = vc_term.getGuest();
-                    if (!g.hasParent()) {
+                    if (g.isActiveRoot()) {
                         sbi.terminateOrRestart(g, 1);
                     } else {
                         g.terminate();

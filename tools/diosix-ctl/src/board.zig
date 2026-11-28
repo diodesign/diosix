@@ -62,6 +62,20 @@ fn failExit() void {
     if (!@import("builtin").is_test) std.process.exit(1);
 }
 
+fn nextArgValue(
+    args: []const [*:0]const u8,
+    idx: *usize,
+    flag: []const u8,
+) ?[]const u8 {
+    if (idx.* + 1 >= args.len) {
+        common.printFmt("Error: Missing value for {s}.\n", .{flag});
+        failExit();
+        return null;
+    }
+    idx.* += 1;
+    return std.mem.span(args[idx.*]);
+}
+
 fn printBoardUsage() void {
     const exe = common.getExeName();
     common.printFmt(
@@ -111,27 +125,19 @@ fn cmdPost(
         const s = std.mem.span(args[i]);
         if (std.meta.stringToEnum(BoardOption, s)) |opt| {
             switch (opt) {
-                .@"--topic", .@"-t" => if (i + 1 < args.len) {
-                    i += 1;
-                    topic = std.mem.span(args[i]);
+                .@"--topic", .@"-t" => {
+                    topic = nextArgValue(args, &i, s) orelse return;
                 },
-                .@"--to" => if (i + 1 < args.len) {
-                    i += 1;
-                    to_str = std.mem.span(args[i]);
-                },
-                .@"--inputs" => if (i + 1 < args.len) {
-                    i += 1;
-                    inputs_csv = std.mem.span(args[i]);
+                .@"--to" => to_str = nextArgValue(args, &i, s) orelse return,
+                .@"--inputs" => {
+                    inputs_csv = nextArgValue(args, &i, s) orelse return;
                 },
                 .@"--parent" => parent_override = true,
                 .@"--local" => parent_override = false,
-                .@"--port", .@"-p" => if (i + 1 < args.len) {
-                    i += 1;
-                    port = std.fmt.parseInt(
-                        u16,
-                        std.mem.span(args[i]),
-                        10,
-                    ) catch sysconfig.DEFAULT_BOARD_PORT;
+                .@"--port", .@"-p" => {
+                    const ps = nextArgValue(args, &i, s) orelse return;
+                    port = std.fmt.parseInt(u16, ps, 10) catch
+                        sysconfig.DEFAULT_BOARD_PORT;
                 },
                 .@"--json", .@"-j" => json_flag = true,
                 else => {},
@@ -230,27 +236,19 @@ fn cmdList(
         const s = std.mem.span(args[i]);
         const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
         switch (opt) {
-            .@"--topic", .@"-t" => if (i + 1 < args.len) {
-                i += 1;
-                topic_opt = std.mem.span(args[i]);
+            .@"--topic", .@"-t" => {
+                topic_opt = nextArgValue(args, &i, s) orelse return;
             },
-            .@"--since" => if (i + 1 < args.len) {
-                i += 1;
-                since_seq = std.fmt.parseInt(
-                    u64,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch 0;
+            .@"--since" => {
+                const ss = nextArgValue(args, &i, s) orelse return;
+                since_seq = std.fmt.parseInt(u64, ss, 10) catch 0;
             },
             .@"--parent" => parent_override = true,
             .@"--local" => parent_override = false,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_BOARD_PORT;
+            .@"--port", .@"-p" => {
+                const ps = nextArgValue(args, &i, s) orelse return;
+                port = std.fmt.parseInt(u16, ps, 10) catch
+                    sysconfig.DEFAULT_BOARD_PORT;
             },
             .@"--json", .@"-j" => json_flag = true,
             else => {},
@@ -353,13 +351,10 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
         switch (opt) {
             .@"--daemon", .@"-d" => daemon = true,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_BOARD_PORT;
+            .@"--port", .@"-p" => {
+                const ps = nextArgValue(args, &i, s) orelse return;
+                port = std.fmt.parseInt(u16, ps, 10) catch
+                    sysconfig.DEFAULT_BOARD_PORT;
             },
             else => {},
         }
@@ -398,10 +393,9 @@ fn cmdTraceSubcmd(
                 .@"--backward" => dir = .backward,
                 .@"--parent" => parent_override = true,
                 .@"--local" => parent_override = false,
-                .@"--port", .@"-p" => if (i + 1 < args.len) {
-                    i += 1;
-                    const p_raw = std.mem.span(args[i]);
-                    port = std.fmt.parseInt(u16, p_raw, 10) catch
+                .@"--port", .@"-p" => {
+                    const ps = nextArgValue(args, &i, s) orelse return;
+                    port = std.fmt.parseInt(u16, ps, 10) catch
                         sysconfig.DEFAULT_BOARD_PORT;
                 },
                 .@"--json", .@"-j" => json_flag = true,
@@ -429,11 +423,22 @@ fn cmdTraceSubcmd(
     };
 }
 
-test "board: submodule declarations compile cleanly" {
+test "board: missing flag argument rejected and submodules compile" {
     std.testing.refAllDecls(@This());
     _ = admin;
     _ = store;
     _ = server;
     _ = provenance;
     _ = visibility;
+    const args = [_][*:0]const u8{ "post", "hi", "--inputs" };
+    var idx: usize = 2;
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        nextArgValue(&args, &idx, "--inputs"),
+    );
+    idx = 0;
+    try std.testing.expectEqualStrings(
+        "hi",
+        nextArgValue(&args, &idx, "post").?,
+    );
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 pub const containment = @import("sbi/containment.zig");
 pub const governance = @import("sbi/governance.zig");
 pub const passthrough = @import("sbi/passthrough.zig");
+pub const snapshot = @import("sbi/snapshot.zig");
 
 pub const SPEC_VERSION: usize = 0x02000000; // Specification v2.0.
 
@@ -93,6 +94,7 @@ pub const DIOSIX = struct {
     pub const MAP_CHILD_MMIO = 33;
     pub const DELEGATE_CHILD_IRQ = 34;
     pub const CONTAINMENT = containment.DIOSIX_FUNC_CONTAINMENT;
+    pub const SNAPSHOT = snapshot.DIOSIX_FUNC_SNAPSHOT;
 };
 
 pub const CID_PARENT: u64 = 0;
@@ -232,6 +234,9 @@ pub const ContainmentOp = containment.ContainmentOp;
 pub const ContainmentMode = containment.ContainmentMode;
 pub const ContainmentFlags = containment.ContainmentFlags;
 pub const ContainmentArgs = containment.ContainmentArgs;
+pub const SnapshotOp = snapshot.SnapshotOp;
+pub const SnapshotArgs = snapshot.SnapshotArgs;
+pub const SnapshotArchState = snapshot.SnapshotArchState;
 
 pub const RunArgs = extern struct {
     child_id: u64,
@@ -430,6 +435,7 @@ test "SBI interface structures and extension IDs" {
     _ = containment;
     _ = governance;
     _ = passthrough;
+    _ = snapshot;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
 

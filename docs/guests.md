@@ -242,17 +242,21 @@ dsx quota self --retained-pcpu 25
 
 ---
 
-## Saving and restoring RAM checkpoints
+## Saving and restoring live VM checkpoints
 
 ### Why use it
-For quick experiments on a child VM, Diosix can save and restore live physical
-RAM pages alongside `base_gpa` and quota metadata on persistent storage
-(virtual CPU registers and virtual device queues are not yet included in
-checkpoints). On restore, M-mode denies `.jail`-contained targets and
+For live experiments or fast sandbox cloning on `riscv64` child VMs (`<= 8`
+vCPUs), `dsx snapshot` saves quiescent physical RAM pages (`.mem`) alongside an
+architectural CPU and virtual device state file (`.arch`). On restore, M-mode
+denies `.jail`-contained targets, scrubs dirty zero pages across guest RAM,
+clamps restored vCPU privilege bits inside the target stage-2 space, and
 re-intersects network and package policies against current parent ceilings so
-snapshots never resurrect revoked capabilities. Launching with `--init-from`
-keeps child vCPUs stopped until RAM pages are restored and re-seeded clone
-identities are stamped.
+snapshots never resurrect revoked capabilities. Launching a new VM with
+`--init-from` forks live state directly into the child and stamps a unique
+`# diosix-clone-id:` header so `/usr/sbin/diosix-clone-watch` immediately
+reseeds guest entropy, rotates Dropbear SSH host keys, and updates the clone's
+media access control (MAC) and Internet Protocol (IP) identity before SSH
+accepts connections.
 
 ### How to use it
 

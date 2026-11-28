@@ -11,7 +11,7 @@ const firewall = @import("net/firewall.zig");
 
 pub const applyHostFirewall = firewall.applyHostFirewall;
 pub const updateManifestNetHeaders = firewall.updateManifestNetHeaders;
-pub const updateLiveGuestRoute = firewall.updateLiveGuestRoute;
+pub const transitionGuestRoute = firewall.transitionGuestRoute;
 pub const applyVmNetConfig = firewall.applyVmNetConfig;
 
 const CID_FIRST_CHILD = common.CID_FIRST_CHILD;
@@ -279,27 +279,45 @@ fn isModeWithinSelfCeiling(parent_mode: NetMode, req_mode: NetMode) bool {
     };
 }
 
+fn exitErr() void {
+    if (!@import("builtin").is_test) std.process.exit(1);
+}
+
+fn failStr(msg: []const u8) void {
+    printStr(msg);
+    exitErr();
+}
+
+fn failApi(ctx: []const u8, err: anyerror) void {
+    printApiError(ctx, err);
+    exitErr();
+}
+
 pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const allocator = std.heap.page_allocator;
     if (args.len == 0) return cmdNetStatus(client);
     const sub_raw = std.mem.span(args[0]);
     const sub = std.meta.stringToEnum(NetSubcmd, sub_raw) orelse {
         printFmt("Error: Unknown net subcommand '{s}'.\n", .{sub_raw});
-        return printNetUsage();
+        printNetUsage();
+        return exitErr();
     };
     if (sub == .status or sub == .list) return cmdNetStatus(client);
     if (sub == .help or sub == .@"--help" or sub == .@"-h") {
         return printNetUsage();
     }
     if (args.len < 2 or (sub == .route and args.len < 3)) {
-        return printNetUsage();
+        printNetUsage();
+        return exitErr();
     }
     const target_str = std.mem.span(args[1]);
     const guest = resolveGuestTarget(allocator, target_str) orelse {
-        return printFmt("Error: Unknown child VM '{s}'.\n", .{target_str});
+        printFmt("Error: Unknown child VM '{s}'.\n", .{target_str});
+        return exitErr();
     };
     defer guest.deinit(allocator);
-    const m_buf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch return;
+    const m_buf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch
+        return failStr("Error: Out of memory.\n");
     defer allocator.free(m_buf);
     const m_len = client.getManifest(guest.cid, m_buf) catch 0;
     const cur = extractManifestNetPolicy(m_buf[0..m_len]);
@@ -319,25 +337,28 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             }
         }
         const up_cid = resolveUpstreamCid(via_str) orelse {
-            return printFmt("Error: Unknown router VM '{s}'.\n", .{via_str});
+            printFmt("Error: Unknown router VM '{s}'.\n", .{via_str});
+            return exitErr();
         };
         if (up_cid == guest.cid) {
-            return printStr("Error: Cannot route a VM through itself.\n");
+            return failStr("Error: Cannot route a VM through itself.\n");
         }
         if (cur.mode == .none) {
-            return printStr(
+            return failStr(
                 "Error: VM is air-gapped (none); grant local or wan first.\n",
             );
         }
         const eff_mode = cur.mode;
-        if (up_cid >= CID_FIRST_CHILD and cur.upstream_cid == 0) {
-            updateLiveGuestRoute(allocator, guest.ip, up_cid);
-        }
-        client.setNetPolicy(guest.cid, 0, up_cid) catch |e| {
-            return printApiError("Configure VM upstream route", e);
-        };
-        applyHostFirewall(guest.cid, guest.ip, eff_mode, up_cid) catch |e| {
-            return printApiError("Apply host firewall route", e);
+        transitionGuestRoute(
+            allocator,
+            client,
+            guest.cid,
+            guest.ip,
+            eff_mode,
+            cur.upstream_cid,
+            up_cid,
+        ) catch |e| {
+            return failApi("Configure VM upstream route", e);
         };
         updateManifestNetHeaders(
             allocator,
@@ -348,7 +369,7 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             up_cid,
         ) catch |e| {
             if (e != error.PermissionDenied) {
-                return printApiError("Update VM net manifest", e);
+                return failApi("Update VM net manifest", e);
             }
         };
         common.updateGuestNetModeInRegistry(
@@ -357,9 +378,6 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             eff_mode.asStr(),
             up_cid,
         );
-        if (up_cid == 0) {
-            updateLiveGuestRoute(allocator, guest.ip, up_cid);
-        }
         const sys_cfg = common.loadRuntimeSystemConfig();
         const prefix = sys_cfg.subnetPrefix();
         if (up_cid == 0) {
@@ -382,7 +400,8 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     else blk: {
         const m_str = if (args.len >= 3) std.mem.span(args[2]) else "wan";
         break :blk parseNetMode(m_str) orelse {
-            return printFmt("Error: Invalid mode '{s}'.\n", .{m_str});
+            printFmt("Error: Invalid mode '{s}'.\n", .{m_str});
+            return exitErr();
         };
     };
     if (sub == .grant or sub == .allow) {
@@ -399,7 +418,7 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 else |_|
                     NetPolicyState{ .mode = .none };
                 if (!isModeWithinSelfCeiling(s_pol.mode, mode)) {
-                    return printStr(
+                    return failStr(
                         "Error: Mode exceeds this VM's network ceiling.\n",
                     );
                 }
@@ -408,12 +427,16 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
     const up_cid: usize =
         if (sub == .grant or sub == .allow) cur.upstream_cid else 0;
-    const flags: u64 = if (mode == .none) api.NetPolicyFlags.ISOLATED else 0;
-    client.setNetPolicy(guest.cid, flags, up_cid) catch |e| {
-        return printApiError("Set VM network policy", e);
-    };
-    applyHostFirewall(guest.cid, guest.ip, mode, up_cid) catch |e| {
-        return printApiError("Apply host firewall rules", e);
+    transitionGuestRoute(
+        allocator,
+        client,
+        guest.cid,
+        guest.ip,
+        mode,
+        cur.upstream_cid,
+        up_cid,
+    ) catch |e| {
+        return failApi("Set VM network policy", e);
     };
     updateManifestNetHeaders(
         allocator,
@@ -424,7 +447,7 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         up_cid,
     ) catch |e| {
         if (e != error.PermissionDenied) {
-            return printApiError("Update VM net manifest", e);
+            return failApi("Update VM net manifest", e);
         }
     };
     common.updateGuestNetModeInRegistry(

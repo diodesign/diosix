@@ -211,28 +211,27 @@ pub fn fetchOpenRouterCatalogAlloc(
         _ = linux.unlink(cz.ptr);
         _ = linux.unlink(rz.ptr);
     }
+    const hdr_auth = "header = Accept: application/json\n" ++
+        "header = Authorization: Bearer {s}\n";
+    const hdr_plain = "header = Accept: application/json\n";
     const cfg_body = if (bearer_key.len > 0)
-        try allocator.print(
-            "header = Accept: application/json\n" ++
-                "header = Authorization: Bearer {s}\n",
-            .{bearer_key},
-        )
+        try allocator.print(hdr_auth, .{bearer_key})
     else
-        try allocator.dupe(u8, "header = Accept: application/json\n");
+        try allocator.dupe(u8, hdr_plain);
     defer {
         std.crypto.secureZero(u8, cfg_body);
         allocator.free(cfg_body);
     }
     try common.writePrivateFile(cfg_p, cfg_body);
-    const wget_bin = sysconfig.resolveBin(
+    const wb = sysconfig.resolveBin(
         sysconfig.WGET_LOCAL_BIN,
         sysconfig.WGET_BIN,
     );
     const w_cfg = try allocator.printSentinel("--config={s}", .{cfg_p}, 0);
     defer allocator.free(w_cfg);
     const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr, "-q", "-T",   "15",   "-t", "1",
-        w_cfg.ptr,    "-O", rz.ptr, uz.ptr, null,
+        wb.ptr,    "-q", "-T",   "15",   "-t", "1",
+        w_cfg.ptr, "-O", rz.ptr, uz.ptr, null,
     };
     if (common.runSubprocess(argv) != 0) return error.UpstreamLlmFailed;
     const max_b = cfg_mod.byom.MAX_CATALOG_BYTES;
@@ -268,23 +267,22 @@ pub fn parseUpstreamMetaAlloc(
         model: ?[]const u8 = null,
         usage: Usage = .{},
     };
-    const p = std.json.parseFromSlice(
-        Resp,
-        allocator,
-        raw_json,
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    ) catch return null;
+    const p = std.json.parseFromSlice(Resp, allocator, raw_json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
     defer p.deinit();
     const m_owned = try allocator.dupe(u8, p.value.model orelse "");
     const u = p.value.usage;
+    const out_tok: ?u64 = if (u.completion_tokens > 0)
+        u.completion_tokens
+    else
+        null;
     return .{
         .meta = .{
             .model = m_owned,
             .in_tokens = if (u.prompt_tokens > 0) u.prompt_tokens else null,
-            .out_tokens = if (u.completion_tokens > 0)
-                u.completion_tokens
-            else
-                null,
+            .out_tokens = out_tok,
             .actual_cost_micros = costUsdToMicros(u.cost),
         },
         .model_owned = m_owned,
@@ -347,6 +345,14 @@ fn isTransientErr(err: anyerror) bool {
         err == error.InvalidHttpResponse;
 }
 
+pub fn effectiveUpstreamMaxTokens(
+    max_out_tokens: u32,
+    reasoning_effort_opt: ?[]const u8,
+) u32 {
+    if (reasoning_effort_opt != null) return @max(max_out_tokens, 128);
+    return max_out_tokens;
+}
+
 /// Sends an OpenAI/OpenRouter chat completion request with BYOM auto fallback.
 pub fn invokeUpstreamChat(
     allocator: std.mem.Allocator,
@@ -366,7 +372,6 @@ pub fn invokeUpstreamChat(
     const eff_opt: ?[]const u8 = if (is_or) @tagName(lvl) else null;
     const fb_opt: ?[]const u8 = if (is_or and
         !cfg_mod.byom.isAutoOrPreset(model_id)) "openrouter/auto" else null;
-
     var retried_auto = false;
     var parsed: ?RawParsedChat = null;
     var last_err: anyerror = error.UpstreamLlmFailed;
@@ -389,13 +394,14 @@ pub fn invokeUpstreamChat(
         }
         const m_cur = if (use_fb) "openrouter/auto" else model_id;
         const f_cur = if (use_fb) null else fb_opt;
+        const eff_max = effectiveUpstreamMaxTokens(max_out_tokens, eff_opt);
         const body = try llm.buildChatMessagesWithFallbackAlloc(
             allocator,
             m_cur,
             system_prompt,
             history,
             user_prompt,
-            max_out_tokens,
+            eff_max,
             eff_opt,
             f_cur,
         );
@@ -487,4 +493,6 @@ test "agent/gateway/upstream: parses usage.cost and response model" {
     try t.expectEqual(@as(?u64, 10), pm.meta.in_tokens);
     try t.expectEqual(@as(?u64, 5), pm.meta.out_tokens);
     try t.expectEqual(@as(?u64, 420), pm.meta.actual_cost_micros);
+    try t.expectEqual(@as(u32, 128), effectiveUpstreamMaxTokens(16, "minimal"));
+    try t.expectEqual(@as(u32, 16), effectiveUpstreamMaxTokens(16, null));
 }

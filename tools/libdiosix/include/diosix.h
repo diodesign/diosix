@@ -297,6 +297,8 @@ int diosix_whisper_recv(diosix_ctx_t *ctx, void *buf, size_t max_len,
                         size_t *out_len);
 int diosix_containment(diosix_ctx_t *ctx, uint64_t op,
                        diosix_containment_args_t *in_out_args);
+int diosix_snapshot_op(diosix_ctx_t *ctx, uint64_t target_cid, uint64_t op,
+                       void *arch_buf, size_t arch_len);
 
 #ifdef __cplusplus
 }

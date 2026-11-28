@@ -354,6 +354,7 @@ _Static_assert(sizeof(struct terminate_args) == 16, "terminate_args ABI size");
 _Static_assert(sizeof(struct guest_info) == 96, "guest_info ABI size");
 
 #include "containment.h"
+#include "snapshot.h"
 
 struct file;
 struct vm_area_struct;

@@ -213,6 +213,7 @@ pub fn cmdCharter(
             }
             const bitmap = client.ratifyCharter(target_cid) catch |err| {
                 printApiError("Ratify Constitutional Charter action", err);
+                ops.failExit();
                 return;
             };
             if (json_mode) {
@@ -235,14 +236,17 @@ pub fn cmdCharter(
                 printStr(
                     "Error: 'charter reset-steward' requires a Steward CID.\n",
                 );
+                ops.failExit();
                 return;
             }
             const target_cid = parseCid(std.mem.span(args[arg_start])) catch {
                 printStr("Error: Invalid Steward CID.\n");
+                ops.failExit();
                 return;
             };
             _ = client.resetSteward(target_cid) catch |err| {
                 printApiError("Reset Steward VM", err);
+                ops.failExit();
                 return;
             };
             printStr(if (json_mode)
@@ -268,6 +272,7 @@ pub fn cmdCharter(
             }
             _ = client.requestRootFailover(standby_cid) catch |err| {
                 printApiError("Promote Standby Root VM", err);
+                ops.failExit();
                 return;
             };
             printStr(if (json_mode)

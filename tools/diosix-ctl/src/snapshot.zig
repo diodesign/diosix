@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("api.zig");
 const common = @import("common.zig");
@@ -161,12 +162,38 @@ fn snapSave(
     defer allocator.free(snap_path);
     const mem_path = try allocator.print("{s}.mem", .{snap_path});
     defer allocator.free(mem_path);
-    if (mem_path.len >= common.MAX_PATH_LEN) {
+    const arch_path = try allocator.print("{s}.arch", .{snap_path});
+    defer allocator.free(arch_path);
+    if (arch_path.len >= common.MAX_PATH_LEN) {
         disk.reportPathTooLong();
         return;
     }
 
     var meta = snap_mem.queryTargetVmMeta(client, target_name);
+    const live = !builtin.is_test and client.dev_fd != null and
+        meta.cid >= common.CID_FIRST_CHILD;
+    var child_paused = false;
+    defer if (live and child_paused) {
+        client.snapshotOp(meta.cid, .resume_guest, null) catch {};
+    };
+    if (live) {
+        const arch_st = try allocator.create(api.SnapshotArchState);
+        defer allocator.destroy(arch_st);
+        arch_st.* = .{};
+        const arch_bytes = std.mem.asBytes(arch_st);
+        client.snapshotOp(meta.cid, .save_arch, arch_bytes) catch |err| {
+            common.printApiError("Save VM architectural state", err);
+            if (!builtin.is_test) std.process.exit(1);
+            return;
+        };
+        child_paused = true;
+        _ = common.writeFile(arch_path, arch_bytes) catch {
+            common.printStr("Error: Failed to write arch snapshot file.\n");
+            if (!builtin.is_test) std.process.exit(1);
+            return;
+        };
+    }
+
     meta.saved_pages = snap_mem.dumpChildRamPages(
         client,
         meta.cid,
@@ -175,7 +202,7 @@ fn snapSave(
         mem_path,
     ) catch |err| {
         common.printApiError("Dump VM RAM pages", err);
-        if (!@import("builtin").is_test) std.process.exit(1);
+        if (!builtin.is_test) std.process.exit(1);
         return;
     };
 
@@ -395,6 +422,9 @@ fn snapDelete(snaps_dir: []const u8, args: []const [*:0]const u8) void {
     var mem_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     if (std.mem.printSentinel(&mem_z_buf, "{s}.mem", .{z_path}, 0)) |mz| {
         _ = linux.unlink(mz.ptr);
+    } else |_| {}
+    if (std.mem.printSentinel(&mem_z_buf, "{s}.arch", .{z_path}, 0)) |az| {
+        _ = linux.unlink(az.ptr);
     } else |_| {}
     common.printFmt("✓ Snapshot '{s}' deleted.\n", .{parsed.snap_id});
 }

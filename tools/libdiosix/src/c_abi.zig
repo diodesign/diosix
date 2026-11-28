@@ -394,11 +394,13 @@ pub export fn diosix_unmap_child_mem(
 pub const pt = @import("c_abi_passthrough.zig");
 pub const ct = @import("c_abi/containment.zig");
 pub const gov = @import("c_abi/governance.zig");
+pub const snap = @import("c_abi/snapshot.zig");
 comptime {
     _ = &pt.diosix_map_child_mmio;
     _ = &pt.diosix_query_child_ram;
     _ = &pt.diosix_delegate_child_irq;
     _ = &ct.diosix_containment;
+    _ = &snap.diosix_snapshot_op;
     _ = &gov.diosix_seal_charter;
     _ = &gov.diosix_get_charter;
     _ = &gov.diosix_ratify_charter;

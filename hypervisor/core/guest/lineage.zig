@@ -137,6 +137,14 @@ pub fn getGuestByCid(self: *guest_mod.Guest, cid: usize) ?*guest_mod.Guest {
     return null;
 }
 
+/// Returns true only if `self` is the active top-of-tree Root VM. Falls
+/// back to `!self.hasParent()` in unit tests where `global_root_vm` is unset.
+pub fn isActiveRoot(self: *const guest_mod.Guest) bool {
+    const main = @import("../../main.zig");
+    if (main.global_root_vm) |root| return root == self;
+    return !self.hasParent();
+}
+
 pub fn registerVcoreLookup(
     self: *guest_mod.Guest,
     vid: vcore.VirtualCoreID,

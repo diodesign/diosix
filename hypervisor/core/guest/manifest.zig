@@ -170,6 +170,13 @@ pub fn stop(self: *guest_mod.Guest) void {
                 spins += 1;
                 std.atomic.spinLoopHint();
             }
+            while (@atomicLoad(bool, &vc.is_queued, .acquire) and
+                spins < MAX_STOP_SPINS)
+            {
+                scheduler.dequeue(vc);
+                spins += 1;
+                std.atomic.spinLoopHint();
+            }
         }
     }
 }

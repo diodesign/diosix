@@ -1,0 +1,282 @@
+// External and passthrough PLIC interrupt routing for RISC-V vCores.
+//
+// Copyright (c) 2024-2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("config");
+const main = @import("../../../../../../main.zig");
+const guest_mod = @import("../../../../../../core/guest.zig");
+const passthrough = @import("../../../../../../core/passthrough.zig");
+const physmem = @import("../../../../../../core/physmem.zig");
+const pcore = @import("../../../../../../core/pcore.zig");
+const vcore = @import("../../../../../../core/vcore.zig");
+const scheduler = @import("../../../../../../core/scheduler.zig");
+const status = @import("../../../../../../core/status.zig");
+const riscv = @import("../../mod.zig");
+const interrupt = @import("../interrupt.zig");
+
+const EXT_IRQ_MIP_MASK: usize = riscv.MIP.SEIP | riscv.MIP.MEIP;
+
+/// Returns `global_root_vm` only while it owns host passthrough devices.
+/// Promoted standby roots run with virtual/delegated PLICs instead.
+pub inline fn passthroughRootGuest() ?*guest_mod.Guest {
+    const g = main.global_root_vm orelse return null;
+    if (g.state != .valid or !g.has_host_passthrough) return null;
+    return g;
+}
+
+/// Returns the baseline physical MIE bits allowed on this hart. Once a
+/// virtual-PLIC promoted root replaces a passthrough root, keep SEIE masked
+/// so orphaned physical PLIC interrupts cannot starve virtual VSEIP.
+pub inline fn basePhysicalMie(active_has_passthrough: bool) usize {
+    if (active_has_passthrough or passthroughRootGuest() != null or
+        main.global_root_vm == null)
+    {
+        return riscv.MIE.ALL_PHYSICAL;
+    }
+    return riscv.MIE.ALL_PHYSICAL & ~@as(usize, riscv.MIE.SEIE);
+}
+
+/// Check if a physical PLIC external interrupt has been claimed and deasserted,
+/// clearing `VSEIP` and re-enabling physical external interrupts if so.
+pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
+    const active_vc: ?*vcore.VirtualCore = if (pcpu.active_vcore) |opaque_vc|
+        @ptrCast(@alignCast(opaque_vc))
+    else
+        null;
+    const active_has_pt = if (active_vc) |vc|
+        vc.guest.has_host_passthrough
+    else
+        false;
+    const pt_root = passthroughRootGuest();
+    const has_pt_owner = active_has_pt or pt_root != null;
+    const mip_val = riscv.readMip();
+
+    if (!has_pt_owner and main.global_root_vm != null) {
+        if ((mip_val & riscv.MIP.MEIP) != 0 and
+            passthrough.hasActiveDelegatedIrqs())
+        {
+            _ = passthrough.handleMachineExternalIrq(pcpu);
+        }
+        riscv.writeMie(basePhysicalMie(false));
+        return true;
+    }
+
+    if ((mip_val & EXT_IRQ_MIP_MASK) != 0) return false;
+
+    if (active_vc) |vc| {
+        if (active_has_pt) {
+            vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
+            if (riscv.hasHExtension()) {
+                riscv.writeHvip(vc.getNativeMachine().hvip);
+            }
+        }
+    }
+    if (pt_root) |g| {
+        if (g.findVcore(pcpu.hardware_hart_id)) |vc| {
+            vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
+        }
+    }
+    riscv.writeMie(basePhysicalMie(active_has_pt));
+    return true;
+}
+
+pub fn deliverRootExternalIrq(pcpu: *riscv.CpuContext) bool {
+    const pt_root = passthroughRootGuest();
+    const active_vc: ?*vcore.VirtualCore = if (pcpu.active_vcore) |opaque_vc|
+        @ptrCast(@alignCast(opaque_vc))
+    else
+        null;
+    const active_has_pt = if (active_vc) |vc|
+        vc.guest.has_host_passthrough
+    else
+        false;
+
+    if (pt_root == null and !active_has_pt and main.global_root_vm != null) {
+        if ((riscv.readMip() & riscv.MIP.MEIP) != 0 and
+            passthrough.hasActiveDelegatedIrqs())
+        {
+            const res = passthrough.handleMachineExternalIrq(pcpu);
+            riscv.writeMie(basePhysicalMie(false));
+            return res.woke_child;
+        }
+        riscv.writeMie(basePhysicalMie(false));
+        return false;
+    }
+
+    var woke = false;
+    var target_vcore: ?*vcore.VirtualCore = null;
+    if (pt_root) |g| {
+        target_vcore = g.findVcore(pcpu.hardware_hart_id);
+    } else if (active_vc) |vc| {
+        if (active_has_pt) target_vcore = vc;
+    }
+
+    if (target_vcore) |tvc| {
+        tvc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+        if (tvc.tryWake()) {
+            tvc.setBlockedCpu(null);
+            scheduler.queue(tvc);
+            woke = true;
+        }
+
+        if (active_vc) |avc| {
+            if (avc == tvc) {
+                if (riscv.hasHExtension()) {
+                    riscv.writeHvip(riscv.readHvip() | riscv.HVIP.VSEIP);
+                }
+            } else if (avc.exec_path == .emulated) {
+                avc.exec_path.emulated.preempt_pending = true;
+            }
+        }
+
+        if (tvc.getRunningCpu()) |cpu| {
+            if (cpu != pcpu.cpu_core_id) {
+                pcore.sendIpiToCpu(cpu);
+            }
+        }
+    }
+
+    // Mask SEIE (and MEIE when no passthrough IRQs exist) until handled.
+    const ext_mask: usize = if (passthrough.hasActiveDelegatedIrqs())
+        ~@as(usize, riscv.MIE.SEIE)
+    else
+        ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
+    riscv.writeMie(riscv.readMie() & ext_mask);
+    return woke;
+}
+
+pub fn handleExternalInterrupt(pcpu: *riscv.CpuContext) void {
+    const woke = deliverRootExternalIrq(pcpu);
+    riscv.setTimer(riscv.readTime() + riscv.EXT_IRQ_POLL_TICKS);
+
+    if (pcpu.active_vcore) |opaque_vc| {
+        const active_vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
+        if (woke and !active_vc.guest.has_host_passthrough) {
+            scheduler.schedule();
+        }
+    } else {
+        scheduler.schedule();
+    }
+}
+
+/// Program the physical hardware timer and external interrupt mask before
+/// returning to a guest virtual core.
+pub fn programHardwareTimerAndMie(
+    vc: *vcore.VirtualCore,
+    hvip_val: *usize,
+) void {
+    const pt_root = passthroughRootGuest();
+    var ext_irq_pending = false;
+    if (pt_root) |root_g| {
+        if (root_g.findVcore(pcore.this().hardware_hart_id)) |target_vc| {
+            if ((target_vc.getNativeMachine().hvip & riscv.HVIP.VSEIP) != 0) {
+                ext_irq_pending = true;
+            }
+        }
+    }
+    const active_has_pt = vc.guest.has_host_passthrough;
+    const root_ext_pending = ext_irq_pending or
+        (active_has_pt and (hvip_val.* & riscv.HVIP.VSEIP) != 0);
+    const base_mie = basePhysicalMie(active_has_pt);
+    if (!root_ext_pending) {
+        riscv.writeMie(base_mie);
+    } else if (passthrough.hasActiveDelegatedIrqs()) {
+        const mask = ~@as(usize, riscv.MIE.SEIE);
+        riscv.writeMie(base_mie & mask);
+    } else {
+        const mask = ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
+        riscv.writeMie(base_mie & mask);
+    }
+
+    var next_timer: u64 = riscv.TIMER_INFINITY;
+    const now = riscv.readTime();
+    const gs = vc.getNativeGuestState();
+
+    if (interrupt.isGuestTimerArmed(gs)) {
+        if (now >= gs.vstimecmp) {
+            if (config.legacy_cpu or !riscv.riscv_supports_sstc) {
+                hvip_val.* |= riscv.HVIP.VSTIP;
+                riscv.writeHvip(hvip_val.*);
+            }
+        } else if (config.legacy_cpu or !riscv.riscv_supports_sstc) {
+            if (gs.vstimecmp < next_timer) next_timer = gs.vstimecmp;
+        }
+    }
+
+    _ = interrupt.wakeExpiredBlockedVCores(pcore.this(), &next_timer);
+
+    if (root_ext_pending) {
+        const ext_poll_target = now + riscv.EXT_IRQ_POLL_TICKS;
+        if (ext_poll_target < next_timer) next_timer = ext_poll_target;
+    }
+
+    const disp = @atomicLoad(u64, &vc.last_dispatched_time, .monotonic);
+    const slice_base = if (disp > 0 and disp <= now) disp else now;
+    const raw_slice_target = slice_base +% riscv.TIMESLICE_TICKS;
+    const timeslice_target =
+        if (raw_slice_target > now) raw_slice_target else now +| 1;
+    if (next_timer == riscv.TIMER_INFINITY or next_timer > timeslice_target) {
+        next_timer = timeslice_target;
+    }
+    riscv.setTimer(status.clampTimer(next_timer));
+}
+
+test "external: clearClaimedExternalIrq re-enables MIE" {
+    std.testing.refAllDecls(@This());
+    riscv.initMockHardware();
+    riscv.writeMip(0);
+    riscv.writeMie(0);
+    const cleared = clearClaimedExternalIrq(pcore.this());
+    try std.testing.expect(cleared);
+    try std.testing.expectEqual(riscv.MIE.ALL_PHYSICAL, riscv.readMie());
+}
+
+test "external: promoted standby preserves VSEIP and masks orphaned SEIE" {
+    const testing = std.testing;
+    riscv.initMockHardware();
+
+    var phys_test = try physmem.initForTest(testing.allocator, 2048);
+    defer phys_test.deinit();
+
+    const standby = try guest_mod.createGuest(
+        testing.allocator,
+        true,
+        false,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer standby.deinit();
+    const vc0 = try standby.addVcore(
+        0,
+        0x8020_0000,
+        0x8100_0000,
+        .normal,
+        null,
+    );
+
+    main.global_root_vm = standby;
+    defer main.global_root_vm = null;
+
+    vc0.getNativeMachine().hvip = riscv.HVIP.VSEIP;
+    riscv.writeMip(riscv.MIP.SEIP);
+    riscv.writeMie(riscv.MIE.ALL_PHYSICAL);
+
+    try testing.expect(clearClaimedExternalIrq(pcore.this()));
+    try testing.expectEqual(
+        @as(usize, riscv.HVIP.VSEIP),
+        vc0.getNativeMachine().hvip & riscv.HVIP.VSEIP,
+    );
+    const expected_mie = riscv.MIE.ALL_PHYSICAL & ~@as(usize, riscv.MIE.SEIE);
+    try testing.expectEqual(expected_mie, riscv.readMie());
+
+    vc0.getNativeMachine().hvip = 0;
+    try testing.expect(!deliverRootExternalIrq(pcore.this()));
+    try testing.expectEqual(@as(usize, 0), vc0.getNativeMachine().hvip);
+    try testing.expectEqual(expected_mie, riscv.readMie());
+}

@@ -161,21 +161,22 @@ pub fn cmdCharterDeploy(
     }
     const content = readBinaryFile(file_path, MAX_MANIFEST_SIZE) catch |err| {
         printApiError("Read Constitutional Charter", err);
+        ops.failExit();
         return;
     };
     defer unmapBinaryFile(content);
     const parsed = charter.parseCharterToml(content) catch {
         printStr("Error: Invalid Constitutional Charter TOML config.\n");
+        ops.failExit();
         return;
     };
     if (parsed.hasPrincipalPubkey()) {
-        const m_args = parsed.toMissionArgs(true) catch |err| {
-            printApiError("Encode signed Mission parameters", err);
-            return;
-        };
-        const sealed_m = client.sealMission(&m_args) catch |err| {
+        const sealed_m = ops.sealSignedMissionWithQuorum(
+            client,
+            &parsed,
+        ) catch |err| {
             printApiError("Seal signed Mission Charter in M-mode", err);
-            if (!@import("builtin").is_test) std.process.exit(1);
+            ops.failExit();
             return;
         };
         ops.saveActiveCharterFile(content);
@@ -215,6 +216,7 @@ pub fn cmdCharterDeploy(
     const c_args = parsed.toSbiArgs(true);
     client.sealCharter(&c_args) catch |err| {
         printApiError("Seal Constitutional Charter in M-mode", err);
+        ops.failExit();
         return;
     };
     ops.saveActiveCharterFile(content);

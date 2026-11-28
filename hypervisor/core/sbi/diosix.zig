@@ -15,6 +15,7 @@ const loader = @import("../loader.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
 const containment = @import("containment.zig");
+const snapshot_sbi = @import("snapshot.zig");
 const ipc = @import("ipc.zig");
 const console = @import("console.zig");
 const info = @import("info.zig");
@@ -109,6 +110,7 @@ pub fn handleDiosix(
             passthrough.handleDelegateChildIrq(vc, ctx, a0);
         },
         D.CONTAINMENT => containment.handleContainment(vc, ctx, g, a0, a1),
+        D.SNAPSHOT => snapshot_sbi.handleSnapshot(vc, ctx, g, a0),
         else => reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0),
     }
 }
@@ -401,6 +403,7 @@ fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
 
 test "SBI Diosix hypervisor extension get info and drop trust" {
     _ = containment;
+    _ = snapshot_sbi;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;

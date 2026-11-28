@@ -135,6 +135,7 @@ pub const Guest = struct {
         return self.parent != null;
     }
 
+    pub const isActiveRoot = lineage_mod.isActiveRoot;
     pub const allocChildHandle = lineage_mod.allocChildHandle;
     pub const freeChildHandle = lineage_mod.freeChildHandle;
     pub const getGuestByCid = lineage_mod.getGuestByCid;

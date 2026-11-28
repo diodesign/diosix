@@ -52,7 +52,8 @@ pub const DEFAULT_PARENT_INFER_URL =
 pub const DEFAULT_LOCAL_LLM_URL =
     "http://10.0.2.2:11434/v1/chat/completions";
 pub const DEFAULT_ALLOWED_EXEC_BINS =
-    "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,/sbin/ip," ++
+    "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl," ++
+    "/usr/local/sbin/ip,/usr/local/sbin/iptables,/sbin/ip," ++
     "/usr/sbin/iptables,/sbin/apk,/usr/bin/wget";
 
 pub const ModelReason = enum {

@@ -106,8 +106,7 @@ pub fn applyChildPoliciesAndQuotas(
     eff_net_mode: net.NetMode,
     upstream_cid: usize,
 ) !void {
-    const inject_key = !opts.is_confidential and
-        !opts.is_steward and
+    const inject_key = !opts.is_confidential and !opts.is_steward and
         !opts.is_standby_root;
     vm_stage.stageChildVmManifest(
         allocator,

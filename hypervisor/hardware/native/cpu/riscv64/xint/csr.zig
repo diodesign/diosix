@@ -5,6 +5,9 @@
 
 const std = @import("std");
 const riscv = @import("../mod.zig");
+const interrupt = @import("interrupt.zig");
+const mmio = @import("mmio.zig");
+const passthrough = @import("../../../../../core/passthrough.zig");
 const pcore = @import("../../../../../core/pcore.zig");
 const vcore = @import("../../../../../core/vcore.zig");
 const scheduler = @import("../../../../../core/scheduler.zig");
@@ -178,6 +181,15 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     pcpu.trap_loop_count = 0;
     vc.getNativeMachine().mepc += riscv.Instr.INSN_SIZE_BYTES;
 
+    if ((riscv.readMip() & riscv.MIP.MEIP) != 0 and
+        passthrough.hasActiveDelegatedIrqs())
+    {
+        _ = passthrough.handleMachineExternalIrq(pcpu);
+    }
+    if (!vc.guest.has_host_passthrough) {
+        mmio.syncVirtualIrqs(vc, vc.guest);
+    }
+
     // Route physical PLIC interrupts pending on this hart to Root VSEIP.
     const mip_val = riscv.readMip();
     const raw_ext = (mip_val & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0;
@@ -187,8 +199,10 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
             vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
             const mask = ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
             riscv.writeMie(riscv.MIE.ALL_PHYSICAL & mask);
+        } else if (interrupt.passthroughRootGuest() != null) {
+            _ = interrupt.deliverRootExternalIrq(pcpu);
         } else {
-            _ = @import("interrupt.zig").deliverRootExternalIrq(pcpu);
+            riscv.writeMie(interrupt.basePhysicalMie(false));
         }
     } else if (vc.guest.has_host_passthrough) {
         vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
@@ -197,7 +211,7 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
 
     // Do not block if virtual or physical interrupts are already pending.
     const gs = vc.getNativeGuestState();
-    const timer_armed = @import("interrupt.zig").isGuestTimerArmed(gs);
+    const timer_armed = interrupt.isGuestTimerArmed(gs);
     const timer_expired = timer_armed and (riscv.readTime() >= gs.vstimecmp);
     const virt_mask: usize = riscv.HVIP.VSSIP | riscv.HVIP.VSEIP |
         (if (timer_armed) riscv.HVIP.VSTIP else 0);

@@ -149,7 +149,7 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             std.fmt.parseInt(u32, val, 10) catch cfg.tokens_per_min,
         .requests_per_min => cfg.requests_per_min =
             std.fmt.parseInt(u32, val, 10) catch cfg.requests_per_min,
-        .allowed_exec_bins => common.setFixedBuf(
+        .allowed_exec_bins => if (val.len > 0) common.setFixedBuf(
             &cfg.allowed_exec_bins_buf,
             &cfg.allowed_exec_bins_len,
             val,
@@ -333,4 +333,10 @@ test "agent/config/parser: TOML sections and secret file fields" {
     );
     try t.expectEqualStrings("google/gemini-4-carbon", cfg2.model());
     try t.expectEqual(cfg_mod.ThinkingLevel.high, cfg2.default_thinking);
+
+    const cfg3 = parseAgentToml("[agent]\nallowed_exec_bins = \"\"\n");
+    try t.expectEqualStrings(
+        cfg_mod.DEFAULT_ALLOWED_EXEC_BINS,
+        cfg3.allowedExecBins(),
+    );
 }

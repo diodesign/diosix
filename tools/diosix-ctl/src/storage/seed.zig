@@ -154,6 +154,7 @@ pub fn seedMountedRootfs(
 
     mkdirRelConfined(root_fd, "etc", 0o755);
     mkdirRelConfined(root_fd, "etc/network", 0o755);
+    mkdirRelConfined(root_fd, "keys", 0o700);
     mkdirRelConfined(root_fd, "root", 0o700);
     mkdirRelConfined(root_fd, "root/.ssh", 0o700);
     mkdirRelConfined(root_fd, "var", 0o755);
@@ -183,6 +184,12 @@ pub fn seedMountedRootfs(
             _ = writeFileRelConfined(
                 root_fd,
                 "root/.ssh/authorized_keys",
+                ak,
+                0o600,
+            );
+            _ = writeFileRelConfined(
+                root_fd,
+                "keys/authorized_passkeys",
                 ak,
                 0o600,
             );
@@ -378,16 +385,26 @@ test "storage/seed: formats NoCloud cloud-init and network config" {
     _ = linux.rmdir(root_dir);
     _ = linux.mkdir(out_dir, 0o700);
     _ = linux.mkdir(root_dir, 0o700);
+    const passkeys_out = "/tmp/diosix-seed-sym-test/keys/authorized_passkeys";
     defer {
         _ = linux.unlink(out_target);
+        _ = linux.unlink(passkeys_out);
+        _ = linux.rmdir("/tmp/diosix-seed-sym-test/keys");
         _ = linux.unlink("/tmp/diosix-seed-sym-test/etc");
         _ = linux.unlink("/tmp/diosix-seed-sym-test/leaf-link");
         _ = linux.rmdir(out_dir);
         _ = linux.rmdir(root_dir);
     }
+    _ = linux.unlink(passkeys_out);
+    _ = linux.rmdir("/tmp/diosix-seed-sym-test/keys");
     _ = linux.symlink(out_dir, "/tmp/diosix-seed-sym-test/etc");
     _ = linux.symlink(out_target, "/tmp/diosix-seed-sym-test/leaf-link");
     seedMountedRootfs(alloc, root_dir, opts);
+    const pk_saved = try common.readBinaryFile(passkeys_out, 256);
+    defer common.unmapBinaryFile(pk_saved);
+    try testing.expect(
+        std.mem.indexOf(u8, pk_saved, opts.pubkey_line) != null,
+    );
     try testing.expectError(
         error.FileNotFound,
         common.readBinaryFile(out_target, 64),

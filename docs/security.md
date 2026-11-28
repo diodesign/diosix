@@ -112,10 +112,12 @@ network ceiling, and runtime network policy updates persist in `guests.toml`.
   guest re-seeds `/dev/urandom` and rotates its Dropbear host key and
   `id_management` keypair. When creating a child VM or seeding an ext4 image
   via `dsx disk seed` (mounted `loop,nosuid,nodev,noexec` with `O_NOFOLLOW`
-  path confinement), only the public key is staged into authorized keys.
+  path confinement), only the public key is staged into authorized keys and
+  `keys/authorized_passkeys` on state disks.
 * Launching a VM as a steward, confidential guest, or standby root skips parent
-  SSH key injection altogether so the parent VM does not stage root SSH access
-  inside the guest.
+  SSH key injection altogether so the parent VM never stages root SSH access
+  inside the guest, and `dsx ssh` refuses connections to confidential, steward,
+  and standby root targets.
 
 ### Enrolling and verifying keys
 
@@ -183,7 +185,9 @@ the charter into M-mode:
   also reject confidential targets immediately.
 * If the active root VM crashes or a quorum of stewards ratifies failover,
   M-mode promotes a warm standby root VM and reparents surviving child VMs
-  without rebooting the host.
+  without rebooting the host. The promoted standby VM's `diosix-clone-watch`
+  watcher detects the transition (`has_parent: false`) and brings up the
+  top-level external interface and `diosix0` gateway automatically.
 
 ```bash
 # View charter status, quorum thresholds, and M-mode seal state

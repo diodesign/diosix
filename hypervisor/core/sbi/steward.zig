@@ -173,8 +173,8 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     }
     const requested_standby_cid = a0;
     const root_vm: ?*guest.Guest =
-        if (!g.hasParent()) g else if (g.is_steward) g.parent else null;
-    if (root_vm == null or root_vm.?.hasParent()) {
+        if (g.isActiveRoot()) g else if (g.is_steward) g.parent else null;
+    if (root_vm == null or !root_vm.?.isActiveRoot()) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

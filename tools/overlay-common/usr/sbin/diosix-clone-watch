@@ -1,0 +1,278 @@
+#!/bin/sh
+#
+# diosix-clone-watch: Rotates keys, entropy, MAC, and IP on live-forked VMs.
+#
+# Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+# SPDX-License-Identifier: MIT
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+STATE_DIR="/var/lib/diosix"
+ETC_DIR="/etc/diosix"
+RUN_DIR="/run/diosix"
+KEY_DIR="${STATE_DIR}/keys"
+MGT_KEY="${KEY_DIR}/id_management"
+PASSKEYS="${KEY_DIR}/authorized_passkeys"
+AUTH_KEYS="/root/.ssh/authorized_keys"
+CLONE_RUN="${RUN_DIR}/clone-id"
+CLONE_STATE="${STATE_DIR}/state/clone-id"
+DSX_BIN="/usr/sbin/dsx"
+
+find_up_if() {
+    for nif in /sys/class/net/*; do
+        [ -r "${nif}/address" ] || continue
+        nname=$(basename "$nif")
+        [ "$nname" = "lo" ] || [ "$nname" = "diosix0" ] && continue
+        case "$(cat "${nif}/address" 2>/dev/null)" in
+            02:00:00:00:*) printf '%s\n' "$nname"; return 0 ;;
+        esac
+    done
+    ip link show diosix0 >/dev/null 2>&1 && printf 'diosix0\n'
+}
+
+read_cid() {
+    printf '%s\n' "$1" | \
+        sed -n 's/^[ \t]*cid[ \t]*=[ \t]*\([0-9][0-9]*\).*/\1/p' | \
+        head -n 1
+}
+
+promote_to_root() {
+    for nif in /sys/class/net/*; do
+        [ -r "${nif}/address" ] || continue
+        nname=$(basename "$nif")
+        [ "$nname" = "lo" ] || [ "$nname" = "diosix0" ] && continue
+        case "$(cat "${nif}/address" 2>/dev/null)" in
+            02:00:00:00:*)
+                ip addr flush dev "$nname" 2>/dev/null || true
+                ip route flush dev "$nname" 2>/dev/null || true
+                ip link set dev "$nname" down 2>/dev/null || true
+                ;;
+        esac
+    done
+
+    wan_if=""
+    for iface in /sys/class/net/eth* /sys/class/net/en* \
+        /sys/class/net/usb* /sys/class/net/wlan*; do
+        [ -d "$iface" ] || continue
+        iname=$(basename "$iface")
+        [ "$iname" = "lo" ] || [ "$iname" = "diosix0" ] || \
+            [ "$iname" = "sit0" ] && continue
+        case "$(cat "${iface}/address" 2>/dev/null)" in
+            02:00:00:00:*) continue ;;
+        esac
+        wan_if="$iname"
+        break
+    done
+
+    if [ -n "$wan_if" ]; then
+        ip link set dev "$wan_if" up 2>/dev/null || true
+        ip addr flush dev "$wan_if" 2>/dev/null || true
+        if command -v udhcpc >/dev/null 2>&1; then
+            udhcpc -i "$wan_if" -t 2 -T 1 -n -q >/dev/null 2>&1 || true
+        fi
+        if ! ip -4 addr show dev "$wan_if" 2>/dev/null | grep -q "inet "; then
+            ip addr add 10.0.2.15/24 dev "$wan_if" 2>/dev/null || true
+            ip route replace default via 10.0.2.2 dev "$wan_if" \
+                2>/dev/null || true
+        fi
+    fi
+
+    if [ -f /etc/iptables.conf ] && \
+       command -v iptables-restore >/dev/null 2>&1; then
+        iptables-restore < /etc/iptables.conf 2>/dev/null || true
+    fi
+    if [ -n "$wan_if" ] && command -v iptables >/dev/null 2>&1; then
+        iptables -I INPUT 1 -i "$wan_if" -p tcp --dport 22 \
+            -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
+    fi
+
+    if ip link show diosix0 >/dev/null 2>&1; then
+        ip neigh flush dev diosix0 2>/dev/null || true
+        ip addr flush dev diosix0 2>/dev/null || true
+        ip addr add 10.0.3.1/24 dev diosix0 2>/dev/null || true
+        ip link set dev diosix0 up 2>/dev/null || true
+        ip route replace 10.0.3.0/24 dev diosix0 2>/dev/null || true
+    fi
+
+    if [ -f "${ETC_DIR}/diosix.toml" ]; then
+        if grep -q '^subnet_prefix' "${ETC_DIR}/diosix.toml"; then
+            sed -i 's|^subnet_prefix *=.*|subnet_prefix = "10.0.3."|' \
+                "${ETC_DIR}/diosix.toml" 2>/dev/null || true
+        else
+            printf '\n[vm_defaults]\nsubnet_prefix = "10.0.3."\n' \
+                >> "${ETC_DIR}/diosix.toml" 2>/dev/null || true
+        fi
+    fi
+
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -P FORWARD DROP 2>/dev/null || true
+        iptables -t nat -C POSTROUTING -s 10.0.3.0/24 \
+            ! -d 10.0.3.0/24 -j MASQUERADE 2>/dev/null || \
+        iptables -t nat -A POSTROUTING -s 10.0.3.0/24 \
+            ! -d 10.0.3.0/24 -j MASQUERADE 2>/dev/null || true
+        iptables -C FORWARD -s 10.0.3.0/24 -d 10.0.3.0/24 \
+            -j DROP 2>/dev/null || \
+        iptables -A FORWARD -s 10.0.3.0/24 -d 10.0.3.0/24 \
+            -j DROP 2>/dev/null || true
+        iptables -C FORWARD -d 10.0.3.0/24 -m conntrack \
+            --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+        iptables -A FORWARD -d 10.0.3.0/24 -m conntrack \
+            --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    fi
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    old_umask=$(umask)
+    umask 077
+    : > "$AUTH_KEYS" 2>/dev/null || true
+    [ -s "$PASSKEYS" ] && cat "$PASSKEYS" >> "$AUTH_KEYS" 2>/dev/null || true
+    cmd_ssh_key=$(sed -n 's/.*diosix\.ssh_ed25519=\([A-Za-z0-9+/=]*\).*/\1/p' \
+        /proc/cmdline 2>/dev/null | head -n 1)
+    if [ "${#cmd_ssh_key}" -ge 32 ]; then
+        printf 'ssh-ed25519 %s host-runner\n' "$cmd_ssh_key" \
+            >> "$AUTH_KEYS" 2>/dev/null || true
+    fi
+    sort -u "$AUTH_KEYS" -o "$AUTH_KEYS" 2>/dev/null || true
+    chmod 600 "$AUTH_KEYS" 2>/dev/null || true
+    umask "$old_umask"
+
+    if [ -w "${RUN_DIR}/node-env" ]; then
+        sed -i 's/^HAS_PARENT=1/HAS_PARENT=0/' "${RUN_DIR}/node-env" \
+            2>/dev/null || true
+    fi
+}
+
+wait_dropbear_exit() {
+    old_pid="$1"
+    i=0
+    while [ "$i" -lt 20 ]; do
+        kill -0 "$old_pid" 2>/dev/null || return 0
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    kill -9 "$old_pid" 2>/dev/null || true
+}
+
+rekey_clone() {
+    mraw="$1"
+    clone_id="$2"
+    up_if=$(find_up_if)
+    [ -n "$up_if" ] && ip link set dev "$up_if" down 2>/dev/null || true
+
+    {
+        cat /proc/sys/kernel/random/uuid /proc/uptime 2>/dev/null
+        printf '%s\n' "$clone_id"
+    } > /dev/urandom 2>/dev/null || true
+
+    db_pid=$(cat /var/run/dropbear.pid 2>/dev/null || true)
+    /etc/init.d/S50dropbear stop >/dev/null 2>&1 || true
+    [ -n "$db_pid" ] && wait_dropbear_exit "$db_pid"
+
+    rm -f /etc/dropbear/dropbear_ed25519_host_key \
+        /etc/dropbear/dropbear_ed25519_host_key.pub \
+        "${KEY_DIR}/dropbear_ed25519_host_key" \
+        "${KEY_DIR}/dropbear_ed25519_host_key.pub" \
+        "$MGT_KEY" "${MGT_KEY}.pub" \
+        "${ETC_DIR}/keys/id_management" "${ETC_DIR}/keys/id_management.pub" \
+        2>/dev/null || true
+
+    old_umask=$(umask)
+    umask 077
+    if command -v dropbearkey >/dev/null 2>&1; then
+        dropbearkey -t ed25519 -f "$MGT_KEY" >/dev/null 2>&1 || true
+        if [ -f "$MGT_KEY" ]; then
+            chmod 600 "$MGT_KEY" 2>/dev/null || true
+            dropbearkey -y -f "$MGT_KEY" 2>/dev/null | \
+                grep "^ssh-" > "${MGT_KEY}.pub" || true
+            chmod 644 "${MGT_KEY}.pub" 2>/dev/null || true
+            ln -sf "$MGT_KEY" "${ETC_DIR}/keys/id_management" \
+                2>/dev/null || true
+            [ -s "${MGT_KEY}.pub" ] && ln -sf "${MGT_KEY}.pub" \
+                "${ETC_DIR}/keys/id_management.pub" 2>/dev/null || true
+        fi
+    fi
+
+    : > "$AUTH_KEYS" 2>/dev/null || true
+    [ -s "$PASSKEYS" ] && cat "$PASSKEYS" >> "$AUTH_KEYS" 2>/dev/null || true
+    printf '%s\n' "$mraw" | sed -n 's/^# diosix-authorized-key: //p' | \
+        grep -E '^(ssh-|sk-|ecdsa-)' >> "$AUTH_KEYS" 2>/dev/null || true
+    sort -u "$AUTH_KEYS" -o "$AUTH_KEYS" 2>/dev/null || true
+    chmod 600 "$AUTH_KEYS" 2>/dev/null || true
+    umask "$old_umask"
+
+    /etc/init.d/S50dropbear start >/dev/null 2>&1 || true
+
+    m_name=$(printf '%s\n' "$mraw" | \
+        sed -n 's/^[ \t]*name[ \t]*=[ \t]*"\([^"]*\)".*/\1/p' | \
+        head -n 1 | tr -cd 'A-Za-z0-9.-')
+    if [ -n "$m_name" ]; then
+        printf '%s\n' "$m_name" > /etc/hostname 2>/dev/null || true
+        hostname "$m_name" 2>/dev/null || true
+        if ! grep -q "[[:space:]]${m_name}$" /etc/hosts 2>/dev/null; then
+            printf '127.0.1.1 %s\n' "$m_name" >> /etc/hosts 2>/dev/null || true
+        fi
+    fi
+
+    m_mode=$(printf '%s\n' "$mraw" | \
+        sed -n 's/^# diosix-net-mode: \([a-z]*\).*/\1/p' | head -n 1)
+    m_gw=$(printf '%s\n' "$mraw" | \
+        sed -n 's/^# diosix-net-gateway: \([0-9.]*\).*/\1/p' | head -n 1)
+    m_ip=$(printf '%s\n' "$mraw" | \
+        sed -n 's/^# diosix-net-ip: \([0-9.]*\).*/\1/p' | head -n 1)
+    [ -z "$m_gw" ] && m_gw="10.0.3.1"
+
+    if [ -n "$up_if" ]; then
+        ip neigh flush dev "$up_if" 2>/dev/null || true
+        ip addr flush dev "$up_if" 2>/dev/null || true
+        if [ "$m_mode" != "none" ] && [ -n "$m_ip" ]; then
+            if [ "$up_if" != "diosix0" ]; then
+                cid=$(read_cid "$mraw")
+                case "$cid" in
+                    ''|*[!0-9]*)
+                        lo=$(printf '%s' "$m_ip" | cut -d. -f4)
+                        hi=0
+                        ;;
+                    *)
+                        hi=$((cid / 256))
+                        lo=$((cid % 256))
+                        ;;
+                esac
+                new_mac=$(printf '02:00:00:00:%02x:%02x' "$hi" "$lo")
+                ip link set dev "$up_if" address "$new_mac" 2>/dev/null || true
+            fi
+            ip addr add "${m_ip}/24" dev "$up_if" 2>/dev/null || true
+            ip link set dev "$up_if" up 2>/dev/null || true
+            ip route add "$m_gw" dev "$up_if" 2>/dev/null || true
+            ip route replace default via "$m_gw" dev "$up_if" \
+                2>/dev/null || true
+        fi
+    fi
+
+    mkdir -p "${STATE_DIR}/state" "$RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$clone_id" > "$CLONE_RUN" 2>/dev/null || true
+    printf '%s\n' "$clone_id" > "$CLONE_STATE" 2>/dev/null || true
+}
+
+[ -x "$DSX_BIN" ] || exit 0
+mkdir -p "$RUN_DIR" "${STATE_DIR}/state" 2>/dev/null || true
+if [ -r "$CLONE_STATE" ] && [ ! -r "$CLONE_RUN" ]; then
+    cp "$CLONE_STATE" "$CLONE_RUN" 2>/dev/null || true
+elif [ ! -r "$CLONE_RUN" ]; then
+    init_id=$("$DSX_BIN" manifest show --cid 1 --hv 2>/dev/null | \
+        sed -n 's/^# diosix-clone-id: \([0-9a-fA-F]*\).*/\1/p' | head -n 1)
+    printf '%s\n' "$init_id" > "$CLONE_RUN" 2>/dev/null || true
+fi
+
+while sleep 1; do
+    info_raw=$("$DSX_BIN" info --json 2>/dev/null) || continue
+    if printf '%s\n' "$info_raw" | grep -q '"has_parent":false'; then
+        promote_to_root
+        exit 0
+    fi
+    mraw=$("$DSX_BIN" manifest show --cid 1 --hv 2>/dev/null) || continue
+    m_clone=$(printf '%s\n' "$mraw" | \
+        sed -n 's/^# diosix-clone-id: \([0-9a-fA-F]*\).*/\1/p' | head -n 1)
+    [ -n "$m_clone" ] || continue
+    prev_clone=$(head -n 1 "$CLONE_RUN" 2>/dev/null | tr -cd '0-9a-fA-F')
+    [ "$m_clone" != "$prev_clone" ] || continue
+    rekey_clone "$mraw" "$m_clone"
+done

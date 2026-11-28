@@ -304,7 +304,7 @@ pub fn deliverToQueue(
 
 pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
     const builtin = @import("builtin");
-    if (!g.hasParent() and exit_code != 0) {
+    if (g.isActiveRoot() and exit_code != 0) {
         if (g.findStandbyRoot()) |standby| {
             if (guest.Guest.promoteStandbyRoot(g, standby)) |_| {
                 _ = charter.incrementFailoverEpoch();
@@ -319,7 +319,7 @@ pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
         }
     }
     if (g.state != .restarting) {
-        const was_root = !g.hasParent();
+        const was_root = g.isActiveRoot();
         if (was_root) {
             if (exit_code == 0) {
                 debug.printf("Root VM exited 0. Powering off host.\n", .{});

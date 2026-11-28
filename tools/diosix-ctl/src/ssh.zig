@@ -412,12 +412,14 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                     "Use '{s} list' to view running guests.\n",
                 .{ target_str, exe_name },
             );
+            if (!@import("builtin").is_test) std.process.exit(1);
             return;
         }
     }
 
     if (!isValidSshIp(resolved_ip)) {
         common.printStr("Error: Invalid guest IP address for SSH.\n");
+        if (!@import("builtin").is_test) std.process.exit(1);
         return;
     }
     if (!is_self and
@@ -434,6 +436,7 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             "Error: Refusing unpinned SSH to router-chained VM without " ++
                 "known_hosts entry.\n",
         );
+        if (!@import("builtin").is_test) std.process.exit(1);
         return;
     }
 

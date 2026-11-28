@@ -193,32 +193,36 @@ pub fn deployBundleDir(
         "/run/diosix/charter/bundle.lock",
     ) catch |err| {
         common.printApiError("Acquire charter bundle lock", err);
+        ops.failExit();
         return;
     };
     defer lock.release();
 
     var bundle = readBundleDirectoryOnce(allocator, dir_path) catch |err| {
         common.printApiError("Read mission bundle directory", err);
+        ops.failExit();
         return;
     };
     defer bundle.deinit(allocator);
 
     const parsed = verifyBundleInMemory(&bundle, null) catch |err| {
         common.printApiError("Verify signed mission bundle", err);
+        ops.failExit();
         return;
     };
 
-    const m_args = parsed.toMissionArgs(true) catch |err| {
-        common.printApiError("Encode signed Mission parameters", err);
-        return;
-    };
-    const sealed_m = client.sealMission(&m_args) catch |err| {
+    const sealed_m = ops.sealSignedMissionWithQuorum(
+        client,
+        &parsed,
+    ) catch |err| {
         common.printApiError("Seal signed Mission Charter in M-mode", err);
+        ops.failExit();
         return;
     };
 
     stageVerifiedBundle(&bundle) catch |err| {
         common.printApiError("Stage verified mission bundle", err);
+        ops.failExit();
         return;
     };
     ops.saveActiveCharterFile(bundle.charter_bytes);

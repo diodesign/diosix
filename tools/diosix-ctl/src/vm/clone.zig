@@ -28,14 +28,18 @@ fn stampCloneIdentityManifest(
     };
 }
 
-/// Loads saved RAM pages from `snap_id` into `child_cid` and re-applies
-/// Invariant I1 net and package attenuation against the current parent.
+/// Loads saved RAM pages and architectural state from `snap_id` into
+/// `child_cid`, re-applies Invariant I1 net and package attenuation against
+/// the current parent, and activates the cloned guest.
 pub fn applyInitFromSnapshot(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     child_cid: usize,
     snap_id: []const u8,
     final_ip: []const u8,
+    target_ram_bytes: usize,
+    fallback_entry_gpa: u64,
+    fallback_dtb_gpa: u64,
 ) !usize {
     const sys_cfg = common.loadRuntimeSystemConfig();
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -52,7 +56,10 @@ pub fn applyInitFromSnapshot(
     );
     defer common.unmapBinaryFile(snap_raw);
     const meta = snap_mem.parseSnapMetadata(snap_raw);
+    const target_ram_mb = target_ram_bytes / (1024 * 1024);
+    if (meta.ram_mb > target_ram_mb) return error.InvalidRamSize;
 
+    try client.snapshotOp(child_cid, .pause, null);
     var mem_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const mem_path = std.fmt.bufPrint(&mem_buf, "{s}.mem", .{snap_z}) catch
         return error.PathTooLong;
@@ -61,6 +68,7 @@ pub fn applyInitFromSnapshot(
         child_cid,
         mem_path,
         meta.base_gpa,
+        target_ram_mb,
     );
     try snap_restore.reattenuateChildCapabilities(
         allocator,
@@ -69,6 +77,34 @@ pub fn applyInitFromSnapshot(
         final_ip,
     );
     try stampCloneIdentityManifest(allocator, client, child_cid);
+
+    var arch_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const arch_path =
+        std.fmt.bufPrint(&arch_buf, "{s}.arch", .{snap_z}) catch
+            return error.PathTooLong;
+    if (common.readBinaryFile(arch_path, common.MAX_MANIFEST_SIZE)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        if (raw.len != @sizeOf(api.SnapshotArchState)) {
+            return error.InvalidSnapshot;
+        }
+        const arch_st = try allocator.create(api.SnapshotArchState);
+        defer allocator.destroy(arch_st);
+        @memcpy(std.mem.asBytes(arch_st), raw);
+        try client.snapshotOp(
+            child_cid,
+            .restore_arch,
+            std.mem.asBytes(arch_st),
+        );
+    } else |err| switch (err) {
+        error.FileNotFound => {
+            _ = try client.startGuest(
+                child_cid,
+                fallback_entry_gpa,
+                fallback_dtb_gpa,
+            );
+        },
+        else => return err,
+    }
     return pages;
 }
 

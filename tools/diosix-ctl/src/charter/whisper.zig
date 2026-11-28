@@ -122,6 +122,48 @@ pub fn parseWhisperFrame(raw: []const u8) !WhisperFrame {
     return frame;
 }
 
+/// Extracts the `[vm]` section's parent-assigned `cid` from a child VM
+/// hypervisor manifest (`#` comments and other sections are skipped).
+pub fn parseSelfManifestCid(manifest_raw: []const u8) ?usize {
+    var in_vm = false;
+    var lines = std.mem.splitScalar(u8, manifest_raw, '\n');
+    while (lines.next()) |raw| {
+        const line = common.trimWhitespace(raw);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_vm = std.mem.eql(u8, line, "[vm]");
+            continue;
+        }
+        if (!in_vm or !std.mem.startsWith(u8, line, "cid")) continue;
+        const after_key = common.trimWhitespace(line["cid".len..]);
+        if (after_key.len == 0 or after_key[0] != '=') continue;
+        const val_str = common.trimWhitespace(after_key[1..]);
+        const cid = std.fmt.parseInt(usize, val_str, 10) catch continue;
+        if (cid >= common.CID_FIRST_CHILD) return cid;
+    }
+    return null;
+}
+
+fn resolveDefaultSenderCid(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+) usize {
+    if (client.getInfo(common.CID_SELF)) |info| {
+        if (info.has_parent == 0) return common.CID_SELF;
+        if (allocator.alloc(u8, common.MAX_MANIFEST_SIZE)) |m_buf| {
+            defer allocator.free(m_buf);
+            if (client.getManifest(common.CID_SELF, m_buf)) |mlen| {
+                const len: usize = @min(mlen, m_buf.len);
+                if (parseSelfManifestCid(m_buf[0..len])) |mcid| return mcid;
+            } else |_| {}
+        } else |_| {}
+        if (info.assigned_cid >= common.CID_FIRST_CHILD) {
+            return info.assigned_cid;
+        }
+    } else |_| {}
+    return common.CID_FIRST_CHILD;
+}
+
 /// CLI handler for `dsx charter whisper <send|recv>`.
 pub fn cmdCharterWhisper(
     args: []const [*:0]const u8,
@@ -140,10 +182,10 @@ pub fn cmdCharterWhisper(
         .send => {
             var client = api.DiosixClient.init();
             defer client.deinit();
-            var sender_cid: usize = if (client.getInfo(1)) |info|
-                (if (info.assigned_cid >= 2) info.assigned_cid else 2)
-            else |_|
-                2;
+            var sender_cid: usize = resolveDefaultSenderCid(
+                allocator,
+                &client,
+            );
             var target_cid: usize = 3;
             var msg_type: WhisperMessageType = .heartbeat;
             var payload: []const u8 = "ok";
@@ -330,4 +372,23 @@ test "charter/whisper: control characters in payloads are rejected" {
         "bad\npayload",
     );
     try std.testing.expectError(error.InvalidWhisperPayload, result);
+}
+
+test "charter/whisper: parseSelfManifestCid extracts [vm] cid only" {
+    const sample =
+        \\# header comment
+        \\[other]
+        \\cid = 99
+        \\[vm]
+        \\name = "steward-1"
+        \\cid_extra = 77
+        \\cid = 3
+        \\parent_cid = 0
+        \\[services]
+        \\cid = 88
+    ;
+    try std.testing.expectEqual(@as(usize, 3), parseSelfManifestCid(sample).?);
+    try std.testing.expect(
+        parseSelfManifestCid("[vm]\nname = \"root\"\n") == null,
+    );
 }

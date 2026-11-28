@@ -127,6 +127,7 @@
             "tools/driver/child_mem.c",
             "tools/driver/containment.h",
             "tools/driver/diosix.h",
+            "tools/driver/snapshot.h",
             "tools/driver/diosix.c",
             "tools/driver/governance.c",
             "tools/driver/mission.c",

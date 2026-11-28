@@ -59,6 +59,9 @@ pub const ContainmentOp = lib.ContainmentOp;
 pub const ContainmentMode = lib.ContainmentMode;
 pub const ContainmentFlags = lib.ContainmentFlags;
 pub const ContainmentArgs = lib.ContainmentArgs;
+pub const SnapshotOp = lib.SnapshotOp;
+pub const SnapshotArgs = lib.SnapshotArgs;
+pub const SnapshotArchState = lib.SnapshotArchState;
 pub const ChildRamRange = lib.ChildRamRange;
 
 pub const IOCTL_BASE = lib.IOCTL_BASE;
@@ -92,6 +95,7 @@ pub const IOCTL_MAP_CHILD_MMIO = lib.IOCTL_MAP_CHILD_MMIO;
 pub const IOCTL_DELEGATE_CHILD_IRQ = lib.IOCTL_DELEGATE_CHILD_IRQ;
 pub const IOCTL_GET_CONTAINMENT = lib.IOCTL_GET_CONTAINMENT;
 pub const IOCTL_SET_CONTAINMENT = lib.IOCTL_SET_CONTAINMENT;
+pub const IOCTL_SNAPSHOT = lib.IOCTL_SNAPSHOT;
 
 pub const checkIoctlRc = lib.checkIoctlRc;
 pub const DiosixClient = lib.DiosixClient;

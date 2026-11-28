@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const manifest = @import("../manifest.zig");
@@ -38,9 +39,9 @@ pub fn applyHostFirewall(
     defer allocator.free(z_subnet);
 
     const ipt_bin = sysconfig.resolveFirstBin(&.{
+        sysconfig.IPTABLES_LOCAL_BIN,
         sysconfig.IPTABLES_BIN,
         sysconfig.IPTABLES_SBIN,
-        sysconfig.IPTABLES_LOCAL_BIN,
     });
 
     const del_argv = [_:null]?[*:0]const u8{
@@ -62,9 +63,9 @@ pub fn applyHostFirewall(
         }
     }
     const ip_bin = sysconfig.resolveFirstBin(&.{
+        sysconfig.IP_LOCAL_BIN,
         sysconfig.IP_BIN,
         sysconfig.IP_FALLBACK_BIN,
-        sysconfig.IP_LOCAL_BIN,
     });
     const rt_del = [_:null]?[*:0]const u8{
         ip_bin.ptr, "route", "del", z_ip.ptr, "dev", "diosix0", null,
@@ -144,42 +145,166 @@ pub fn updateManifestNetHeaders(
     });
 }
 
-pub fn updateLiveGuestRoute(
+const UP_IF_FINDER =
+    "PATH=/usr/local/sbin:/usr/local/bin:$PATH; " ++
+    "IF=\"\"; for nif in /sys/class/net/*; do " ++
+    "[ -r \"$nif/address\" ] || continue; n=$(basename \"$nif\"); " ++
+    "[ \"$n\" = lo ] || [ \"$n\" = diosix0 ] && continue; " ++
+    "case \"$(cat \"$nif/address\" 2>/dev/null)\" in " ++
+    "02:00:00:00:*) IF=$n; break ;; esac; done; " ++
+    "[ -n \"$IF\" ] || IF=diosix0; ";
+
+const ROUTE_CONVERGE_DELAY_NS: isize = 120_000_000;
+const ROUTE_CONVERGE_POLL_NS: isize = 100_000_000;
+const ROUTE_CONVERGE_ATTEMPTS: usize = 6;
+
+pub fn formatLiveRouteCommand(
     allocator: std.mem.Allocator,
-    ip_str: []const u8,
+    prefix: []const u8,
+    prev_upstream_cid: usize,
     upstream_cid: usize,
-) void {
-    if (@import("builtin").is_test or ip_str.len == 0) return;
-    if (upstream_cid >= CID_FIRST_CHILD and !ssh.hasKnownHostEntry(ip_str)) {
-        return;
+    detached: bool,
+) ![]u8 {
+    var inner: std.ArrayList(u8) = .empty;
+    defer inner.deinit(allocator);
+    if (prev_upstream_cid >= CID_FIRST_CHILD and
+        prev_upstream_cid != upstream_cid)
+    {
+        const del_prev = try allocator.print(
+            "ip route del {s}{d} dev $IF 2>/dev/null || true; ",
+            .{ prefix, prev_upstream_cid },
+        );
+        defer allocator.free(del_prev);
+        try inner.appendSlice(allocator, del_prev);
     }
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    const prefix = sys_cfg.subnetPrefix();
-    const cmd_str = if (upstream_cid >= CID_FIRST_CHILD)
-        allocator.print(
-            "IF=eth0; ip link show eth0 >/dev/null 2>&1 || IF=diosix0; " ++
-                "ip route add {s}{d} dev $IF 2>/dev/null; " ++
-                "ip route replace {s}0/24 via {s}{d} dev $IF; " ++
-                "ip route replace default via {s}{d} dev $IF",
+    if (upstream_cid >= CID_FIRST_CHILD) {
+        const set_rtr = try allocator.print(
+            "ip route add {s}{d} dev $IF 2>/dev/null || true; " ++
+                "ip route del {s}1 dev $IF 2>/dev/null || true; " ++
+                "ip route replace {s}0/24 via {s}{d} dev $IF " ++
+                "2>/dev/null || true; " ++
+                "ip route replace default via {s}{d} dev $IF " ++
+                "2>/dev/null || true",
             .{
                 prefix,
                 upstream_cid,
+                prefix,
                 prefix,
                 prefix,
                 upstream_cid,
                 prefix,
                 upstream_cid,
             },
-        ) catch return
-    else
-        allocator.print(
-            "IF=eth0; ip link show eth0 >/dev/null 2>&1 || IF=diosix0; " ++
-                "ip route replace {s}0/24 dev $IF 2>/dev/null; " ++
-                "ip route replace default via {s}1 dev $IF",
-            .{ prefix, prefix },
-        ) catch return;
+        );
+        defer allocator.free(set_rtr);
+        try inner.appendSlice(allocator, set_rtr);
+    } else {
+        const set_root = try allocator.print(
+            "ip route replace {s}0/24 dev $IF 2>/dev/null || true; " ++
+                "ip route add {s}1 dev $IF 2>/dev/null || true; " ++
+                "ip route replace default via {s}1 dev $IF " ++
+                "2>/dev/null || true",
+            .{ prefix, prefix, prefix },
+        );
+        defer allocator.free(set_root);
+        try inner.appendSlice(allocator, set_root);
+    }
+    if (detached) {
+        return allocator.print(
+            "nohup sh -c 'sleep 0.1 2>/dev/null || sleep 1; " ++
+                UP_IF_FINDER ++ "{s}' >/dev/null 2>&1 </dev/null &",
+            .{inner.items},
+        );
+    }
+    return allocator.print(UP_IF_FINDER ++ "{s}", .{inner.items});
+}
+
+pub fn runGuestRouteSsh(
+    allocator: std.mem.Allocator,
+    ip_str: []const u8,
+    prev_upstream_cid: usize,
+    upstream_cid: usize,
+    detached: bool,
+) bool {
+    if (@import("builtin").is_test or ip_str.len == 0) return false;
+    if (!ssh.isValidSshIp(ip_str) or !ssh.hasKnownHostEntry(ip_str)) {
+        return false;
+    }
+    if (!ssh.isSshPortOpen(ip_str)) return false;
+
+    const sys_cfg = common.loadRuntimeSystemConfig();
+    const prefix = sys_cfg.subnetPrefix();
+    const cmd_str = formatLiveRouteCommand(
+        allocator,
+        prefix,
+        prev_upstream_cid,
+        upstream_cid,
+        detached,
+    ) catch return false;
     defer allocator.free(cmd_str);
-    ssh.execSsh(ssh.findPrivateKey(), "root", ip_str, cmd_str) catch {};
+
+    const cmd_z = allocator.dupeSentinel(u8, cmd_str, 0) catch return false;
+    defer allocator.free(cmd_z);
+    const dest_z = allocator.printSentinel("root@{s}", .{ip_str}, 0) catch {
+        return false;
+    };
+    defer allocator.free(dest_z);
+    const key_z: ?[:0]const u8 = if (ssh.findPrivateKey()) |kp|
+        allocator.dupeSentinel(u8, kp, 0) catch return false
+    else
+        null;
+    defer if (key_z) |kz| allocator.free(kz);
+
+    return ssh.runSshCommand(key_z, dest_z, cmd_z, true) == 0;
+}
+
+pub fn waitRouteConverged(ip_str: []const u8) void {
+    if (@import("builtin").is_test or !ssh.hasKnownHostEntry(ip_str)) return;
+    var req = linux.timespec{ .sec = 0, .nsec = ROUTE_CONVERGE_DELAY_NS };
+    var rem: linux.timespec = undefined;
+    _ = linux.nanosleep(&req, &rem);
+
+    var attempt: usize = 0;
+    while (attempt < ROUTE_CONVERGE_ATTEMPTS) : (attempt += 1) {
+        if (ssh.isSshPortOpen(ip_str)) return;
+        req = .{ .sec = 0, .nsec = ROUTE_CONVERGE_POLL_NS };
+        _ = linux.nanosleep(&req, &rem);
+    }
+}
+
+pub fn transitionGuestRoute(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cid: usize,
+    ip_str: []const u8,
+    mode: NetMode,
+    prev_upstream_cid: usize,
+    upstream_cid: usize,
+) !void {
+    const pre_sent = if (prev_upstream_cid != upstream_cid)
+        runGuestRouteSsh(
+            allocator,
+            ip_str,
+            prev_upstream_cid,
+            upstream_cid,
+            true,
+        )
+    else
+        false;
+    const flags: u64 = if (mode == .none) api.NetPolicyFlags.ISOLATED else 0;
+    try client.setNetPolicy(cid, flags, upstream_cid);
+    try applyHostFirewall(cid, ip_str, mode, upstream_cid);
+    if (pre_sent) {
+        waitRouteConverged(ip_str);
+    } else if (prev_upstream_cid != upstream_cid and mode != .none) {
+        _ = runGuestRouteSsh(
+            allocator,
+            ip_str,
+            prev_upstream_cid,
+            upstream_cid,
+            false,
+        );
+    }
 }
 
 pub fn applyVmNetConfig(
@@ -203,6 +328,49 @@ pub fn applyVmNetConfig(
     );
 }
 
-test "net/firewall: declarations compile cleanly" {
+test "net/firewall: live route command replaces /32 host route cleanly" {
     std.testing.refAllDecls(@This());
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const c_rtr = try formatLiveRouteCommand(alloc, "10.0.3.", 0, 3, true);
+    defer alloc.free(c_rtr);
+    try testing.expect(std.mem.startsWith(u8, c_rtr, "nohup sh -c '"));
+    try testing.expect(
+        std.mem.indexOf(u8, c_rtr, "ip route del 10.0.3.1 dev $IF") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            c_rtr,
+            "ip route replace 10.0.3.0/24 via 10.0.3.3 dev $IF",
+        ) != null,
+    );
+    const first_q = std.mem.indexOfScalar(u8, c_rtr, '\'').?;
+    const last_q = std.mem.lastIndexOfScalar(u8, c_rtr, '\'').?;
+    try testing.expect(
+        std.mem.indexOfScalar(u8, c_rtr[first_q + 1 .. last_q], '\'') == null,
+    );
+
+    const c_hop = try formatLiveRouteCommand(alloc, "10.0.3.", 3, 4, false);
+    defer alloc.free(c_hop);
+    try testing.expect(
+        std.mem.indexOf(u8, c_hop, "ip route del 10.0.3.3 dev $IF") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, c_hop, "ip route add 10.0.3.4 dev $IF") != null,
+    );
+
+    const c_root = try formatLiveRouteCommand(alloc, "10.0.3.", 4, 0, false);
+    defer alloc.free(c_root);
+    try testing.expect(
+        std.mem.indexOf(u8, c_root, "ip route del 10.0.3.4 dev $IF") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, c_root, "ip route replace 10.0.3.0/24 dev $IF") !=
+            null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, c_root, "ip route add 10.0.3.1 dev $IF") != null,
+    );
 }

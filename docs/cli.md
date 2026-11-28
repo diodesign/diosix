@@ -812,8 +812,10 @@ Subcommands:
     `[--payload <str>]`: Sends a whisper frame via M-mode.
   * `recv [--frame <str>]`: Reads the next queued whisper frame from M-mode or
     parses `--frame`.
-* `reset-steward <cid> [--json]`: Resets steward VM `<cid>` to its initial
-  entry point after steward quorum ratification.
+* `reset-steward <cid> [--json]`: Resets steward VM `<cid>` virtual CPUs and
+  rings to its initial entry point in place after steward quorum ratification
+  (non-reentrant Linux kernels halt their prior OS instance and require a
+  quorum-ratified respawn to reload fresh RAM).
 * `failover [--standby <cid>] [--json]`: Promotes a standby root VM to active
   root VM after steward quorum ratification, reparenting surviving child VMs
   without rebooting the host.

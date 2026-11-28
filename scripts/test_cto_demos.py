@@ -256,8 +256,12 @@ class HostVm:
     def wait_child_ssh(self, name, timeout=90):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.ssh_child(name, "true", timeout=15).returncode == 0:
-                return
+            try:
+                r = self.ssh_child(name, "true", timeout=20)
+                if r.returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(2)
         raise TimeoutError(f"Child {name} SSH not ready in {timeout}s")
 
@@ -290,10 +294,14 @@ def http_responder_cmd(body_line, dir_path="/tmp/svc"):
         f"PATH=$PATH:/usr/local/sbin:/usr/local/bin; "
         f"iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
         f"2>/dev/null || true; D={dir_path}; mkdir -p $D && "
-        f"printf 'HTTP/1.0 200 OK\\r\\nContent-Length: {resp_len}"
-        f"\\r\\n\\r\\n{body_line}\\n' > $D/resp.http && "
+        f"printf 'HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n"
+        f"Content-Length: {resp_len}\\r\\n\\r\\n{body_line}\\n' "
+        f"> $D/resp.http && "
+        f"printf '%s\\n' '#!/bin/sh' "
+        f"'while IFS= read -r l; do [ ${{#l}} -le 1 ] && break; done' "
+        f"\"cat $D/resp.http\" > $D/serve.sh && chmod +x $D/serve.sh && "
         f"F=$D/nc.pid; ([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-        f"busybox nc -lk -p 8088 -e /bin/cat $D/resp.http "
+        f"busybox nc -lk -p 8088 -e $D/serve.sh "
         f"</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"
     )
 

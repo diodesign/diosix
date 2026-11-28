@@ -129,6 +129,23 @@ pub fn whisperRecv(client: *api.DiosixClient, buffer: []u8) !usize {
     return @min(@as(usize, @intCast(args.actual_len)), req_len);
 }
 
+pub fn setNetPolicy(
+    client: *api.DiosixClient,
+    target_cid: usize,
+    flags: u64,
+    upstream_cid: usize,
+) !void {
+    const fd = try client.getFd();
+    var args = api.NetPolicyArgs{
+        .target_cid = target_cid,
+        .flags = flags,
+        .upstream_cid = upstream_cid,
+    };
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_SET_NET_POLICY, @intFromPtr(&args)),
+    );
+}
+
 test "api/governance: mission ioctl constants match ABI offsets" {
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(@as(u32, 0x101e), api.IOCTL_SEAL_MISSION);

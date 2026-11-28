@@ -279,9 +279,10 @@ M-mode ring buffers connecting parents with direct child stewards:
   Returns received byte count in `a1` (`0` when empty).
 
 #### `RESET_STEWARD` (`FID 23`) and `REQUEST_ROOT_FAILOVER` (`FID 24`)
-* `RESET_STEWARD`: Resets steward VM `a0` (`>= 2`) to entry GPA `a1` (`0` for
-  its initial entry point) once a quorum of stewards ratifies the reset.
-  Returns updated reset count in `a1`.
+* `RESET_STEWARD`: Resets steward VM `a0` (`>= 2`) virtual CPUs, timers, and
+  rings in place to entry GPA `a1` (`0` for its initial entry point) without
+  re-imaging guest RAM once a quorum of stewards ratifies the reset. Returns
+  updated reset count in `a1`.
 * `REQUEST_ROOT_FAILOVER`: Promotes standby root VM `a0` (`0` for first
   available, or `>= 2`) to active root VM after steward quorum ratification,
   reparenting surviving child VMs without rebooting the host. Returns
@@ -369,6 +370,23 @@ requests (IRQs) when a child VM exits or is terminated.
   standby root failover. Calling on `CID 1` permits monotonic self-escalation,
   and modifying a sealed steward VM (`>= 2`) requires steward quorum
   ratification (`RATIFY_CHARTER`).
+
+#### Live VM checkpoints
+`SNAPSHOT` (`FID 36`) pauses, resumes, saves, or restores architectural CPU and
+virtual device state for a direct `riscv64` child VM (`<= 8` vCPUs, taking a
+GPA pointer to `struct snapshot_args` in `a0`):
+* `op = 0` (`pause`): Quiesces all child vCPUs (`child.stop()`).
+* `op = 1` (`save_arch`): Pauses the child and writes a 15,360-byte
+  `SnapshotArchState` buffer (`vcpus`, VirtIO-net/blk/vsock rings, UART, CLINT,
+  and PLIC contexts) to `data_ptr`.
+* `op = 2` (`resume_guest`): Re-queues stopped child vCPUs with non-zero `mepc`.
+* `op = 3` (`restore_arch`): Validates magic, version, and vCPU count, restores
+  vCPU registers and virtual devices while clamping `mstatus.MPP` and `hgatp` to
+  non-privileged guest execution inside the target Stage-2 space, flushes the
+  translation lookaside buffer (TLB), and resumes runnable vCPUs.
+* M-mode denies `SNAPSHOT` (`SBI_ERR_DENIED`) for `.jail`-contained,
+  confidential, DMA-trusted, or sealed-charter steward and standby-root
+  children.
 
 ---
 
@@ -628,6 +646,13 @@ struct containment_args {
     uint64_t containment_epoch;    /* Output: monotonic global epoch */
     uint64_t root_heartbeat_ticks; /* Output: monotonic root M-mode ticks */
 };
+
+struct snapshot_args {
+    uint64_t target_cid; /* Direct child CID (>= 2) */
+    uint64_t op;         /* 0=pause, 1=save_arch, 2=resume, 3=restore_arch */
+    uint64_t data_ptr;   /* User VA (ioctl) or GPA (SBI) to arch buffer */
+    uint64_t data_len;   /* Must equal sizeof(SnapshotArchState) = 15,360 */
+};
 ```
 
 ---
@@ -672,6 +697,7 @@ hypercalls:
 | `IOCTL_DELEGATE_CHILD_IRQ` | `0x1022` | Delegates or releases a physical PLIC IRQ to a child (`DELEGATE_CHILD_IRQ`) |
 | `IOCTL_GET_CONTAINMENT` | `0x1023` | Queries `ContainmentArgs` state and root heartbeat (`CONTAINMENT` op `0`) |
 | `IOCTL_SET_CONTAINMENT` | `0x1024` | Updates containment mode (`normal`, `restricted`, `jail`) (`CONTAINMENT` op `1`) |
+| `IOCTL_SNAPSHOT` | `0x1025` | Pauses, resumes, saves, or restores child vCPU and device state (`SNAPSHOT`) |
 
 Legacy desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved
 and return `-EOPNOTSUPP` on mainline Linux guest kernels.
@@ -691,7 +717,7 @@ Key C API functions:
 | :--- | :--- |
 | Context lifecycle | `diosix_open()`, `diosix_open_path()`, `diosix_open_status()`, `diosix_close()`, `diosix_fd()`, `diosix_strerror()` |
 | Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()` |
-| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()` |
+| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_snapshot_op()` |
 | Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
 
 See [`vm_info.c`](../tools/libdiosix/examples/vm_info.c) for a complete

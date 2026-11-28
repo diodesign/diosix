@@ -118,7 +118,7 @@ fn handleGuestCrash(
 ) void {
     const g = vc.getGuest();
     if (!g.has_host_passthrough) {
-        if (!g.hasParent()) {
+        if (g.isActiveRoot()) {
             sbi.terminateOrRestart(g, 1);
         } else {
             g.terminateWithCode(1);
@@ -204,7 +204,7 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
                     g.space.base_gpa +| g.space.range_size,
                 },
             );
-            if (!g.hasParent()) {
+            if (g.isActiveRoot()) {
                 sbi.terminateOrRestart(g, 1);
             } else {
                 g.terminateWithCode(1);
@@ -321,7 +321,7 @@ pub fn fatalException(
                         riscv.readMtval(),
                     },
                 );
-                if (!g.hasParent()) {
+                if (g.isActiveRoot()) {
                     sbi.terminateOrRestart(g, 1);
                 } else {
                     g.terminateWithCode(1);

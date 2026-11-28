@@ -280,11 +280,14 @@ pub fn finalizeChildBootState(
         @as(usize, @intCast(initrd_start_gpa - base_gpa))
     else
         dtb_offset;
-    const maybe_payload_offset = try computeShimPayloadOffset(
-        ram_bytes,
-        payload_ceiling,
-        shim_payload.len,
-    );
+    const maybe_payload_offset: ?usize = if (extras.is_shim_boot)
+        try computeShimPayloadOffset(
+            ram_bytes,
+            payload_ceiling,
+            shim_payload.len,
+        )
+    else
+        null;
 
     var dtb_gpa: usize = 0;
     if (dtb_data.len > 0) {

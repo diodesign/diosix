@@ -126,7 +126,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 try ssh.cmdSsh(&client, argv[2..]);
             },
             .console => try vm.cmdConsole(&client, argv[2..]),
-            .stop, .kill, .terminate => _ = try vm.cmdStop(&client, argv[2..]),
+            .stop, .kill, .terminate => {
+                if (!(try vm.cmdStop(&client, argv[2..])) and
+                    !@import("builtin").is_test)
+                {
+                    std.process.exit(1);
+                }
+            },
             .restart => try vm.cmdRestart(&client, argv[2..]),
             .disk, .storage => try storage.cmdDisk(&client, argv[2..]),
             .image, .iso => try storage.cmdImage(&client, argv[2..]),

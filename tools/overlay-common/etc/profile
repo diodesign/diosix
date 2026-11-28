@@ -1,5 +1,5 @@
 # System-wide profile for Diosix Root VM and guest domains.
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PS1='# '
 export TERM=xterm-256color
 

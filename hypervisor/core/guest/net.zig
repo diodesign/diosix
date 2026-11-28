@@ -19,6 +19,8 @@ const ETH_TYPE_QINQ_ALT: u16 = 0x9100;
 const ARP_MIN_LEN: usize = 28;
 const ARP_HLEN_OFFSET: usize = 18;
 const ARP_SHA_OFFSET: usize = 22;
+const ARP_THA_OFFSET: usize = 32;
+const ARP_THA_END: usize = 38;
 const LOCAL_ADMIN_MAC_PREFIX: u8 = 0x02;
 const BYTE_MASK: usize = 0xff;
 
@@ -70,7 +72,34 @@ pub fn deliverToChildUpstream(
         }
         return;
     }
-    sbi_core.deliverToQueue(target, &target.net_rx, frame);
+    if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
+        return;
+    }
+    var scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
+    @memcpy(scratch[0..frame.len], frame);
+    const hi: u8 = @intCast((target.local_cid >> 8) & BYTE_MASK);
+    const lo: u8 = @intCast(target.local_cid & BYTE_MASK);
+    const cid_self_lo: u8 = @intCast(guest_mod.CID_SELF & BYTE_MASK);
+    const target_mac = [6]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, hi, lo };
+    const self_mac = [6]u8{
+        LOCAL_ADMIN_MAC_PREFIX,
+        0,
+        0,
+        0,
+        0,
+        cid_self_lo,
+    };
+    if (std.mem.eql(u8, scratch[0..6], &target_mac)) {
+        @memcpy(scratch[0..6], &self_mac);
+    }
+    const eth_type = (@as(u16, scratch[ETH_TYPE_OFFSET]) << 8) |
+        scratch[ETH_TYPE_OFFSET + 1];
+    if (eth_type == ETH_TYPE_ARP and frame.len >= ARP_THA_END and
+        std.mem.eql(u8, scratch[ARP_THA_OFFSET..ARP_THA_END], &target_mac))
+    {
+        @memcpy(scratch[ARP_THA_OFFSET..ARP_THA_END], &self_mac);
+    }
+    sbi_core.deliverToQueue(target, &target.net_rx, scratch[0..frame.len]);
 }
 
 pub fn deliverToParentDownstream(
@@ -329,4 +358,36 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     _ = routeVsockPacket(&child.vsock, &hdr, "up");
     hdr.dst_cid = child.local_cid;
     _ = routeVsockPacket(&parent.vsock, &hdr, "dn");
+
+    const chi: u8 = @intCast((child.local_cid >> 8) & BYTE_MASK);
+    const clo: u8 = @intCast(child.local_cid & BYTE_MASK);
+    const ch_mac = [_]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, chi, clo };
+    const self_lo: u8 = @intCast(guest_mod.CID_SELF & BYTE_MASK);
+    const self_mac = [_]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, 0, self_lo };
+    var uni_arp: [42]u8 = @splat(0);
+    @memcpy(uni_arp[0..6], &ch_mac);
+    @memcpy(uni_arp[6..12], &self_mac);
+    uni_arp[12] = 0x08;
+    uni_arp[13] = 0x06;
+    uni_arp[18] = 6;
+    @memcpy(uni_arp[ARP_THA_OFFSET..ARP_THA_END], &ch_mac);
+    deliverToChildUpstream(child, &uni_arp);
+    const un = child.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 42), un);
+    try testing.expectEqualSlices(u8, &self_mac, rx[0..6]);
+    try testing.expectEqualSlices(
+        u8,
+        &self_mac,
+        rx[ARP_THA_OFFSET..ARP_THA_END],
+    );
+
+    @memset(uni_arp[0..6], 0xff);
+    deliverToChildUpstream(child, &uni_arp);
+    const bn = child.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 42), bn);
+    try testing.expectEqualSlices(
+        u8,
+        &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+        rx[0..6],
+    );
 }

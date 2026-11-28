@@ -418,6 +418,29 @@ pub fn cmdCharterVote(
     }
 }
 
+/// Exits the process with status 1 on CLI errors outside unit tests.
+pub fn failExit() void {
+    if (!@import("builtin").is_test) std.process.exit(1);
+}
+
+/// Seeds custom Steward quorum and standby counts into M-mode before sealing
+/// the first Ed25519-signed Mission Charter so `[quorum]` takes effect.
+pub fn sealSignedMissionWithQuorum(
+    client: *api.DiosixClient,
+    parsed: *const charter.ParsedCharter,
+) !api.MissionArgs {
+    const m_args = try parsed.toMissionArgs(true);
+    const need_charter = if (client.getCharter()) |hv_c|
+        hv_c.is_sealed == 0
+    else |_|
+        true;
+    if (need_charter) {
+        const c_args = parsed.toSbiArgs(true);
+        client.sealCharter(&c_args) catch {};
+    }
+    return client.sealMission(&m_args);
+}
+
 test "charter/ops: VoteMode and VoteOption enum dispatch" {
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
@@ -427,5 +450,9 @@ test "charter/ops: VoteMode and VoteOption enum dispatch" {
     try std.testing.expectEqual(
         VoteOption.@"--approve",
         std.meta.stringToEnum(VoteOption, "--approve").?,
+    );
+    try std.testing.expect(std.meta.hasFn(@This(), "failExit"));
+    try std.testing.expect(
+        std.meta.hasFn(@This(), "sealSignedMissionWithQuorum"),
     );
 }

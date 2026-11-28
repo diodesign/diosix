@@ -444,16 +444,11 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             child_cid,
             snap_id,
             final_ip,
-        ) catch |err| {
-            printApiError("Clone snapshot memory", err);
-            return abortChildRun(client, child_cid);
-        };
-        _ = client.startGuest(
-            child_cid,
+            ram_bytes,
             boot_res.entry_gpa,
             boot_res.dtb_gpa,
         ) catch |err| {
-            printApiError("Start cloned guest VM", err);
+            printApiError("Clone snapshot state", err);
             return abortChildRun(client, child_cid);
         };
     }

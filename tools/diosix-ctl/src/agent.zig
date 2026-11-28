@@ -169,10 +169,15 @@ pub fn cmdAgent(
 ) !void {
     if (args.len == 0) return printAgentUsage();
     const allocator = std.heap.page_allocator;
-    const sub = std.meta.stringToEnum(
-        AgentSubcmd,
-        std.mem.span(args[0]),
-    ) orelse return printAgentUsage();
+    const sub_raw = std.mem.span(args[0]);
+    const sub = std.meta.stringToEnum(AgentSubcmd, sub_raw) orelse {
+        common.printFmt(
+            "Error: Unknown agent subcommand '{s}'.\n",
+            .{sub_raw},
+        );
+        printAgentUsage();
+        return admin.failExit();
+    };
 
     const json_f = hasJsonFlag(args);
     const opts = parseLifecycleOptions(sub, args) catch {

@@ -151,6 +151,81 @@ static long handle_containment(unsigned int cmd, unsigned long arg)
     return ret.value;
 }
 
+static long handle_snapshot(unsigned long arg)
+{
+    struct snapshot_args *sargs;
+    void *kbuf = NULL;
+    phys_addr_t buf_pa = 0;
+    void __user *uptr = NULL;
+    struct sbiret ret;
+    long rc = 0;
+    size_t klen = 0;
+
+    sargs = kzalloc(sizeof(*sargs), GFP_KERNEL);
+    if (!sargs)
+        return -ENOMEM;
+
+    if (copy_from_user(sargs, (void __user *)arg, sizeof(*sargs))) {
+        rc = -EFAULT;
+        goto out_free_sargs;
+    }
+    if (sargs->data_len > DIOSIX_SNAPSHOT_ARCH_MAX_BYTES) {
+        rc = -EINVAL;
+        goto out_free_sargs;
+    }
+
+    klen = (size_t)sargs->data_len;
+    if (klen > 0) {
+        if (!sargs->data_ptr ||
+            diosix_u64_to_user_ptr(sargs->data_ptr, &uptr)) {
+            rc = -EFAULT;
+            goto out_free_sargs;
+        }
+        kbuf = alloc_pages_exact(klen, GFP_KERNEL);
+        if (!kbuf) {
+            rc = -ENOMEM;
+            goto out_free_sargs;
+        }
+        memset(kbuf, 0, klen);
+        if (sargs->op == DIOSIX_SNAPSHOT_OP_RESTORE_ARCH) {
+            if (copy_from_user(kbuf, uptr, klen)) {
+                rc = -EFAULT;
+                goto out_free_kbuf;
+            }
+        }
+        buf_pa = virt_to_phys(kbuf);
+        sargs->data_ptr = (uint64_t)buf_pa;
+    } else {
+        sargs->data_ptr = 0;
+    }
+
+    ret = sbi_ecall(
+        EXT_DIOSIX,
+        DIOSIX_FUNC_SNAPSHOT,
+        (unsigned long)virt_to_phys(sargs),
+        0, 0, 0, 0, 0
+    );
+    if (ret.error) {
+        rc = diosix_sbi_to_errno(ret.error);
+        goto out_free_kbuf;
+    }
+    if (kbuf && sargs->op == DIOSIX_SNAPSHOT_OP_SAVE_ARCH) {
+        if (copy_to_user(uptr, kbuf, klen)) {
+            rc = -EFAULT;
+            goto out_free_kbuf;
+        }
+    }
+
+out_free_kbuf:
+    if (kbuf) {
+        memzero_explicit(kbuf, klen);
+        free_pages_exact(kbuf, klen);
+    }
+out_free_sargs:
+    kfree(sargs);
+    return rc;
+}
+
 long diosix_ioctl_mission(unsigned int cmd, unsigned long arg)
 {
     switch (cmd) {
@@ -164,6 +239,9 @@ long diosix_ioctl_mission(unsigned int cmd, unsigned long arg)
     case IOCTL_GET_CONTAINMENT:
     case IOCTL_SET_CONTAINMENT:
         return handle_containment(cmd, arg);
+
+    case IOCTL_SNAPSHOT:
+        return handle_snapshot(arg);
 
     default:
         return -ENOTTY;

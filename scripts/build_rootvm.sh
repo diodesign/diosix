@@ -133,6 +133,23 @@ ln -sf ../sbin/diosix-ctl "$DYNAMIC_OVERLAY/usr/bin/dsx"
 cp -f LICENSE.md "$DYNAMIC_OVERLAY/usr/share/licenses/diosix/LICENSE.md"
 log_ok "Installed diosix-ctl and 'dsx' symlink in overlay."
 
+APK_SEED_DIR=".zig-cache/apk-seed"
+APK_ARCH_DIR="${APK_SEED_DIR}/apk/v3.24/main/${GUEST_ARCH}"
+if [ "$GUEST_ARCH" = "riscv64" ]; then
+    if ! ls "${APK_ARCH_DIR}"/doas-*.apk >/dev/null 2>&1; then
+        stage_alpine_apk_seed "$APK_SEED_DIR"
+    fi
+    DOAS_APK=$(ls "${APK_ARCH_DIR}"/doas-*.apk 2>/dev/null | head -n 1)
+    if [ -n "$DOAS_APK" ] && [ -f "$DOAS_APK" ]; then
+        mkdir -p "$DYNAMIC_OVERLAY/etc" "$DYNAMIC_OVERLAY/usr/bin"
+        tar -xzf "$DOAS_APK" -C "$DYNAMIC_OVERLAY" \
+            etc/doas.conf etc/doas.d usr/bin/doas 2>/dev/null || true
+        chmod 0755 "$DYNAMIC_OVERLAY/usr/bin/doas" 2>/dev/null || true
+        chmod 0750 "$DYNAMIC_OVERLAY/etc/doas.d" 2>/dev/null || true
+        chmod 0640 "$DYNAMIC_OVERLAY/etc/doas.conf" 2>/dev/null || true
+    fi
+fi
+
 if [ -d "tools/libdiosix" ]; then
     log_info "Compiling libdiosix for ${BOLD}${ZIG_TARGET}${RESET}..."
     LIB_ARGS=(
@@ -188,6 +205,7 @@ chmod 0755 tools/overlay-common/etc/diosix 2>/dev/null || true
 chmod 0644 tools/overlay-common/etc/diosix/*.toml \
     tools/overlay-common/etc/diosix/*.md 2>/dev/null || true
 chmod 0755 tools/overlay-common/etc/init.d/S* 2>/dev/null || true
+chmod 0755 tools/overlay-common/usr/sbin/diosix-* 2>/dev/null || true
 if [ -d "tools/overlay-common/etc/diosix/keys" ]; then
     chmod 0700 tools/overlay-common/etc/diosix/keys 2>/dev/null || true
 fi

@@ -28,7 +28,9 @@ pub fn checkRegistrySshDeny(
         if (!common.matchTarget(target_str, resolved_cid, e.cid, e.name)) {
             continue;
         }
-        if (e.confidential) return .confidential;
+        if (e.confidential or e.steward or e.standby_root) {
+            return .confidential;
+        }
         if (std.mem.eql(u8, e.net_mode, "none")) return .net_isolated;
         return .none;
     }
@@ -247,6 +249,16 @@ test "ssh/quote: POSIX shell escaping and known_hosts lookup" {
         \\name = "web"
         \\confidential = false
         \\net_mode = "local"
+        \\[[guest]]
+        \\cid = 5
+        \\name = "steward-1"
+        \\steward = true
+        \\net_mode = "local"
+        \\[[guest]]
+        \\cid = 6
+        \\name = "standby-1"
+        \\standby_root = true
+        \\net_mode = "local"
     ;
     try t.expectEqual(
         SshDenyReason.confidential,
@@ -259,5 +271,13 @@ test "ssh/quote: POSIX shell escaping and known_hosts lookup" {
     try t.expectEqual(
         SshDenyReason.none,
         checkRegistrySshDeny(reg, "web", 4),
+    );
+    try t.expectEqual(
+        SshDenyReason.confidential,
+        checkRegistrySshDeny(reg, "steward-1", 5),
+    );
+    try t.expectEqual(
+        SshDenyReason.confidential,
+        checkRegistrySshDeny(reg, "standby-1", 6),
     );
 }

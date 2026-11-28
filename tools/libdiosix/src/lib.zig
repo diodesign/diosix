@@ -9,6 +9,7 @@ const interface = @import("interface").sbi;
 const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
 const ct = @import("containment.zig");
+const snap = @import("snapshot.zig");
 
 pub const DEFAULT_DEVICE_PATH: [*:0]const u8 = "/dev/diosix";
 
@@ -67,6 +68,9 @@ pub const ContainmentOp = interface.ContainmentOp;
 pub const ContainmentMode = interface.ContainmentMode;
 pub const ContainmentFlags = interface.ContainmentFlags;
 pub const ContainmentArgs = interface.ContainmentArgs;
+pub const SnapshotOp = snap.SnapshotOp;
+pub const SnapshotArgs = snap.SnapshotArgs;
+pub const SnapshotArchState = snap.SnapshotArchState;
 pub const ChildRamRange = pt.ChildRamRange;
 
 // IOCTL command definitions for /dev/diosix.
@@ -101,6 +105,7 @@ pub const IOCTL_MAP_CHILD_MMIO: u32 = IOCTL_BASE + 33;
 pub const IOCTL_DELEGATE_CHILD_IRQ: u32 = IOCTL_BASE + 34;
 pub const IOCTL_GET_CONTAINMENT: u32 = ct.IOCTL_GET_CONTAINMENT;
 pub const IOCTL_SET_CONTAINMENT: u32 = ct.IOCTL_SET_CONTAINMENT;
+pub const IOCTL_SNAPSHOT: u32 = snap.IOCTL_SNAPSHOT;
 
 const EPERM_NEG: isize = -@as(isize, @backingInt(linux.E.PERM));
 const EACCES_NEG: isize = -@as(isize, @backingInt(linux.E.ACCES));
@@ -434,23 +439,7 @@ pub const DiosixClient = struct {
         return @min(@as(usize, @intCast(args.actual_len)), req_len);
     }
 
-    pub fn setNetPolicy(
-        self: *DiosixClient,
-        target_cid: usize,
-        flags: u64,
-        upstream_cid: usize,
-    ) !void {
-        const fd = try self.getFd();
-        var args = NetPolicyArgs{
-            .target_cid = target_cid,
-            .flags = flags,
-            .upstream_cid = upstream_cid,
-        };
-        _ = try checkIoctlRc(
-            linux.ioctl(fd, IOCTL_SET_NET_POLICY, @intFromPtr(&args)),
-        );
-    }
-
+    pub const setNetPolicy = gov.setNetPolicy;
     pub const whisperSend = gov.whisperSend;
     pub const whisperRecv = gov.whisperRecv;
     pub const mapChildMmio = pt.mapChildMmio;
@@ -458,12 +447,14 @@ pub const DiosixClient = struct {
     pub const delegateChildIrq = pt.delegateChildIrq;
     pub const queryContainment = ct.queryContainment;
     pub const setContainmentMode = ct.setContainmentMode;
+    pub const snapshotOp = snap.snapshotOp;
 };
 
 test "api: DiosixClient error mapping and checkIoctlRc" {
     _ = gov;
     _ = pt;
     _ = ct;
+    _ = snap;
     std.testing.refAllDecls(@This());
 
     var missing_c = DiosixClient{ .dev_fd = null, .open_err = -2 };

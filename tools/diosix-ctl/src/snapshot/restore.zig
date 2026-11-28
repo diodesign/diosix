@@ -189,6 +189,7 @@ pub fn restoreSnapshotAtPath(
             );
             return error.GuestJailed;
         }
+        try client.snapshotOp(meta.cid, .pause, null);
         const ram_kb = std.math.mul(usize, meta.ram_mb, common.KB_PER_MB) catch
             return error.InvalidRamSize;
         try client.setQuotaWithPcpu(
@@ -208,8 +209,33 @@ pub fn restoreSnapshotAtPath(
             meta.cid,
             mem_path,
             meta.base_gpa,
+            meta.ram_mb,
         );
         try reattenuateChildCapabilities(allocator, client, meta.cid, null);
+
+        var arch_buf: [common.MAX_PATH_LEN]u8 = undefined;
+        const arch_path =
+            std.fmt.bufPrint(&arch_buf, "{s}.arch", .{snap_z}) catch
+                return error.PathTooLong;
+        if (common.readBinaryFile(arch_path, common.MAX_MANIFEST_SIZE)) |raw| {
+            defer common.unmapBinaryFile(raw);
+            if (raw.len != @sizeOf(api.SnapshotArchState)) {
+                return error.InvalidSnapshot;
+            }
+            const arch_st = try allocator.create(api.SnapshotArchState);
+            defer allocator.destroy(arch_st);
+            @memcpy(std.mem.asBytes(arch_st), raw);
+            try client.snapshotOp(
+                meta.cid,
+                .restore_arch,
+                std.mem.asBytes(arch_st),
+            );
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                try client.snapshotOp(meta.cid, .resume_guest, null);
+            },
+            else => return err,
+        }
     }
 
     common.printFmt(

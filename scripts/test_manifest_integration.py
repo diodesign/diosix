@@ -317,7 +317,9 @@ def run_integration_test():
         run("dsx ssh root@child-sec -- test -s /root/.ssh/authorized_keys")
         run(
             "iptables -S INPUT",
-            r"-i diosix0 -m conntrack --ctstate NEW -j DROP",
+            r"-P INPUT DROP",
+            r"-A INPUT ! -i diosix0 -p tcp -m tcp --dport 22 "
+            r"-m conntrack --ctstate NEW -j ACCEPT",
             timeout=10,
         )
         run(

@@ -167,12 +167,14 @@ pub fn dumpChildRamPages(
     return saved_pages;
 }
 
-/// Restores saved physical RAM pages from `mem_path` into child `cid`.
+/// Restores saved physical RAM pages from `mem_path` into child `cid`,
+/// zero-scrubbing dirty pages outside the sparse snapshot first.
 pub fn restoreChildRamPages(
     client: *api.DiosixClient,
     cid: usize,
     mem_path: []const u8,
     base_gpa: usize,
+    ram_mb: usize,
 ) !usize {
     if (builtin.is_test or client.dev_fd == null or
         cid < common.CID_FIRST_CHILD)
@@ -189,43 +191,85 @@ pub fn restoreChildRamPages(
         return error.InvalidSnapshot;
     }
 
-    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
-    const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
-    var pos: usize = SNAP_MEM_MAGIC.len;
-    var restored_pages: usize = 0;
+    const eff_ram_mb = if (ram_mb > 0) ram_mb else 256;
+    const total_bytes = std.math.mul(usize, eff_ram_mb, 1024 * 1024) catch
+        return error.InvalidRamSize;
+    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
 
-    while (pos + SNAP_RECORD_HDR_LEN <= data.len) {
+    var check_pos: usize = SNAP_MEM_MAGIC.len;
+    while (check_pos + SNAP_RECORD_HDR_LEN <= data.len) {
         const gpa_off = std.math.cast(
             usize,
-            std.mem.readInt(u64, data[pos..][0..8], .little),
+            std.mem.readInt(u64, data[check_pos..][0..8], .little),
         ) orelse return error.InvalidSnapshot;
         const page_len: usize = @intCast(
-            std.mem.readInt(u32, data[pos + 8 ..][0..4], .little),
+            std.mem.readInt(u32, data[check_pos + 8 ..][0..4], .little),
         );
-        pos += SNAP_RECORD_HDR_LEN;
-        const next_pos = std.math.add(usize, pos, page_len) catch
+        check_pos += SNAP_RECORD_HDR_LEN;
+        const next_pos = std.math.add(usize, check_pos, page_len) catch
             return error.InvalidSnapshot;
         if (page_len != PAGE_BYTES or next_pos > data.len or
-            (gpa_off & (PAGE_BYTES - 1)) != 0)
+            (gpa_off & (PAGE_BYTES - 1)) != 0 or
+            gpa_off + PAGE_BYTES > total_bytes)
         {
             return error.InvalidSnapshot;
         }
-        const target_gpa = std.math.add(usize, eff_base, gpa_off) catch
-            return error.InvalidSnapshot;
+        check_pos = next_pos;
+    }
+    if (check_pos != data.len) return error.InvalidSnapshot;
 
+    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
+    const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
+
+    var chunk_off: usize = 0;
+    while (chunk_off < total_bytes) : (chunk_off += CHUNK_BYTES) {
+        const chunk_sz: usize = @min(CHUNK_BYTES, total_bytes - chunk_off);
         const mapped = try client.mapChildMemory(
             cid,
-            target_gpa,
+            eff_base + chunk_off,
             parent_gpa,
-            PAGE_BYTES,
+            chunk_sz,
             loader.MAP_CHILD_RW_FLAGS,
         );
         defer client.unmapChildMemory(mapped, parent_gpa) catch {};
-        @memcpy(mapped[0..PAGE_BYTES], data[pos..next_pos]);
-        restored_pages += 1;
-        pos = next_pos;
+        @memset(mapped[0..chunk_sz], 0);
     }
-    if (pos != data.len) return error.InvalidSnapshot;
+
+    var restored_pages: usize = 0;
+    var pos: usize = SNAP_MEM_MAGIC.len;
+    var cur_chunk_base: usize = std.math.maxInt(usize);
+    var cur_mapped: ?[]u8 = null;
+    defer if (cur_mapped) |m| client.unmapChildMemory(m, parent_gpa) catch {};
+
+    while (pos + SNAP_RECORD_HDR_LEN <= data.len) {
+        const gpa_off: usize = @intCast(
+            std.mem.readInt(u64, data[pos..][0..8], .little),
+        );
+        pos += SNAP_RECORD_HDR_LEN;
+        const rec_chunk = (gpa_off / CHUNK_BYTES) * CHUNK_BYTES;
+        if (rec_chunk != cur_chunk_base) {
+            if (cur_mapped) |m| {
+                client.unmapChildMemory(m, parent_gpa) catch {};
+                cur_mapped = null;
+            }
+            const chunk_sz = @min(CHUNK_BYTES, total_bytes - rec_chunk);
+            cur_mapped = try client.mapChildMemory(
+                cid,
+                eff_base + rec_chunk,
+                parent_gpa,
+                chunk_sz,
+                loader.MAP_CHILD_RW_FLAGS,
+            );
+            cur_chunk_base = rec_chunk;
+        }
+        const in_chunk = gpa_off - rec_chunk;
+        @memcpy(
+            cur_mapped.?[in_chunk .. in_chunk + PAGE_BYTES],
+            data[pos .. pos + PAGE_BYTES],
+        );
+        restored_pages += 1;
+        pos += PAGE_BYTES;
+    }
     return restored_pages;
 }
 

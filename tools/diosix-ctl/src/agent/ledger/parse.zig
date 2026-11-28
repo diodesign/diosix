@@ -49,6 +49,7 @@ pub const Reservation = struct {
     reserved_tokens: u64,
     reserved_cost_micros: u64,
     window_min: i64,
+    global_window_min: i64 = 0,
 };
 
 pub const UsageSummary = struct {
@@ -90,6 +91,53 @@ pub const ChildGrantReq = struct {
     rpm_limit: ?u32 = null,
     tpm_limit: ?u32 = null,
 };
+
+pub fn advanceMinuteWindow(
+    now_sec: i64,
+    w_start: *i64,
+    w_reqs: *u32,
+    w_tok: *u64,
+) void {
+    if (w_start.* <= 0 or now_sec < w_start.* or now_sec - w_start.* >= 60) {
+        w_start.* = now_sec;
+        w_reqs.* = 0;
+        w_tok.* = 0;
+    }
+}
+
+pub fn checkAndBumpWindow(
+    w_start: *i64,
+    w_reqs: *u32,
+    w_tok: *u64,
+    now_sec: i64,
+    rpm: u32,
+    tpm: u32,
+    res_tok: u64,
+) !void {
+    advanceMinuteWindow(now_sec, w_start, w_reqs, w_tok);
+    if (rpm > 0 and w_reqs.* >= rpm) return error.RateLimited;
+    if (tpm > 0 and w_tok.* +| res_tok > tpm) return error.RateLimited;
+    w_reqs.* += 1;
+    w_tok.* +|= res_tok;
+}
+
+pub fn resolveTier(
+    requested: ?ThinkingLevel,
+    max_allowed: ThinkingLevel,
+    default_lvl: ThinkingLevel,
+) !ThinkingLevel {
+    if (requested) |req| {
+        if (@backingInt(req) > @backingInt(max_allowed)) {
+            return error.ThinkingTierDenied;
+        }
+        return req;
+    }
+    const clamped: u8 = @min(
+        @backingInt(default_lvl),
+        @backingInt(max_allowed),
+    );
+    return @fromBackingInt(@intCast(clamped));
+}
 
 /// Maps a thinking-tier name to a static literal slice, defaulting to "low".
 pub fn canonicalThinkingName(str: []const u8) []const u8 {

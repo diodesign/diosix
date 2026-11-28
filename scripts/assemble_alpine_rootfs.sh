@@ -177,7 +177,7 @@ EOF
 mkdir -p "$TARGET_DIR/etc/init.d"
 cat <<'EOF' > "$TARGET_DIR/etc/init.d/rcS"
 #!/bin/sh
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 for i in /etc/init.d/S??*; do
     [ ! -f "$i" ] && continue
     case "$i" in
@@ -216,6 +216,9 @@ cp -a "${DYNAMIC_OVERLAY}/." "$TARGET_DIR/"
 chmod 0700 "$TARGET_DIR/etc/diosix/keys" 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/etc/init.d/S* 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/usr/sbin/diosix-* 2>/dev/null || true
+if [ -f "$TARGET_DIR/usr/bin/doas" ]; then
+    chmod 0755 "$TARGET_DIR/usr/bin/doas"
+fi
 if [ -d "$TARGET_DIR/usr/share/diosix/skills" ]; then
     find "$TARGET_DIR/usr/share/diosix/skills" -type d -exec chmod 0755 {} +
     find "$TARGET_DIR/usr/share/diosix/skills" -type f -exec chmod 0644 {} +
