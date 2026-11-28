@@ -12,11 +12,8 @@ const creds = @import("../config/creds.zig");
 const gateway = @import("../gateway.zig");
 const net_http = @import("../../net/http.zig");
 const quota = @import("quota.zig");
-const skills = @import("../skills.zig");
 const sysconfig = @import("../../sysconfig.zig");
-
-const MAX_CRED_INPUT_BYTES: usize = 16 * 1024;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+pub const key_input = @import("key_input.zig");
 
 const KeyOption = enum {
     @"--provider",
@@ -40,48 +37,6 @@ const ModelCmdOption = enum {
     @"--json",
     @"-j",
 };
-
-fn readStdinLimitedAlloc(
-    allocator: std.mem.Allocator,
-    max_bytes: usize,
-) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer {
-        std.crypto.secureZero(u8, out.items);
-        out.deinit(allocator);
-    }
-    var buf: [1024]u8 = undefined;
-    defer std.crypto.secureZero(u8, &buf);
-    while (true) {
-        const rc: isize = @bitCast(
-            linux.read(linux.STDIN_FILENO, &buf, buf.len),
-        );
-        if (rc == E_INTR) continue;
-        if (rc < 0) return error.ReadFailed;
-        if (rc == 0) break;
-        const n: usize = @intCast(rc);
-        if (out.items.len + n > max_bytes) return error.FileTooLarge;
-        try out.appendSlice(allocator, buf[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn readCredInputAlloc(
-    allocator: std.mem.Allocator,
-    use_stdin: bool,
-    key_file_opt: ?[]const u8,
-) ![]u8 {
-    if (use_stdin) {
-        return readStdinLimitedAlloc(allocator, MAX_CRED_INPUT_BYTES);
-    }
-    const path = key_file_opt orelse return error.MissingInput;
-    return skills.readRegularFileNoFollow(
-        allocator,
-        linux.AT.FDCWD,
-        path,
-        MAX_CRED_INPUT_BYTES,
-    );
-}
 
 fn unlinkModelsCache() void {
     var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -220,8 +175,11 @@ pub fn cmdSetKey(
 
     var file_creds = cfg_mod.ParsedCredentials{};
     defer file_creds.deinit();
+    var auto_source_opt: ?[]u8 = null;
+    defer if (auto_source_opt) |s| allocator.free(s);
+
     if (use_stdin or key_file_opt != null) {
-        const raw = readCredInputAlloc(
+        const raw = key_input.readCredInputAlloc(
             allocator,
             use_stdin,
             key_file_opt,
@@ -234,6 +192,17 @@ pub fn cmdSetKey(
             allocator.free(raw);
         }
         file_creds = cfg_mod.parseCredentialsText(raw);
+    } else if (key_val.len == 0 and prov_opt != .policy and
+        prov_opt != .local)
+    {
+        var resolved = key_input.resolveAutoCredInputAlloc(allocator) catch |e|
+            {
+                common.printApiError("Resolve credential input", e);
+                return quota.failExit();
+            };
+        file_creds = cfg_mod.parseCredentialsText(resolved.raw);
+        auto_source_opt = allocator.dupe(u8, resolved.source) catch null;
+        resolved.deinit(allocator);
     }
 
     const eff_key = if (key_val.len > 0) key_val else file_creds.apiKey();
@@ -321,6 +290,13 @@ pub fn cmdSetKey(
         "✓ Saved root gateway provider '{s}' credentials ({s}).\n",
         .{ @tagName(prov), sysconfig.LLM_SECRET_KEY_PATH },
     );
+    if (auto_source_opt) |src| {
+        if (!std.mem.eql(u8, src, "stdin") and
+            !std.mem.eql(u8, src, "interactive tty"))
+        {
+            common.printFmt("  Source  : {s}\n", .{src});
+        }
+    }
     if (sum_opt) |*s| {
         common.printFmt(
             "  Catalog : discovered {d} allowed model(s) ({d} remapped)\n",
@@ -445,6 +421,7 @@ pub fn printTuiModelsSummary(
 }
 
 test "agent/admin/models: option enums compile cleanly" {
+    _ = key_input;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
         KeyOption.@"--no-probe",

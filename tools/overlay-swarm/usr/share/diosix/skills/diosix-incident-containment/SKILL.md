@@ -5,7 +5,7 @@ description: >-
   AlertActionCeiling repair rules, clean image respawn, and sync_http recovery.
 license: MIT
 allowed-tools: >-
-  dsx-agent-hold dsx-agent-release stop_vm spawn_vm ssh_child sync_http
+  dsx-agent-hold dsx-agent-release hold_vm stop_vm spawn_vm ssh_child sync_http
 ---
 # Incident Containment & Safe Recovery
 
@@ -25,10 +25,10 @@ acting.
 
 Operators or Stewards can freeze a suspicious subtree before tearing it down:
 
-- **Restricted hold (`--mode restricted`):** `executeAction` rejects ALL
-  mutating actions (`spawn_vm`, `stop_vm`, `ssh_child`, `run_cmd`, `write_file`,
-  `install_pkg`, `grant_quota`, `sync_http`, `delegate_task`), allowing only
-  `read_skill`, `read_skill_ref`, `report_board`, and `noop`.
+- **Restricted hold (`--mode restricted`):** `executeActionDetailed` rejects
+  mutating actions (`spawn_vm`, `hold_vm`, `stop_vm`, `ssh_child`, `run_cmd`,
+  `write_file`, `install_pkg`, `grant_quota`, `sync_http`, `delegate_task`),
+  allowing only `read_skill`, `read_skill_ref`, `report_board`, and `noop`.
 - **Jail hold (`--mode jail`):** M-mode isolates the VM/subtree, ALL agent
   actions return `false`, and `:8081` thinking gateway requests reject with
   HTTP `423`.
@@ -38,16 +38,21 @@ Operators or Stewards can freeze a suspicious subtree before tearing it down:
 ## Step 3: `AlertActionCeiling` When Healing `topic=alert`
 
 During automated `topic=alert` handling, Observer redaction strips untrusted
-prompt-injection lines and locks your actions strictly to the alerting child:
+prompt-injection lines, blocks cross-sibling alert spoofing (`replica_down`
+targeting a live sibling is rejected), and locks actions strictly to the
+alerting child:
 
-- **Allowed:** `stop_vm` (target == alerting child), `spawn_vm` (`leaf: true`,
-  `delegate_stake: false`, default `/var/lib/diosix/images/diosix-node.elf`,
-  zero `tokens`/`budget_usd`, `name ==` alerting child), `ssh_child` (target
-  == alerting child), `sync_http` (`to_vm ==` alerting child, `from_vm` is a
-  healthy unprotected sibling, `port >= 1024`), and `report_board`.
+- **Allowed:** `hold_vm` (`target ==` alerting child, `mode` empty/`"jail"`/
+  `"restricted"`), `stop_vm` (target == alerting child), `spawn_vm` (`leaf:
+  true`, `delegate_stake: false`, default
+  `/var/lib/diosix/images/diosix-node.elf`, zero `tokens`/`budget_usd`,
+  `name ==` alerting child), `ssh_child` (target == alerting child),
+  `sync_http` (`to_vm ==` alerting child, `from_vm` is a healthy unprotected
+  sibling, `port >= 1024`), `read_skill`, `read_skill_ref`, `report_board`, and
+  `noop`.
 - **Denied:** `write_file`, `install_pkg`, `run_cmd`, `grant_quota`,
-  `delegate_task`, any action touching another VM, or any protected VM
-  (`confidential`, `steward`, `standby_root`, `trusted`).
+  `delegate_task`, `read_file`, any action touching another VM, or any
+  protected VM (`confidential`, `steward`, `standby_root`, `trusted`).
 
 ## Step 4: Clean Stateless Respawn + State Sync
 

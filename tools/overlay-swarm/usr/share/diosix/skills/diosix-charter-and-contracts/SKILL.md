@@ -59,13 +59,17 @@ a `principal_contract_breach` event naming `clause`, `details`, and
 ## Amendments & Deterministic Anti-Ransomware Vetoes
 
 - Runtime charter updates (`version > active.version`) require BOTH a valid
-  Principal Ed25519 signature (`[principal]`) AND conserved physical-RAM
+  Principal Ed25519 signature (`[charter]`) AND conserved physical-RAM
   quota-stake approval (`>= stake_quorum_pct`, default `67%`) via
   `VOTE_MISSION`.
 - `dsx agent step` and M-mode independently reject any charter proposal that:
   - drops replicas to zero when `forbid_zero_replicas = true`,
-  - terminates more than `max_simultaneous_unit_termination_pct`, or
+  - terminates more than `max_simultaneous_unit_termination_pct`,
+  - weakens unit `confidential_memory` or `allow_wan_egress` isolation, or
   - enables `encrypt_volumes = true` / `wipe_volumes = true` when
     `forbid_unratified_encryption = true`.
+- Proposals passing deterministic invariant checks undergo semantic Steward LLM
+  review against `[PRINCIPAL_RULES]` before `VOTE_MISSION` approves them;
+  manual `--approve` overrides also fail with `ConstitutionalViolation`.
 
 Never override these vetoes—vote reject cleanly.

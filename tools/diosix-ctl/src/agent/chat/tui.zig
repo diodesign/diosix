@@ -48,6 +48,8 @@ const SlashCmd = enum {
     @"/thinking",
     @"/compact",
     @"/clear",
+    @"/set-key",
+    @"/clear-key",
 };
 
 /// Returns `true` when `trimmed` is any supported exit/quit command.
@@ -124,6 +126,8 @@ pub fn tryHandleSlashCommand(
             \\  /contract            Audit active Charter & [contract.*]
             \\  /board [topic]       Inspect recent :8485 board events
             \\  /thinking [tier]     View or set minimal|low|medium|high
+            \\  /set-key [key]       Set OpenRouter/BYOM key interactively
+            \\  /clear-key           Remove stored root key & model cache
             \\  /compact             Summarize and fold older chat turns
             \\  /clear               Clear screen and chat history
             \\  quit | exit | :q     Leave Diosix Agent Chat
@@ -266,6 +270,21 @@ pub fn tryHandleSlashCommand(
                 );
             }
         },
+        .@"/set-key" => {
+            if (arg.len > 0) {
+                const az = allocator.dupeSentinel(u8, arg, 0) catch return true;
+                defer {
+                    std.crypto.secureZero(u8, az);
+                    allocator.free(az);
+                }
+                const cargs = [_][*:0]const u8{ "set-key", "--key", az.ptr };
+                admin.cmdSetKey(allocator, client, &cargs, false);
+            } else {
+                const cargs = [_][*:0]const u8{"set-key"};
+                admin.cmdSetKey(allocator, client, &cargs, false);
+            }
+        },
+        .@"/clear-key" => admin.cmdClearKey(client, false),
         .@"/clear" => {
             var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
             if (common.toPathZ(sysconfig.AGENT_CHAT_HISTORY_PATH, &z_buf)) |z| {

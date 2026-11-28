@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
@@ -103,6 +104,19 @@ pub fn writeLastSeq(
     common.writePrivateFile(p, body) catch {};
 }
 
+fn readSelfHostname(buf: *[64]u8) []const u8 {
+    if (common.readBinaryFile("/etc/hostname", 128)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        const trimmed = common.trimWhitespace(raw);
+        if (trimmed.len > 0) {
+            const n = @min(trimmed.len, buf.len);
+            @memcpy(buf[0..n], trimmed[0..n]);
+            return buf[0..n];
+        }
+    } else |_| {}
+    return "diosix-node";
+}
+
 /// Formats a bounded runtime observation summary (children and quota headroom)
 /// to ground closed-loop LLM planning and repair requests.
 pub fn collectNodeObservationAlloc(
@@ -129,7 +143,7 @@ pub fn collectNodeObservationAlloc(
                 .{ if (first) "" else ",", e.name, e.cid, e.ip, st },
             );
             defer allocator.free(item);
-            if (out.items.len + item.len + 128 > MAX_OBS_BYTES) break;
+            if (out.items.len + item.len + 160 > MAX_OBS_BYTES) break;
             try out.appendSlice(allocator, item);
             first = false;
         }
@@ -138,23 +152,65 @@ pub fn collectNodeObservationAlloc(
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
-    const q = ledger.queryQuotaView(
+    const http_q: ?ledger.QuotaView = if (linux.geteuid() != 0)
+        ledger.queryLocalQuotaHttp(allocator, cfg.proxy_port)
+    else
+        null;
+    const q = http_q orelse (ledger.queryQuotaView(
         allocator,
         client,
         &cfg,
         has_p,
         common.CID_PARENT,
         null,
-    ) catch ledger.QuotaView{};
+    ) catch ledger.QuotaView{});
+    var host_buf: [64]u8 = undefined;
+    const self_name = readSelfHostname(&host_buf);
+    const role_s: []const u8 = if (has_p) "child" else "root";
     const tail = try allocator.print(
-        "]; rem_tok={d},rem_uusd={d}",
-        .{ q.remaining_tokens, q.remaining_cost_micros },
+        "]; role={s},self={s},rem_tok={d},rem_uusd={d}",
+        .{ role_s, self_name, q.remaining_tokens, q.remaining_cost_micros },
     );
     defer allocator.free(tail);
     if (out.items.len + tail.len <= MAX_OBS_BYTES) {
         try out.appendSlice(allocator, tail);
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn logStepErr(tag: []const u8, err: anyerror) void {
+    logPlanSnippet(tag, err, "");
+}
+
+pub fn logPlanSnippet(
+    tag: []const u8,
+    err: anyerror,
+    raw_snippet: []const u8,
+) void {
+    var p_buf: [256]u8 = undefined;
+    const lp = common.toPathZ(sysconfig.AGENT_LOG_PATH, &p_buf) orelse return;
+    const fl: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    };
+    const fd_s: isize = @bitCast(linux.open(lp.ptr, fl, 0o600));
+    if (fd_s < 0) return;
+    const fd: i32 = @intCast(fd_s);
+    defer _ = linux.close(fd);
+    var msg_buf: [320]u8 = undefined;
+    var snip: [160]u8 = undefined;
+    const n = @min(raw_snippet.len, snip.len);
+    for (raw_snippet[0..n], 0..) |c, idx| {
+        snip[idx] = if (c >= 0x20 and c < 0x7f) c else ' ';
+    }
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "[autonomy] {s} failed: {s} ({s})\n",
+        .{ tag, @errorName(err), snip[0..n] },
+    ) catch return;
+    _ = linux.write(fd, msg.ptr, msg.len);
 }
 
 pub fn fetchUnreadChildAlertsAlloc(
@@ -187,10 +243,50 @@ pub fn fetchUnreadChildAlertsAlloc(
     );
 }
 
+pub fn postTaskReceipt(
+    allocator: std.mem.Allocator,
+    board_ip: u32,
+    receipt_kind: []const u8,
+    task_seq: u64,
+    ok_cnt: usize,
+    fail_cnt: usize,
+    summary: []const u8,
+    artifact_sha256: ?[]const u8,
+) void {
+    const status_s: []const u8 = if (fail_cnt == 0) "completed" else "failed";
+    const s_esc = common.escapeJsonAlloc(allocator, summary) catch return;
+    defer allocator.free(s_esc);
+    const sha_s = artifact_sha256 orelse "";
+    const body = allocator.print(
+        "{{\"kind\":\"{s}\",\"task_seq\":{d},\"input_seq\":{d}," ++
+            "\"status\":\"{s}\",\"actions_ok\":{d}," ++
+            "\"artifact_sha256\":\"{s}\",\"summary\":\"{s}\"}}",
+        .{ receipt_kind, task_seq, task_seq, status_s, ok_cnt, sha_s, s_esc },
+    ) catch return;
+    defer allocator.free(body);
+    const b_esc = common.escapeJsonAlloc(allocator, body) catch return;
+    defer allocator.free(b_esc);
+    const req = allocator.print(
+        "{{\"topic\":\"task_status\",\"target_cid\":0,\"body\":\"{s}\"}}",
+        .{b_esc},
+    ) catch return;
+    defer allocator.free(req);
+    const resp = net_http.httpClientRequest(
+        allocator,
+        board_ip,
+        sysconfig.DEFAULT_BOARD_PORT,
+        "POST",
+        "/v1/messages",
+        "application/json",
+        req,
+        64 * 1024,
+    ) catch return;
+    resp.deinit(allocator);
+}
+
 test "agent/autonomy/telemetry: seq cursor and observation formatting" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    const linux = std.os.linux;
     const seq_p = ".zig-cache/test-alert-seq.txt";
     const lock_p = ".zig-cache/test-alert-seq.txt.lock";
     var pz: [common.MAX_PATH_LEN]u8 = undefined;

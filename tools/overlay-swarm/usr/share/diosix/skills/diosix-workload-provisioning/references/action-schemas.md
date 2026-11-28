@@ -47,13 +47,16 @@ Installs one Alpine package name (`[A-Za-z0-9_.-+]`) via `:8080` proxy:
 
 ## 5. `spawn_vm`
 Spawns a direct child VM (`--no-stake` enforced on dynamic spawns; omit
-`tokens`/`budget_usd`/`max_thinking` or leave `""` for zero-budget workers):
+`tokens`/`budget_usd`/`max_thinking` or leave `""` for zero-budget workers;
+optional `ram_quota`, `pcpu`, `packages`, `max_children`, `max_depth`):
 ```json
 {
   "action": "spawn_vm",
   "name": "worker-1",
   "image": "/var/lib/diosix/images/diosix-node.elf",
   "ram": "192M",
+  "ram_quota": "192M",
+  "pcpu": 10,
   "leaf": true,
   "tokens": "",
   "budget_usd": "",
@@ -152,4 +155,11 @@ Reads up to 8 KiB of a regular non-symlink file inside confined agent/skill/log
 directories (no `.secret`, `/keys/`, `.ssh`, or `..`):
 ```json
 {"action": "read_file", "path": "/var/lib/diosix/agent/chat_summary.md"}
+```
+
+## 15. `hold_vm`
+Places a non-protected child VM under an M-mode containment hold
+(`mode`: `"jail"` or `"restricted"`, defaults to `"jail"`):
+```json
+{"action": "hold_vm", "target": "edge-web", "mode": "jail"}
 ```

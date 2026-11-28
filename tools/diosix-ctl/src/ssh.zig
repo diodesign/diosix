@@ -437,6 +437,16 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return;
     }
 
+    if (!is_self and !ssh_quote.enforceChildSshAccess(
+        client,
+        resolved_cid,
+        resolved_name,
+        target_str,
+    )) {
+        if (!@import("builtin").is_test) std.process.exit(1);
+        return;
+    }
+
     const key_file = findPrivateKey();
     if (remote_cmd) |rc| {
         common.printFmt(

@@ -291,21 +291,60 @@ pub fn parseUpstreamMetaAlloc(
     };
 }
 
-fn postChatJsonAlloc(
+fn logUpstreamFailure(
+    allocator: std.mem.Allocator,
+    stage: []const u8,
+    err: anyerror,
+    raw_opt: ?[]const u8,
+) void {
+    var snip: [120]u8 = undefined;
+    var n: usize = 0;
+    if (raw_opt) |r| {
+        const t = common.trimAscii(r);
+        n = @min(t.len, snip.len);
+        for (t[0..n], 0..) |ch, i| {
+            snip[i] = if (ch >= 0x20 and ch < 0x7f) ch else ' ';
+        }
+    }
+    const line = allocator.print(
+        "[upstream] {s} failed: {s} body={s}",
+        .{ stage, @errorName(err), snip[0..n] },
+    ) catch return;
+    defer allocator.free(line);
+    appendAgentLogLine(line);
+}
+
+const RawParsedChat = struct { raw: []u8, ans: []u8 };
+
+fn callAndParseOnceAlloc(
     allocator: std.mem.Allocator,
     client: ?*api.DiosixClient,
     url: []const u8,
     api_key: []const u8,
     req_json: []const u8,
-) ![]u8 {
-    const parsed = llm.parseHttpUrl(url) orelse
-        return error.InvalidEndpointUrl;
-    if (!parsed.is_https and
-        llm.resolveUrlHostIp(client, parsed.host) != null)
-    {
-        return llm.httpPostJson(allocator, client, parsed, api_key, req_json);
-    }
-    return llm.httpsPostJsonViaTool(allocator, url, api_key, req_json);
+) !RawParsedChat {
+    const pu = llm.parseHttpUrl(url) orelse return error.InvalidEndpointUrl;
+    const post_res = if (!pu.is_https and
+        llm.resolveUrlHostIp(client, pu.host) != null)
+        llm.httpPostJson(allocator, client, pu, api_key, req_json)
+    else
+        llm.httpsPostJsonViaTool(allocator, url, api_key, req_json);
+    const raw = post_res catch |e| {
+        logUpstreamFailure(allocator, "post", e, null);
+        return e;
+    };
+    errdefer allocator.free(raw);
+    const ans = llm.extractAssistantContentAlloc(allocator, raw) catch |e| {
+        logUpstreamFailure(allocator, "parse", e, raw);
+        return e;
+    };
+    return .{ .raw = raw, .ans = ans };
+}
+
+fn isTransientErr(err: anyerror) bool {
+    return err == error.UpstreamLlmFailed or
+        err == error.InvalidLlmResponse or
+        err == error.InvalidHttpResponse;
 }
 
 /// Sends an OpenAI/OpenRouter chat completion request with BYOM auto fallback.
@@ -325,65 +364,61 @@ pub fn invokeUpstreamChat(
 ) !UpstreamChatResult {
     const is_or = cfg.resolved_provider == .openrouter;
     const eff_opt: ?[]const u8 = if (is_or) @tagName(lvl) else null;
-    const allow_fb = is_or and !cfg_mod.byom.isAutoOrPreset(model_id);
-    const fb_opt: ?[]const u8 = if (allow_fb) "openrouter/auto" else null;
+    const fb_opt: ?[]const u8 = if (is_or and
+        !cfg_mod.byom.isAutoOrPreset(model_id)) "openrouter/auto" else null;
 
-    const req_j = try llm.buildChatMessagesWithFallbackAlloc(
-        allocator,
-        model_id,
-        system_prompt,
-        history,
-        user_prompt,
-        max_out_tokens,
-        eff_opt,
-        fb_opt,
-    );
-    defer allocator.free(req_j);
-
-    const url = cfg.endpoint();
-    const api_key = cfg.apiKey();
     var retried_auto = false;
-    const raw = postChatJsonAlloc(
-        allocator,
-        client,
-        url,
-        api_key,
-        req_j,
-    ) catch |e| blk: {
-        const retry_err = e == error.ThinkingTierDenied or
-            e == error.UpstreamLlmFailed;
-        if (fb_opt == null or !retry_err) return e;
-        if (allocator.print(
-            "[byom] primary model '{s}' rejected upstream; " ++
-                "fell back to 'openrouter/auto'",
-            .{model_id},
-        )) |lm| {
-            defer allocator.free(lm);
-            appendAgentLogLine(lm);
-        } else |_| {}
-        const r_j = try llm.buildChatMessagesWithFallbackAlloc(
+    var parsed: ?RawParsedChat = null;
+    var last_err: anyerror = error.UpstreamLlmFailed;
+    for (0..3) |attempt| {
+        const use_fb = (attempt == 2);
+        if (use_fb) {
+            if (fb_opt == null or (!isTransientErr(last_err) and
+                last_err != error.ThinkingTierDenied)) break;
+            if (allocator.print(
+                "[byom] primary '{s}' failed; fell back to 'openrouter/auto'",
+                .{model_id},
+            )) |lm| {
+                defer allocator.free(lm);
+                appendAgentLogLine(lm);
+            } else |_| {}
+        } else if (attempt == 1) {
+            if (!isTransientErr(last_err)) continue;
+            const ts: linux.timespec = .{ .sec = 1, .nsec = 0 };
+            _ = linux.nanosleep(&ts, null);
+        }
+        const m_cur = if (use_fb) "openrouter/auto" else model_id;
+        const f_cur = if (use_fb) null else fb_opt;
+        const body = try llm.buildChatMessagesWithFallbackAlloc(
             allocator,
-            "openrouter/auto",
+            m_cur,
             system_prompt,
             history,
             user_prompt,
             max_out_tokens,
             eff_opt,
-            null,
+            f_cur,
         );
-        defer allocator.free(r_j);
-        retried_auto = true;
-        break :blk try postChatJsonAlloc(
+        defer allocator.free(body);
+        if (callAndParseOnceAlloc(
             allocator,
             client,
-            url,
+            cfg.endpoint(),
             cfg.apiKey(),
-            r_j,
-        );
-    };
+            body,
+        )) |p| {
+            parsed = p;
+            retried_auto = use_fb;
+            break;
+        } else |e| {
+            last_err = e;
+            retried_auto = use_fb;
+        }
+    }
+    const ok = parsed orelse return last_err;
+    const raw = ok.raw;
     defer allocator.free(raw);
-
-    const ans = try llm.extractAssistantContentAlloc(allocator, raw);
+    const ans = ok.ans;
     errdefer allocator.free(ans);
 
     var in_t = in_est;
@@ -433,6 +468,7 @@ pub fn invokeUpstreamChat(
 }
 
 test "agent/gateway/upstream: parses usage.cost and response model" {
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqual(@as(?u64, 420), costUsdToMicros(0.00042));
     try t.expectEqual(@as(?u64, 0), costUsdToMicros(0.0));

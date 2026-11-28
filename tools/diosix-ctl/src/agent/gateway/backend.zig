@@ -339,7 +339,7 @@ pub fn queryLocalGatewayWithHistory(
     defer allocator.free(req_j);
 
     const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
-    if (net_http.httpClientRequest(
+    if (net_http.httpClientRequestWithTimeout(
         allocator,
         lo_ip,
         cfg.proxy_port,
@@ -348,6 +348,7 @@ pub fn queryLocalGatewayWithHistory(
         "application/json",
         req_j,
         256 * 1024,
+        240,
     )) |resp| {
         defer resp.deinit(allocator);
         if (resp.status == 429) {

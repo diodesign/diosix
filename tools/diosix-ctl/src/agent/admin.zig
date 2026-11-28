@@ -15,6 +15,7 @@ pub const quota = @import("admin/quota.zig");
 
 pub const failExit = quota.failExit;
 pub const cmdSetKey = models.cmdSetKey;
+pub const cmdClearKey = models.key_input.cmdClearKey;
 pub const cmdModels = models.cmdModels;
 pub const cmdQuota = quota.cmdQuota;
 pub const cmdGrant = quota.cmdGrant;
@@ -30,6 +31,113 @@ const AskOption = enum {
     @"--json",
     @"-j",
 };
+
+fn appendStatusRow(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    label: []const u8,
+    val: []const u8,
+) !void {
+    try out.print(allocator, "  {s:<18}: {s}\n", .{ label, val });
+}
+
+fn formatLabelValueRow(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    label: []const u8,
+    a: []const u8,
+    b: []const u8,
+) !void {
+    const combined = try allocator.print("{s} ({s})", .{ a, b });
+    defer allocator.free(combined);
+    try appendStatusRow(allocator, out, label, combined);
+}
+
+pub fn formatStatusTextAlloc(
+    allocator: std.mem.Allocator,
+    cfg: *const cfg_mod.AgentConfig,
+    sum: *const cfg_mod.byom.ProbeSummary,
+    proxy_running: bool,
+    agent_running: bool,
+    agent_mode_opt: ?[]const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "=== Diosix Autonomous Node Agent ===\n");
+
+    const ep_disp = if (cfg.endpoint().len > 0)
+        cfg.endpoint()
+    else
+        "(deterministic policy)";
+    try appendStatusRow(
+        allocator,
+        &out,
+        "Resolved provider",
+        @tagName(cfg.resolved_provider),
+    );
+    try formatLabelValueRow(
+        allocator,
+        &out,
+        "Model",
+        cfg.model(),
+        cfg.tierReason(cfg.default_thinking).label(),
+    );
+    try appendStatusRow(
+        allocator,
+        &out,
+        "Default thinking",
+        @tagName(cfg.default_thinking),
+    );
+    try appendStatusRow(allocator, &out, "Endpoint", ep_disp);
+
+    var proxy_lbl_buf: [24]u8 = undefined;
+    const proxy_lbl = std.fmt.bufPrint(
+        &proxy_lbl_buf,
+        "LLM proxy (:{d})",
+        .{cfg.proxy_port},
+    ) catch "LLM proxy";
+    try appendStatusRow(
+        allocator,
+        &out,
+        proxy_lbl,
+        if (proxy_running) "running" else "stopped",
+    );
+
+    const agent_val = if (!agent_running)
+        try allocator.dupe(u8, "stopped")
+    else if (agent_mode_opt) |m|
+        try allocator.print("running ({s})", .{m})
+    else
+        try allocator.dupe(u8, "running");
+    defer allocator.free(agent_val);
+    try appendStatusRow(allocator, &out, "Agent daemon", agent_val);
+
+    for (cfg_mod.byom.TIER_KEYS, 0..) |tk, idx| {
+        var tier_lbl_buf: [24]u8 = undefined;
+        const tier_lbl = std.fmt.bufPrint(
+            &tier_lbl_buf,
+            "Tier {s}",
+            .{tk},
+        ) catch "Tier";
+        try formatLabelValueRow(
+            allocator,
+            &out,
+            tier_lbl,
+            sum.model(idx),
+            sum.tier_reasons[idx].label(),
+        );
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn readAgentModeLabelAlloc(allocator: std.mem.Allocator) ?[]u8 {
+    const raw = common.readBinaryFile(sysconfig.AGENT_MODE_PATH, 64) catch
+        return null;
+    defer common.unmapBinaryFile(raw);
+    const trimmed = common.trimWhitespace(raw);
+    if (trimmed.len == 0) return null;
+    return allocator.dupe(u8, trimmed) catch null;
+}
 
 pub fn cmdStatus(
     allocator: std.mem.Allocator,
@@ -81,35 +189,18 @@ pub fn cmdStatus(
         return;
     }
 
-    const ep_disp = if (cfg.endpoint().len > 0)
-        cfg.endpoint()
-    else
-        "(deterministic policy)";
-    common.printFmt(
-        \\=== Diosix Autonomous Node Agent ===
-        \\  Resolved provider : {s}
-        \\  Model             : {s} ({s})
-        \\  Default thinking  : {s}
-        \\  Endpoint          : {s}
-        \\  LLM proxy (:{d})  : {s}
-        \\  Agent daemon      : {s}
-        \\
-    , .{
-        @tagName(cfg.resolved_provider),
-        cfg.model(),
-        cfg.tierReason(cfg.default_thinking).label(),
-        @tagName(cfg.default_thinking),
-        ep_disp,
-        cfg.proxy_port,
-        if (proxy_pid != null) "running" else "stopped",
-        if (agent_pid != null) "running" else "stopped",
-    });
-    for (cfg_mod.byom.TIER_KEYS, 0..) |tk, idx| {
-        common.printFmt(
-            "  Tier {s:<12} : {s} ({s})\n",
-            .{ tk, sum.model(idx), sum.tier_reasons[idx].label() },
-        );
-    }
+    const mode_opt = readAgentModeLabelAlloc(allocator);
+    defer if (mode_opt) |m| allocator.free(m);
+    const txt = formatStatusTextAlloc(
+        allocator,
+        &cfg,
+        &sum,
+        proxy_pid != null,
+        agent_pid != null,
+        mode_opt,
+    ) catch return;
+    defer allocator.free(txt);
+    common.printStr(txt);
 }
 
 pub fn cmdAsk(
@@ -215,12 +306,39 @@ pub fn cmdAsk(
     }
 }
 
-test "agent/admin: AskOption enum and quota re-exports compile" {
+test "agent/admin: AskOption enum and aligned status colons" {
     _ = models;
     _ = quota;
     std.testing.refAllDecls(@This());
-    try std.testing.expectEqual(
+    const t = std.testing;
+    try t.expectEqual(
         AskOption.@"--thinking",
         std.meta.stringToEnum(AskOption, "--thinking").?,
     );
+
+    var cfg = cfg_mod.AgentConfig.initDefaults();
+    defer cfg.deinit();
+    var sum = cfg_mod.byom.ProbeSummary{};
+    const txt = try formatStatusTextAlloc(
+        t.allocator,
+        &cfg,
+        &sum,
+        true,
+        true,
+        "sudoer",
+    );
+    defer t.allocator.free(txt);
+    var expected_col: ?usize = null;
+    var lines = std.mem.splitScalar(u8, txt, '\n');
+    while (lines.next()) |ln| {
+        if (!std.mem.startsWith(u8, ln, "  ")) continue;
+        const col = std.mem.indexOf(u8, ln, ": ").?;
+        if (expected_col) |ec| {
+            try t.expectEqual(ec, col);
+        } else {
+            expected_col = col;
+        }
+    }
+    try t.expectEqual(@as(?usize, 20), expected_col);
+    try t.expect(std.mem.indexOf(u8, txt, "running (sudoer)") != null);
 }

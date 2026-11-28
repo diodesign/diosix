@@ -224,7 +224,7 @@ pub const HttpResponse = struct {
     }
 };
 
-pub fn httpClientRequest(
+pub fn httpClientRequestWithTimeout(
     allocator: std.mem.Allocator,
     ip_be: u32,
     port: u16,
@@ -233,6 +233,7 @@ pub fn httpClientRequest(
     content_type: ?[]const u8,
     req_body: []const u8,
     max_resp: usize,
+    timeout_sec: i64,
 ) !HttpResponse {
     const ct = content_type orelse "application/octet-stream";
     if (hasControlOrCrlf(method) or hasControlOrCrlf(path) or
@@ -245,7 +246,7 @@ pub fn httpClientRequest(
     if (fd_s < 0) return error.SocketFailed;
     const fd: i32 = @intCast(fd_s);
     defer _ = linux.close(fd);
-    setSocketTimeouts(fd, CLIENT_TIMEOUT_SEC);
+    setSocketTimeouts(fd, timeout_sec);
     var addr: linux.sockaddr.in = .{
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
@@ -297,6 +298,29 @@ pub fn httpClientRequest(
         .status = st,
         .body = try allocator.dupe(u8, raw_body[0..end_idx]),
     };
+}
+
+pub fn httpClientRequest(
+    allocator: std.mem.Allocator,
+    ip_be: u32,
+    port: u16,
+    method: []const u8,
+    path: []const u8,
+    content_type: ?[]const u8,
+    req_body: []const u8,
+    max_resp: usize,
+) !HttpResponse {
+    return httpClientRequestWithTimeout(
+        allocator,
+        ip_be,
+        port,
+        method,
+        path,
+        content_type,
+        req_body,
+        max_resp,
+        CLIENT_TIMEOUT_SEC,
+    );
 }
 
 test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {

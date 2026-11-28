@@ -224,7 +224,7 @@ pub fn printWelcomeBanner(
     if (cfg.resolved_provider == .policy) {
         common.printFmt(
             "{s}Tip: Add OPENROUTER_API_KEY=... to host .diosixrc or run " ++
-                "'dsx agent set-key --stdin'.{s}\n",
+                "'dsx agent set-key' (or '/set-key').{s}\n",
             .{ ANSI_YELLOW, ANSI_RESET },
         );
     }

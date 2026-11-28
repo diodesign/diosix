@@ -18,7 +18,7 @@ const ssh = @import("../ssh.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const swarm_srv = @import("../swarm/server.zig");
 const sysconfig = @import("../sysconfig.zig");
-const vote = @import("loop/vote.zig");
+pub const vote = @import("loop/vote.zig");
 
 const PAGE_BYTES: u64 = 4096;
 
@@ -39,6 +39,42 @@ fn trySealPendingAmendmentOnRoot(
     defer common.unmapBinaryFile(raw);
 
     const parsed = charter.parseCharterToml(raw) catch return;
+    if (client.dev_fd == null) {
+        const dp = autonomy.prompt_mod.resolveDoasPrefix() orelse return;
+        if (charter_ops.loadActiveCharterFile()) |act| {
+            if (act.version >= parsed.version) return;
+        }
+        const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
+        if (!chk.allowed) return;
+        const dsx_bin = resolveDsxBin();
+        const pend_z = allocator.printSentinel(
+            "{s}",
+            .{sysconfig.CHARTER_PENDING_PATH},
+            0,
+        ) catch return;
+        defer allocator.free(pend_z);
+        const argv = [_:null]?[*:0]const u8{
+            dp, dsx_bin.ptr, "charter", "deploy", "--file", pend_z.ptr, null,
+        };
+        if (spawnLoggedSubprocess(&argv) != 0) return;
+        const sealed_act = charter_ops.loadActiveCharterFile() orelse return;
+        if (sealed_act.version < parsed.version) return;
+        var pzb: [common.MAX_PATH_LEN]u8 = undefined;
+        if (common.toPathZ(sysconfig.CHARTER_PENDING_PATH, &pzb)) |pz| {
+            _ = linux.unlink(pz.ptr);
+        }
+        const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
+        charter_ops.postProposalToBoard(
+            allocator,
+            lo,
+            sysconfig.DEFAULT_BOARD_PORT,
+            raw,
+            &parsed,
+        ) catch {};
+        report.sealed_version = sealed_act.version;
+        return;
+    }
+
     const mmode = client.getMission(parsed.sha256_bytes) catch
         std.mem.zeroes(api.MissionArgs);
     if (mmode.is_sealed != 0 and mmode.version >= parsed.version) return;
@@ -73,7 +109,7 @@ fn trySealPendingAmendmentOnRoot(
     report.sealed_version = sealed.version;
 }
 
-fn countRunningUnitInstances(
+pub fn countRunningUnitInstances(
     client: *api.DiosixClient,
     unit_id: []const u8,
 ) usize {
@@ -90,11 +126,67 @@ fn countRunningUnitInstances(
         if (!std.mem.startsWith(u8, entry.name, unit_id)) continue;
         if (entry.name.len <= unit_id.len or
             entry.name[unit_id.len] != '-') continue;
-        if (client.getInfo(entry.cid)) |_| {
+        if (client.dev_fd != null) {
+            if (client.getInfo(entry.cid)) |_| {
+                count += 1;
+            } else |_| {}
+        } else {
             count += 1;
-        } else |_| {}
+        }
     }
     return count;
+}
+
+fn isCharterVerifiedForReconcile(
+    client: *api.DiosixClient,
+    active: *const charter.ParsedCharter,
+) bool {
+    if (client.dev_fd == null) {
+        const pk = active.decodePrincipalPubkey() orelse return false;
+        return charter.verifyCharterSignature(active, pk);
+    }
+    const m_info = client.getMission(null) catch
+        std.mem.zeroes(api.MissionArgs);
+    const c_info = client.getCharter() catch std.mem.zeroes(api.CharterArgs);
+    const hv_info = client.getHypervisorInfo() catch
+        std.mem.zeroes(api.HypervisorInfo);
+    const hv_sealed =
+        (hv_info.features & api.HypervisorFeature.CHARTER_SEALED) != 0;
+    if (m_info.is_sealed == 0 and c_info.is_sealed == 0 and !hv_sealed) {
+        return false;
+    }
+    const c_match = c_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha256_bytes, &c_info.charter_hash);
+    const m_match = m_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha256_bytes, &m_info.charter_hash);
+    if (m_info.is_sealed != 0 and !m_match) return false;
+    if ((c_info.is_sealed != 0 or hv_sealed) and !c_match and !m_match) {
+        return false;
+    }
+    return true;
+}
+
+fn availableRamMb(client: *api.DiosixClient) u64 {
+    if (client.dev_fd != null) {
+        if (client.getInfo(common.CID_SELF)) |self_info| {
+            const avail = self_info.max_ram_pages -| self_info.used_ram_pages;
+            return (avail * PAGE_BYTES) / (1024 * 1024);
+        } else |_| {}
+    }
+    if (common.readBinaryFile("/proc/meminfo", 8192)) |mi| {
+        defer common.unmapBinaryFile(mi);
+        var lines = std.mem.splitScalar(u8, mi, '\n');
+        while (lines.next()) |raw_l| {
+            if (!std.mem.startsWith(u8, raw_l, "MemAvailable:") and
+                !std.mem.startsWith(u8, raw_l, "MemFree:")) continue;
+            var tok = std.mem.tokenizeAny(u8, raw_l, " \t:");
+            _ = tok.next() orelse continue;
+            const kb_s = tok.next() orelse continue;
+            const kb = std.fmt.parseInt(u64, kb_s, 10) catch continue;
+            return kb / 1024;
+        }
+    } else |_| {}
+    return 512;
 }
 
 fn nameExistsInRegistry(vm_name: []const u8) bool {
@@ -110,28 +202,31 @@ fn nameExistsInRegistry(vm_name: []const u8) bool {
     return false;
 }
 
+fn resolveNodePubkeyHex() [api.MISSION_PUBKEY_LEN * 2]u8 {
+    if (common.readBinaryFile(sysconfig.NODE_PUBKEY_PATH, 256)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        const trimmed = common.trimWhitespace(raw);
+        if (trimmed.len == api.MISSION_PUBKEY_LEN * 2) {
+            var hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
+            @memcpy(&hex, trimmed);
+            return hex;
+        }
+    } else |_| {}
+    if (linux.geteuid() == 0) {
+        if (swarm_proto.ensureNodeIdentity()) |id| {
+            return id.pubkey_hex;
+        } else |_| {}
+    }
+    return @splat('0');
+}
+
 fn reconcileCharterUnitsOnRoot(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     report: *StepReport,
 ) void {
     const active = charter_ops.loadActiveCharterFile() orelse return;
-    const m_info = client.getMission(null) catch
-        std.mem.zeroes(api.MissionArgs);
-    const c_info = client.getCharter() catch std.mem.zeroes(api.CharterArgs);
-    const hv_info = client.getHypervisorInfo() catch
-        std.mem.zeroes(api.HypervisorInfo);
-    const hv_sealed =
-        (hv_info.features & api.HypervisorFeature.CHARTER_SEALED) != 0;
-    if (m_info.is_sealed == 0 and c_info.is_sealed == 0 and !hv_sealed) return;
-    const c_match = c_info.is_sealed != 0 and
-        std.mem.eql(u8, &active.sha256_bytes, &c_info.charter_hash);
-    const m_match = m_info.is_sealed != 0 and
-        std.mem.eql(u8, &active.sha256_bytes, &m_info.charter_hash);
-    if (m_info.is_sealed != 0 and !m_match) return;
-    if ((c_info.is_sealed != 0 or hv_sealed) and !c_match and !m_match) {
-        return;
-    }
+    if (!isCharterVerifiedForReconcile(client, &active)) return;
 
     const contract_audit = charter.contract.evaluatePrincipalContract(
         allocator,
@@ -146,21 +241,29 @@ fn reconcileCharterUnitsOnRoot(
     );
     if (!contract_audit.fulfilled) return;
 
-    const id = swarm_proto.ensureNodeIdentity() catch return;
+    const pubkey_hex = resolveNodePubkeyHex();
     const now = swarm_proto.nowUnixSec();
-    const self_info = client.getInfo(common.CID_SELF) catch return;
-    const avail_pages = self_info.max_ram_pages -| self_info.used_ram_pages;
-    var avail_mb = (avail_pages * PAGE_BYTES) / (1024 * 1024);
-
+    var avail_mb = availableRamMb(client);
     const dsx_bin = resolveDsxBin();
 
     for (active.units[0..active.unit_count]) |*u| {
         const want_host = swarm_proto.computeLocalUnitTarget(
             allocator,
-            &id.pubkey_hex,
+            &pubkey_hex,
             u.target_instances,
             now,
         );
+        if (u.skills().len > 0) {
+            autonomy.drift.reconcileSkillUnitDrift(
+                allocator,
+                client,
+                &active,
+                u,
+                want_host,
+                report,
+            );
+            continue;
+        }
         const live = countRunningUnitInstances(client, u.id());
         if (live >= want_host) continue;
 
@@ -175,11 +278,18 @@ fn reconcileCharterUnitsOnRoot(
             defer allocator.free(vm_name);
             if (nameExistsInRegistry(vm_name)) continue;
 
-            const art = if (u.artifact().len > 0)
+            const raw_art = if (u.artifact().len > 0)
                 u.artifact()
             else
                 sysconfig.DEFAULT_GUEST_IMAGE_PATH;
-            const art_z = allocator.printSentinel("{s}", .{art}, 0) catch break;
+            const art_z = if (std.mem.indexOfScalar(u8, raw_art, '/') == null)
+                allocator.printSentinel(
+                    "{s}/{s}",
+                    .{ sysconfig.DEFAULT_IMAGES_DIR, raw_art },
+                    0,
+                ) catch break
+            else
+                allocator.printSentinel("{s}", .{raw_art}, 0) catch break;
             defer allocator.free(art_z);
             const name_z = allocator.printSentinel("{s}", .{vm_name}, 0) catch
                 break;
@@ -201,18 +311,28 @@ fn reconcileCharterUnitsOnRoot(
             else
                 "local";
 
-            var argv: [22:null]?[*:0]const u8 = .{
+            var argv: [23:null]?[*:0]const u8 = @splat(null);
+            var argc: usize = 0;
+            if (autonomy.prompt_mod.resolveDoasPrefix()) |dp| {
+                argv[argc] = dp;
+                argc += 1;
+            }
+            const base = [_][*:0]const u8{
                 dsx_bin.ptr,      "run",              art_z.ptr,
                 "--name",         name_z.ptr,         "--vcpus",
                 vc_z.ptr,         "--ram",            ram_z.ptr,
                 "--packages",     pkg_z.ptr,          "--net",
                 net_z.ptr,        "--delegate-stake", "--tokens",
                 "100000",         "--budget-usd",     "1.00",
-                "--max-thinking", "low",              null,
-                null,
+                "--max-thinking", "low",
             };
+            for (base) |a| {
+                argv[argc] = a;
+                argc += 1;
+            }
             if (u.confidential_memory) {
-                argv[20] = "--confidential";
+                argv[argc] = "--confidential";
+                argc += 1;
             }
             if (spawnLoggedSubprocess(&argv) == 0) {
                 report.replicas_spawned += 1;
@@ -301,27 +421,11 @@ pub fn runAgentStep(
     return report;
 }
 
-pub fn runAgentDaemon(
+pub fn runAgentLoop(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     interval_sec: u32,
-    daemon: bool,
-) !void {
-    if (daemon) {
-        if (net_http.isPidFileRunning(sysconfig.AGENT_PID_PATH) != null) return;
-        const pid_s: isize = @bitCast(linux.fork());
-        if (pid_s < 0) return error.ForkFailed;
-        if (pid_s > 0) {
-            net_http.ensureParentDir(sysconfig.AGENT_PID_PATH);
-            var pb: [32]u8 = undefined;
-            const ps = std.fmt.bufPrint(&pb, "{d}\n", .{pid_s}) catch return;
-            common.writePrivateFile(sysconfig.AGENT_PID_PATH, ps) catch {};
-            return;
-        }
-        _ = linux.setsid();
-        vote.redirectDaemonStdio();
-    }
-
+) noreturn {
     const sec: isize = @intCast(@max(@as(u32, 1), interval_sec));
     while (true) {
         _ = runAgentStep(allocator, client);

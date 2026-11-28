@@ -35,6 +35,7 @@ pub const SwarmPeerRecord = struct {
     approved_stake_pages: u64 = 0,
     rejected_stake_pages: u64 = 0,
     last_seen_ts: i64 = 0,
+    local_seen_ts: i64 = 0,
     failover_epoch: u64 = 0,
     signature: []const u8 = "",
 };
@@ -332,8 +333,8 @@ pub fn upsertPeerRecord(
                 "\"principal_pubkey\":\"{s}\",\"charter_version\":{d}," ++
                 "\"charter_sha256\":\"{s}\",\"eligible_stake_pages\":{d}," ++
                 "\"approved_stake_pages\":{d},\"rejected_stake_pages\":{d}," ++
-                "\"last_seen_ts\":{d},\"failover_epoch\":{d}," ++
-                "\"signature\":\"{s}\"}}",
+                "\"last_seen_ts\":{d},\"local_seen_ts\":{d}," ++
+                "\"failover_epoch\":{d},\"signature\":\"{s}\"}}",
             .{
                 r.node_pubkey,
                 ep_e,
@@ -344,6 +345,7 @@ pub fn upsertPeerRecord(
                 r.approved_stake_pages,
                 r.rejected_stake_pages,
                 r.last_seen_ts,
+                r.local_seen_ts,
                 r.failover_epoch,
                 r.signature,
             },
@@ -354,6 +356,12 @@ pub fn upsertPeerRecord(
     try out.append(allocator, ']');
     net_http.ensureParentDir(sysconfig.SWARM_PEERS_PATH);
     try common.writeFile(sysconfig.SWARM_PEERS_PATH, out.items);
+}
+
+fn isPeerStale(p: SwarmPeerRecord, now_ts: i64) bool {
+    const seen = if (p.local_seen_ts != 0) p.local_seen_ts else p.last_seen_ts;
+    if (seen < 0) return true;
+    return now_ts > seen and (now_ts - seen) > PEER_STALE_WINDOW_SEC;
 }
 
 /// Deterministically compute this host's shard count of `total_target` across
@@ -371,12 +379,7 @@ pub fn computeLocalUnitTarget(
     var hosts: usize = 1;
     for (parsed.value) |p| {
         if (std.mem.eql(u8, p.node_pubkey, self_pubkey_hex)) continue;
-        if (p.last_seen_ts < 0) continue;
-        if (now_ts > p.last_seen_ts and
-            (now_ts - p.last_seen_ts) > PEER_STALE_WINDOW_SEC)
-        {
-            continue;
-        }
+        if (isPeerStale(p, now_ts)) continue;
         hosts += 1;
         if (std.mem.order(u8, p.node_pubkey, self_pubkey_hex) == .lt) {
             rank += 1;
@@ -417,12 +420,7 @@ pub fn aggregateFleetTally(
         if (expected_pk_hex) |exp_pk| {
             if (!std.ascii.eqlIgnoreCase(p.principal_pubkey, exp_pk)) continue;
         }
-        if (p.last_seen_ts < 0) continue;
-        if (now > p.last_seen_ts and
-            (now - p.last_seen_ts) > PEER_STALE_WINDOW_SEC)
-        {
-            continue;
-        }
+        if (isPeerStale(p, now)) continue;
         const clamped = fencing.clampPeerStake(
             p.eligible_stake_pages,
             p.approved_stake_pages,
@@ -453,6 +451,7 @@ test "swarm/protocol: signs peer record and shards workload deterministically" {
         .eligible_stake_pages = 64,
         .approved_stake_pages = 64,
         .last_seen_ts = 1000,
+        .local_seen_ts = 2500,
     };
     const pre = try buildPeerSignPreimage(t.allocator, &rec);
     defer t.allocator.free(pre);
@@ -461,6 +460,8 @@ test "swarm/protocol: signs peer record and shards workload deterministically" {
     _ = common.bytesToHex(&sig.toBytes(), &sig_hex);
     rec.signature = &sig_hex;
     try t.expect(verifyPeerSignature(t.allocator, &rec));
+    try t.expect(!isPeerStale(rec, 2510));
+    try t.expect(isPeerStale(rec, 2700));
     rec.endpoint = "10.0.2.99:8486";
     try t.expect(!verifyPeerSignature(t.allocator, &rec));
 

@@ -243,6 +243,24 @@ pub fn buildChatContextWithObsAlloc(
     extra_loaded: []const u8,
     obs_xml: []const u8,
 ) ![]u8 {
+    return buildChatContextForTurnAlloc(
+        allocator,
+        client,
+        question,
+        extra_loaded,
+        obs_xml,
+        obs_xml.len > 0,
+    );
+}
+
+pub fn buildChatContextForTurnAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    question: []const u8,
+    extra_loaded: []const u8,
+    obs_in_sys: []const u8,
+    has_prior_obs: bool,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
@@ -267,7 +285,7 @@ pub fn buildChatContextWithObsAlloc(
                 "repeating READ_SKILL.\n",
         );
     }
-    if (obs_xml.len == 0) {
+    if (!has_prior_obs) {
         try out.appendSlice(
             allocator,
             "For read-only checks reply ONLY with `TOOL_CALL: {...}` " ++
@@ -403,7 +421,7 @@ pub fn buildChatContextWithObsAlloc(
         &out,
         sysconfig.AGENT_CHAT_SUMMARY_PATH,
     );
-    if (obs_xml.len > 0) try out.appendSlice(allocator, obs_xml);
+    if (obs_in_sys.len > 0) try out.appendSlice(allocator, obs_in_sys);
     return out.toOwnedSlice(allocator);
 }
 

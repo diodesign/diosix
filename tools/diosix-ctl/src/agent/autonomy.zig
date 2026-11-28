@@ -10,6 +10,7 @@ const cfg_mod = @import("config.zig");
 const capture = @import("autonomy/capture.zig");
 const common = @import("../common.zig");
 const gateway = @import("gateway.zig");
+const llm = @import("llm.zig");
 const net_http = @import("../net/http.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
@@ -17,11 +18,12 @@ const vote = @import("loop/vote.zig");
 const skills = @import("skills.zig");
 pub const actions = @import("autonomy/actions.zig");
 pub const alert = @import("autonomy/alert.zig");
+pub const drift = @import("autonomy/drift.zig");
 pub const exec = @import("autonomy/exec.zig");
 pub const prompt_mod = @import("autonomy/prompt.zig");
 pub const telemetry = @import("autonomy/telemetry.zig");
 
-const MAX_PLAN_TURNS: usize = 5;
+const MAX_PLAN_TURNS: usize = 6;
 
 pub const hasCompletedSeq = telemetry.hasCompletedSeq;
 pub const recordCompletedSeq = telemetry.recordCompletedSeq;
@@ -50,47 +52,6 @@ fn computeArtifactSha256Alloc(
     var hex: [64]u8 = undefined;
     _ = common.bytesToHex(&digest, &hex);
     return allocator.dupe(u8, &hex) catch null;
-}
-
-fn postTaskReceipt(
-    allocator: std.mem.Allocator,
-    board_ip: u32,
-    receipt_kind: []const u8,
-    task_seq: u64,
-    ok_cnt: usize,
-    fail_cnt: usize,
-    summary: []const u8,
-    artifact_sha256: ?[]const u8,
-) void {
-    const status_s: []const u8 = if (fail_cnt == 0) "completed" else "failed";
-    const s_esc = common.escapeJsonAlloc(allocator, summary) catch return;
-    defer allocator.free(s_esc);
-    const sha_s = artifact_sha256 orelse "";
-    const body = allocator.print(
-        "{{\"kind\":\"{s}\",\"task_seq\":{d},\"input_seq\":{d}," ++
-            "\"status\":\"{s}\",\"actions_ok\":{d}," ++
-            "\"artifact_sha256\":\"{s}\",\"summary\":\"{s}\"}}",
-        .{ receipt_kind, task_seq, task_seq, status_s, ok_cnt, sha_s, s_esc },
-    ) catch return;
-    defer allocator.free(body);
-    const b_esc = common.escapeJsonAlloc(allocator, body) catch return;
-    defer allocator.free(b_esc);
-    const req = allocator.print(
-        "{{\"topic\":\"task_status\",\"target_cid\":0,\"body\":\"{s}\"}}",
-        .{b_esc},
-    ) catch return;
-    defer allocator.free(req);
-    const resp = net_http.httpClientRequest(
-        allocator,
-        board_ip,
-        sysconfig.DEFAULT_BOARD_PORT,
-        "POST",
-        "/v1/messages",
-        "application/json",
-        req,
-        64 * 1024,
-    ) catch return;
-    resp.deinit(allocator);
 }
 
 fn appendLoadedSkillToScratchpad(
@@ -139,7 +100,31 @@ fn appendLoadedSkillToScratchpad(
     return false;
 }
 
-fn executePlanPrompt(
+fn appendTurnPair(
+    allocator: std.mem.Allocator,
+    owned_msgs: *std.ArrayList([]u8),
+    step_msgs: *std.ArrayList(llm.ChatTurnMsg),
+    user_p: []const u8,
+    asst_a: []const u8,
+) bool {
+    const u_s = allocator.dupe(u8, user_p) catch return false;
+    owned_msgs.append(allocator, u_s) catch {
+        allocator.free(u_s);
+        return false;
+    };
+    const a_s = allocator.dupe(u8, asst_a) catch return false;
+    owned_msgs.append(allocator, a_s) catch {
+        allocator.free(a_s);
+        return false;
+    };
+    step_msgs.append(allocator, .{ .role = "user", .content = u_s }) catch
+        return false;
+    step_msgs.append(allocator, .{ .role = "assistant", .content = a_s }) catch
+        return false;
+    return true;
+}
+
+pub fn executePlanPrompt(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     board_ip: u32,
@@ -161,12 +146,21 @@ fn executePlanPrompt(
 
     var scratchpad = std.ArrayList(u8).empty;
     defer scratchpad.deinit(allocator);
+    var step_msgs = std.ArrayList(llm.ChatTurnMsg).empty;
+    defer step_msgs.deinit(allocator);
+    var owned_msgs = std.ArrayList([]u8).empty;
+    defer {
+        for (owned_msgs.items) |m| allocator.free(m);
+        owned_msgs.deinit(allocator);
+    }
 
     var ok_cnt: usize = 0;
     var fail_cnt: usize = 0;
     var last_artifact: ?[]const u8 = null;
     var last_summary: []u8 = allocator.dupe(u8, "") catch return false;
     defer allocator.free(last_summary);
+    var cur_prompt: []u8 = allocator.dupe(u8, prompt) catch return false;
+    defer allocator.free(cur_prompt);
 
     var cfg = cfg_mod.loadAgentConfig(allocator, net_http.isHasParent(client));
     defer cfg.deinit();
@@ -175,33 +169,63 @@ fn executePlanPrompt(
 
     var turn: usize = 0;
     while (turn < MAX_PLAN_TURNS) : (turn += 1) {
-        const obs_xml = obs.formatContextAlloc() catch return false;
-        defer allocator.free(obs_xml);
         const sys_p = prompt_mod.buildSystemPromptWithObsAlloc(
             allocator,
             client,
             scratchpad.items,
-            obs_xml,
+            "",
         ) catch return false;
         defer allocator.free(sys_p);
 
-        const gw_res = gateway.queryLocalGatewayOrDirect(
+        const gw_res = gateway.queryLocalGatewayWithHistory(
             allocator,
             client,
             sys_p,
-            prompt,
+            step_msgs.items,
+            cur_prompt,
             req_thinking,
             cfg.max_tokens,
             "json",
-        ) catch return false;
+        ) catch |e| {
+            telemetry.logStepErr("gw", e);
+            const transient = e == error.UpstreamLlmFailed or
+                e == error.InvalidLlmResponse or
+                e == error.ReadFailed;
+            if (transient and turn + 1 < MAX_PLAN_TURNS) {
+                const ts: linux.timespec = .{ .sec = 1, .nsec = 0 };
+                _ = linux.nanosleep(&ts, null);
+                continue;
+            }
+            return false;
+        };
         defer gw_res.deinit(allocator);
 
-        const plan = std.json.parseFromSlice(
-            TaskPlanJson,
+        var plan = actions.parseTaskPlanAlloc(
             allocator,
-            extractJsonObject(gw_res.answer),
-            .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-        ) catch return false;
+            gw_res.answer,
+        ) catch |e| {
+            telemetry.logPlanSnippet("plan_json", e, gw_res.answer);
+            if (turn + 1 < MAX_PLAN_TURNS and
+                appendTurnPair(
+                    allocator,
+                    &owned_msgs,
+                    &step_msgs,
+                    cur_prompt,
+                    gw_res.answer,
+                ))
+            {
+                const retry_p = allocator.print(
+                    "Invalid TaskPlanJson ({s}). Return ONE valid JSON " ++
+                        "object matching TaskPlanJson schema with string " ++
+                        "fields and escaped quotes.",
+                    .{@errorName(e)},
+                ) catch return false;
+                allocator.free(cur_prompt);
+                cur_prompt = retry_p;
+                continue;
+            }
+            return false;
+        };
         defer plan.deinit();
 
         allocator.free(last_summary);
@@ -286,12 +310,30 @@ fn executePlanPrompt(
         const need_cont = loaded_skill_this_turn or
             (executed_action and !plan.value.done) or
             (failed_this_turn and !std.mem.eql(u8, gw_res.provider, "policy"));
-        if (!need_cont) break;
+        if (!need_cont or turn + 1 == MAX_PLAN_TURNS) break;
+
+        if (!appendTurnPair(
+            allocator,
+            &owned_msgs,
+            &step_msgs,
+            cur_prompt,
+            gw_res.answer,
+        )) return false;
+
+        const obs_xml = obs.formatContextAlloc() catch return false;
+        defer allocator.free(obs_xml);
+        const next_p = allocator.print(
+            "{s}\nContinue execution using <observations> and " ++
+                "<loaded_skills>; set \"done\":true once verified.",
+            .{obs_xml},
+        ) catch return false;
+        allocator.free(cur_prompt);
+        cur_prompt = next_p;
     }
     defer if (last_artifact) |la| allocator.free(la);
     const art_sha = computeArtifactSha256Alloc(allocator, last_artifact);
     defer if (art_sha) |s| allocator.free(s);
-    postTaskReceipt(
+    telemetry.postTaskReceipt(
         allocator,
         board_ip,
         receipt_kind,
@@ -351,8 +393,8 @@ pub fn isExecutableBoardTask(
     target_cid: usize,
 ) bool {
     if (author_cid >= common.CID_FIRST_CHILD) return false;
-    if (!has_parent and target_cid >= common.CID_FIRST_CHILD) return false;
-    return true;
+    if (has_parent) return target_cid >= common.CID_FIRST_CHILD;
+    return target_cid < common.CID_FIRST_CHILD;
 }
 
 pub fn processBoardTasks(
@@ -423,6 +465,7 @@ pub fn processBoardTasks(
 test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     _ = actions;
     _ = alert;
+    _ = drift;
     _ = exec;
     _ = telemetry;
     std.testing.refAllDecls(@This());
@@ -446,6 +489,7 @@ test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     try t.expect(!hasCompletedSeq(1, seq_p));
     try t.expect(!isExecutableBoardTask(false, 2, 0));
     try t.expect(!isExecutableBoardTask(true, 2, 0));
+    try t.expect(!isExecutableBoardTask(true, 0, 0));
     try t.expect(!isExecutableBoardTask(false, 0, 2));
     try t.expect(isExecutableBoardTask(false, 0, 0));
     try t.expect(isExecutableBoardTask(true, 0, 2));

@@ -152,7 +152,7 @@ fn handlePostJoin(
     }
 
     var saved = peer;
-    saved.last_seen_ts = protocol.nowUnixSec();
+    saved.local_seen_ts = protocol.nowUnixSec();
     protocol.upsertPeerRecord(allocator, saved) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "save_fail");
 
@@ -423,7 +423,7 @@ pub fn joinPeerEndpoint(
     if (!epoch_ok) return error.StaleFailoverEpoch;
 
     var saved = p_rec;
-    saved.last_seen_ts = protocol.nowUnixSec();
+    saved.local_seen_ts = protocol.nowUnixSec();
     try protocol.upsertPeerRecord(allocator, saved);
 
     // Adopt remote host's sealed Charter v1 cleanly if local M-mode unsealed.

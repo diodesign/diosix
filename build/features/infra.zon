@@ -138,6 +138,7 @@
             "tools/libdiosix/src/tests.zig",
             "tools/guest-shim/src/tests/loader.zig",
             "scripts/lib/llm_mock.py",
+            "scripts/test_cto_demos.py",
             "scripts/test_live_llm_app.py",
             "scripts/test_manifest_integration.py",
             "scripts/test_personal_passthrough.py",

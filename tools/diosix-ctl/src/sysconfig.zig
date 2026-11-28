@@ -55,6 +55,12 @@ pub const BOARD_LOCK_PATH = "/run/diosix/board.lock";
 pub const SWARM_LOCK_PATH = "/run/diosix/swarm.lock";
 pub const KNOWN_HOSTS_LOCK_PATH = "/root/.ssh/known_hosts.lock";
 pub const AGENT_STATE_LOCK_PATH = "/run/diosix/agent/state/state.lock";
+pub const STAGED_HOST_RC_PATH = "/run/diosix/host.diosixrc";
+pub const AGENT_MODE_PATH = "/run/diosix/agent/mode";
+pub const AGENT_DRIFT_STATE_PATH =
+    "/run/diosix/agent/state/drift-cooldown.txt";
+pub const DOAS_AGENT_CONF_PATH = "/etc/doas.d/agent.conf";
+pub const DOAS_BIN_PATH = "/usr/bin/doas";
 
 // System configuration paths (/etc/diosix & /etc).
 pub const AUTH_ENROLLED_PATH = "/etc/diosix/auth.enrolled";

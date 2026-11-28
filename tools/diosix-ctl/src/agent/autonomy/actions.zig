@@ -4,9 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const linux = std.os.linux;
 const api = @import("../../api.zig");
-const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const exec = @import("exec.zig");
 const fence = @import("../fence.zig");
@@ -16,6 +14,7 @@ const prompt_mod = @import("prompt.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const capture = @import("capture.zig");
+pub const vm_ops = @import("actions/vm_ops.zig");
 
 pub const ActionKind = enum {
     write_file,
@@ -23,6 +22,7 @@ pub const ActionKind = enum {
     install_pkg,
     spawn_vm,
     stop_vm,
+    hold_vm,
     run_cmd,
     sync_http,
     report_board,
@@ -44,6 +44,10 @@ pub const TaskActionJson = struct {
     name: []const u8 = "",
     image: []const u8 = "",
     ram: []const u8 = "192M",
+    ram_quota: []const u8 = "",
+    packages: []const u8 = "",
+    vcpus: u16 = 0,
+    mode: []const u8 = "",
     target: []const u8 = "",
     cmd: []const u8 = "",
     argv: []const []const u8 = &.{},
@@ -70,6 +74,111 @@ pub const TaskPlanJson = struct {
     done: bool = true,
 };
 
+pub const ParsedTaskPlan = struct {
+    arena: std.heap.ArenaAllocator,
+    value: TaskPlanJson,
+
+    pub fn deinit(self: *ParsedTaskPlan) void {
+        self.arena.deinit();
+    }
+};
+
+fn normalizeObjForStruct(
+    comptime T: type,
+    arena: std.mem.Allocator,
+    obj: *std.json.ObjectMap,
+) void {
+    const st = @typeInfo(T).@"struct";
+    inline for (st.field_names, st.field_types) |fname, ftype| {
+        if (obj.getPtr(fname)) |vp| {
+            if (vp.* == .null) {
+                _ = obj.swapRemove(fname);
+            } else if (ftype == []const u8) {
+                if (vp.* == .integer) {
+                    if (std.fmt.allocPrint(arena, "{d}", .{vp.integer})) |s| {
+                        vp.* = .{ .string = s };
+                    } else |_| {}
+                } else if (vp.* == .float) {
+                    if (std.fmt.allocPrint(arena, "{d}", .{vp.float})) |s| {
+                        vp.* = .{ .string = s };
+                    } else |_| {}
+                } else if (vp.* == .bool) {
+                    vp.* = .{ .string = if (vp.bool) "true" else "false" };
+                }
+            } else if (ftype == u16 or ftype == usize) {
+                if (vp.* == .string) {
+                    if (std.fmt.parseInt(i64, vp.string, 10)) |n| {
+                        vp.* = .{ .integer = n };
+                    } else |_| {}
+                }
+            } else if (ftype == bool) {
+                if (vp.* == .string) {
+                    if (std.mem.eql(u8, vp.string, "true")) {
+                        vp.* = .{ .bool = true };
+                    } else if (std.mem.eql(u8, vp.string, "false")) {
+                        vp.* = .{ .bool = false };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tryParseOnePlanSlice(
+    backing: std.mem.Allocator,
+    json_slice: []const u8,
+) !ParsedTaskPlan {
+    var arena_state = std.heap.ArenaAllocator.init(backing);
+    errdefer arena_state.deinit();
+    const aa = arena_state.allocator();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        aa,
+        json_slice,
+        .{},
+    );
+    if (root != .object) return error.UnexpectedToken;
+    normalizeObjForStruct(TaskPlanJson, aa, &root.object);
+    if (root.object.getPtr("actions")) |ap| {
+        if (ap.* == .array) {
+            for (ap.array.items) |*item| {
+                if (item.* == .object) {
+                    normalizeObjForStruct(TaskActionJson, aa, &item.object);
+                }
+            }
+        }
+    }
+    const val = try std.json.parseFromValueLeaky(
+        TaskPlanJson,
+        aa,
+        root,
+        .{ .ignore_unknown_fields = true },
+    );
+    return .{ .arena = arena_state, .value = val };
+}
+
+/// Scans `raw` for the first valid `TaskPlanJson` object, coercing numeric,
+/// boolean, and null field variants emitted by LLMs.
+pub fn parseTaskPlanAlloc(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+) !ParsedTaskPlan {
+    var pos: usize = 0;
+    var last_err: anyerror = error.UnexpectedToken;
+    while (std.mem.indexOfScalarPos(u8, raw, pos, '{')) |open_idx| {
+        const cand = common.extractJsonObject(raw[open_idx..]);
+        if (cand.len > 0 and cand[0] == '{') {
+            if (tryParseOnePlanSlice(allocator, cand)) |ok_plan| {
+                return ok_plan;
+            } else |err| {
+                last_err = err;
+            }
+        }
+        pos = open_idx + 1;
+    }
+    return last_err;
+}
+
 pub fn isSafeAgentWritePath(path: []const u8) bool {
     if (path.len == 0 or path.len >= common.MAX_PATH_LEN) return false;
     if (std.mem.indexOf(u8, path, "..") != null) return false;
@@ -88,68 +197,13 @@ pub fn isSafeAgentWritePath(path: []const u8) bool {
 pub const isSafeChildName = prompt_mod.isSafeChildName;
 pub const isSafeBudgetToken = prompt_mod.isSafeBudgetToken;
 const resolveDoasPrefix = prompt_mod.resolveDoasPrefix;
-
 const resolveDsxBin = sysconfig.resolveDsxBin;
 
-fn ensureLocalDefaultImage(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    req_img: []const u8,
-) ?[]u8 {
-    if (!std.mem.eql(u8, req_img, sysconfig.DEFAULT_GUEST_IMAGE_PATH)) {
-        return null;
-    }
-    if (common.fileExistsPath(sysconfig.DEFAULT_GUEST_IMAGE_PATH)) return null;
-    const dst: []const u8 = if (linux.geteuid() == 0)
-        sysconfig.DEFAULT_GUEST_IMAGE_PATH
-    else
-        sysconfig.AGENT_WORK_DIR ++ "/diosix-node.elf";
-    var dst_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const dst_z = common.toPathZ(dst, &dst_buf) orelse return null;
-    if (common.fileExistsPath(dst_z.ptr)) {
-        return allocator.dupe(u8, dst) catch null;
-    }
-    if (!net_http.isHasParent(client)) return null;
-    net_http.ensureParentDir(dst);
-
-    const part_z = allocator.printSentinel("{s}.part", .{dst}, 0) catch
-        return null;
-    defer allocator.free(part_z);
-    const parent_ip = net_http.resolveParentIpv4(client);
-    var ip_buf: [16]u8 = undefined;
-    const ip_str = net_http.formatIpv4(parent_ip, &ip_buf);
-    const url_z = allocator.printSentinel(
-        "http://{s}:{d}/v1/images/diosix-node.elf",
-        .{ ip_str, sysconfig.DEFAULT_PKG_PORT },
-        0,
-    ) catch return null;
-    defer allocator.free(url_z);
-    const wget_bin = sysconfig.resolveBin(
-        sysconfig.WGET_LOCAL_BIN,
-        sysconfig.WGET_BIN,
-    );
-    const wget_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr, "-q", "-T", "15", "-O", part_z.ptr, url_z.ptr, null,
-    };
-    var wres = capture.spawnCapturedSubprocess(allocator, wget_argv, true);
-    defer wres.deinit(allocator);
-    if (!wres.ok) {
-        _ = linux.unlink(part_z.ptr);
-        return null;
-    }
-    const rn: isize = @bitCast(linux.rename(part_z.ptr, dst_z.ptr));
-    if (rn < 0) {
-        _ = linux.unlink(part_z.ptr);
-        return null;
-    }
-    return allocator.dupe(u8, dst) catch null;
-}
-
-fn failRes(a: std.mem.Allocator, msg: []const u8) capture.ActionResult {
+pub fn failRes(a: std.mem.Allocator, msg: []const u8) capture.ActionResult {
     return capture.makeResult(a, false, 1, "", msg);
 }
 
-fn okBoolRes(a: std.mem.Allocator, ok: bool) capture.ActionResult {
+pub fn okBoolRes(a: std.mem.Allocator, ok: bool) capture.ActionResult {
     return capture.makeResult(
         a,
         ok,
@@ -193,127 +247,6 @@ fn runInstallPkg(
     return capture.spawnCapturedSubprocess(allocator, argv, true);
 }
 
-fn runSpawnVm(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    a: TaskActionJson,
-) capture.ActionResult {
-    if (!isSafeChildName(a.name)) return failRes(allocator, "invalid vm name");
-    const req_img = if (a.image.len > 0)
-        a.image
-    else
-        sysconfig.DEFAULT_GUEST_IMAGE_PATH;
-    if (req_img[0] == '-' or std.mem.indexOf(u8, req_img, "..") != null) {
-        return failRes(allocator, "invalid image");
-    }
-    for (req_img) |c| {
-        if (c <= 0x20 or c >= 0x7f) return failRes(allocator, "bad img char");
-    }
-    const cached_img = ensureLocalDefaultImage(allocator, client, req_img);
-    defer if (cached_img) |ci| allocator.free(ci);
-    const img = cached_img orelse req_img;
-    const ram = if (a.ram.len > 0 and isSafeChildName(a.ram)) a.ram else "192M";
-
-    const dsx_bin = resolveDsxBin();
-    const img_z = allocator.printSentinel("{s}", .{img}, 0) catch
-        return failRes(allocator, "oom");
-    defer allocator.free(img_z);
-    const name_z = allocator.printSentinel("{s}", .{a.name}, 0) catch
-        return failRes(allocator, "oom");
-    defer allocator.free(name_z);
-    const ram_z = allocator.printSentinel("{s}", .{ram}, 0) catch
-        return failRes(allocator, "oom");
-    defer allocator.free(ram_z);
-    const tok_z: ?[:0]u8 = if (isSafeBudgetToken(a.tokens))
-        allocator.printSentinel("{s}", .{a.tokens}, 0) catch null
-    else
-        null;
-    defer if (tok_z) |v| allocator.free(v);
-    const usd_z: ?[:0]u8 = if (isSafeBudgetToken(a.budget_usd))
-        allocator.printSentinel("{s}", .{a.budget_usd}, 0) catch null
-    else
-        null;
-    defer if (usd_z) |v| allocator.free(v);
-    const tier_z: ?[:0]u8 = if (cfg_mod.parseThinkingLevel(a.max_thinking)) |l|
-        allocator.printSentinel("{s}", .{@tagName(l)}, 0) catch null
-    else
-        null;
-    defer if (tier_z) |v| allocator.free(v);
-
-    var argv: [24:null]?[*:0]const u8 = @splat(null);
-    var argc: usize = 0;
-    if (resolveDoasPrefix()) |dp| {
-        argv[argc] = dp;
-        argc += 1;
-    }
-    argv[argc] = dsx_bin.ptr;
-    argv[argc + 1] = "run";
-    argv[argc + 2] = img_z.ptr;
-    argv[argc + 3] = "--name";
-    argv[argc + 4] = name_z.ptr;
-    argv[argc + 5] = "--ram";
-    argv[argc + 6] = ram_z.ptr;
-    argc += 7;
-    if (a.leaf) {
-        argv[argc] = "--leaf";
-        argv[argc + 1] = "--pcpu";
-        argv[argc + 2] = "10";
-        argc += 3;
-    }
-    // Dynamic LLM-planned child spawns start zero-stake under PRV.
-    argv[argc] = "--no-stake";
-    argc += 1;
-    if (tok_z) |v| {
-        argv[argc] = "--tokens";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    if (usd_z) |v| {
-        argv[argc] = "--budget-usd";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    if (tier_z) |v| {
-        argv[argc] = "--max-thinking";
-        argv[argc + 1] = v.ptr;
-        argc += 2;
-    }
-    return capture.spawnCapturedSubprocess(allocator, &argv, true);
-}
-
-fn runStopVm(
-    allocator: std.mem.Allocator,
-    a: TaskActionJson,
-) capture.ActionResult {
-    const tgt = if (a.target.len > 0) a.target else a.name;
-    if (!isSafeChildName(tgt)) return failRes(allocator, "invalid target");
-    const reg_raw = common.readBinaryFile(
-        sysconfig.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return okBoolRes(allocator, true),
-        else => return failRes(allocator, "registry read failed"),
-    };
-    defer common.unmapBinaryFile(reg_raw);
-    const allowed = exec.isStopTargetPermitted(reg_raw, tgt) orelse
-        return okBoolRes(allocator, true);
-    if (!allowed) return failRes(allocator, "stop target denied");
-    const dsx_bin = resolveDsxBin();
-    const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
-        return failRes(allocator, "oom");
-    defer allocator.free(tgt_z);
-    if (resolveDoasPrefix()) |dp| {
-        const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-            dp, dsx_bin.ptr, "stop", tgt_z.ptr, null,
-        };
-        return capture.spawnCapturedSubprocess(allocator, argv, true);
-    }
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        dsx_bin.ptr, "stop", tgt_z.ptr, null,
-    };
-    return capture.spawnCapturedSubprocess(allocator, argv, true);
-}
-
 pub const isSafeChildSshCmd = exec.isSafeChildSshCmd;
 pub const isSshTargetPermitted = exec.isSshTargetPermitted;
 
@@ -334,6 +267,7 @@ fn runSshChild(
     }
 
     const has_p = net_http.isHasParent(client);
+    const cfg_mod = @import("../config.zig");
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
 
@@ -405,8 +339,9 @@ pub fn executeActionDetailed(
         .write_file => runWriteFile(allocator, a),
         .read_file => capture.readConfinedFileResult(allocator, a.path),
         .install_pkg => runInstallPkg(allocator, a),
-        .spawn_vm => runSpawnVm(allocator, client, a),
-        .stop_vm => runStopVm(allocator, a),
+        .spawn_vm => vm_ops.runSpawnVm(allocator, client, a),
+        .stop_vm => vm_ops.runStopVm(allocator, a),
+        .hold_vm => vm_ops.runHoldVm(allocator, a),
         .run_cmd => exec.runExecvCmdCaptured(allocator, client, a.argv),
         .sync_http => okBoolRes(allocator, exec.runSyncHttp(
             allocator,
@@ -441,16 +376,6 @@ pub fn executeActionDetailed(
             a.max_thinking,
         ),
     };
-}
-
-pub fn executeAction(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    a: TaskActionJson,
-) bool {
-    var r = executeActionDetailed(allocator, client, a);
-    defer r.deinit(allocator);
-    return r.ok;
 }
 
 test "agent/autonomy/actions: validates paths, child names, and budgets" {
@@ -490,4 +415,17 @@ test "agent/autonomy/actions: validates paths, child names, and budgets" {
     try t.expect(isSshTargetPermitted(sample_reg, "kv-1"));
     try t.expect(!isSshTargetPermitted(sample_reg, "vault"));
     try t.expect(!isSshTargetPermitted(sample_reg, "missing"));
+
+    const mixed =
+        \\note {bad} ```json
+        \\{"summary":null,"done":"false","actions":[
+        \\  {"action":"spawn_vm","name":"kv-2","tokens":0,"port":"8088"}
+        \\]}```
+    ;
+    var pp = try parseTaskPlanAlloc(t.allocator, mixed);
+    defer pp.deinit();
+    try t.expect(!pp.value.done);
+    try t.expectEqualStrings("kv-2", pp.value.actions[0].name);
+    try t.expectEqualStrings("0", pp.value.actions[0].tokens);
+    try t.expectEqual(@as(u16, 8088), pp.value.actions[0].port);
 }

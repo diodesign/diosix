@@ -175,6 +175,7 @@ pub fn cmdCharterDeploy(
         };
         const sealed_m = client.sealMission(&m_args) catch |err| {
             printApiError("Seal signed Mission Charter in M-mode", err);
+            if (!@import("builtin").is_test) std.process.exit(1);
             return;
         };
         ops.saveActiveCharterFile(content);

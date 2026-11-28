@@ -9,12 +9,12 @@ allowed-tools: >-
 ---
 # Workload Provisioning & Action Execution
 
-Autonomous `dsx agent step` runs up to **5 Observe-Act-Verify turns** per
+Autonomous `dsx agent step` runs up to **6 Observe-Act-Verify turns** per
 board task or alert before posting a `task_receipt` (`repair_receipt` for
 alerts). Read `references/action-schemas.md` whenever you need exact field names
 or rejection rules for any JSON action.
 
-## 5-Turn Observe-Act-Verify Loop
+## 6-Turn Observe-Act-Verify Loop
 
 - **Turn 1 (Observe):** If you are unsure of fields or state, emit
   `read_skill`, `read_skill_ref`, `read_file`, or read-only `run_cmd` actions
@@ -23,11 +23,11 @@ or rejection rules for any JSON action.
   turns, logs > 2 KiB offloaded to `/var/lib/diosix/agent/obs/`) into the
   next turn.
 - **Action & Verify Turns (Act/Verify):** Emit up to 8 grounded actions
-  (`spawn_vm`, `install_pkg`, `read_file`, `write_file`, `run_cmd`,
+  (`spawn_vm`, `hold_vm`, `install_pkg`, `read_file`, `write_file`, `run_cmd`,
   `ssh_child`, `sync_http`, `stop_vm`, `grant_quota`, `delegate_task`,
   `report_board`). Leave `"done": false` when you need another turn to inspect
   action output, or omit / set `"done": true` once verified; failed live-LLM
-  actions automatically continue up to 5 turns for recovery.
+  actions automatically continue up to 6 turns for recovery.
 - **Interactive Chat (`dsx agent chat`):** Emit `TOOL_CALL: {...}` lines for
   read-only `dsx_inspect` / `read_file` checks (automatic) or mutating actions
   (operator confirms `[y/N]` unless `--yes` is passed).
@@ -69,7 +69,7 @@ or rejection rules for any JSON action.
 
 ## Load Complete Reference Examples
 
-Emit on Turn 1 to inspect all 14 action schemas in detail:
+Emit on Turn 1 to inspect all 15 action schemas in detail:
 
 ```json
 {

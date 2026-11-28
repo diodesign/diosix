@@ -12,6 +12,77 @@ const sysconfig = @import("../sysconfig.zig");
 const MAX_KNOWN_HOSTS_BYTES: usize = 64 * 1024;
 const PROC_ROUTE_READ_MAX: usize = 64 * 1024;
 
+pub const SshDenyReason = enum {
+    none,
+    confidential,
+    net_isolated,
+};
+
+pub fn checkRegistrySshDeny(
+    reg_content: []const u8,
+    target_str: []const u8,
+    resolved_cid: usize,
+) SshDenyReason {
+    var iter = common.GuestRegistryIter.init(reg_content);
+    while (iter.next()) |e| {
+        if (!common.matchTarget(target_str, resolved_cid, e.cid, e.name)) {
+            continue;
+        }
+        if (e.confidential) return .confidential;
+        if (std.mem.eql(u8, e.net_mode, "none")) return .net_isolated;
+        return .none;
+    }
+    return .none;
+}
+
+/// Checks local registry & M-mode containment before launching child SSH.
+pub fn enforceChildSshAccess(
+    client: *api.DiosixClient,
+    resolved_cid: usize,
+    resolved_name: []const u8,
+    target_str: []const u8,
+) bool {
+    if (common.readBinaryFile(
+        common.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    )) |reg_raw| {
+        defer common.unmapBinaryFile(reg_raw);
+        switch (checkRegistrySshDeny(reg_raw, target_str, resolved_cid)) {
+            .confidential => {
+                common.printFmt(
+                    "Error: Management SSH to confidential guest '{s}' " ++
+                        "is prohibited.\n",
+                    .{resolved_name},
+                );
+                return false;
+            },
+            .net_isolated => {
+                common.printFmt(
+                    "Error: Guest '{s}' is network-isolated (--net none); " ++
+                        "SSH unavailable.\n",
+                    .{resolved_name},
+                );
+                return false;
+            },
+            .none => {},
+        }
+    } else |_| {}
+
+    if (resolved_cid >= common.CID_FIRST_CHILD) {
+        if (client.queryContainment(resolved_cid)) |cinfo| {
+            if (cinfo.effectiveMode() == .jail) {
+                common.printFmt(
+                    "Error: Guest '{s}' (CID {d}) is in M-mode jail " ++
+                        "containment.\n",
+                    .{ resolved_name, resolved_cid },
+                );
+                return false;
+            }
+        } else |_| {}
+    }
+    return true;
+}
+
 /// POSIX single-quote escapes `arg` (`'` -> `'\''`) so multi-argument SSH
 /// invocations cannot inject shell operators on the remote host.
 pub fn quotePosixShellArg(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
@@ -159,4 +230,34 @@ test "ssh/quote: POSIX shell escaping and known_hosts lookup" {
     try t.expect(hasKnownHostEntryInText(kh, "10.0.3.3"));
     try t.expect(hasKnownHostEntryInText(kh, "10.0.3.4"));
     try t.expect(!hasKnownHostEntryInText(kh, "10.0.3.20"));
+
+    const reg =
+        \\[[guest]]
+        \\cid = 2
+        \\name = "vault-1"
+        \\confidential = true
+        \\net_mode = "none"
+        \\[[guest]]
+        \\cid = 3
+        \\name = "airgap"
+        \\confidential = false
+        \\net_mode = "none"
+        \\[[guest]]
+        \\cid = 4
+        \\name = "web"
+        \\confidential = false
+        \\net_mode = "local"
+    ;
+    try t.expectEqual(
+        SshDenyReason.confidential,
+        checkRegistrySshDeny(reg, "vault-1", 2),
+    );
+    try t.expectEqual(
+        SshDenyReason.net_isolated,
+        checkRegistrySshDeny(reg, "airgap", 3),
+    );
+    try t.expectEqual(
+        SshDenyReason.none,
+        checkRegistrySshDeny(reg, "web", 4),
+    );
 }

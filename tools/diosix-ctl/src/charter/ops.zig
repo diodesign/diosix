@@ -226,6 +226,9 @@ pub fn castMissionVote(
 ) !VoteOutcome {
     const parsed = try charter.parseCharterToml(proposed_content);
     const check = evaluateProposalAgainstState(client, &parsed);
+    if (!check.allowed and mode == .approve) {
+        return error.ConstitutionalViolation;
+    }
     const decision: api.MissionVoteDecision = switch (mode) {
         .approve => .approve,
         .reject => .reject,
@@ -352,8 +355,35 @@ pub fn cmdCharterVote(
     };
     defer common.unmapBinaryFile(raw);
 
+    const parsed = charter.parseCharterToml(raw) catch {
+        common.printStr("Error: Invalid Charter proposal TOML.\n");
+        return;
+    };
+    if (client.getMission(null)) |mi| {
+        if (mi.is_sealed != 0 and
+            std.mem.eql(u8, &parsed.sha256_bytes, &mi.charter_hash) and
+            (mi.has_pubkey == 0 or
+                crypto.verifyCharterSignature(&parsed, mi.principal_pubkey)))
+        {
+            saveActiveCharterFile(raw);
+            if (json_f) {
+                common.printFmt(
+                    "{{\"decision\":\"already_sealed\",\"version\":{d}}}\n",
+                    .{parsed.version},
+                );
+            } else {
+                common.printFmt(
+                    "✓ Adopted sealed Charter v{d}.\n",
+                    .{parsed.version},
+                );
+            }
+            return;
+        }
+    } else |_| {}
+
     const out = castMissionVote(alloc, client, raw, mode, port) catch |e| {
         common.printApiError("Cast M-mode quota-stake vote", e);
+        if (!@import("builtin").is_test) std.process.exit(1);
         return;
     };
     const dec_s = if (out.decision == .approve) "approve" else "reject";

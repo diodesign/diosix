@@ -257,8 +257,10 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
   quorum ratification.
 * `--standby-root`: Marks the child VM as a warm standby root VM eligible for
   M-mode failover promotion.
-* `--confidential`: Enables guest memory confidentiality, blocking parent
-  foreign memory mappings once a charter is sealed.
+* `--confidential`: Enables guest memory confidentiality, allowing initial
+  pre-boot memory loading while virtual CPUs remain stopped and permanently
+  blocking parent foreign memory mappings once any vCPU starts, regardless of
+  charter seal state.
 * `--arch <arch>`, `-a <arch>`: Guest architecture (`riscv64` or `riscv32`;
   `aarch64` and `x86_64` are recognized and report that cross-architecture
   emulation is not yet enabled).
@@ -355,6 +357,9 @@ dsx ssh [--user <username>] <name|cid> [-- [command...]]
   name or CID.
 * `--user <username>`, `-u <username>`: Specifies the SSH login account.
 * `-- [command...]`: Command to run non-interactively.
+
+Note: `dsx ssh` immediately rejects `confidential`, air-gapped (`--net none`),
+and M-mode `.jail`-contained child VMs before attempting a TCP port 22 login.
 
 Examples:
 ```bash
@@ -763,32 +768,35 @@ Subcommands:
   either `/etc/diosix/charter.toml` or a directory mission bundle read once in
   memory with `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)` (staging optional
   `INSTRUCTIONS.md`, `RULES.md`, and `skills/<name>/SKILL.md` atomically under
-  `/var/lib/diosix/charter/bundle/`), verifies any attached `[principal]`
-  Ed25519 signature, file digests, and `[spec]`/`[invariants]` anti-ransomware
-  checks, and seals in M-mode (`SEAL_CHARTER` and `SEAL_MISSION`). Amending
-  an already-sealed principal mission requires both a fresh valid Ed25519
-  signature and supermajority approval (`>= stake_quorum_pct`, default `67%`)
-  across conserved physical RAM stake.
+  `/var/lib/diosix/charter/bundle/`), verifies the `[charter]` Ed25519
+  principal signature, file digests, and `[spec]`/`[invariants]`/`[[units]]`
+  anti-ransomware and isolation checks, and seals in M-mode (`SEAL_CHARTER` and
+  `SEAL_MISSION`). Amending an already-sealed principal mission requires both a
+  fresh valid Ed25519 signature and supermajority approval
+  (`>= stake_quorum_pct`, default `67%`) across conserved physical RAM stake.
 * `keygen [--priv <path>] [--pub <path>] [--json]`: Generates a mode `0600`
-  Ed25519 principal keypair (`/etc/diosix/keys/principal.key` and
-  `principal.pub` by default).
+  Ed25519 principal keypair (`/etc/diosix/keys/principal_ed25519` and
+  `principal_ed25519.pub` by default).
 * `sign [--file <path> | --bundle <dir>] [--key <priv>]`
-  `[--rotate-from <old_priv>] [--out <path>] [--json]`: Stamps `[principal]`
-  and `[bundle]` SHA-256 digests when signing a directory bundle, writes the
-  Ed25519 signature into `charter.toml`, and optionally chains
-  `previous_signature` when rotating principal keys.
+  `[--rotate-from <old_priv>] [--out <path>] [--json]`: Stamps `[bundle]`
+  SHA-256 digests when signing a directory bundle, writes `principal_pubkey`
+  and `signature` under `[charter]` in `charter.toml`, and when rotating keys
+  with `--rotate-from <old_priv>`, signs the new `principal_pubkey` in the
+  96-byte mission preimage with the retiring key.
 * `verify [--file <path> | --bundle <dir>] [--against <baseline>]`
   `[--pubkey <hex>] [--json]`: Verifies the attached Ed25519 signature,
   checks `[bundle]` SHA-256 file integrity on directory bundles, and enforces
   transition invariants against an active baseline charter (rejecting
-  zero-replica drops or unratified volume encryption/wipe flags).
+  zero-replica drops, weakened unit `confidential_memory` or WAN isolation, or
+  unratified volume encryption and wipe flags).
 * `disseminate [--file <path>] [--port P] [--json]`: Stages
-  `/run/diosix/charter-pending.toml` and broadcasts the signed proposal down
+  `/run/diosix/charter/pending.toml` and broadcasts the signed proposal down
   the local `dsx board` on topic `charter` for child VMs to inspect and vote.
 * `vote [--file <path>] [--approve|--reject|--auto] [--port P] [--json]`:
-  Evaluates the pending proposal (or `--file`), records the caller's conserved
-  RAM quota-stake vote in M-mode (`VOTE_MISSION`), and posts a signed vote
-  receipt to the parent board.
+  Evaluates the pending proposal (or `--file`), rejecting `--approve` with
+  `ConstitutionalViolation` when transition invariants fail, records the
+  caller's conserved RAM quota-stake vote in M-mode (`VOTE_MISSION`), and posts
+  a signed vote receipt to the parent board.
 * `propose <action> [--unit <id>] [--count <N>] [--total <M>] [--quorum]`
   `[--file <path>] [--json]`: Evaluates a proposed action (`amend-charter`,
   `terminate-steward`, `reset-steward`, `root-failover`, `terminate-units`,
@@ -907,14 +915,15 @@ brain while conserving tokens and micro-USD (`cost_micros_usd`). Guests can also
 launch the daemon with in-guest user hygiene via `/usr/sbin/diosix-agent-start`.
 
 ```bash
-dsx agent <status|ask|chat|skills|skill|set-key|models|quota|grant> [options]
-dsx agent <hold|release|proxy|step|run> [options]
+dsx agent <status|ask|chat|skills|skill|set-key|clear-key|models> [options]
+dsx agent <quota|grant|hold|release|proxy|step|start|stop|restart|run> [opts]
 ```
 
 Subcommands:
 * `status [--json]`: Shows resolved provider, active model and selection reason,
   per-tier BYOM mappings (`minimal`, `low`, `medium`, `high`), default thinking
-  tier, endpoint, and whether the gateway (`:8081`) and agent daemon run.
+  tier, endpoint, and whether the gateway (`:8081`) and agent daemon run
+  (including the active privilege mode).
 * `ask <prompt> [--thinking T] [--max-tokens N] [--format text|json] [--json]`:
   Queries the local or parent thinking gateway (`POST /v1/infer`) using the
   requested thinking level (`minimal`, `low`, `medium`, or `high`) and reports
@@ -922,7 +931,8 @@ Subcommands:
 * `chat [<message>] [--once <msg>] [--yes] [--json]`: Opens an interactive
   terminal user interface (TUI) operator session (or answers one turn with
   `--once`) grounded on pinned telemetry, charter and `[contract.*]` status,
-  `:8485` board events, structured multi-turn `messages[]` history, rolled
+  `:8485` board events, structured multi-turn `messages[]` tool/skill history,
+  real-time Server-Sent Events (SSE) token streaming over `:8081`, rolled
   `<conversation_summary>` from `/var/lib/diosix/agent/chat_summary.md` (with
   auto-compaction of evicted turns via the `minimal` tier), on-demand
   `agentskills.io` skill loading (`READ_SKILL:` / `READ_SKILL_REF:`), and
@@ -931,9 +941,10 @@ Subcommands:
   or require `--yes` with `--once`). Supports Up/Down prompt history, Tab
   completion, slash commands (`/help`, `/status`, `/models`, `/skills`,
   `/skill <name> [ref]`, `/contract`, `/board [topic]`, `/thinking [tier]`,
-  `/compact`, `/clear`), a BYOM model/reason usage footer, and exiting via
-  `quit`, `exit`, `:q`, or `Ctrl-D`. In offline `policy` mode, `chat` prints a
-  concise supervisor status card without exposing raw prompt markup.
+  `/set-key [key]`, `/clear-key`, `/compact`, `/clear`), a BYOM model/reason
+  usage footer, and exiting via `quit`, `exit`, `:q`, or `Ctrl-D`. In offline
+  `policy` mode, `chat` prints a concise supervisor status card without
+  exposing raw prompt markup.
 * `skills [--json]`: Lists all seven built-in `diosix-*` platform skills under
   `/usr/share/diosix/skills/` alongside any deployed mission skills filtered by
   caller unit allowlists.
@@ -944,8 +955,11 @@ Subcommands:
 * `set-key [--provider <P>] [--key-file <path> | --stdin | --key <secret>]`
   `[--endpoint <url>] [--model <id>] [--thinking <tier>] [--no-probe] [--json]`:
   Stores upstream provider credentials atomically (`0600`) on a root VM at
-  `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. `--key-file` and
-  `--stdin` parse `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
+  `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. When invoked with
+  no input flags, auto-discovers piped stdin, `.diosixrc` upward from the
+  working directory, `/root/.diosixrc`, `/etc/diosix/diosixrc`, or
+  `/run/diosix/host.diosixrc`, or prompts interactively with terminal echo off.
+  Parses `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
   `MODEL=...`, `MINIMAL_MODEL=...`, `LOW_MODEL=...`, `MEDIUM_MODEL=...`,
   `HIGH_MODEL=...`, `THINKING=...`) or raw key files without exposing secrets
   in command arguments. For OpenRouter keys (unless `--no-probe` is passed),
@@ -953,6 +967,9 @@ Subcommands:
   and pricing at `/var/lib/diosix/agent/resolved_models.toml` (keyed by a
   SHA-256 `key_fp` fingerprint without writing any raw key), and logs `[byom]`
   decisions to `/var/log/diosix-agent.log`.
+* `clear-key [--json]` (alias: `unset-key`): Deletes `/var/lib/diosix/keys/`
+  `llm.secret` and `/var/lib/diosix/agent/resolved_models.toml` on a root VM
+  without removing any staged `/run/diosix/host.diosixrc`.
 * `models [--refresh] [--json]`: Shows the active BYOM tier models, pricing
   tier selection reasons (`default tier`, `configured tier override`, `MODEL`
   `override`, `only model allowed by API key`, `remapped to key allowlist`,
@@ -962,10 +979,10 @@ Subcommands:
   `GET /api/v1/models/user` and update
   `/var/lib/diosix/agent/resolved_models.toml`. OpenRouter calls also pass
   `openrouter/auto` as a secondary route (`"models"` array, or honor
-  `@preset/<slug>`), retry on HTTP `403`/`404` rejections with
-  `openrouter/auto fallback`, settle exact upstream `usage.cost` into
-  micro-USD quotas, and audit every call under `[infer]` in
-  `/var/log/diosix-agent.log`.
+  `@preset/<slug>`), retry transient upstream HTTP or empty/null completion
+  responses with a `openrouter/auto fallback` within a `240s` local gateway
+  socket budget, settle exact upstream `usage.cost` into micro-USD quotas, and
+  audit every call under `[infer]` in `/var/log/diosix-agent.log`.
 * `quota [<vm|cid|self>] [--json]`: Displays resolved provider, conserved
   token, micro-USD, thinking-tier, and per-minute rate limits (`rpm`, `tpm`)
   from `GET /v1/quota` or the gateway ledger.
@@ -981,23 +998,37 @@ Subcommands:
   `self` or stamping `# diosix-agent-wipe-ts:` into a child manifest so it
   clears its checkpoint state files before restoring `.normal` mode.
 * `proxy [--port P] [--daemon]`: Starts the HTTP thinking gateway (`POST
-  /v1/infer`, `GET /v1/quota`, and legacy `POST /v1/chat/completions`) on
-  `127.0.0.1` and `diosix0`, binding direct children via kernel MAC ARP state.
-* `step [--json]`: Runs one reconciliation tick: audits bilateral
-  `[contract.*]` clauses (`principal_contract_breach` on `contract` topic),
-  syncs attenuated mission files from parent `:8080` `/v1/mission/` on child
-  VMs, polls charter proposals and votes via `VOTE_MISSION`, executes up to 5
-  Observe-Act-Verify turns with progressive `agentskills.io` disclosure
-  (`read_skill`, `read_skill_ref`), bounded output capture + observation
-  masking (`ObsLog`), confined `read_file` checks, grounded `topic=task`
-  actions (`spawn_vm` with automatic parent `/v1/images/diosix-node.elf` fetch
-  on stewards, `ssh_child`, `grant_quota`, `report_board`, `delegate_task`),
-  heals unread child `topic=alert` events (`repair_receipt`), and seals
-  amendments on top-level VMs.
-* `run [--interval S] [--daemon]`: Runs `step` continuously every `S` seconds
-  (default `5`).
+  /v1/infer` with optional `"stream": true` SSE, `GET /v1/quota`, and legacy
+  `POST /v1/chat/completions`) on `127.0.0.1` and `diosix0`, binding direct
+  children via kernel MAC ARP state (`240s` socket timeout).
+* `step [--mode sudoer|non-sudoer|root] [--as-root] [--json]`: Runs one
+  reconciliation tick (automatically dropping from `UID 0` to `UID 1000` unless
+  `--mode root` or `--as-root` is given): audits bilateral `[contract.*]`
+  clauses (`principal_contract_breach` on `contract` topic), reconciles bare and
+  skill-driven `[[units]]` drift (including optional `health_port` and
+  `health_expect` HTTP probes under `[contract.agent_delivers]`), syncs
+  attenuated mission files from parent `:8080` `/v1/mission/` on child VMs,
+  polls charter proposals (`VOTE_MISSION` after deterministic checks and live
+  semantic LLM goal/contract review), executes up to 6 Observe-Act-Verify turns
+  scoped by parent vs. child `target_cid` matching with structured
+  `messages[]` tool history, progressive `agentskills.io` disclosure
+  (`read_skill`, `read_skill_ref`), bounded output capture + observation masking
+  (`ObsLog`), confined `read_file` checks, grounded `topic=task` actions
+  (`spawn_vm`, `hold_vm`, `ssh_child`, `grant_quota`, `report_board`,
+  `delegate_task`), heals unread child `topic=alert` events (blocking
+  cross-sibling spoof alerts and constraining repairs via `AlertActionCeiling`
+  into `repair_receipt`), and seals amendments on top-level VMs.
+* `start [--mode sudoer|non-sudoer|root] [--interval S] [--json]` (alias:
+  `restart`): Prepares `/var/lib/diosix/agent` ownership (`1000:1000`, keeping
+  `resolved_models.toml` `0644 root:root`), applies `doas` policy in `sudoer`
+  mode, and launches the background agent daemon cleanly under `UID 1000`.
+* `stop [--json]`: Stops any running background agent daemon cleanly and removes
+  `/run/diosix/agent/agent.pid`.
+* `run [--mode sudoer|non-sudoer|root] [--interval S] [--daemon]`: Runs `step`
+  continuously every `S` seconds (default `5`) with automatic `UID 1000`
+  privilege drop.
 
-Default `[tiers]` models (`max_tokens = 2048`, with OpenRouter receiving
+Default `[tiers]` models (`max_tokens = 4096`, with OpenRouter receiving
 `"reasoning": {"effort": "<tier>"}` per call unless `model` overrides tiers):
 
 | Thinking tier | Default model | Use case |
@@ -1009,15 +1040,17 @@ Default `[tiers]` models (`max_tokens = 2048`, with OpenRouter receiving
 
 Examples:
 ```bash
+dsx agent set-key
 dsx agent set-key --stdin < .diosixrc
-dsx agent set-key --key-file /tmp/.diosixrc
+dsx agent clear-key
+dsx agent start --mode sudoer --interval 5
+dsx agent stop
 dsx agent skills --json
 dsx agent chat
 dsx agent chat --once "summarize fleet health and contract state"
 dsx agent grant web-leaf --tokens 4096 --budget-usd 0.05 --max-thinking low
 dsx agent ask "verify database replica health" --thinking low --json
 dsx agent quota web-leaf --json
-/usr/sbin/diosix-agent-start --mode non-sudoer --interval 5
 ```
 
 ---
@@ -1038,12 +1071,15 @@ Subcommands:
   serving Ed25519-signed node state (`GET /v1/swarm/status`), peer handshake and
   charter adoption (`POST /v1/swarm/join`), and fleet proposal dissemination
   (`POST /v1/swarm/propose`).
-* `join <ip[:port]> [--json]`: Exchanges signed host identity records (including
-  `flock`-serialized monotonic `failover_epoch` fencing and clamped stake
-  accounting) with a peer host and adopts its sealed `v1` principal-signed
-  charter if the local host is not yet sealed. Zero-stake unsealed hosts can
-  bootstrap against a sealed host before adopting its charter, while proposals
-  and stake tallies enforce `principal_pubkey` matching once sealed.
+* `join <ip[:port]> [--json]`: Exchanges signed host identity records
+  (separating signed sender `last_seen_ts` from receiver-local
+  `local_seen_ts` so Ed25519 signatures in `/run/diosix/swarm-peers.json`
+  remain verifiable on disk, enforcing `flock`-serialized monotonic
+  `failover_epoch` fencing, and clamping remote stake totals) with a peer
+  host and adopts its sealed `v1` principal-signed charter if the local host
+  is not yet sealed. Zero-stake unsealed hosts can bootstrap against a sealed
+  host before adopting its charter, while proposals and stake tallies enforce
+  `principal_pubkey` matching once sealed.
 * `propose --file <toml> [--json]`: Evaluates a signed proposal locally and
   disseminates it across every peer host's board and child tree.
 * `sync [--json]`: Refreshes peer liveness and state across the local peer list.

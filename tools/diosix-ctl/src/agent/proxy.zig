@@ -109,7 +109,7 @@ pub fn runProxyServer(port: u16, daemon: bool) !void {
     defer client.deinit();
 
     while (true) {
-        const acc = listener.accept(35) orelse continue;
+        const acc = listener.accept(240) orelse continue;
         defer _ = linux.close(acc.cfd);
         handleProxyClient(allocator, &client, acc.cfd, acc.caller_cid);
     }

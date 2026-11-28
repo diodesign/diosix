@@ -30,7 +30,7 @@ inline fn reply(
 pub fn isChildConfidentialLocked(child: *const guest.Guest) bool {
     const sealed = charter.isCharterSealed();
     return ((child.is_steward or child.is_standby_root) and sealed) or
-        (child.is_confidential and (sealed or child.hasAnyVcoreStarted()));
+        (child.is_confidential and child.hasAnyVcoreStarted());
 }
 
 pub fn handleGetManifest(
@@ -284,4 +284,13 @@ test "SBI IPC manifest and network handlers" {
     handleSetNetPolicy(&vc, &ctx, g, c_app.local_cid, iso_flag, 0);
     handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, guest.CID_SELF);
     try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
+
+    // Pre-boot confidential child allows initial load under sealed Charter,
+    // then locks permanently once a vCPU start point is recorded.
+    const c_conf = try g.createChild(false, .riscv64, 1);
+    defer c_conf.deinit();
+    c_conf.is_confidential = true;
+    try testing.expect(!isChildConfidentialLocked(c_conf));
+    c_conf.resetForRun(0x80200000, 0x80100000);
+    try testing.expect(isChildConfidentialLocked(c_conf));
 }

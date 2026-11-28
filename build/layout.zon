@@ -68,6 +68,8 @@
             "tools/guest-shim",
             "tools/libdiosix",
             "tools/overlay-common",
+            "tools/overlay-swarm",
+            "tools/overlay-personal",
         },
     },
 

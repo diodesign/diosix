@@ -71,6 +71,9 @@ pub const AgentDeliveryContract = struct {
     health_topic_buf: [64]u8 = @splat(0),
     health_topic_len: usize = 0,
     report_interval_sec: u64 = 300,
+    health_port: u16 = 0,
+    health_expect_buf: [64]u8 = @splat(0),
+    health_expect_len: usize = 0,
 
     pub fn summary(self: *const AgentDeliveryContract) []const u8 {
         return self.summary_buf[0..self.summary_len];
@@ -83,6 +86,10 @@ pub const AgentDeliveryContract = struct {
     pub fn healthTopic(self: *const AgentDeliveryContract) []const u8 {
         if (self.health_topic_len == 0) return "ops";
         return self.health_topic_buf[0..self.health_topic_len];
+    }
+
+    pub fn healthExpect(self: *const AgentDeliveryContract) []const u8 {
+        return self.health_expect_buf[0..self.health_expect_len];
     }
 };
 
@@ -145,6 +152,8 @@ pub fn applyAgentKey(
         target_workloads,
         health_topic,
         report_interval_sec,
+        health_port,
+        health_expect,
     };
     const k = std.meta.stringToEnum(Key, key) orelse return;
     switch (k) {
@@ -162,6 +171,12 @@ pub fn applyAgentKey(
         .report_interval_sec => {
             const iv = std.fmt.parseInt(u64, val, 10) catch 300;
             ac.report_interval_sec = if (iv == 0) 300 else iv;
+        },
+        .health_port => {
+            ac.health_port = std.fmt.parseInt(u16, val, 10) catch 0;
+        },
+        .health_expect => {
+            setFixedBuf(&ac.health_expect_buf, &ac.health_expect_len, val);
         },
     }
 }

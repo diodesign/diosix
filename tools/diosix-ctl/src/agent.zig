@@ -16,6 +16,7 @@ pub const loop = @import("agent/loop.zig");
 pub const admin = @import("agent/admin.zig");
 pub const autonomy = @import("agent/autonomy.zig");
 pub const chat = @import("agent/chat.zig");
+pub const daemon_mod = @import("agent/daemon.zig");
 pub const fence = @import("agent/fence.zig");
 pub const skills = @import("agent/skills.zig");
 
@@ -26,6 +27,8 @@ const AgentSubcmd = enum {
     skills,
     skill,
     @"set-key",
+    @"clear-key",
+    @"unset-key",
     models,
     quota,
     grant,
@@ -33,6 +36,9 @@ const AgentSubcmd = enum {
     release,
     proxy,
     step,
+    start,
+    stop,
+    restart,
     run,
     help,
     @"--help",
@@ -44,6 +50,9 @@ const AgentOption = enum {
     @"-p",
     @"--interval",
     @"-i",
+    @"--mode",
+    @"-m",
+    @"--as-root",
     @"--daemon",
     @"-d",
     @"--json",
@@ -59,19 +68,99 @@ fn printAgentUsage() void {
         \\  {s} agent chat [msg] [--once M] [-j]  Root/Principal agent chat
         \\  {s} agent skills [--json]             List agentskills.io skills
         \\  {s} agent skill <name> [--ref R]      Inspect a skill or reference
-        \\  {s} agent set-key --provider P [--key] Set root API credentials
-        \\  {s} agent models [--refresh] [-j]   Inspect/probe BYOM tier models
+        \\  {s} agent set-key [opts]            Set root API key (.diosixrc/TTY)
+        \\  {s} agent clear-key [--json]          Remove root API key & cache
+        \\  {s} agent models [--refresh] [-j]     Inspect/probe BYOM tier models
         \\  {s} agent quota [<vm|cid|self>]       Show conserved LLM quota
         \\  {s} agent grant <vm|cid> [opts]       Grant token/USD child budget
         \\  {s} agent hold <vm|cid> [--mode M]    Apply containment hold
         \\  {s} agent release <vm|cid> [opts]     Clear hold with --ack-seq
         \\  {s} agent proxy [--port 8081] [-d]    Serve :8081 thinking gateway
-        \\  {s} agent step [--json]               Run one autonomous step
-        \\  {s} agent run [--interval S] [-d]     Run continuous agent daemon
+        \\  {s} agent step [--mode M] [--json]    Run one autonomous step
+        \\  {s} agent start [--mode M] [-i S]     Start background agent daemon
+        \\  {s} agent stop [--json]               Stop background agent daemon
+        \\  {s} agent restart [--mode M] [-i S]   Restart agent daemon
+        \\  {s} agent run [--interval S] [-d]     Run agent loop (UID 1000)
         \\
     , .{
-        exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
+        exe, exe, exe, exe, exe, exe, exe, exe, exe,
+        exe, exe, exe, exe, exe, exe, exe, exe, exe,
     });
+}
+
+pub const LifecycleOpts = struct {
+    port: u16 = sysconfig.DEFAULT_LLM_PROXY_PORT,
+    interval_sec: u32 = 5,
+    daemon: bool = false,
+    as_root: bool = false,
+    mode_opt: ?config.AgentUserMode = null,
+};
+
+fn takesUserModeOpt(sub: AgentSubcmd) bool {
+    return switch (sub) {
+        .step, .start, .restart, .run => true,
+        else => false,
+    };
+}
+
+pub fn hasJsonFlag(args: []const [*:0]const u8) bool {
+    for (args[1..]) |a| {
+        const s = std.mem.span(a);
+        if (std.mem.eql(u8, s, "--json") or std.mem.eql(u8, s, "-j")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn parseLifecycleOptions(
+    sub: AgentSubcmd,
+    args: []const [*:0]const u8,
+) !LifecycleOpts {
+    var out = LifecycleOpts{};
+    const accept_user_mode = takesUserModeOpt(sub);
+    const accept_proxy = sub == .proxy;
+    if (!accept_user_mode and !accept_proxy) return out;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        const opt = std.meta.stringToEnum(AgentOption, s) orelse continue;
+        switch (opt) {
+            .@"--daemon", .@"-d" => out.daemon = true,
+            .@"--json", .@"-j" => {},
+            .@"--as-root" => if (accept_user_mode) {
+                out.as_root = true;
+            },
+            .@"--mode", .@"-m" => if (accept_user_mode and i + 1 < args.len) {
+                i += 1;
+                const ms = std.mem.span(args[i]);
+                out.mode_opt = std.meta.stringToEnum(
+                    config.AgentUserMode,
+                    ms,
+                ) orelse return error.InvalidAgentUserMode;
+            },
+            .@"--port", .@"-p" => if (accept_proxy and i + 1 < args.len) {
+                i += 1;
+                out.port = std.fmt.parseInt(
+                    u16,
+                    std.mem.span(args[i]),
+                    10,
+                ) catch sysconfig.DEFAULT_LLM_PROXY_PORT;
+            },
+            .@"--interval", .@"-i" => if (accept_user_mode and
+                i + 1 < args.len)
+            {
+                i += 1;
+                out.interval_sec = std.fmt.parseInt(
+                    u32,
+                    std.mem.span(args[i]),
+                    10,
+                ) catch 5;
+            },
+        }
+    }
+    return out;
 }
 
 pub fn cmdAgent(
@@ -85,29 +174,16 @@ pub fn cmdAgent(
         std.mem.span(args[0]),
     ) orelse return printAgentUsage();
 
-    var port: u16 = sysconfig.DEFAULT_LLM_PROXY_PORT;
-    var interval_sec: u32 = 5;
-    var daemon = false;
-    var json_f = false;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(AgentOption, s) orelse continue;
-        switch (opt) {
-            .@"--daemon", .@"-d" => daemon = true,
-            .@"--json", .@"-j" => json_f = true,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch
-                    sysconfig.DEFAULT_LLM_PROXY_PORT;
-            },
-            .@"--interval", .@"-i" => if (i + 1 < args.len) {
-                i += 1;
-                interval_sec =
-                    std.fmt.parseInt(u32, std.mem.span(args[i]), 10) catch 5;
-            },
-        }
-    }
+    const json_f = hasJsonFlag(args);
+    const opts = parseLifecycleOptions(sub, args) catch {
+        common.printStr("Error: '--mode' must be sudoer|non-sudoer|root.\n");
+        return admin.failExit();
+    };
+    const port = opts.port;
+    const interval_sec = opts.interval_sec;
+    const daemon = opts.daemon;
+    const as_root = opts.as_root;
+    const mode_opt = opts.mode_opt;
 
     switch (sub) {
         .status => admin.cmdStatus(allocator, client, json_f),
@@ -116,6 +192,7 @@ pub fn cmdAgent(
         .skills => chat.cmdSkills(allocator, json_f),
         .skill => chat.cmdSkill(allocator, args, json_f),
         .@"set-key" => admin.cmdSetKey(allocator, client, args, json_f),
+        .@"clear-key", .@"unset-key" => admin.cmdClearKey(client, json_f),
         .models => admin.cmdModels(allocator, client, args, json_f),
         .quota => admin.cmdQuota(allocator, client, args, json_f),
         .grant => admin.cmdGrant(allocator, client, args, json_f),
@@ -126,6 +203,18 @@ pub fn cmdAgent(
             admin.failExit();
         },
         .step => {
+            const has_p = @import("net/http.zig").isHasParent(client);
+            var cfg = config.loadAgentConfig(allocator, has_p);
+            defer cfg.deinit();
+            const eff = daemon_mod.resolveEffectiveMode(
+                &cfg,
+                mode_opt,
+                as_root,
+            );
+            daemon_mod.dropToAgentUserIfNeeded(client, eff) catch |e| {
+                common.printApiError("Drop agent privileges", e);
+                return admin.failExit();
+            };
             const rep = loop.runAgentStep(allocator, client);
             if (json_f) {
                 common.printFmt(
@@ -160,14 +249,54 @@ pub fn cmdAgent(
                 );
             }
         },
-        .run => loop.runAgentDaemon(
-            allocator,
-            client,
-            interval_sec,
-            daemon,
-        ) catch |e| {
-            common.printApiError("Run autonomous agent daemon", e);
-            admin.failExit();
+        .start, .restart => {
+            const has_p = @import("net/http.zig").isHasParent(client);
+            var cfg = config.loadAgentConfig(allocator, has_p);
+            defer cfg.deinit();
+            const eff = daemon_mod.resolveEffectiveMode(
+                &cfg,
+                mode_opt,
+                as_root,
+            );
+            daemon_mod.startDaemon(
+                allocator,
+                client,
+                eff,
+                interval_sec,
+                json_f,
+            ) catch |e| {
+                common.printApiError("Start agent daemon", e);
+                admin.failExit();
+            };
+        },
+        .stop => daemon_mod.cmdStop(json_f),
+        .run => {
+            const has_p = @import("net/http.zig").isHasParent(client);
+            var cfg = config.loadAgentConfig(allocator, has_p);
+            defer cfg.deinit();
+            const eff = daemon_mod.resolveEffectiveMode(
+                &cfg,
+                mode_opt,
+                as_root,
+            );
+            if (daemon) {
+                daemon_mod.startDaemon(
+                    allocator,
+                    client,
+                    eff,
+                    interval_sec,
+                    json_f,
+                ) catch |e| {
+                    common.printApiError("Start agent daemon", e);
+                    admin.failExit();
+                };
+                return;
+            }
+            daemon_mod.dropToAgentUserIfNeeded(client, eff) catch |e| {
+                common.printApiError("Drop agent privileges", e);
+                return admin.failExit();
+            };
+            loop.runAgentLoop(allocator, client, interval_sec);
         },
         .help, .@"--help", .@"-h" => printAgentUsage(),
     }
@@ -176,6 +305,7 @@ pub fn cmdAgent(
 test "agent: subcommand enum and submodule declarations compile" {
     std.testing.refAllDecls(@This());
     _ = config;
+    _ = daemon_mod;
     _ = llm;
     _ = ledger;
     _ = gateway;
@@ -190,4 +320,31 @@ test "agent: subcommand enum and submodule declarations compile" {
         AgentSubcmd.grant,
         std.meta.stringToEnum(AgentSubcmd, "grant").?,
     );
+
+    const hold_args = [_][*:0]const u8{
+        "hold", "edge-web", "--mode", "jail", "--json",
+    };
+    try std.testing.expect(hasJsonFlag(&hold_args));
+    const hold_opts = try parseLifecycleOptions(.hold, &hold_args);
+    try std.testing.expect(hold_opts.mode_opt == null);
+
+    const ask_args = [_][*:0]const u8{ "ask", "hello", "-m", "128" };
+    const ask_opts = try parseLifecycleOptions(.ask, &ask_args);
+    try std.testing.expect(ask_opts.mode_opt == null);
+
+    const bad_step = [_][*:0]const u8{ "step", "--mode", "jail" };
+    try std.testing.expectError(
+        error.InvalidAgentUserMode,
+        parseLifecycleOptions(.step, &bad_step),
+    );
+
+    const ok_start = [_][*:0]const u8{
+        "start", "--mode", "non-sudoer", "-i", "9",
+    };
+    const ok_opts = try parseLifecycleOptions(.start, &ok_start);
+    try std.testing.expectEqual(
+        config.AgentUserMode.@"non-sudoer",
+        ok_opts.mode_opt.?,
+    );
+    try std.testing.expectEqual(@as(u32, 9), ok_opts.interval_sec);
 }

@@ -115,6 +115,22 @@ pub fn verifyCharterAmendment(
                 );
             }
         }
+        if (u.confidential_memory) {
+            if (pu_opt == null or !pu_opt.?.confidential_memory) {
+                return denyResult(
+                    "Violates unit confidential_memory invariant",
+                );
+            }
+        }
+        if (!u.allow_wan_egress and
+            (u.confidential_memory or u.forbid_volume_export))
+        {
+            if (pu_opt == null or pu_opt.?.allow_wan_egress) {
+                return denyResult(
+                    "Violates unit WAN isolation invariant",
+                );
+            }
+        }
     }
 
     return okResult("Signature and all Constitutional invariants satisfied");
@@ -227,4 +243,76 @@ test "charter/amend: vetoes ransomware replica drop+encrypt, allows scale" {
     defer t.allocator.free(good_s);
     const good = try charter_mod.parseCharterToml(good_s);
     try t.expect(verifyCharterAmendment(&v1, &good).allowed);
+
+    // 4. Downgrading confidential_memory or WAN airgap is rejected.
+    const cv1_raw =
+        \\[charter]
+        \\id = "vault-gov"
+        \\version = 1
+        \\[invariants]
+        \\forbid_zero_replicas = true
+        \\forbid_unratified_encryption = true
+        \\[[units]]
+        \\id = "vault"
+        \\confidential_memory = true
+        \\allow_wan_egress = false
+        \\forbid_volume_export = true
+        \\instances = { min = 1, target = 1, max = 2 }
+    ;
+    const cv1_s = try crypto.signCharterContent(
+        t.allocator,
+        cv1_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(cv1_s);
+    const cv1 = try charter_mod.parseCharterToml(cv1_s);
+
+    const drop_conf_raw =
+        \\[charter]
+        \\id = "vault-gov"
+        \\version = 2
+        \\[invariants]
+        \\forbid_zero_replicas = true
+        \\forbid_unratified_encryption = true
+        \\[[units]]
+        \\id = "vault"
+        \\confidential_memory = false
+        \\allow_wan_egress = false
+        \\forbid_volume_export = true
+        \\instances = { min = 1, target = 1, max = 2 }
+    ;
+    const dc_s = try crypto.signCharterContent(
+        t.allocator,
+        drop_conf_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(dc_s);
+    const dc = try charter_mod.parseCharterToml(dc_s);
+    try t.expect(!verifyCharterAmendment(&cv1, &dc).allowed);
+
+    const open_wan_raw =
+        \\[charter]
+        \\id = "vault-gov"
+        \\version = 2
+        \\[invariants]
+        \\forbid_zero_replicas = true
+        \\forbid_unratified_encryption = true
+        \\[[units]]
+        \\id = "vault"
+        \\confidential_memory = true
+        \\allow_wan_egress = true
+        \\forbid_volume_export = true
+        \\instances = { min = 1, target = 1, max = 2 }
+    ;
+    const ow_s = try crypto.signCharterContent(
+        t.allocator,
+        open_wan_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(ow_s);
+    const ow = try charter_mod.parseCharterToml(ow_s);
+    try t.expect(!verifyCharterAmendment(&cv1, &ow).allowed);
 }

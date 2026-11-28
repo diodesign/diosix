@@ -107,7 +107,7 @@ pub fn httpPostJson(
     if (fd_s < 0) return error.SocketFailed;
     const fd: i32 = @intCast(fd_s);
     defer _ = linux.close(fd);
-    net_http.setSocketTimeouts(fd, 90);
+    net_http.setSocketTimeouts(fd, 240);
 
     var addr: linux.sockaddr.in = .{
         .family = linux.AF.INET,
@@ -325,68 +325,11 @@ pub fn buildChatMessagesWithFallbackAlloc(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn buildChatMessagesJsonAlloc(
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    system_prompt: []const u8,
-    history: []const ChatTurnMsg,
-    prompt: []const u8,
-    max_tokens: u32,
-    reasoning_effort_opt: ?[]const u8,
-) ![]u8 {
-    return buildChatMessagesWithFallbackAlloc(
-        allocator,
-        model,
-        system_prompt,
-        history,
-        prompt,
-        max_tokens,
-        reasoning_effort_opt,
-        null,
-    );
-}
-
-pub fn buildChatRequestJsonWithReasoning(
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    system_prompt: []const u8,
-    prompt: []const u8,
-    max_tokens: u32,
-    reasoning_effort_opt: ?[]const u8,
-) ![]u8 {
-    return buildChatMessagesJsonAlloc(
-        allocator,
-        model,
-        system_prompt,
-        &.{},
-        prompt,
-        max_tokens,
-        reasoning_effort_opt,
-    );
-}
-
-pub fn buildChatRequestJsonWithSystem(
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    system_prompt: []const u8,
-    prompt: []const u8,
-    max_tokens: u32,
-) ![]u8 {
-    return buildChatRequestJsonWithReasoning(
-        allocator,
-        model,
-        system_prompt,
-        prompt,
-        max_tokens,
-        null,
-    );
-}
-
 pub fn extractAssistantContentAlloc(
     allocator: std.mem.Allocator,
     resp_json: []const u8,
 ) ![]u8 {
-    const Msg = struct { content: []const u8 = "" };
+    const Msg = struct { content: ?[]const u8 = null };
     const Choice = struct { message: Msg = .{} };
     const Resp = struct { choices: []const Choice = &.{} };
     const p = std.json.parseFromSlice(
@@ -397,7 +340,8 @@ pub fn extractAssistantContentAlloc(
     ) catch return error.InvalidLlmResponse;
     defer p.deinit();
     if (p.value.choices.len == 0) return error.InvalidLlmResponse;
-    const content = p.value.choices[0].message.content;
+    const content = p.value.choices[0].message.content orelse
+        return error.InvalidLlmResponse;
     if (content.len == 0) return error.InvalidLlmResponse;
     return allocator.dupe(u8, content);
 }
@@ -456,25 +400,30 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
         ),
     );
 
-    const with_r = try buildChatRequestJsonWithReasoning(
+    const with_r = try buildChatMessagesWithFallbackAlloc(
         t.allocator,
         "google/gemini-3.8-flash",
         "sys",
+        &.{},
         "hi",
         2048,
         "low",
+        null,
     );
     defer t.allocator.free(with_r);
     try t.expect(
         std.mem.indexOf(u8, with_r, "\"reasoning\":{\"effort\":\"low\"}") !=
             null,
     );
-    const no_r = try buildChatRequestJsonWithSystem(
+    const no_r = try buildChatMessagesWithFallbackAlloc(
         t.allocator,
         "google/gemini-3.8-flash",
         "sys",
+        &.{},
         "hi",
         2048,
+        null,
+        null,
     );
     defer t.allocator.free(no_r);
     try t.expect(std.mem.indexOf(u8, no_r, "\"reasoning\"") == null);
@@ -484,7 +433,7 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
         .{ .role = "user", .content = "u1" },
         .{ .role = "assistant", .content = "a1" },
     };
-    const multi = try buildChatMessagesJsonAlloc(
+    const multi = try buildChatMessagesWithFallbackAlloc(
         t.allocator,
         "google/gemini-4-hydrogen",
         "sys",
@@ -492,8 +441,10 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
         "u2",
         2048,
         null,
+        "openrouter/auto",
     );
     defer t.allocator.free(multi);
     try t.expect(std.mem.indexOf(u8, multi, "\"content\":\"a1\"") != null);
     try t.expect(std.mem.indexOf(u8, multi, "\"content\":\"ignored\"") == null);
+    try t.expect(std.mem.indexOf(u8, multi, "\"models\":[") != null);
 }

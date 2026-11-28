@@ -126,9 +126,13 @@ tail -f zig-out/serial.log
 The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) also
 search upward from `$PWD` to `/` (then `~/.diosixrc` and
 `~/.config/diosix/diosixrc`) for a gitignored `.diosixrc` credential file. When
-found, the launcher pipes it over SSH into `dsx agent set-key --stdin`
+found, `run_qemu_ssh.sh` stages the file at `/run/diosix/host.diosixrc` (`0600`)
+over SSH and runs `dsx agent set-key --key-file /run/diosix/host.diosixrc`
 (`/var/lib/diosix/keys/llm.secret`, mode `0600`) instead of passing secrets on
-`/proc/cmdline`. Pass `--no-rc` (or set `DIOSIX_NO_RC=1`) to skip auto-loading.
+`/proc/cmdline`. Pass `--defer-rc` (`DIOSIX_DEFER_RC=1`) to stage
+`/run/diosix/host.diosixrc` without activating it yet (allowing bare
+`dsx agent set-key` inside one SSH terminal), or pass `--no-rc`
+(`DIOSIX_NO_RC=1`) to skip staging altogether.
 
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
 VM to shut down QEMU cleanly with exit status `0`.

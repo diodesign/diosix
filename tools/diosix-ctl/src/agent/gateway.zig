@@ -11,6 +11,7 @@ const fence = @import("fence.zig");
 const ledger = @import("ledger.zig");
 const net_http = @import("../net/http.zig");
 pub const backend = @import("gateway/backend.zig");
+pub const stream = @import("gateway/stream.zig");
 pub const upstream = backend.upstream;
 
 const llm = @import("llm.zig");
@@ -21,6 +22,7 @@ pub const buildInferRequestJson = backend.buildInferRequestJson;
 pub const invokeTieredBackend = backend.invokeTieredBackend;
 pub const queryLocalGatewayOrDirect = backend.queryLocalGatewayOrDirect;
 pub const queryLocalGatewayWithHistory = backend.queryLocalGatewayWithHistory;
+pub const queryLocalGatewayStream = stream.queryLocalGatewayStream;
 
 pub fn formatQuotaViewJsonAlloc(
     allocator: std.mem.Allocator,
@@ -65,7 +67,7 @@ pub fn writeJsonErr(
     ) catch {};
 }
 
-fn mapGatewayErr(cfd: i32, err: anyerror, fallback_status: u16) void {
+pub fn mapGatewayErr(cfd: i32, err: anyerror, fallback_status: u16) void {
     switch (err) {
         error.QuotaExceeded => writeJsonErr(
             cfd,
@@ -103,8 +105,9 @@ pub fn handleInferPost(
         system: []const u8 = "",
         prompt: []const u8 = "",
         thinking: []const u8 = "",
-        max_output_tokens: u32 = 2048,
+        max_output_tokens: u32 = 4096,
         format: []const u8 = "text",
+        stream: bool = false,
         messages: []const llm.ChatTurnMsg = &.{},
     };
     const parsed = std.json.parseFromSlice(
@@ -112,7 +115,10 @@ pub fn handleInferPost(
         allocator,
         req_body,
         .{ .ignore_unknown_fields = true },
-    ) catch return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
+    ) catch {
+        upstream.appendAgentLogLine("[gateway] bad /v1/infer json");
+        return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
+    };
     defer parsed.deinit();
     const r = parsed.value;
     if (common.trimWhitespace(r.prompt).len == 0) {
@@ -150,6 +156,23 @@ pub fn handleInferPost(
         null,
     ) catch |err| return mapGatewayErr(cfd, err, 500);
 
+    if (r.stream) {
+        return stream.handleInferStreamPost(
+            allocator,
+            client,
+            cfd,
+            caller_cid,
+            &cfg,
+            res,
+            r.system,
+            r.messages,
+            r.prompt,
+            max_out,
+            r.format,
+            est_in,
+        );
+    }
+
     const back = backend.invokeTieredBackendWithHistory(
         allocator,
         client,
@@ -162,6 +185,13 @@ pub fn handleInferPost(
         max_out,
         r.format,
     ) catch |err| {
+        if (allocator.print(
+            "[gateway] infer failed caller={d} err={s}",
+            .{ caller_cid, @errorName(err) },
+        )) |lm| {
+            defer allocator.free(lm);
+            upstream.appendAgentLogLine(lm);
+        } else |_| {}
         ledger.abortInference(allocator, res, null);
         return mapGatewayErr(cfd, err, 502);
     };
@@ -267,7 +297,7 @@ pub fn handleLegacyChatPost(
 ) void {
     const ChatReq = struct {
         messages: []const ChatMsg = &.{},
-        max_tokens: u32 = 2048,
+        max_tokens: u32 = 4096,
     };
     const parsed = std.json.parseFromSlice(
         ChatReq,
@@ -329,6 +359,13 @@ pub fn handleLegacyChatPost(
         max_out,
         "text",
     ) catch |err| {
+        if (allocator.print(
+            "[gateway] infer failed caller={d} err={s}",
+            .{ caller_cid, @errorName(err) },
+        )) |lm| {
+            defer allocator.free(lm);
+            upstream.appendAgentLogLine(lm);
+        } else |_| {}
         ledger.abortInference(allocator, res, null);
         return mapGatewayErr(cfd, err, 502);
     };
@@ -407,5 +444,6 @@ pub fn handleQuotaGet(
 
 test "agent/gateway: wires backend and server handlers" {
     _ = backend;
+    _ = stream;
     std.testing.refAllDecls(@This());
 }

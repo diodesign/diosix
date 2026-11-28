@@ -46,6 +46,10 @@ pub const AlertActionCeiling = struct {
         if (isProtectedInRegistry(allowed, registry_content)) return false;
         return switch (kind) {
             .stop_vm => std.mem.eql(u8, actionTarget(a), allowed),
+            .hold_vm => std.mem.eql(u8, actionTarget(a), allowed) and
+                (a.mode.len == 0 or
+                    std.mem.eql(u8, a.mode, "jail") or
+                    std.mem.eql(u8, a.mode, "restricted")),
             .spawn_vm => a.leaf and !a.delegate_stake and
                 (a.image.len == 0 or std.mem.eql(
                     u8,
@@ -61,16 +65,13 @@ pub const AlertActionCeiling = struct {
                     exec.isSshTargetPermitted(rc, a.from_vm)
                 else
                     false),
-            .report_board => true,
+            .read_skill, .read_skill_ref, .report_board, .noop => true,
             .write_file,
             .install_pkg,
             .run_cmd,
             .grant_quota,
             .delegate_task,
-            .read_skill,
-            .read_skill_ref,
             .read_file,
-            .noop,
             => false,
         };
     }
@@ -106,6 +107,21 @@ fn isProtectedInRegistry(name: []const u8, content_opt: ?[]const u8) bool {
         {
             return true;
         }
+    }
+    return false;
+}
+
+fn isLiveOtherSiblingInRegistry(
+    name: []const u8,
+    author_cid: usize,
+    content_opt: ?[]const u8,
+) bool {
+    const raw = content_opt orelse return false;
+    var iter = registry.GuestRegistryIter.init(raw);
+    while (iter.next()) |e| {
+        if (!std.mem.eql(u8, e.name, name)) continue;
+        if (e.cid == author_cid) continue;
+        if (!std.mem.eql(u8, e.status, "stopped")) return true;
     }
     return false;
 }
@@ -214,6 +230,16 @@ pub fn parseAndRedactChildAlertWithRegistry(
             !std.mem.eql(u8, req_target, "root") and
             !std.mem.eql(u8, req_target, "self");
         if (!safe or isProtectedInRegistry(req_target, registry_content)) {
+            break :blk "";
+        }
+        if (author_name) |an| {
+            if (std.mem.eql(u8, req_target, an)) break :blk req_target;
+        }
+        if (kind != .replica_down or isLiveOtherSiblingInRegistry(
+            req_target,
+            author_cid,
+            registry_content,
+        )) {
             break :blk "";
         }
         break :blk req_target;
@@ -400,6 +426,8 @@ test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
         "REPLICA_DOWN:stw",
         "REPLICA_DOWN:stby",
         "REPLICA_DOWN:drv",
+        "REPLICA_DOWN:kv-2",
+        "{\"kind\":\"health_degraded\",\"target\":\"kv-1\",\"detail\":\"x\"}",
     }) |msg| {
         const blk_a = try parseAndRedactChildAlertWithRegistry(
             t.allocator,
@@ -414,4 +442,30 @@ test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
             reg,
         ));
     }
+
+    const self_a = try parseAndRedactChildAlertWithRegistry(
+        t.allocator,
+        4,
+        "{\"kind\":\"health_degraded\",\"detail\":\"compromised\"}",
+        reg,
+    );
+    defer self_a.deinit(t.allocator);
+    try t.expectEqualStrings("edge-mon", self_a.ceiling.allowedTarget());
+    try t.expect(self_a.ceiling.permitsAction(
+        .{ .action = "read_skill", .skill = "diosix-incident-containment" },
+        reg,
+    ));
+    try t.expect(self_a.ceiling.permitsAction(.{ .action = "noop" }, reg));
+    try t.expect(self_a.ceiling.permitsAction(
+        .{ .action = "hold_vm", .target = "edge-mon", .mode = "jail" },
+        reg,
+    ));
+    try t.expect(!self_a.ceiling.permitsAction(
+        .{ .action = "hold_vm", .target = "kv-2", .mode = "jail" },
+        reg,
+    ));
+    try t.expect(!self_a.ceiling.permitsAction(
+        .{ .action = "read_file", .path = "/etc/diosix/agent.toml" },
+        reg,
+    ));
 }

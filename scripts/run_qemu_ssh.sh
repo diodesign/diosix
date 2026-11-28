@@ -8,6 +8,7 @@ set -eo pipefail
 
 CLI_MODE=0
 NO_RC=0
+DEFER_RC="${DIOSIX_DEFER_RC:-0}"
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 SERIAL_LOG="${DIOSIX_SERIAL_LOG:-zig-out/serial.log}"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
@@ -18,6 +19,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --cli) CLI_MODE=1; shift ;;
         --no-rc) NO_RC=1; shift ;;
+        --defer-rc) DEFER_RC=1; shift ;;
         --rc-file) RC_FILE_ARG="$2"; shift 2 ;;
         --serial-log) SERIAL_LOG="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
@@ -194,10 +196,19 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 if RC_FILE=$(find_diosixrc); then
-    echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
     ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
-        "dsx agent set-key --stdin" < "$RC_FILE" || \
-        echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
+        "umask 077 && mkdir -p /run/diosix && cat > /run/diosix/host.diosixrc" \
+        < "$RC_FILE" || \
+        echo "Warning: Failed to stage credentials from ${RC_FILE}" >&2
+    if [ "$DEFER_RC" -eq 1 ]; then
+        echo "Credentials staged: ${RC_FILE} -> /run/diosix/host.diosixrc"
+        echo "Run 'dsx agent set-key' inside the guest when ready."
+    else
+        echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
+        ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
+            "dsx agent set-key --key-file /run/diosix/host.diosixrc" || \
+            echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
+    fi
 fi
 
 set +e

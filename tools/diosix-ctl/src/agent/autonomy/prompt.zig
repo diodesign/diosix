@@ -28,14 +28,6 @@ fn readClippedDoc(path: []const u8, max_bytes: usize) ?[]u8 {
 /// Builds the full system prompt including telemetry, sealed Principal rules
 /// & instructions, bilateral contract audit status, `<available_skills>`,
 /// and any skills loaded during earlier turns of this step.
-pub fn buildSystemPromptAlloc(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    scratchpad: []const u8,
-) ![]u8 {
-    return buildSystemPromptWithObsAlloc(allocator, client, scratchpad, "");
-}
-
 pub fn buildSystemPromptWithObsAlloc(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -56,7 +48,7 @@ pub fn buildSystemPromptWithObsAlloc(
             "`read_skill` or `read_skill_ref` actions with NO mutating " ++
             "actions and you will be invoked again with them loaded.\n" ++
             "Set \"done\":false when you need another turn to inspect " ++
-            "<observations> or child state (up to 5 turns); set " ++
+            "<observations> or child state (up to 6 turns); set " ++
             "\"done\":true once verified, which posts `task_receipt`.\n" ++
             "When [CONTRACT] status=BREACHED, do not thrash provisioning; " ++
             "report the breach clause on topic=\"ops\" and keep healthy " ++
@@ -68,9 +60,10 @@ pub fn buildSystemPromptWithObsAlloc(
             "- read_skill: {\"action\":\"read_skill\",\"skill\":\"NAME\"}\n" ++
             "- read_skill_ref: {\"action\":\"read_skill_ref\"," ++
             "\"skill\":\"NAME\",\"ref\":\"references/action-schemas.md\"}\n" ++
-            "- spawn_vm: name, [image, ram, leaf, tokens, budget_usd, " ++
-            "max_thinking]\n" ++
-            "- stop_vm: target | delegate_task: target, body\n" ++
+            "- spawn_vm: name, [image, ram, ram_quota, vcpus, packages, " ++
+            "leaf, tokens, budget_usd, max_thinking]\n" ++
+            "- hold_vm: target, [mode: restricted|jail] | stop_vm: target\n" ++
+            "- delegate_task: target, body\n" ++
             "- grant_quota: target, [tokens, budget_usd, max_thinking]\n" ++
             "- ssh_child: target, argv|cmd | run_cmd: argv (no shells)\n" ++
             "- write_file: path (/var/lib/diosix/agent/ or /tmp/), content\n" ++
@@ -352,31 +345,14 @@ pub fn runGrantQuotaCaptured(
     return capture.spawnCapturedSubprocess(allocator, &argv, true);
 }
 
-pub fn runGrantQuota(
-    allocator: std.mem.Allocator,
-    tgt: []const u8,
-    tokens: []const u8,
-    budget_usd: []const u8,
-    max_thinking: []const u8,
-) bool {
-    var r = runGrantQuotaCaptured(
-        allocator,
-        tgt,
-        tokens,
-        budget_usd,
-        max_thinking,
-    );
-    defer r.deinit(allocator);
-    return r.ok;
-}
-
 test "autonomy/prompt: builds system prompt cleanly with rules & XML" {
     std.testing.refAllDecls(@This());
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
-    const prompt = try buildSystemPromptAlloc(
+    const prompt = try buildSystemPromptWithObsAlloc(
         std.testing.allocator,
         &client,
         "skill body text",
+        "",
     );
     defer std.testing.allocator.free(prompt);
     try std.testing.expect(

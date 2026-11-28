@@ -267,20 +267,21 @@ flowchart LR
     H2 --> C2["Host 2 subtrees (`diosix0`:8485/8081/8080)"]
 ```
 
-* **Ed25519 host identity and child isolation:** Each host generates an Ed25519
-  node identity keypair (`/etc/diosix/keys/node.key` and `node.pub`) and signs
-  peer records with its node key, timestamp, active charter digest, and M-mode
-  conserved stake metrics. Firewall rules (`iptables.conf`) drop incoming
-  `diosix0` child traffic to TCP port `8486` so lateral host mesh connections
-  never bridge child subtrees.
-* **Generic thinking gateway and conserved budgets:** Parents mediate inference
-  over `diosix0:8081` (`POST /v1/infer`) using `minimal`, `low`, `medium`, and
-  `high` tiers, conserving total tokens and micro-USD budgets across every edge
-  of the tree without placing API secrets inside child VMs.
-* **Deterministic replica sharding:** Top-level autonomous agents (`dsx agent`)
-  sort live peer public keys and shard `[spec]` unit counts deterministically
-  across live hosts (`computeLocalUnitTarget`), automatically rebalancing
-  capacity without a single central coordinator.
+* Each host generates an Ed25519 node identity keypair
+  (`/var/lib/diosix/keys/node_ed25519` and `node_ed25519.pub`) and signs peer
+  records with its node key, sender timestamp (`last_seen_ts`), active charter
+  digest, and M-mode conserved stake metrics, while receivers track local
+  liveness separately (`local_seen_ts`) so persisted signatures stay intact.
+  Firewall rules (`iptables.conf`) drop incoming `diosix0` child traffic to TCP
+  port `8486` so lateral host mesh connections never bridge child subtrees.
+* Parents mediate inference over `diosix0:8081` (`POST /v1/infer`) using
+  `minimal`, `low`, `medium`, and `high` tiers, conserving total tokens and
+  micro-USD budgets across every edge of the tree without placing API secrets
+  inside child VMs.
+* Top-level autonomous agents (`dsx agent`) sort live peer public keys and
+  shard `[spec]` unit counts deterministically across live hosts
+  (`computeLocalUnitTarget`), automatically rebalancing capacity without a
+  single central coordinator.
 * Dissemination and consensus bind signed amendments down local parent boards
   and aggregate stake votes upward along tree edges (`SEAL_MISSION` and
   `VOTE_MISSION`). Peer records carry signed monotonic failover epochs checked

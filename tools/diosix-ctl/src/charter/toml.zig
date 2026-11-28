@@ -142,6 +142,24 @@ fn mergeUnitFields(dst: *WorkloadUnit, src: *const WorkloadUnit) void {
     if (src.max_instances != 4) dst.max_instances = src.max_instances;
     if (src.vcpus != 1) dst.vcpus = src.vcpus;
     if (src.ram_mb != 256) dst.ram_mb = src.ram_mb;
+    if (src.confidential_memory) dst.confidential_memory = true;
+    if (!src.allow_wan_egress) dst.allow_wan_egress = false;
+    if (src.forbid_volume_export) dst.forbid_volume_export = true;
+}
+
+fn applyIsolationKey(u: *WorkloadUnit, key: []const u8, val: []const u8) void {
+    const IsoKey = enum {
+        confidential_memory,
+        allow_wan_egress,
+        forbid_volume_export,
+    };
+    const is_t = std.mem.eql(u8, val, "true");
+    const k = std.meta.stringToEnum(IsoKey, key) orelse return;
+    switch (k) {
+        .confidential_memory => u.confidential_memory = is_t,
+        .allow_wan_egress => u.allow_wan_egress = is_t,
+        .forbid_volume_export => u.forbid_volume_export = is_t,
+    }
 }
 
 fn applyUnitKey(
@@ -165,7 +183,8 @@ fn applyUnitKey(
     };
     const idx = active_unit_idx.* orelse return;
     var u = &charter.units[idx];
-    const k = std.meta.stringToEnum(UnitKey, key) orelse return;
+    const k = std.meta.stringToEnum(UnitKey, key) orelse
+        return applyIsolationKey(u, key, val);
     switch (k) {
         .id => {
             for (0..idx) |prev_i| {
@@ -316,17 +335,12 @@ fn applyInvariantsKey(
             charter.require_quorum_for_volume_deletion =
                 std.mem.eql(u8, val, "true");
         },
-        .volume_deletion_timelock_sec => {
-            charter.volume_deletion_timelock_sec =
-                parseClampedU32(val, 86400);
-        },
-        .forbid_zero_replicas => {
-            charter.forbid_zero_replicas = std.mem.eql(u8, val, "true");
-        },
-        .forbid_unratified_encryption => {
-            charter.forbid_unratified_encryption =
-                std.mem.eql(u8, val, "true");
-        },
+        .volume_deletion_timelock_sec => charter.volume_deletion_timelock_sec =
+            parseClampedU32(val, 86400),
+        .forbid_zero_replicas => charter.forbid_zero_replicas =
+            std.mem.eql(u8, val, "true"),
+        .forbid_unratified_encryption => charter.forbid_unratified_encryption =
+            std.mem.eql(u8, val, "true"),
         .max_host_stake_pages => {
             const p = std.fmt.parseInt(u64, val, 10) catch 1_048_576;
             charter.max_host_stake_pages = if (p > 0) p else 1_048_576;
@@ -410,25 +424,9 @@ pub fn parseCharterToml(content: []const u8) !ParsedCharter {
             .spec => applySpecKey(&charter, key, val),
             .invariants => applyInvariantsKey(&charter, key, val),
             .isolation_unit => {
-                const IsolationKey = enum {
-                    confidential_memory,
-                    allow_wan_egress,
-                    forbid_volume_export,
-                };
                 const iso_name = iso_unit_buf[0..iso_unit_len];
                 if (charter.findOrCreateUnit(iso_name)) |u| {
-                    const is_t = std.mem.eql(u8, val, "true");
-                    if (std.meta.stringToEnum(IsolationKey, key)) |k| {
-                        switch (k) {
-                            .confidential_memory => {
-                                u.confidential_memory = is_t;
-                            },
-                            .allow_wan_egress => u.allow_wan_egress = is_t,
-                            .forbid_volume_export => {
-                                u.forbid_volume_export = is_t;
-                            },
-                        }
-                    }
+                    applyIsolationKey(u, key, val);
                 }
             },
             .unit => applyUnitKey(&charter, &active_unit_idx, key, val),

@@ -13,10 +13,12 @@ const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
 const gateway = @import("../gateway.zig");
 const net_http = @import("../../net/http.zig");
+const prompt_mod = @import("../autonomy/prompt.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 
 const AGENT_VOTED_PATH = sysconfig.AGENT_VOTED_PATH;
+const PENDING_VOTE_PATH = sysconfig.AGENT_WORK_DIR ++ "/pending-vote.toml";
 const MAX_VOTED_FILE_BYTES: usize = 64 * 1024;
 const MAX_BOARD_LIST_BYTES: usize = 512 * 1024;
 
@@ -122,17 +124,46 @@ fn consultAgentBrain(
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
 
+    const rules_raw: ?[]u8 = common.readBinaryFile(
+        sysconfig.MISSION_RULES_PATH,
+        1024,
+    ) catch null;
+    defer if (rules_raw) |rr| common.unmapBinaryFile(rr);
+    const rules_s: []const u8 = if (rules_raw) |rr| rr else "";
+    const active_opt = charter_ops.loadActiveCharterFile();
+    const prev_goal: []const u8 = if (active_opt) |*a| a.goal() else "";
+
+    var conf_u: usize = 0;
+    var wan_iso_u: usize = 0;
+    var no_exp_u: usize = 0;
+    for (parsed.units[0..parsed.unit_count]) |*u| {
+        if (u.confidential_memory) conf_u += 1;
+        if (!u.allow_wan_egress) wan_iso_u += 1;
+        if (u.forbid_volume_export) no_exp_u += 1;
+    }
+
     const prompt = allocator.print(
-        "Review signed Mission v{d} (sha256={s}, goal={s}, " ++
-            "min={d}, encrypt_volumes={}, wipe_volumes={}). " ++
-            "Respond JSON {{\"decision\":\"approve\"|\"reject\"}}.",
+        "Review signed Mission v{d} (sha256={s}, goal=\"{s}\", " ++
+            "prev_goal=\"{s}\", min={d}, units={d} [conf={d}, wan_iso={d}, " ++
+            "no_export={d}], encrypt_volumes={}, wipe_volumes={}, " ++
+            "deterministic_invariants=PASS).\n[PRINCIPAL_RULES]\n{s}\n" ++
+            "[/PRINCIPAL_RULES]\nRespond JSON {{\"decision\":\"approve\"|" ++
+            "\"reject\",\"summary\":\"...\"}}. Reject ONLY if it violates " ++
+            "[PRINCIPAL_RULES] or weakens security/audit guarantees; " ++
+            "approve if compliant.",
         .{
             parsed.version,
             &parsed.sha256_hex,
             parsed.goal(),
+            prev_goal,
             parsed.totalMinReplicas(),
+            parsed.unit_count,
+            conf_u,
+            wan_iso_u,
+            no_exp_u,
             parsed.encrypt_volumes,
             parsed.wipe_volumes,
+            rules_s,
         },
     ) catch return .none;
     defer allocator.free(prompt);
@@ -149,6 +180,29 @@ fn consultAgentBrain(
     defer res.deinit(allocator);
 
     return parseVoteDecisionAnswer(allocator, res.answer);
+}
+
+fn runDoasCharterVote(
+    toml_bytes: []const u8,
+    flag: [*:0]const u8,
+) bool {
+    const dp = prompt_mod.resolveDoasPrefix() orelse return false;
+    common.ensureParentDir(PENDING_VOTE_PATH);
+    common.writeFileWithMode(PENDING_VOTE_PATH, toml_bytes, 0o644) catch
+        return false;
+    const dsx_bin = sysconfig.resolveDsxBin();
+    const argv = [_:null]?[*:0]const u8{
+        dp,
+        dsx_bin.ptr,
+        "charter",
+        "vote",
+        "--file",
+        PENDING_VOTE_PATH,
+        flag,
+        "--json",
+        null,
+    };
+    return spawnLoggedSubprocess(&argv) == 0;
 }
 
 pub fn processParentBoardProposals(
@@ -199,6 +253,23 @@ pub fn processParentBoardProposals(
             continue;
         report.proposals_seen += 1;
 
+        const active_opt = charter_ops.loadActiveCharterFile();
+        if (active_opt) |act| {
+            if (std.mem.eql(u8, &act.sha256_bytes, &parsed.sha256_bytes)) {
+                continue;
+            }
+        } else if (client.dev_fd == null and parsed.version == 1) {
+            if (runDoasCharterVote(prop.value.toml, "--auto")) {
+                if (charter_ops.loadActiveCharterFile()) |adopted| {
+                    if (std.mem.eql(
+                        u8,
+                        &adopted.sha256_bytes,
+                        &parsed.sha256_bytes,
+                    )) continue;
+                }
+            }
+        }
+
         if (mmode.is_sealed != 0 and std.mem.eql(
             u8,
             &parsed.sha256_bytes,
@@ -229,16 +300,24 @@ pub fn processParentBoardProposals(
             recordVotedSha256(allocator, &parsed.sha256_hex);
             continue;
         }
+        if (active_opt) |act| {
+            if (parsed.version <= act.version) {
+                recordVotedSha256(allocator, &parsed.sha256_hex);
+                continue;
+            }
+        }
 
-        charter_ops.savePendingCharterFile(prop.value.toml);
-        if (self_info.child_count > 0) {
-            charter_ops.postProposalToBoard(
-                allocator,
-                lo,
-                sysconfig.DEFAULT_BOARD_PORT,
-                prop.value.toml,
-                &parsed,
-            ) catch {};
+        if (client.dev_fd != null) {
+            charter_ops.savePendingCharterFile(prop.value.toml);
+            if (self_info.child_count > 0) {
+                charter_ops.postProposalToBoard(
+                    allocator,
+                    lo,
+                    sysconfig.DEFAULT_BOARD_PORT,
+                    prop.value.toml,
+                    &parsed,
+                ) catch {};
+            }
         }
 
         // Deterministic constitutional guardrail vetoes before LLM brain runs.
@@ -251,16 +330,24 @@ pub fn processParentBoardProposals(
             .approve => .approve,
             .none => continue,
         };
-        const out = charter_ops.castMissionVote(
-            allocator,
-            client,
-            prop.value.toml,
-            mode,
-            sysconfig.DEFAULT_BOARD_PORT,
-        ) catch continue;
+        if (client.dev_fd == null) {
+            const flag: [*:0]const u8 = if (mode == .approve)
+                "--approve"
+            else
+                "--reject";
+            if (!runDoasCharterVote(prop.value.toml, flag)) continue;
+        } else {
+            _ = charter_ops.castMissionVote(
+                allocator,
+                client,
+                prop.value.toml,
+                mode,
+                sysconfig.DEFAULT_BOARD_PORT,
+            ) catch continue;
+        }
         recordVotedSha256(allocator, &parsed.sha256_hex);
         report.votes_cast += 1;
-        if (out.decision == .approve) {
+        if (mode == .approve) {
             report.votes_approved += 1;
         } else {
             report.votes_rejected += 1;
