@@ -62,41 +62,44 @@ fn parseU64Or(val: []const u8, fallback: u64) u64 {
     return std.fmt.parseInt(u64, val, 10) catch fallback;
 }
 
+const DEFAULT_TIER_MODELS = [4][]const u8{
+    "google/gemini-3.8-flash",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-neon",
+    "google/gemini-4-carbon",
+};
+
+fn setTierModelOverride(cfg: *AgentConfig, idx: usize, val: []const u8) void {
+    if (val.len == 0) return;
+    common.setFixedBuf(
+        &cfg.tiers[idx].model_buf,
+        &cfg.tiers[idx].model_len,
+        val,
+    );
+    if (!std.mem.eql(u8, val, DEFAULT_TIER_MODELS[idx])) {
+        cfg.tiers[idx].reason = .config_override;
+    }
+}
+
 fn applyTierKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
     const tk = std.meta.stringToEnum(TierKey, key) orelse return;
     switch (tk) {
-        .minimal_model => common.setFixedBuf(
-            &cfg.tiers[0].model_buf,
-            &cfg.tiers[0].model_len,
-            val,
-        ),
+        .minimal_model => setTierModelOverride(cfg, 0, val),
         .minimal_in_micros_1k => cfg.tiers[0].in_micros_1k =
             parseU64Or(val, cfg.tiers[0].in_micros_1k),
         .minimal_out_micros_1k => cfg.tiers[0].out_micros_1k =
             parseU64Or(val, cfg.tiers[0].out_micros_1k),
-        .low_model => common.setFixedBuf(
-            &cfg.tiers[1].model_buf,
-            &cfg.tiers[1].model_len,
-            val,
-        ),
+        .low_model => setTierModelOverride(cfg, 1, val),
         .low_in_micros_1k => cfg.tiers[1].in_micros_1k =
             parseU64Or(val, cfg.tiers[1].in_micros_1k),
         .low_out_micros_1k => cfg.tiers[1].out_micros_1k =
             parseU64Or(val, cfg.tiers[1].out_micros_1k),
-        .medium_model => common.setFixedBuf(
-            &cfg.tiers[2].model_buf,
-            &cfg.tiers[2].model_len,
-            val,
-        ),
+        .medium_model => setTierModelOverride(cfg, 2, val),
         .medium_in_micros_1k => cfg.tiers[2].in_micros_1k =
             parseU64Or(val, cfg.tiers[2].in_micros_1k),
         .medium_out_micros_1k => cfg.tiers[2].out_micros_1k =
             parseU64Or(val, cfg.tiers[2].out_micros_1k),
-        .high_model => common.setFixedBuf(
-            &cfg.tiers[3].model_buf,
-            &cfg.tiers[3].model_len,
-            val,
-        ),
+        .high_model => setTierModelOverride(cfg, 3, val),
         .high_in_micros_1k => cfg.tiers[3].in_micros_1k =
             parseU64Or(val, cfg.tiers[3].in_micros_1k),
         .high_out_micros_1k => cfg.tiers[3].out_micros_1k =
@@ -135,8 +138,8 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             if (p > 0) cfg.proxy_port = p;
         },
         .max_tokens => {
-            const t = std.fmt.parseInt(u32, val, 10) catch 512;
-            cfg.max_tokens = std.math.clamp(t, 32, 8192);
+            const t = std.fmt.parseInt(u32, val, 10) catch 2048;
+            cfg.max_tokens = std.math.clamp(t, 32, 16384);
         },
         .root_token_budget => cfg.root_token_budget =
             parseU64Or(val, cfg.root_token_budget),
@@ -182,6 +185,10 @@ const SecretKeyField = enum {
     api_key,
     endpoint,
     model,
+    minimal_model,
+    low_model,
+    medium_model,
+    high_model,
     default_thinking,
 };
 
@@ -218,6 +225,10 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
             .model => if (val.len > 0) {
                 common.setFixedBuf(&cfg.model_buf, &cfg.model_len, val);
             },
+            .minimal_model => setTierModelOverride(cfg, 0, val),
+            .low_model => setTierModelOverride(cfg, 1, val),
+            .medium_model => setTierModelOverride(cfg, 2, val),
+            .high_model => setTierModelOverride(cfg, 3, val),
             .default_thinking => {
                 if (cfg_mod.parseThinkingLevel(val)) |lvl| {
                     cfg.default_thinking = lvl;
@@ -318,8 +329,8 @@ test "agent/config/parser: TOML sections and secret file fields" {
     applySecretFileContent(
         &cfg2,
         "provider = \"openrouter\"\napi_key = \"sk-1\"\n" ++
-            "model = \"openai/o3\"\ndefault_thinking = \"high\"\n",
+            "model = \"google/gemini-4-carbon\"\ndefault_thinking = \"high\"\n",
     );
-    try t.expectEqualStrings("openai/o3", cfg2.model());
+    try t.expectEqualStrings("google/gemini-4-carbon", cfg2.model());
     try t.expectEqual(cfg_mod.ThinkingLevel.high, cfg2.default_thinking);
 }

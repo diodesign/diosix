@@ -17,7 +17,7 @@ const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const skills = @import("../skills.zig");
 const telemetry = @import("telemetry.zig");
-const vote = @import("../loop/vote.zig");
+const capture = @import("capture.zig");
 
 const MAX_PROMPT_DOC_BYTES: usize = 2048;
 
@@ -33,6 +33,15 @@ pub fn buildSystemPromptAlloc(
     client: *api.DiosixClient,
     scratchpad: []const u8,
 ) ![]u8 {
+    return buildSystemPromptWithObsAlloc(allocator, client, scratchpad, "");
+}
+
+pub fn buildSystemPromptWithObsAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    scratchpad: []const u8,
+    obs_xml: []const u8,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
@@ -46,13 +55,15 @@ pub fn buildSystemPromptAlloc(
             "<loaded_skills> lacks needed runbooks or schemas, emit ONLY " ++
             "`read_skill` or `read_skill_ref` actions with NO mutating " ++
             "actions and you will be invoked again with them loaded.\n" ++
-            "Once a turn executes any mutating action, the step finishes " ++
-            "and posts `task_receipt`.\n" ++
+            "Set \"done\":false when you need another turn to inspect " ++
+            "<observations> or child state (up to 5 turns); set " ++
+            "\"done\":true once verified, which posts `task_receipt`.\n" ++
             "When [CONTRACT] status=BREACHED, do not thrash provisioning; " ++
             "report the breach clause on topic=\"ops\" and keep healthy " ++
             "VMs running.\n" ++
             "Return strict JSON (max 8 actions): " ++
-            "{\"summary\":\"...\",\"actions\":[{\"action\":\"...\",...}]}\n" ++
+            "{\"summary\":\"...\",\"done\":true," ++
+            "\"actions\":[{\"action\":\"...\",...}]}\n" ++
             "Action fields:\n" ++
             "- read_skill: {\"action\":\"read_skill\",\"skill\":\"NAME\"}\n" ++
             "- read_skill_ref: {\"action\":\"read_skill_ref\"," ++
@@ -123,6 +134,9 @@ pub fn buildSystemPromptAlloc(
         try out.appendSlice(allocator, "<loaded_skills>\n");
         try out.appendSlice(allocator, scratchpad);
         try out.appendSlice(allocator, "\n</loaded_skills>\n");
+    }
+    if (obs_xml.len > 0) {
+        try out.appendSlice(allocator, obs_xml);
     }
 
     const obs = telemetry.collectNodeObservationAlloc(allocator, client) catch
@@ -276,17 +290,19 @@ pub fn resolveDoasPrefix() ?[*:0]const u8 {
 
 /// Applies token, USD, or thinking-tier budget grants to an authorized child
 /// VM via `dsx agent grant`.
-pub fn runGrantQuota(
+pub fn runGrantQuotaCaptured(
     allocator: std.mem.Allocator,
     tgt: []const u8,
     tokens: []const u8,
     budget_usd: []const u8,
     max_thinking: []const u8,
-) bool {
-    if (!isSafeChildName(tgt)) return false;
+) capture.ActionResult {
+    if (!isSafeChildName(tgt)) {
+        return capture.makeResult(allocator, false, 1, "", "unsafe target");
+    }
     const dsx_bin = sysconfig.resolveDsxBin();
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
-        return false;
+        return capture.makeResult(allocator, false, 1, "", "oom");
     defer allocator.free(tgt_z);
     const tok_z: ?[:0]u8 = if (isSafeBudgetToken(tokens))
         allocator.printSentinel("{s}", .{tokens}, 0) catch null
@@ -303,7 +319,9 @@ pub fn runGrantQuota(
     else
         null;
     defer if (tier_z) |v| allocator.free(v);
-    if (tok_z == null and usd_z == null and tier_z == null) return false;
+    if (tok_z == null and usd_z == null and tier_z == null) {
+        return capture.makeResult(allocator, false, 1, "", "no valid grant");
+    }
 
     var argv: [12:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
@@ -331,7 +349,25 @@ pub fn runGrantQuota(
         argv[argc + 1] = v.ptr;
         argc += 2;
     }
-    return vote.spawnLoggedSubprocess(&argv) == 0;
+    return capture.spawnCapturedSubprocess(allocator, &argv, true);
+}
+
+pub fn runGrantQuota(
+    allocator: std.mem.Allocator,
+    tgt: []const u8,
+    tokens: []const u8,
+    budget_usd: []const u8,
+    max_thinking: []const u8,
+) bool {
+    var r = runGrantQuotaCaptured(
+        allocator,
+        tgt,
+        tokens,
+        budget_usd,
+        max_thinking,
+    );
+    defer r.deinit(allocator);
+    return r.ok;
 }
 
 test "autonomy/prompt: builds system prompt cleanly with rules & XML" {

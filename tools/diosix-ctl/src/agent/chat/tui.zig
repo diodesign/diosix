@@ -13,8 +13,10 @@ const console = @import("../../console.zig");
 const net_http = @import("../../net/http.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const admin = @import("../admin.zig");
 const cfg_mod = @import("../config.zig");
 const skills = @import("../skills.zig");
+const compact = @import("compact.zig");
 pub const render = @import("render.zig");
 
 pub const showProgress = render.showProgress;
@@ -38,11 +40,13 @@ const SlashCmd = enum {
     @"/help",
     @"/?",
     @"/status",
+    @"/models",
     @"/skills",
     @"/skill",
     @"/contract",
     @"/board",
     @"/thinking",
+    @"/compact",
     @"/clear",
 };
 
@@ -114,11 +118,13 @@ pub fn tryHandleSlashCommand(
         .@"/help", .@"/?" => common.printStr(
             \\Commands:
             \\  /status              Show node provider, quota, charter & VMs
+            \\  /models              Show cached or probed BYOM tier models
             \\  /skills              List available agentskills.io skills
             \\  /skill <name> [ref]  Inspect a skill body or reference file
             \\  /contract            Audit active Charter & [contract.*]
             \\  /board [topic]       Inspect recent :8485 board events
             \\  /thinking [tier]     View or set minimal|low|medium|high
+            \\  /compact             Summarize and fold older chat turns
             \\  /clear               Clear screen and chat history
             \\  quit | exit | :q     Leave Diosix Agent Chat
             \\
@@ -135,6 +141,7 @@ pub fn tryHandleSlashCommand(
             defer allocator.free(ren);
             common.printFmt("{s}\n", .{ren});
         },
+        .@"/models" => admin.models.printTuiModelsSummary(allocator, client),
         .@"/skills" => {
             const items = skills.listSkills(allocator, null) catch return true;
             defer skills.freeSkills(allocator, items);
@@ -239,9 +246,32 @@ pub fn tryHandleSlashCommand(
                 );
             }
         },
+        .@"/compact" => {
+            const n = compact.compactTurns(
+                allocator,
+                client,
+                .{},
+                0,
+                true,
+            ) catch |e| {
+                common.printApiError("Compact chat history", e);
+                return true;
+            };
+            if (n == 0) {
+                common.printStr("Nothing new to compact.\n");
+            } else {
+                common.printFmt(
+                    "Compacted {d} turn(s) into {s}.\n",
+                    .{ n, sysconfig.AGENT_CHAT_SUMMARY_PATH },
+                );
+            }
+        },
         .@"/clear" => {
             var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
             if (common.toPathZ(sysconfig.AGENT_CHAT_HISTORY_PATH, &z_buf)) |z| {
+                _ = linux.unlink(z.ptr);
+            }
+            if (common.toPathZ(sysconfig.AGENT_CHAT_SUMMARY_PATH, &z_buf)) |z| {
                 _ = linux.unlink(z.ptr);
             }
             if (tty) console.writeAll(linux.STDOUT_FILENO, "\x1b[2J\x1b[H");

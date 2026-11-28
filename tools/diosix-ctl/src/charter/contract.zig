@@ -378,15 +378,17 @@ pub fn evaluatePrincipalContract(
 ) ContractAudit {
     var cfg = cfg_mod.loadAgentConfig(allocator, false);
     defer cfg.deinit();
-    const prov_ok = cfg.resolved_provider != .policy;
-    const qv = ledger.queryQuotaView(
-        allocator,
-        client,
-        &cfg,
-        false,
-        common.CID_SELF,
-        null,
-    ) catch ledger.QuotaView{};
+    const qv = ledger.queryLocalQuotaHttp(allocator, cfg.proxy_port) orelse
+        (ledger.queryQuotaView(
+            allocator,
+            client,
+            &cfg,
+            false,
+            common.CID_SELF,
+            null,
+        ) catch ledger.QuotaView{});
+    const prov_ok = (cfg.resolved_provider != .policy) or
+        (qv.provider != .policy);
     return evaluateContractWithInputs(&parsed.principal_contract, .{
         .provider_configured = prov_ok,
         .remaining_tokens = qv.remaining_tokens,

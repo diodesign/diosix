@@ -107,7 +107,7 @@ pub fn httpPostJson(
     if (fd_s < 0) return error.SocketFailed;
     const fd: i32 = @intCast(fd_s);
     defer _ = linux.close(fd);
-    net_http.setSocketTimeouts(fd, 35);
+    net_http.setSocketTimeouts(fd, 90);
 
     var addr: linux.sockaddr.in = .{
         .family = linux.AF.INET,
@@ -236,7 +236,7 @@ pub fn httpsPostJsonViaTool(
     const w_post = try allocator.printSentinel("--post-file={s}", .{req_p}, 0);
     defer allocator.free(w_post);
     const wget_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr, "-q",       "-T", "30",        "-t",       "1",
+        wget_bin.ptr, "-q",       "-T", "90",        "-t",       "1",
         w_cfg.ptr,    w_post.ptr, "-O", resp_zs.ptr, url_zs.ptr, null,
     };
     if (common.runSubprocess(wget_argv) != 0) return error.UpstreamLlmFailed;
@@ -245,12 +245,20 @@ pub fn httpsPostJsonViaTool(
     return allocator.dupe(u8, out_raw);
 }
 
-pub fn buildChatRequestJsonWithSystem(
+pub const ChatTurnMsg = struct {
+    role: []const u8 = "",
+    content: []const u8 = "",
+};
+
+pub fn buildChatMessagesWithFallbackAlloc(
     allocator: std.mem.Allocator,
     model: []const u8,
     system_prompt: []const u8,
+    history: []const ChatTurnMsg,
     prompt: []const u8,
     max_tokens: u32,
+    reasoning_effort_opt: ?[]const u8,
+    fallback_model_opt: ?[]const u8,
 ) ![]u8 {
     const sys_msg = if (system_prompt.len > 0)
         system_prompt
@@ -261,13 +269,116 @@ pub fn buildChatRequestJsonWithSystem(
     defer allocator.free(m_esc);
     const s_esc = try common.escapeJsonAlloc(allocator, sys_msg);
     defer allocator.free(s_esc);
-    const p_esc = try common.escapeJsonAlloc(allocator, prompt);
-    defer allocator.free(p_esc);
-    return allocator.print(
-        "{{\"model\":\"{s}\",\"max_tokens\":{d},\"messages\":[" ++
-            "{{\"role\":\"system\",\"content\":\"{s}\"}}," ++
-            "{{\"role\":\"user\",\"content\":\"{s}\"}}]}}",
-        .{ m_esc, max_tokens, s_esc, p_esc },
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"model\":\"{s}\",\"max_tokens\":{d}",
+        .{ m_esc, max_tokens },
+    );
+    const fb = fallback_model_opt orelse "";
+    if (fb.len > 0 and !std.mem.eql(u8, fb, model)) {
+        const fb_e = try common.escapeJsonAlloc(allocator, fb);
+        defer allocator.free(fb_e);
+        try out.print(allocator, ",\"models\":[\"{s}\",\"{s}\"]", .{
+            m_esc, fb_e,
+        });
+    }
+    const eff = reasoning_effort_opt orelse "";
+    if (eff.len > 0) {
+        const e_esc = try common.escapeJsonAlloc(allocator, eff);
+        defer allocator.free(e_esc);
+        try out.print(
+            allocator,
+            ",\"reasoning\":{{\"effort\":\"{s}\"}}",
+            .{e_esc},
+        );
+    }
+    try out.print(
+        allocator,
+        ",\"messages\":[{{\"role\":\"system\",\"content\":\"{s}\"}}",
+        .{s_esc},
+    );
+    for (history) |msg| {
+        if (msg.content.len == 0) continue;
+        if (!std.mem.eql(u8, msg.role, "user") and
+            !std.mem.eql(u8, msg.role, "assistant")) continue;
+        const c_esc = try common.escapeJsonAlloc(allocator, msg.content);
+        defer allocator.free(c_esc);
+        try out.print(
+            allocator,
+            ",{{\"role\":\"{s}\",\"content\":\"{s}\"}}",
+            .{ msg.role, c_esc },
+        );
+    }
+    if (prompt.len > 0) {
+        const p_esc = try common.escapeJsonAlloc(allocator, prompt);
+        defer allocator.free(p_esc);
+        try out.print(
+            allocator,
+            ",{{\"role\":\"user\",\"content\":\"{s}\"}}",
+            .{p_esc},
+        );
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn buildChatMessagesJsonAlloc(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    system_prompt: []const u8,
+    history: []const ChatTurnMsg,
+    prompt: []const u8,
+    max_tokens: u32,
+    reasoning_effort_opt: ?[]const u8,
+) ![]u8 {
+    return buildChatMessagesWithFallbackAlloc(
+        allocator,
+        model,
+        system_prompt,
+        history,
+        prompt,
+        max_tokens,
+        reasoning_effort_opt,
+        null,
+    );
+}
+
+pub fn buildChatRequestJsonWithReasoning(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    system_prompt: []const u8,
+    prompt: []const u8,
+    max_tokens: u32,
+    reasoning_effort_opt: ?[]const u8,
+) ![]u8 {
+    return buildChatMessagesJsonAlloc(
+        allocator,
+        model,
+        system_prompt,
+        &.{},
+        prompt,
+        max_tokens,
+        reasoning_effort_opt,
+    );
+}
+
+pub fn buildChatRequestJsonWithSystem(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    system_prompt: []const u8,
+    prompt: []const u8,
+    max_tokens: u32,
+) ![]u8 {
+    return buildChatRequestJsonWithReasoning(
+        allocator,
+        model,
+        system_prompt,
+        prompt,
+        max_tokens,
+        null,
     );
 }
 
@@ -344,4 +455,45 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
             "{}",
         ),
     );
+
+    const with_r = try buildChatRequestJsonWithReasoning(
+        t.allocator,
+        "google/gemini-3.8-flash",
+        "sys",
+        "hi",
+        2048,
+        "low",
+    );
+    defer t.allocator.free(with_r);
+    try t.expect(
+        std.mem.indexOf(u8, with_r, "\"reasoning\":{\"effort\":\"low\"}") !=
+            null,
+    );
+    const no_r = try buildChatRequestJsonWithSystem(
+        t.allocator,
+        "google/gemini-3.8-flash",
+        "sys",
+        "hi",
+        2048,
+    );
+    defer t.allocator.free(no_r);
+    try t.expect(std.mem.indexOf(u8, no_r, "\"reasoning\"") == null);
+
+    const hist = [_]ChatTurnMsg{
+        .{ .role = "system", .content = "ignored" },
+        .{ .role = "user", .content = "u1" },
+        .{ .role = "assistant", .content = "a1" },
+    };
+    const multi = try buildChatMessagesJsonAlloc(
+        t.allocator,
+        "google/gemini-4-hydrogen",
+        "sys",
+        &hist,
+        "u2",
+        2048,
+        null,
+    );
+    defer t.allocator.free(multi);
+    try t.expect(std.mem.indexOf(u8, multi, "\"content\":\"a1\"") != null);
+    try t.expect(std.mem.indexOf(u8, multi, "\"content\":\"ignored\"") == null);
 }

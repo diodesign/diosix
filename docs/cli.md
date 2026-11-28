@@ -907,27 +907,33 @@ brain while conserving tokens and micro-USD (`cost_micros_usd`). Guests can also
 launch the daemon with in-guest user hygiene via `/usr/sbin/diosix-agent-start`.
 
 ```bash
-dsx agent <status|ask|chat|skills|skill|set-key|quota|grant> [options]
+dsx agent <status|ask|chat|skills|skill|set-key|models|quota|grant> [options]
 dsx agent <hold|release|proxy|step|run> [options]
 ```
 
 Subcommands:
-* `status [--json]`: Shows resolved provider, model, default thinking tier,
-  endpoint, and whether the gateway (`:8081`) and agent daemon are running.
+* `status [--json]`: Shows resolved provider, active model and selection reason,
+  per-tier BYOM mappings (`minimal`, `low`, `medium`, `high`), default thinking
+  tier, endpoint, and whether the gateway (`:8081`) and agent daemon run.
 * `ask <prompt> [--thinking T] [--max-tokens N] [--format text|json] [--json]`:
   Queries the local or parent thinking gateway (`POST /v1/infer`) using the
   requested thinking level (`minimal`, `low`, `medium`, or `high`) and reports
-  exact token and micro-USD usage.
-* `chat [<message>] [--once <msg>] [--json]`: Opens an interactive terminal
-  user interface (TUI) operator session (or answers one turn with `--once`)
-  grounded on live VM telemetry, charter and `[contract.*]` status, `:8485`
-  board events, rolling `/var/lib/diosix/agent/chat_history.jsonl` context,
-  and on-demand `agentskills.io` skill bodies and references (`READ_SKILL:` /
-  `READ_SKILL_REF:`). Supports Up/Down prompt history, Tab completion, slash
-  commands (`/help`, `/status`, `/skills`, `/skill <name> [ref]`, `/contract`,
-  `/board [topic]`, `/thinking [tier]`, `/clear`), and exiting via `quit`,
-  `exit`, `:q`, or `Ctrl-D`. In offline `policy` mode, `chat` prints a concise
-  supervisor status card without exposing raw prompt markup.
+  exact token, micro-USD usage, `model_used`, and `model_reason`.
+* `chat [<message>] [--once <msg>] [--yes] [--json]`: Opens an interactive
+  terminal user interface (TUI) operator session (or answers one turn with
+  `--once`) grounded on pinned telemetry, charter and `[contract.*]` status,
+  `:8485` board events, structured multi-turn `messages[]` history, rolled
+  `<conversation_summary>` from `/var/lib/diosix/agent/chat_summary.md` (with
+  auto-compaction of evicted turns via the `minimal` tier), on-demand
+  `agentskills.io` skill loading (`READ_SKILL:` / `READ_SKILL_REF:`), and
+  up to 4 multi-turn `TOOL_CALL:` steps (`dsx_inspect` and confined
+  `read_file` run automatically; mutating actions prompt `[y/N]` interactively
+  or require `--yes` with `--once`). Supports Up/Down prompt history, Tab
+  completion, slash commands (`/help`, `/status`, `/models`, `/skills`,
+  `/skill <name> [ref]`, `/contract`, `/board [topic]`, `/thinking [tier]`,
+  `/compact`, `/clear`), a BYOM model/reason usage footer, and exiting via
+  `quit`, `exit`, `:q`, or `Ctrl-D`. In offline `policy` mode, `chat` prints a
+  concise supervisor status card without exposing raw prompt markup.
 * `skills [--json]`: Lists all seven built-in `diosix-*` platform skills under
   `/usr/share/diosix/skills/` alongside any deployed mission skills filtered by
   caller unit allowlists.
@@ -936,15 +942,33 @@ Subcommands:
   on `diosix-workload-provisioning`) opened with `openat(O_NOFOLLOW)` +
   `statx(AT.EMPTY_PATH)`.
 * `set-key [--provider <P>] [--key-file <path> | --stdin | --key <secret>]`
-  `[--endpoint <url>] [--model <id>] [--thinking <tier>] [--json]`: Stores
-  upstream provider credentials atomically (`0600`) on a root VM at
+  `[--endpoint <url>] [--model <id>] [--thinking <tier>] [--no-probe] [--json]`:
+  Stores upstream provider credentials atomically (`0600`) on a root VM at
   `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. `--key-file` and
   `--stdin` parse `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
-  `MODEL=...`, `THINKING=...`) or raw key files without exposing secrets in
-  command arguments.
-* `quota [<vm|cid|self>] [--json]`: Displays conserved token, micro-USD,
-  thinking-tier, and per-minute rate limits (`rpm`, `tpm`) from `GET /v1/quota`
-  or the gateway ledger.
+  `MODEL=...`, `MINIMAL_MODEL=...`, `LOW_MODEL=...`, `MEDIUM_MODEL=...`,
+  `HIGH_MODEL=...`, `THINKING=...`) or raw key files without exposing secrets
+  in command arguments. For OpenRouter keys (unless `--no-probe` is passed),
+  immediately queries `GET /api/v1/models/user`, caches allowed tier models
+  and pricing at `/var/lib/diosix/agent/resolved_models.toml` (keyed by a
+  SHA-256 `key_fp` fingerprint without writing any raw key), and logs `[byom]`
+  decisions to `/var/log/diosix-agent.log`.
+* `models [--refresh] [--json]`: Shows the active BYOM tier models, pricing
+  tier selection reasons (`default tier`, `configured tier override`, `MODEL`
+  `override`, `only model allowed by API key`, `remapped to key allowlist`,
+  `openrouter/auto fallback`, `steward diversity rotation`, `delegated to`
+  `parent :8081`, or `offline deterministic policy`), and cached OpenRouter
+  catalog preview. Pass `--refresh` on a root VM to re-query
+  `GET /api/v1/models/user` and update
+  `/var/lib/diosix/agent/resolved_models.toml`. OpenRouter calls also pass
+  `openrouter/auto` as a secondary route (`"models"` array, or honor
+  `@preset/<slug>`), retry on HTTP `403`/`404` rejections with
+  `openrouter/auto fallback`, settle exact upstream `usage.cost` into
+  micro-USD quotas, and audit every call under `[infer]` in
+  `/var/log/diosix-agent.log`.
+* `quota [<vm|cid|self>] [--json]`: Displays resolved provider, conserved
+  token, micro-USD, thinking-tier, and per-minute rate limits (`rpm`, `tpm`)
+  from `GET /v1/quota` or the gateway ledger.
 * `grant <vm|cid> [--tokens N|+N] [--budget-usd USD|+USD] [--max-thinking T]`
   `[--rpm N] [--tpm N] [--json]`: Delegates or tops up a direct child VM's token
   and USD budget within the caller's available ceiling and syncs child manifest
@@ -962,15 +986,26 @@ Subcommands:
 * `step [--json]`: Runs one reconciliation tick: audits bilateral
   `[contract.*]` clauses (`principal_contract_breach` on `contract` topic),
   syncs attenuated mission files from parent `:8080` `/v1/mission/` on child
-  VMs, polls charter proposals and votes via `VOTE_MISSION`, executes up to 3
+  VMs, polls charter proposals and votes via `VOTE_MISSION`, executes up to 5
   Observe-Act-Verify turns with progressive `agentskills.io` disclosure
-  (`read_skill`, `read_skill_ref`), grounded `topic=task` actions (`spawn_vm`
-  with automatic parent `/v1/images/diosix-node.elf` fetch on stewards,
-  `ssh_child`, `grant_quota`, `report_board`, `delegate_task`), heals unread
-  child `topic=alert` events (`repair_receipt`), and seals amendments on
-  top-level VMs.
+  (`read_skill`, `read_skill_ref`), bounded output capture + observation
+  masking (`ObsLog`), confined `read_file` checks, grounded `topic=task`
+  actions (`spawn_vm` with automatic parent `/v1/images/diosix-node.elf` fetch
+  on stewards, `ssh_child`, `grant_quota`, `report_board`, `delegate_task`),
+  heals unread child `topic=alert` events (`repair_receipt`), and seals
+  amendments on top-level VMs.
 * `run [--interval S] [--daemon]`: Runs `step` continuously every `S` seconds
   (default `5`).
+
+Default `[tiers]` models (`max_tokens = 2048`, with OpenRouter receiving
+`"reasoning": {"effort": "<tier>"}` per call unless `model` overrides tiers):
+
+| Thinking tier | Default model | Use case |
+| :--- | :--- | :--- |
+| `minimal` | `google/gemini-3.8-flash` | Low-cost background checks and compaction |
+| `low` (default) | `google/gemini-4-hydrogen` | Chat, task planning, and alert repairs |
+| `medium` | `google/gemini-4-neon` | Multi-step coding and debugging |
+| `high` | `google/gemini-4-carbon` | Deep fleet and security analysis |
 
 Examples:
 ```bash

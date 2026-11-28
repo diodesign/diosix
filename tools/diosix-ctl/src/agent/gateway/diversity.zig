@@ -7,14 +7,19 @@ const std = @import("std");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 
+pub const ModelSelection = struct {
+    model: []const u8,
+    reason: cfg_mod.ModelReason,
+};
+
 /// Deterministically rotates configured `steward_models` across child callers
 /// (`caller_cid >= CID_FIRST_CHILD`) to mitigate correlated blind spots across
 /// quorum stewards.
-pub fn selectModelForCaller(
+pub fn selectModelWithReason(
     cfg: *const cfg_mod.AgentConfig,
     caller_cid: usize,
     lvl: cfg_mod.ThinkingLevel,
-) []const u8 {
+) ModelSelection {
     if (caller_cid >= common.CID_FIRST_CHILD) {
         const csv = cfg.stewardModels();
         if (csv.len > 0) {
@@ -31,13 +36,23 @@ pub fn selectModelForCaller(
                 while (it2.next()) |raw| {
                     const m = common.trimWhitespace(raw);
                     if (m.len == 0) continue;
-                    if (idx == target_idx) return m;
+                    if (idx == target_idx) {
+                        return .{ .model = m, .reason = .steward_rotation };
+                    }
                     idx += 1;
                 }
             }
         }
     }
-    return cfg.tierModel(lvl);
+    return .{ .model = cfg.tierModel(lvl), .reason = cfg.tierReason(lvl) };
+}
+
+pub fn selectModelForCaller(
+    cfg: *const cfg_mod.AgentConfig,
+    caller_cid: usize,
+    lvl: cfg_mod.ThinkingLevel,
+) []const u8 {
+    return selectModelWithReason(cfg, caller_cid, lvl).model;
 }
 
 test "agent/gateway/diversity: rotates steward models across child CIDs" {
@@ -49,28 +64,27 @@ test "agent/gateway/diversity: rotates steward models across child CIDs" {
     common.setFixedBuf(
         &cfg.steward_models_buf,
         &cfg.steward_models_len,
-        "openai/gpt-4o-mini,anthropic/claude-3.5-sonnet," ++
-            "google/gemini-2.5-pro",
+        "google/gemini-3.8-flash,anthropic/claude-sonnet-4,openai/gpt-5",
     );
 
     try t.expectEqualStrings(
-        "openai/gpt-4o-mini",
+        "google/gemini-4-hydrogen",
         selectModelForCaller(&cfg, common.CID_PARENT, .low),
     );
     try t.expectEqualStrings(
-        "openai/gpt-4o-mini",
+        "google/gemini-3.8-flash",
         selectModelForCaller(&cfg, 2, .low),
     );
     try t.expectEqualStrings(
-        "anthropic/claude-3.5-sonnet",
+        "anthropic/claude-sonnet-4",
         selectModelForCaller(&cfg, 3, .low),
     );
     try t.expectEqualStrings(
-        "google/gemini-2.5-pro",
+        "openai/gpt-5",
         selectModelForCaller(&cfg, 4, .low),
     );
     try t.expectEqualStrings(
-        "openai/gpt-4o-mini",
+        "google/gemini-3.8-flash",
         selectModelForCaller(&cfg, 5, .low),
     );
 }

@@ -10,10 +10,12 @@ const common = @import("../common.zig");
 const gateway = @import("gateway.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
+pub const models = @import("admin/models.zig");
 pub const quota = @import("admin/quota.zig");
 
 pub const failExit = quota.failExit;
-pub const cmdSetKey = quota.cmdSetKey;
+pub const cmdSetKey = models.cmdSetKey;
+pub const cmdModels = models.cmdModels;
 pub const cmdQuota = quota.cmdQuota;
 pub const cmdGrant = quota.cmdGrant;
 pub const updateManifestLlmDirectives = quota.updateManifestLlmDirectives;
@@ -44,22 +46,36 @@ pub fn cmdStatus(
     const e_esc = common.escapeJsonAlloc(allocator, cfg.endpoint()) catch
         return;
     defer allocator.free(e_esc);
+    const sum = cfg_mod.byom.readCachedCatalogSummary(
+        sysconfig.AGENT_MODELS_CACHE_PATH,
+        &cfg,
+    );
 
     if (json_f) {
+        const r_esc = common.escapeJsonAlloc(
+            allocator,
+            cfg.tierReason(cfg.default_thinking).label(),
+        ) catch return;
+        defer allocator.free(r_esc);
+        const tj = models.formatTiersJsonAlloc(allocator, &sum) catch return;
+        defer allocator.free(tj);
         common.printFmt(
-            "{{\"provider\":\"{s}\",\"model\":\"{s}\",\"endpoint\":\"{s}\"," ++
+            "{{\"provider\":\"{s}\",\"model\":\"{s}\"," ++
+                "\"model_reason\":\"{s}\",\"endpoint\":\"{s}\"," ++
                 "\"default_thinking\":\"{s}\",\"has_parent\":{}," ++
                 "\"proxy_running\":{},\"agent_running\":{}," ++
-                "\"proxy_port\":{d}}}\n",
+                "\"proxy_port\":{d},\"tiers\":{s}}}\n",
             .{
                 @tagName(cfg.resolved_provider),
                 m_esc,
+                r_esc,
                 e_esc,
                 @tagName(cfg.default_thinking),
                 has_p,
                 proxy_pid != null,
                 agent_pid != null,
                 cfg.proxy_port,
+                tj,
             },
         );
         return;
@@ -72,7 +88,7 @@ pub fn cmdStatus(
     common.printFmt(
         \\=== Diosix Autonomous Node Agent ===
         \\  Resolved provider : {s}
-        \\  Model             : {s}
+        \\  Model             : {s} ({s})
         \\  Default thinking  : {s}
         \\  Endpoint          : {s}
         \\  LLM proxy (:{d})  : {s}
@@ -81,12 +97,19 @@ pub fn cmdStatus(
     , .{
         @tagName(cfg.resolved_provider),
         cfg.model(),
+        cfg.tierReason(cfg.default_thinking).label(),
         @tagName(cfg.default_thinking),
         ep_disp,
         cfg.proxy_port,
         if (proxy_pid != null) "running" else "stopped",
         if (agent_pid != null) "running" else "stopped",
     });
+    for (cfg_mod.byom.TIER_KEYS, 0..) |tk, idx| {
+        common.printFmt(
+            "  Tier {s:<12} : {s} ({s})\n",
+            .{ tk, sum.model(idx), sum.tier_reasons[idx].label() },
+        );
+    }
 }
 
 pub fn cmdAsk(
@@ -97,7 +120,7 @@ pub fn cmdAsk(
 ) void {
     var prompt_opt: ?[]const u8 = null;
     var req_thinking: ?cfg_mod.ThinkingLevel = null;
-    var max_out: u32 = 512;
+    var max_out: u32 = 2048;
     var format: []const u8 = "text";
 
     var i: usize = 1;
@@ -118,7 +141,7 @@ pub fn cmdAsk(
                 .@"--max-tokens", .@"-m" => {
                     const v = quota.takeArg(args, &i) orelse
                         return failExit();
-                    max_out = std.fmt.parseInt(u32, v, 10) catch 512;
+                    max_out = std.fmt.parseInt(u32, v, 10) catch 2048;
                 },
                 .@"--format", .@"-f" => {
                     format = quota.takeArg(args, &i) orelse "text";
@@ -160,8 +183,15 @@ pub fn cmdAsk(
         const p_esc = common.escapeJsonAlloc(allocator, res.provider) catch
             return;
         defer allocator.free(p_esc);
+        const m_esc = common.escapeJsonAlloc(allocator, res.model_used) catch
+            return;
+        defer allocator.free(m_esc);
+        const r_esc = common.escapeJsonAlloc(allocator, res.model_reason) catch
+            return;
+        defer allocator.free(r_esc);
         common.printFmt(
             "{{\"provider\":\"{s}\",\"thinking\":\"{s}\"," ++
+                "\"model_used\":\"{s}\",\"model_reason\":\"{s}\"," ++
                 "\"response\":\"{s}\",\"usage\":{{\"input_tokens\":{d}," ++
                 "\"output_tokens\":{d},\"total_tokens\":{d}," ++
                 "\"cost_micros_usd\":{d},\"remaining_tokens\":{d}," ++
@@ -169,6 +199,8 @@ pub fn cmdAsk(
             .{
                 p_esc,
                 @tagName(res.thinking_used),
+                m_esc,
+                r_esc,
                 a_esc,
                 res.usage.input_tokens,
                 res.usage.output_tokens,
@@ -184,6 +216,7 @@ pub fn cmdAsk(
 }
 
 test "agent/admin: AskOption enum and quota re-exports compile" {
+    _ = models;
     _ = quota;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(

@@ -26,6 +26,7 @@ const AgentSubcmd = enum {
     skills,
     skill,
     @"set-key",
+    models,
     quota,
     grant,
     hold,
@@ -59,6 +60,7 @@ fn printAgentUsage() void {
         \\  {s} agent skills [--json]             List agentskills.io skills
         \\  {s} agent skill <name> [--ref R]      Inspect a skill or reference
         \\  {s} agent set-key --provider P [--key] Set root API credentials
+        \\  {s} agent models [--refresh] [-j]   Inspect/probe BYOM tier models
         \\  {s} agent quota [<vm|cid|self>]       Show conserved LLM quota
         \\  {s} agent grant <vm|cid> [opts]       Grant token/USD child budget
         \\  {s} agent hold <vm|cid> [--mode M]    Apply containment hold
@@ -67,7 +69,9 @@ fn printAgentUsage() void {
         \\  {s} agent step [--json]               Run one autonomous step
         \\  {s} agent run [--interval S] [-d]     Run continuous agent daemon
         \\
-    , .{ exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe });
+    , .{
+        exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
+    });
 }
 
 pub fn cmdAgent(
@@ -112,6 +116,7 @@ pub fn cmdAgent(
         .skills => chat.cmdSkills(allocator, json_f),
         .skill => chat.cmdSkill(allocator, args, json_f),
         .@"set-key" => admin.cmdSetKey(allocator, client, args, json_f),
+        .models => admin.cmdModels(allocator, client, args, json_f),
         .quota => admin.cmdQuota(allocator, client, args, json_f),
         .grant => admin.cmdGrant(allocator, client, args, json_f),
         .hold => fence.cmdHold(allocator, client, args, json_f),

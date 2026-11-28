@@ -1,0 +1,457 @@
+// Agent API Key Persistence (`set-key`) & BYOM Catalog Inspection (`models`).
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const linux = std.os.linux;
+const api = @import("../../api.zig");
+const cfg_mod = @import("../config.zig");
+const common = @import("../../common.zig");
+const creds = @import("../config/creds.zig");
+const gateway = @import("../gateway.zig");
+const net_http = @import("../../net/http.zig");
+const quota = @import("quota.zig");
+const skills = @import("../skills.zig");
+const sysconfig = @import("../../sysconfig.zig");
+
+const MAX_CRED_INPUT_BYTES: usize = 16 * 1024;
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+
+const KeyOption = enum {
+    @"--provider",
+    @"--key",
+    @"-k",
+    @"--key-file",
+    @"-f",
+    @"--stdin",
+    @"--endpoint",
+    @"-e",
+    @"--model",
+    @"--thinking",
+    @"--no-probe",
+    @"--json",
+    @"-j",
+};
+
+const ModelCmdOption = enum {
+    @"--refresh",
+    @"-r",
+    @"--json",
+    @"-j",
+};
+
+fn readStdinLimitedAlloc(
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
+    var buf: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    while (true) {
+        const rc: isize = @bitCast(
+            linux.read(linux.STDIN_FILENO, &buf, buf.len),
+        );
+        if (rc == E_INTR) continue;
+        if (rc < 0) return error.ReadFailed;
+        if (rc == 0) break;
+        const n: usize = @intCast(rc);
+        if (out.items.len + n > max_bytes) return error.FileTooLarge;
+        try out.appendSlice(allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn readCredInputAlloc(
+    allocator: std.mem.Allocator,
+    use_stdin: bool,
+    key_file_opt: ?[]const u8,
+) ![]u8 {
+    if (use_stdin) {
+        return readStdinLimitedAlloc(allocator, MAX_CRED_INPUT_BYTES);
+    }
+    const path = key_file_opt orelse return error.MissingInput;
+    return skills.readRegularFileNoFollow(
+        allocator,
+        linux.AT.FDCWD,
+        path,
+        MAX_CRED_INPUT_BYTES,
+    );
+}
+
+fn unlinkModelsCache() void {
+    var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(sysconfig.AGENT_MODELS_CACHE_PATH, &p_buf)) |pz| {
+        _ = linux.unlink(pz.ptr);
+    }
+}
+
+fn probeLiveCatalogAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cfg: *cfg_mod.AgentConfig,
+) !cfg_mod.byom.ProbeSummary {
+    const url = try gateway.upstream.deriveCatalogUrlAlloc(
+        allocator,
+        cfg.endpoint(),
+    );
+    defer allocator.free(url);
+    const raw = try gateway.upstream.fetchOpenRouterCatalogAlloc(
+        allocator,
+        client,
+        url,
+        cfg.apiKey(),
+    );
+    defer allocator.free(raw);
+    const sum = try cfg_mod.byom.applyProbeCatalogJson(
+        allocator,
+        cfg,
+        raw,
+        sysconfig.AGENT_MODELS_CACHE_PATH,
+    );
+    gateway.upstream.logByomSummary(allocator, &sum);
+    return sum;
+}
+
+pub fn formatTiersJsonAlloc(
+    allocator: std.mem.Allocator,
+    sum: *const cfg_mod.byom.ProbeSummary,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '{');
+    for (cfg_mod.byom.TIER_KEYS, 0..) |tk, idx| {
+        if (idx > 0) try out.append(allocator, ',');
+        const m_e = try common.escapeJsonAlloc(allocator, sum.model(idx));
+        defer allocator.free(m_e);
+        const r_e = try common.escapeJsonAlloc(
+            allocator,
+            sum.tier_reasons[idx].label(),
+        );
+        defer allocator.free(r_e);
+        const p_e = try common.escapeJsonAlloc(allocator, sum.replaced(idx));
+        defer allocator.free(p_e);
+        try out.print(
+            allocator,
+            "\"{s}\":{{\"model\":\"{s}\",\"reason\":\"{s}\"," ++
+                "\"replaced\":\"{s}\"}}",
+            .{ tk, m_e, r_e, p_e },
+        );
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
+fn printTierResolutionLines(sum: *const cfg_mod.byom.ProbeSummary) void {
+    for (cfg_mod.byom.TIER_KEYS, 0..) |tk, idx| {
+        const rep = sum.replaced(idx);
+        if (rep.len > 0) {
+            common.printFmt(
+                "  {s:<7} : {s} ({s}) [was {s}]\n",
+                .{
+                    tk,
+                    sum.model(idx),
+                    sum.tier_reasons[idx].label(),
+                    rep,
+                },
+            );
+        } else {
+            common.printFmt(
+                "  {s:<7} : {s} ({s})\n",
+                .{ tk, sum.model(idx), sum.tier_reasons[idx].label() },
+            );
+        }
+    }
+}
+
+/// Persists root upstream API credentials and discovers key-allowed models.
+pub fn cmdSetKey(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    if (net_http.isHasParent(client)) {
+        common.printStr(
+            "Error: Child VMs cannot store upstream LLM keys; query parent.\n",
+        );
+        return quota.failExit();
+    }
+    var prov_opt: ?cfg_mod.AgentProvider = null;
+    var key_val: []const u8 = "";
+    var key_file_opt: ?[]const u8 = null;
+    var use_stdin = false;
+    var no_probe = false;
+    var endpoint_opt: ?[]const u8 = null;
+    var model_opt: ?[]const u8 = null;
+    var thinking_opt: ?cfg_mod.ThinkingLevel = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        const opt = std.meta.stringToEnum(KeyOption, s) orelse continue;
+        switch (opt) {
+            .@"--provider" => {
+                const v = quota.takeArg(args, &i) orelse
+                    return quota.failExit();
+                prov_opt = std.meta.stringToEnum(cfg_mod.AgentProvider, v);
+            },
+            .@"--key", .@"-k" => key_val = quota.takeArg(args, &i) orelse "",
+            .@"--key-file", .@"-f" => key_file_opt = quota.takeArg(args, &i),
+            .@"--stdin" => use_stdin = true,
+            .@"--no-probe" => no_probe = true,
+            .@"--endpoint", .@"-e" => endpoint_opt = quota.takeArg(args, &i),
+            .@"--model" => model_opt = quota.takeArg(args, &i),
+            .@"--thinking" => {
+                const v = quota.takeArg(args, &i) orelse
+                    return quota.failExit();
+                thinking_opt = cfg_mod.parseThinkingLevel(v) orelse {
+                    common.printStr("Error: Invalid thinking tier.\n");
+                    return quota.failExit();
+                };
+            },
+            .@"--json", .@"-j" => {},
+        }
+    }
+
+    var file_creds = cfg_mod.ParsedCredentials{};
+    defer file_creds.deinit();
+    if (use_stdin or key_file_opt != null) {
+        const raw = readCredInputAlloc(
+            allocator,
+            use_stdin,
+            key_file_opt,
+        ) catch |e| {
+            common.printApiError("Read credential input", e);
+            return quota.failExit();
+        };
+        defer {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+        }
+        file_creds = cfg_mod.parseCredentialsText(raw);
+    }
+
+    const eff_key = if (key_val.len > 0) key_val else file_creds.apiKey();
+    const eff_ep = endpoint_opt orelse
+        if (file_creds.endpoint().len > 0) file_creds.endpoint() else null;
+    const eff_mdl = model_opt orelse
+        if (file_creds.model().len > 0) file_creds.model() else null;
+    const eff_th = thinking_opt orelse file_creds.default_thinking;
+    const tier_models = [4][]const u8{
+        file_creds.tierModel(0),
+        file_creds.tierModel(1),
+        file_creds.tierModel(2),
+        file_creds.tierModel(3),
+    };
+    const prov = prov_opt orelse file_creds.provider orelse
+        (if (eff_key.len > 0) cfg_mod.AgentProvider.openrouter else {
+            common.printStr(
+                "Usage: dsx agent set-key [--provider <openrouter|" ++
+                    "opencode|local|policy>] [--key-file <path> | --stdin " ++
+                    "| --key <secret>] [--endpoint <url>] [--model <id>] " ++
+                    "[--thinking <tier>] [--no-probe]\n",
+            );
+            return quota.failExit();
+        });
+
+    if (prov == .parent or prov == .auto) {
+        common.printStr("Error: Invalid upstream secret provider.\n");
+        return quota.failExit();
+    }
+    unlinkModelsCache();
+    creds.writeSecretFullCredentialsToPath(
+        allocator,
+        sysconfig.LLM_SECRET_KEY_PATH,
+        prov,
+        eff_key,
+        eff_ep,
+        eff_mdl,
+        eff_th,
+        tier_models,
+    ) catch |e| {
+        common.printApiError("Store gateway API secret", e);
+        return quota.failExit();
+    };
+
+    var sum_opt: ?cfg_mod.byom.ProbeSummary = null;
+    var probe_err_name: ?[]const u8 = null;
+    if (prov == .openrouter and eff_key.len > 0 and !no_probe) {
+        var base = cfg_mod.loadBaseAgentConfig(allocator, false);
+        defer base.deinit();
+        if (probeLiveCatalogAlloc(allocator, client, &base)) |s| {
+            sum_opt = s;
+        } else |e| {
+            probe_err_name = @errorName(e);
+        }
+    }
+
+    if (json_f) {
+        if (sum_opt) |*s| {
+            const tj = formatTiersJsonAlloc(allocator, s) catch return;
+            defer allocator.free(tj);
+            common.printFmt(
+                "{{\"status\":\"saved\",\"provider\":\"{s}\"," ++
+                    "\"path\":\"{s}\",\"probed\":true," ++
+                    "\"allowed_count\":{d}," ++
+                    "\"remapped_count\":{d},\"tiers\":{s}}}\n",
+                .{
+                    @tagName(prov),
+                    sysconfig.LLM_SECRET_KEY_PATH,
+                    s.allowed_count,
+                    s.remapped_count,
+                    tj,
+                },
+            );
+        } else {
+            common.printFmt(
+                "{{\"status\":\"saved\",\"provider\":\"{s}\"," ++
+                    "\"path\":\"{s}\",\"probed\":false}}\n",
+                .{ @tagName(prov), sysconfig.LLM_SECRET_KEY_PATH },
+            );
+        }
+        return;
+    }
+
+    common.printFmt(
+        "✓ Saved root gateway provider '{s}' credentials ({s}).\n",
+        .{ @tagName(prov), sysconfig.LLM_SECRET_KEY_PATH },
+    );
+    if (sum_opt) |*s| {
+        common.printFmt(
+            "  Catalog : discovered {d} allowed model(s) ({d} remapped)\n",
+            .{ s.allowed_count, s.remapped_count },
+        );
+        printTierResolutionLines(s);
+    } else if (probe_err_name) |en| {
+        common.printFmt(
+            "  Note    : OpenRouter catalog probe skipped ({s}); " ++
+                "run 'dsx agent models --refresh' once online.\n",
+            .{en},
+        );
+    }
+}
+
+/// Formats and prints the BYOM tier routing report (shared by CLI and TUI).
+pub fn printModelsReport(
+    allocator: std.mem.Allocator,
+    cfg: *const cfg_mod.AgentConfig,
+    sum: *const cfg_mod.byom.ProbeSummary,
+    json_f: bool,
+) void {
+    if (json_f) {
+        const tj = formatTiersJsonAlloc(allocator, sum) catch return;
+        defer allocator.free(tj);
+        const pv = common.escapeJsonAlloc(allocator, sum.preview()) catch
+            return;
+        defer allocator.free(pv);
+        common.printFmt(
+            "{{\"provider\":\"{s}\",\"allowed_count\":{d}," ++
+                "\"remapped_count\":{d},\"allowed_preview\":\"{s}\"," ++
+                "\"tiers\":{s}}}\n",
+            .{
+                @tagName(cfg.resolved_provider),
+                sum.allowed_count,
+                sum.remapped_count,
+                pv,
+                tj,
+            },
+        );
+        return;
+    }
+    common.printFmt(
+        "BYOM Tier Routing (provider: {s}):\n",
+        .{@tagName(cfg.resolved_provider)},
+    );
+    if (sum.allowed_count > 0) {
+        common.printFmt(
+            "  Catalog : {d} allowed model(s) cached ({d} remapped)\n",
+            .{ sum.allowed_count, sum.remapped_count },
+        );
+    } else if (cfg.resolved_provider == .openrouter) {
+        common.printStr(
+            "  Catalog : unprobed (run 'dsx agent models --refresh')\n",
+        );
+    }
+    printTierResolutionLines(sum);
+    if (sum.preview_len > 0) {
+        common.printFmt("  Allowed : {s}\n", .{sum.preview()});
+    }
+}
+
+/// Displays cached or freshly probed BYOM tier models (`dsx agent models`).
+pub fn cmdModels(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    var refresh = false;
+    for (args[1..]) |a| {
+        const arg = std.mem.span(a);
+        const opt = std.meta.stringToEnum(ModelCmdOption, arg) orelse continue;
+        if (opt == .@"--refresh" or opt == .@"-r") refresh = true;
+    }
+    const has_p = net_http.isHasParent(client);
+    if (refresh) {
+        if (has_p) {
+            common.printStr(
+                "Error: Child VMs inherit parent gateway routing.\n",
+            );
+            return quota.failExit();
+        }
+        unlinkModelsCache();
+        var base = cfg_mod.loadBaseAgentConfig(allocator, false);
+        defer base.deinit();
+        if (base.resolved_provider != .openrouter or base.apiKey().len == 0) {
+            common.printStr(
+                "Error: --refresh requires an OpenRouter API key.\n",
+            );
+            return quota.failExit();
+        }
+        const sum = probeLiveCatalogAlloc(allocator, client, &base) catch |e| {
+            common.printApiError("Probe OpenRouter BYOM catalog", e);
+            return quota.failExit();
+        };
+        printModelsReport(allocator, &base, &sum, json_f);
+        return;
+    }
+    var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
+    defer cfg.deinit();
+    const sum = cfg_mod.byom.readCachedCatalogSummary(
+        sysconfig.AGENT_MODELS_CACHE_PATH,
+        &cfg,
+    );
+    printModelsReport(allocator, &cfg, &sum, json_f);
+}
+
+/// Prints the cached BYOM model routing report inside interactive TUI chat.
+pub fn printTuiModelsSummary(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+) void {
+    const has_p = net_http.isHasParent(client);
+    var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
+    defer cfg.deinit();
+    const sum = cfg_mod.byom.readCachedCatalogSummary(
+        sysconfig.AGENT_MODELS_CACHE_PATH,
+        &cfg,
+    );
+    printModelsReport(allocator, &cfg, &sum, false);
+}
+
+test "agent/admin/models: option enums compile cleanly" {
+    std.testing.refAllDecls(@This());
+    try std.testing.expectEqual(
+        KeyOption.@"--no-probe",
+        std.meta.stringToEnum(KeyOption, "--no-probe").?,
+    );
+    try std.testing.expectEqual(
+        ModelCmdOption.@"--refresh",
+        std.meta.stringToEnum(ModelCmdOption, "--refresh").?,
+    );
+}

@@ -1,9 +1,10 @@
 # Diosix Autonomy Action Schemas (`ActionKind`)
 
-Top-level JSON returned on every `dsx agent step` inference call:
+Top-level JSON returned on every `dsx agent step` inference call (`done`
+defaults to `true`; set `done: false` to observe tool results next turn):
 
 ```json
-{"summary": "Short receipt summary", "actions": [ /* up to 8 items */ ]}
+{"summary": "Short receipt summary", "done": true, "actions": [ /* up to 8 */ ]}
 ```
 
 Accepted type key in each item: `"action"` (or alias `"op"`). Body keys
@@ -144,4 +145,11 @@ Posts to `:8485` (child `target_cid` forced to `0`; parent topics `task`,
 Explicit no-op when telemetry shows desired state already holds:
 ```json
 {"action": "noop"}
+```
+
+## 14. `read_file`
+Reads up to 8 KiB of a regular non-symlink file inside confined agent/skill/log
+directories (no `.secret`, `/keys/`, `.ssh`, or `..`):
+```json
+{"action": "read_file", "path": "/var/lib/diosix/agent/chat_summary.md"}
 ```

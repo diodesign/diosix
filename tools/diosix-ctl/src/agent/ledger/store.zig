@@ -338,6 +338,7 @@ pub fn queryQuotaView(
         const kids = ml.sumOtherChildren(0);
         return .{
             .cid = 0,
+            .provider = cfg.resolved_provider,
             .max_tokens = ml.state.self_max_tokens,
             .used_tokens = ml.state.self_used_tokens,
             .reserved_tokens = ml.state.self_reserved_tokens,
@@ -360,9 +361,13 @@ pub fn queryQuotaView(
         };
     }
 
-    const c = ml.findChild(cid) orelse return .{ .cid = cid };
+    const c = ml.findChild(cid) orelse return .{
+        .cid = cid,
+        .provider = cfg.resolved_provider,
+    };
     return .{
         .cid = cid,
+        .provider = cfg.resolved_provider,
         .max_tokens = c.max_tokens,
         .used_tokens = c.used_tokens,
         .reserved_tokens = c.reserved_tokens,
@@ -376,6 +381,73 @@ pub fn queryQuotaView(
         .max_thinking = cfg_mod.parseThinkingLevel(c.max_thinking) orelse .low,
         .rpm_limit = c.rpm_limit,
         .tpm_limit = c.tpm_limit,
+    };
+}
+
+/// Queries live gateway quota and provider state from `127.0.0.1:port`.
+pub fn queryLocalQuotaHttp(
+    allocator: std.mem.Allocator,
+    port: u16,
+) ?QuotaView {
+    const lo = std.mem.nativeToBig(u32, 0x7f000001);
+    const resp = net_http.httpClientRequest(
+        allocator,
+        lo,
+        port,
+        "GET",
+        "/v1/quota",
+        null,
+        "",
+        64 * 1024,
+    ) catch return null;
+    defer resp.deinit(allocator);
+    if (resp.status >= 400) return null;
+    const QJson = struct {
+        cid: usize = 0,
+        provider: []const u8 = "policy",
+        max_tokens: u64 = 0,
+        used_tokens: u64 = 0,
+        reserved_tokens: u64 = 0,
+        delegated_tokens: u64 = 0,
+        remaining_tokens: u64 = 0,
+        max_cost_micros: u64 = 0,
+        used_cost_micros: u64 = 0,
+        reserved_cost_micros: u64 = 0,
+        delegated_cost_micros: u64 = 0,
+        remaining_cost_micros: u64 = 0,
+        max_thinking: []const u8 = "low",
+        rpm_limit: u32 = 0,
+        tpm_limit: u32 = 0,
+    };
+    const p = std.json.parseFromSlice(
+        QJson,
+        allocator,
+        resp.body,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+    ) catch return null;
+    defer p.deinit();
+    const v = p.value;
+    const prov = std.meta.stringToEnum(
+        cfg_mod.AgentProvider,
+        v.provider,
+    ) orelse .policy;
+    return .{
+        .cid = v.cid,
+        .provider = prov,
+        .max_tokens = v.max_tokens,
+        .used_tokens = v.used_tokens,
+        .reserved_tokens = v.reserved_tokens,
+        .delegated_tokens = v.delegated_tokens,
+        .remaining_tokens = v.remaining_tokens,
+        .max_cost_micros = v.max_cost_micros,
+        .used_cost_micros = v.used_cost_micros,
+        .reserved_cost_micros = v.reserved_cost_micros,
+        .delegated_cost_micros = v.delegated_cost_micros,
+        .remaining_cost_micros = v.remaining_cost_micros,
+        .max_thinking = cfg_mod.parseThinkingLevel(v.max_thinking) orelse
+            .low,
+        .rpm_limit = v.rpm_limit,
+        .tpm_limit = v.tpm_limit,
     };
 }
 

@@ -11,7 +11,7 @@ const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
-const vote = @import("../loop/vote.zig");
+const capture = @import("capture.zig");
 
 const MAX_ARGV_ITEMS: usize = 24;
 const MAX_KV_VAL_BYTES: usize = 4096;
@@ -43,15 +43,23 @@ pub fn validateArgvExec(
     return true;
 }
 
-pub fn runExecvCmd(
+pub fn runExecvCmdCaptured(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     argv_slice: []const []const u8,
-) bool {
+) capture.ActionResult {
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
-    if (!validateArgvExec(argv_slice, &cfg)) return false;
+    if (!validateArgvExec(argv_slice, &cfg)) {
+        return capture.makeResult(
+            allocator,
+            false,
+            1,
+            "",
+            "exec argv rejected by policy",
+        );
+    }
 
     var c_ptrs: [MAX_ARGV_ITEMS:null]?[*:0]const u8 = @splat(null);
     var owned: [MAX_ARGV_ITEMS]?[:0]u8 = @splat(null);
@@ -60,11 +68,23 @@ pub fn runExecvCmd(
     };
 
     for (argv_slice, 0..) |arg, idx| {
-        const z = allocator.dupeSentinel(u8, arg, 0) catch return false;
+        const z = allocator.dupeSentinel(u8, arg, 0) catch {
+            return capture.makeResult(allocator, false, 1, "", "oom");
+        };
         owned[idx] = z;
         c_ptrs[idx] = z.ptr;
     }
-    return vote.spawnLoggedSubprocess(&c_ptrs) == 0;
+    return capture.spawnCapturedSubprocess(allocator, &c_ptrs, true);
+}
+
+pub fn runExecvCmd(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    argv_slice: []const []const u8,
+) bool {
+    var res = runExecvCmdCaptured(allocator, client, argv_slice);
+    defer res.deinit(allocator);
+    return res.ok;
 }
 
 fn resolveSyncTargetIp(reg_text: []const u8, vm_name: []const u8) ?u32 {
@@ -288,6 +308,7 @@ fn validateShellTokensAndVars(cmd: []const u8) bool {
             i += 1;
             continue;
         }
+        if (c == '\r') return false;
         if (c == '$') {
             if (std.mem.startsWith(u8, cmd[i..], "$(cat $F)") or
                 std.mem.startsWith(u8, cmd[i..], "$F"))
@@ -323,7 +344,7 @@ fn validateShellTokensAndVars(cmd: []const u8) bool {
 pub fn isSafeChildSshCmd(cmd: []const u8) bool {
     if (cmd.len == 0 or cmd.len > 1536) return false;
     for (cmd) |c| {
-        if (c == 0 or c == '\r' or c == '`') return false;
+        if (c == 0 or c == '`') return false;
     }
     const denied_paths = [_][]const u8{
         "/dev/diosix", "/etc/diosix",     "/var/lib/diosix/",
@@ -401,6 +422,10 @@ test "agent/autonomy/exec: rejects shells and validates allowlisted argv" {
     try t.expect(
         !isSafeChildSshCmd("cat /var/lib/diosix/keys/id_management"),
     );
+    try t.expect(isSafeChildSshCmd(
+        "D=/tmp/c; printf 'HTTP/1.0 200 OK\r\n\r\nOK\n' > $D/r.http",
+    ));
+    try t.expect(!isSafeChildSshCmd("mkdir -p /tmp/a\rid"));
 
     const stop_reg =
         \\[[guest]]

@@ -62,6 +62,7 @@ pub const UsageSummary = struct {
 
 pub const QuotaView = struct {
     cid: usize = 0,
+    provider: cfg_mod.AgentProvider = .policy,
     max_tokens: u64 = 0,
     used_tokens: u64 = 0,
     reserved_tokens: u64 = 0,

@@ -11,14 +11,41 @@ const fence = @import("fence.zig");
 const ledger = @import("ledger.zig");
 const net_http = @import("../net/http.zig");
 pub const backend = @import("gateway/backend.zig");
+pub const upstream = backend.upstream;
 
+const llm = @import("llm.zig");
 const ThinkingLevel = cfg_mod.ThinkingLevel;
 pub const InferBackendResult = backend.InferBackendResult;
 pub const InferClientResult = backend.InferClientResult;
 pub const buildInferRequestJson = backend.buildInferRequestJson;
 pub const invokeTieredBackend = backend.invokeTieredBackend;
-pub const formatQuotaViewJsonAlloc = backend.formatQuotaViewJsonAlloc;
 pub const queryLocalGatewayOrDirect = backend.queryLocalGatewayOrDirect;
+pub const queryLocalGatewayWithHistory = backend.queryLocalGatewayWithHistory;
+
+pub fn formatQuotaViewJsonAlloc(
+    allocator: std.mem.Allocator,
+    q: ledger.QuotaView,
+) ![]u8 {
+    return allocator.print(
+        "{{\"cid\":{d},\"provider\":\"{s}\",\"max_tokens\":{d}," ++
+            "\"used_tokens\":{d},\"reserved_tokens\":{d}," ++
+            "\"delegated_tokens\":{d},\"remaining_tokens\":{d}," ++
+            "\"max_cost_micros\":{d},\"used_cost_micros\":{d}," ++
+            "\"reserved_cost_micros\":{d},\"delegated_cost_micros\":{d}," ++
+            "\"remaining_cost_micros\":{d},\"max_thinking\":\"{s}\"," ++
+            "\"rpm_limit\":{d},\"tpm_limit\":{d}}}\n",
+        .{
+            q.cid,                    @tagName(q.provider),
+            q.max_tokens,             q.used_tokens,
+            q.reserved_tokens,        q.delegated_tokens,
+            q.remaining_tokens,       q.max_cost_micros,
+            q.used_cost_micros,       q.reserved_cost_micros,
+            q.delegated_cost_micros,  q.remaining_cost_micros,
+            @tagName(q.max_thinking), q.rpm_limit,
+            q.tpm_limit,
+        },
+    );
+}
 
 pub fn writeJsonErr(
     cfd: i32,
@@ -76,8 +103,9 @@ pub fn handleInferPost(
         system: []const u8 = "",
         prompt: []const u8 = "",
         thinking: []const u8 = "",
-        max_output_tokens: u32 = 512,
+        max_output_tokens: u32 = 2048,
         format: []const u8 = "text",
+        messages: []const llm.ChatTurnMsg = &.{},
     };
     const parsed = std.json.parseFromSlice(
         InferReq,
@@ -95,8 +123,12 @@ pub fn handleInferPost(
         req_lvl = cfg_mod.parseThinkingLevel(r.thinking) orelse
             return writeJsonErr(cfd, 400, "Bad Request", "invalid_thinking");
     }
-    const max_out = std.math.clamp(r.max_output_tokens, 1, 4096);
-    const est_in = backend.approxTokens(r.system.len + r.prompt.len);
+    const max_out = std.math.clamp(r.max_output_tokens, 1, 8192);
+    var msg_bytes: usize = 0;
+    for (r.messages) |m| msg_bytes +|= m.role.len +| m.content.len;
+    const est_in = backend.approxTokens(
+        r.system.len +| r.prompt.len +| msg_bytes,
+    );
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
@@ -118,13 +150,14 @@ pub fn handleInferPost(
         null,
     ) catch |err| return mapGatewayErr(cfd, err, 500);
 
-    const back = backend.invokeTieredBackendForCaller(
+    const back = backend.invokeTieredBackendWithHistory(
         allocator,
         client,
         &cfg,
         caller_cid,
         res.thinking,
         r.system,
+        r.messages,
         r.prompt,
         max_out,
         r.format,
@@ -139,12 +172,13 @@ pub fn handleInferPost(
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
     }
 
-    const u = ledger.settleInference(
+    const u = ledger.settleInferenceWithCost(
         allocator,
         &cfg,
         res,
         back.input_tokens,
         back.output_tokens,
+        back.actual_cost_micros,
         null,
     ) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "settle_err");
@@ -152,9 +186,16 @@ pub fn handleInferPost(
     const ans_esc = common.escapeJsonAlloc(allocator, back.answer) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
     defer allocator.free(ans_esc);
+    const m_esc = common.escapeJsonAlloc(allocator, back.model_used) catch
+        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    defer allocator.free(m_esc);
+    const r_esc = common.escapeJsonAlloc(allocator, back.model_reason) catch
+        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    defer allocator.free(r_esc);
     const body = allocator.print(
         "{{\"answer\":\"{s}\",\"thinking_used\":\"{s}\"," ++
-            "\"provider\":\"{s}\"," ++
+            "\"provider\":\"{s}\",\"model_used\":\"{s}\"," ++
+            "\"model_reason\":\"{s}\"," ++
             "\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}," ++
             "\"total_tokens\":{d},\"cost_micros_usd\":{d}," ++
             "\"remaining_tokens\":{d},\"remaining_cost_micros_usd\":{d}}}}}\n",
@@ -162,6 +203,8 @@ pub fn handleInferPost(
             ans_esc,
             @tagName(res.thinking),
             @tagName(cfg.resolved_provider),
+            m_esc,
+            r_esc,
             u.input_tokens,
             u.output_tokens,
             u.total_tokens,
@@ -224,7 +267,7 @@ pub fn handleLegacyChatPost(
 ) void {
     const ChatReq = struct {
         messages: []const ChatMsg = &.{},
-        max_tokens: u32 = 512,
+        max_tokens: u32 = 2048,
     };
     const parsed = std.json.parseFromSlice(
         ChatReq,
@@ -252,7 +295,7 @@ pub fn handleLegacyChatPost(
     if (common.trimWhitespace(usr_msg).len == 0) {
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
-    const max_out = std.math.clamp(parsed.value.max_tokens, 1, 4096);
+    const max_out = std.math.clamp(parsed.value.max_tokens, 1, 8192);
     const est_in = backend.approxTokens(total_bytes);
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
@@ -296,12 +339,13 @@ pub fn handleLegacyChatPost(
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
     }
 
-    _ = ledger.settleInference(
+    _ = ledger.settleInferenceWithCost(
         allocator,
         &cfg,
         res,
         back.input_tokens,
         back.output_tokens,
+        back.actual_cost_micros,
         null,
     ) catch return writeJsonErr(
         cfd,
@@ -313,6 +357,9 @@ pub fn handleLegacyChatPost(
     const esc = common.escapeJsonAlloc(allocator, back.answer) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
     defer allocator.free(esc);
+    const m_esc = common.escapeJsonAlloc(allocator, back.model_used) catch
+        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    defer allocator.free(m_esc);
     const resp = allocator.print(
         "{{\"id\":\"diosix-gw-1\",\"object\":\"chat.completion\"," ++
             "\"model\":\"{s}\",\"choices\":[{{\"index\":0," ++
@@ -321,11 +368,7 @@ pub fn handleLegacyChatPost(
             "\"usage\":{{\"prompt_tokens\":{d}," ++
             "\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n",
         .{
-            backend.diversity.selectModelForCaller(
-                &cfg,
-                caller_cid,
-                res.thinking,
-            ),
+            m_esc,
             esc,
             back.input_tokens,
             back.output_tokens,

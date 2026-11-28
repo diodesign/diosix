@@ -19,6 +19,13 @@ pub const ParsedCredentials = struct {
     endpoint_len: usize = 0,
     model_buf: [128]u8 = @splat(0),
     model_len: usize = 0,
+    tier_models_buf: [4][128]u8 = .{
+        @splat(0),
+        @splat(0),
+        @splat(0),
+        @splat(0),
+    },
+    tier_models_len: [4]usize = .{ 0, 0, 0, 0 },
     default_thinking: ?cfg_mod.ThinkingLevel = null,
 
     pub fn deinit(self: *ParsedCredentials) void {
@@ -36,6 +43,11 @@ pub const ParsedCredentials = struct {
 
     pub fn model(self: *const ParsedCredentials) []const u8 {
         return self.model_buf[0..self.model_len];
+    }
+
+    pub fn tierModel(self: *const ParsedCredentials, idx: usize) []const u8 {
+        if (idx >= 4) return "";
+        return self.tier_models_buf[idx][0..self.tier_models_len[idx]];
     }
 };
 
@@ -59,6 +71,18 @@ const CredKey = enum {
     model,
     MODEL,
     DIOSIX_LLM_MODEL,
+    minimal_model,
+    MINIMAL_MODEL,
+    DIOSIX_MINIMAL_MODEL,
+    low_model,
+    LOW_MODEL,
+    DIOSIX_LOW_MODEL,
+    medium_model,
+    MEDIUM_MODEL,
+    DIOSIX_MEDIUM_MODEL,
+    high_model,
+    HIGH_MODEL,
+    DIOSIX_HIGH_MODEL,
     default_thinking,
     thinking,
     THINKING,
@@ -125,6 +149,34 @@ pub fn parseCredentialsText(raw: []const u8) ParsedCredentials {
             .model, .MODEL, .DIOSIX_LLM_MODEL => if (val.len > 0) {
                 common.setFixedBuf(&out.model_buf, &out.model_len, val);
             },
+            .minimal_model, .MINIMAL_MODEL, .DIOSIX_MINIMAL_MODEL => {
+                if (val.len > 0) common.setFixedBuf(
+                    &out.tier_models_buf[0],
+                    &out.tier_models_len[0],
+                    val,
+                );
+            },
+            .low_model, .LOW_MODEL, .DIOSIX_LOW_MODEL => if (val.len > 0) {
+                common.setFixedBuf(
+                    &out.tier_models_buf[1],
+                    &out.tier_models_len[1],
+                    val,
+                );
+            },
+            .medium_model, .MEDIUM_MODEL, .DIOSIX_MEDIUM_MODEL => {
+                if (val.len > 0) common.setFixedBuf(
+                    &out.tier_models_buf[2],
+                    &out.tier_models_len[2],
+                    val,
+                );
+            },
+            .high_model, .HIGH_MODEL, .DIOSIX_HIGH_MODEL => if (val.len > 0) {
+                common.setFixedBuf(
+                    &out.tier_models_buf[3],
+                    &out.tier_models_len[3],
+                    val,
+                );
+            },
             .default_thinking,
             .thinking,
             .THINKING,
@@ -152,13 +204,21 @@ pub fn parseCredentialsText(raw: []const u8) ParsedCredentials {
     return out;
 }
 
-pub fn formatSecretKeyFileAlloc(
+const TIER_SECRET_KEYS = [4][]const u8{
+    "minimal_model",
+    "low_model",
+    "medium_model",
+    "high_model",
+};
+
+pub fn formatSecretCredentialsAlloc(
     allocator: std.mem.Allocator,
     provider: AgentProvider,
     api_key: []const u8,
     endpoint_opt: ?[]const u8,
     model_opt: ?[]const u8,
     thinking_opt: ?cfg_mod.ThinkingLevel,
+    tier_models: [4][]const u8,
 ) ![]u8 {
     const ep = endpoint_opt orelse "";
     const mdl = model_opt orelse "";
@@ -168,19 +228,80 @@ pub fn formatSecretKeyFileAlloc(
     {
         return error.InvalidConfigValue;
     }
-    if (thinking_opt) |th| {
-        return allocator.print(
-            "provider = \"{s}\"\napi_key = \"{s}\"\n" ++
-                "endpoint = \"{s}\"\nmodel = \"{s}\"\n" ++
-                "default_thinking = \"{s}\"\n",
-            .{ @tagName(provider), api_key, ep, mdl, @tagName(th) },
-        );
+    var out: std.ArrayList(u8) = .empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
     }
-    return allocator.print(
+    try out.print(
+        allocator,
         "provider = \"{s}\"\napi_key = \"{s}\"\n" ++
             "endpoint = \"{s}\"\nmodel = \"{s}\"\n",
         .{ @tagName(provider), api_key, ep, mdl },
     );
+    if (thinking_opt) |th| {
+        try out.print(
+            allocator,
+            "default_thinking = \"{s}\"\n",
+            .{@tagName(th)},
+        );
+    }
+    for (tier_models, 0..) |tm, idx| {
+        if (tm.len == 0) continue;
+        if (!common.isSafeTomlBasicStr(tm)) return error.InvalidConfigValue;
+        try out.print(
+            allocator,
+            "{s} = \"{s}\"\n",
+            .{ TIER_SECRET_KEYS[idx], tm },
+        );
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn formatSecretKeyFileAlloc(
+    allocator: std.mem.Allocator,
+    provider: AgentProvider,
+    api_key: []const u8,
+    endpoint_opt: ?[]const u8,
+    model_opt: ?[]const u8,
+    thinking_opt: ?cfg_mod.ThinkingLevel,
+) ![]u8 {
+    return formatSecretCredentialsAlloc(
+        allocator,
+        provider,
+        api_key,
+        endpoint_opt,
+        model_opt,
+        thinking_opt,
+        .{ "", "", "", "" },
+    );
+}
+
+pub fn writeSecretFullCredentialsToPath(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    provider: AgentProvider,
+    api_key: []const u8,
+    endpoint_opt: ?[]const u8,
+    model_opt: ?[]const u8,
+    thinking_opt: ?cfg_mod.ThinkingLevel,
+    tier_models: [4][]const u8,
+) !void {
+    net_http.ensureParentDir(path);
+    const content = try formatSecretCredentialsAlloc(
+        allocator,
+        provider,
+        api_key,
+        endpoint_opt,
+        model_opt,
+        thinking_opt,
+        tier_models,
+    );
+    defer {
+        std.crypto.secureZero(u8, content);
+        allocator.free(content);
+    }
+    try common.writePrivateFile(path, content);
 }
 
 pub fn writeSecretCredentialsToPath(
@@ -192,20 +313,16 @@ pub fn writeSecretCredentialsToPath(
     model_opt: ?[]const u8,
     thinking_opt: ?cfg_mod.ThinkingLevel,
 ) !void {
-    net_http.ensureParentDir(path);
-    const content = try formatSecretKeyFileAlloc(
+    try writeSecretFullCredentialsToPath(
         allocator,
+        path,
         provider,
         api_key,
         endpoint_opt,
         model_opt,
         thinking_opt,
+        .{ "", "", "", "" },
     );
-    defer {
-        std.crypto.secureZero(u8, content);
-        allocator.free(content);
-    }
-    try common.writePrivateFile(path, content);
 }
 
 pub fn writeSecretKeyFile(
@@ -231,13 +348,13 @@ test "agent/config/creds: parses .diosixrc, raw keys, and formats TOML" {
     var rc = parseCredentialsText(
         \\# Diosix credentials
         \\export OPENROUTER_API_KEY="sk-or-test-123"
-        \\MODEL=openai/gpt-4o-mini
+        \\MODEL=google/gemini-3.8-flash
         \\THINKING=medium
     );
     defer rc.deinit();
     try t.expectEqual(AgentProvider.openrouter, rc.provider.?);
     try t.expectEqualStrings("sk-or-test-123", rc.apiKey());
-    try t.expectEqualStrings("openai/gpt-4o-mini", rc.model());
+    try t.expectEqualStrings("google/gemini-3.8-flash", rc.model());
     try t.expectEqual(cfg_mod.ThinkingLevel.medium, rc.default_thinking.?);
 
     var raw_key = parseCredentialsText("sk-or-raw-only\n");
@@ -250,11 +367,17 @@ test "agent/config/creds: parses .diosixrc, raw keys, and formats TOML" {
         .openrouter,
         "sk-1",
         "http://127.0.0.1:8080/v1/chat/completions",
-        "openai/o3",
+        "google/gemini-4-carbon",
         .high,
     );
     defer t.allocator.free(toml);
-    try t.expect(std.mem.indexOf(u8, toml, "model = \"openai/o3\"") != null);
+    try t.expect(
+        std.mem.indexOf(
+            u8,
+            toml,
+            "model = \"google/gemini-4-carbon\"",
+        ) != null,
+    );
     try t.expect(
         std.mem.indexOf(u8, toml, "default_thinking = \"high\"") != null,
     );

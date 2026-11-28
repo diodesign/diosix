@@ -43,8 +43,13 @@ Select the lowest tier adequate for the task (`max_thinking` ceiling):
 - `medium`: Multi-step service orchestration or unfamiliar error triage.
 - `high`: Reserved strictly for high-stakes governance or complex diagnostics.
 
-Never retry immediately on `429 quota_exceeded`. Report exhaustion via
-`report_board` (`topic = "ops"`) or request a top-up from `CID 0`.
+OpenRouter keys probe `GET /api/v1/models/user` into
+`/var/lib/diosix/agent/resolved_models.toml` (keyed by SHA-256 `key_fp`),
+remapping disallowed Gemini tiers across allowed key models or
+`openrouter/auto`, settling exact `usage.cost`, and exposing selection reasons
+via `dsx agent models` / `status`. Never retry immediately on
+`429 quota_exceeded`; report exhaustion via `report_board` (`topic = "ops"`)
+or request a top-up from `CID 0`.
 
 ## JSON Harness Actions
 

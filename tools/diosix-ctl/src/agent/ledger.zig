@@ -24,6 +24,7 @@ pub const parseTokenAmount = store.parseTokenAmount;
 pub const parseUsdToMicros = store.parseUsdToMicros;
 pub const resetChildQuota = store.resetChildQuota;
 pub const queryQuotaView = store.queryQuotaView;
+pub const queryLocalQuotaHttp = store.queryLocalQuotaHttp;
 
 fn checkAndBumpWindow(
     w_min: *i64,
@@ -183,12 +184,13 @@ pub fn reserveInference(
     };
 }
 
-pub fn settleInference(
+pub fn settleInferenceWithCost(
     allocator: std.mem.Allocator,
     cfg: *const cfg_mod.AgentConfig,
     res: Reservation,
     actual_in_tok: u64,
     actual_out_tok: u64,
+    actual_cost_micros_opt: ?u64,
     custom_path: ?[]const u8,
 ) !UsageSummary {
     var lk = try store.acquireLock(allocator, custom_path);
@@ -197,7 +199,7 @@ pub fn settleInference(
     defer ml.deinit(allocator);
 
     const actual_tok = actual_in_tok +| actual_out_tok;
-    const actual_cost = cfg.computeCostMicros(
+    const actual_cost = actual_cost_micros_opt orelse cfg.computeCostMicros(
         res.thinking,
         actual_in_tok,
         actual_out_tok,
@@ -254,6 +256,25 @@ pub fn settleInference(
         .remaining_cost_micros_usd = c.max_cost_micros -|
             (c.used_cost_micros +| c.reserved_cost_micros),
     };
+}
+
+pub fn settleInference(
+    allocator: std.mem.Allocator,
+    cfg: *const cfg_mod.AgentConfig,
+    res: Reservation,
+    actual_in_tok: u64,
+    actual_out_tok: u64,
+    custom_path: ?[]const u8,
+) !UsageSummary {
+    return settleInferenceWithCost(
+        allocator,
+        cfg,
+        res,
+        actual_in_tok,
+        actual_out_tok,
+        null,
+        custom_path,
+    );
 }
 
 pub fn abortInference(

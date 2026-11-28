@@ -5,26 +5,32 @@ description: >-
   sync, shell-free run_cmd and ssh_child validators, write_file, and sync_http.
 license: MIT
 allowed-tools: >-
-  dsx-pkg dsx-ssh write_file install_pkg run_cmd ssh_child sync_http
+  dsx-pkg dsx-ssh read_file write_file install_pkg run_cmd ssh_child sync_http
 ---
 # Workload Provisioning & Action Execution
 
-Autonomous `dsx agent step` runs up to **3 Observe-Act-Verify turns** per
+Autonomous `dsx agent step` runs up to **5 Observe-Act-Verify turns** per
 board task or alert before posting a `task_receipt` (`repair_receipt` for
 alerts). Read `references/action-schemas.md` whenever you need exact field names
 or rejection rules for any JSON action.
 
-## 3-Turn Progressive Skill Loading
+## 5-Turn Observe-Act-Verify Loop
 
-- **Turn 1 (Observe):** If you are unsure of an action's exact fields or limits,
-  emit ONLY `read_skill` and/or `read_skill_ref` actions and ZERO mutating
-  actions. The harness appends the docs into `<loaded_skills>` and invokes Turn
-  2 immediately.
-- **Action Turn (Act):** Emit up to 8 grounded mutating actions (`spawn_vm`,
-  `install_pkg`, `write_file`, `run_cmd`, `ssh_child`, `sync_http`, `stop_vm`,
-  `grant_quota`, `delegate_task`, `report_board`). As soon as a turn runs any
-  mutating action, the loop finishes and posts `task_receipt` with SHA-256 of
-  the last written `/var/lib/diosix/agent/` or `/tmp/` artifact.
+- **Turn 1 (Observe):** If you are unsure of fields or state, emit
+  `read_skill`, `read_skill_ref`, `read_file`, or read-only `run_cmd` actions
+  with `"done": false`. The harness feeds `<loaded_skills>` and
+  `<observations>` (full latest turn stdout/stderr/exit code, masked older
+  turns, logs > 2 KiB offloaded to `/var/lib/diosix/agent/obs/`) into the
+  next turn.
+- **Action & Verify Turns (Act/Verify):** Emit up to 8 grounded actions
+  (`spawn_vm`, `install_pkg`, `read_file`, `write_file`, `run_cmd`,
+  `ssh_child`, `sync_http`, `stop_vm`, `grant_quota`, `delegate_task`,
+  `report_board`). Leave `"done": false` when you need another turn to inspect
+  action output, or omit / set `"done": true` once verified; failed live-LLM
+  actions automatically continue up to 5 turns for recovery.
+- **Interactive Chat (`dsx agent chat`):** Emit `TOOL_CALL: {...}` lines for
+  read-only `dsx_inspect` / `read_file` checks (automatic) or mutating actions
+  (operator confirms `[y/N]` unless `--yes` is passed).
 
 ## Package & Mission Inheritance (`:8080`)
 
@@ -37,28 +43,33 @@ or rejection rules for any JSON action.
 
 ## Hard Sandbox Gates (Prevent Silent Action Rejections)
 
-1. **`write_file`:** `path` MUST start with `/var/lib/diosix/agent/` or `/tmp/`
+1. **`read_file`:** Regular non-symlink files ONLY under
+   `/var/lib/diosix/agent/`, `/var/lib/diosix/charter/bundle/`,
+   `/usr/share/diosix/skills/`, `/run/diosix/agent/state/`, `/var/log/diosix*`,
+   or `/etc/diosix/agent.toml` (8 KiB cap; rejects `.secret`, `/keys/`, `.ssh`,
+   and `..`).
+2. **`write_file`:** `path` MUST start with `/var/lib/diosix/agent/` or `/tmp/`
    and contain no `..`. Writing anywhere else (`/etc`, `/root`, `/usr`) fails.
-2. **`run_cmd`:** Shell-free `execv` ONLY. First `argv` item must be an absolute
+3. **`run_cmd`:** Shell-free `execv` ONLY. First `argv` item must be an absolute
    path in `allowed_exec_bins` (default: `/usr/sbin/dsx`, `/usr/bin/dsx`,
    `/usr/sbin/diosix-ctl`, `/sbin/ip`, `/usr/sbin/iptables`, `/sbin/apk`,
    `/usr/bin/wget`). Shell binaries (`sh`, `ash`, `dash`, `bash`, `zsh`) are
    always rejected.
-3. **`ssh_child`:** Blocked for protected VMs (`confidential`, `steward`,
+4. **`ssh_child`:** Blocked for protected VMs (`confidential`, `steward`,
    `standby_root`, `trusted`). Prefer `argv` array (validated identically to
    `run_cmd`, shell-escaped automatically). If using `cmd`, it MUST NOT mention
    denied paths (`/dev/diosix`, `/etc/diosix`, `/var/lib/diosix/`, `.ssh`,
    `authorized_keys`, `id_management`, `/etc/shadow`, `/etc/passwd`) or denied
    binaries (`ssh`, `dbclient`, `dsx`, `doas`, `sudo`, `su`, `eval`, `export`),
-   backticks, `\r`, or arbitrary `$` variables (only `$PATH`, `$D`, `$F`, `$!`,
-   and `$(cat $F)` with safe `PATH=...`, `D=/var/lib/diosix-kv` or `/tmp/...`,
-   `F=$D/...` assignments are allowed).
-4. **`sync_http`:** Requires `port >= 1024`, safe `key` (`[A-Za-z0-9_.-]`), and
+   backticks, unquoted `\r`, or arbitrary `$` variables (only `$PATH`, `$D`,
+   `$F`, `$!`, and `$(cat $F)` with safe `PATH=...`, `D=/var/lib/diosix-kv` or
+   `/tmp/...`, `F=$D/...` assignments are allowed).
+5. **`sync_http`:** Requires `port >= 1024`, safe `key` (`[A-Za-z0-9_.-]`), and
    live unprotected `from_vm`/`to_vm` entries in `/run/diosix/guests.toml`.
 
 ## Load Complete Reference Examples
 
-Emit on Turn 1 to inspect all 13 action schemas in detail:
+Emit on Turn 1 to inspect all 14 action schemas in detail:
 
 ```json
 {

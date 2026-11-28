@@ -99,6 +99,11 @@ pub const WHISPER_SPOOL_PATH = "/var/lib/diosix/charter/whispers.log";
 pub const CONTRACT_STATE_PATH = "/var/lib/diosix/agent/contract_state.toml";
 pub const AGENT_CHAT_HISTORY_PATH =
     "/var/lib/diosix/agent/chat_history.jsonl";
+pub const AGENT_CHAT_SUMMARY_PATH =
+    "/var/lib/diosix/agent/chat_summary.md";
+pub const AGENT_OBS_DIR = "/var/lib/diosix/agent/obs";
+pub const AGENT_MODELS_CACHE_PATH =
+    "/var/lib/diosix/agent/resolved_models.toml";
 pub const INSTALL_RECEIPT_PATH = "/var/lib/diosix/install.receipt";
 pub const AUTHORIZED_PASSKEYS_PATH =
     "/var/lib/diosix/keys/authorized_passkeys";

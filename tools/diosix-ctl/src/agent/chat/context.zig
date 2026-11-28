@@ -63,42 +63,18 @@ fn appendBoardTopicClip(
     }
 }
 
-fn appendRollingHistory(
+fn appendSummarySection(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    summary_path: []const u8,
 ) !void {
-    const raw = common.readBinaryFile(
-        sysconfig.AGENT_CHAT_HISTORY_PATH,
-        64 * 1024,
-    ) catch return;
+    const raw = common.readBinaryFile(summary_path, 4096) catch return;
     defer common.unmapBinaryFile(raw);
-
-    var lines = std.ArrayList([]const u8).empty;
-    defer lines.deinit(allocator);
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    while (it.next()) |line| {
-        const trimmed = common.trimWhitespace(line);
-        if (trimmed.len == 0) continue;
-        if (std.mem.indexOf(u8, trimmed, "<available_skills>") != null or
-            std.mem.indexOf(u8, trimmed, "READ_SKILL:") != null)
-        {
-            continue;
-        }
-        try lines.append(allocator, trimmed);
-    }
-    if (lines.items.len == 0) return;
-
-    const start = if (lines.items.len > MAX_CHAT_HISTORY_LINES)
-        lines.items.len - MAX_CHAT_HISTORY_LINES
-    else
-        0;
-    try out.appendSlice(allocator, "<chat_history>\n");
-    for (lines.items[start..]) |ln| {
-        const clip = @min(ln.len, 512);
-        try out.appendSlice(allocator, ln[0..clip]);
-        try out.append(allocator, '\n');
-    }
-    try out.appendSlice(allocator, "</chat_history>\n");
+    const trimmed = common.trimWhitespace(raw);
+    if (trimmed.len == 0) return;
+    try out.appendSlice(allocator, "<conversation_summary>\n");
+    try out.appendSlice(allocator, trimmed);
+    try out.appendSlice(allocator, "\n</conversation_summary>\n");
 }
 
 fn appendSkillSection(
@@ -251,6 +227,22 @@ pub fn buildChatContextAlloc(
     question: []const u8,
     extra_loaded: []const u8,
 ) ![]u8 {
+    return buildChatContextWithObsAlloc(
+        allocator,
+        client,
+        question,
+        extra_loaded,
+        "",
+    );
+}
+
+pub fn buildChatContextWithObsAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    question: []const u8,
+    extra_loaded: []const u8,
+    obs_xml: []const u8,
+) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
@@ -271,8 +263,34 @@ pub fn buildChatContextAlloc(
     } else {
         try out.appendSlice(
             allocator,
-            "Requested skills are now in <loaded_skills>; answer the " ++
-                "operator directly without emitting READ_SKILL again.\n",
+            "Requested skills are now in <loaded_skills>; answer without " ++
+                "repeating READ_SKILL.\n",
+        );
+    }
+    if (obs_xml.len == 0) {
+        try out.appendSlice(
+            allocator,
+            "For read-only checks reply ONLY with `TOOL_CALL: {...}` " ++
+                "lines: `read_file` " ++
+                "({\"tool\":\"read_file\",\"path\":\"...\"}) or " ++
+                "`dsx_inspect` " ++
+                "({\"tool\":\"dsx_inspect\",\"argv\":[...]}).\n" ++
+                "Allowed `dsx_inspect` argv: [\"list\"], " ++
+                "[\"agent\",\"quota\"], [\"agent\",\"status\"], " ++
+                "[\"agent\",\"models\"], [\"board\",\"list\"], " ++
+                "[\"charter\",\"status\"]. Top-level [\"quota\"] is " ++
+                "denied; use [\"agent\",\"quota\"].\n" ++
+                "For mutating actions (`spawn_vm`, `stop_vm`, " ++
+                "`run_cmd`, `ssh_child`, `install_pkg`, `grant_quota`, " ++
+                "`write_file`, `report_board`, `delegate_task`, " ++
+                "`sync_http`), emit `TOOL_CALL: {...}` and wait.\n",
+        );
+    } else {
+        try out.appendSlice(
+            allocator,
+            "Tool results are now in <observations>. If they answer " ++
+                "the prompt, reply now in plain prose without " ++
+                "TOOL_CALL. Never repeat an executed TOOL_CALL.\n",
         );
     }
 
@@ -380,7 +398,12 @@ pub fn buildChatContextAlloc(
         try appendMentionedSkills(allocator, &out, &.{}, "", extra_loaded);
     }
 
-    try appendRollingHistory(allocator, &out);
+    try appendSummarySection(
+        allocator,
+        &out,
+        sysconfig.AGENT_CHAT_SUMMARY_PATH,
+    );
+    if (obs_xml.len > 0) try out.appendSlice(allocator, obs_xml);
     return out.toOwnedSlice(allocator);
 }
 

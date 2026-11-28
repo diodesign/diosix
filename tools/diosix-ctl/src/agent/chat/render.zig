@@ -49,17 +49,29 @@ pub fn printSkillTrace(tty: bool, loaded_label: []const u8) void {
 pub fn printUsageFooter(
     tty: bool,
     provider: []const u8,
+    model_used: []const u8,
+    model_reason: []const u8,
     tier: cfg_mod.ThinkingLevel,
     u: ledger.UsageSummary,
 ) void {
     const cost_c = u.cost_micros_usd / 100;
     const rem_c = u.remaining_cost_micros_usd / 10_000;
+    const m_disp = if (model_used.len > 0) model_used else provider;
+    const show_rsn = model_reason.len > 0 and
+        !std.mem.eql(u8, model_reason, "default");
+    const r_open: []const u8 = if (show_rsn) " (" else "";
+    const r_mid: []const u8 = if (show_rsn) model_reason else "";
+    const r_close: []const u8 = if (show_rsn) ")" else "";
     if (tty) {
         common.printFmt(
-            "  {s}[{s} · {s} · {d} tok · ${d}.{d:0>4} · rem ${d}.{d:0>2}]{s}\n",
+            "  {s}[{s}{s}{s}{s} · {s} · {d} tok · ${d}.{d:0>4} · " ++
+                "rem ${d}.{d:0>2}]{s}\n",
             .{
                 ANSI_DIM,
-                provider,
+                m_disp,
+                r_open,
+                r_mid,
+                r_close,
                 @tagName(tier),
                 u.total_tokens,
                 cost_c / 10_000,
@@ -71,8 +83,8 @@ pub fn printUsageFooter(
         );
     } else {
         common.printFmt(
-            "[{s} · {s} · {d} tok]\n",
-            .{ provider, @tagName(tier), u.total_tokens },
+            "[{s}{s}{s}{s} · {s} · {d} tok]\n",
+            .{ m_disp, r_open, r_mid, r_close, @tagName(tier), u.total_tokens },
         );
     }
 }
@@ -173,10 +185,11 @@ pub fn printWelcomeBanner(
             return
     else
         allocator.print(
-            "Model: {s} · {s} · tier {s}",
+            "Model: {s} · {s} ({s}) · tier {s}",
             .{
                 @tagName(cfg.resolved_provider),
-                cfg.model(),
+                cfg.tierModel(eff_tier),
+                cfg.tierReason(eff_tier).label(),
                 @tagName(eff_tier),
             },
         ) catch return;
@@ -192,7 +205,7 @@ pub fn printWelcomeBanner(
     ) catch return;
     defer allocator.free(l3);
     const l4 =
-        "/help commands · /status node · /skills list · /thinking · quit";
+        "/help · /status · /models · /skills · /thinking · quit";
 
     if (!tty) {
         common.printFmt("Diosix Agent ({s} | {s})\n", .{ l1, l2 });
@@ -248,11 +261,12 @@ pub fn formatSupervisorStatusAlloc(
         )
     else
         try allocator.print(
-            "- Provider: {s} (`{s}`, thinking `{s}`)\n",
+            "- Provider: {s} (`{s}`, thinking `{s}` — {s})\n",
             .{
                 @tagName(cfg.resolved_provider),
-                cfg.model(),
+                cfg.tierModel(eff_tier),
                 @tagName(eff_tier),
+                cfg.tierReason(eff_tier).label(),
             },
         );
     defer allocator.free(pl);

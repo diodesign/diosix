@@ -69,6 +69,7 @@ pub const AlertActionCeiling = struct {
             .delegate_task,
             .read_skill,
             .read_skill_ref,
+            .read_file,
             .noop,
             => false,
         };

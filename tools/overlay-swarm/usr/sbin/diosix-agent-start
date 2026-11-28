@@ -159,8 +159,12 @@ stop_agent
 mkdir -p "$WORK_DIR" "$RUN_AGENT" "$STATE_DIR" /var/log
 chown 0:0 "$RUN_AGENT"
 chmod 0755 "$RUN_AGENT"
-chown 1000:1000 "$WORK_DIR" "$STATE_DIR"
+chown -R 1000:1000 "$WORK_DIR" "$STATE_DIR"
 chmod 0750 "$WORK_DIR" "$STATE_DIR"
+if [ -f "${WORK_DIR}/resolved_models.toml" ]; then
+    chown 0:0 "${WORK_DIR}/resolved_models.toml"
+    chmod 0644 "${WORK_DIR}/resolved_models.toml"
+fi
 touch "$LOG_FILE"
 chown 1000:1000 "$LOG_FILE"
 chmod 0640 "$LOG_FILE"

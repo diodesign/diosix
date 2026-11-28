@@ -15,9 +15,14 @@ const cfg_mod = @import("config.zig");
 const gateway = @import("gateway.zig");
 const ledger = @import("ledger.zig");
 const skills = @import("skills.zig");
+const capture = @import("autonomy/capture.zig");
+pub const compact = @import("chat/compact.zig");
 pub const context = @import("chat/context.zig");
 pub const editor = @import("chat/editor.zig");
+pub const chat_tools = @import("chat/tools.zig");
 pub const tui = @import("chat/tui.zig");
+
+const MAX_CHAT_TURNS: usize = 4;
 
 const SkillOption = enum {
     @"--ref",
@@ -29,6 +34,8 @@ const SkillOption = enum {
 const ChatOption = enum {
     @"--once",
     @"-o",
+    @"--yes",
+    @"-y",
     @"--json",
     @"-j",
 };
@@ -167,62 +174,25 @@ pub fn buildChatContextAlloc(
     return context.buildChatContextAlloc(allocator, client, "", "");
 }
 
-fn appendChatHistory(
-    allocator: std.mem.Allocator,
-    question: []const u8,
-    answer: []const u8,
-) void {
-    const q_esc = common.escapeJsonAlloc(allocator, question) catch return;
-    defer allocator.free(q_esc);
-    const a_esc = common.escapeJsonAlloc(allocator, answer) catch return;
-    defer allocator.free(a_esc);
-    const line = allocator.print(
-        "{{\"ts\":{d},\"user\":\"{s}\",\"assistant\":\"{s}\"}}\n",
-        .{ common.nowUnixSec(), q_esc, a_esc },
-    ) catch return;
-    defer allocator.free(line);
-
-    net_http.ensureParentDir(sysconfig.AGENT_CHAT_HISTORY_PATH);
-    const old = common.readBinaryFile(
-        sysconfig.AGENT_CHAT_HISTORY_PATH,
-        64 * 1024,
-    ) catch null;
-    defer if (old) |o| common.unmapBinaryFile(o);
-
-    var kept = std.ArrayList([]const u8).empty;
-    defer kept.deinit(allocator);
-    if (old) |o| {
-        var it = std.mem.splitScalar(u8, o, '\n');
-        while (it.next()) |l| {
-            if (common.trimWhitespace(l).len > 0) {
-                kept.append(allocator, l) catch break;
-            }
-        }
-    }
-    const start: usize = if (kept.items.len > 19) kept.items.len - 19 else 0;
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    for (kept.items[start..]) |k| {
-        out.appendSlice(allocator, k) catch return;
-        out.append(allocator, '\n') catch return;
-    }
-    out.appendSlice(allocator, line) catch return;
-    common.writePrivateFile(sysconfig.AGENT_CHAT_HISTORY_PATH, out.items) catch
-        {};
-}
-
 fn printJsonChatTurn(
     allocator: std.mem.Allocator,
     prov: []const u8,
+    model_used: []const u8,
+    model_reason: []const u8,
     ans: []const u8,
 ) void {
     const a_esc = common.escapeJsonAlloc(allocator, ans) catch return;
     defer allocator.free(a_esc);
     const p_esc = common.escapeJsonAlloc(allocator, prov) catch return;
     defer allocator.free(p_esc);
+    const m_esc = common.escapeJsonAlloc(allocator, model_used) catch return;
+    defer allocator.free(m_esc);
+    const r_esc = common.escapeJsonAlloc(allocator, model_reason) catch return;
+    defer allocator.free(r_esc);
     common.printFmt(
-        "{{\"provider\":\"{s}\",\"response\":\"{s}\"}}\n",
-        .{ p_esc, a_esc },
+        "{{\"provider\":\"{s}\",\"model\":\"{s}\"," ++
+            "\"model_reason\":\"{s}\",\"response\":\"{s}\"}}\n",
+        .{ p_esc, m_esc, r_esc, a_esc },
     );
 }
 
@@ -231,6 +201,8 @@ fn answerChatTurn(
     client: *api.DiosixClient,
     question: []const u8,
     thinking_override: ?cfg_mod.ThinkingLevel,
+    auto_yes: bool,
+    is_once: bool,
     json_f: bool,
 ) void {
     const tty = console.isTty(linux.STDOUT_FILENO) and !json_f;
@@ -252,7 +224,13 @@ fn answerChatTurn(
         ) catch return;
         defer allocator.free(offline_msg);
         if (json_f) {
-            printJsonChatTurn(allocator, "policy", offline_msg);
+            printJsonChatTurn(
+                allocator,
+                "policy",
+                cfg.tierModel(.low),
+                cfg_mod.ModelReason.offline_policy.label(),
+                offline_msg,
+            );
         } else {
             const ren = tui.renderMarkdownAlloc(
                 allocator,
@@ -265,65 +243,58 @@ fn answerChatTurn(
         return;
     }
 
-    const ctx_sys = context.buildChatContextAlloc(
+    const recent = compact.loadRecentMessagesAlloc(
         allocator,
-        client,
-        question,
-        "",
-    ) catch (allocator.dupe(u8, "") catch return);
-    defer allocator.free(ctx_sys);
-
-    const eff_tier = thinking_override orelse cfg.default_thinking;
-    tui.showProgress(tty, "Thinking...");
-    const res = gateway.queryLocalGatewayOrDirect(
-        allocator,
-        client,
-        ctx_sys,
-        question,
-        eff_tier,
-        512,
-        "text",
-    ) catch |e| {
-        tui.clearProgress(tty);
-        common.printApiError("Query agent chat", e);
-        return;
-    };
-    tui.clearProgress(tty);
-    defer res.deinit(allocator);
-
-    var prov_owned: []u8 = undefined;
-    var ans_owned: []u8 = undefined;
-    var final_tier: cfg_mod.ThinkingLevel = res.thinking_used;
-    var final_usage: ledger.UsageSummary = res.usage;
+        sysconfig.AGENT_CHAT_HISTORY_PATH,
+        compact.MAX_RECENT_TURNS,
+    ) catch &.{};
+    defer compact.freeMessages(allocator, recent);
 
     var scratchpad = std.ArrayList(u8).empty;
     defer scratchpad.deinit(allocator);
     var loaded_labels = std.ArrayList(u8).empty;
     defer loaded_labels.deinit(allocator);
+    var obs = capture.ObsLog{ .allocator = allocator };
+    defer obs.deinit();
 
-    if (context.parseSkillDirectivesAlloc(
-        allocator,
-        res.answer,
-        &scratchpad,
-        &loaded_labels,
-    )) {
-        if (!json_f) tui.printSkillTrace(tty, loaded_labels.items);
-        const ctx2 = context.buildChatContextAlloc(
+    const eff_tier = thinking_override orelse cfg.default_thinking;
+    var prov_owned: []u8 = allocator.dupe(u8, "") catch return;
+    defer allocator.free(prov_owned);
+    var model_owned: []u8 = allocator.dupe(u8, "") catch return;
+    defer allocator.free(model_owned);
+    var reason_owned: []u8 = allocator.dupe(u8, "") catch return;
+    defer allocator.free(reason_owned);
+    var ans_owned: []u8 = allocator.dupe(u8, "") catch return;
+    defer allocator.free(ans_owned);
+    var final_tier: cfg_mod.ThinkingLevel = eff_tier;
+    var total_usage: ledger.UsageSummary = .{};
+
+    var turn: usize = 0;
+    while (turn < MAX_CHAT_TURNS) : (turn += 1) {
+        const obs_xml = obs.formatContextAlloc() catch
+            (allocator.dupe(u8, "") catch return);
+        defer allocator.free(obs_xml);
+        const ctx_sys = context.buildChatContextWithObsAlloc(
             allocator,
             client,
             question,
             scratchpad.items,
-        ) catch (allocator.dupe(u8, ctx_sys) catch return);
-        defer allocator.free(ctx2);
+            obs_xml,
+        ) catch (allocator.dupe(u8, "") catch return);
+        defer allocator.free(ctx_sys);
 
-        tui.showProgress(tty, "Synthesizing answer...");
-        const res2 = gateway.queryLocalGatewayOrDirect(
+        tui.showProgress(
+            tty,
+            if (turn == 0) "Thinking..." else "Synthesizing answer...",
+        );
+        const res = gateway.queryLocalGatewayWithHistory(
             allocator,
             client,
-            ctx2,
+            ctx_sys,
+            recent,
             question,
             eff_tier,
-            512,
+            cfg.max_tokens,
             "text",
         ) catch |e| {
             tui.clearProgress(tty);
@@ -331,33 +302,93 @@ fn answerChatTurn(
             return;
         };
         tui.clearProgress(tty);
-        defer res2.deinit(allocator);
-        prov_owned = allocator.dupe(u8, res2.provider) catch return;
-        ans_owned = allocator.dupe(u8, res2.answer) catch {
-            allocator.free(prov_owned);
-            return;
-        };
-        final_tier = res2.thinking_used;
-        final_usage = res2.usage;
-    } else {
-        prov_owned = allocator.dupe(u8, res.provider) catch return;
-        ans_owned = allocator.dupe(u8, res.answer) catch {
-            allocator.free(prov_owned);
-            return;
-        };
-    }
-    defer allocator.free(prov_owned);
-    defer allocator.free(ans_owned);
+        defer res.deinit(allocator);
 
-    appendChatHistory(allocator, question, ans_owned);
+        const next_prov = allocator.dupe(u8, res.provider) catch return;
+        const next_mdl = allocator.dupe(u8, res.model_used) catch {
+            allocator.free(next_prov);
+            return;
+        };
+        const next_rsn = allocator.dupe(u8, res.model_reason) catch {
+            allocator.free(next_prov);
+            allocator.free(next_mdl);
+            return;
+        };
+        const next_ans = allocator.dupe(u8, res.answer) catch {
+            allocator.free(next_prov);
+            allocator.free(next_mdl);
+            allocator.free(next_rsn);
+            return;
+        };
+        allocator.free(prov_owned);
+        allocator.free(model_owned);
+        allocator.free(reason_owned);
+        allocator.free(ans_owned);
+        prov_owned = next_prov;
+        model_owned = next_mdl;
+        reason_owned = next_rsn;
+        ans_owned = next_ans;
+        final_tier = res.thinking_used;
+        total_usage.input_tokens +|= res.usage.input_tokens;
+        total_usage.output_tokens +|= res.usage.output_tokens;
+        total_usage.total_tokens +|= res.usage.total_tokens;
+        total_usage.cost_micros_usd +|= res.usage.cost_micros_usd;
+        total_usage.remaining_tokens = res.usage.remaining_tokens;
+        total_usage.remaining_cost_micros_usd =
+            res.usage.remaining_cost_micros_usd;
+
+        loaded_labels.clearRetainingCapacity();
+        const got_skill = context.parseSkillDirectivesAlloc(
+            allocator,
+            res.answer,
+            &scratchpad,
+            &loaded_labels,
+        );
+        if (got_skill and !json_f) {
+            tui.printSkillTrace(tty, loaded_labels.items);
+        }
+        const ran_tools = chat_tools.executeToolDirectives(
+            allocator,
+            client,
+            res.answer,
+            turn + 1,
+            auto_yes,
+            is_once,
+            json_f,
+            &obs,
+        );
+        if ((!got_skill and !ran_tools) or turn + 1 == MAX_CHAT_TURNS) break;
+    }
+
+    compact.appendTurn(
+        allocator,
+        sysconfig.AGENT_CHAT_HISTORY_PATH,
+        question,
+        ans_owned,
+        common.nowUnixSec(),
+    ) catch {};
+    _ = compact.compactIfNeeded(allocator, client, .{}) catch 0;
     if (json_f) {
-        printJsonChatTurn(allocator, prov_owned, ans_owned);
+        printJsonChatTurn(
+            allocator,
+            prov_owned,
+            model_owned,
+            reason_owned,
+            ans_owned,
+        );
     } else {
         const ren = tui.renderMarkdownAlloc(allocator, ans_owned, tty) catch
             ans_owned;
         defer if (ren.ptr != ans_owned.ptr) allocator.free(ren);
         common.printFmt("{s}\n", .{ren});
-        tui.printUsageFooter(tty, prov_owned, final_tier, final_usage);
+        tui.printUsageFooter(
+            tty,
+            prov_owned,
+            model_owned,
+            reason_owned,
+            final_tier,
+            total_usage,
+        );
     }
 }
 
@@ -368,6 +399,7 @@ pub fn cmdChat(
     json_f: bool,
 ) void {
     var once_msg: ?[]const u8 = null;
+    var auto_yes = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
@@ -379,6 +411,7 @@ pub fn cmdChat(
                         once_msg = std.mem.span(args[i]);
                     }
                 },
+                .@"--yes", .@"-y" => auto_yes = true,
                 .@"--json", .@"-j" => {},
             }
         } else if (!std.mem.startsWith(u8, s, "-") and once_msg == null) {
@@ -387,7 +420,7 @@ pub fn cmdChat(
     }
 
     if (once_msg) |msg| {
-        answerChatTurn(allocator, client, msg, null, json_f);
+        answerChatTurn(allocator, client, msg, null, auto_yes, true, json_f);
         return;
     }
 
@@ -443,6 +476,8 @@ pub fn cmdChat(
                     client,
                     trimmed,
                     session_thinking,
+                    auto_yes,
+                    false,
                     json_f,
                 );
             },
@@ -451,8 +486,10 @@ pub fn cmdChat(
 }
 
 test "agent/chat: builds supervisor context on mock client" {
+    _ = compact;
     _ = context;
     _ = editor;
+    _ = chat_tools;
     _ = tui;
     std.testing.refAllDecls(@This());
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };

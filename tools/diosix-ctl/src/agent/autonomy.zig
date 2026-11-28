@@ -7,6 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../api.zig");
 const cfg_mod = @import("config.zig");
+const capture = @import("autonomy/capture.zig");
 const common = @import("../common.zig");
 const gateway = @import("gateway.zig");
 const net_http = @import("../net/http.zig");
@@ -20,7 +21,7 @@ pub const exec = @import("autonomy/exec.zig");
 pub const prompt_mod = @import("autonomy/prompt.zig");
 pub const telemetry = @import("autonomy/telemetry.zig");
 
-const MAX_PLAN_TURNS: usize = 3;
+const MAX_PLAN_TURNS: usize = 5;
 
 pub const hasCompletedSeq = telemetry.hasCompletedSeq;
 pub const recordCompletedSeq = telemetry.recordCompletedSeq;
@@ -167,12 +168,20 @@ fn executePlanPrompt(
     var last_summary: []u8 = allocator.dupe(u8, "") catch return false;
     defer allocator.free(last_summary);
 
+    var cfg = cfg_mod.loadAgentConfig(allocator, net_http.isHasParent(client));
+    defer cfg.deinit();
+    var obs = capture.ObsLog{ .allocator = allocator };
+    defer obs.deinit();
+
     var turn: usize = 0;
     while (turn < MAX_PLAN_TURNS) : (turn += 1) {
-        const sys_p = prompt_mod.buildSystemPromptAlloc(
+        const obs_xml = obs.formatContextAlloc() catch return false;
+        defer allocator.free(obs_xml);
+        const sys_p = prompt_mod.buildSystemPromptWithObsAlloc(
             allocator,
             client,
             scratchpad.items,
+            obs_xml,
         ) catch return false;
         defer allocator.free(sys_p);
 
@@ -182,7 +191,7 @@ fn executePlanPrompt(
             sys_p,
             prompt,
             req_thinking,
-            512,
+            cfg.max_tokens,
             "json",
         ) catch return false;
         defer gw_res.deinit(allocator);
@@ -200,35 +209,70 @@ fn executePlanPrompt(
             return false;
 
         var loaded_skill_this_turn = false;
-        var executed_mutation = false;
+        var executed_action = false;
+        var failed_this_turn = false;
         const limit: usize = @min(plan.value.actions.len, MAX_ACTIONS_PER_TASK);
         for (plan.value.actions[0..limit]) |act| {
+            const op_s = if (act.action.len > 0) act.action else act.op;
+            const tgt = if (act.target.len > 0)
+                act.target
+            else if (act.name.len > 0)
+                act.name
+            else if (act.path.len > 0)
+                act.path
+            else if (act.from_vm.len > 0)
+                act.from_vm
+            else
+                "";
             if (ceiling_opt) |ceiling| {
                 if (!ceiling.permitsAction(act, reg_raw)) {
                     fail_cnt += 1;
+                    failed_this_turn = true;
+                    var cr = capture.makeResult(
+                        allocator,
+                        false,
+                        1,
+                        "",
+                        "blocked by alert action ceiling",
+                    );
+                    defer cr.deinit(allocator);
+                    obs.record(turn + 1, op_s, tgt, &cr);
                     continue;
                 }
             }
-            const op_s = if (act.action.len > 0) act.action else act.op;
             if (std.mem.eql(u8, op_s, "read_skill") or
                 std.mem.eql(u8, op_s, "read_skill_ref"))
             {
-                if (appendLoadedSkillToScratchpad(
+                const sk_ok = appendLoadedSkillToScratchpad(
                     allocator,
                     act,
                     op_s,
                     &scratchpad,
-                )) {
+                );
+                if (sk_ok) {
                     loaded_skill_this_turn = true;
                     ok_cnt += 1;
                 } else {
                     fail_cnt += 1;
+                    failed_this_turn = true;
                 }
+                var sr = capture.makeResult(
+                    allocator,
+                    sk_ok,
+                    if (sk_ok) 0 else 1,
+                    if (sk_ok) "skill loaded" else "",
+                    if (sk_ok) "" else "skill not found",
+                );
+                defer sr.deinit(allocator);
+                obs.record(turn + 1, op_s, act.skill, &sr);
                 continue;
             }
             if (std.mem.eql(u8, op_s, "noop")) continue;
-            executed_mutation = true;
-            if (actions.executeAction(allocator, client, act)) {
+            executed_action = true;
+            var res = actions.executeActionDetailed(allocator, client, act);
+            defer res.deinit(allocator);
+            obs.record(turn + 1, op_s, tgt, &res);
+            if (res.ok) {
                 ok_cnt += 1;
                 if (std.mem.eql(u8, op_s, "write_file") and act.path.len > 0) {
                     allocator.free(last_artifact orelse "");
@@ -236,9 +280,13 @@ fn executePlanPrompt(
                 }
             } else {
                 fail_cnt += 1;
+                failed_this_turn = true;
             }
         }
-        if (!loaded_skill_this_turn or executed_mutation) break;
+        const need_cont = loaded_skill_this_turn or
+            (executed_action and !plan.value.done) or
+            (failed_this_turn and !std.mem.eql(u8, gw_res.provider, "policy"));
+        if (!need_cont) break;
     }
     defer if (last_artifact) |la| allocator.free(la);
     const art_sha = computeArtifactSha256Alloc(allocator, last_artifact);

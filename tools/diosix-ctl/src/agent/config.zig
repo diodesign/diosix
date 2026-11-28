@@ -6,6 +6,7 @@
 const std = @import("std");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
+pub const byom = @import("config/byom.zig");
 pub const parser = @import("config/parser.zig");
 
 pub const parseAgentToml = parser.parseAgentToml;
@@ -54,15 +55,48 @@ pub const DEFAULT_ALLOWED_EXEC_BINS =
     "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,/sbin/ip," ++
     "/usr/sbin/iptables,/sbin/apk,/usr/bin/wget";
 
+pub const ModelReason = enum {
+    default_tier,
+    config_override,
+    single_model_override,
+    key_single_allowed,
+    key_allowlist_remapped,
+    steward_rotation,
+    auto_router_fallback,
+    parent_gateway,
+    offline_policy,
+
+    pub fn label(self: ModelReason) []const u8 {
+        return switch (self) {
+            .default_tier => "default tier",
+            .config_override => "configured tier override",
+            .single_model_override => "MODEL override",
+            .key_single_allowed => "only model allowed by API key",
+            .key_allowlist_remapped => "remapped to key allowlist",
+            .steward_rotation => "steward diversity rotation",
+            .auto_router_fallback => "openrouter/auto fallback",
+            .parent_gateway => "delegated to parent :8081",
+            .offline_policy => "offline deterministic policy",
+        };
+    }
+};
+
 pub const TierSpec = struct {
     model_buf: [128]u8 = @splat(0),
     model_len: usize = 0,
-    in_micros_1k: u64 = 150,
-    out_micros_1k: u64 = 600,
+    in_micros_1k: u64 = 1500,
+    out_micros_1k: u64 = 7500,
+    reason: ModelReason = .default_tier,
+    replaced_buf: [128]u8 = @splat(0),
+    replaced_len: usize = 0,
 
     pub fn model(self: *const TierSpec) []const u8 {
-        if (self.model_len == 0) return "openai/gpt-4o-mini";
+        if (self.model_len == 0) return "google/gemini-4-hydrogen";
         return self.model_buf[0..self.model_len];
+    }
+
+    pub fn replacedModel(self: *const TierSpec) []const u8 {
+        return self.replaced_buf[0..self.replaced_len];
     }
 };
 
@@ -86,16 +120,16 @@ pub const AgentConfig = struct {
     api_key_buf: [256]u8 = @splat(0),
     api_key_len: usize = 0,
     proxy_port: u16 = sysconfig.DEFAULT_LLM_PROXY_PORT,
-    max_tokens: u32 = 512,
+    max_tokens: u32 = 2048,
     root_token_budget: u64 = 10_000_000,
     root_cost_budget_micros: u64 = 50_000_000,
     tokens_per_min: u32 = 120_000,
     requests_per_min: u32 = 60,
     tiers: [4]TierSpec = .{
-        initTierSpec("openai/gpt-4o-mini", 150, 600),
-        initTierSpec("openai/gpt-4o-mini", 150, 600),
-        initTierSpec("anthropic/claude-3.5-sonnet", 3000, 15000),
-        initTierSpec("openai/o3", 10000, 40000),
+        initTierSpec("google/gemini-3.8-flash", 825, 4125),
+        initTierSpec("google/gemini-4-hydrogen", 1500, 7500),
+        initTierSpec("google/gemini-4-neon", 3000, 15000),
+        initTierSpec("google/gemini-4-carbon", 2000, 10000),
     },
     allowed_exec_bins_buf: [512]u8 = @splat(0),
     allowed_exec_bins_len: usize = 0,
@@ -123,6 +157,21 @@ pub const AgentConfig = struct {
         return self.tiers[@backingInt(lvl)].model();
     }
 
+    pub fn tierReason(
+        self: *const AgentConfig,
+        lvl: ThinkingLevel,
+    ) ModelReason {
+        if (self.resolved_provider == .policy) return .offline_policy;
+        if (self.resolved_provider == .parent) return .parent_gateway;
+        const t = self.tiers[@backingInt(lvl)];
+        if (self.model_len > 0) {
+            if (t.reason == .key_allowlist_remapped or
+                t.reason == .key_single_allowed) return t.reason;
+            return .single_model_override;
+        }
+        return t.reason;
+    }
+
     pub fn tierSpec(self: *const AgentConfig, lvl: ThinkingLevel) TierSpec {
         var spec = self.tiers[@backingInt(lvl)];
         if (self.model_len > 0) {
@@ -134,13 +183,19 @@ pub const AgentConfig = struct {
                     break;
                 }
             }
-            const rate_ref = matched orelse
-                self.tiers[@backingInt(ThinkingLevel.high)];
-            spec.in_micros_1k = @max(spec.in_micros_1k, rate_ref.in_micros_1k);
-            spec.out_micros_1k = @max(
-                spec.out_micros_1k,
-                rate_ref.out_micros_1k,
-            );
+            var fb_in: u64 = 0;
+            var fb_out: u64 = 0;
+            if (matched) |ref| {
+                fb_in = ref.in_micros_1k;
+                fb_out = ref.out_micros_1k;
+            } else {
+                for (self.tiers) |t_spec| {
+                    fb_in = @max(fb_in, t_spec.in_micros_1k);
+                    fb_out = @max(fb_out, t_spec.out_micros_1k);
+                }
+            }
+            spec.in_micros_1k = @max(spec.in_micros_1k, fb_in);
+            spec.out_micros_1k = @max(spec.out_micros_1k, fb_out);
             common.setFixedBuf(&spec.model_buf, &spec.model_len, override);
         }
         return spec;
@@ -223,7 +278,7 @@ pub fn resolveProvider(cfg: *AgentConfig, has_parent: bool) void {
     }
 }
 
-pub fn loadAgentConfig(
+pub fn loadBaseAgentConfig(
     allocator: std.mem.Allocator,
     has_parent: bool,
 ) AgentConfig {
@@ -255,7 +310,19 @@ pub fn loadAgentConfig(
     return cfg;
 }
 
+pub fn loadAgentConfig(
+    allocator: std.mem.Allocator,
+    has_parent: bool,
+) AgentConfig {
+    var cfg = loadBaseAgentConfig(allocator, has_parent);
+    if (!has_parent and cfg.resolved_provider == .openrouter) {
+        byom.applyCachedModels(&cfg, sysconfig.AGENT_MODELS_CACHE_PATH);
+    }
+    return cfg;
+}
+
 test "agent/config: parses tiers, secret files, and cost math" {
+    _ = byom;
     _ = parser;
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -291,10 +358,14 @@ test "agent/config: parses tiers, secret files, and cost math" {
     try t.expectEqual(AgentProvider.openrouter, cfg2.resolved_provider);
     try t.expectEqualStrings("sk", cfg2.apiKey());
 
-    common.setFixedBuf(&cfg.model_buf, &cfg.model_len, "openai/o3");
+    common.setFixedBuf(
+        &cfg.model_buf,
+        &cfg.model_len,
+        "google/gemini-4-carbon",
+    );
     const ov = cfg.tierSpec(.minimal);
-    try t.expectEqual(@as(u64, 10000), ov.in_micros_1k);
+    try t.expectEqual(@as(u64, 2000), ov.in_micros_1k);
     common.setFixedBuf(&cfg.model_buf, &cfg.model_len, "custom/unknown");
     const cu = cfg.tierSpec(.low);
-    try t.expectEqual(@as(u64, 10000), cu.in_micros_1k);
+    try t.expectEqual(@as(u64, 3000), cu.in_micros_1k);
 }

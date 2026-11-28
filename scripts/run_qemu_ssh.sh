@@ -196,7 +196,7 @@ fi
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
     ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
-        "dsx agent set-key --stdin >/dev/null" < "$RC_FILE" || \
+        "dsx agent set-key --stdin" < "$RC_FILE" || \
         echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
 fi
 

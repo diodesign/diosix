@@ -15,11 +15,13 @@ const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 pub const SLASH_CMDS = [_][]const u8{
     "/help",
     "/status",
+    "/models",
     "/skills",
     "/skill ",
     "/contract",
     "/board",
     "/thinking ",
+    "/compact",
     "/clear",
     "/quit",
 };
