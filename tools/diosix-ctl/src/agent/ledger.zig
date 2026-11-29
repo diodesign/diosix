@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const cfg_mod = @import("config.zig");
 const common = @import("../common.zig");
+pub const grant = @import("ledger/grant.zig");
 pub const store = @import("ledger/store.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
@@ -77,6 +78,7 @@ pub fn reserveInferenceAt(
     const res_tok = est_in_tok +| @as(u64, max_out_tok);
     const node_max_lvl =
         cfg_mod.parseThinkingLevel(ml.state.self_max_thinking) orelse .low;
+    const zero_cost_prov = (cfg.resolved_provider == .local);
 
     if (caller_cid == common.CID_PARENT) {
         const eff_lvl = try resolveTier(
@@ -84,20 +86,23 @@ pub fn reserveInferenceAt(
             node_max_lvl,
             cfg.default_thinking,
         );
-        const res_cost = cfg.computeCostMicros(
-            eff_lvl,
-            est_in_tok,
-            max_out_tok,
-        );
+        const child_tok_only = has_parent and
+            ml.state.self_max_tokens > 0 and
+            ml.state.self_max_cost_micros == 0;
+        const res_cost = if (child_tok_only)
+            0
+        else
+            cfg.computeCostMicros(eff_lvl, est_in_tok, max_out_tok);
         const kids = ml.sumOtherChildren(0);
         const used_tok = ml.state.self_used_tokens +|
             ml.state.self_reserved_tokens +| kids.tok;
         const used_cost = ml.state.self_used_cost_micros +|
             ml.state.self_reserved_cost_micros +| kids.cost;
+        const cost_over = !zero_cost_prov and !child_tok_only and
+            (ml.state.self_max_cost_micros == 0 or
+                used_cost +| res_cost > ml.state.self_max_cost_micros);
         if (ml.state.self_max_tokens == 0 or
-            used_tok +| res_tok > ml.state.self_max_tokens or
-            ml.state.self_max_cost_micros == 0 or
-            used_cost +| res_cost > ml.state.self_max_cost_micros)
+            used_tok +| res_tok > ml.state.self_max_tokens or cost_over)
         {
             return error.QuotaExceeded;
         }
@@ -125,7 +130,9 @@ pub fn reserveInferenceAt(
     }
 
     const c = ml.findChildMut(caller_cid) orelse return error.QuotaExceeded;
-    if (c.max_tokens == 0 or c.max_cost_micros == 0) return error.QuotaExceeded;
+    if (c.max_tokens == 0 or (!zero_cost_prov and c.max_cost_micros == 0)) {
+        return error.QuotaExceeded;
+    }
 
     const c_max_lvl = cfg_mod.parseThinkingLevel(c.max_thinking) orelse .low;
     const bound_lvl: ThinkingLevel = @fromBackingInt(@intCast(
@@ -137,9 +144,11 @@ pub fn reserveInferenceAt(
         cfg.default_thinking,
     );
     const res_cost = cfg.computeCostMicros(eff_lvl, est_in_tok, max_out_tok);
+    const child_cost_over = !zero_cost_prov and
+        (c.used_cost_micros +| c.reserved_cost_micros +| res_cost >
+            c.max_cost_micros);
     if (c.used_tokens +| c.reserved_tokens +| res_tok > c.max_tokens or
-        c.used_cost_micros +| c.reserved_cost_micros +| res_cost >
-            c.max_cost_micros)
+        child_cost_over)
     {
         return error.QuotaExceeded;
     }
@@ -190,11 +199,14 @@ pub fn settleInferenceWithCost(
     defer ml.deinit(allocator);
 
     const actual_tok = actual_in_tok +| actual_out_tok;
-    const actual_cost = actual_cost_micros_opt orelse cfg.computeCostMicros(
-        res.thinking,
-        actual_in_tok,
-        actual_out_tok,
-    );
+    const actual_cost = if (cfg.resolved_provider == .local)
+        0
+    else
+        (actual_cost_micros_opt orelse cfg.computeCostMicros(
+            res.thinking,
+            actual_in_tok,
+            actual_out_tok,
+        ));
 
     if (res.caller_cid == common.CID_PARENT) {
         ml.state.self_reserved_tokens -|= res.reserved_tokens;
@@ -287,95 +299,10 @@ pub fn abortInference(
     store.writeManagedLedger(allocator, &ml, custom_path) catch {};
 }
 
-pub fn grantChildQuota(
-    allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
-    cfg: *const cfg_mod.AgentConfig,
-    has_parent: bool,
-    target_cid: usize,
-    req: ChildGrantReq,
-    custom_path: ?[]const u8,
-) !ChildQuotaEntry {
-    if (target_cid < common.CID_FIRST_CHILD) return error.InvalidChildCid;
-    var lk = try store.acquireLock(allocator, custom_path);
-    defer lk.release();
-    var ml = try store.readManagedLedger(allocator, custom_path);
-    defer ml.deinit(allocator);
-    try store.syncNodeCeiling(allocator, &ml, client, cfg, has_parent);
-
-    const node_lvl =
-        cfg_mod.parseThinkingLevel(ml.state.self_max_thinking) orelse .low;
-    if (req.max_thinking) |mt| {
-        if (@backingInt(mt) > @backingInt(node_lvl)) {
-            return error.ThinkingTierDenied;
-        }
-    }
-
-    const other = ml.sumOtherChildren(target_cid);
-    const avail_tok = ml.state.self_max_tokens -|
-        (ml.state.self_used_tokens +| ml.state.self_reserved_tokens +|
-            other.tok);
-    const avail_cost = ml.state.self_max_cost_micros -|
-        (ml.state.self_used_cost_micros +|
-            ml.state.self_reserved_cost_micros +| other.cost);
-
-    const entry: *ChildQuotaEntry = if (ml.findChildMut(target_cid)) |ex|
-        ex
-    else blk: {
-        try ml.children_list.append(allocator, .{ .cid = target_cid });
-        break :blk &ml.children_list.items[ml.children_list.items.len - 1];
-    };
-
-    const new_tok = if (req.tokens) |t|
-        (if (t.is_delta) entry.max_tokens +| t.value else t.value)
-    else
-        entry.max_tokens;
-    const new_cost = if (req.cost_micros) |c|
-        (if (c.is_delta) entry.max_cost_micros +| c.value else c.value)
-    else
-        entry.max_cost_micros;
-
-    if (new_tok > avail_tok or new_cost > avail_cost) {
-        return error.QuotaExceeded;
-    }
-    if (new_tok < entry.used_tokens +| entry.reserved_tokens or
-        new_cost < entry.used_cost_micros +| entry.reserved_cost_micros)
-    {
-        return error.QuotaBelowUsed;
-    }
-
-    entry.max_tokens = new_tok;
-    entry.max_cost_micros = new_cost;
-    if (req.max_thinking) |mt| {
-        entry.max_thinking = @tagName(mt);
-    } else {
-        const cur_lvl =
-            cfg_mod.parseThinkingLevel(entry.max_thinking) orelse .low;
-        const eff: ThinkingLevel = if (@backingInt(cur_lvl) >
-            @backingInt(node_lvl))
-            node_lvl
-        else
-            cur_lvl;
-        entry.max_thinking = @tagName(eff);
-    }
-    if (req.rpm_limit) |r| {
-        entry.rpm_limit = if (ml.state.rpm_limit > 0)
-            @min(r, ml.state.rpm_limit)
-        else
-            r;
-    }
-    if (req.tpm_limit) |t| {
-        entry.tpm_limit = if (ml.state.tpm_limit > 0)
-            @min(t, ml.state.tpm_limit)
-        else
-            t;
-    }
-
-    try store.writeManagedLedger(allocator, &ml, custom_path);
-    return entry.*;
-}
+pub const grantChildQuota = grant.grantChildQuota;
 
 test "agent/ledger: conservation, zero default, reserve and settle" {
+    _ = grant;
     _ = store;
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -486,4 +413,54 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
     const view = try queryQuotaView(alloc, null, &cfg, false, 2, path);
     try t.expectEqual(@as(u64, 0), view.reserved_tokens);
     try t.expectEqual(@as(u64, 32), view.used_tokens);
+
+    // Token-only grant on OpenRouter is rejected; allowed on .local ($0 cost).
+    const lpath = ".zig-cache/test-local-ledger.json";
+    const llpath = ".zig-cache/test-local-ledger.json.lock";
+    var lpz: [common.MAX_PATH_LEN]u8 = undefined;
+    var llzp: [common.MAX_PATH_LEN]u8 = undefined;
+    const lpzs = common.toPathZ(lpath, &lpz).?;
+    const llzps = common.toPathZ(llpath, &llzp).?;
+    _ = linux.unlink(lpzs.ptr);
+    defer _ = linux.unlink(lpzs.ptr);
+    defer _ = linux.unlink(llzps.ptr);
+
+    var lcfg = cfg_mod.AgentConfig.initDefaults();
+    defer lcfg.deinit();
+    lcfg.resolved_provider = .local;
+    lcfg.root_token_budget = 2000;
+    lcfg.root_cost_budget_micros = 50_000;
+    _ = try grantChildQuota(alloc, null, &lcfg, false, 2, .{
+        .tokens = .{ .value = 500 },
+    }, lpath);
+    lcfg.resolved_provider = .openrouter;
+    try t.expectError(error.QuotaExceeded, reserveInferenceAt(
+        alloc,
+        null,
+        &lcfg,
+        false,
+        2,
+        .low,
+        10,
+        50,
+        200,
+        lpath,
+    ));
+    lcfg.resolved_provider = .local;
+    const lres = try reserveInferenceAt(
+        alloc,
+        null,
+        &lcfg,
+        false,
+        2,
+        .low,
+        10,
+        50,
+        201,
+        lpath,
+    );
+    const lsum = try settleInference(alloc, &lcfg, lres, 15, 25, lpath);
+    try t.expectEqual(@as(u64, 40), lsum.total_tokens);
+    try t.expectEqual(@as(u64, 0), lsum.cost_micros_usd);
+    try t.expectEqual(@as(u64, 460), lsum.remaining_tokens);
 }

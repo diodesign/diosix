@@ -207,7 +207,10 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
             .provider => {
                 if (std.meta.stringToEnum(AgentProvider, val)) |p| {
                     cfg.provider = p;
-                    if (p == .opencode and cfg.api_key_len > 0) {
+                    if (p == .local) {
+                        cfg.has_openrouter_key = false;
+                        cfg.has_opencode_key = false;
+                    } else if (p == .opencode and cfg.api_key_len > 0) {
                         cfg.has_opencode_key = true;
                         cfg.has_openrouter_key = false;
                     }
@@ -217,7 +220,7 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
                 common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);
                 if (cfg.provider == .opencode) {
                     cfg.has_opencode_key = true;
-                } else {
+                } else if (cfg.provider != .local) {
                     cfg.has_openrouter_key = true;
                 }
             },
@@ -268,6 +271,8 @@ const EnvVarKey = enum {
     DIOSIX_LLM_PROVIDER,
     DIOSIX_LLM_MODEL,
     DIOSIX_LLM_BASE_URL,
+    DIOSIX_LLM_API_KEY,
+    LOCAL_LLM_API_KEY,
     OPENROUTER_API_KEY,
     OPENCODE_API_KEY,
     OPENCODE_BASE_URL,
@@ -302,6 +307,9 @@ pub fn applyEnvironBufferWithPolicy(
                 &cfg.endpoint_len,
                 val,
             ),
+            .DIOSIX_LLM_API_KEY, .LOCAL_LLM_API_KEY => if (allow_secrets) {
+                common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);
+            },
             .OPENROUTER_API_KEY => if (allow_secrets) {
                 cfg.has_openrouter_key = true;
                 common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);

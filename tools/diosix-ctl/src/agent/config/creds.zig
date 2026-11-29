@@ -58,6 +58,10 @@ const CredKey = enum {
     api_key,
     API_KEY,
     DIOSIX_API_KEY,
+    DIOSIX_LLM_API_KEY,
+    diosix_llm_api_key,
+    LOCAL_LLM_API_KEY,
+    local_llm_api_key,
     OPENROUTER_API_KEY,
     openrouter_api_key,
     OPENCODE_API_KEY,
@@ -116,7 +120,14 @@ pub fn parseCredentialsText(raw: []const u8) ParsedCredentials {
                     out.provider = p;
                 }
             },
-            .api_key, .API_KEY, .DIOSIX_API_KEY => if (val.len > 0) {
+            .api_key,
+            .API_KEY,
+            .DIOSIX_API_KEY,
+            .DIOSIX_LLM_API_KEY,
+            .diosix_llm_api_key,
+            .LOCAL_LLM_API_KEY,
+            .local_llm_api_key,
+            => if (val.len > 0) {
                 common.setFixedBuf(&out.api_key_buf, &out.api_key_len, val);
             },
             .OPENROUTER_API_KEY, .openrouter_api_key => if (val.len > 0) {
@@ -200,6 +211,11 @@ pub fn parseCredentialsText(raw: []const u8) ParsedCredentials {
                 }
             }
         }
+    }
+    if (out.provider == null and out.api_key_len == 0 and
+        out.endpoint_len > 0)
+    {
+        out.provider = .local;
     }
     return out;
 }
@@ -381,4 +397,20 @@ test "agent/config/creds: parses .diosixrc, raw keys, and formats TOML" {
     try t.expect(
         std.mem.indexOf(u8, toml, "default_thinking = \"high\"") != null,
     );
+
+    var local_rc = parseCredentialsText(
+        "DIOSIX_LLM_BASE_URL=http://10.0.2.2:11434/v1/chat/completions\n" ++
+            "DIOSIX_LLM_MODEL=qwen3:8b\n",
+    );
+    defer local_rc.deinit();
+    try t.expectEqual(AgentProvider.local, local_rc.provider.?);
+    try t.expectEqualStrings("", local_rc.apiKey());
+    try t.expectEqualStrings("qwen3:8b", local_rc.model());
+
+    var local_auth_rc = parseCredentialsText(
+        "DIOSIX_LLM_PROVIDER=local\nDIOSIX_LLM_API_KEY=tok-42\n",
+    );
+    defer local_auth_rc.deinit();
+    try t.expectEqual(AgentProvider.local, local_auth_rc.provider.?);
+    try t.expectEqualStrings("tok-42", local_auth_rc.apiKey());
 }

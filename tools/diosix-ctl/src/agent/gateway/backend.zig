@@ -234,8 +234,10 @@ pub fn invokeTieredBackendWithHistory(
                 u.output_tokens
             else
                 approxTokens(ans.len),
-            .actual_cost_micros = if (p.value.model_used.len > 0 and
-                u.cost_micros_usd > 0) u.cost_micros_usd else null,
+            .actual_cost_micros = if (p.value.model_used.len > 0)
+                u.cost_micros_usd
+            else
+                null,
         };
     }
 

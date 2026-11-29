@@ -5,7 +5,9 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const api = @import("../../../api.zig");
 const common = @import("../../../common.zig");
+const llm = @import("../../llm.zig");
 const net_http = @import("../../../net/http.zig");
 const upstream = @import("../upstream.zig");
 
@@ -222,6 +224,160 @@ pub fn consumeSseFd(
     }
 }
 
+fn containsAsciiFold(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn finishNonSseJsonResponse(
+    allocator: std.mem.Allocator,
+    fd: i32,
+    initial: []const u8,
+    cfd: i32,
+    hdr_sent: *bool,
+    acc: *StreamAcc,
+) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try body.appendSlice(allocator, initial);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const rr: isize = @bitCast(
+            linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
+        );
+        if (rr == E_INTR) continue;
+        if (rr < 0) return error.UpstreamLlmFailed;
+        if (rr == 0) break;
+        const n: usize = @intCast(rr);
+        if (body.items.len + n > 256 * 1024) return error.ResponseTooLarge;
+        try body.appendSlice(allocator, chunk[0..n]);
+    }
+    const ans = try llm.extractAssistantContentAlloc(allocator, body.items);
+    defer allocator.free(ans);
+    if (try upstream.parseUpstreamMetaAlloc(allocator, body.items)) |pm| {
+        if (pm.meta.in_tokens) |v| acc.in_tokens = v;
+        if (pm.meta.out_tokens) |v| acc.out_tokens = v;
+        acc.actual_cost_micros = pm.meta.actual_cost_micros;
+        if (pm.model_owned.len > 0 and acc.model_used.len == 0) {
+            acc.model_used = pm.model_owned;
+        } else {
+            allocator.free(pm.model_owned);
+        }
+    }
+    acc.saw_event = true;
+    try acc.answer.appendSlice(allocator, ans);
+    try sendSseDeltaFrame(allocator, cfd, hdr_sent, ans);
+}
+
+/// Streams SSE (or JSON fallback) over a plain TCP socket for HTTP endpoints.
+pub fn streamViaHttpSocket(
+    a: std.mem.Allocator,
+    client: ?*api.DiosixClient,
+    parsed: llm.ParsedHttpUrl,
+    bearer_key: []const u8,
+    req_json: []const u8,
+    cfd: i32,
+    hdr_sent: *bool,
+    acc: *StreamAcc,
+) !void {
+    if (net_http.hasControlOrCrlf(parsed.host) or
+        net_http.hasControlOrCrlf(parsed.path) or
+        net_http.hasControlOrCrlf(bearer_key))
+    {
+        return error.InvalidHttpHeader;
+    }
+    const ip_be = llm.resolveUrlHostIp(client, parsed.host) orelse
+        return error.UnsupportedHost;
+    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
+    if (fd_s < 0) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_s);
+    defer _ = linux.close(fd);
+    net_http.setSocketTimeouts(fd, 240);
+
+    var addr: linux.sockaddr.in = .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, parsed.port),
+        .addr = ip_be,
+        .zero = @splat(0),
+    };
+    const cs: isize = @bitCast(
+        linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
+    );
+    if (cs < 0) return error.ConnectFailed;
+
+    var hdr: std.ArrayList(u8) = .empty;
+    defer {
+        std.crypto.secureZero(u8, hdr.items);
+        hdr.deinit(a);
+    }
+    try hdr.print(
+        a,
+        "POST {s} HTTP/1.0\r\nHost: {s}:{d}\r\n" ++
+            "Accept: text/event-stream\r\nContent-Type: application/json\r\n" ++
+            "Content-Length: {d}\r\n",
+        .{ parsed.path, parsed.host, parsed.port, req_json.len },
+    );
+    if (bearer_key.len > 0) {
+        try hdr.print(a, "Authorization: Bearer {s}\r\n", .{bearer_key});
+    }
+    try hdr.appendSlice(a, "Connection: close\r\n\r\n");
+    try net_http.writeAllFd(fd, hdr.items);
+    try net_http.writeAllFd(fd, req_json);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var chunk: [2048]u8 = undefined;
+    var hdr_end: ?usize = null;
+    while (hdr_end == null) {
+        const rr: isize = @bitCast(
+            linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
+        );
+        if (rr == E_INTR) continue;
+        if (rr < 0) return error.UpstreamLlmFailed;
+        if (rr == 0) return error.InvalidHttpResponse;
+        try buf.appendSlice(a, chunk[0..@intCast(rr)]);
+        hdr_end = std.mem.indexOf(u8, buf.items, "\r\n\r\n");
+        if (hdr_end == null and buf.items.len > 16 * 1024) {
+            return error.InvalidHttpResponse;
+        }
+    }
+    const hend = hdr_end.?;
+    const hdr_s = buf.items[0..hend];
+    const initial = buf.items[hend + 4 ..];
+    const le = std.mem.indexOf(u8, hdr_s, "\r\n") orelse hdr_s.len;
+    var tok = std.mem.tokenizeScalar(u8, hdr_s[0..le], ' ');
+    _ = tok.next() orelse return error.InvalidHttpResponse;
+    const code = std.fmt.parseInt(u16, tok.next() orelse "", 10) catch
+        return error.InvalidHttpResponse;
+    if (code == 429) {
+        if (std.mem.indexOf(u8, initial, "rate_limited") != null) {
+            return error.RateLimited;
+        }
+        return error.QuotaExceeded;
+    }
+    if (code == 403) return error.ThinkingTierDenied;
+    if (code >= 400) return error.UpstreamLlmFailed;
+
+    if (!containsAsciiFold(hdr_s, "text/event-stream") and
+        containsAsciiFold(hdr_s, "application/json"))
+    {
+        try finishNonSseJsonResponse(a, fd, initial, cfd, hdr_sent, acc);
+    } else {
+        try consumeSseFd(a, fd, initial, true, cfd, hdr_sent, acc);
+    }
+    if (!acc.saw_event or acc.answer.items.len == 0) {
+        return error.InvalidLlmResponse;
+    }
+}
+
 test "agent/gateway/stream/sse: parses SSE deltas, usage, and DONE" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -260,4 +416,12 @@ test "agent/gateway/stream/sse: parses SSE deltas, usage, and DONE" {
     defer t.allocator.free(st);
     try t.expect(std.mem.indexOf(u8, st, "\"stream\":true") != null);
     try t.expect(std.mem.indexOf(u8, st, "\"include_usage\":true") != null);
+    try t.expect(containsAsciiFold(
+        "HTTP/1.0 200 OK\r\nContent-Type: Text/Event-Stream\r\n",
+        "text/event-stream",
+    ));
+    try t.expect(!containsAsciiFold(
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n",
+        "text/event-stream",
+    ));
 }

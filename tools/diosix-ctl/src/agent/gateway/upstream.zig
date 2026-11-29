@@ -11,8 +11,13 @@ const common = @import("../../common.zig");
 const llm = @import("../llm.zig");
 const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const catalog = @import("catalog.zig");
 
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+pub const httpGetJson = catalog.httpGetJson;
+pub const deriveCatalogUrlForProviderAlloc =
+    catalog.deriveCatalogUrlForProviderAlloc;
+pub const deriveCatalogUrlAlloc = catalog.deriveCatalogUrlAlloc;
+pub const fetchOpenRouterCatalogAlloc = catalog.fetchOpenRouterCatalogAlloc;
 
 fn writeFileFd(fd: i32, data: []const u8) void {
     var off: usize = 0;
@@ -20,7 +25,7 @@ fn writeFileFd(fd: i32, data: []const u8) void {
         const rc: isize = @bitCast(
             linux.write(fd, data.ptr + off, data.len - off),
         );
-        if (rc == E_INTR) continue;
+        if (rc == @as(isize, -@as(isize, @backingInt(linux.E.INTR)))) continue;
         if (rc <= 0) return;
         off += @intCast(rc);
     }
@@ -83,162 +88,6 @@ const UpstreamMeta = struct {
     out_tokens: ?u64 = null,
     actual_cost_micros: ?u64 = null,
 };
-
-fn httpGetJson(
-    allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
-    parsed: llm.ParsedHttpUrl,
-    bearer_key: []const u8,
-) ![]u8 {
-    const ip_be = llm.resolveUrlHostIp(client, parsed.host) orelse
-        return error.UnsupportedHost;
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
-    if (fd_s < 0) return error.SocketFailed;
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-    net_http.setSocketTimeouts(fd, 20);
-
-    var addr: linux.sockaddr.in = .{
-        .family = linux.AF.INET,
-        .port = std.mem.nativeToBig(u16, parsed.port),
-        .addr = ip_be,
-        .zero = @splat(0),
-    };
-    const cs: isize = @bitCast(
-        linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
-    );
-    if (cs < 0) return error.ConnectFailed;
-
-    var hdr: std.ArrayList(u8) = .empty;
-    defer {
-        std.crypto.secureZero(u8, hdr.items);
-        hdr.deinit(allocator);
-    }
-    try hdr.print(
-        allocator,
-        "GET {s} HTTP/1.1\r\nHost: {s}:{d}\r\nAccept: application/json\r\n",
-        .{ parsed.path, parsed.host, parsed.port },
-    );
-    if (bearer_key.len > 0) {
-        try hdr.print(
-            allocator,
-            "Authorization: Bearer {s}\r\n",
-            .{bearer_key},
-        );
-    }
-    try hdr.appendSlice(allocator, "Connection: close\r\n\r\n");
-    try net_http.writeAllFd(fd, hdr.items);
-
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(allocator);
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const rr: isize = @bitCast(
-            linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
-        );
-        if (rr == E_INTR) continue;
-        if (rr < 0) return error.ReadFailed;
-        if (rr == 0) break;
-        const n: usize = @intCast(rr);
-        if (raw.items.len + n > cfg_mod.byom.MAX_CATALOG_BYTES) {
-            return error.ResponseTooLarge;
-        }
-        try raw.appendSlice(allocator, chunk[0..n]);
-    }
-    const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse
-        return error.InvalidHttpResponse;
-    const hdr_s = raw.items[0..sep];
-    const le = std.mem.indexOf(u8, hdr_s, "\r\n") orelse hdr_s.len;
-    var tok = std.mem.tokenizeScalar(u8, hdr_s[0..le], ' ');
-    _ = tok.next() orelse return error.InvalidHttpResponse;
-    const code = std.fmt.parseInt(u16, tok.next() orelse "", 10) catch
-        return error.InvalidHttpResponse;
-    if (code >= 400) return error.UpstreamLlmFailed;
-    return allocator.dupe(u8, raw.items[sep + 4 ..]);
-}
-
-/// Derives the key-scoped `/models/user` URL from a configured chat endpoint.
-pub fn deriveCatalogUrlAlloc(a: std.mem.Allocator, endpoint: []const u8) ![]u8 {
-    const t = common.trimWhitespace(endpoint);
-    if (t.len == 0 or std.mem.startsWith(u8, t, "https://openrouter.ai")) {
-        return a.dupe(u8, "https://openrouter.ai/api/v1/models/user");
-    }
-    const suffix = "/chat/completions";
-    if (std.mem.endsWith(u8, t, suffix)) {
-        return a.print("{s}/models/user", .{t[0 .. t.len - suffix.len]});
-    }
-    return if (std.mem.endsWith(u8, t, "/"))
-        a.print("{s}models/user", .{t})
-    else
-        a.print("{s}/models/user", .{t});
-}
-
-/// Fetches OpenRouter's key-scoped catalog JSON over HTTP or HTTPS (`wget`).
-pub fn fetchOpenRouterCatalogAlloc(
-    allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
-    url: []const u8,
-    bearer_key: []const u8,
-) ![]u8 {
-    if (net_http.hasControlOrCrlf(url) or
-        net_http.hasControlOrCrlf(bearer_key)) return error.InvalidHttpHeader;
-    const parsed = llm.parseHttpUrl(url) orelse return error.InvalidUrl;
-    if (!parsed.is_https and
-        llm.resolveUrlHostIp(client, parsed.host) != null)
-    {
-        return httpGetJson(allocator, client, parsed, bearer_key);
-    }
-    net_http.ensureDirRecursive(sysconfig.CHARTER_SECRETS_DIR);
-    const pid = linux.getpid();
-    const cfg_p = try allocator.print(
-        "{s}/byom-{d}.cfg",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(cfg_p);
-    const resp_p = try allocator.print(
-        "{s}/byom-{d}.resp",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(resp_p);
-    var c_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var r_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var u_z: [512]u8 = undefined;
-    const cz = common.toPathZ(cfg_p, &c_z) orelse return error.PathTooLong;
-    const rz = common.toPathZ(resp_p, &r_z) orelse return error.PathTooLong;
-    const uz = common.toPathZ(url, &u_z) orelse return error.InvalidUrl;
-    defer {
-        _ = linux.unlink(cz.ptr);
-        _ = linux.unlink(rz.ptr);
-    }
-    const hdr_auth = "header = Accept: application/json\n" ++
-        "header = Authorization: Bearer {s}\n";
-    const hdr_plain = "header = Accept: application/json\n";
-    const cfg_body = if (bearer_key.len > 0)
-        try allocator.print(hdr_auth, .{bearer_key})
-    else
-        try allocator.dupe(u8, hdr_plain);
-    defer {
-        std.crypto.secureZero(u8, cfg_body);
-        allocator.free(cfg_body);
-    }
-    try common.writePrivateFile(cfg_p, cfg_body);
-    const wb = sysconfig.resolveBin(
-        sysconfig.WGET_LOCAL_BIN,
-        sysconfig.WGET_BIN,
-    );
-    const w_cfg = try allocator.printSentinel("--config={s}", .{cfg_p}, 0);
-    defer allocator.free(w_cfg);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wb.ptr,    "-q", "-T",   "15",   "-t", "1",
-        w_cfg.ptr, "-O", rz.ptr, uz.ptr, null,
-    };
-    if (common.runSubprocess(argv) != 0) return error.UpstreamLlmFailed;
-    const max_b = cfg_mod.byom.MAX_CATALOG_BYTES;
-    const raw = try common.readBinaryFile(resp_p, max_b);
-    defer common.unmapBinaryFile(raw);
-    return allocator.dupe(u8, raw);
-}
 
 /// Converts OpenRouter USD `usage.cost` into micro-USD (ceiling to 1e-6).
 pub fn costUsdToMicros(cost_opt: ?f64) ?u64 {
@@ -436,7 +285,10 @@ pub fn invokeUpstreamChat(
     if (try parseUpstreamMetaAlloc(allocator, raw)) |pm| {
         if (pm.meta.in_tokens) |v| in_t = v;
         if (pm.meta.out_tokens) |v| out_t = v;
-        cost_opt = pm.meta.actual_cost_micros;
+        cost_opt = if (cfg.resolved_provider == .local)
+            0
+        else
+            pm.meta.actual_cost_micros;
         if (pm.model_owned.len > 0) {
             used_owned = pm.model_owned;
         } else {
@@ -474,6 +326,7 @@ pub fn invokeUpstreamChat(
 }
 
 test "agent/gateway/upstream: parses usage.cost and response model" {
+    _ = catalog;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqual(@as(?u64, 420), costUsdToMicros(0.00042));

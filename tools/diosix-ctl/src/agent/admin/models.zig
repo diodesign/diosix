@@ -50,8 +50,9 @@ fn probeLiveCatalogAlloc(
     client: *api.DiosixClient,
     cfg: *cfg_mod.AgentConfig,
 ) !cfg_mod.byom.ProbeSummary {
-    const url = try gateway.upstream.deriveCatalogUrlAlloc(
+    const url = try gateway.upstream.deriveCatalogUrlForProviderAlloc(
         allocator,
+        cfg.resolved_provider,
         cfg.endpoint(),
     );
     defer allocator.free(url);
@@ -249,7 +250,9 @@ pub fn cmdSetKey(
 
     var sum_opt: ?cfg_mod.byom.ProbeSummary = null;
     var probe_err_name: ?[]const u8 = null;
-    if (prov == .openrouter and eff_key.len > 0 and !no_probe) {
+    const should_probe = !no_probe and
+        ((prov == .openrouter and eff_key.len > 0) or prov == .local);
+    if (should_probe) {
         var base = cfg_mod.loadBaseAgentConfig(allocator, false);
         defer base.deinit();
         if (probeLiveCatalogAlloc(allocator, client, &base)) |s| {
@@ -304,11 +307,20 @@ pub fn cmdSetKey(
         );
         printTierResolutionLines(s);
     } else if (probe_err_name) |en| {
-        common.printFmt(
-            "  Note    : OpenRouter catalog probe skipped ({s}); " ++
-                "run 'dsx agent models --refresh' once online.\n",
-            .{en},
-        );
+        if (prov == .local) {
+            common.printFmt(
+                "  Note    : Local catalog probe skipped ({s}); " ++
+                    "pass --model <id> or run 'dsx agent models --refresh' " ++
+                    "once the server is up.\n",
+                .{en},
+            );
+        } else {
+            common.printFmt(
+                "  Note    : OpenRouter catalog probe skipped ({s}); " ++
+                    "run 'dsx agent models --refresh' once online.\n",
+                .{en},
+            );
+        }
     }
 }
 
@@ -348,7 +360,9 @@ pub fn printModelsReport(
             "  Catalog : {d} allowed model(s) cached ({d} remapped)\n",
             .{ sum.allowed_count, sum.remapped_count },
         );
-    } else if (cfg.resolved_provider == .openrouter) {
+    } else if (cfg.resolved_provider == .openrouter or
+        (cfg.resolved_provider == .local and cfg.model_len == 0))
+    {
         common.printStr(
             "  Catalog : unprobed (run 'dsx agent models --refresh')\n",
         );
@@ -383,14 +397,17 @@ pub fn cmdModels(
         unlinkModelsCache();
         var base = cfg_mod.loadBaseAgentConfig(allocator, false);
         defer base.deinit();
-        if (base.resolved_provider != .openrouter or base.apiKey().len == 0) {
+        const can_probe = (base.resolved_provider == .openrouter and
+            base.apiKey().len > 0) or base.resolved_provider == .local;
+        if (!can_probe) {
             common.printStr(
-                "Error: --refresh requires an OpenRouter API key.\n",
+                "Error: --refresh requires an OpenRouter API key or " ++
+                    "'local' provider.\n",
             );
             return quota.failExit();
         }
         const sum = probeLiveCatalogAlloc(allocator, client, &base) catch |e| {
-            common.printApiError("Probe OpenRouter BYOM catalog", e);
+            common.printApiError("Probe upstream BYOM catalog", e);
             return quota.failExit();
         };
         printModelsReport(allocator, &base, &sum, json_f);

@@ -6,13 +6,19 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 const cfg_mod = @import("../config.zig");
+pub const cache = @import("byom/cache.zig");
 
 pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 pub const TIER_KEYS = [4][]const u8{ "minimal", "low", "medium", "high" };
 const TIER_LVLS = [4]cfg_mod.ThinkingLevel{ .minimal, .low, .medium, .high };
 const setBuf = common.setFixedBuf;
+
+pub const keyFingerprintHex = cache.keyFingerprintHex;
+pub const cacheFingerprintHex = cache.cacheFingerprintHex;
+pub const writeCache = cache.writeCache;
+pub const applyCachedModels = cache.applyCachedModels;
+pub const readCachedCatalogSummary = cache.readCachedCatalogSummary;
 
 pub const CatalogEntry = struct {
     id: []const u8 = "",
@@ -47,16 +53,6 @@ pub const ProbeSummary = struct {
         return self.preview_buf[0..self.preview_len];
     }
 };
-
-/// Returns the first 16 hex chars of SHA-256(`api_key`) for cache keying.
-pub fn keyFingerprintHex(api_key: []const u8) [16]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(api_key, &digest, .{});
-    defer std.crypto.secureZero(u8, &digest);
-    var hex: [16]u8 = undefined;
-    _ = common.bytesToHex(digest[0..8], &hex);
-    return hex;
-}
 
 /// Returns true for OpenRouter meta/preset routes exempt from allowlist match.
 pub fn isAutoOrPreset(model_id: []const u8) bool {
@@ -156,17 +152,23 @@ fn applyEntryToTier(
     old_name: []const u8,
     e: CatalogEntry,
     reason: cfg_mod.ModelReason,
+    is_local: bool,
 ) void {
     if (!std.mem.eql(u8, old_name, e.id)) {
         setBuf(&tier.replaced_buf, &tier.replaced_len, old_name);
     }
     setBuf(&tier.model_buf, &tier.model_len, e.id);
-    if (e.in_micros_1k > 0) tier.in_micros_1k = e.in_micros_1k;
-    if (e.out_micros_1k > 0) tier.out_micros_1k = e.out_micros_1k;
+    if (is_local) {
+        tier.in_micros_1k = e.in_micros_1k;
+        tier.out_micros_1k = e.out_micros_1k;
+    } else {
+        if (e.in_micros_1k > 0) tier.in_micros_1k = e.in_micros_1k;
+        if (e.out_micros_1k > 0) tier.out_micros_1k = e.out_micros_1k;
+    }
     tier.reason = reason;
 }
 
-fn fillSummaryFromCfg(
+pub fn fillSummaryFromCfg(
     sum: *ProbeSummary,
     cfg: *const cfg_mod.AgentConfig,
 ) void {
@@ -188,6 +190,7 @@ pub fn resolveCatalogTiers(
     cfg: *cfg_mod.AgentConfig,
     entries: []const CatalogEntry,
 ) ProbeSummary {
+    const is_local = cfg.resolved_provider == .local;
     var sum = ProbeSummary{ .allowed_count = entries.len };
     for (entries, 0..) |e, idx| {
         if (idx >= 32) break;
@@ -207,10 +210,13 @@ pub fn resolveCatalogTiers(
     if (cfg.model_len > 0) {
         const cur_m = cfg.model();
         const matched = findEntry(entries, cur_m);
-        if (isAutoOrPreset(cur_m) or matched != null) {
+        if (is_local or isAutoOrPreset(cur_m) or matched != null) {
             for (0..4) |idx| {
                 const t = &cfg.tiers[idx];
-                if (matched) |e| {
+                if (is_local) {
+                    t.in_micros_1k = if (matched) |e| e.in_micros_1k else 0;
+                    t.out_micros_1k = if (matched) |e| e.out_micros_1k else 0;
+                } else if (matched) |e| {
                     if (e.in_micros_1k > 0) t.in_micros_1k = e.in_micros_1k;
                     if (e.out_micros_1k > 0) t.out_micros_1k = e.out_micros_1k;
                 }
@@ -234,9 +240,18 @@ pub fn resolveCatalogTiers(
                 old,
                 entries[0],
                 .key_single_allowed,
+                is_local,
             );
         }
-    } else remapMultiEntryTiers(a, cfg, entries, global_rep[0..global_rep_len]);
+    } else {
+        remapMultiEntryTiers(
+            a,
+            cfg,
+            entries,
+            global_rep[0..global_rep_len],
+            is_local,
+        );
+    }
     fillSummaryFromCfg(&sum, cfg);
     return sum;
 }
@@ -246,6 +261,7 @@ fn remapMultiEntryTiers(
     cfg: *cfg_mod.AgentConfig,
     entries: []const CatalogEntry,
     global_rep: []const u8,
+    is_local: bool,
 ) void {
     var any_paid = false;
     for (entries) |e| if (e.in_micros_1k +| e.out_micros_1k > 0) {
@@ -272,8 +288,13 @@ fn remapMultiEntryTiers(
         if (isAutoOrPreset(cur)) continue;
         if (findEntry(entries, cur)) |e| {
             const t = &cfg.tiers[idx];
-            if (e.in_micros_1k > 0) t.in_micros_1k = e.in_micros_1k;
-            if (e.out_micros_1k > 0) t.out_micros_1k = e.out_micros_1k;
+            if (is_local) {
+                t.in_micros_1k = e.in_micros_1k;
+                t.out_micros_1k = e.out_micros_1k;
+            } else {
+                if (e.in_micros_1k > 0) t.in_micros_1k = e.in_micros_1k;
+                if (e.out_micros_1k > 0) t.out_micros_1k = e.out_micros_1k;
+            }
             continue;
         }
         const pool = if (idx > 0 and rsn_list.items.len > 0)
@@ -292,43 +313,9 @@ fn remapMultiEntryTiers(
             old,
             pool[pick_i],
             .key_allowlist_remapped,
+            is_local,
         );
     }
-}
-
-/// Persists `cache_path` (keyed by API key fingerprint).
-pub fn writeCache(
-    a: std.mem.Allocator,
-    api_key: []const u8,
-    cfg: *const cfg_mod.AgentConfig,
-    sum: *const ProbeSummary,
-    cache_path: []const u8,
-) !void {
-    const fp = keyFingerprintHex(api_key);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    try out.print(
-        a,
-        "key_fp = \"{s}\"\nallowed_count = {d}\n",
-        .{ &fp, sum.allowed_count },
-    );
-    try out.print(a, "allowed_models = \"{s}\"\n", .{sum.preview()});
-    for (0..4) |idx| {
-        const k = TIER_KEYS[idx];
-        const t = cfg.tiers[idx];
-        try out.print(
-            a,
-            "{s}_model = \"{s}\"\n{s}_in_micros_1k = {d}\n" ++
-                "{s}_out_micros_1k = {d}\n{s}_reason = \"{s}\"\n" ++
-                "{s}_replaced = \"{s}\"\n",
-            .{
-                k, t.model(),          k, t.in_micros_1k,    k, t.out_micros_1k,
-                k, @tagName(t.reason), k, t.replacedModel(),
-            },
-        );
-    }
-    net_http.ensureParentDir(cache_path);
-    try common.writeFile(cache_path, out.items);
 }
 
 /// Applies fetched catalog JSON bytes to `cfg` and updates cache.
@@ -342,104 +329,13 @@ pub fn applyProbeCatalogJson(
     defer freeCatalogEntries(a, entries);
     if (entries.len == 0) return error.EmptyCatalog;
     const sum = resolveCatalogTiers(a, cfg, entries);
-    try writeCache(a, cfg.apiKey(), cfg, &sum, cache_path);
-    return sum;
-}
-
-fn containsCsvModel(csv: []const u8, needle: []const u8) bool {
-    var it = std.mem.splitScalar(u8, csv, ',');
-    while (it.next()) |item| {
-        if (std.mem.eql(u8, common.trimWhitespace(item), needle)) return true;
-    }
-    return false;
-}
-
-const ParsedCache = struct {
-    fp_ok: bool = false,
-    sum: ProbeSummary = .{},
-    tiers: [4]cfg_mod.TierSpec,
-    tier_seen: [4]bool = @splat(false),
-};
-
-fn readCacheEntries(
-    cache_path: []const u8,
-    cfg: *const cfg_mod.AgentConfig,
-) ParsedCache {
-    var pc = ParsedCache{ .tiers = cfg.tiers };
-    const raw = common.readBinaryFile(cache_path, 32 * 1024) catch return pc;
-    defer common.unmapBinaryFile(raw);
-    const want_fp = keyFingerprintHex(cfg.apiKey());
-    var lines = std.mem.splitScalar(u8, raw, '\n');
-    while (lines.next()) |raw_line| {
-        const line = common.trimWhitespace(raw_line);
-        if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const k = common.trimWhitespace(line[0..eq]);
-        const v = common.unquoteToml(line[eq + 1 ..]);
-        if (std.mem.eql(u8, k, "key_fp")) {
-            pc.fp_ok = std.mem.eql(u8, v, &want_fp);
-            if (!pc.fp_ok) return pc;
-        } else if (!pc.fp_ok) {
-            continue;
-        } else if (std.mem.eql(u8, k, "allowed_count")) {
-            pc.sum.allowed_count = std.fmt.parseInt(usize, v, 10) catch 0;
-        } else if (std.mem.eql(u8, k, "allowed_models")) {
-            setBuf(&pc.sum.preview_buf, &pc.sum.preview_len, v);
-        } else for (TIER_KEYS, 0..) |tk, idx| {
-            if (!std.mem.startsWith(u8, k, tk) or k.len <= tk.len + 1 or
-                k[tk.len] != '_') continue;
-            const sub = k[tk.len + 1 ..];
-            var t = &pc.tiers[idx];
-            if (std.mem.eql(u8, sub, "model") and v.len > 0) {
-                setBuf(&t.model_buf, &t.model_len, v);
-                pc.tier_seen[idx] = true;
-            } else if (std.mem.eql(u8, sub, "in_micros_1k")) {
-                t.in_micros_1k = std.fmt.parseInt(u64, v, 10) catch
-                    t.in_micros_1k;
-            } else if (std.mem.eql(u8, sub, "out_micros_1k")) {
-                t.out_micros_1k = std.fmt.parseInt(u64, v, 10) catch
-                    t.out_micros_1k;
-            } else if (std.mem.eql(u8, sub, "reason")) {
-                const mr = std.meta.stringToEnum(cfg_mod.ModelReason, v);
-                if (mr) |r| t.reason = r;
-            } else if (std.mem.eql(u8, sub, "replaced") and v.len > 0) {
-                setBuf(&t.replaced_buf, &t.replaced_len, v);
-            }
-        }
-    }
-    return pc;
-}
-
-/// Applies cached BYOM tier assignments to `cfg` when `key_fp` matches.
-pub fn applyCachedModels(
-    cfg: *cfg_mod.AgentConfig,
-    cache_path: []const u8,
-) void {
-    const pc = readCacheEntries(cache_path, cfg);
-    if (!pc.fp_ok) return;
-    if (cfg.model_len > 0) {
-        const cm = cfg.model();
-        const keep = isAutoOrPreset(cm) or
-            (pc.sum.preview_len > 0 and containsCsvModel(pc.sum.preview(), cm));
-        if (!keep) cfg.model_len = 0;
-    }
-    for (0..4) |idx| if (pc.tier_seen[idx]) {
-        cfg.tiers[idx] = pc.tiers[idx];
-    };
-}
-
-/// Builds a `ProbeSummary` view combining live `cfg` tiers with cached count.
-pub fn readCachedCatalogSummary(
-    cache_path: []const u8,
-    cfg: *const cfg_mod.AgentConfig,
-) ProbeSummary {
-    const pc = readCacheEntries(cache_path, cfg);
-    var sum = if (pc.fp_ok) pc.sum else ProbeSummary{};
-    fillSummaryFromCfg(&sum, cfg);
+    try cache.writeCacheForConfig(a, cfg, &sum, cache_path);
     return sum;
 }
 
 test "agent/config/byom: parses pricing, remaps key allowlists, and caches" {
+    _ = cache;
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqual(@as(u64, 1500), parsePerTokenUsdToMicros1k("0.0000015"));
     try t.expectEqual(@as(u64, 825), parsePerTokenUsdToMicros1k("0.000000825"));
@@ -494,4 +390,46 @@ test "agent/config/byom: parses pricing, remaps key allowlists, and caches" {
         "anthropic/claude-sonnet-4",
         cfg_reloaded.tierModel(.high),
     );
+
+    // Local /v1/models JSON without pricing zeroes tier prices and caches.
+    var cfg_local = cfg_mod.AgentConfig.initDefaults();
+    defer cfg_local.deinit();
+    cfg_local.resolved_provider = .local;
+    setBuf(
+        &cfg_local.endpoint_buf,
+        &cfg_local.endpoint_len,
+        "http://10.0.2.2:11434/v1/chat/completions",
+    );
+    const local_json =
+        \\{"object":"list","data":[{"id":"qwen3:8b"},
+        \\{"id":"deepseek-r1:14b"}]}
+    ;
+    const lp = ".zig-cache/test-local-models.toml";
+    var lz: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(lp, &lz)) |z| _ = linux.unlink(z.ptr);
+    defer if (common.toPathZ(lp, &lz)) |z| {
+        _ = linux.unlink(z.ptr);
+    };
+    const lsum = try applyProbeCatalogJson(
+        t.allocator,
+        &cfg_local,
+        local_json,
+        lp,
+    );
+    try t.expectEqual(@as(usize, 2), lsum.allowed_count);
+    try t.expectEqual(@as(u64, 0), cfg_local.tiers[0].in_micros_1k);
+    try t.expectEqual(@as(u64, 0), cfg_local.tiers[3].out_micros_1k);
+    try t.expectEqualStrings("deepseek-r1:14b", cfg_local.tierModel(.low));
+    try t.expectEqualStrings("qwen3:8b", cfg_local.tierModel(.high));
+
+    var cfg_local_re = cfg_mod.AgentConfig.initDefaults();
+    defer cfg_local_re.deinit();
+    cfg_local_re.resolved_provider = .local;
+    setBuf(
+        &cfg_local_re.endpoint_buf,
+        &cfg_local_re.endpoint_len,
+        "http://10.0.2.2:11434/v1/chat/completions",
+    );
+    applyCachedModels(&cfg_local_re, lp);
+    try t.expectEqualStrings("qwen3:8b", cfg_local_re.tierModel(.high));
 }

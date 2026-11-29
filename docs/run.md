@@ -132,7 +132,10 @@ over SSH and runs `dsx agent set-key --key-file /run/diosix/host.diosixrc`
 `/proc/cmdline`. Pass `--defer-rc` (`DIOSIX_DEFER_RC=1`) to stage
 `/run/diosix/host.diosixrc` without activating it yet (allowing bare
 `dsx agent set-key` inside one SSH terminal), or pass `--no-rc`
-(`DIOSIX_NO_RC=1`) to skip staging altogether.
+(`DIOSIX_NO_RC=1`) to skip staging altogether. This works identically for cloud
+OpenRouter keys and keyless local LLM servers (Ollama, `llama.cpp`, vLLM, or
+LM Studio over `10.0.2.2`); see
+[Using local LLMs](cli.md#using-local-llms-ollama-llamacpp-vllm-and-lm-studio).
 
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
 VM to shut down QEMU cleanly with exit status `0`.

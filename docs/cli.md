@@ -966,13 +966,16 @@ Subcommands:
   working directory, `/root/.diosixrc`, `/etc/diosix/diosixrc`, or
   `/run/diosix/host.diosixrc`, or prompts interactively with terminal echo off.
   Parses `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
+  `DIOSIX_LLM_BASE_URL=...`, `DIOSIX_LLM_API_KEY=...`, `LOCAL_LLM_API_KEY=...`,
   `MODEL=...`, `MINIMAL_MODEL=...`, `LOW_MODEL=...`, `MEDIUM_MODEL=...`,
   `HIGH_MODEL=...`, `THINKING=...`) or raw key files without exposing secrets
-  in command arguments. For OpenRouter keys (unless `--no-probe` is passed),
-  immediately queries `GET /api/v1/models/user`, caches allowed tier models
-  and pricing at `/var/lib/diosix/agent/resolved_models.toml` (keyed by a
-  SHA-256 `key_fp` fingerprint without writing any raw key), and logs `[byom]`
-  decisions to `/var/log/diosix-agent.log`.
+  in command arguments. Unless `--no-probe` is passed, queries
+  `GET /api/v1/models/user` (OpenRouter) or `GET .../models` (`local` endpoints
+  such as Ollama, `llama.cpp`, or vLLM), caches discovered tier models and
+  pricing at `/var/lib/diosix/agent/resolved_models.toml` (keyed by a SHA-256
+  `key_fp` fingerprint without writing any raw key), and logs `[byom]`
+  decisions to `/var/log/diosix-agent.log`. On `local` providers, probe
+  failures warn rather than fail `set-key`.
 * `clear-key [--json]` (alias: `unset-key`): Deletes `/var/lib/diosix/keys/`
   `llm.secret` and `/var/lib/diosix/agent/resolved_models.toml` on a root VM
   without removing any staged `/run/diosix/host.diosixrc`.
@@ -980,22 +983,25 @@ Subcommands:
   tier selection reasons (`default tier`, `configured tier override`, `MODEL`
   `override`, `only model allowed by API key`, `remapped to key allowlist`,
   `openrouter/auto fallback`, `steward diversity rotation`, `delegated to`
-  `parent :8081`, or `offline deterministic policy`), and cached OpenRouter
-  catalog preview. Pass `--refresh` on a root VM to re-query
-  `GET /api/v1/models/user` and update
-  `/var/lib/diosix/agent/resolved_models.toml`. OpenRouter calls also pass
-  `openrouter/auto` as a secondary route (`"models"` array, or honor
+  `parent :8081`, or `offline deterministic policy`), and cached upstream
+  catalog preview. Pass `--refresh` on a root VM with an OpenRouter API key or
+  `local` provider to re-query `GET /api/v1/models/user` or `GET .../models`
+  and update `/var/lib/diosix/agent/resolved_models.toml`. OpenRouter calls also
+  pass `openrouter/auto` as a secondary route (`"models"` array, or honor
   `@preset/<slug>`), retry transient upstream HTTP or empty/null completion
-  responses with a `openrouter/auto fallback` within a `240s` local gateway
+  responses with an `openrouter/auto fallback` within a `240s` local gateway
   socket budget, settle exact upstream `usage.cost` into micro-USD quotas, and
-  audit every call under `[infer]` in `/var/log/diosix-agent.log`.
+  audit every call under `[infer]` in `/var/log/diosix-agent.log`. `local`
+  calls send clean OpenAI-compatible payloads without OpenRouter-only fields
+  and settle at `0` micro-USD (`$0`).
 * `quota [<vm|cid|self>] [--json]`: Displays resolved provider, conserved
   token, micro-USD, thinking-tier, and per-minute rate limits (`rpm`, `tpm`)
   from `GET /v1/quota` or the gateway ledger.
 * `grant <vm|cid> [--tokens N|+N] [--budget-usd USD|+USD] [--max-thinking T]`
   `[--rpm N] [--tpm N] [--json]`: Delegates or tops up a direct child VM's token
   and USD budget within the caller's available ceiling and syncs child manifest
-  directives.
+  directives (`--tokens` alone suffices when the parent uses a `local`
+  provider).
 * `hold <vm|cid> [--mode restricted|jail] [--json]`: Applies M-mode subtree
   containment and records a monotonic `fence_seq` quarantine hold enforced at
   gateway admission and settlement (`HTTP 423`).
@@ -1075,6 +1081,89 @@ dsx agent grant web-leaf --tokens 4096 --budget-usd 0.05 --max-thinking low
 dsx agent ask "verify database replica health" --thinking low --json
 dsx agent quota web-leaf --json
 ```
+
+#### Using local LLMs (Ollama, llama.cpp, vLLM, and LM Studio)
+
+Diosix natively supports local OpenAI-compatible inference servers (`provider =`
+`"local"`) without cloud API keys or external billing (`cost_micros_usd = 0`).
+
+1. **Choose the right endpoint URL for your deployment:**
+   * **QEMU host bridge (default):** Inside QEMU user-mode networking, the
+     guest reaches services listening on your host workstation through
+     `10.0.2.2`. When you select `provider = "local"` without an endpoint,
+     `dsx` defaults to Ollama's address:
+     `http://10.0.2.2:11434/v1/chat/completions`.
+     Make sure your host server listens on `127.0.0.1` or `0.0.0.0` (for
+     example, Ollama default or `OLLAMA_HOST=0.0.0.0:11434` if bridging across
+     a host firewall, `llama-server --port 8080`, vLLM on `:8000`, or LM Studio
+     on `:1234`).
+   * **Physical RISC-V boards on a local area network (LAN):** Point
+     `--endpoint` at the inference server's LAN internet protocol (IP) address
+     (for example, `http://192.168.1.50:11434/v1/chat/completions`).
+   * **Inside the same VM:** Point `--endpoint` at loopback
+     (`http://127.0.0.1:8080/v1/chat/completions`).
+
+2. **Configure keyless local inference on the root VM in one command:**
+
+   ```bash
+   # Ollama on the QEMU host (auto-discovers models via GET .../v1/models)
+   dsx agent set-key --provider local
+
+   # Custom host port (llama.cpp :8080 or vLLM :8000) with explicit model
+   dsx agent set-key --provider local \
+       --endpoint http://10.0.2.2:8080/v1/chat/completions \
+       --model qwen3:8b
+
+   # Token-protected local endpoint (adds Authorization: Bearer <token>)
+   dsx agent set-key --provider local \
+       --endpoint http://10.0.2.2:8000/v1/chat/completions \
+       --key local-secret-token --model qwen3:8b
+   ```
+
+   You can also store local settings in `~/.diosixrc` on your host so QEMU
+   launchers stage them automatically into `/run/diosix/host.diosixrc`, or set
+   per-tier models permanently in `/etc/diosix/agent.toml`:
+
+   ```toml
+   # Host ~/.diosixrc (staged automatically by ./scripts/build.sh run)
+   DIOSIX_LLM_PROVIDER=local
+   DIOSIX_LLM_BASE_URL=http://10.0.2.2:11434/v1/chat/completions
+   # Omit DIOSIX_LLM_MODEL to map minimal/low/medium/high from /v1/models
+   DIOSIX_LLM_MODEL=qwen3:8b
+   # Optional bearer token for authenticated local servers:
+   # DIOSIX_LLM_API_KEY=local-secret-token
+   ```
+
+3. **Verify discovery, zero-dollar accounting, streaming, and child sharing:**
+
+   ```bash
+   dsx agent status
+   dsx agent models --refresh
+   dsx agent ask "Summarize cluster health in one line." --json
+   dsx agent chat --once "Inspect local VM telemetry"
+
+   # Delegate token-only budgets to isolated child VMs (no --budget-usd needed)
+   dsx run diosix-node --name local-worker --ram 128M --leaf
+   dsx agent grant local-worker --tokens 50000
+   dsx ssh local-worker -- dsx agent ask "Check local disk usage" --json
+   dsx agent quota local-worker --json
+   ```
+
+   Child VMs keep calling the parent thinking gateway at
+   `http://diosix-parent:8081/v1/infer` (`provider = "parent"`), sharing the
+   host GPU or neural processing unit (NPU) while remaining isolated from the
+   host LAN and bounded by token, RPM, TPM, thinking-tier, and quarantine
+   limits.
+
+4. **Troubleshooting local endpoints:**
+   * Run `dsx agent status` and verify `Resolved provider` is `local` and
+     `Endpoint` reaches your server.
+   * Run `dsx agent models --refresh` after pulling a new Ollama model so cached
+     tiers pick up the new catalog; pass `--model <id>` to pin a single model
+     explicitly across all tiers.
+   * If `dsx agent set-key` reports `ConnectFailed` inside QEMU, check that the
+     host server is running and listening on `127.0.0.1` or `0.0.0.0`, and not
+     only an isolated network interface or container bridge.
 
 ---
 

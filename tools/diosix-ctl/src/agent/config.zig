@@ -209,6 +209,7 @@ pub const AgentConfig = struct {
         in_tok: u64,
         out_tok: u64,
     ) u64 {
+        if (self.resolved_provider == .local) return 0;
         const spec = self.tierSpec(lvl);
         const in_cost = if (in_tok == 0 or spec.in_micros_1k == 0)
             0
@@ -317,7 +318,9 @@ pub fn loadAgentConfig(
     has_parent: bool,
 ) AgentConfig {
     var cfg = loadBaseAgentConfig(allocator, has_parent);
-    if (!has_parent and cfg.resolved_provider == .openrouter) {
+    if (!has_parent and (cfg.resolved_provider == .openrouter or
+        cfg.resolved_provider == .local))
+    {
         byom.applyCachedModels(&cfg, sysconfig.AGENT_MODELS_CACHE_PATH);
     }
     return cfg;
@@ -370,4 +373,13 @@ test "agent/config: parses tiers, secret files, and cost math" {
     common.setFixedBuf(&cfg.model_buf, &cfg.model_len, "custom/unknown");
     const cu = cfg.tierSpec(.low);
     try t.expectEqual(@as(u64, 3000), cu.in_micros_1k);
+
+    var cfg_local = AgentConfig.initDefaults();
+    defer cfg_local.deinit();
+    cfg_local.provider = .local;
+    resolveProvider(&cfg_local, false);
+    try t.expectEqual(AgentProvider.local, cfg_local.resolved_provider);
+    try t.expectEqualStrings(DEFAULT_LOCAL_LLM_URL, cfg_local.endpoint());
+    const lc = cfg_local.computeCostMicros(.high, 5000, 1000);
+    try t.expectEqual(@as(u64, 0), lc);
 }

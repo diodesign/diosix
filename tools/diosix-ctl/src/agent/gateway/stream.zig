@@ -204,6 +204,7 @@ fn emitDoneSseFrame(
 
 fn streamModelWithRequest(
     allocator: std.mem.Allocator,
+    client: ?*api.DiosixClient,
     cfg: *const cfg_mod.AgentConfig,
     model_id: []const u8,
     sys_prompt: []const u8,
@@ -230,6 +231,20 @@ fn streamModelWithRequest(
     defer allocator.free(base_req);
     const st_req = try sse.appendStreamOptionsAlloc(allocator, base_req, is_or);
     defer allocator.free(st_req);
+    if (llm.parseHttpUrl(cfg.endpoint())) |pu| {
+        if (!pu.is_https and llm.resolveUrlHostIp(client, pu.host) != null) {
+            return sse.streamViaHttpSocket(
+                allocator,
+                client,
+                pu,
+                cfg.apiKey(),
+                st_req,
+                cfd,
+                hdr_sent,
+                acc,
+            );
+        }
+    }
     try streamViaWget(
         allocator,
         cfg.endpoint(),
@@ -317,6 +332,7 @@ pub fn handleInferStreamPost(
     var retried_auto = false;
     streamModelWithRequest(
         allocator,
+        client,
         cfg,
         sel.model,
         sys_prompt,
@@ -339,6 +355,7 @@ pub fn handleInferStreamPost(
         acc.answer.clearRetainingCapacity();
         streamModelWithRequest(
             allocator,
+            client,
             cfg,
             "openrouter/auto",
             sys_prompt,

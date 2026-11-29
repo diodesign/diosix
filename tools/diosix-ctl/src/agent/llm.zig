@@ -126,7 +126,7 @@ pub fn httpPostJson(
         hdr.deinit(allocator);
     }
     const base_hdr = try allocator.print(
-        "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\n" ++
+        "POST {s} HTTP/1.0\r\nHost: {s}:{d}\r\n" ++
             "Content-Type: application/json\r\nContent-Length: {d}\r\n",
         .{ parsed.path, parsed.host, parsed.port, req_json.len },
     );
