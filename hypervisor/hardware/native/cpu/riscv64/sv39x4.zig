@@ -297,12 +297,18 @@ pub const PageTable = struct {
         return &ptes[index];
     }
 
-    /// Entry point for direct PageTable fault resolution.
-    pub fn resolveFault(self: *PageTable, gpa: usize, is_trusted: bool) !void {
+    /// Resolves a Stage-2 page fault, preferring a 2 MiB anonymous megapage
+    /// when `allow_megapage` is true, and returns mapped 4 KiB page count.
+    pub fn resolveFaultPages(
+        self: *PageTable,
+        gpa: usize,
+        is_trusted: bool,
+        allow_megapage: bool,
+    ) !usize {
         const gpa_page = std.mem.alignBackward(usize, gpa, physmem.PageSize);
 
         if (self.walkLeaf(gpa)) |leaf| {
-            if ((leaf.pte & PTEFlags.valid) != 0) return;
+            if ((leaf.pte & PTEFlags.valid) != 0) return 0;
         } else |_| {}
 
         const dram_limit = if (self.root_range_size > 0)
@@ -332,7 +338,7 @@ pub const PageTable = struct {
                 PTEFlags.leaf_rw_user,
                 is_trusted,
             );
-            return;
+            return 1;
         }
 
         // Root VM pre-allocated DRAM mapping (prefer 2 MiB megapages).
@@ -366,7 +372,7 @@ pub const PageTable = struct {
                     }
                 };
                 if (self.walkLeaf(gpa)) |leaf| {
-                    if ((leaf.pte & PTEFlags.valid) != 0) return;
+                    if ((leaf.pte & PTEFlags.valid) != 0) return 1;
                 } else |_| {}
             }
             if (physmem.isHypervisorMemory(hpa_page, physmem.PageSize)) {
@@ -378,11 +384,19 @@ pub const PageTable = struct {
                 PTEFlags.leaf_rwx_user,
                 is_trusted,
             );
-            return;
+            return 1;
         }
 
         // On-demand anonymous page allocation for guest DRAM.
         if (in_guest_dram) {
+            if (allow_megapage and try megapage.tryResolveAnonMegapage(
+                self,
+                gpa,
+                dram_limit,
+                is_trusted,
+            )) {
+                return MEGAPAGE_PAGES;
+            }
             const new_hpa = try physmem.allocPage();
             errdefer physmem.freePage(new_hpa);
             @memset(
@@ -396,7 +410,7 @@ pub const PageTable = struct {
                 is_trusted,
             );
             physmem.decrementPageRef(new_hpa);
-            return;
+            return 1;
         }
 
         return error.UnhandledFault;
@@ -450,7 +464,7 @@ test "stage-2 paging and shielding" {
     );
     try testing.expectError(
         error.AccessDenied,
-        pt.resolveFault(mmio_hpa, false),
+        pt.resolveFaultPages(mmio_hpa, false, false),
     );
 
     // Read-only Stage-2 user mapping (Tier 1 scanout) sets R|V|A|U with W=X=D=0

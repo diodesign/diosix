@@ -11,7 +11,8 @@ const sbi = @import("interface").sbi;
 
 pub const max_events: usize = 32;
 pub const MAX_PACKET_LEN: usize = 1536;
-pub const MAX_NET_PACKETS: usize = 64;
+pub const MAX_NET_PACKETS: usize = 192;
+pub const MAX_WHISPER_PACKETS: usize = 32;
 pub const CONSOLE_TX_CAPACITY: usize = 8192;
 pub const CONSOLE_RX_CAPACITY: usize = 512;
 
@@ -122,65 +123,71 @@ pub const Packet = struct {
     data: [MAX_PACKET_LEN]u8 = undefined,
 };
 
-pub const PacketQueue = struct {
-    packets: [MAX_NET_PACKETS]Packet = undefined,
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
-    lock: atomic.SpinLock = atomic.SpinLock.init(),
+pub fn PacketQueueCap(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        packets: [cap]Packet = undefined,
+        head: usize = 0,
+        tail: usize = 0,
+        count: usize = 0,
+        lock: atomic.SpinLock = atomic.SpinLock.init(),
 
-    pub fn push(self: *PacketQueue, data: []const u8) bool {
-        if (data.len == 0 or data.len > MAX_PACKET_LEN) return false;
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        if (self.count >= MAX_NET_PACKETS) {
-            // Drop oldest packet on overflow.
-            self.tail = (self.tail + 1) % MAX_NET_PACKETS;
-            self.count -= 1;
+        pub fn push(self: *Self, data: []const u8) bool {
+            if (data.len == 0 or data.len > MAX_PACKET_LEN) return false;
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            if (self.count >= cap) {
+                // Drop oldest packet on overflow.
+                self.tail = (self.tail + 1) % cap;
+                self.count -= 1;
+            }
+            var pkt = &self.packets[self.head];
+            pkt.len = @truncate(data.len);
+            @memcpy(pkt.data[0..data.len], data);
+            self.head = (self.head + 1) % cap;
+            self.count += 1;
+            return true;
         }
-        var pkt = &self.packets[self.head];
-        pkt.len = @truncate(data.len);
-        @memcpy(pkt.data[0..data.len], data);
-        self.head = (self.head + 1) % MAX_NET_PACKETS;
-        self.count += 1;
-        return true;
-    }
 
-    pub fn pop(self: *PacketQueue, out_buf: []u8) ?usize {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        if (self.count == 0) return null;
-        const pkt = &self.packets[self.tail];
-        const copy_len: usize = @min(out_buf.len, @as(usize, pkt.len));
-        @memcpy(out_buf[0..copy_len], pkt.data[0..copy_len]);
-        self.tail = (self.tail + 1) % MAX_NET_PACKETS;
-        self.count -= 1;
-        return copy_len;
-    }
+        pub fn pop(self: *Self, out_buf: []u8) ?usize {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            if (self.count == 0) return null;
+            const pkt = &self.packets[self.tail];
+            const copy_len: usize = @min(out_buf.len, @as(usize, pkt.len));
+            @memcpy(out_buf[0..copy_len], pkt.data[0..copy_len]);
+            self.tail = (self.tail + 1) % cap;
+            self.count -= 1;
+            return copy_len;
+        }
 
-    pub fn popToGuest(
-        self: *PacketQueue,
-        space: *vm_space.GuestSpace,
-        gpa: usize,
-        max_len: usize,
-    ) !usize {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        if (self.count == 0) return 0;
-        const pkt = &self.packets[self.tail];
-        const copy_len: usize = @min(max_len, @as(usize, pkt.len));
-        try space.copyToGuest(gpa, pkt.data[0..copy_len]);
-        self.tail = (self.tail + 1) % MAX_NET_PACKETS;
-        self.count -= 1;
-        return copy_len;
-    }
+        pub fn popToGuest(
+            self: *Self,
+            space: *vm_space.GuestSpace,
+            gpa: usize,
+            max_len: usize,
+        ) !usize {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            if (self.count == 0) return 0;
+            const pkt = &self.packets[self.tail];
+            const copy_len: usize = @min(max_len, @as(usize, pkt.len));
+            try space.copyToGuest(gpa, pkt.data[0..copy_len]);
+            self.tail = (self.tail + 1) % cap;
+            self.count -= 1;
+            return copy_len;
+        }
 
-    pub fn getCount(self: *PacketQueue) usize {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        return self.count;
-    }
-};
+        pub fn getCount(self: *Self) usize {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            return self.count;
+        }
+    };
+}
+
+pub const PacketQueue = PacketQueueCap(MAX_NET_PACKETS);
+pub const WhisperQueue = PacketQueueCap(MAX_WHISPER_PACKETS);
 
 pub fn ConsoleRing(comptime capacity: usize) type {
     return struct {

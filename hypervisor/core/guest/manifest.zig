@@ -12,6 +12,7 @@ const vcore = @import("../vcore.zig");
 const sbi = @import("interface").sbi;
 const pcore = @import("../pcore.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const emulation = @import("emulation");
 const quota_mod = @import("quota.zig");
 pub const net_mod = @import("net.zig");
@@ -36,28 +37,47 @@ fn ensureGuestDramRangeMapped(
     const end = std.math.add(usize, addr, len) catch return false;
     var page_gpa = std.mem.alignBackward(usize, addr, physmem.PageSize);
     while (page_gpa < end) {
-        if ((g.space.translateGPA(page_gpa) catch null) == null) {
-            if (g.space.range_size == 0 or page_gpa < g.space.base_gpa or
-                (page_gpa - g.space.base_gpa) >= g.space.range_size)
-            {
-                return false;
-            }
-            if (!g.checkRamQuota(1)) return false;
-            const mapped_new = g.space.handleFault(
-                @ptrCast(g),
-                page_gpa,
-                0,
-            ) catch return false;
-            if (mapped_new) g.consumeQuota(1, 0);
-            if (!builtin.is_test) {
-                if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
-                    riscv.hfenceGvmaGpaVmid(page_gpa, g.vmid);
+        if (g.space.translateGpaSpan(page_gpa, false) catch null) |span| {
+            page_gpa = std.math.add(usize, page_gpa, span.max_chunk) catch
+                break;
+            continue;
+        }
+        if (g.space.range_size == 0 or page_gpa < g.space.base_gpa or
+            (page_gpa - g.space.base_gpa) >= g.space.range_size)
+        {
+            return false;
+        }
+        const allow_2m = g.checkRamQuota(sv39x4.MEGAPAGE_PAGES);
+        if (!allow_2m and !g.checkRamQuota(1)) return false;
+        const mapped = g.space.handleFaultPages(page_gpa, allow_2m) catch
+            return false;
+        if (mapped > 0) g.consumeQuota(mapped, 0);
+        if (!builtin.is_test) {
+            if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+                if (mapped > 1) {
+                    riscv.hfenceGvmaVmid(g.vmid);
                 } else {
-                    pcore.this().markGstageDirty();
+                    riscv.hfenceGvmaGpaVmid(page_gpa, g.vmid);
                 }
+            } else {
+                pcore.this().markGstageDirty();
             }
         }
-        page_gpa = std.math.add(usize, page_gpa, physmem.PageSize) catch break;
+        if (mapped > 1) {
+            const mega_base = std.mem.alignBackward(
+                usize,
+                page_gpa,
+                sv39x4.MEGAPAGE_SIZE,
+            );
+            page_gpa = std.math.add(
+                usize,
+                mega_base,
+                sv39x4.MEGAPAGE_SIZE,
+            ) catch break;
+        } else {
+            page_gpa = std.math.add(usize, page_gpa, physmem.PageSize) catch
+                break;
+        }
     }
     return true;
 }
@@ -373,9 +393,18 @@ test "guest quota management, H-mode OOM, PMP, manifest, and VMID guard" {
     }
     const used_before = child2.quotas.used_ram_pages;
     try testing.expect(guestWriteMemory(child2, 0xe001_0000, "DMA-DEMAND-OK"));
-    try testing.expectEqual(used_before + 1, child2.quotas.used_ram_pages);
+    try testing.expectEqual(
+        used_before + sv39x4.MEGAPAGE_PAGES,
+        child2.quotas.used_ram_pages,
+    );
     var dma_out: [13]u8 = undefined;
     try testing.expect(guestReadMemory(child2, 0xe001_0000, &dma_out));
     try testing.expectEqualStrings("DMA-DEMAND-OK", &dma_out);
+
+    const used_mid = child2.quotas.used_ram_pages;
+    child2.quotas.max_ram_pages = used_mid + 1;
+    try testing.expect(guestWriteMemory(child2, 0xe021_0000, "DMA-4K-OK"));
+    try testing.expectEqual(used_mid + 1, child2.quotas.used_ram_pages);
+    try testing.expect(!guestWriteMemory(child2, 0xe022_0000, "QUOTA"));
     try testing.expect(!guestWriteMemory(child2, 0xe080_0000, "OOB"));
 }

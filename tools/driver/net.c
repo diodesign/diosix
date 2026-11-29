@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/io.h>
+#include <linux/mm.h>
 #include <linux/uaccess.h>
 #include <linux/capability.h>
 #include <linux/gfp.h>
@@ -18,6 +19,8 @@
 #include <linux/etherdevice.h>
 #include <linux/skbuff.h>
 #include <linux/kthread.h>
+#include <linux/sched.h>
+#include <linux/jiffies.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <asm/sbi.h>
@@ -28,6 +31,7 @@ struct diosix_net_priv {
     struct net_device *netdev;
     struct task_struct *rx_kthread;
     void *rx_buf;
+    void *tx_buf;
     unsigned long self_cid;
     struct net_device_stats stats;
 };
@@ -53,7 +57,6 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
     unsigned char dest_mac[ETH_ALEN];
     struct sbiret ret;
     phys_addr_t pa;
-    void *kbuf;
 
     if (skb->len == 0 || skb->len > DIOSIX_NET_MAX_FRAME_SIZE) {
         dev_kfree_skb(skb);
@@ -79,21 +82,18 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
         }
     }
 
-    kbuf = kmalloc(skb->len, GFP_ATOMIC);
-    if (!kbuf) {
-        dev_kfree_skb(skb);
-        priv->stats.tx_dropped++;
-        return NETDEV_TX_OK;
+    if (!skb_is_nonlinear(skb) &&
+        (((uintptr_t)skb->data & ~PAGE_MASK) + skb->len) <= PAGE_SIZE) {
+        pa = virt_to_phys(skb->data);
+    } else {
+        if (skb_copy_bits(skb, 0, priv->tx_buf, skb->len) != 0) {
+            dev_kfree_skb(skb);
+            priv->stats.tx_dropped++;
+            return NETDEV_TX_OK;
+        }
+        pa = virt_to_phys(priv->tx_buf);
     }
 
-    if (skb_copy_bits(skb, 0, kbuf, skb->len) != 0) {
-        kfree(kbuf);
-        dev_kfree_skb(skb);
-        priv->stats.tx_dropped++;
-        return NETDEV_TX_OK;
-    }
-
-    pa = virt_to_phys(kbuf);
     ret = sbi_ecall(
         EXT_DIOSIX,
         DIOSIX_FUNC_NET_SEND,
@@ -104,7 +104,6 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
         0,
         0
     );
-    kfree(kbuf);
 
     if (ret.error == 0) {
         priv->stats.tx_packets++;
@@ -136,55 +135,64 @@ static int diosix_net_rx_worker(void *data)
     struct diosix_net_priv *priv = netdev_priv(dev);
     void *rx_buf = priv->rx_buf;
     phys_addr_t rx_pa = virt_to_phys(rx_buf);
+    unsigned long active_until = jiffies;
     int idle_count = 0;
 
     while (!kthread_should_stop()) {
-        struct sbiret ret;
+        int burst = 0;
         if (!netif_running(dev)) {
             idle_count = 0;
             msleep_interruptible(50);
             continue;
         }
-        ret = sbi_ecall(
-            EXT_DIOSIX,
-            DIOSIX_FUNC_NET_RECV,
-            (unsigned long)rx_pa,
-            DIOSIX_NET_MAX_FRAME_SIZE,
-            0,
-            0,
-            0,
-            0
-        );
-        if (ret.error == 0 && ret.value > 0) {
+        while (burst < 64) {
+            struct sbiret ret;
+            ret = sbi_ecall(
+                EXT_DIOSIX,
+                DIOSIX_FUNC_NET_RECV,
+                (unsigned long)rx_pa,
+                DIOSIX_NET_MAX_FRAME_SIZE,
+                0,
+                0,
+                0,
+                0
+            );
+            if (ret.error != 0 || ret.value == 0)
+                break;
+
             unsigned long pkt_len = ret.value;
             struct sk_buff *skb;
             if (pkt_len < ETH_HLEN || pkt_len > DIOSIX_NET_MAX_FRAME_SIZE) {
                 priv->stats.rx_frame_errors++;
-                idle_count = 0;
-                continue;
-            }
-            skb = netdev_alloc_skb(dev, pkt_len + NET_IP_ALIGN);
-            if (skb) {
-                skb_reserve(skb, NET_IP_ALIGN);
-                memcpy(skb_put(skb, pkt_len), rx_buf, pkt_len);
-                skb->protocol = eth_type_trans(skb, dev);
-                netif_rx(skb);
-                priv->stats.rx_packets++;
-                priv->stats.rx_bytes += pkt_len;
             } else {
-                priv->stats.rx_dropped++;
+                skb = netdev_alloc_skb(dev, pkt_len + NET_IP_ALIGN);
+                if (skb) {
+                    skb_reserve(skb, NET_IP_ALIGN);
+                    memcpy(skb_put(skb, pkt_len), rx_buf, pkt_len);
+                    skb->protocol = eth_type_trans(skb, dev);
+                    netif_rx(skb);
+                    priv->stats.rx_packets++;
+                    priv->stats.rx_bytes += pkt_len;
+                } else {
+                    priv->stats.rx_dropped++;
+                }
             }
+            active_until = jiffies + 2;
             idle_count = 0;
+            burst++;
+        }
+        if (burst > 0) {
+            cond_resched();
             continue;
         }
 
         idle_count++;
-        if (idle_count < 64) {
+        if (idle_count < 256) {
             cpu_relax();
-        } else if (idle_count < 256) {
-            usleep_range(10, 25);
+        } else if (time_before(jiffies, active_until)) {
+            cond_resched();
         } else {
-            usleep_range(50, 100);
+            usleep_range(100, 250);
         }
     }
 
@@ -219,7 +227,10 @@ int init_diosix_net(void)
     priv->netdev = dev;
     priv->self_cid = self_cid;
     priv->rx_buf = kmalloc(DIOSIX_NET_MAX_FRAME_SIZE, GFP_KERNEL);
-    if (!priv->rx_buf) {
+    priv->tx_buf = kmalloc(DIOSIX_NET_MAX_FRAME_SIZE, GFP_KERNEL);
+    if (!priv->rx_buf || !priv->tx_buf) {
+        kfree(priv->rx_buf);
+        kfree(priv->tx_buf);
         free_netdev(dev);
         return -ENOMEM;
     }
@@ -227,6 +238,7 @@ int init_diosix_net(void)
     err = register_netdev(dev);
     if (err) {
         kfree(priv->rx_buf);
+        kfree(priv->tx_buf);
         free_netdev(dev);
         return err;
     }
@@ -238,6 +250,7 @@ int init_diosix_net(void)
         priv->rx_kthread = NULL;
         unregister_netdev(dev);
         kfree(priv->rx_buf);
+        kfree(priv->tx_buf);
         free_netdev(dev);
         diosix_netdev = NULL;
         return err;
@@ -268,6 +281,7 @@ void cleanup_diosix_net(void)
         }
         unregister_netdev(diosix_netdev);
         kfree(priv->rx_buf);
+        kfree(priv->tx_buf);
         free_netdev(diosix_netdev);
         diosix_netdev = NULL;
     }

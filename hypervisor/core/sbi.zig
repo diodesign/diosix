@@ -296,7 +296,7 @@ pub fn setResult(
 
 pub fn deliverToQueue(
     target: *guest.Guest,
-    q: *guest.PacketQueue,
+    q: anytype,
     data: []const u8,
 ) void {
     if (q.push(data)) target.wakeBlockedVcores();

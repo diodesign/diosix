@@ -107,6 +107,9 @@ pub const VIRTIO_CONFIG_S_DRIVER_OK: u32 = 1 << 2;
 // Shared VirtIO Descriptor & Split-Virtqueue Definitions (VirtIO 1.1 Sec 2.6).
 pub const VIRTQ_DESC_F_NEXT: u16 = 1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 2;
+pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
+pub const VIRTQ_USED_F_NO_NOTIFY: u16 = 1;
+pub const VIRTQ_RING_FLAGS_OFFSET: u64 = 0;
 pub const VIRTQ_RING_IDX_OFFSET: u64 = 2;
 pub const VIRTQ_RING_ELEMS_OFFSET: u64 = 4;
 
@@ -137,6 +140,26 @@ pub fn VirtQueueConfig(comptime default_num: u16) type {
         last_avail_idx: u16 = 0,
         last_used_idx: u16 = 0,
     };
+}
+
+/// Returns true unless the driver explicitly suppressed IRQs in avail.flags.
+pub fn virtqShouldInterrupt(mem: vsock_mod.MemoryAccessor, q: anytype) bool {
+    var flags: u16 = 0;
+    const addr = q.driver_gpa +% VIRTQ_RING_FLAGS_OFFSET;
+    if (!mem.read(addr, std.mem.asBytes(&flags))) {
+        return true;
+    }
+    return (flags & VIRTQ_AVAIL_F_NO_INTERRUPT) == 0;
+}
+
+/// Updates split-virtqueue `used.flags` (e.g. VIRTQ_USED_F_NO_NOTIFY).
+pub fn virtqSetUsedFlags(
+    mem: vsock_mod.MemoryAccessor,
+    q: anytype,
+    flags: u16,
+) void {
+    const addr = q.device_gpa +% VIRTQ_RING_FLAGS_OFFSET;
+    _ = mem.write(addr, std.mem.asBytes(&flags));
 }
 
 /// Push a completed descriptor chain head onto a split-virtqueue used ring.

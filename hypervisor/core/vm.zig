@@ -301,34 +301,32 @@ pub const GuestSpace = struct {
         }
     }
 
-    /// Handles a guest physical page fault (dynamic paging, MMIO, or error).
-    /// Returns true if a new Stage-2 mapping was installed, or false if
-    /// another core already resolved the fault concurrently.
-    pub fn handleFault(
-        self: *GuestSpace,
-        vc: *anyopaque,
-        gpa: usize,
-        cause: usize,
-    ) !bool {
-        _ = vc;
-        _ = cause;
+    /// Returns true if the 2 MiB Stage-2 slot at `gpa` is completely empty.
+    pub fn isMegapageSlotEmpty(self: *GuestSpace, gpa: usize) bool {
         const s = self.lock.lock();
         defer self.lock.unlock(s);
-        if (self.mode == .h_paging) {
-            if (self.paging) |*pt| {
-                const already_mapped = if (pt.walkLeaf(gpa)) |leaf|
-                    (leaf.pte & sv39x4.PTEFlags.valid) != 0
-                else |_|
-                    false;
-                if (already_mapped) return false;
-                try pt.resolveFault(gpa, self.is_trusted);
-                return true;
-            } else {
-                return error.NotSupported;
-            }
-        } else {
-            return error.NotSupported;
-        }
+        if (self.mode != .h_paging) return false;
+        const pt = &(self.paging orelse return false);
+        return pt.isMegapageSlotEmpty(gpa);
+    }
+
+    /// Resolves a Stage-2 fault, preferring a 2 MiB megapage if allowed.
+    /// Returns mapped 4 KiB page count (0 if already resolved concurrently).
+    pub fn handleFaultPages(
+        self: *GuestSpace,
+        gpa: usize,
+        allow_megapage: bool,
+    ) !usize {
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
+        if (self.mode != .h_paging) return error.NotSupported;
+        const pt = &(self.paging orelse return error.NotSupported);
+        const already_mapped = if (pt.walkLeaf(gpa)) |leaf|
+            (leaf.pte & sv39x4.PTEFlags.valid) != 0
+        else |_|
+            false;
+        if (already_mapped) return 0;
+        return pt.resolveFaultPages(gpa, self.is_trusted, allow_megapage);
     }
 
     /// Loads `hgatp` for Stage-2 paging or applies PMP registers for fallback.
@@ -352,45 +350,11 @@ pub const GuestSpace = struct {
         gpa: usize,
         require_write: bool,
     ) !usize {
-        if (self.mode == .h_paging) {
-            const pt = self.paging orelse return error.TranslationFailed;
-            if (pt.root_base_hpa > 0 and
-                pt.root_range_size > 0 and
-                gpa >= pt.root_base_gpa and
-                (gpa - pt.root_base_gpa) < pt.root_range_size)
-            {
-                const off = gpa - pt.root_base_gpa;
-                return std.math.add(usize, pt.root_base_hpa, off) catch
-                    return error.TranslationFailed;
-            }
-            const leaf = pt.walkLeaf(gpa) catch
-                return error.TranslationFailed;
-            const pte = leaf.pte;
-            const need_rw = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
-            if ((pte & need_rw) != need_rw) return error.TranslationFailed;
-            if (require_write) {
-                if ((pte & sv39x4.PTEFlags.write) == 0 or
-                    (pte & sv39x4.PTEFlags.cow) != 0)
-                {
-                    return error.AccessDenied;
-                }
-            }
-            const hpa = sv39x4.pteToHpa(pte);
-            if (hpa == 0) return error.TranslationFailed;
-            return std.math.add(usize, hpa, gpa & leaf.page_mask) catch
-                return error.TranslationFailed;
-        } else {
-            if (self.base_hpa > 0 and
-                self.range_size > 0 and
-                gpa >= self.base_gpa and
-                (gpa - self.base_gpa) < self.range_size)
-            {
-                const off = gpa - self.base_gpa;
-                return std.math.add(usize, self.base_hpa, off) catch
-                    return error.TranslationFailed;
-            }
-            return error.TranslationFailed;
-        }
+        return (try transfer.translateGpaSpanLocked(
+            self,
+            gpa,
+            require_write,
+        )).hpa;
     }
 
     /// Translates a readable Guest Physical Address (GPA) to an HPA.
@@ -407,6 +371,8 @@ pub const GuestSpace = struct {
         return self.translateGPAPermLocked(gpa, true);
     }
 
+    pub const GpaSpan = transfer.GpaSpan;
+    pub const translateGpaSpan = transfer.translateGpaSpan;
     pub const copyToGuest = transfer.copyToGuest;
     pub const copyFromGuest = transfer.copyFromGuest;
     pub const readGuestStruct = transfer.readGuestStruct;

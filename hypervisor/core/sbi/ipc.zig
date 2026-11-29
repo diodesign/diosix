@@ -178,10 +178,8 @@ pub fn handleNetSend(
     _ = std.math.add(usize, a0, a1) catch {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
     };
-    const pkt_buf = g.allocator.alloc(u8, a1) catch {
-        return reply(vc, context, sbi_core.SBI_ERR_FAILED, 0);
-    };
-    defer g.allocator.free(pkt_buf);
+    var pkt_storage: [guest.MAX_PACKET_LEN]u8 = undefined;
+    const pkt_buf = pkt_storage[0..a1];
 
     g.space.copyFromGuest(pkt_buf, a0) catch {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);

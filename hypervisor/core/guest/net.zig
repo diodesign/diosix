@@ -59,7 +59,8 @@ pub fn deliverToChildUpstream(
 ) void {
     const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
     if (target.net_dev.isRxReady()) {
-        if (target.net_dev.deliverRxFrame(frame)) {
+        const rx = target.net_dev.deliverRxFrameNotify(frame);
+        if (rx.delivered and rx.notify) {
             target.pic.setPending(5);
             var it = target.vcores.start;
             while (it) |node| : (it = node.next) {

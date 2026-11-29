@@ -217,6 +217,39 @@ pub fn tryUnmapMegapage(pt: *sv.PageTable, gpa: usize) bool {
     return true;
 }
 
+/// Allocates and maps one 2 MiB anonymous DRAM megapage covering `gpa`.
+/// Returns false cleanly (falling back to 4 KiB demand paging) on OOM,
+/// misalignment, boundary overrun, or overlap with existing sub-pages.
+pub fn tryResolveAnonMegapage(
+    pt: *sv.PageTable,
+    gpa: usize,
+    dram_limit: usize,
+    is_trusted: bool,
+) !bool {
+    if (pt.root_base_hpa != 0 or pt.root_base_gpa == 0 or
+        (pt.root_base_gpa % MEGAPAGE_SIZE) != 0 or gpa < pt.root_base_gpa)
+    {
+        return false;
+    }
+    const gpa_2m = std.mem.alignBackward(usize, gpa, MEGAPAGE_SIZE);
+    if ((gpa_2m - pt.root_base_gpa) + MEGAPAGE_SIZE > dram_limit or
+        !isMegapageSlotEmpty(pt, gpa_2m))
+    {
+        return false;
+    }
+    const hpa = physmem.allocContiguousPages(MEGAPAGE_PAGES) catch return false;
+    if ((hpa % MEGAPAGE_SIZE) != 0) {
+        releaseLeafRefs(pt, hpa, 1);
+        return false;
+    }
+    mapMegapage(pt, gpa_2m, hpa, sv.PTEFlags.leaf_rwx_user, is_trusted) catch {
+        releaseLeafRefs(pt, hpa, 1);
+        return false;
+    };
+    releaseLeafRefs(pt, hpa, 1);
+    return true;
+}
+
 test "Sv39x4 2 MiB megapage map, walkLeaf, split on unmap, and shields" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
@@ -288,4 +321,30 @@ test "Sv39x4 2 MiB megapage map, walkLeaf, split on unmap, and shields" {
     try testing.expect(pt.tryUnmapMegapage(gpa2));
     try testing.expectEqual(before_ref - 1, physmem.getPageRef(aligned_hpa));
     try testing.expect(pt.isMegapageSlotEmpty(gpa2));
+}
+
+test "Sv39x4 resolveFaultPages 2 MiB anonymous demand paging and fallback" {
+    const testing = std.testing;
+    var phys_test = try physmem.initForTest(testing.allocator, 2048);
+    defer phys_test.deinit();
+
+    const initial_free = physmem.phys_mem_state.free_pages;
+    {
+        var pt = try sv.PageTable.init(0x8000_0000, 0, 0x40_0000);
+        defer pt.deinit();
+
+        const mapped_2m = try pt.resolveFaultPages(0x8005_4000, false, true);
+        try testing.expectEqual(MEGAPAGE_PAGES, mapped_2m);
+        const leaf_2m = try pt.walkLeaf(0x8005_4000);
+        try testing.expectEqual(MEGAPAGE_OFFSET_MASK, leaf_2m.page_mask);
+
+        const mapped_a = try pt.resolveFaultPages(0x8020_4000, false, false);
+        try testing.expectEqual(@as(usize, 1), mapped_a);
+        const mapped_b = try pt.resolveFaultPages(0x8020_8000, false, true);
+        try testing.expectEqual(@as(usize, 1), mapped_b);
+        const leaf_4k = try pt.walkLeaf(0x8020_8000);
+        try testing.expectEqual(physmem.PageSize - 1, leaf_4k.page_mask);
+        _ = try pt.walkLeaf(0x8020_4000);
+    }
+    try testing.expectEqual(initial_free, physmem.phys_mem_state.free_pages);
 }

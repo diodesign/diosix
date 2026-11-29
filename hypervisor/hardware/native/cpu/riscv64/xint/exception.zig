@@ -7,6 +7,7 @@ const std = @import("std");
 const debug = @import("../../../../../core/debug.zig");
 const interface = @import("interface").riscv;
 const riscv = @import("../mod.zig");
+const sv39x4 = @import("../sv39x4.zig");
 const xint = @import("../xint.zig");
 const csr_emu = @import("csr.zig");
 const mmio_emu = @import("mmio.zig");
@@ -174,7 +175,9 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         (gpa - g.space.base_gpa) < g.space.range_size);
     const was_unmapped = is_anon_dram and
         ((g.space.translateGPA(gpa) catch null) == null);
-    if (was_unmapped and !g.checkRamQuota(1)) {
+    const allow_2m = was_unmapped and
+        g.checkRamQuota(sv39x4.MEGAPAGE_PAGES);
+    if (was_unmapped and !allow_2m and !g.checkRamQuota(1)) {
         debug.printf("Fault: GPA 0x{x} exceeded guest RAM quota\n", .{gpa});
         g.onMemoryPoolExhausted();
         if (!g.has_host_passthrough) {
@@ -182,11 +185,7 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             return;
         }
     }
-    const mapped_new = g.space.handleFault(
-        vc,
-        gpa,
-        @backingInt(irq.cause),
-    ) catch |err| {
+    const mapped_pages = g.space.handleFaultPages(gpa, allow_2m) catch |err| {
         if (was_unmapped and err == error.OutOfMemory) {
             g.onMemoryPoolExhausted();
             if (!g.has_host_passthrough) {
@@ -230,9 +229,13 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         };
         return;
     };
-    if (was_unmapped and mapped_new) g.consumeQuota(1, 0);
+    if (was_unmapped and mapped_pages > 0) g.consumeQuota(mapped_pages, 0);
     if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
-        riscv.hfenceGvmaGpaVmid(gpa, g.vmid);
+        if (mapped_pages > 1) {
+            riscv.hfenceGvmaVmid(g.vmid);
+        } else {
+            riscv.hfenceGvmaGpaVmid(gpa, g.vmid);
+        }
     } else {
         riscv.hfenceGvma();
     }

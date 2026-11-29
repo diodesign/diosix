@@ -91,7 +91,7 @@ pub const TestState = struct {
 pub fn initForTest(allocator: std.mem.Allocator, num_pages: usize) !TestState {
     const metadata = try allocator.alloc(PageDescriptor, num_pages);
     @memset(std.mem.sliceAsBytes(metadata), 0);
-    const align_pad = 16 * PageSize;
+    const align_pad = if (num_pages >= 512) 512 * PageSize else 16 * PageSize;
     const raw_ram = try allocator.alloc(u8, num_pages * PageSize + align_pad);
     const aligned_base =
         std.mem.alignForward(usize, @intFromPtr(raw_ram.ptr), align_pad);

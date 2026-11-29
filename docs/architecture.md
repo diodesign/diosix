@@ -106,6 +106,17 @@ emulated guests through one dispatch path:
 | Memory-mapped input/output (MMIO) | Stage-2 guest page-fault trap and emulate in M-mode. | Direct physical MMIO outside hypervisor memory. | Routed by software TLB load and store helpers to the virtual bus. |
 | Interrupt delivery | Hardware virtual external, timer, and software interrupt injection. | Delegated S-mode interrupts. | Checked at block boundaries via virtual CLINT and PLIC state. |
 
+### Stage-2 megapages and contiguous transfers
+To minimize Stage-2 translation walk depth and page-fault traps:
+
+* Root VMs map static identity RAM regions using 2 MiB Level-1 megapages, and
+  child VMs automatically allocate 2 MiB megapages for aligned ELF segments
+  and anonymous Stage-2 demand faults whenever RAM quotas permit, falling back
+  to 4 KiB pages on partial ranges or fragmented regions.
+* Guest ELF loading and host-to-guest memory copies resolve contiguous Stage-2
+  spans up to 2 MiB per translation while enforcing RAM and hypervisor-shield
+  bounds across every byte touched.
+
 ### Stage-2 MMIO trap-and-emulate
 Mainline Linux and BSD kernels expect standard RISC-V virtual machine
 peripherals at fixed guest physical address (GPA) windows. For stage-2 VMs
@@ -165,9 +176,12 @@ The M-mode virtual switch forwards Ethernet frames across two guest interfaces
 over a shared routing path:
 
 * Guests that include the Diosix Linux kernel driver send and receive frames
-  directly through SBI hypercalls.
+  directly through SBI hypercalls using zero-allocation single-page TX paths
+  and burst RX polling.
 * Unmodified 64-bit Linux and BSD guests use their built-in VirtIO 1.1 network
-  driver backed by M-mode MMIO emulation.
+  driver backed by M-mode MMIO emulation with split-virtqueue interrupt and
+  notification suppression (`VIRTQ_AVAIL_F_NO_INTERRUPT` and
+  `VIRTQ_USED_F_NO_NOTIFY`) to avoid redundant MMIO traps under load.
 
 M-mode stamps outgoing child frames with the sender's assigned media access
 control (MAC) address to prevent spoofing, drops all traffic to and from

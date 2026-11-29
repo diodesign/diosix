@@ -76,31 +76,35 @@ const ElfSource = union(enum) {
             ) catch return LoaderError.TranslationFailed,
             .guest_space => |gs| {
                 var copied: usize = 0;
-                const ps = physmem.PageSize;
                 while (copied < count) {
                     const cur_dst = std.math.add(usize, dst_gpa, copied) catch
                         return LoaderError.SegmentOutOfBounds;
                     const off = src_offset + copied;
                     const cur_src = std.math.add(usize, gs.base_gpa, off) catch
                         return LoaderError.SegmentOutOfBounds;
-                    const rem: usize =
-                        @min(ps - (cur_dst % ps), ps - (cur_src % ps));
-                    const chunk: usize = @min(count - copied, rem);
-                    const src_hpa = gs.space.translateGPA(cur_src) catch
-                        return LoaderError.TranslationFailed;
-                    const dst_hpa = dst_space.translateGPAWritable(
-                        cur_dst,
+                    const src_span = gs.space.translateGpaSpan(
+                        cur_src,
+                        false,
                     ) catch return LoaderError.TranslationFailed;
-                    if (physmem.isHypervisorMemory(src_hpa, chunk) or
-                        physmem.isHypervisorMemory(dst_hpa, chunk) or
+                    const dst_span = dst_space.translateGpaSpan(
+                        cur_dst,
+                        true,
+                    ) catch return LoaderError.TranslationFailed;
+                    const rem: usize = @min(
+                        src_span.max_chunk,
+                        dst_span.max_chunk,
+                    );
+                    const chunk: usize = @min(count - copied, rem);
+                    if (physmem.isHypervisorMemory(src_span.hpa, chunk) or
+                        physmem.isHypervisorMemory(dst_span.hpa, chunk) or
                         (physmem.phys_mem_state.region_count > 0 and
-                            (!physmem.isRam(src_hpa, chunk) or
-                                !physmem.isRam(dst_hpa, chunk))))
+                            (!physmem.isRam(src_span.hpa, chunk) or
+                                !physmem.isRam(dst_span.hpa, chunk))))
                     {
                         return LoaderError.TranslationFailed;
                     }
-                    const d_ptr: [*]u8 = @ptrFromInt(dst_hpa);
-                    const s_ptr: [*]const u8 = @ptrFromInt(src_hpa);
+                    const d_ptr: [*]u8 = @ptrFromInt(dst_span.hpa);
+                    const s_ptr: [*]const u8 = @ptrFromInt(src_span.hpa);
                     @memcpy(d_ptr[0..chunk], s_ptr[0..chunk]);
                     copied += chunk;
                 }
@@ -201,6 +205,67 @@ pub const Loader = struct {
         };
     }
 
+    fn mapSegmentRange(
+        target_vm: *guest.Guest,
+        aligned_gpa: usize,
+        aligned_sz: usize,
+        rwx: u64,
+    ) !void {
+        const ps = physmem.PageSize;
+        const mega_sz = sv39x4.MEGAPAGE_SIZE;
+        const mega_pages = sv39x4.MEGAPAGE_PAGES;
+        var map_off: usize = 0;
+        while (map_off < aligned_sz) {
+            const page_gpa = std.math.add(usize, aligned_gpa, map_off) catch
+                return LoaderError.SegmentOutOfBounds;
+            if (target_vm.space.translateGpaSpan(
+                page_gpa,
+                false,
+            ) catch null) |span| {
+                map_off += @min(aligned_sz - map_off, span.max_chunk);
+                continue;
+            }
+            if ((page_gpa % mega_sz) == 0 and
+                (aligned_sz - map_off) >= mega_sz and
+                target_vm.space.isMegapageSlotEmpty(page_gpa) and
+                target_vm.checkRamQuota(mega_pages))
+            {
+                if (physmem.allocContiguousPages(
+                    mega_pages,
+                ) catch null) |m_hpa| {
+                    defer for (0..mega_pages) |idx| {
+                        physmem.decrementPageRef(m_hpa + (idx * ps));
+                    };
+                    if ((m_hpa % mega_sz) == 0) {
+                        var mapped_mega = true;
+                        target_vm.space.map(
+                            page_gpa,
+                            m_hpa,
+                            mega_sz,
+                            rwx,
+                        ) catch {
+                            mapped_mega = false;
+                        };
+                        if (mapped_mega) {
+                            target_vm.consumeQuota(mega_pages, 0);
+                            map_off += mega_sz;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (!target_vm.checkRamQuota(1)) return LoaderError.QuotaExceeded;
+            const new_hpa = try physmem.allocPage();
+            target_vm.space.map(page_gpa, new_hpa, ps, rwx) catch |err| {
+                physmem.freePage(new_hpa);
+                return err;
+            };
+            target_vm.consumeQuota(1, 0);
+            physmem.decrementPageRef(new_hpa);
+            map_off += ps;
+        }
+    }
+
     fn loadImpl(target_vm: *guest.Guest, src: ElfSource) !usize {
         const hdr_len: usize = @min(src.len(), elf_spec.ELF64_EHDR_SIZE);
         if (hdr_len < elf_spec.MIN_HEADER_LEN) {
@@ -273,24 +338,7 @@ pub const Loader = struct {
             const ps = physmem.PageSize;
             const aligned_sz = std.mem.alignForward(usize, total_sz, ps);
             const rwx = sv39x4.PTEFlags.leaf_rwx_user;
-            var map_off: usize = 0;
-            while (map_off < aligned_sz) : (map_off += ps) {
-                const page_gpa = std.math.add(usize, aligned_gpa, map_off) catch
-                    return LoaderError.SegmentOutOfBounds;
-                if (target_vm.space.translateGPA(page_gpa) catch null) |_| {
-                    continue;
-                }
-                if (!target_vm.checkRamQuota(1)) {
-                    return LoaderError.QuotaExceeded;
-                }
-                const new_hpa = try physmem.allocPage();
-                target_vm.space.map(page_gpa, new_hpa, ps, rwx) catch |err| {
-                    physmem.freePage(new_hpa);
-                    return err;
-                };
-                target_vm.consumeQuota(1, 0);
-                physmem.decrementPageRef(new_hpa);
-            }
+            try mapSegmentRange(target_vm, aligned_gpa, aligned_sz, rwx);
             const file_sz = std.math.cast(usize, ph.p_filesz) orelse
                 return LoaderError.SegmentOutOfBounds;
             const file_off = std.math.cast(usize, ph.p_offset) orelse
@@ -300,18 +348,18 @@ pub const Loader = struct {
             while (zeroed < mem_sz) {
                 const cur_gpa = std.math.add(usize, gpa, zeroed) catch
                     return LoaderError.SegmentOutOfBounds;
-                const rem = ps - (cur_gpa % ps);
-                const chunk: usize = @min(mem_sz - zeroed, rem);
-                const cur_hpa = try target_vm.space.translateGPAWritable(
+                const span = target_vm.space.translateGpaSpan(
                     cur_gpa,
-                );
-                if (physmem.isHypervisorMemory(cur_hpa, chunk) or
+                    true,
+                ) catch return LoaderError.TranslationFailed;
+                const chunk: usize = @min(mem_sz - zeroed, span.max_chunk);
+                if (physmem.isHypervisorMemory(span.hpa, chunk) or
                     (physmem.phys_mem_state.region_count > 0 and
-                        !physmem.isRam(cur_hpa, chunk)))
+                        !physmem.isRam(span.hpa, chunk)))
                 {
                     return LoaderError.TranslationFailed;
                 }
-                @memset(@as([*]u8, @ptrFromInt(cur_hpa))[0..chunk], 0);
+                @memset(@as([*]u8, @ptrFromInt(span.hpa))[0..chunk], 0);
                 zeroed += chunk;
             }
         }
@@ -376,4 +424,68 @@ test "ELF header validation and RAM quota enforcement" {
     g.quotas.max_ram_pages = 1;
     const ep = try Loader.load(g, b[0..256]);
     try testing.expectEqual(@as(usize, 0x80000000), ep);
+}
+
+test "ELF 2 MiB PT_LOAD segment maps Stage-2 megapage cleanly" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const E = elf_spec.EHDR;
+    const P = elf_spec.PHDR;
+
+    var phys_test = try physmem.initForTest(alloc, 2048);
+    defer phys_test.deinit();
+
+    const initial_free = physmem.phys_mem_state.free_pages;
+    {
+        var b: [256]u8 = @splat(0);
+        @memcpy(b[0..4], elf_spec.MAGIC);
+        b[elf_spec.EI_CLASS] = elf_spec.CLASS_64;
+        b[elf_spec.EI_DATA] = elf_spec.DATA_LSB;
+        const rv_mach = elf_spec.MACHINE_RISCV;
+        std.mem.writeInt(u16, b[E.MACHINE..][0..2], rv_mach, .little);
+        const ehdr_sz64: u64 = elf_spec.ELF64_EHDR_SIZE;
+        std.mem.writeInt(u64, b[E.ENTRY..][0..8], 0x80000000, .little);
+        std.mem.writeInt(u64, b[E.PHOFF..][0..8], ehdr_sz64, .little);
+        const phdr_sz16: u16 = @intCast(elf_spec.ELF64_PHDR_SIZE);
+        std.mem.writeInt(u16, b[E.PHENTSIZE..][0..2], phdr_sz16, .little);
+        std.mem.writeInt(u16, b[E.PHNUM..][0..2], 1, .little);
+        const ph = b[elf_spec.ELF64_EHDR_SIZE..120];
+        std.mem.writeInt(u32, ph[P.TYPE..][0..4], elf_spec.PT_LOAD, .little);
+        std.mem.writeInt(u64, ph[P.VADDR..][0..8], 0x80000000, .little);
+        std.mem.writeInt(u64, ph[P.PADDR..][0..8], 0x80000000, .little);
+        std.mem.writeInt(u64, ph[P.FILESZ..][0..8], ehdr_sz64, .little);
+        std.mem.writeInt(
+            u64,
+            ph[P.MEMSZ..][0..8],
+            sv39x4.MEGAPAGE_SIZE,
+            .little,
+        );
+
+        const g = try guest.createGuest(
+            alloc,
+            false,
+            false,
+            null,
+            0x80000000,
+            0,
+            0x400000,
+            .riscv64,
+        );
+        defer g.deinit();
+        g.quotas.used_ram_pages = 0;
+        g.quotas.max_ram_pages = sv39x4.MEGAPAGE_PAGES;
+
+        const ep = try Loader.load(g, &b);
+        try testing.expectEqual(@as(usize, 0x80000000), ep);
+        try testing.expectEqual(
+            sv39x4.MEGAPAGE_PAGES,
+            g.quotas.used_ram_pages,
+        );
+        const leaf = try g.space.paging.?.walkLeaf(0x80080000);
+        try testing.expectEqual(
+            sv39x4.megapage.MEGAPAGE_OFFSET_MASK,
+            leaf.page_mask,
+        );
+    }
+    try testing.expectEqual(initial_free, physmem.phys_mem_state.free_pages);
 }

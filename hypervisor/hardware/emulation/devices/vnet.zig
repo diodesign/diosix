@@ -50,6 +50,11 @@ comptime {
 
 pub const VirtQueue = bus.VirtQueueConfig(QUEUE_SIZE_MAX);
 
+pub const RxResult = struct {
+    delivered: bool,
+    notify: bool,
+};
+
 pub const VirtioNet = struct {
     guest_cid: u64 = 1,
     mac: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 },
@@ -129,7 +134,21 @@ pub const VirtioNet = struct {
             QUEUE_SIZE_MAX,
             offset,
             val,
-        )) return;
+        )) {
+            if (offset == bus.VIRTIO_MMIO_REG_QUEUE_READY and
+                self.queue_sel == QUEUE_INDEX_RX and
+                self.queues[QUEUE_INDEX_RX].ready)
+            {
+                if (self.mem) |mem| {
+                    bus.virtqSetUsedFlags(
+                        mem,
+                        &self.queues[QUEUE_INDEX_RX],
+                        bus.VIRTQ_USED_F_NO_NOTIFY,
+                    );
+                }
+            }
+            return;
+        }
 
         switch (offset) {
             bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY => {
@@ -258,31 +277,35 @@ pub const VirtioNet = struct {
             }
         }
 
-        _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+        if (processed > 0 and bus.virtqShouldInterrupt(mem, tx_q)) {
+            _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+        }
     }
 
-    pub fn deliverRxFrame(self: *VirtioNet, frame: []const u8) bool {
-        if (frame.len == 0 or frame.len > MAX_ETH_FRAME_BYTES) return false;
+    pub fn deliverRxFrameNotify(self: *VirtioNet, frame: []const u8) RxResult {
+        const drop = RxResult{ .delivered = false, .notify = false };
+        if (frame.len == 0 or frame.len > MAX_ETH_FRAME_BYTES) return drop;
 
         while (self.rx_lock.swap(true, .acquire)) {
             std.atomic.spinLoopHint();
         }
         defer self.rx_lock.store(false, .release);
 
-        const mem = self.mem orelse return false;
+        const mem = self.mem orelse return drop;
         const rx_q = &self.queues[QUEUE_INDEX_RX];
         if (!rx_q.ready or rx_q.num == 0 or
             rx_q.driver_gpa == 0 or rx_q.device_gpa == 0)
         {
-            return false;
+            return drop;
         }
+        bus.virtqSetUsedFlags(mem, rx_q, bus.VIRTQ_USED_F_NO_NOTIFY);
 
         var avail_idx: u16 = 0;
         if (!mem.read(
             rx_q.driver_gpa +% bus.VIRTQ_RING_IDX_OFFSET,
             std.mem.asBytes(&avail_idx),
-        )) return false;
-        if (rx_q.last_avail_idx == avail_idx) return false;
+        )) return drop;
+        if (rx_q.last_avail_idx == avail_idx) return drop;
         bus.memoryBarrier();
 
         const slot = rx_q.last_avail_idx % rx_q.num;
@@ -292,27 +315,27 @@ pub const VirtioNet = struct {
         if (!mem.read(
             rx_q.driver_gpa +% entry_off,
             std.mem.asBytes(&head_idx),
-        )) return false;
-        if (head_idx >= rx_q.num) return false;
+        )) return drop;
+        if (head_idx >= rx_q.num) return drop;
 
         var desc: VirtqDesc = undefined;
         if (!mem.read(
             rx_q.desc_gpa +% (@as(u64, head_idx) *% @sizeOf(VirtqDesc)),
             std.mem.asBytes(&desc),
-        )) return false;
+        )) return drop;
         if ((desc.flags & bus.VIRTQ_DESC_F_WRITE) == 0 or
             desc.len < VIRTIO_NET_HDR_SIZE)
         {
-            return false;
+            return drop;
         }
 
         const hdr = VirtioNetHdr{};
-        if (!mem.write(desc.addr, std.mem.asBytes(&hdr))) return false;
+        if (!mem.write(desc.addr, std.mem.asBytes(&hdr))) return drop;
 
         var payload_written: usize = 0;
         if (desc.len >= VIRTIO_NET_HDR_SIZE + frame.len) {
             if (!mem.write(desc.addr +% VIRTIO_NET_HDR_SIZE, frame)) {
-                return false;
+                return drop;
             }
             payload_written = frame.len;
         } else if ((desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0 and
@@ -322,22 +345,25 @@ pub const VirtioNet = struct {
             if (!mem.read(
                 rx_q.desc_gpa +% (@as(u64, desc.next) *% @sizeOf(VirtqDesc)),
                 std.mem.asBytes(&next_desc),
-            )) return false;
+            )) return drop;
             if ((next_desc.flags & bus.VIRTQ_DESC_F_WRITE) == 0 or
                 next_desc.len < frame.len)
             {
-                return false;
+                return drop;
             }
-            if (!mem.write(next_desc.addr, frame)) return false;
+            if (!mem.write(next_desc.addr, frame)) return drop;
             payload_written = frame.len;
         } else {
-            return false;
+            return drop;
         }
 
         const total_len: u32 = @intCast(VIRTIO_NET_HDR_SIZE + payload_written);
         bus.pushVirtqUsed(mem, rx_q, head_idx, total_len);
-        _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
-        return true;
+        const notify = bus.virtqShouldInterrupt(mem, rx_q);
+        if (notify) {
+            _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+        }
+        return .{ .delivered = true, .notify = notify };
     }
 };
 
@@ -413,9 +439,43 @@ test "VirtIO-net MAC config read, TX callback, and RX frame delivery" {
     _ = mem.write(0x2004, std.mem.asBytes(&head));
     _ = mem.write(0x2002, std.mem.asBytes(&avail));
 
-    try testing.expect(vnet.deliverRxFrame("ETH-TEST-FRAME"));
+    try testing.expect(vnet.deliverRxFrameNotify("ETH-TEST-FRAME").delivered);
     try testing.expectEqualStrings(
         "ETH-TEST-FRAME",
         ram.buffer[0x4000 + VIRTIO_NET_HDR_SIZE ..][0..14],
     );
+
+    const avail_no_irq = bus.VIRTQ_AVAIL_F_NO_INTERRUPT;
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_INTERRUPT_ACK, 1);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_SEL, QUEUE_INDEX_RX);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_READY, 1);
+    var used_flags: u16 = 0;
+    _ = mem.read(0x3000, std.mem.asBytes(&used_flags));
+    try testing.expectEqual(bus.VIRTQ_USED_F_NO_NOTIFY, used_flags);
+
+    _ = mem.write(0x2000, std.mem.asBytes(&avail_no_irq));
+    const head1: u16 = 0;
+    const avail2: u16 = 2;
+    _ = mem.write(0x2006, std.mem.asBytes(&head1));
+    _ = mem.write(0x2002, std.mem.asBytes(&avail2));
+    const r2 = vnet.deliverRxFrameNotify("SUPPRESSED");
+    try testing.expect(r2.delivered and !r2.notify);
+    try testing.expectEqual(@as(u32, 0), vnet.interrupt_status);
+
+    vnet.queues[QUEUE_INDEX_TX] = .{
+        .ready = true,
+        .desc_gpa = 0x5000,
+        .driver_gpa = 0x6000,
+        .device_gpa = 0x7000,
+    };
+    const tx_d = VirtqDesc{ .addr = 0x8000, .len = 26, .flags = 0, .next = 0 };
+    _ = mem.write(0x5000, std.mem.asBytes(&tx_d));
+    const tx_payload = ram.buffer[0x8000 + VIRTIO_NET_HDR_SIZE ..][0..14];
+    @memcpy(tx_payload, "TX-NO-IRQ-PKT!");
+    _ = mem.write(0x6000, std.mem.asBytes(&avail_no_irq));
+    _ = mem.write(0x6004, std.mem.asBytes(&head));
+    _ = mem.write(0x6002, std.mem.asBytes(&avail));
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY, QUEUE_INDEX_TX);
+    try testing.expectEqualStrings("TX-NO-IRQ-PKT!", ram.last_tx[0..14]);
+    try testing.expectEqual(@as(u32, 0), vnet.interrupt_status);
 }

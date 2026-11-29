@@ -8,6 +8,110 @@ const physmem = @import("../physmem.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const vm = @import("../vm.zig");
 
+pub const GpaSpan = struct {
+    hpa: usize,
+    max_chunk: usize,
+};
+
+/// Translates `gpa` while `self.lock` is held and returns its HPA alongside
+/// the contiguous remaining bytes in that leaf or static aperture.
+pub fn translateGpaSpanLocked(
+    self: *const vm.GuestSpace,
+    gpa: usize,
+    require_write: bool,
+) !GpaSpan {
+    if (self.mode == .h_paging) {
+        const pt = self.paging orelse return error.TranslationFailed;
+        if (pt.root_base_hpa > 0 and
+            pt.root_range_size > 0 and
+            gpa >= pt.root_base_gpa and
+            (gpa - pt.root_base_gpa) < pt.root_range_size)
+        {
+            const off = gpa - pt.root_base_gpa;
+            const hpa = std.math.add(usize, pt.root_base_hpa, off) catch
+                return error.TranslationFailed;
+            return .{ .hpa = hpa, .max_chunk = pt.root_range_size - off };
+        }
+        const leaf = pt.walkLeaf(gpa) catch return error.TranslationFailed;
+        const pte = leaf.pte;
+        const need_rw = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
+        if ((pte & need_rw) != need_rw) return error.TranslationFailed;
+        if (require_write) {
+            if ((pte & sv39x4.PTEFlags.write) == 0 or
+                (pte & sv39x4.PTEFlags.cow) != 0)
+            {
+                return error.AccessDenied;
+            }
+        }
+        const hpa = sv39x4.pteToHpa(pte);
+        if (hpa == 0) return error.TranslationFailed;
+        const page_off = gpa & leaf.page_mask;
+        const span_hpa = std.math.add(usize, hpa, page_off) catch
+            return error.TranslationFailed;
+        return .{
+            .hpa = span_hpa,
+            .max_chunk = (leaf.page_mask + 1) - page_off,
+        };
+    }
+    if (self.base_hpa > 0 and
+        self.range_size > 0 and
+        gpa >= self.base_gpa and
+        (gpa - self.base_gpa) < self.range_size)
+    {
+        const off = gpa - self.base_gpa;
+        const hpa = std.math.add(usize, self.base_hpa, off) catch
+            return error.TranslationFailed;
+        return .{ .hpa = hpa, .max_chunk = self.range_size - off };
+    }
+    return error.TranslationFailed;
+}
+
+/// Acquires `self.lock` and translates `gpa` into a contiguous HPA span.
+pub fn translateGpaSpan(
+    self: *const vm.GuestSpace,
+    gpa: usize,
+    require_write: bool,
+) !GpaSpan {
+    const s = @constCast(self).lock.lock();
+    defer @constCast(self).lock.unlock(s);
+    return translateGpaSpanLocked(self, gpa, require_write);
+}
+
+fn nextSafeSpanLocked(
+    self: *const vm.GuestSpace,
+    gpa: usize,
+    rem_len: usize,
+    require_write: bool,
+) !GpaSpan {
+    const span = try translateGpaSpanLocked(self, gpa, require_write);
+    const chunk: usize = @min(rem_len, span.max_chunk);
+    if (physmem.isHypervisorMemory(span.hpa, chunk) or
+        (physmem.phys_mem_state.region_count > 0 and
+            !physmem.isRam(span.hpa, chunk)))
+    {
+        return error.AccessDenied;
+    }
+    return .{ .hpa = span.hpa, .max_chunk = chunk };
+}
+
+fn validateGuestSpanLocked(
+    self: *const vm.GuestSpace,
+    base_gpa: usize,
+    total_len: usize,
+    require_write: bool,
+) !void {
+    var off: usize = 0;
+    while (off < total_len) {
+        const span = try nextSafeSpanLocked(
+            self,
+            base_gpa + off,
+            total_len - off,
+            require_write,
+        );
+        off += span.max_chunk;
+    }
+}
+
 /// Safely copies data from a host buffer to writable guest physical memory.
 /// Pre-validates the entire GPA range under `self.lock` to avoid partial
 /// writes or read-only Stage-2 aperture overwrites.
@@ -23,40 +127,23 @@ pub fn copyToGuest(
     const s = @constCast(self).lock.lock();
     defer @constCast(self).lock.unlock(s);
 
-    // Pass 1: Pre-validate all target pages as writable RAM.
-    var check_off: usize = 0;
-    while (check_off < src.len) {
-        const cur_gpa = dst_gpa + check_off;
-        const cur_hpa = try self.translateGPAPermLocked(cur_gpa, true);
-        const page_rem = physmem.PageSize - (cur_gpa % physmem.PageSize);
-        const chunk: usize = @min(src.len - check_off, page_rem);
-        if (physmem.isHypervisorMemory(cur_hpa, chunk) or
-            (physmem.phys_mem_state.region_count > 0 and
-                !physmem.isRam(cur_hpa, chunk)))
-        {
-            return error.AccessDenied;
-        }
-        check_off += chunk;
-    }
+    // Pass 1: Pre-validate all target pages/megapages as writable RAM.
+    try validateGuestSpanLocked(self, dst_gpa, src.len, true);
 
-    // Pass 2: Transfer data page by page while still holding `self.lock`.
+    // Pass 2: Transfer data per contiguous span while holding `self.lock`.
     var transferred: usize = 0;
     while (transferred < src.len) {
-        const cur_gpa = dst_gpa + transferred;
-        const cur_hpa = try self.translateGPAPermLocked(cur_gpa, true);
-        const page_rem = physmem.PageSize - (cur_gpa % physmem.PageSize);
-        const chunk: usize = @min(src.len - transferred, page_rem);
-        if (physmem.isHypervisorMemory(cur_hpa, chunk) or
-            (physmem.phys_mem_state.region_count > 0 and
-                !physmem.isRam(cur_hpa, chunk)))
-        {
-            return error.AccessDenied;
-        }
-        @memcpy(
-            @as([*]u8, @ptrFromInt(cur_hpa))[0..chunk],
-            src[transferred .. transferred + chunk],
+        const span = try nextSafeSpanLocked(
+            self,
+            dst_gpa + transferred,
+            src.len - transferred,
+            true,
         );
-        transferred += chunk;
+        @memcpy(
+            @as([*]u8, @ptrFromInt(span.hpa))[0..span.max_chunk],
+            src[transferred .. transferred + span.max_chunk],
+        );
+        transferred += span.max_chunk;
     }
 }
 
@@ -74,40 +161,23 @@ pub fn copyFromGuest(
     const s = @constCast(self).lock.lock();
     defer @constCast(self).lock.unlock(s);
 
-    // Pass 1: Pre-validate all source pages.
-    var check_off: usize = 0;
-    while (check_off < dst.len) {
-        const cur_gpa = src_gpa + check_off;
-        const cur_hpa = try self.translateGPAPermLocked(cur_gpa, false);
-        const page_rem = physmem.PageSize - (cur_gpa % physmem.PageSize);
-        const chunk: usize = @min(dst.len - check_off, page_rem);
-        if (physmem.isHypervisorMemory(cur_hpa, chunk) or
-            (physmem.phys_mem_state.region_count > 0 and
-                !physmem.isRam(cur_hpa, chunk)))
-        {
-            return error.AccessDenied;
-        }
-        check_off += chunk;
-    }
+    // Pass 1: Pre-validate all source pages/megapages.
+    try validateGuestSpanLocked(self, src_gpa, dst.len, false);
 
-    // Pass 2: Transfer data page by page.
+    // Pass 2: Transfer data per contiguous span while holding `self.lock`.
     var transferred: usize = 0;
     while (transferred < dst.len) {
-        const cur_gpa = src_gpa + transferred;
-        const cur_hpa = try self.translateGPAPermLocked(cur_gpa, false);
-        const page_rem = physmem.PageSize - (cur_gpa % physmem.PageSize);
-        const chunk: usize = @min(dst.len - transferred, page_rem);
-        if (physmem.isHypervisorMemory(cur_hpa, chunk) or
-            (physmem.phys_mem_state.region_count > 0 and
-                !physmem.isRam(cur_hpa, chunk)))
-        {
-            return error.AccessDenied;
-        }
-        @memcpy(
-            dst[transferred .. transferred + chunk],
-            @as([*]const u8, @ptrFromInt(cur_hpa))[0..chunk],
+        const span = try nextSafeSpanLocked(
+            self,
+            src_gpa + transferred,
+            dst.len - transferred,
+            false,
         );
-        transferred += chunk;
+        @memcpy(
+            dst[transferred .. transferred + span.max_chunk],
+            @as([*]const u8, @ptrFromInt(span.hpa))[0..span.max_chunk],
+        );
+        transferred += span.max_chunk;
     }
 }
 
@@ -231,4 +301,50 @@ test "GuestSpace safe copy and struct transfer across page boundaries" {
         ro_space.copyToGuest(0x90000000, &msg),
     );
     try ro_space.copyFromGuest(&msg, 0x90000000);
+}
+
+test "translateGpaSpan and copyToGuest across 2 MiB megapage" {
+    const testing = std.testing;
+    var phys_test = try physmem.initForTest(testing.allocator, 1088);
+    defer phys_test.deinit();
+
+    const aligned_hpa = try physmem.allocContiguousPages(
+        sv39x4.MEGAPAGE_PAGES,
+    );
+    defer for (0..sv39x4.MEGAPAGE_PAGES) |idx| {
+        physmem.decrementPageRef(aligned_hpa + (idx * physmem.PageSize));
+    };
+
+    var space = try vm.GuestSpace.initPaging(
+        testing.allocator,
+        false,
+        0x8000_0000,
+        0,
+        0,
+    );
+    defer space.deinit();
+
+    const slot_gpa: usize = 0xa000_0000;
+    try space.map(
+        slot_gpa,
+        aligned_hpa,
+        sv39x4.MEGAPAGE_SIZE,
+        sv39x4.PTEFlags.leaf_rwx_user,
+    );
+
+    const probe_off: usize = 0x1234;
+    const span = try space.translateGpaSpan(slot_gpa + probe_off, true);
+    try testing.expectEqual(aligned_hpa + probe_off, span.hpa);
+    try testing.expectEqual(
+        sv39x4.MEGAPAGE_SIZE - probe_off,
+        span.max_chunk,
+    );
+
+    var src: [8192]u8 = undefined;
+    for (&src, 0..) |*byte, idx| byte.* = @truncate(idx ^ 0x5a);
+    var dst: [8192]u8 = @splat(0);
+    const xfer_gpa = slot_gpa + 0x000f_f000;
+    try space.copyToGuest(xfer_gpa, &src);
+    try space.copyFromGuest(&dst, xfer_gpa);
+    try testing.expectEqualSlices(u8, &src, &dst);
 }
