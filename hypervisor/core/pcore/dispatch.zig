@@ -50,6 +50,25 @@ pub fn broadcastIpi() void {
     }
 }
 
+/// Marks all online harts dirty for a full Stage-2 TLB flush and broadcasts
+/// an IPI shootdown (used for VMID reuse or wide permission revocations).
+pub fn invalidateRemoteStage2Tlbs() void {
+    for (&pcore.core_table) |*row| {
+        if (row.static_ptr) |ctx| ctx.markGstageDirty();
+    }
+    {
+        const flags = pcore.table_lock.lock();
+        defer pcore.table_lock.unlock(flags);
+        for (&pcore.core_table) |*row| {
+            var cur = row.dynamic_head;
+            while (cur) |node| : (cur = node.next) {
+                node.context.markGstageDirty();
+            }
+        }
+    }
+    broadcastIpi();
+}
+
 pub fn hasIdleOtherCore() bool {
     if (builtin.is_test) return false;
     const my_hart = pcore.this().hardware_hart_id;

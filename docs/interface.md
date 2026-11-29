@@ -416,6 +416,10 @@ struct guest_info {
     uint32_t pcpu_quota_pct;      /* Granted physical CPU time % (1..100) */
     uint32_t delegated_pcpu_pct;  /* Total pCPU % delegated to children */
     uint64_t delegated_ram_pages; /* Total 4 KB RAM pages granted to children */
+    uint32_t runqueue_wait_khz_ticks; /* Runqueue wait in 1,000-tick units */
+    uint32_t throttled_windows;   /* Rolling windows throttled by pCPU quota */
+    uint64_t stage2_faults;       /* Stage-2 page faults handled in M-mode */
+    uint64_t mmio_traps;          /* Emulated Stage-2 MMIO traps in M-mode */
 };
 ```
 

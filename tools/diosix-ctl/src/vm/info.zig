@@ -31,10 +31,31 @@ const TargetAlias = common.TargetAlias;
 
 const OOM_MSG = "Error: Out of memory formatting output.\n";
 
+const GuestTelemetry = struct {
+    cpu_khz_ticks: u32 = 0,
+    runqueue_wait_khz_ticks: u32 = 0,
+    throttled_windows: u32 = 0,
+    stage2_faults: u64 = 0,
+    mmio_traps: u64 = 0,
+
+    fn fromInfo(info: api.GuestInfo) GuestTelemetry {
+        return .{
+            .cpu_khz_ticks = info.cpu_khz_ticks,
+            .runqueue_wait_khz_ticks = info.runqueue_wait_khz_ticks,
+            .throttled_windows = info.throttled_windows,
+            .stage2_faults = info.stage2_faults,
+            .mmio_traps = info.mmio_traps,
+        };
+    }
+};
+
 const GUEST_JSON_FMT =
     "{{\"name\":\"{s}\",\"cid\":{d},\"status\":\"{s}\"," ++
     "\"hardware_trust\":\"{s}\",\"ram\":\"{s}\",\"vcpus\":{d}," ++
-    "\"disk\":\"{s}\",\"cdrom\":\"{s}\",\"ip\":\"{s}\"}}\n";
+    "\"disk\":\"{s}\",\"cdrom\":\"{s}\",\"ip\":\"{s}\"," ++
+    "\"cpu_khz_ticks\":{d},\"runqueue_wait_khz_ticks\":{d}," ++
+    "\"throttled_windows\":{d},\"stage2_faults\":{d}," ++
+    "\"mmio_traps\":{d}}}\n";
 
 const GUEST_TEXT_FMT =
     \\Name           : {s}
@@ -55,7 +76,10 @@ const SELF_JSON_FMT =
     "\"hardware_trust\":{s},\"ram_mb\":{d}," ++
     "\"ram_pages\":{d},\"vcpus\":{d},\"pcpu_quota_pct\":{d}," ++
     "\"delegated_pcpu_pct\":{d},\"ram_quota_mb\":{d}," ++
-    "\"available_ram_quota_mb\":{d},\"child_vms\":{d}}}\n";
+    "\"available_ram_quota_mb\":{d},\"child_vms\":{d}," ++
+    "\"cpu_khz_ticks\":{d},\"runqueue_wait_khz_ticks\":{d}," ++
+    "\"throttled_windows\":{d},\"stage2_faults\":{d}," ++
+    "\"mmio_traps\":{d}}}\n";
 
 const SELF_TEXT_FMT =
     \\Assigned CID   : {d}
@@ -106,6 +130,7 @@ fn allocGuestDetail(
     status: []const u8,
     disk: []const u8,
     cdrom: []const u8,
+    telemetry: GuestTelemetry,
     json_mode: bool,
 ) ![]u8 {
     const disk_s = if (disk.len > 0) disk else "none";
@@ -128,6 +153,11 @@ fn allocGuestDetail(
             scratch.clean(disk_s),
             scratch.clean(cdrom_s),
             scratch.clean(ip_s),
+            telemetry.cpu_khz_ticks,
+            telemetry.runqueue_wait_khz_ticks,
+            telemetry.throttled_windows,
+            telemetry.stage2_faults,
+            telemetry.mmio_traps,
         });
     }
     return allocator.print(GUEST_TEXT_FMT, .{
@@ -145,6 +175,7 @@ fn printGuestDetail(
     status: []const u8,
     disk: []const u8,
     cdrom: []const u8,
+    telemetry: GuestTelemetry,
     json_mode: bool,
 ) void {
     const allocator = std.heap.page_allocator;
@@ -159,6 +190,7 @@ fn printGuestDetail(
         status,
         disk,
         cdrom,
+        telemetry,
         json_mode,
     ) catch {
         printStr(OOM_MSG);
@@ -229,6 +261,11 @@ pub fn allocSelfInfo(
             max_ram_mb,
             avail_ram_mb,
             info.child_count,
+            info.cpu_khz_ticks,
+            info.runqueue_wait_khz_ticks,
+            info.throttled_windows,
+            info.stage2_faults,
+            info.mmio_traps,
         });
     }
 
@@ -314,8 +351,10 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                     var vcpus = entry.vcpus;
                     var ram_buf: [32]u8 = undefined;
                     var ram_s = entry.ram;
+                    var telemetry = GuestTelemetry{};
                     if (entry.cid >= 2) {
                         if (client.getInfo(entry.cid)) |info| {
+                            telemetry = GuestTelemetry.fromInfo(info);
                             if (info.vcpus > 0) vcpus = info.vcpus;
                             if (info.self_ram_pages > 0) {
                                 const mb = (info.self_ram_pages *
@@ -338,6 +377,7 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                         entry.status,
                         entry.disk,
                         entry.cdrom,
+                        telemetry,
                         json_mode,
                     );
                     break;
@@ -370,6 +410,7 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                     "running",
                     "",
                     "",
+                    GuestTelemetry.fromInfo(info),
                     json_mode,
                 );
             } else |_| {}
@@ -404,6 +445,7 @@ test "vm_info: JSON guest detail is never truncated" {
         "running",
         "",
         "",
+        .{},
         true,
     );
     defer std.testing.allocator.free(out);

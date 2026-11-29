@@ -72,8 +72,44 @@ pub inline fn writeHgatp(val: usize) void {
 }
 
 pub inline fn hfenceGvma() void {
-    if (is_test) return;
+    if (is_test) {
+        csr.test_hfence_gvma_all_count += 1;
+        return;
+    }
     asm volatile ("hfence.gvma");
+}
+
+/// Invalidates Stage-2 TLB entries for a specific hardware `vmid`.
+pub inline fn hfenceGvmaVmid(vmid: u16) void {
+    if (vmid == 0) {
+        hfenceGvma();
+        return;
+    }
+    if (is_test) {
+        csr.test_hfence_gvma_vmid_count += 1;
+        return;
+    }
+    asm volatile ("hfence.gvma zero, %[vmid]"
+        :
+        : [vmid] "r" (@as(usize, vmid)),
+        : .{ .memory = true });
+}
+
+/// Invalidates Stage-2 TLB entries for a specific `gpa` and hardware `vmid`.
+pub inline fn hfenceGvmaGpaVmid(gpa: usize, vmid: u16) void {
+    if (vmid == 0) {
+        hfenceGvma();
+        return;
+    }
+    if (is_test) {
+        csr.test_hfence_gvma_gpa_count += 1;
+        return;
+    }
+    asm volatile ("hfence.gvma %[gpa_s2], %[vmid]"
+        :
+        : [gpa_s2] "r" (gpa >> 2),
+          [vmid] "r" (@as(usize, vmid)),
+        : .{ .memory = true });
 }
 
 pub inline fn readHedeleg() usize {

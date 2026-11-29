@@ -273,7 +273,11 @@ fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     }
 
     child.stop();
-    if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+    if (riscv.hasHExtension()) {
+        riscv.hfenceGvmaVmid(child.vmid);
+    } else {
+        riscv.sfenceVma();
+    }
 
     if (elf_sz == 0) {
         reply(vc, ctx, sbi_core.SBI_SUCCESS, child.local_cid);
@@ -385,7 +389,11 @@ fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         return;
     }
     child.stop();
-    if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+    if (riscv.hasHExtension()) {
+        riscv.hfenceGvmaVmid(child.vmid);
+    } else {
+        riscv.sfenceVma();
+    }
     const entry: usize = if (sargs.entry_point != 0)
         @intCast(sargs.entry_point)
     else

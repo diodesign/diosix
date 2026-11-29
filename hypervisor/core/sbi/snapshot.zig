@@ -225,8 +225,12 @@ fn restoreChildArchState(
 
     devices.restoreDevices(child, arch_st);
     if (!builtin.is_test) {
-        pcore.this().gstage_dirty = true;
-        if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+        pcore.invalidateRemoteStage2Tlbs();
+        if (riscv.hasHExtension()) {
+            riscv.hfenceGvmaVmid(child.vmid);
+        } else {
+            riscv.sfenceVma();
+        }
     }
     it = child.vcores.start;
     while (it) |node| : (it = node.next) {

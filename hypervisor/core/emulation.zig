@@ -324,8 +324,9 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                 }
                 if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
                     if (ptr.* != 0) {
-                        if (riscv.hasHExtension()) riscv.hfenceGvma();
-                        pcpu.gstage_dirty = true;
+                        if (pcpu.takeGstageDirty()) {
+                            if (riscv.hasHExtension()) riscv.hfenceGvma();
+                        }
                         ptr.* = 0;
                     }
                 }

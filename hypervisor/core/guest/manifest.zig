@@ -11,6 +11,7 @@ const guest_mod = @import("../guest.zig");
 const vcore = @import("../vcore.zig");
 const sbi = @import("interface").sbi;
 const pcore = @import("../pcore.zig");
+const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const emulation = @import("emulation");
 const quota_mod = @import("quota.zig");
 pub const net_mod = @import("net.zig");
@@ -48,7 +49,13 @@ fn ensureGuestDramRangeMapped(
                 0,
             ) catch return false;
             if (mapped_new) g.consumeQuota(1, 0);
-            if (!builtin.is_test) pcore.this().gstage_dirty = true;
+            if (!builtin.is_test) {
+                if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+                    riscv.hfenceGvmaGpaVmid(page_gpa, g.vmid);
+                } else {
+                    pcore.this().markGstageDirty();
+                }
+            }
         }
         page_gpa = std.math.add(usize, page_gpa, physmem.PageSize) catch break;
     }
@@ -135,7 +142,6 @@ pub fn hasAnyVcoreStarted(self: *const guest_mod.Guest) bool {
 }
 
 pub fn stop(self: *guest_mod.Guest) void {
-    const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
     const my_cpu = if (builtin.is_test)
         0
     else

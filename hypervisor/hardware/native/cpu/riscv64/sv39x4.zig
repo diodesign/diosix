@@ -8,6 +8,13 @@
 
 const std = @import("std");
 const physmem = @import("../../../../core/physmem.zig");
+pub const megapage = @import("sv39x4/megapage.zig");
+
+pub const MEGAPAGE_ORDER = megapage.MEGAPAGE_ORDER;
+pub const MEGAPAGE_PAGES = megapage.MEGAPAGE_PAGES;
+pub const MEGAPAGE_SIZE = megapage.MEGAPAGE_SIZE;
+pub const MEGAPAGE_OFFSET_MASK = megapage.MEGAPAGE_OFFSET_MASK;
+pub const LeafWalk = megapage.LeafWalk;
 
 pub const SV39x4Error = error{
     InvalidAlignment,
@@ -108,11 +115,17 @@ pub const PageTable = struct {
         self.destroyTable(self.root_phys, 2);
     }
 
-    fn isStaticRootHpa(self: *const PageTable, hpa: usize) bool {
+    pub fn isStaticRootHpa(self: *const PageTable, hpa: usize) bool {
         if (self.root_base_hpa == 0 or self.root_range_size == 0) return false;
         return hpa >= self.root_base_hpa and
             (hpa - self.root_base_hpa) < self.root_range_size;
     }
+
+    pub const walkLeaf = megapage.walkLeaf;
+    pub const isMegapageSlotEmpty = megapage.isMegapageSlotEmpty;
+    pub const mapMegapage = megapage.mapMegapage;
+    pub const tryUnmapMegapage = megapage.tryUnmapMegapage;
+    pub const ensureLevel0Table = megapage.ensureLevel0Table;
 
     fn destroyTable(self: *PageTable, addr: usize, level: u8) void {
         if (addr == 0) return;
@@ -123,16 +136,9 @@ pub const PageTable = struct {
             const pte = ptes[i];
             if ((pte & PTEFlags.valid) != 0) {
                 if ((pte & PTEFlags.rwx) == 0) {
-                    const next_addr = pteToHpa(pte);
-                    self.destroyTable(next_addr, level - 1);
+                    self.destroyTable(pteToHpa(pte), level - 1);
                 } else {
-                    const hpa = pteToHpa(pte);
-                    if (!self.isStaticRootHpa(hpa) and
-                        physmem.isRam(hpa, physmem.PageSize) and
-                        physmem.isManaged(hpa))
-                    {
-                        physmem.decrementPageRef(hpa);
-                    }
+                    megapage.releaseLeafRefs(self, pteToHpa(pte), level);
                 }
             }
         }
@@ -153,16 +159,11 @@ pub const PageTable = struct {
                 continue;
             }
             const hpa = pteToHpa(pte);
-            if (hpa < physmem.getRamBase() or
-                physmem.isMmio(hpa, physmem.PageSize))
-            {
+            const span: usize =
+                if (level == 1) MEGAPAGE_SIZE else physmem.PageSize;
+            if (hpa < physmem.getRamBase() or physmem.isMmio(hpa, span)) {
                 ptes[i] = 0;
-                if (!self.isStaticRootHpa(hpa) and
-                    physmem.isRam(hpa, physmem.PageSize) and
-                    physmem.isManaged(hpa))
-                {
-                    physmem.decrementPageRef(hpa);
-                }
+                megapage.releaseLeafRefs(self, hpa, level);
             }
         }
     }
@@ -182,10 +183,9 @@ pub const PageTable = struct {
 
         // Security shields: prevent mapping hypervisor memory, and prevent
         // untrusted guests from directly mapping host physical MMIO.
-        if (physmem.isHypervisorMemory(hpa, physmem.PageSize)) {
-            return error.AccessDenied;
-        }
-        if (physmem.isHostUart(hpa, physmem.PageSize)) {
+        if (physmem.isHypervisorMemory(hpa, physmem.PageSize) or
+            physmem.isHostUart(hpa, physmem.PageSize))
+        {
             return error.AccessDenied;
         }
         if (!is_trusted and
@@ -209,6 +209,12 @@ pub const PageTable = struct {
                 @memset(tbl_bytes, 0);
                 ptes[index] = hpaToPte(next_table) | PTEFlags.valid;
             } else if ((ptes[index] & PTEFlags.rwx) != 0) {
+                if (level == 1) {
+                    const cov_hpa =
+                        pteToHpa(ptes[index]) + (gpa & MEGAPAGE_OFFSET_MASK);
+                    const req = flags | PTEFlags.valid;
+                    if (cov_hpa == hpa and (ptes[index] & req) == req) return;
+                }
                 return SV39x4Error.MappingOverlap;
             }
 
@@ -237,20 +243,27 @@ pub const PageTable = struct {
 
     /// Unmap a single 4 KiB page and decrement its refcount.
     pub fn unmapPage(self: *PageTable, gpa: usize) void {
-        if (gpa >= MAX_GPA) return;
-        if (self.walk(gpa, false)) |pte_ptr| {
-            const pte = pte_ptr.*;
-            if ((pte & PTEFlags.valid) != 0) {
-                const hpa = pteToHpa(pte);
-                pte_ptr.* = 0;
-                if (!self.isStaticRootHpa(hpa) and
-                    physmem.isRam(hpa, physmem.PageSize) and
-                    physmem.isManaged(hpa))
-                {
-                    physmem.decrementPageRef(hpa);
-                }
-            }
-        } else |_| {}
+        if (self.root_phys == 0 or gpa >= MAX_GPA) return;
+        const root = @as([*]PTE, @ptrFromInt(self.root_phys));
+        const r_pte = root[getIdx(gpa, 2)];
+        if ((r_pte & PTEFlags.valid) == 0) return;
+        if ((r_pte & PTEFlags.rwx) != 0) return;
+
+        const l1 = @as([*]PTE, @ptrFromInt(pteToHpa(r_pte)));
+        const idx1 = getIdx(gpa, 1);
+        const l1_pte = l1[idx1];
+        if ((l1_pte & PTEFlags.valid) == 0) return;
+        if ((l1_pte & PTEFlags.rwx) != 0) {
+            _ = megapage.splitMegapageAtLevel1(&l1[idx1]) catch return;
+        }
+
+        const l0 = @as([*]PTE, @ptrFromInt(pteToHpa(l1[idx1])));
+        const idx0 = getIdx(gpa, 0);
+        const pte = l0[idx0];
+        if ((pte & PTEFlags.valid) != 0) {
+            l0[idx0] = 0;
+            megapage.releaseLeafRefs(self, pteToHpa(pte), 0);
+        }
     }
 
     /// Walk the page table to find the leaf entry for the given GPA.
@@ -288,8 +301,8 @@ pub const PageTable = struct {
     pub fn resolveFault(self: *PageTable, gpa: usize, is_trusted: bool) !void {
         const gpa_page = std.mem.alignBackward(usize, gpa, physmem.PageSize);
 
-        if (self.walk(gpa, false)) |pte_ptr| {
-            if ((pte_ptr.* & PTEFlags.valid) != 0) return;
+        if (self.walkLeaf(gpa)) |leaf| {
+            if ((leaf.pte & PTEFlags.valid) != 0) return;
         } else |_| {}
 
         const dram_limit = if (self.root_range_size > 0)
@@ -322,7 +335,7 @@ pub const PageTable = struct {
             return;
         }
 
-        // Root VM pre-allocated DRAM mapping.
+        // Root VM pre-allocated DRAM mapping (prefer 2 MiB megapages).
         if (self.root_base_hpa > 0 and in_guest_dram) {
             const offset = gpa - self.root_base_gpa;
             const hpa = std.math.add(usize, self.root_base_hpa, offset) catch
@@ -332,6 +345,30 @@ pub const PageTable = struct {
                 hpa,
                 physmem.PageSize,
             );
+            const gpa_2m = std.mem.alignBackward(usize, gpa, MEGAPAGE_SIZE);
+            const hpa_2m = std.mem.alignBackward(usize, hpa, MEGAPAGE_SIZE);
+            if (gpa_2m >= self.root_base_gpa and
+                (gpa_2m - self.root_base_gpa) + MEGAPAGE_SIZE <= dram_limit and
+                (self.root_base_hpa % MEGAPAGE_SIZE) ==
+                    (self.root_base_gpa % MEGAPAGE_SIZE) and
+                self.isMegapageSlotEmpty(gpa_2m))
+            {
+                self.mapMegapage(
+                    gpa_2m,
+                    hpa_2m,
+                    PTEFlags.leaf_rwx_user,
+                    is_trusted,
+                ) catch |err| {
+                    if (err == error.AccessDenied or
+                        err == SV39x4Error.MappingOverlap)
+                    {} else {
+                        return err;
+                    }
+                };
+                if (self.walkLeaf(gpa)) |leaf| {
+                    if ((leaf.pte & PTEFlags.valid) != 0) return;
+                } else |_| {}
+            }
             if (physmem.isHypervisorMemory(hpa_page, physmem.PageSize)) {
                 return error.AccessDenied;
             }
@@ -374,6 +411,7 @@ pub const PageTable = struct {
 };
 
 test "stage-2 paging and shielding" {
+    _ = megapage;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const allocator = testing.allocator;

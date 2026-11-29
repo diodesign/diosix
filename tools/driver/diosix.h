@@ -308,6 +308,10 @@ struct guest_info {
     uint32_t pcpu_quota_pct;
     uint32_t delegated_pcpu_pct;
     uint64_t delegated_ram_pages;
+    uint32_t runqueue_wait_khz_ticks;
+    uint32_t throttled_windows;
+    uint64_t stage2_faults;
+    uint64_t mmio_traps;
 };
 
 _Static_assert(sizeof(struct charter_args) == 64, "charter_args ABI size");
@@ -351,7 +355,7 @@ _Static_assert(
     "delegate_child_irq_args ABI size"
 );
 _Static_assert(sizeof(struct terminate_args) == 16, "terminate_args ABI size");
-_Static_assert(sizeof(struct guest_info) == 96, "guest_info ABI size");
+_Static_assert(sizeof(struct guest_info) == 120, "guest_info ABI size");
 
 #include "containment.h"
 #include "snapshot.h"

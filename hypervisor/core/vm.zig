@@ -209,16 +209,14 @@ pub const GuestSpace = struct {
 
         if (self.mode == .h_paging) {
             if (self.paging) |*pt| {
-                var offset: usize = 0;
-                errdefer self.unmapLocked(gpa, offset);
-                while (offset < size) : (offset += physmem.PageSize) {
-                    try pt.mapPage(
-                        gpa + offset,
-                        hpa + offset,
-                        flags,
-                        self.is_trusted,
-                    );
-                }
+                try mapping.mapRangeLocked(
+                    pt,
+                    gpa,
+                    hpa,
+                    size,
+                    flags,
+                    self.is_trusted,
+                );
             } else {
                 return error.NotSupported;
             }
@@ -233,22 +231,20 @@ pub const GuestSpace = struct {
         }
     }
 
-    fn unmapLocked(self: *GuestSpace, gpa: usize, size: usize) void {
+    fn unmapLocked(
+        self: *GuestSpace,
+        gpa: usize,
+        size: usize,
+        mark_all_dirty: bool,
+    ) void {
         if (size == 0) return;
         const gpa_end = std.math.add(usize, gpa, size) catch return;
         if (self.mode == .h_paging and gpa_end > sv39x4.MAX_GPA) return;
 
         if (self.mode == .h_paging) {
             if (self.paging) |*pt| {
-                var offset: usize = 0;
-                while (offset < size) : (offset += physmem.PageSize) {
-                    pt.unmapPage(gpa + offset);
-                }
-                for (&pcore.core_table) |*row| {
-                    if (row.static_ptr) |ctx| {
-                        @atomicStore(bool, &ctx.gstage_dirty, true, .release);
-                    }
-                }
+                mapping.unmapRangeLocked(pt, gpa, size);
+                if (mark_all_dirty) pcore.invalidateRemoteStage2Tlbs();
             }
         }
     }
@@ -257,7 +253,26 @@ pub const GuestSpace = struct {
     pub fn unmap(self: *GuestSpace, gpa: usize, size: usize) void {
         const s = self.lock.lock();
         defer self.lock.unlock(s);
-        self.unmapLocked(gpa, size);
+        self.unmapLocked(gpa, size, true);
+    }
+
+    /// Unmaps physical memory for a known `vmid`, scoping TLB invalidation.
+    pub fn unmapForGuest(
+        self: *GuestSpace,
+        gpa: usize,
+        size: usize,
+        vmid: u16,
+        multi_vcpu: bool,
+    ) void {
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
+        self.unmapLocked(gpa, size, multi_vcpu);
+        if (self.mode != .h_paging) return;
+        if (riscv.hasHExtension()) {
+            riscv.hfenceGvmaVmid(vmid);
+        } else {
+            riscv.sfenceVma();
+        }
     }
 
     /// Revokes Stage-2 trust and unmaps any non-RAM or host MMIO leaf PTEs.
@@ -268,16 +283,11 @@ pub const GuestSpace = struct {
         if (self.mode != .h_paging) return;
         if (self.paging) |*pt| {
             pt.unmapNonRamPages(pt.root_phys, 2);
-            for (&pcore.core_table) |*row| {
-                if (row.static_ptr) |ctx| {
-                    @atomicStore(bool, &ctx.gstage_dirty, true, .release);
-                }
-            }
             if (riscv.hasHExtension())
                 riscv.hfenceGvma()
             else
                 riscv.sfenceVma();
-            pcore.broadcastIpi();
+            pcore.invalidateRemoteStage2Tlbs();
         }
     }
 
@@ -306,8 +316,8 @@ pub const GuestSpace = struct {
         defer self.lock.unlock(s);
         if (self.mode == .h_paging) {
             if (self.paging) |*pt| {
-                const already_mapped = if (pt.walk(gpa, false)) |pte_ptr|
-                    (pte_ptr.* & sv39x4.PTEFlags.valid) != 0
+                const already_mapped = if (pt.walkLeaf(gpa)) |leaf|
+                    (leaf.pte & sv39x4.PTEFlags.valid) != 0
                 else |_|
                     false;
                 if (already_mapped) return false;
@@ -327,7 +337,9 @@ pub const GuestSpace = struct {
             const new_hgatp = if (self.paging) |*pt| pt.hgatp(vmid) else 0;
             if (riscv.readHgatp() != new_hgatp) {
                 riscv.writeHgatp(new_hgatp);
-                riscv.hfenceGvma();
+                if (vmid == 0 or riscv.csr.hgatp_vmid_max == 0) {
+                    riscv.hfenceGvma();
+                }
             }
         } else {
             if (self.pmp_config) |*p| p.apply();
@@ -351,9 +363,9 @@ pub const GuestSpace = struct {
                 return std.math.add(usize, pt.root_base_hpa, off) catch
                     return error.TranslationFailed;
             }
-            const pte_ptr = pt.walk(gpa, false) catch
+            const leaf = pt.walkLeaf(gpa) catch
                 return error.TranslationFailed;
-            const pte = pte_ptr.*;
+            const pte = leaf.pte;
             const need_rw = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
             if ((pte & need_rw) != need_rw) return error.TranslationFailed;
             if (require_write) {
@@ -365,7 +377,7 @@ pub const GuestSpace = struct {
             }
             const hpa = sv39x4.pteToHpa(pte);
             if (hpa == 0) return error.TranslationFailed;
-            return std.math.add(usize, hpa, gpa % physmem.PageSize) catch
+            return std.math.add(usize, hpa, gpa & leaf.page_mask) catch
                 return error.TranslationFailed;
         } else {
             if (self.base_hpa > 0 and

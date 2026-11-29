@@ -71,9 +71,8 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
                 ptr.* = 0;
             }
             if (riscv.hasHExtension()) {
-                riscv.hfenceGvma();
+                if (pcpu.takeGstageDirty()) riscv.hfenceGvma();
             }
-            pcpu.gstage_dirty = true;
         }
         if ((mip_now & riscv.MIP.MEIP) != 0 and
             passthrough.hasActiveDelegatedIrqs())
@@ -265,9 +264,11 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
         riscv.writeHcounteren(riscv.MCOUNTEREN.DEFAULT_COUNTERS);
         riscv.restoreVsState(gs);
         const pcpu = pcore.this();
-        if (ms.hgatp != old_hgatp or pcpu.gstage_dirty) {
+        const dirty = pcpu.takeGstageDirty();
+        const vmid_isolated =
+            vc.guest.vmid != 0 and riscv.csr.hgatp_vmid_max > 0;
+        if (dirty or (ms.hgatp != old_hgatp and !vmid_isolated)) {
             riscv.hfenceGvma();
-            pcpu.gstage_dirty = false;
         }
     } else {
         var mip_val = riscv.readMip();
@@ -384,4 +385,33 @@ test "state: save and restore hstatus, FP, and Vector registers per vCore" {
     try testing.expectEqual(@as(u64, 0x3ff0000000000000), hw_fp.fregs[0]);
     restoreFpAndVectorState(&vc_emu);
     try testing.expectEqual(@as(u64, 0x1122334455667788), hw_fp.fregs[0]);
+
+    // Hardware VMID isolation avoids unscoped hfence.gvma on clean switches.
+    const g2 = try guest_mod.createGuest(
+        testing.allocator,
+        false,
+        false,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer g2.deinit();
+    var vc_g2 = vcore.VirtualCore.init(0, g2, 0x80000000, 0x80001000, .normal);
+    const all_cnt = &riscv.csr.test_hfence_gvma_all_count;
+    all_cnt.* = 0;
+    _ = pcore.this().takeGstageDirty();
+    try testing.expect(g.vmid != 0 and g2.vmid != 0 and g.vmid != g2.vmid);
+    syncGuestStateToHardware(&vc_g2);
+    syncGuestStateToHardware(&vc0);
+    try testing.expectEqual(@as(usize, 0), all_cnt.*);
+
+    pcore.this().markGstageDirty();
+    syncGuestStateToHardware(&vc_g2);
+    try testing.expectEqual(@as(usize, 1), all_cnt.*);
+
+    riscv.csr.hgatp_vmid_max = 0;
+    syncGuestStateToHardware(&vc0);
+    try testing.expectEqual(@as(usize, 2), all_cnt.*);
 }

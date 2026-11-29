@@ -249,6 +249,7 @@ pub extern fn hw_run_vcore(
 pub const current = this;
 pub const sendIpiToCpu = dispatch.sendIpiToCpu;
 pub const broadcastIpi = dispatch.broadcastIpi;
+pub const invalidateRemoteStage2Tlbs = dispatch.invalidateRemoteStage2Tlbs;
 pub const hasIdleOtherCore = dispatch.hasIdleOtherCore;
 pub const wakeIdleCores = dispatch.wakeIdleCores;
 pub const parkOtherCores = dispatch.parkOtherCores;

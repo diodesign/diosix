@@ -102,7 +102,7 @@ emulated guests through one dispatch path:
 | Aspect | Native H-extension guest (64-bit) | Native PMP fallback (64-bit) | Recompiled guest (32-bit) |
 | :--- | :--- | :--- | :--- |
 | Execution mode | Runs directly in virtual supervisor and virtual user modes. | Runs directly in host S-mode and user mode (U-mode). | Just-in-time (JIT) 64-bit RISC-V blocks with a fallback interpreter. |
-| Memory isolation | Second-stage Sv39x4 demand paging. | M-mode PMP bounds shielding hypervisor memory. | 4,096-entry software translation lookaside buffer (TLB) walking Sv32 page tables within guest RAM. |
+| Memory isolation | Second-stage Sv39x4 paging (2 MiB megapages and 4 KiB demand pages with hardware VMID-tagged TLBs). | M-mode PMP bounds shielding hypervisor memory. | 4,096-entry software translation lookaside buffer (TLB) walking Sv32 page tables within guest RAM. |
 | Memory-mapped input/output (MMIO) | Stage-2 guest page-fault trap and emulate in M-mode. | Direct physical MMIO outside hypervisor memory. | Routed by software TLB load and store helpers to the virtual bus. |
 | Interrupt delivery | Hardware virtual external, timer, and software interrupt injection. | Delegated S-mode interrupts. | Checked at block boundaries via virtual CLINT and PLIC state. |
 

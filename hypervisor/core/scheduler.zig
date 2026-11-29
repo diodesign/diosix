@@ -30,11 +30,9 @@ const SchedulerState = struct {
     global_count: usize = 0,
 };
 
-pub const VcpuCounts = struct {
-    running: usize,
-    waiting: usize,
-    sleeping: usize,
-};
+pub const VcpuCounts = quota.VcpuCounts;
+const decrementRunCount = quota.decrementRunCount;
+const scanRunTree = quota.scanRunTree;
 
 var global_scheduler = atomic.LockPayload(SchedulerState).init(
     "Global scheduler state",
@@ -42,6 +40,7 @@ var global_scheduler = atomic.LockPayload(SchedulerState).init(
 );
 
 var global_min_vruntime = std.atomic.Value(u64).init(0);
+var global_queued_hint = std.atomic.Value(usize).init(0);
 
 const MAX_LOCAL_VCORES = 8;
 
@@ -50,13 +49,14 @@ pub fn init() void {
     defer guard.release();
     guard.get().run_tree.init();
     guard.get().global_count = 0;
+    global_queued_hint.store(0, .release);
 }
 
 // Initialize the per-CPU scheduler state.
 pub fn initCpu() void {
     const pc = pcore.this();
     pcore.getRunTree(pc).init();
-    pc.run_queue_count = 0;
+    @atomicStore(usize, &pc.run_queue_count, 0, .release);
     pc.blocked_queue.init();
     pc.active_vcore = null;
     pc.trap_count = 0;
@@ -106,6 +106,7 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
 
     vc.updateSchedulerWeight();
     vc.last_queued_time = riscv.readTime();
+    @atomicStore(u64, &vc.runqueue_entered_at, vc.last_queued_time, .release);
 
     const pc = pcore.this();
     const target_local_pc: ?*riscv.CpuContext = if (builtin.is_test)
@@ -121,15 +122,17 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
         const run_lock = pcore.getRunLock(lpc);
         const run_flags = run_lock.lock();
         if (!isVcoreRunnableForEnqueue(vc)) {
+            @atomicStore(u64, &vc.runqueue_entered_at, 0, .release);
             @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
             @atomicStore(bool, &vc.is_queued, false, .release);
             run_lock.unlock(run_flags);
             return;
         }
-        if (lpc.run_queue_count < MAX_LOCAL_VCORES) {
+        const cur_local = @atomicLoad(usize, &lpc.run_queue_count, .monotonic);
+        if (cur_local < MAX_LOCAL_VCORES) {
             pcore.getRunTree(lpc).insert(&vc.scheduler_node);
             vc.setInRunTree(true);
-            lpc.run_queue_count += 1;
+            @atomicStore(usize, &lpc.run_queue_count, cur_local + 1, .release);
             run_lock.unlock(run_flags);
             if (notify_idle and !builtin.is_test and lpc != pc) {
                 pcore.sendIpiToCpu(lpc.cpu_core_id);
@@ -144,12 +147,14 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
 
     const guard = global_scheduler.acquire();
     if (!isVcoreRunnableForEnqueue(vc)) {
+        @atomicStore(u64, &vc.runqueue_entered_at, 0, .release);
         @atomicStore(bool, &vc.is_queued, false, .release);
         guard.release();
         return;
     }
     guard.get().run_tree.insert(&vc.scheduler_node);
     guard.get().global_count += 1;
+    global_queued_hint.store(guard.get().global_count, .release);
     vc.setInRunTree(true);
     guard.release();
 
@@ -167,7 +172,8 @@ fn dequeueFromCore(target_pc: *riscv.CpuContext, vc: *vcore.VirtualCore) bool {
     {
         pcore.getRunTree(target_pc).remove(&vc.scheduler_node);
         vc.setInRunTree(false);
-        if (target_pc.run_queue_count > 0) target_pc.run_queue_count -= 1;
+        decrementRunCount(&target_pc.run_queue_count);
+        @atomicStore(u64, &vc.runqueue_entered_at, 0, .release);
         @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
         @atomicStore(bool, &vc.is_queued, false, .release);
         return true;
@@ -197,89 +203,95 @@ pub fn dequeue(vc: *vcore.VirtualCore) void {
     {
         guard.get().run_tree.remove(&vc.scheduler_node);
         if (guard.get().global_count > 0) guard.get().global_count -= 1;
+        global_queued_hint.store(guard.get().global_count, .release);
         vc.setInRunTree(false);
+        @atomicStore(u64, &vc.runqueue_entered_at, 0, .release);
         @atomicStore(bool, &vc.is_queued, false, .release);
     }
 }
 
-fn canRunOnCpu(
-    vc: *const vcore.VirtualCore,
-    pc: *const riscv.CpuContext,
-    misa: usize,
-) bool {
-    if (vc.getRunningCpu() != null) return false;
-    const req = vc.requiredExtensions();
-    if ((req & misa) != req) return false;
-    if (!builtin.is_test and vc.guest.has_host_passthrough) {
-        return vc.id == pc.hardware_hart_id;
-    }
-    return true;
-}
-
-const TreeScanResult = struct {
-    uq_node: ?*vcore.SchedulerTree.Node = null,
-    any_node: ?*vcore.SchedulerTree.Node = null,
-};
-
-fn scanRunTree(
+fn dispatchPickedNode(
     tree: *vcore.SchedulerTree,
-    count_opt: ?*usize,
-    pc: *const riscv.CpuContext,
-    misa: usize,
+    node: *vcore.SchedulerTree.Node,
+    pc: *riscv.CpuContext,
     now: u64,
-) TreeScanResult {
-    var res = TreeScanResult{};
-    var it = tree.findMin();
-    while (it) |node| {
-        const next_it = tree.findNext(node);
-        const vc = node.contents;
-        const cur_st =
-            @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire);
-        const g_st =
-            @atomicLoad(guest.GuestState, &vc.guest.state, .acquire);
-        if (cur_st == .stopped or g_st != .valid) {
-            @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
-            tree.remove(node);
-            vc.setInRunTree(false);
-            if (count_opt) |cnt| {
-                if (cnt.* > 0) cnt.* -= 1;
-            }
-            @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
-            @atomicStore(bool, &vc.is_queued, false, .release);
-            it = next_it;
-            continue;
-        }
-        if (canRunOnCpu(vc, pc, misa)) {
-            if (res.any_node == null) res.any_node = node;
-            if (isWithinPcpuQuota(vc.guest, now)) {
-                res.uq_node = node;
-                break;
-            }
-        }
-        it = next_it;
-    }
-    return res;
+    count_opt: ?*usize,
+) *vcore.VirtualCore {
+    const vc = node.contents;
+    tree.remove(node);
+    if (count_opt) |cnt| decrementRunCount(cnt);
+    vc.setInRunTree(false);
+    vc.setRunningCpu(pc.cpu_core_id);
+    @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
+    @atomicStore(bool, &vc.is_queued, false, .release);
+    quota.consumeRunqueueWait(vc, now);
+    const vr = @atomicLoad(u64, &vc.vruntime, .monotonic);
+    _ = global_min_vruntime.fetchMax(vr, .monotonic);
+    return vc;
 }
 
 // Pick the next virtual core to run using a two-pass work-conserving policy
-// over ascending vruntime red-black trees:
-// Pass 1 takes the lowest-vruntime runnable vCore within its pCPU quota window
-// (early-exiting on the first match). Pass 2 falls back to the lowest-vruntime
-// over-quota vCore so physical cores never idle when runnable work exists.
+// over ascending vruntime red-black trees with local-only and global-only
+// fast paths to avoid unnecessary lock contention on quiescent queues.
 pub fn pickNext() ?*vcore.VirtualCore {
     const pc = pcore.this();
     const misa = riscv.readMisa();
     const now = riscv.readTime();
+    const run_lock = pcore.getRunLock(pc);
+    const local_tree = pcore.getRunTree(pc);
+
+    if (@atomicLoad(usize, &pc.run_queue_count, .acquire) > 0 and
+        global_queued_hint.load(.acquire) == 0)
+    {
+        const rf = run_lock.lock();
+        const lcnt = &pc.run_queue_count;
+        const lscan = scanRunTree(local_tree, lcnt, pc, misa, now);
+        if (lscan.uq_node) |node| {
+            const vc = dispatchPickedNode(
+                local_tree,
+                node,
+                pc,
+                now,
+                &pc.run_queue_count,
+            );
+            run_lock.unlock(rf);
+            return vc;
+        }
+        run_lock.unlock(rf);
+    }
 
     const guard = global_scheduler.acquire();
     defer guard.release();
     const state = guard.get();
 
-    const run_lock = pcore.getRunLock(pc);
+    if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
+        const gscan = scanRunTree(
+            &state.run_tree,
+            &state.global_count,
+            pc,
+            misa,
+            now,
+        );
+        global_queued_hint.store(state.global_count, .release);
+        if (gscan.uq_node orelse gscan.any_node) |node| {
+            const vc = dispatchPickedNode(
+                &state.run_tree,
+                node,
+                pc,
+                now,
+                &state.global_count,
+            );
+            global_queued_hint.store(state.global_count, .release);
+            return vc;
+        }
+        if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
+            return null;
+        }
+    }
+
     const run_flags = run_lock.lock();
     defer run_lock.unlock(run_flags);
 
-    const local_tree = pcore.getRunTree(pc);
     const local_scan = scanRunTree(
         local_tree,
         &pc.run_queue_count,
@@ -287,7 +299,14 @@ pub fn pickNext() ?*vcore.VirtualCore {
         misa,
         now,
     );
-    const global_scan = scanRunTree(&state.run_tree, null, pc, misa, now);
+    const global_scan = scanRunTree(
+        &state.run_tree,
+        &state.global_count,
+        pc,
+        misa,
+        now,
+    );
+    global_queued_hint.store(state.global_count, .release);
 
     const has_uq =
         (local_scan.uq_node != null or global_scan.uq_node != null);
@@ -311,29 +330,25 @@ pub fn pickNext() ?*vcore.VirtualCore {
             best_local_vr <= best_global_vr);
 
     if (best_global_node != null and !prefer_local) {
-        const node = best_global_node.?;
-        const vc = node.contents;
-        state.run_tree.remove(node);
-        if (state.global_count > 0) state.global_count -= 1;
-        vc.setInRunTree(false);
-        vc.setRunningCpu(pc.cpu_core_id);
-        @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
-        @atomicStore(bool, &vc.is_queued, false, .release);
-        const vr = @atomicLoad(u64, &vc.vruntime, .monotonic);
-        _ = global_min_vruntime.fetchMax(vr, .monotonic);
+        const vc = dispatchPickedNode(
+            &state.run_tree,
+            best_global_node.?,
+            pc,
+            now,
+            &state.global_count,
+        );
+        global_queued_hint.store(state.global_count, .release);
         return vc;
     }
 
     if (best_local_node) |node| {
-        const vc = node.contents;
-        local_tree.remove(node);
-        vc.setInRunTree(false);
-        if (pc.run_queue_count > 0) pc.run_queue_count -= 1;
-        vc.setRunningCpu(pc.cpu_core_id);
-        @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
-        @atomicStore(bool, &vc.is_queued, false, .release);
-        const vr = @atomicLoad(u64, &vc.vruntime, .monotonic);
-        _ = global_min_vruntime.fetchMax(vr, .monotonic);
+        const vc = dispatchPickedNode(
+            local_tree,
+            node,
+            pc,
+            now,
+            &pc.run_queue_count,
+        );
         if (best_global_node != null) pcore.wakeIdleCores();
         return vc;
     }
@@ -412,40 +427,14 @@ pub fn yield(vc: *vcore.VirtualCore) void {
     }
 }
 
-fn accumulatePcoreCounts(ctx: *riscv.CpuContext, counts: *VcpuCounts) void {
-    if (@atomicLoad(?*anyopaque, &ctx.active_vcore, .acquire) != null) {
-        counts.running += 1;
-    }
-    const run_lock = pcore.getRunLock(ctx);
-    const rf = run_lock.lock();
-    counts.waiting += ctx.run_queue_count;
-    run_lock.unlock(rf);
-
-    const bf = ctx.blocked_lock.lock();
-    counts.sleeping += ctx.blocked_queue.count();
-    ctx.blocked_lock.unlock(bf);
-}
-
 /// Returns a point-in-time count of running, waiting, and sleeping vCPUs.
 pub fn getVcpuCounts() VcpuCounts {
-    var counts = VcpuCounts{ .running = 0, .waiting = 0, .sleeping = 0 };
-    {
+    const global_waiting = blk: {
         const guard = global_scheduler.acquire();
         defer guard.release();
-        counts.waiting = guard.get().global_count;
-    }
-    for (&pcore.core_table) |*row| {
-        if (row.static_ptr) |ctx| accumulatePcoreCounts(ctx, &counts);
-    }
-    const tf = pcore.table_lock.lock();
-    defer pcore.table_lock.unlock(tf);
-    for (&pcore.core_table) |*row| {
-        var cur = row.dynamic_head;
-        while (cur) |node| : (cur = node.next) {
-            accumulatePcoreCounts(&node.context, &counts);
-        }
-    }
-    return counts;
+        break :blk guard.get().global_count;
+    };
+    return quota.collectVcpuCounts(global_waiting);
 }
 
 comptime {

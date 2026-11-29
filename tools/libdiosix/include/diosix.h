@@ -131,6 +131,10 @@ typedef struct diosix_guest_info {
     uint32_t pcpu_quota_pct;
     uint32_t delegated_pcpu_pct;
     uint64_t delegated_ram_pages;
+    uint32_t runqueue_wait_khz_ticks;
+    uint32_t throttled_windows;
+    uint64_t stage2_faults;
+    uint64_t mmio_traps;
 } diosix_guest_info_t;
 
 typedef struct diosix_event {

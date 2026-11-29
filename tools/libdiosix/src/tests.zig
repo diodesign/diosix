@@ -62,6 +62,22 @@ test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
         @offsetOf(c.diosix_guest_info_t, "delegated_ram_pages"),
     );
     try std.testing.expectEqual(
+        @offsetOf(lib.GuestInfo, "runqueue_wait_khz_ticks"),
+        @offsetOf(c.diosix_guest_info_t, "runqueue_wait_khz_ticks"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.GuestInfo, "throttled_windows"),
+        @offsetOf(c.diosix_guest_info_t, "throttled_windows"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.GuestInfo, "stage2_faults"),
+        @offsetOf(c.diosix_guest_info_t, "stage2_faults"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.GuestInfo, "mmio_traps"),
+        @offsetOf(c.diosix_guest_info_t, "mmio_traps"),
+    );
+    try std.testing.expectEqual(
         @offsetOf(lib.MissionArgs, "voter_count"),
         @offsetOf(c.diosix_mission_args_t, "voter_count"),
     );

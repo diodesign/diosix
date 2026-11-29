@@ -6,6 +6,8 @@
 const std = @import("std");
 const atomic = @import("../atomic.zig");
 const debug = @import("../debug.zig");
+const pcore = @import("../pcore.zig");
+const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const sbi = @import("interface").sbi;
 
 pub const max_vmids: u16 = 4096;
@@ -63,6 +65,10 @@ pub fn isVmidAllocated(id: u16) bool {
 }
 
 pub fn allocVmid() !u16 {
+    const hw_max = riscv.csr.hgatp_vmid_max;
+    if (hw_max == 0) return 0;
+    const limit: u16 = @min(max_vmids - 1, hw_max);
+
     const guard = guest_manager.acquire();
     defer guard.release();
     const state = guard.get();
@@ -71,19 +77,25 @@ pub fn allocVmid() !u16 {
         if (word.* == std.math.maxInt(u64)) continue;
         const free_bit: u6 = @intCast(@ctz(~word.*));
         const vmid: u16 = @intCast(wi * BITS_PER_WORD + free_bit);
-        if (vmid >= max_vmids) break;
+        if (vmid == 0 or vmid > limit) break;
         word.* |= @as(u64, 1) << free_bit;
         return vmid;
     }
-    debug.printf("VMID: All {} VMIDs exhausted\n", .{max_vmids});
+    debug.printf("VMID: All {} VMIDs exhausted\n", .{limit + 1});
     return error.OutOfMemory;
 }
 
 pub fn freeVmid(id: u16) void {
+    if (id == 0 or id >= max_vmids) return;
+    // Shoot down stale Stage-2 TLB entries for `id` across harts before
+    // returning it to the bitmap so a concurrent VM creation cannot reuse it
+    // with stale translations still cached.
+    if (riscv.hasHExtension()) riscv.hfenceGvmaVmid(id);
+    pcore.invalidateRemoteStage2Tlbs();
+
     const guard = guest_manager.acquire();
     defer guard.release();
     const state = guard.get();
-    if (id == 0 or id >= max_vmids) return;
     const wi = id / BITS_PER_WORD;
     const bit: u6 = @intCast(id % BITS_PER_WORD);
     state.vmid_bitmap[wi] &= ~(@as(u64, 1) << bit);
@@ -92,6 +104,8 @@ pub fn freeVmid(id: u16) void {
 test "guest ID and VMID allocator bitmap invariants" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
+    riscv.initMockHardware();
+    defer riscv.initMockHardware();
     resetGuestManagerForTest();
     try testing.expect(isVmidAllocated(0));
     const v1 = try allocVmid();
@@ -99,4 +113,16 @@ test "guest ID and VMID allocator bitmap invariants" {
     try testing.expect(isVmidAllocated(v1));
     freeVmid(v1);
     try testing.expect(!isVmidAllocated(v1));
+    const vmid_flushes = riscv.csr.test_hfence_gvma_vmid_count;
+    try testing.expectEqual(@as(usize, 1), vmid_flushes);
+
+    // Hardware VMIDLEN clamping and VMIDLEN=0 fallback.
+    riscv.csr.hgatp_vmid_max = 1;
+    const clamped = try allocVmid();
+    try testing.expectEqual(@as(u16, 1), clamped);
+    try testing.expectError(error.OutOfMemory, allocVmid());
+    freeVmid(clamped);
+
+    riscv.csr.hgatp_vmid_max = 0;
+    try testing.expectEqual(@as(u16, 0), try allocVmid());
 }

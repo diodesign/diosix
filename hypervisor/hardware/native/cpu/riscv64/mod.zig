@@ -78,6 +78,8 @@ pub const writeHenvcfg = csr.writeHenvcfg;
 pub const readHgatp = csr.readHgatp;
 pub const writeHgatp = csr.writeHgatp;
 pub const hfenceGvma = csr.hfenceGvma;
+pub const hfenceGvmaVmid = csr.hfenceGvmaVmid;
+pub const hfenceGvmaGpaVmid = csr.hfenceGvmaGpaVmid;
 pub const readHedeleg = csr.readHedeleg;
 pub const writeHedeleg = csr.writeHedeleg;
 pub const readHideleg = csr.readHideleg;
@@ -171,12 +173,14 @@ pub const TIMESLICE_TICKS: u64 = 25_000; // 2.5 ms
 pub const EXT_IRQ_POLL_TICKS: u64 = 1_000; // 100 us
 pub const WATCHDOG_TICKS: u64 = 100_000_000; // 10 s
 
-// hgatp probe constants for SV39x4 (mode=8, vmid=1, dummy PPN=0x82edc).
-const HGATP_PROBE_MODE_SV39X4: u64 = 8 << 60;
-const HGATP_PROBE_VMID: u64 = 1 << 44;
+// hgatp probe constants for SV39x4 (mode=8, VMID=0x3fff, dummy PPN=0x82edc).
+const HGATP_MODE_SHIFT: u6 = 60;
+const HGATP_VMID_SHIFT: u6 = 44;
+const HGATP_VMID_MASK: u64 = 0x3fff << HGATP_VMID_SHIFT;
+const HGATP_PROBE_MODE_SV39X4: u64 = 8 << HGATP_MODE_SHIFT;
 const HGATP_PROBE_PPN: u64 = 0x82edc;
-const HGATP_PROBE_VAL: u64 =
-    HGATP_PROBE_MODE_SV39X4 | HGATP_PROBE_VMID | HGATP_PROBE_PPN;
+const HGATP_PROBE_BASE: u64 = HGATP_PROBE_MODE_SV39X4 | HGATP_PROBE_PPN;
+const HGATP_PROBE_VAL: u64 = HGATP_PROBE_BASE | HGATP_VMID_MASK;
 
 pub var test_time: u64 = 0;
 
@@ -209,6 +213,14 @@ pub const CpuContext = struct {
     last_timer_val: u64,
     gstage_dirty: bool,
     is_parked: bool = false,
+
+    pub inline fn markGstageDirty(self: *CpuContext) void {
+        @atomicStore(bool, &self.gstage_dirty, true, .release);
+    }
+
+    pub inline fn takeGstageDirty(self: *CpuContext) bool {
+        return @atomicRmw(bool, &self.gstage_dirty, .Xchg, false, .acq_rel);
+    }
 };
 
 pub const MachineState = extern struct {
@@ -354,13 +366,15 @@ pub fn auditCpuFeatures() !void {
         const read_hgatp = readHgatp();
         writeHgatp(initial_hgatp);
         hfenceGvma();
-        if (read_hgatp != HGATP_PROBE_VAL) {
+        if (read_hgatp & ~HGATP_VMID_MASK != HGATP_PROBE_BASE) {
             debug.printf(
                 "CRITICAL: hgatp write failure (wrote 0x{x}, read 0x{x})\n",
                 .{ HGATP_PROBE_VAL, read_hgatp },
             );
             return error.HardwareIncompatible;
         }
+        csr.hgatp_vmid_max =
+            @intCast((read_hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT);
         const initial_mstatus = readMstatus();
         writeMstatus(initial_mstatus | MSTATUS.MPV);
         const mstatus_with_v = readMstatus();

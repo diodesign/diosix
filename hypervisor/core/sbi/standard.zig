@@ -206,7 +206,7 @@ pub fn handleRFENCE(
         }
     } else {
         if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
-        riscv.getCPUContext().gstage_dirty = false;
+        _ = riscv.getCPUContext().takeGstageDirty();
         if (hart_mask_base == std.math.maxInt(usize)) {
             var it = g.vcores.start;
             while (it) |node| : (it = node.next) {

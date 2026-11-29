@@ -165,8 +165,10 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     if (!g.has_host_passthrough and
         mmio_emu.emulateStage2MmioFault(vc, irq, gpa, context, 0))
     {
+        _ = @atomicRmw(u64, &g.quotas.mmio_traps, .Add, 1, .monotonic);
         return;
     }
+    _ = @atomicRmw(u64, &g.quotas.stage2_faults, .Add, 1, .monotonic);
     const is_anon_dram = (g.space.base_hpa == 0 and
         gpa >= g.space.base_gpa and
         (gpa - g.space.base_gpa) < g.space.range_size);
@@ -229,7 +231,11 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         return;
     };
     if (was_unmapped and mapped_new) g.consumeQuota(1, 0);
-    pcpu.gstage_dirty = true;
+    if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+        riscv.hfenceGvmaGpaVmid(gpa, g.vmid);
+    } else {
+        riscv.hfenceGvma();
+    }
 }
 
 /// Reflect a synchronous exception back to the guest supervisor (VS/S-mode).

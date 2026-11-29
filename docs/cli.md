@@ -61,7 +61,9 @@ dsx info [name|cid|self] [--host|-h] [--json|-j]
   or name inspects a direct child VM; querying `parent` (`0`) is denied.
 * `--host`, `-h`: Inspects the physical host and M-mode hypervisor (same as
   `dsx host info`).
-* `--json`, `-j`: Prints machine-readable JSON output.
+* `--json`, `-j`: Prints machine-readable JSON output, including hypervisor
+  telemetry (`cpu_khz_ticks`, `runqueue_wait_khz_ticks`, `throttled_windows`,
+  `stage2_faults`, and `mmio_traps`).
 
 Example output for the calling VM (`dsx info`, showing `Parent : CID 0` inside
 a child VM and `Parent : hypervisor` at the top level):

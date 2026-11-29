@@ -171,6 +171,10 @@ pub const GuestInfo = extern struct {
     pcpu_quota_pct: u32 = 100,
     delegated_pcpu_pct: u32 = 0,
     delegated_ram_pages: u64 = 0,
+    runqueue_wait_khz_ticks: u32 = 0,
+    throttled_windows: u32 = 0,
+    stage2_faults: u64 = 0,
+    mmio_traps: u64 = 0,
 };
 
 pub const EventType = enum(u32) {
@@ -413,7 +417,7 @@ pub const Result = struct {
 
 comptime {
     std.debug.assert(@sizeOf(HypervisorInfo) == 304);
-    std.debug.assert(@sizeOf(GuestInfo) == 96);
+    std.debug.assert(@sizeOf(GuestInfo) == 120);
     std.debug.assert(@sizeOf(Event) == 24);
     std.debug.assert(@sizeOf(RunArgs) == 56);
     std.debug.assert(@sizeOf(TerminateArgs) == 16);
@@ -440,7 +444,7 @@ test "SBI interface structures and extension IDs" {
     const testing = std.testing;
 
     // Verify cross-ABI struct sizes.
-    try testing.expectEqual(@as(usize, 96), @sizeOf(GuestInfo));
+    try testing.expectEqual(@as(usize, 120), @sizeOf(GuestInfo));
     try testing.expectEqual(@as(usize, 304), @sizeOf(HypervisorInfo));
     try testing.expectEqual(
         @as(usize, 10),

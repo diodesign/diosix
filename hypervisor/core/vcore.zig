@@ -100,8 +100,10 @@ pub const VirtualCore = struct {
     vruntime: u64 = 0,
     weight: u32,
     last_queued_time: u64 = 0,
+    runqueue_entered_at: u64 = 0,
     last_dispatched_time: u64 = 0,
     active_ticks: u64 = 0,
+    wait_ticks: u64 = 0,
 
     scheduler_node: SchedulerTree.Node = undefined,
     blocked_node: dsa.LinkedList(*anyopaque).Node = undefined,

@@ -142,7 +142,7 @@ pub fn handle(
                 } else {
                     riscv.sfenceVma();
                 }
-                riscv.getCPUContext().gstage_dirty = false;
+                _ = riscv.getCPUContext().takeGstageDirty();
                 broadcastPhysicalIPI();
             }
             setResult(vc, context, SBI_SUCCESS, 0);

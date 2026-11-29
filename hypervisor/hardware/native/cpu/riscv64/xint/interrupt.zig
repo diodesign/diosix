@@ -89,10 +89,10 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
             active_vc.exec_path.emulated.preempt_pending = true;
         }
         const elapsed = riscv.readTime() -% active_vc.last_dispatched_time;
-        const local_waiting = pcpu.run_queue_count > 0 and
-            !active_vc.guest.has_host_passthrough;
+        const rqc = @atomicLoad(usize, &pcpu.run_queue_count, .acquire);
+        const local_waiting = rqc > 0 and !active_vc.guest.has_host_passthrough;
         if (local_waiting or
-            (woke_any and pcpu.run_queue_count > 0) or
+            (woke_any and rqc > 0) or
             elapsed >= riscv.TIMESLICE_TICKS)
         {
             scheduler.schedule();
@@ -211,10 +211,9 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
     if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
         ptr.* = 0;
     }
-    if (riscv.hasHExtension()) {
-        riscv.hfenceGvma();
+    if (pcpu.takeGstageDirty()) {
+        if (riscv.hasHExtension()) riscv.hfenceGvma();
     }
-    pcpu.gstage_dirty = true;
 
     var woke_blocked = false;
     const b_swi_prev = pcpu.blocked_lock.lock();
@@ -290,7 +289,8 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
         }
         const now = riscv.readTime();
         const elapsed = now -% active_vc.last_dispatched_time;
-        const local_waiting = pcpu.run_queue_count > 0 and
+        const local_waiting =
+            @atomicLoad(usize, &pcpu.run_queue_count, .acquire) > 0 and
             !active_vc.guest.has_host_passthrough;
         if (woke_blocked or
             local_waiting or

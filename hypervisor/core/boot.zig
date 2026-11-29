@@ -188,6 +188,14 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     ctx.root_vm = root_vm;
 
     @memset(@as([*]u8, @ptrFromInt(rootvm_hpa_base))[0..rootvm_ram_size], 0);
+    if (root_vm.space.mode == .h_paging) {
+        try root_vm.space.map(
+            root_vm_gpa_base,
+            rootvm_hpa_base,
+            rootvm_ram_size,
+            sv39x4.PTEFlags.leaf_rwx_user,
+        );
+    }
 
     const entry_point = try loader.Loader.load(root_vm, rootvm_elf);
 

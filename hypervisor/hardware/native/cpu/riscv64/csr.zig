@@ -29,6 +29,10 @@ pub var test_hstatus: usize = 0;
 pub var test_hgatp: usize = 0;
 pub var test_menvcfg: usize = 0;
 pub var test_henvcfg: usize = 0;
+pub var test_hfence_gvma_all_count: usize = 0;
+pub var test_hfence_gvma_vmid_count: usize = 0;
+pub var test_hfence_gvma_gpa_count: usize = 0;
+pub var hgatp_vmid_max: u16 = 4095;
 
 pub fn resetMockCsrs() void {
     if (!is_test) return;
@@ -43,6 +47,10 @@ pub fn resetMockCsrs() void {
     test_hgatp = 0;
     test_menvcfg = 0;
     test_henvcfg = 0;
+    test_hfence_gvma_all_count = 0;
+    test_hfence_gvma_vmid_count = 0;
+    test_hfence_gvma_gpa_count = 0;
+    hgatp_vmid_max = 4095;
 }
 
 // ---- M-mode CSRs ----
@@ -295,6 +303,8 @@ pub const writeHenvcfg = hmode.writeHenvcfg;
 pub const readHgatp = hmode.readHgatp;
 pub const writeHgatp = hmode.writeHgatp;
 pub const hfenceGvma = hmode.hfenceGvma;
+pub const hfenceGvmaVmid = hmode.hfenceGvmaVmid;
+pub const hfenceGvmaGpaVmid = hmode.hfenceGvmaGpaVmid;
 pub const readHedeleg = hmode.readHedeleg;
 pub const writeHedeleg = hmode.writeHedeleg;
 pub const readHideleg = hmode.readHideleg;

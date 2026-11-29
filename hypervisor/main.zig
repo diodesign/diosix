@@ -196,8 +196,9 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
             riscv.pause(); // WFI — sleep only when no active vcore.
             if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
                 if (ptr.* != 0) {
-                    if (riscv.hasHExtension()) riscv.hfenceGvma();
-                    pcore.this().gstage_dirty = true;
+                    if (pcore.this().takeGstageDirty()) {
+                        if (riscv.hasHExtension()) riscv.hfenceGvma();
+                    }
                     ptr.* = 0;
                 }
             }

@@ -126,6 +126,7 @@
             "hypervisor/core/vm/mapping.zig",
             "hypervisor/core/vm/transfer.zig",
             "hypervisor/hardware/native/cpu/riscv64/sv39x4.zig",
+            "hypervisor/hardware/native/cpu/riscv64/sv39x4/megapage.zig",
             "hypervisor/hardware/native/cpu/riscv64/pmp.zig",
         },
         .summary =

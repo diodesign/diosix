@@ -89,10 +89,12 @@ pub fn handleGetInfo(
     const vcpus = tg.vcores.count();
     const now = if (builtin.is_test) 0 else riscv.readTime();
     var active_ticks: u64 = 0;
+    var wait_ticks: u64 = 0;
     var vc_it = tg.vcores.start;
     while (vc_it) |node| : (vc_it = node.next) {
         const tvc = node.contents;
         active_ticks +|= @atomicLoad(u64, &tvc.active_ticks, .monotonic);
+        wait_ticks +|= @atomicLoad(u64, &tvc.wait_ticks, .monotonic);
         const last_disp = @atomicLoad(
             u64,
             &tvc.last_dispatched_time,
@@ -105,6 +107,9 @@ pub fn handleGetInfo(
             active_ticks +|= now -| last_disp;
         }
     }
+    const max_u32: u64 = std.math.maxInt(u32);
+    const wait_khz: u32 = @intCast(@min(wait_ticks / 1_000, max_u32));
+    const throttled = @atomicLoad(u32, &tg.quotas.throttled_windows, .acquire);
     const self_parent_id = if (has_parent)
         guest.CID_PARENT
     else
@@ -151,6 +156,10 @@ pub fn handleGetInfo(
             tg.quotas.delegated_ram_pages
         else
             0,
+        .runqueue_wait_khz_ticks = wait_khz,
+        .throttled_windows = throttled,
+        .stage2_faults = @atomicLoad(u64, &tg.quotas.stage2_faults, .acquire),
+        .mmio_traps = @atomicLoad(u64, &tg.quotas.mmio_traps, .acquire),
     };
 
     g.space.writeGuestStruct(interface.GuestInfo, info_gpa, info) catch {
@@ -340,6 +349,10 @@ test "GET_INFO enforces relative CID 1 and strict child subtree opacity" {
     try testing.expectEqual(@as(u64, guest.CID_PARENT), c_self.parent_id);
     try testing.expectEqual(@as(u64, 1), c_self.child_count);
 
+    @atomicStore(u32, &child.quotas.throttled_windows, 4, .release);
+    @atomicStore(u64, &child.quotas.stage2_faults, 17, .release);
+    @atomicStore(u64, &child.quotas.mmio_traps, 9, .release);
+
     // 2. Parent querying child masks grandchild subtree (child_count == 0).
     handleGetInfo(&r_vc, &ctx, g, child.local_cid, 0x8000_0000, ginfo_sz);
     try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
@@ -353,6 +366,9 @@ test "GET_INFO enforces relative CID 1 and strict child subtree opacity" {
     try testing.expectEqual(@as(u64, 0), c_view.child_count);
     try testing.expectEqual(@as(u32, 0), c_view.delegated_pcpu_pct);
     try testing.expectEqual(@as(u64, 0), c_view.delegated_ram_pages);
+    try testing.expectEqual(@as(u32, 4), c_view.throttled_windows);
+    try testing.expectEqual(@as(u64, 17), c_view.stage2_faults);
+    try testing.expectEqual(@as(u64, 9), c_view.mmio_traps);
 
     // 3. Top-level VM sees NO_PARENT_CID and has_parent == 0.
     handleGetInfo(&r_vc, &ctx, g, guest.CID_SELF, 0x8000_0000, ginfo_sz);
