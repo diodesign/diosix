@@ -104,7 +104,12 @@ pub fn isSafeInspectArgv(argv: []const []const u8) bool {
             std.mem.eql(u8, argv[1], "models") or
             std.mem.eql(u8, argv[1], "quota") or
             std.mem.eql(u8, argv[1], "skills") or
-            std.mem.eql(u8, argv[1], "skill")),
+            std.mem.eql(u8, argv[1], "skill") or
+            (std.mem.eql(u8, argv[1], "sim") and (argv.len == 2 or
+                std.mem.eql(u8, argv[2], "status") or
+                std.mem.eql(u8, argv[2], "show") or
+                std.mem.eql(u8, argv[2], "--json") or
+                std.mem.eql(u8, argv[2], "-j")))),
         .board => argv.len >= 2 and (std.mem.eql(u8, argv[1], "list") or
             std.mem.eql(u8, argv[1], "ls")),
         .charter => argv.len >= 2 and (std.mem.eql(u8, argv[1], "status") or
@@ -355,10 +360,13 @@ test "chat/tools: allowlists read-only dsx_inspect and parses TOOL_CALL" {
     const t = std.testing;
     try t.expect(isSafeInspectArgv(&.{"list"}));
     try t.expect(isSafeInspectArgv(&.{ "agent", "status" }));
+    try t.expect(isSafeInspectArgv(&.{ "agent", "sim", "show" }));
     try t.expect(isSafeInspectArgv(&.{ "board", "list" }));
     try t.expect(isSafeInspectArgv(&.{ "charter", "status" }));
     try t.expect(!isSafeInspectArgv(&.{}));
     try t.expect(!isSafeInspectArgv(&.{ "agent", "grant", "vm1" }));
+    try t.expect(!isSafeInspectArgv(&.{ "agent", "sim", "evolve" }));
+    try t.expect(!isSafeInspectArgv(&.{ "agent", "sim", "reset" }));
     try t.expect(!isSafeInspectArgv(&.{ "host", "poweroff" }));
     try t.expect(!isSafeInspectArgv(&.{ "stop", "vm1" }));
 

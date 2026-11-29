@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../api.zig");
 const autonomy = @import("autonomy.zig");
+const capture = @import("autonomy/capture.zig");
 const charter = @import("../charter.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
@@ -14,6 +16,7 @@ const fence = @import("fence.zig");
 const net_http = @import("../net/http.zig");
 const pkg_mission = @import("../pkg/mission.zig");
 const registry = @import("../registry.zig");
+const sim = @import("sim.zig");
 const ssh = @import("../ssh.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const swarm_srv = @import("../swarm/server.zig");
@@ -343,15 +346,9 @@ fn reconcileCharterUnitsOnRoot(
     }
 }
 
-fn consumeSelfWipeDirective(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-) void {
-    const mbuf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch return;
-    defer allocator.free(mbuf);
-    const mlen = client.getManifest(common.CID_SELF, mbuf) catch return;
+fn extractWipeTs(text: []const u8) i64 {
     var wipe_ts: i64 = 0;
-    var it = std.mem.splitScalar(u8, mbuf[0..mlen], '\n');
+    var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         const line = common.trimWhitespace(raw);
         if (std.mem.startsWith(u8, line, fence.AGENT_WIPE_TS_PREFIX)) {
@@ -360,6 +357,34 @@ fn consumeSelfWipeDirective(
             );
             wipe_ts = std.fmt.parseInt(i64, val, 10) catch 0;
         }
+    }
+    return wipe_ts;
+}
+
+pub fn consumeSelfWipeDirective(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+) void {
+    var wipe_ts: i64 = 0;
+    const mbuf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch return;
+    defer allocator.free(mbuf);
+    if (client.getManifest(common.CID_SELF, mbuf)) |mlen| {
+        wipe_ts = extractWipeTs(mbuf[0..mlen]);
+    } else |_| if (!builtin.is_test and
+        common.fileExistsPath(sysconfig.DOAS_BIN_PATH) and
+        common.fileExistsPath(sysconfig.DOAS_AGENT_CONF_PATH))
+    {
+        const argv = [_:null]?[*:0]const u8{
+            sysconfig.DOAS_BIN_PATH,
+            resolveDsxBin().ptr,
+            "manifest",
+            "show",
+            "--hv",
+            null,
+        };
+        var cap = capture.spawnCapturedSubprocess(allocator, &argv, false);
+        defer cap.deinit(allocator);
+        if (cap.ok) wipe_ts = extractWipeTs(cap.stdout);
     }
     if (wipe_ts <= 0) return;
     const prev_ts: i64 = blk: {
@@ -375,6 +400,9 @@ fn consumeSelfWipeDirective(
         sysconfig.AGENT_VOTED_PATH,
         sysconfig.AGENT_DONE_TASKS_PATH,
         sysconfig.AGENT_ALERT_SEQ_PATH,
+        sysconfig.AGENT_SIM_PATH,
+        sysconfig.AGENT_HARNESS_PATH,
+        sysconfig.AGENT_EVOLVE_TRACE_PATH,
     });
     common.ensureParentDir(fence.LAST_WIPE_TS_PATH);
     const out = allocator.print("{d}\n", .{wipe_ts}) catch return;
@@ -392,6 +420,7 @@ pub fn runAgentStep(
         pkg_mission.syncFromParentMission(allocator, client);
         vote.processParentBoardProposals(allocator, client, &report);
         autonomy.processBoardTasks(allocator, client, &report);
+        sim.evolveIfAutoEnabled(allocator, client, report.tasks_completed);
         return report;
     }
 
@@ -418,6 +447,7 @@ pub fn runAgentStep(
     trySealPendingAmendmentOnRoot(allocator, client, &report);
     reconcileCharterUnitsOnRoot(allocator, client, &report);
     autonomy.processBoardTasks(allocator, client, &report);
+    sim.evolveIfAutoEnabled(allocator, client, report.tasks_completed);
     return report;
 }
 

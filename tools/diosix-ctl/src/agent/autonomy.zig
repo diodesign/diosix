@@ -12,14 +12,15 @@ const common = @import("../common.zig");
 const gateway = @import("gateway.zig");
 const llm = @import("llm.zig");
 const net_http = @import("../net/http.zig");
+const sim = @import("sim.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const vote = @import("loop/vote.zig");
-const skills = @import("skills.zig");
 pub const actions = @import("autonomy/actions.zig");
 pub const alert = @import("autonomy/alert.zig");
 pub const drift = @import("autonomy/drift.zig");
 pub const exec = @import("autonomy/exec.zig");
+pub const interlock = @import("autonomy/interlock.zig");
 pub const prompt_mod = @import("autonomy/prompt.zig");
 pub const telemetry = @import("autonomy/telemetry.zig");
 
@@ -36,92 +37,6 @@ const TaskPlanJson = actions.TaskPlanJson;
 
 pub fn extractJsonObject(raw: []const u8) []const u8 {
     return common.extractJsonObject(raw);
-}
-
-fn computeArtifactSha256Alloc(
-    allocator: std.mem.Allocator,
-    path_opt: ?[]const u8,
-) ?[]u8 {
-    const p = path_opt orelse return null;
-    if (!isSafeAgentWritePath(p)) return null;
-    const raw = common.readBinaryFile(p, common.MAX_MANIFEST_SIZE) catch
-        return null;
-    defer common.unmapBinaryFile(raw);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
-    var hex: [64]u8 = undefined;
-    _ = common.bytesToHex(&digest, &hex);
-    return allocator.dupe(u8, &hex) catch null;
-}
-
-fn appendLoadedSkillToScratchpad(
-    allocator: std.mem.Allocator,
-    act: actions.TaskActionJson,
-    op_s: []const u8,
-    scratchpad: *std.ArrayList(u8),
-) bool {
-    const sk_name = if (act.skill.len > 0) act.skill else act.target;
-    if (std.mem.eql(u8, op_s, "read_skill")) {
-        var entry = skills.readSkillFromDirs(
-            allocator,
-            sysconfig.BUILTIN_SKILLS_DIR,
-            sysconfig.MISSION_SKILLS_DIR,
-            sk_name,
-            null,
-        ) catch return false;
-        defer entry.deinit(allocator);
-        scratchpad.appendSlice(allocator, "## Skill: ") catch return false;
-        scratchpad.appendSlice(allocator, entry.name) catch return false;
-        scratchpad.append(allocator, '\n') catch return false;
-        scratchpad.appendSlice(allocator, entry.body) catch return false;
-        scratchpad.append(allocator, '\n') catch return false;
-        return true;
-    }
-    if (std.mem.eql(u8, op_s, "read_skill_ref")) {
-        const sub = if (act.ref.len > 0) act.ref else act.path;
-        const data = skills.readSkillRefFromDirs(
-            allocator,
-            sysconfig.BUILTIN_SKILLS_DIR,
-            sysconfig.MISSION_SKILLS_DIR,
-            sk_name,
-            sub,
-            null,
-        ) catch return false;
-        defer allocator.free(data);
-        scratchpad.appendSlice(allocator, "## Ref: ") catch return false;
-        scratchpad.appendSlice(allocator, sk_name) catch return false;
-        scratchpad.append(allocator, '/') catch return false;
-        scratchpad.appendSlice(allocator, sub) catch return false;
-        scratchpad.append(allocator, '\n') catch return false;
-        scratchpad.appendSlice(allocator, data) catch return false;
-        scratchpad.append(allocator, '\n') catch return false;
-        return true;
-    }
-    return false;
-}
-
-fn appendTurnPair(
-    allocator: std.mem.Allocator,
-    owned_msgs: *std.ArrayList([]u8),
-    step_msgs: *std.ArrayList(llm.ChatTurnMsg),
-    user_p: []const u8,
-    asst_a: []const u8,
-) bool {
-    const u_s = allocator.dupe(u8, user_p) catch return false;
-    owned_msgs.append(allocator, u_s) catch {
-        allocator.free(u_s);
-        return false;
-    };
-    const a_s = allocator.dupe(u8, asst_a) catch return false;
-    owned_msgs.append(allocator, a_s) catch {
-        allocator.free(a_s);
-        return false;
-    };
-    step_msgs.append(allocator, .{ .role = "user", .content = u_s }) catch
-        return false;
-    step_msgs.append(allocator, .{ .role = "assistant", .content = a_s }) catch
-        return false;
-    return true;
 }
 
 pub fn executePlanPrompt(
@@ -164,11 +79,20 @@ pub fn executePlanPrompt(
 
     var cfg = cfg_mod.loadAgentConfig(allocator, net_http.isHasParent(client));
     defer cfg.deinit();
-    var obs = capture.ObsLog{ .allocator = allocator };
+    var ov_d = sim.store.loadOverlayDoc(allocator, .{});
+    defer ov_d.deinit();
+    var obs = capture.ObsLog{
+        .allocator = allocator,
+        .obs_inline_bytes = ov_d.val.obs_inline_bytes,
+        .masked_head_bytes = ov_d.val.masked_head_bytes,
+    };
     defer obs.deinit();
+    var il = interlock.ExecutionGatingInterlock{};
+    var turns_used: u8 = 0;
 
     var turn: usize = 0;
     while (turn < MAX_PLAN_TURNS) : (turn += 1) {
+        turns_used = @intCast(turn + 1);
         const sys_p = prompt_mod.buildSystemPromptWithObsAlloc(
             allocator,
             client,
@@ -205,8 +129,9 @@ pub fn executePlanPrompt(
             gw_res.answer,
         ) catch |e| {
             telemetry.logPlanSnippet("plan_json", e, gw_res.answer);
+            il.noteParseRetry();
             if (turn + 1 < MAX_PLAN_TURNS and
-                appendTurnPair(
+                interlock.appendTurnPair(
                     allocator,
                     &owned_msgs,
                     &step_msgs,
@@ -252,6 +177,7 @@ pub fn executePlanPrompt(
                 if (!ceiling.permitsAction(act, reg_raw)) {
                     fail_cnt += 1;
                     failed_this_turn = true;
+                    il.recordAction(op_s, false);
                     var cr = capture.makeResult(
                         allocator,
                         false,
@@ -267,12 +193,13 @@ pub fn executePlanPrompt(
             if (std.mem.eql(u8, op_s, "read_skill") or
                 std.mem.eql(u8, op_s, "read_skill_ref"))
             {
-                const sk_ok = appendLoadedSkillToScratchpad(
+                const sk_ok = interlock.appendLoadedSkillToScratchpad(
                     allocator,
                     act,
                     op_s,
                     &scratchpad,
                 );
+                il.recordAction(op_s, sk_ok);
                 if (sk_ok) {
                     loaded_skill_this_turn = true;
                     ok_cnt += 1;
@@ -295,6 +222,7 @@ pub fn executePlanPrompt(
             executed_action = true;
             var res = actions.executeActionDetailed(allocator, client, act);
             defer res.deinit(allocator);
+            il.recordAction(op_s, res.ok);
             obs.record(turn + 1, op_s, tgt, &res);
             if (res.ok) {
                 ok_cnt += 1;
@@ -307,12 +235,28 @@ pub fn executePlanPrompt(
                 failed_this_turn = true;
             }
         }
+        const is_pol = std.mem.eql(u8, gw_res.provider, "policy");
         const need_cont = loaded_skill_this_turn or
             (executed_action and !plan.value.done) or
-            (failed_this_turn and !std.mem.eql(u8, gw_res.provider, "policy"));
-        if (!need_cont or turn + 1 == MAX_PLAN_TURNS) break;
+            (failed_this_turn and !is_pol);
+        const gate_msg = if (!need_cont)
+            il.checkCompletionGateAlloc(
+                allocator,
+                &ov_d.val,
+                plan.value.done,
+                executed_action,
+                failed_this_turn,
+                is_pol,
+            )
+        else
+            null;
+        defer if (gate_msg) |gm| allocator.free(gm);
+        il.finishTurn(failed_this_turn);
+        if ((!need_cont and gate_msg == null) or turn + 1 == MAX_PLAN_TURNS) {
+            break;
+        }
 
-        if (!appendTurnPair(
+        if (!interlock.appendTurnPair(
             allocator,
             &owned_msgs,
             &step_msgs,
@@ -322,16 +266,19 @@ pub fn executePlanPrompt(
 
         const obs_xml = obs.formatContextAlloc() catch return false;
         defer allocator.free(obs_xml);
-        const next_p = allocator.print(
-            "{s}\nContinue execution using <observations> and " ++
-                "<loaded_skills>; set \"done\":true once verified.",
-            .{obs_xml},
-        ) catch return false;
+        const tail = gate_msg orelse
+            "Continue execution using <observations> and " ++
+                "<loaded_skills>; set \"done\":true once verified.";
+        const next_p = allocator.print("{s}\n{s}", .{ obs_xml, tail }) catch
+            return false;
         allocator.free(cur_prompt);
         cur_prompt = next_p;
     }
     defer if (last_artifact) |la| allocator.free(la);
-    const art_sha = computeArtifactSha256Alloc(allocator, last_artifact);
+    const art_sha = interlock.computeArtifactSha256Alloc(
+        allocator,
+        last_artifact,
+    );
     defer if (art_sha) |s| allocator.free(s);
     telemetry.postTaskReceipt(
         allocator,
@@ -344,6 +291,16 @@ pub fn executePlanPrompt(
         art_sha,
     );
     report.tasks_completed += 1;
+    if (ceiling_opt == null) {
+        const tr = il.toEvolveTrace(
+            seq,
+            turns_used,
+            ok_cnt,
+            fail_cnt,
+            common.nowUnixSec(),
+        );
+        sim.recordTrustedTrace(allocator, client, tr);
+    }
     return true;
 }
 
@@ -467,6 +424,8 @@ test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     _ = alert;
     _ = drift;
     _ = exec;
+    _ = interlock;
+    _ = sim;
     _ = telemetry;
     std.testing.refAllDecls(@This());
     const t = std.testing;

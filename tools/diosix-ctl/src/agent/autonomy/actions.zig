@@ -181,7 +181,20 @@ pub fn parseTaskPlanAlloc(
 
 pub fn isSafeAgentWritePath(path: []const u8) bool {
     if (path.len == 0 or path.len >= common.MAX_PATH_LEN) return false;
-    if (std.mem.indexOf(u8, path, "..") != null) return false;
+    for ([_][]const u8{ "..", "//", "/./" }) |bad| {
+        if (std.mem.indexOf(u8, path, bad) != null) return false;
+    }
+    for ([_][]const u8{
+        sysconfig.AGENT_SIM_PATH,
+        sysconfig.AGENT_HARNESS_PATH,
+        sysconfig.AGENT_EVOLVE_TRACE_PATH,
+        sysconfig.AGENT_MODELS_CACHE_PATH,
+        sysconfig.CONTRACT_STATE_PATH,
+        sysconfig.AGENT_CHAT_HISTORY_PATH,
+        sysconfig.AGENT_CHAT_SUMMARY_PATH,
+    }) |protected| {
+        if (std.mem.eql(u8, path, protected)) return false;
+    }
     const w_pfx = sysconfig.AGENT_WORK_DIR ++ "/";
     if (std.mem.startsWith(u8, path, w_pfx) and path.len > w_pfx.len) {
         return true;
@@ -383,6 +396,11 @@ test "agent/autonomy/actions: validates paths, child names, and budgets" {
     const t = std.testing;
     try t.expect(isSafeAgentWritePath("/var/lib/diosix/agent/out.txt"));
     try t.expect(isSafeAgentWritePath("/tmp/health.ok"));
+    try t.expect(!isSafeAgentWritePath("/var/lib/diosix/agent/sim.json"));
+    try t.expect(!isSafeAgentWritePath(
+        "/var/lib/diosix/agent/harness_overlay.json",
+    ));
+    try t.expect(!isSafeAgentWritePath("/var/lib/diosix/agent//sim.json"));
     try t.expect(!isSafeAgentWritePath("/etc/passwd"));
     try t.expect(!isSafeAgentWritePath("/tmp/../etc/shadow"));
     try t.expect(!isSafeAgentWritePath("/var/lib/diosix/agent-evil/x"));

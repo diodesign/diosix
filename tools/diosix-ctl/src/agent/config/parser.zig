@@ -40,6 +40,7 @@ const AgentKey = enum {
     tokens_per_min,
     requests_per_min,
     allowed_exec_bins,
+    sim_auto_evolve,
 };
 
 const TierKey = enum {
@@ -154,6 +155,7 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             &cfg.allowed_exec_bins_len,
             val,
         ),
+        .sim_auto_evolve => cfg.sim_auto_evolve = std.mem.eql(u8, val, "true"),
     }
 }
 
@@ -321,8 +323,11 @@ test "agent/config/parser: TOML sections and secret file fields" {
     _ = creds;
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    const cfg = parseAgentToml("[agent]\nrequests_per_min = 42\n");
+    const cfg = parseAgentToml(
+        "[agent]\nrequests_per_min = 42\nsim_auto_evolve = true\n",
+    );
     try t.expectEqual(@as(u32, 42), cfg.requests_per_min);
+    try t.expect(cfg.sim_auto_evolve);
 
     var cfg2 = cfg_mod.AgentConfig.initDefaults();
     defer cfg2.deinit();

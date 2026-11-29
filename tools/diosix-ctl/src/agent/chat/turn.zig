@@ -14,6 +14,7 @@ const cfg_mod = @import("../config.zig");
 const gateway = @import("../gateway.zig");
 const ledger = @import("../ledger.zig");
 const llm = @import("../llm.zig");
+const sim = @import("../sim.zig");
 const capture = @import("../autonomy/capture.zig");
 const compact = @import("compact.zig");
 const context = @import("context.zig");
@@ -247,6 +248,9 @@ pub fn answerChatTurn(
     var total_usage: ledger.UsageSummary = .{};
     var printed_stream = false;
 
+    const adapt_xml = sim.loadActiveAdaptationsAlloc(allocator);
+    defer if (adapt_xml.len > 0) allocator.free(adapt_xml);
+
     var turn: usize = 0;
     while (turn < MAX_CHAT_TURNS) : (turn += 1) {
         const ctx_sys = context.buildChatContextForTurnAlloc(
@@ -254,7 +258,7 @@ pub fn answerChatTurn(
             client,
             question,
             scratchpad.items,
-            "",
+            adapt_xml,
             obs.entries.items.len > 0,
         ) catch (allocator.dupe(u8, "") catch return);
         defer allocator.free(ctx_sys);

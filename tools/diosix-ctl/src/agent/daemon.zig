@@ -202,6 +202,8 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     chownAndChmodPath(sysconfig.NODE_PUBKEY_PATH, 0, 0, 0o644);
     var tmp_cl = api.DiosixClient.init();
     defer tmp_cl.deinit();
+    loop.consumeSelfWipeDirective(std.heap.page_allocator, &tmp_cl);
+    chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID, null);
     if (net_http.isHasParent(&tmp_cl)) {
         pkg_mission.syncFromParentMission(std.heap.page_allocator, &tmp_cl);
     }

@@ -15,6 +15,7 @@ const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const admin = @import("../admin.zig");
 const cfg_mod = @import("../config.zig");
+const sim = @import("../sim.zig");
 const skills = @import("../skills.zig");
 const compact = @import("compact.zig");
 pub const render = @import("render.zig");
@@ -45,6 +46,7 @@ const SlashCmd = enum {
     @"/skill",
     @"/contract",
     @"/board",
+    @"/sim",
     @"/thinking",
     @"/compact",
     @"/clear",
@@ -125,6 +127,7 @@ pub fn tryHandleSlashCommand(
             \\  /skill <name> [ref]  Inspect a skill body or reference file
             \\  /contract            Audit active Charter & [contract.*]
             \\  /board [topic]       Inspect recent :8485 board events
+            \\  /sim [show|evolve]   Inspect or evolve Self-Improvement Memory
             \\  /thinking [tier]     View or set minimal|low|medium|high
             \\  /set-key [key]       Set OpenRouter/BYOM key interactively
             \\  /clear-key           Remove stored root key & model cache
@@ -229,6 +232,7 @@ pub fn tryHandleSlashCommand(
             handleBoardSlash(allocator, "contract");
         },
         .@"/board" => handleBoardSlash(allocator, arg),
+        .@"/sim" => sim.handleTuiSimSlash(allocator, client, arg),
         .@"/thinking" => {
             if (arg.len == 0) {
                 const cur = if (session_thinking.*) |t|
@@ -317,4 +321,8 @@ test "agent/chat/tui: exit matching and slash command routing" {
         tryHandleSlashCommand(t.allocator, &client, "/thinking high", &tier),
     );
     try t.expectEqual(cfg_mod.ThinkingLevel.high, tier.?);
+    try t.expectEqual(
+        SlashCmd.@"/sim",
+        std.meta.stringToEnum(SlashCmd, "/sim").?,
+    );
 }

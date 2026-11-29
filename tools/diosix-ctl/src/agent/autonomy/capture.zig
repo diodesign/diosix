@@ -12,7 +12,7 @@ const skills = @import("../skills.zig");
 pub const MAX_CAPTURE_BYTES: usize = 16384;
 pub const MAX_OFFLOAD_INLINE_BYTES: usize = 2048;
 pub const MAX_READ_FILE_BYTES: usize = 8192;
-const MAX_MASKED_HEAD_BYTES: usize = 96;
+const MAX_MASKED_HEAD_BYTES: usize = 256;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const ActionResult = struct {
@@ -324,6 +324,8 @@ pub const ObsLog = struct {
     entries: std.ArrayListUnmanaged(ObsEntry) = .empty,
     next_seq: usize = 1,
     offload_enabled: bool = true,
+    obs_inline_bytes: usize = MAX_OFFLOAD_INLINE_BYTES,
+    masked_head_bytes: usize = 96,
 
     pub fn deinit(self: *ObsLog) void {
         for (self.entries.items) |e| freeObsEntry(self.allocator, e);
@@ -331,15 +333,12 @@ pub const ObsLog = struct {
     }
 
     fn offloadPayload(self: *ObsLog, out: []const u8, err: []const u8) []u8 {
-        if (!self.offload_enabled or out.len + err.len <= 2048) {
-            return @constCast(&.{});
-        }
+        if (!self.offload_enabled or
+            out.len + err.len <= self.obs_inline_bytes) return @constCast(&.{});
         var pbuf: [256]u8 = undefined;
-        const path = std.fmt.bufPrint(
-            &pbuf,
-            "{s}/obs-{d}-{d}.log",
-            .{ self.obs_dir, linux.getpid(), self.next_seq },
-        ) catch return @constCast(&.{});
+        const path = std.fmt.bufPrint(&pbuf, "{s}/obs-{d}-{d}.log", .{
+            self.obs_dir, linux.getpid(), self.next_seq,
+        }) catch return @constCast(&.{});
         self.next_seq += 1;
         const body = std.fmt.allocPrint(
             self.allocator,
@@ -363,7 +362,10 @@ pub const ObsLog = struct {
         else
             self.offloadPayload(res.stdout, res.stderr);
         errdefer freeOpt(self.allocator, off);
-        const cap_e: usize = if (off.len > 0) 1024 else 2048;
+        const cap_e: usize = if (off.len > 0)
+            self.obs_inline_bytes / 2
+        else
+            self.obs_inline_bytes;
         const t_s = try self.allocator.dupe(u8, tool);
         errdefer self.allocator.free(t_s);
         const tgt_s = try self.allocator.dupe(u8, target);
@@ -407,12 +409,10 @@ pub const ObsLog = struct {
                 e.turn, e.tool, e.target, st, e.exit_code,
             });
             if (e.turn < max_t) {
-                const raw = if (!e.ok and e.stderr.len > 0)
-                    e.stderr
-                else
-                    e.stdout;
+                const use_err = !e.ok and e.stderr.len > 0;
+                const raw = if (use_err) e.stderr else e.stdout;
                 var hbuf: [MAX_MASKED_HEAD_BYTES]u8 = undefined;
-                const head = sanitizeHead(raw, &hbuf);
+                const head = sanitizeHead(raw, &hbuf, self.masked_head_bytes);
                 try out.print(self.allocator, " [masked out={d}B err={d}B", .{
                     e.stdout.len, e.stderr.len,
                 });
@@ -443,9 +443,13 @@ pub const ObsLog = struct {
     }
 };
 
-fn sanitizeHead(src: []const u8, buf: *[MAX_MASKED_HEAD_BYTES]u8) []const u8 {
+fn sanitizeHead(
+    src: []const u8,
+    buf: *[MAX_MASKED_HEAD_BYTES]u8,
+    cap: usize,
+) []const u8 {
     const trimmed = common.trimWhitespace(src);
-    const n = @min(trimmed.len, buf.len);
+    const n = @min(trimmed.len, @min(cap, buf.len));
     for (trimmed[0..n], 0..) |c, i| {
         buf[i] = switch (c) {
             '\n', '\r', '\t' => ' ',

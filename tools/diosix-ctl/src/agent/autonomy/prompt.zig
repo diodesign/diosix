@@ -15,6 +15,7 @@ const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const sim = @import("../sim.zig");
 const skills = @import("../skills.zig");
 const telemetry = @import("telemetry.zig");
 const capture = @import("capture.zig");
@@ -112,6 +113,10 @@ pub fn buildSystemPromptWithObsAlloc(
             try out.appendSlice(allocator, c_line);
         }
     }
+
+    const adapt_xml = sim.loadActiveAdaptationsAlloc(allocator);
+    defer if (adapt_xml.len > 0) allocator.free(adapt_xml);
+    if (adapt_xml.len > 0) try out.appendSlice(allocator, adapt_xml);
 
     if (skills.listSkills(allocator, null)) |sk_list| {
         defer skills.freeSkills(allocator, sk_list);

@@ -110,6 +110,10 @@ pub const AGENT_CHAT_SUMMARY_PATH =
 pub const AGENT_OBS_DIR = "/var/lib/diosix/agent/obs";
 pub const AGENT_MODELS_CACHE_PATH =
     "/var/lib/diosix/agent/resolved_models.toml";
+pub const AGENT_SIM_PATH = "/var/lib/diosix/agent/sim.json";
+pub const AGENT_HARNESS_PATH = "/var/lib/diosix/agent/harness_overlay.json";
+pub const AGENT_EVOLVE_TRACE_PATH =
+    "/var/lib/diosix/agent/evolve_traces.jsonl";
 pub const INSTALL_RECEIPT_PATH = "/var/lib/diosix/install.receipt";
 pub const AUTHORIZED_PASSKEYS_PATH =
     "/var/lib/diosix/keys/authorized_passkeys";

@@ -919,6 +919,7 @@ launch the daemon with in-guest user hygiene via `/usr/sbin/diosix-agent-start`.
 ```bash
 dsx agent <status|ask|chat|skills|skill|set-key|clear-key|models> [options]
 dsx agent <quota|grant|hold|release|proxy|step|start|stop|restart|run> [opts]
+dsx agent <sim|evolve> [status|show|evolve|reset] [options]
 ```
 
 Subcommands:
@@ -943,8 +944,9 @@ Subcommands:
   or require `--yes` with `--once`). Supports Up/Down prompt history, Tab
   completion, slash commands (`/help`, `/status`, `/models`, `/skills`,
   `/skill <name> [ref]`, `/contract`, `/board [topic]`, `/thinking [tier]`,
-  `/set-key [key]`, `/clear-key`, `/compact`, `/clear`), a BYOM model/reason
-  usage footer, and exiting via `quit`, `exit`, `:q`, or `Ctrl-D`. In offline
+  `/sim [status|show|evolve|reset]`, `/set-key [key]`, `/clear-key`,
+  `/compact`, `/clear`), a BYOM model/reason usage footer, and exiting via
+  `quit`, `exit`, `:q`, or `Ctrl-D`. In offline
   `policy` mode, `chat` prints a concise supervisor status card without
   exposing raw prompt markup.
 * `skills [--json]`: Lists all seven built-in `diosix-*` platform skills under
@@ -996,9 +998,10 @@ Subcommands:
   containment and records a monotonic `fence_seq` quarantine hold enforced at
   gateway admission and settlement (`HTTP 423`).
 * `release <vm|cid> [--ack-seq N] [--wipe-agent-state] [--json]`: Releases a
-  quarantine hold after matching `--ack-seq`, optionally deleting local state on
-  `self` or stamping `# diosix-agent-wipe-ts:` into a child manifest so it
-  clears its checkpoint state files before restoring `.normal` mode.
+  quarantine hold after matching `--ack-seq`, optionally deleting local
+  checkpoint, Self-Improvement Memory (SIM), harness overlay, and trace state
+  on `self` or stamping `# diosix-agent-wipe-ts:` into a child manifest so it
+  clears its state files before restoring `.normal` mode.
 * `proxy [--port P] [--daemon]`: Starts the HTTP thinking gateway (`POST
   /v1/infer` with optional `"stream": true` SSE, `GET /v1/quota`, and legacy
   `POST /v1/chat/completions`) on `127.0.0.1` and `diosix0`, binding direct
@@ -1014,12 +1017,28 @@ Subcommands:
   semantic LLM goal/contract review), executes up to 6 Observe-Act-Verify turns
   scoped by parent vs. child `target_cid` matching with structured
   `messages[]` tool history, progressive `agentskills.io` disclosure
-  (`read_skill`, `read_skill_ref`), bounded output capture + observation masking
-  (`ObsLog`), confined `read_file` checks, grounded `topic=task` actions
-  (`spawn_vm`, `hold_vm`, `ssh_child`, `grant_quota`, `report_board`,
+  (`read_skill`, `read_skill_ref`), `<harness_adaptations>` prompt injection,
+  `ExecutionGatingInterlock` verification gates (skipped on offline `policy`
+  fallback), bounded output capture + observation masking (`ObsLog` sized by
+  harness overlay budgets), confined `read_file` checks, grounded `topic=task`
+  actions (`spawn_vm`, `hold_vm`, `ssh_child`, `grant_quota`, `report_board`,
   `delegate_task`), heals unread child `topic=alert` events (blocking
   cross-sibling spoof alerts and constraining repairs via `AlertActionCeiling`
-  into `repair_receipt`), and seals amendments on top-level VMs.
+  into `repair_receipt`), logs trusted execution traces (`evolve_traces.jsonl`,
+  excluding quarantined alert heals) with SIM outcome backfilling, seals
+  amendments on top-level VMs, and optionally runs `sim_auto_evolve` when tasks
+  complete.
+* `sim [status|show|evolve|reset] [options]` (and top-level alias `evolve`):
+  Manages Continual Recursive Self-Improvement (CRSI) using SIM (`sim.json`),
+  the trusted computing base (TCB) harness overlay (`harness_overlay.json`),
+  and execution traces (`evolve_traces.jsonl`). `status` reports current gates,
+  observation budgets, active model/domain, and `carried_from` environment
+  transfers; `show [--problem P]` prints tracked problem histories, aliases,
+  and active adaptations; `evolve [--problem P] [--candidates K]
+  [--thinking T] [--dry-run]` proposes up to `K` (1-4, default 2) overlay edits,
+  verifies TCB safety invariants and trusted trace replay before committing;
+  `reset [--keep-memory]` clears overlay and traces (plus `sim.json` unless
+  `--keep-memory` is given). All subcommands accept `--json` (`-j`).
 * `start [--mode sudoer|non-sudoer|root] [--interval S] [--json]` (alias:
   `restart`): Prepares `/var/lib/diosix/agent` ownership (`1000:1000`, keeping
   `resolved_models.toml` `0644 root:root`), applies `doas` policy in `sudoer`

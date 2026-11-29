@@ -138,6 +138,7 @@ pub const AgentConfig = struct {
     steward_models_len: usize = 0,
     has_openrouter_key: bool = false,
     has_opencode_key: bool = false,
+    sim_auto_evolve: bool = false,
 
     pub fn initDefaults() AgentConfig {
         return .{};

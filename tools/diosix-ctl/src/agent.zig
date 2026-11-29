@@ -18,6 +18,7 @@ pub const autonomy = @import("agent/autonomy.zig");
 pub const chat = @import("agent/chat.zig");
 pub const daemon_mod = @import("agent/daemon.zig");
 pub const fence = @import("agent/fence.zig");
+pub const sim = @import("agent/sim.zig");
 pub const skills = @import("agent/skills.zig");
 
 const AgentSubcmd = enum {
@@ -34,6 +35,8 @@ const AgentSubcmd = enum {
     grant,
     hold,
     release,
+    sim,
+    evolve,
     proxy,
     step,
     start,
@@ -75,6 +78,8 @@ fn printAgentUsage() void {
         \\  {s} agent grant <vm|cid> [opts]       Grant token/USD child budget
         \\  {s} agent hold <vm|cid> [--mode M]    Apply containment hold
         \\  {s} agent release <vm|cid> [opts]     Clear hold with --ack-seq
+        \\  {s} agent sim [status|show|evolve]    Inspect or evolve SIM memory
+        \\  {s} agent evolve [opts] [--json]      Alias for `agent sim evolve`
         \\  {s} agent proxy [--port 8081] [-d]    Serve :8081 thinking gateway
         \\  {s} agent step [--mode M] [--json]    Run one autonomous step
         \\  {s} agent start [--mode M] [-i S]     Start background agent daemon
@@ -83,8 +88,8 @@ fn printAgentUsage() void {
         \\  {s} agent run [--interval S] [-d]     Run agent loop (UID 1000)
         \\
     , .{
-        exe, exe, exe, exe, exe, exe, exe, exe, exe,
-        exe, exe, exe, exe, exe, exe, exe, exe, exe,
+        exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
+        exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
     });
 }
 
@@ -203,6 +208,8 @@ pub fn cmdAgent(
         .grant => admin.cmdGrant(allocator, client, args, json_f),
         .hold => fence.cmdHold(allocator, client, args, json_f),
         .release => fence.cmdRelease(allocator, client, args, json_f),
+        .sim => sim.cmdSim(allocator, client, args, json_f),
+        .evolve => sim.cmdEvolve(allocator, client, args, json_f),
         .proxy => proxy.runProxyServer(port, daemon) catch |e| {
             common.printApiError("Start agent LLM proxy", e);
             admin.failExit();
@@ -320,10 +327,19 @@ test "agent: subcommand enum and submodule declarations compile" {
     _ = autonomy;
     _ = chat;
     _ = fence;
+    _ = sim;
     _ = skills;
     try std.testing.expectEqual(
         AgentSubcmd.grant,
         std.meta.stringToEnum(AgentSubcmd, "grant").?,
+    );
+    try std.testing.expectEqual(
+        AgentSubcmd.sim,
+        std.meta.stringToEnum(AgentSubcmd, "sim").?,
+    );
+    try std.testing.expectEqual(
+        AgentSubcmd.evolve,
+        std.meta.stringToEnum(AgentSubcmd, "evolve").?,
     );
 
     const hold_args = [_][*:0]const u8{

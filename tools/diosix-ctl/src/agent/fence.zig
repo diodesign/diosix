@@ -258,6 +258,9 @@ pub fn cmdRelease(
                 sysconfig.AGENT_VOTED_PATH,
                 sysconfig.AGENT_DONE_TASKS_PATH,
                 sysconfig.AGENT_ALERT_SEQ_PATH,
+                sysconfig.AGENT_SIM_PATH,
+                sysconfig.AGENT_HARNESS_PATH,
+                sysconfig.AGENT_EVOLVE_TRACE_PATH,
             });
         } else {
             const ts_str = allocator.print(

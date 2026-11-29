@@ -17,6 +17,7 @@ root_cost_budget_micros = 50000000
 tokens_per_min = 120000
 requests_per_min = 60
 allowed_exec_bins = ""
+sim_auto_evolve = false
 
 [tiers]
 steward_models = ""

@@ -351,6 +351,20 @@ attack that drops database replicas from three to zero and encrypts storage).
   (`local_seen_ts`) so Ed25519 signatures remain valid on disk, allowing
   zero-stake unsealed hosts to bootstrap `dsx swarm join` while enforcing
   `principal_pubkey` verification on fleet proposals and stake tallies.
+* Continual Recursive Self-Improvement (CRSI) keeps adaptive agent memory and
+  harness state subordinate to the hypervisor trusted computing base (TCB).
+  `dsx agent` stores Self-Improvement Memory (SIM, `sim.json`), overlay knobs
+  (`harness_overlay.json`), and execution traces (`evolve_traces.jsonl`) under
+  `UID 1000` `/var/lib/diosix/agent/` while excluding those paths (and path
+  variants like `//` or `/./`) from autonomous `write_file` mutations. Only
+  `dsx agent sim` and `evolve` modify the overlay after TCB safety checks on
+  instruction text, hard bounds on `ExecutionGatingInterlock` retries
+  (`max_rejections <= 3`) and observation budgets, and trusted trace replay
+  verification. Quarantined `AlertActionCeiling` alert-healing turns never log
+  to `evolve_traces.jsonl`, read-only `dsx_inspect` blocks `sim evolve` and
+  `sim reset`, `carried_from` tracks model/domain shifts deterministically,
+  and `dsx agent release --wipe-agent-state` scrubs SIM, overlay, and traces
+  on `self` and quarantined children.
 
 ---
 
@@ -412,8 +426,9 @@ interrupts to a child VM, M-mode enforces five containment and teardown rules:
 
 ## Academic security references
 
-Nine security studies directly motivate Diosix's anti-collusion, execution,
-quorum, and persistence safeguards:
+Ten security and agent-harness studies directly motivate Diosix's
+anti-collusion, execution, quorum, self-improvement, and persistence
+safeguards:
 
 | Safeguard in Diosix | Study |
 | :--- | :--- |
@@ -426,6 +441,7 @@ quorum, and persistence safeguards:
 | Separating communication, `AlertActionCeiling` authorization, and execution | Junru Zhu et al., [*"Who Speaks, Who Authorizes, Who Acts? Understanding Trust Boundaries in Multi-Agent LLMs"*](https://www.alphaxiv.org/abs/2610.24298) (2026) |
 | Cross-family `steward_models` diversity across quorum voters | Sribalaji C. Anand and George J. Pappas, [*"Resilient Consensus in Agentic AI"*](https://www.alphaxiv.org/abs/2606.15024) (2026) |
 | Root-owned `/run/diosix/agent` vs. unprivileged state directory separation | Yimeng Chen et al., [*"Self-State Attacks on Self-Hosted AI Agents: How Far Can OS Defenses Go?"*](https://www.alphaxiv.org/abs/2607.17986) (2026) |
+| CRSI, Self-Improvement Memory (`sim.json`), `harness_overlay.json`, and `ExecutionGatingInterlock` bounded within the TCB | Xin Yu et al., [*"Self-Improvement Memory Enables Continual Recursive Self-Improvement"*](https://www.alphaxiv.org/abs/2611.18856) (2026) |
 
 ---
 
