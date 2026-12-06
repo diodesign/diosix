@@ -472,21 +472,25 @@ test "mission: post-SEAL_MISSION DELEGATE_STAKE allowed and guarded" {
         defer ch.releaseRef();
         try t.expect(ch.has_voting_stake);
     }
-
-    // 4. Retroactive DELEGATE_STAKE upgrade on existing plain child denied.
+    // 4. Retroactive DELEGATE_STAKE upgrade on plain child denied.
     try invokeTestRun(&r_vc, &ctx, plain_cid, stake_f);
     try t.expectEqual(denied, ctx[a0_i]);
-
-    // 5. Steward child present: Root DELEGATE_STAKE spawn denied.
+    // 5. Steward present: plain stake denied pre-seal, 2nd STEWARD allowed.
     const stw = try spawnTestMissionGuest(alloc, false, root, 32);
     defer stw.deinit();
     stw.is_steward = true;
     try invokeTestRun(&r_vc, &ctx, 0, stake_f);
     try t.expectEqual(denied, ctx[a0_i]);
-
+    charter.resetCharterForTest();
+    try invokeTestRun(&r_vc, &ctx, 0, stake_f);
+    try t.expectEqual(denied, ctx[a0_i]);
+    try invokeTestRun(&r_vc, &ctx, 0, interface.RunFlags.STEWARD | stake_f);
+    try t.expectEqual(@as(usize, 0), ctx[a0_i]);
+    const stw2 = root.acquireGuestByCid(ctx[a1_i]).?;
+    stw2.is_steward = false;
+    stw2.releaseRef();
     // 6. Steward-sealed Charter: Root DELEGATE_STAKE spawn denied.
     stw.is_steward = false;
-    charter.resetCharterForTest();
     try sealTestCharter(&r_vc, &ctx);
     try t.expectEqual(@as(usize, 0), ctx[a0_i]);
     try t.expect(charter.isStewardCharterSealed());

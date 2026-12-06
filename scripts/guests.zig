@@ -229,6 +229,66 @@ pub fn registerSdkStep(
     return sdk_step;
 }
 
+pub fn registerSwarmApplianceSteps(
+    b: *std.Build,
+    optimize: std.builtin.OptimizeMode,
+    iface: *std.Build.Module,
+    libdiosix_mod: *std.Build.Module,
+) *std.Build.Step {
+    const ctl_mod = b.createModule(.{
+        .root_source_file = b.path(layout.modules.ctl_root),
+        .optimize = optimize,
+        .target = b.graph.host,
+    });
+    ctl_mod.addImport("interface", iface);
+    ctl_mod.addImport("libdiosix", libdiosix_mod);
+    const host_ctl = b.addExecutable(.{
+        .name = layout.swarm_appliance.host_ctl_name,
+        .root_module = ctl_mod,
+    });
+    const inst_ctl = b.addInstallArtifact(host_ctl, .{});
+    const host_ctl_step = b.step(
+        "host-ctl",
+        "Build host-native diosix-ctl for bundle signing and validation",
+    );
+    host_ctl_step.dependOn(&inst_ctl.step);
+
+    const swarm_opt = b.option(
+        []const u8,
+        "swarm",
+        "Declarative swarm directory (e.g. swarms/ha-service-mesh)",
+    );
+    const swarm_out_opt = b.option(
+        []const u8,
+        "swarm-out",
+        "Output hybrid GPT image path for swarm-image",
+    );
+    const swarm_step = b.step(
+        "swarm-image",
+        "Compile a declarative swarm directory into a bootable GPT image",
+    );
+    if (swarm_opt) |sdir| {
+        const cmd = b.addSystemCommand(&.{
+            layout.swarm_appliance.compiler_runner,
+            layout.swarm_appliance.compiler_flag,
+            layout.swarm_appliance.compiler_script,
+            sdir,
+            "--ctl",
+            layout.swarm_appliance.host_ctl_bin,
+        });
+        if (swarm_out_opt) |out_p| cmd.addArgs(&.{ "--out", out_p });
+        cmd.step.dependOn(host_ctl_step);
+        cmd.stdio = .inherit;
+        swarm_step.dependOn(&cmd.step);
+    } else {
+        const usage = b.addFail(
+            "Error: Pass -Dswarm=swarms/<name> when running swarm-image.",
+        );
+        swarm_step.dependOn(&usage.step);
+    }
+    return host_ctl_step;
+}
+
 test {
     std.testing.refAllDecls(@This());
 }

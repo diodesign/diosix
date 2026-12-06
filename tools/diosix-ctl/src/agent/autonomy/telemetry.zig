@@ -13,10 +13,11 @@ const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const appliance_quota = @import("../../swarm/appliance/quota.zig");
 
 const MAX_DONE_BYTES: usize = 64 * 1024;
 const MAX_BOARD_LIST_BYTES: usize = 512 * 1024;
-const MAX_OBS_BYTES: usize = 2048;
+const MAX_OBS_BYTES: usize = 3072;
 
 pub const BoardEntryJson = struct {
     seq: u64 = 0,
@@ -167,7 +168,22 @@ pub fn collectNodeObservationAlloc(
     var host_buf: [64]u8 = undefined;
     const self_name = readSelfHostname(&host_buf);
     const role_s: []const u8 = if (has_p) "child" else "root";
-    const tail = try allocator.print(
+    const tail = if (!has_p) blk: {
+        const snap = appliance_quota.discoverHostResources(client);
+        break :blk try allocator.print(
+            "]; role={s},self={s},rem_tok={d},rem_uusd={d}," ++
+                "host_pcpus={d},host_free_mb={d},child_avail_mb={d}",
+            .{
+                role_s,
+                self_name,
+                q.remaining_tokens,
+                q.remaining_cost_micros,
+                snap.host_pcpus,
+                snap.host_free_ram_mb,
+                snap.effective_child_pool_mb,
+            },
+        );
+    } else try allocator.print(
         "]; role={s},self={s},rem_tok={d},rem_uusd={d}",
         .{ role_s, self_name, q.remaining_tokens, q.remaining_cost_micros },
     );

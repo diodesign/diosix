@@ -394,6 +394,12 @@ pub fn build(b: *std.Build) !void {
         interface_module,
     );
     b.getInstallStep().dependOn(sdk_step);
+    _ = build_guests.registerSwarmApplianceSteps(
+        b,
+        optimize,
+        interface_module,
+        libdiosix_module,
+    );
 
     try build_qemu.registerQemuSteps(b, .{
         .vmdiosix = vmdiosix,

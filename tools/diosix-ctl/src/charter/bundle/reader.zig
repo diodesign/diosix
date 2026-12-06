@@ -9,6 +9,9 @@ const skills = @import("../../agent/skills.zig");
 const charter_mod = @import("../../charter.zig");
 const common = @import("../../common.zig");
 const contract = @import("../contract.zig");
+pub const unlink = @import("unlink.zig");
+
+pub const unlinkTree = unlink.unlinkTree;
 
 pub const MAX_BUNDLE_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_BUNDLE_FILE_BYTES: usize = 256 * 1024;
@@ -232,6 +235,137 @@ fn collectSkillsTree(
     }
 }
 
+const TopEntryKind = enum {
+    @".",
+    @"..",
+    @"charter.toml",
+    @"INSTRUCTIONS.md",
+    @"RULES.md",
+    @"swarm.toml",
+    skills,
+    prompts,
+    startup,
+};
+
+const RoleTreeSpec = struct {
+    dir_name: []const u8,
+    root_file: []const u8,
+    suffix: []const u8,
+};
+
+const PROMPTS_TREE = RoleTreeSpec{
+    .dir_name = "prompts",
+    .root_file = "root.md",
+    .suffix = ".md",
+};
+
+const STARTUP_TREE = RoleTreeSpec{
+    .dir_name = "startup",
+    .root_file = "root.sh",
+    .suffix = ".sh",
+};
+
+fn isValidRoleFilename(fname: []const u8, suffix: []const u8) bool {
+    if (fname.len <= suffix.len or fname[0] == '.') return false;
+    if (!std.mem.endsWith(u8, fname, suffix)) return false;
+    const stem = fname[0 .. fname.len - suffix.len];
+    return common.isValidVmIdentifier(stem);
+}
+
+fn collectRoleSubdir(
+    allocator: std.mem.Allocator,
+    parent_fd: i32,
+    top_dir: []const u8,
+    sub_name: []const u8,
+    suffix: []const u8,
+    bundle: *LoadedBundle,
+) !void {
+    const sub_fd = try skills.openDirNoFollow(parent_fd, sub_name);
+    defer _ = linux.close(sub_fd);
+
+    var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
+    while (true) {
+        const rc: isize = @bitCast(linux.getdents64(sub_fd, &dbuf, dbuf.len));
+        if (rc <= 0) break;
+        const total: usize = @intCast(rc);
+        var off: usize = 0;
+        while (off < total) {
+            const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
+                dbuf[off..].ptr,
+            ));
+            if (de.d_reclen == 0 or off + de.d_reclen > total) break;
+            const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
+            off += de.d_reclen;
+            if (std.mem.eql(u8, dname, ".") or std.mem.eql(u8, dname, "..")) {
+                continue;
+            }
+            if (!isValidRoleFilename(dname, suffix)) {
+                return error.UnexpectedBundleEntry;
+            }
+            const rel = try allocator.print(
+                "{s}/{s}/{s}",
+                .{ top_dir, sub_name, dname },
+            );
+            defer allocator.free(rel);
+            try readRegularEntry(allocator, sub_fd, dname, rel, bundle);
+        }
+    }
+}
+
+fn collectRoleTree(
+    allocator: std.mem.Allocator,
+    root_fd: i32,
+    spec: RoleTreeSpec,
+    bundle: *LoadedBundle,
+) !void {
+    const tree_fd = try skills.openDirNoFollow(root_fd, spec.dir_name);
+    defer _ = linux.close(tree_fd);
+
+    var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
+    while (true) {
+        const rc: isize = @bitCast(linux.getdents64(
+            tree_fd,
+            &dbuf,
+            dbuf.len,
+        ));
+        if (rc <= 0) break;
+        const total: usize = @intCast(rc);
+        var off: usize = 0;
+        while (off < total) {
+            const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
+                dbuf[off..].ptr,
+            ));
+            if (de.d_reclen == 0 or off + de.d_reclen > total) break;
+            const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
+            off += de.d_reclen;
+            if (std.mem.eql(u8, dname, ".") or std.mem.eql(u8, dname, "..")) {
+                continue;
+            }
+            if (std.mem.eql(u8, dname, spec.root_file)) {
+                const rel = try allocator.print(
+                    "{s}/{s}",
+                    .{ spec.dir_name, dname },
+                );
+                defer allocator.free(rel);
+                try readRegularEntry(allocator, tree_fd, dname, rel, bundle);
+            } else if (std.mem.eql(u8, dname, "stewards") or
+                std.mem.eql(u8, dname, "units"))
+            {
+                try collectRoleSubdir(
+                    allocator,
+                    tree_fd,
+                    spec.dir_name,
+                    dname,
+                    spec.suffix,
+                    bundle,
+                );
+            } else {
+                return error.UnexpectedBundleEntry;
+            }
+        }
+    }
+}
+
 fn bundleFileLessThan(_: void, a: BundleFile, b: BundleFile) bool {
     return std.mem.lessThan(u8, a.rel_path, b.rel_path);
 }
@@ -274,20 +408,32 @@ pub fn readBundleDirectoryOnce(
             if (de.d_reclen == 0 or off + de.d_reclen > total) break;
             const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
             off += de.d_reclen;
-            if (std.mem.eql(u8, dname, ".") or
-                std.mem.eql(u8, dname, "..") or
-                std.mem.eql(u8, dname, "charter.toml"))
-            {
-                continue;
-            }
-            if (std.mem.eql(u8, dname, "INSTRUCTIONS.md") or
-                std.mem.eql(u8, dname, "RULES.md"))
-            {
-                try readRegularEntry(allocator, root_fd, dname, dname, &bundle);
-            } else if (std.mem.eql(u8, dname, "skills")) {
-                try collectSkillsTree(allocator, root_fd, &bundle);
-            } else {
+            const kind = std.meta.stringToEnum(TopEntryKind, dname) orelse
                 return error.UnexpectedBundleEntry;
+            switch (kind) {
+                .@".", .@"..", .@"charter.toml" => continue,
+                .@"INSTRUCTIONS.md", .@"RULES.md", .@"swarm.toml" => {
+                    try readRegularEntry(
+                        allocator,
+                        root_fd,
+                        dname,
+                        dname,
+                        &bundle,
+                    );
+                },
+                .skills => try collectSkillsTree(allocator, root_fd, &bundle),
+                .prompts => try collectRoleTree(
+                    allocator,
+                    root_fd,
+                    PROMPTS_TREE,
+                    &bundle,
+                ),
+                .startup => try collectRoleTree(
+                    allocator,
+                    root_fd,
+                    STARTUP_TREE,
+                    &bundle,
+                ),
             }
         }
     }
@@ -296,64 +442,38 @@ pub fn readBundleDirectoryOnce(
     return bundle;
 }
 
-fn unlinkTreeAt(parent_fd: i32, name_z: [*:0]const u8, depth: usize) void {
-    if (depth > 16) return;
-    const name = std.mem.span(name_z);
-    const fd = skills.openDirNoFollow(parent_fd, name) catch {
-        _ = linux.unlinkat(parent_fd, name_z, 0);
-        return;
-    };
-    defer _ = linux.close(fd);
-
-    var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
-    var pass: usize = 0;
-    while (pass < 64) : (pass += 1) {
-        _ = linux.lseek(fd, 0, linux.SEEK.SET);
-        var saw_entry = false;
-        var deleted_any = false;
-        while (true) {
-            const rc: isize = @bitCast(linux.getdents64(fd, &dbuf, dbuf.len));
-            if (rc <= 0) break;
-            const total: usize = @intCast(rc);
-            var off: usize = 0;
-            while (off < total) {
-                const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
-                    dbuf[off..].ptr,
-                ));
-                if (de.d_reclen == 0 or off + de.d_reclen > total) break;
-                const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
-                off += de.d_reclen;
-                if (std.mem.eql(u8, dname, ".") or
-                    std.mem.eql(u8, dname, ".."))
-                {
-                    continue;
-                }
-                saw_entry = true;
-                var nz_buf: [256]u8 = undefined;
-                const nz = common.toPathZ(dname, &nz_buf) orelse continue;
-                const urc: isize = @bitCast(linux.unlinkat(fd, nz.ptr, 0));
-                if (urc >= 0) {
-                    deleted_any = true;
-                } else {
-                    unlinkTreeAt(fd, nz.ptr, depth + 1);
-                    const rrc: isize = @bitCast(
-                        linux.unlinkat(fd, nz.ptr, linux.AT.REMOVEDIR),
-                    );
-                    if (rrc >= 0) deleted_any = true;
-                }
-            }
-        }
-        if (!saw_entry or !deleted_any) break;
-    }
-    _ = linux.unlinkat(parent_fd, name_z, linux.AT.REMOVEDIR);
-}
-
-pub fn unlinkTree(dir_path: []const u8) void {
-    var rbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    const rz = common.toPathZ(dir_path, &rbuf) orelse return;
-    unlinkTreeAt(linux.AT.FDCWD, rz.ptr, 0);
-}
-
-test "charter/bundle/reader: declarations compile" {
+test "charter/bundle/reader: loads swarm.toml, prompts, startup scripts" {
     std.testing.refAllDecls(@This());
+    _ = unlink;
+    const t = std.testing;
+    try t.expect(isValidRoleFilename("ops-steward.md", ".md"));
+    try t.expect(!isValidRoleFilename(".hidden.sh", ".sh"));
+    try t.expect(!isValidRoleFilename("bad..id.sh", ".sh"));
+
+    const bdir = ".zig-cache/test-reader-appliance";
+    unlinkTree(bdir);
+    defer unlinkTree(bdir);
+    common.ensureDirRecursive(bdir ++ "/prompts/stewards");
+    common.ensureDirRecursive(bdir ++ "/startup/stewards");
+    try common.writeFile(bdir ++ "/charter.toml", "[charter]\nid = \"t\"\n");
+    try common.writeFile(bdir ++ "/swarm.toml", "[swarm]\nname = \"t\"\n");
+    try common.writeFile(bdir ++ "/prompts/root.md", "Root prompt\n");
+    try common.writeFile(
+        bdir ++ "/prompts/stewards/ops-steward.md",
+        "Ops prompt\n",
+    );
+    try common.writeFile(bdir ++ "/startup/root.sh", "#!/bin/sh\necho root\n");
+    try common.writeFile(
+        bdir ++ "/startup/stewards/ops-steward.sh",
+        "#!/bin/sh\necho ops\n",
+    );
+
+    var b = try readBundleDirectoryOnce(t.allocator, bdir);
+    defer b.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 5), b.files.items.len);
+    try t.expect(b.findFile("swarm.toml") != null);
+    try t.expect(b.findFile("prompts/root.md") != null);
+    try t.expect(b.findFile("prompts/stewards/ops-steward.md") != null);
+    try t.expect(b.findFile("startup/root.sh") != null);
+    try t.expect(b.findFile("startup/stewards/ops-steward.sh") != null);
 }

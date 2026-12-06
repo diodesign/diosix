@@ -1,0 +1,352 @@
+// Root VM Charter Unit Reconciler & Appliance Quota Scaling.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const linux = std.os.linux;
+const api = @import("../../api.zig");
+const cfg_mod = @import("../config.zig");
+const autonomy = @import("../autonomy.zig");
+const charter = @import("../../charter.zig");
+const charter_ops = @import("../../charter/ops.zig");
+const common = @import("../../common.zig");
+const registry = @import("../../registry.zig");
+const appliance_bootstrap = @import("../../swarm/appliance/bootstrap.zig");
+const appliance_quota = @import("../../swarm/appliance/quota.zig");
+const appliance_spec = @import("../../swarm/appliance/spec.zig");
+const swarm_proto = @import("../../swarm/protocol.zig");
+const sysconfig = @import("../../sysconfig.zig");
+const vote = @import("vote.zig");
+
+const PAGE_BYTES: u64 = 4096;
+const resolveDsxBin = sysconfig.resolveDsxBin;
+
+pub fn countRunningUnitInstances(
+    client: *api.DiosixClient,
+    unit_id: []const u8,
+) usize {
+    const content = common.readBinaryFile(
+        sysconfig.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    ) catch return 0;
+    defer common.unmapBinaryFile(content);
+
+    var count: usize = 0;
+    var iter = registry.GuestRegistryIter.init(content);
+    while (iter.next()) |entry| {
+        if (!std.mem.eql(u8, entry.status, "running")) continue;
+        if (!std.mem.startsWith(u8, entry.name, unit_id)) continue;
+        if (entry.name.len <= unit_id.len or
+            entry.name[unit_id.len] != '-') continue;
+        if (client.dev_fd != null) {
+            if (client.getInfo(entry.cid)) |_| {
+                count += 1;
+            } else |_| {}
+        } else {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn isCharterVerifiedForReconcile(
+    client: *api.DiosixClient,
+    active: *const charter.ParsedCharter,
+) bool {
+    if (client.dev_fd == null) {
+        const pk = active.decodePrincipalPubkey() orelse return false;
+        return charter.verifyCharterSignature(active, &pk);
+    }
+    const m_info = client.getMission(null) catch
+        std.mem.zeroes(api.MissionArgs);
+    const c_info = client.getCharter() catch std.mem.zeroes(api.CharterArgs);
+    const hv_info = client.getHypervisorInfo() catch
+        std.mem.zeroes(api.HypervisorInfo);
+    const hv_sealed =
+        (hv_info.features & api.HypervisorFeature.CHARTER_SEALED) != 0;
+    if (m_info.is_sealed == 0 and c_info.is_sealed == 0 and !hv_sealed) {
+        return false;
+    }
+    const c_match = c_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha384_bytes, &c_info.charter_hash);
+    const m_match = m_info.is_sealed != 0 and
+        std.mem.eql(u8, &active.sha384_bytes, &m_info.charter_hash);
+    if (m_info.is_sealed != 0 and !m_match) return false;
+    if ((c_info.is_sealed != 0 or hv_sealed) and !c_match and !m_match) {
+        return false;
+    }
+    return true;
+}
+
+fn availableRamMb(client: *api.DiosixClient) u64 {
+    if (client.dev_fd != null) {
+        if (client.getInfo(common.CID_SELF)) |self_info| {
+            const avail = self_info.max_ram_pages -| self_info.used_ram_pages;
+            return (avail * PAGE_BYTES) / (1024 * 1024);
+        } else |_| {}
+    }
+    if (common.readBinaryFile("/proc/meminfo", 8192)) |mi| {
+        defer common.unmapBinaryFile(mi);
+        var lines = std.mem.splitScalar(u8, mi, '\n');
+        while (lines.next()) |raw_l| {
+            if (!std.mem.startsWith(u8, raw_l, "MemAvailable:") and
+                !std.mem.startsWith(u8, raw_l, "MemFree:")) continue;
+            var tok = std.mem.tokenizeAny(u8, raw_l, " \t:");
+            _ = tok.next() orelse continue;
+            const kb_s = tok.next() orelse continue;
+            const kb = std.fmt.parseInt(u64, kb_s, 10) catch continue;
+            return kb / 1024;
+        }
+    } else |_| {}
+    return 512;
+}
+
+fn nameExistsInRegistry(vm_name: []const u8) bool {
+    const content = common.readBinaryFile(
+        sysconfig.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    ) catch return false;
+    defer common.unmapBinaryFile(content);
+    var iter = registry.GuestRegistryIter.init(content);
+    while (iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, vm_name)) return true;
+    }
+    return false;
+}
+
+fn resolveNodePubkeyHex() [api.MISSION_PUBKEY_LEN * 2]u8 {
+    if (common.readBinaryFile(sysconfig.NODE_PUBKEY_PATH, 16 * 1024)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        const trimmed = common.trimWhitespace(raw);
+        if (trimmed.len == api.MISSION_PUBKEY_LEN * 2) {
+            var hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
+            @memcpy(&hex, trimmed);
+            return hex;
+        }
+    } else |_| {}
+    if (linux.geteuid() == 0) {
+        if (swarm_proto.ensureNodeIdentity()) |id| {
+            return id.pubkey_hex;
+        } else |_| {}
+    }
+    return @splat('0');
+}
+
+fn hasUnitPromptDoc(unit_id: []const u8) bool {
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = std.fmt.bufPrintSentinel(
+        &pbuf,
+        "{s}/units/{s}.md",
+        .{ sysconfig.MISSION_PROMPTS_DIR, unit_id },
+        0,
+    ) catch return false;
+    return common.fileExistsPath(pz.ptr);
+}
+
+pub fn reconcileCharterUnitsOnRoot(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    report: *vote.StepReport,
+) void {
+    const active = allocator.create(charter.ParsedCharter) catch return;
+    defer allocator.destroy(active);
+    if (!charter_ops.loadActiveCharterFileInto(active)) return;
+    if (!isCharterVerifiedForReconcile(client, active)) return;
+
+    const contract_audit = charter.contract.evaluatePrincipalContract(
+        allocator,
+        client,
+        active,
+    );
+    _ = charter.contract.reconcileContractOnBoard(
+        allocator,
+        active,
+        &contract_audit,
+        sysconfig.DEFAULT_BOARD_PORT,
+    );
+    if (!contract_audit.fulfilled) return;
+
+    const sw_cfg = allocator.create(appliance_spec.SwarmApplianceConfig) catch
+        return;
+    defer allocator.destroy(sw_cfg);
+    const has_sw = appliance_spec.loadInstalledSwarmConfigInto(sw_cfg);
+    const snap = appliance_quota.discoverHostResources(client);
+    if (has_sw) {
+        appliance_bootstrap.seedApplianceRootMissionIfReady(
+            allocator,
+            client,
+            active,
+            sw_cfg,
+            snap,
+        );
+    }
+
+    var a_cfg = cfg_mod.loadAgentConfig(allocator, false);
+    defer a_cfg.deinit();
+    const q_opt: ?appliance_quota.ComputedApplianceQuotas = if (has_sw)
+        appliance_quota.computeApplianceQuotas(
+            snap,
+            sw_cfg.quotas,
+            sw_cfg.stewards[0..sw_cfg.steward_count],
+            a_cfg.root_token_budget,
+            a_cfg.root_cost_budget_micros,
+        ) catch null
+    else
+        null;
+
+    const delegate_stake = (active.min_stewards == 0) and
+        (!has_sw or sw_cfg.steward_count == 0);
+    const unit_tokens: u64 = if (q_opt) |q| q.per_unit_tokens else 100_000;
+    const unit_cost: u64 = if (q_opt) |q|
+        q.per_unit_cost_micros
+    else
+        1_000_000;
+    const unit_pcpu: u32 = if (q_opt) |q| q.per_unit_pcpu_pct else 0;
+    var avail_mb = if (has_sw and snap.effective_child_pool_mb > 0)
+        snap.effective_child_pool_mb
+    else
+        availableRamMb(client);
+
+    const pubkey_hex = resolveNodePubkeyHex();
+    const now = swarm_proto.nowUnixSec();
+    const dsx_bin = resolveDsxBin();
+
+    for (active.units[0..active.unit_count]) |*u| {
+        const want_host = swarm_proto.computeLocalUnitTarget(
+            allocator,
+            &pubkey_hex,
+            u.target_instances,
+            now,
+        );
+        if (u.skills().len > 0) {
+            autonomy.drift.reconcileSkillUnitDrift(
+                allocator,
+                client,
+                active,
+                u,
+                want_host,
+                report,
+            );
+            continue;
+        }
+        const live = countRunningUnitInstances(client, u.id());
+        if (live >= want_host) continue;
+
+        var needed = want_host - live;
+        var slot: usize = 1;
+        while (needed > 0 and slot <= 32) : (slot += 1) {
+            if (avail_mb < u.ram_mb + 64) break;
+            const vm_name = allocator.print("{s}-{d}", .{
+                u.id(),
+                slot,
+            }) catch break;
+            defer allocator.free(vm_name);
+            if (nameExistsInRegistry(vm_name)) continue;
+
+            const raw_art = if (u.artifact().len > 0)
+                u.artifact()
+            else
+                sysconfig.DEFAULT_GUEST_IMAGE_PATH;
+            const art_z = if (std.mem.indexOfScalar(u8, raw_art, '/') == null)
+                allocator.printSentinel(
+                    "{s}/{s}",
+                    .{ sysconfig.DEFAULT_IMAGES_DIR, raw_art },
+                    0,
+                ) catch break
+            else
+                allocator.printSentinel("{s}", .{raw_art}, 0) catch break;
+            defer allocator.free(art_z);
+            const name_z = allocator.printSentinel("{s}", .{vm_name}, 0) catch
+                break;
+            defer allocator.free(name_z);
+            const vc_z = allocator.printSentinel("{d}", .{u.vcpus}, 0) catch
+                break;
+            defer allocator.free(vc_z);
+            const ram_z = allocator.printSentinel("{d}M", .{u.ram_mb}, 0) catch
+                break;
+            defer allocator.free(ram_z);
+            const pkg_z = allocator.printSentinel(
+                "{s}",
+                .{u.packages()},
+                0,
+            ) catch break;
+            defer allocator.free(pkg_z);
+            const tok_z = allocator.printSentinel(
+                "{d}",
+                .{unit_tokens},
+                0,
+            ) catch break;
+            defer allocator.free(tok_z);
+            const usd_s = appliance_bootstrap.formatBudgetUsdAlloc(
+                allocator,
+                unit_cost,
+            ) catch break;
+            defer allocator.free(usd_s);
+            const usd_z = allocator.printSentinel("{s}", .{usd_s}, 0) catch
+                break;
+            defer allocator.free(usd_z);
+            const pcpu_z: ?[:0]u8 = if (unit_pcpu > 0)
+                allocator.printSentinel("{d}", .{unit_pcpu}, 0) catch null
+            else
+                null;
+            defer if (pcpu_z) |pz| allocator.free(pz);
+            const net_z: [:0]const u8 = if (u.allow_wan_egress)
+                "wan"
+            else
+                "local";
+
+            var argv: [28:null]?[*:0]const u8 = @splat(null);
+            var argc: usize = 0;
+            if (autonomy.prompt_mod.resolveDoasPrefix()) |dp| {
+                argv[argc] = dp;
+                argc += 1;
+            }
+            const base = [_][*:0]const u8{
+                dsx_bin.ptr,    "run",      art_z.ptr,
+                "--name",       name_z.ptr, "--vcpus",
+                vc_z.ptr,       "--ram",    ram_z.ptr,
+                "--packages",   pkg_z.ptr,  "--net",
+                net_z.ptr,      "--tokens", tok_z.ptr,
+                "--budget-usd", usd_z.ptr,  "--max-thinking",
+                "low",
+            };
+            for (base) |a| {
+                argv[argc] = a;
+                argc += 1;
+            }
+            if (delegate_stake) {
+                argv[argc] = "--delegate-stake";
+                argc += 1;
+            }
+            if (pcpu_z) |pz| {
+                argv[argc] = "--pcpu";
+                argv[argc + 1] = pz.ptr;
+                argc += 2;
+            }
+            if (hasUnitPromptDoc(u.id())) {
+                argv[argc] = "--agent-mode";
+                argv[argc + 1] = "sudoer";
+                argc += 2;
+            }
+            if (u.confidential_memory) {
+                argv[argc] = "--confidential";
+                argc += 1;
+            }
+            if (vote.spawnLoggedSubprocess(&argv) == 0) {
+                report.replicas_spawned += 1;
+                avail_mb -|= u.ram_mb;
+                needed -= 1;
+            }
+        }
+    }
+}
+
+test "agent/loop/reconcile: declarations compile cleanly" {
+    std.testing.refAllDecls(@This());
+    var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        countRunningUnitInstances(&client, "nonexistent"),
+    );
+}

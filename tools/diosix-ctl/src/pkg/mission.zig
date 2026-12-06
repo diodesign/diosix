@@ -1,37 +1,56 @@
-// Attenuated Per-Workload Mission & Skill HTTP Distribution Server (:8080).
+// Attenuated Per-Workload Mission, Prompt & Skill HTTP Server (:8080).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const linux = std.os.linux;
 const api = @import("../api.zig");
 const skills = @import("../agent/skills.zig");
 const charter_mod = @import("../charter.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
-const registry = @import("../registry.zig");
-const confined = @import("../storage/seed/confined.zig");
+const appliance_spec = @import("../swarm/appliance/spec.zig");
 const sysconfig = @import("../sysconfig.zig");
+pub const profile = @import("mission/profile.zig");
+pub const sync = @import("mission/sync.zig");
 
-const MAX_MISSION_GET_BYTES: usize = 256 * 1024;
+const MAX_MISSION_GET_BYTES = sync.MAX_MISSION_GET_BYTES;
+pub const RoleKind = profile.RoleKind;
+pub const WorkloadProfile = profile.WorkloadProfile;
+pub const syncFromParentMission = sync.syncFromParentMission;
 
 pub const MissionRoute = union(enum) {
     manifest,
     instructions,
     rules,
+    charter_toml,
+    startup,
     skill_md: []const u8,
     skill_ref: struct { name: []const u8, rel: []const u8 },
+};
+
+const StaticRouteKey = enum {
+    @"manifest.json",
+    @"instructions.md",
+    @"rules.md",
+    @"charter.toml",
+    @"startup.sh",
 };
 
 pub fn parseMissionRoute(url_path: []const u8) ?MissionRoute {
     const pfx = "/v1/mission/";
     if (!std.mem.startsWith(u8, url_path, pfx)) return null;
     const rel = url_path[pfx.len..];
-    if (std.mem.eql(u8, rel, "manifest.json")) return .manifest;
-    if (std.mem.eql(u8, rel, "instructions.md")) return .instructions;
-    if (std.mem.eql(u8, rel, "rules.md")) return .rules;
+    if (std.meta.stringToEnum(StaticRouteKey, rel)) |sk| {
+        return switch (sk) {
+            .@"manifest.json" => .manifest,
+            .@"instructions.md" => .instructions,
+            .@"rules.md" => .rules,
+            .@"charter.toml" => .charter_toml,
+            .@"startup.sh" => .startup,
+        };
+    }
     const sk_pfx = "skills/";
     if (!std.mem.startsWith(u8, rel, sk_pfx)) return null;
     const after_sk = rel[sk_pfx.len..];
@@ -42,57 +61,6 @@ pub fn parseMissionRoute(url_path: []const u8) ?MissionRoute {
     if (std.mem.eql(u8, sub, "SKILL.md")) return .{ .skill_md = sk_name };
     if (!skills.isSafeSubpath(sub)) return null;
     return .{ .skill_ref = .{ .name = sk_name, .rel = sub } };
-}
-
-fn matchUnitForVmName(
-    active: *const charter_mod.ParsedCharter,
-    vm_name: []const u8,
-) ?*const charter_mod.WorkloadUnit {
-    var best: ?*const charter_mod.WorkloadUnit = null;
-    var best_len: usize = 0;
-    for (active.units[0..active.unit_count]) |*u| {
-        const uid = u.id();
-        if (uid.len == 0) continue;
-        const exact = std.mem.eql(u8, vm_name, uid);
-        const prefixed = vm_name.len > uid.len and
-            std.mem.startsWith(u8, vm_name, uid) and
-            vm_name[uid.len] == '-';
-        if ((exact or prefixed) and uid.len > best_len) {
-            best = u;
-            best_len = uid.len;
-        }
-    }
-    return best;
-}
-
-fn resolveAllowedSkillsForCid(
-    allocator: std.mem.Allocator,
-    cid: usize,
-    active: *const charter_mod.ParsedCharter,
-    unit_out_buf: *[64]u8,
-    unit_len: *usize,
-) ?[]u8 {
-    if (cid == 0) {
-        common.setFixedBuf(unit_out_buf, unit_len, "root");
-        return allocator.dupe(u8, "*") catch null;
-    }
-    const reg = common.readBinaryFile(
-        sysconfig.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    ) catch return null;
-    defer common.unmapBinaryFile(reg);
-
-    var iter = registry.GuestRegistryIter.init(reg);
-    while (iter.next()) |entry| {
-        if (entry.cid != cid) continue;
-        if (matchUnitForVmName(active, entry.name)) |u| {
-            common.setFixedBuf(unit_out_buf, unit_len, u.id());
-            return allocator.dupe(u8, u.skills()) catch null;
-        }
-        common.setFixedBuf(unit_out_buf, unit_len, entry.name);
-        return allocator.dupe(u8, "") catch null;
-    }
-    return null;
 }
 
 fn sendMissionText(
@@ -107,17 +75,53 @@ fn sendMissionText(
     net_http.writeHttpResponse(cfd, status, reason, ct, payload) catch {};
 }
 
+fn sendBundleFileOr404(
+    allocator: std.mem.Allocator,
+    cfd: i32,
+    rel: []const u8,
+    ct: []const u8,
+    missing_msg: []const u8,
+    is_head: bool,
+) void {
+    if (!charter_mod.contract.isSafeBundleRelPath(rel)) {
+        return sendMissionText(
+            cfd,
+            404,
+            "Not Found",
+            "text/plain",
+            missing_msg,
+            is_head,
+        );
+    }
+    const full = allocator.print(
+        "{s}/{s}",
+        .{ sysconfig.MISSION_BUNDLE_DIR, rel },
+    ) catch return;
+    defer allocator.free(full);
+    const raw = common.readBinaryFile(full, MAX_MISSION_GET_BYTES) catch {
+        return sendMissionText(
+            cfd,
+            404,
+            "Not Found",
+            "text/plain",
+            missing_msg,
+            is_head,
+        );
+    };
+    defer common.unmapBinaryFile(raw);
+    sendMissionText(cfd, 200, "OK", ct, raw, is_head);
+}
+
 fn handleManifestJson(
     allocator: std.mem.Allocator,
     cfd: i32,
     active: *const charter_mod.ParsedCharter,
-    unit_name: []const u8,
-    allowed_csv: []const u8,
+    prof: *const WorkloadProfile,
     is_head: bool,
 ) void {
     const sk_list: ?[]skills.SkillEntry = skills.listSkills(
         allocator,
-        allowed_csv,
+        prof.allowed_csv,
     ) catch null;
     defer if (sk_list) |items| skills.freeSkills(allocator, items);
 
@@ -137,35 +141,42 @@ fn handleManifestJson(
     }
     sk_arr.append(allocator, ']') catch return;
 
-    var ib: [common.MAX_PATH_LEN]u8 = undefined;
     var rb: [common.MAX_PATH_LEN]u8 = undefined;
-    const has_inst = if (common.toPathZ(
-        sysconfig.MISSION_INSTRUCTIONS_PATH,
-        &ib,
-    )) |pz| common.fileExistsPath(pz.ptr) else false;
+    const has_inst = profile.bundleRelExists(prof.promptRel()) or
+        profile.bundleRelExists("INSTRUCTIONS.md");
     const has_rules = if (common.toPathZ(
         sysconfig.MISSION_RULES_PATH,
         &rb,
     )) |pz| common.fileExistsPath(pz.ptr) else false;
+    const has_startup = prof.startup_len > 0;
 
     const id_esc = common.escapeJsonAlloc(allocator, active.id()) catch return;
     defer allocator.free(id_esc);
-    const u_esc = common.escapeJsonAlloc(allocator, unit_name) catch return;
+    const u_esc = common.escapeJsonAlloc(allocator, prof.unitName()) catch
+        return;
     defer allocator.free(u_esc);
-    const a_esc = common.escapeJsonAlloc(allocator, allowed_csv) catch return;
+    const a_esc = common.escapeJsonAlloc(allocator, prof.allowed_csv) catch
+        return;
     defer allocator.free(a_esc);
+    const s_esc = common.escapeJsonAlloc(allocator, prof.startupRel()) catch
+        return;
+    defer allocator.free(s_esc);
 
     const body = allocator.print(
         "{{\"charter_id\":\"{s}\",\"version\":{d},\"unit\":\"{s}\"," ++
-            "\"allowed_skills\":\"{s}\",\"has_instructions\":{}," ++
-            "\"has_rules\":{},\"skills\":{s}}}\n",
+            "\"role\":\"{s}\",\"allowed_skills\":\"{s}\"," ++
+            "\"has_instructions\":{},\"has_rules\":{},\"has_startup\":{}," ++
+            "\"startup_path\":\"{s}\",\"skills\":{s}}}\n",
         .{
             id_esc,
             active.version,
             u_esc,
+            @tagName(prof.role),
             a_esc,
             has_inst,
             has_rules,
+            has_startup,
+            s_esc,
             sk_arr.items,
         },
     ) catch return;
@@ -192,17 +203,26 @@ pub fn handleMissionRequest(
         );
     };
 
-    const active = charter_ops.loadActiveCharterFile() orelse
-        charter_mod.ParsedCharter{};
+    const active = allocator.create(charter_mod.ParsedCharter) catch return;
+    defer allocator.destroy(active);
+    active.* = .{};
+    _ = charter_ops.loadActiveCharterFileInto(active);
+
+    const sw_cfg = allocator.create(appliance_spec.SwarmApplianceConfig) catch
+        return;
+    defer allocator.destroy(sw_cfg);
+    const sw_opt: ?*const appliance_spec.SwarmApplianceConfig =
+        if (appliance_spec.loadInstalledSwarmConfigInto(sw_cfg))
+            sw_cfg
+        else
+            null;
+
     _ = client;
-    var unit_buf: [64]u8 = @splat(0);
-    var unit_len: usize = 0;
-    const allowed_csv = resolveAllowedSkillsForCid(
+    var prof = profile.resolveWorkloadProfileForCid(
         allocator,
         cid,
-        &active,
-        &unit_buf,
-        &unit_len,
+        active,
+        sw_opt,
     ) orelse {
         return sendMissionText(
             cfd,
@@ -213,29 +233,49 @@ pub fn handleMissionRequest(
             is_head,
         );
     };
-    defer allocator.free(allowed_csv);
-    const unit_name = unit_buf[0..unit_len];
+    defer prof.deinit(allocator);
 
     switch (route) {
         .manifest => return handleManifestJson(
             allocator,
             cfd,
-            &active,
-            unit_name,
-            allowed_csv,
+            active,
+            &prof,
             is_head,
         ),
         .instructions => {
+            const p = if (profile.bundleRelExists(prof.promptRel()))
+                prof.promptRel()
+            else
+                "INSTRUCTIONS.md";
+            return sendBundleFileOr404(
+                allocator,
+                cfd,
+                p,
+                "text/markdown",
+                "INSTRUCTIONS.md absent\n",
+                is_head,
+            );
+        },
+        .rules => return sendBundleFileOr404(
+            allocator,
+            cfd,
+            "RULES.md",
+            "text/markdown",
+            "RULES.md absent\n",
+            is_head,
+        ),
+        .charter_toml => {
             const raw = common.readBinaryFile(
-                sysconfig.MISSION_INSTRUCTIONS_PATH,
-                MAX_MISSION_GET_BYTES,
+                sysconfig.ACTIVE_CHARTER_STATE_PATH,
+                common.MAX_MANIFEST_SIZE,
             ) catch {
                 return sendMissionText(
                     cfd,
                     404,
                     "Not Found",
                     "text/plain",
-                    "INSTRUCTIONS.md absent\n",
+                    "Active Charter absent\n",
                     is_head,
                 );
             };
@@ -244,37 +284,33 @@ pub fn handleMissionRequest(
                 cfd,
                 200,
                 "OK",
-                "text/markdown",
+                "application/toml",
                 raw,
                 is_head,
             );
         },
-        .rules => {
-            const raw = common.readBinaryFile(
-                sysconfig.MISSION_RULES_PATH,
-                MAX_MISSION_GET_BYTES,
-            ) catch {
+        .startup => {
+            if (prof.startup_len == 0) {
                 return sendMissionText(
                     cfd,
                     404,
                     "Not Found",
                     "text/plain",
-                    "RULES.md absent\n",
+                    "No startup script for workload\n",
                     is_head,
                 );
-            };
-            defer common.unmapBinaryFile(raw);
-            return sendMissionText(
+            }
+            return sendBundleFileOr404(
+                allocator,
                 cfd,
-                200,
-                "OK",
-                "text/markdown",
-                raw,
+                prof.startupRel(),
+                "text/x-shellscript",
+                "Startup script absent\n",
                 is_head,
             );
         },
         .skill_md => |sk_name| {
-            if (!skills.isSkillAllowedByCsv(sk_name, allowed_csv)) {
+            if (!skills.isSkillAllowedByCsv(sk_name, prof.allowed_csv)) {
                 return sendMissionText(
                     cfd,
                     403,
@@ -325,7 +361,7 @@ pub fn handleMissionRequest(
                 sysconfig.MISSION_SKILLS_DIR,
                 sr.name,
                 sr.rel,
-                allowed_csv,
+                prof.allowed_csv,
             ) catch |e| {
                 const st: u16 = if (e == error.AccessDenied) 403 else 404;
                 const rsn = if (st == 403) "Forbidden" else "Not Found";
@@ -339,139 +375,28 @@ pub fn handleMissionRequest(
                 );
             };
             defer allocator.free(data);
-            return sendMissionText(cfd, 200, "OK", "text/plain", data, is_head);
+            return sendMissionText(
+                cfd,
+                200,
+                "OK",
+                "text/plain",
+                data,
+                is_head,
+            );
         },
     }
 }
 
-const ManifestRespJson = struct {
-    has_instructions: bool = false,
-    has_rules: bool = false,
-    skills: []const []const u8 = &.{},
-};
-
-/// Fetches scoped mission instructions, rules, and allowed skills from parent.
-pub fn syncFromParentMission(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-) void {
-    if (!net_http.isHasParent(client)) return;
-    const parent_ip = net_http.resolveParentIpv4(client);
-    const resp = net_http.httpClientRequest(
-        allocator,
-        parent_ip,
-        sysconfig.DEFAULT_PKG_PORT,
-        "GET",
-        "/v1/mission/manifest.json",
-        null,
-        "",
-        64 * 1024,
-    ) catch return;
-    defer resp.deinit(allocator);
-    if (resp.status >= 400) return;
-
-    const parsed = std.json.parseFromSlice(
-        ManifestRespJson,
-        allocator,
-        resp.body,
-        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
-    ) catch return;
-    defer parsed.deinit();
-
-    net_http.ensureDirRecursive(sysconfig.MISSION_BUNDLE_DIR);
-    const bfd = confined.openRootDirFd(sysconfig.MISSION_BUNDLE_DIR) orelse
-        return;
-    defer _ = linux.close(bfd);
-
-    if (parsed.value.has_instructions) {
-        if (net_http.httpClientRequest(
-            allocator,
-            parent_ip,
-            sysconfig.DEFAULT_PKG_PORT,
-            "GET",
-            "/v1/mission/instructions.md",
-            null,
-            "",
-            MAX_MISSION_GET_BYTES,
-        )) |ir| {
-            defer ir.deinit(allocator);
-            if (ir.status == 200) {
-                _ = confined.writeFileRelConfined(
-                    bfd,
-                    "INSTRUCTIONS.md",
-                    ir.body,
-                    0o644,
-                );
-            }
-        } else |_| {}
-    }
-    if (parsed.value.has_rules) {
-        if (net_http.httpClientRequest(
-            allocator,
-            parent_ip,
-            sysconfig.DEFAULT_PKG_PORT,
-            "GET",
-            "/v1/mission/rules.md",
-            null,
-            "",
-            MAX_MISSION_GET_BYTES,
-        )) |rr| {
-            defer rr.deinit(allocator);
-            if (rr.status == 200) {
-                _ = confined.writeFileRelConfined(
-                    bfd,
-                    "RULES.md",
-                    rr.body,
-                    0o644,
-                );
-            }
-        } else |_| {}
-    }
-    for (parsed.value.skills) |sk_name| {
-        if (!skills.isValidSkillName(sk_name) or
-            skills.isReservedPlatformSkill(sk_name))
-        {
-            continue;
-        }
-        const url = allocator.print(
-            "/v1/mission/skills/{s}/SKILL.md",
-            .{sk_name},
-        ) catch continue;
-        defer allocator.free(url);
-        if (net_http.httpClientRequest(
-            allocator,
-            parent_ip,
-            sysconfig.DEFAULT_PKG_PORT,
-            "GET",
-            url,
-            null,
-            "",
-            skills.MAX_SKILL_BODY_BYTES,
-        )) |sr| {
-            defer sr.deinit(allocator);
-            if (sr.status == 200) {
-                var parsed_sk = skills.parseSkillMd(
-                    allocator,
-                    sk_name,
-                    sr.body,
-                    .mission,
-                ) catch continue;
-                parsed_sk.deinit(allocator);
-                const rel = allocator.print(
-                    "skills/{s}/SKILL.md",
-                    .{sk_name},
-                ) catch continue;
-                defer allocator.free(rel);
-                _ = confined.writeFileRelConfined(bfd, rel, sr.body, 0o644);
-            }
-        } else |_| {}
-    }
-}
-
-test "pkg/mission: route parser, traversal rejection, and unit matching" {
+test "pkg/mission: route parser, traversal rejection & submodules" {
     std.testing.refAllDecls(@This());
+    _ = profile;
+    _ = sync;
     const t = std.testing;
     try t.expect(parseMissionRoute("/v1/mission/manifest.json").? == .manifest);
+    try t.expect(
+        parseMissionRoute("/v1/mission/charter.toml").? == .charter_toml,
+    );
+    try t.expect(parseMissionRoute("/v1/mission/startup.sh").? == .startup);
     try t.expect(
         parseMissionRoute("/v1/mission/instructions.md").? == .instructions,
     );
@@ -490,10 +415,4 @@ test "pkg/mission: route parser, traversal rejection, and unit matching" {
     try t.expect(
         parseMissionRoute("/v1/mission/skills/db-ops/secrets/k.txt") == null,
     );
-
-    var ch = charter_mod.ParsedCharter{};
-    const u = ch.findOrCreateUnit("db").?;
-    common.setFixedBuf(&u.skills_buf, &u.skills_len, "db-ops");
-    try t.expectEqualStrings("db", matchUnitForVmName(&ch, "db-1").?.id());
-    try t.expect(matchUnitForVmName(&ch, "web-1") == null);
 }

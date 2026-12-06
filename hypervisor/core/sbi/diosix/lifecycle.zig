@@ -96,7 +96,7 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         (want_dma_trusted and !g_trusted and !g.has_host_passthrough) or
         (want_steward and (g.hasParent() or sealed)) or
         (want_standby and (g.hasParent() or sealed)) or
-        (want_stake and
+        (want_stake and !want_steward and
             ((!g.hasParent() and
                 (steward_sealed or charter.rootHasStewardChild(g))) or
                 (g.hasParent() and !g.has_voting_stake))))

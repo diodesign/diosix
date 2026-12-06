@@ -14,6 +14,7 @@
         .metadata_root = "hypervisor/core/metadata.zig",
         .libdiosix_root = "tools/libdiosix/src/lib.zig",
         .libdiosix_c_abi = "tools/libdiosix/src/c_abi.zig",
+        .ctl_root = "tools/diosix-ctl/src/main.zig",
     },
 
     .hypervisor = .{
@@ -109,6 +110,15 @@
         .name = "diosix-features",
         .tool_root = "scripts/features.zig",
         .zon_path = "build/features.zon",
+    },
+
+    .swarm_appliance = .{
+        .host_ctl_name = "diosix-ctl",
+        .host_ctl_bin = "zig-out/bin/diosix-ctl",
+        .compiler_runner = "python3",
+        .compiler_flag = "-B",
+        .compiler_script = "scripts/compile_swarm.py",
+        .default_out_dir = "zig-out",
     },
 
     .tests = .{

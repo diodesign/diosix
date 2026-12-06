@@ -1,0 +1,55 @@
+[swarm]
+name = "ha-service-mesh"
+version = "1.0.0"
+description = "Constitutional 3-Steward HA web and edge service mesh."
+root_prompt = "prompts/root.md"
+root_startup = "startup/root.sh"
+hostname = "ha-service-mesh"
+
+[quotas]
+steward_ram_pool_pct = 30
+workload_ram_pool_pct = 55
+retained_root_pcpu_pct = 20
+steward_token_share_pct = 30
+workload_token_share_pct = 40
+default_unit_tokens = 100000
+default_unit_budget_usd = "1.00"
+
+[llm]
+provider = "auto"
+default_thinking = "low"
+poll_interval_sec = 3
+user_mode = "sudoer"
+
+[[stewards]]
+id = "ops-steward"
+prompt = "prompts/stewards/ops-steward.md"
+skills = "mesh-health-ops"
+startup = "startup/stewards/ops-steward.sh"
+min_ram_mb = 192
+max_ram_mb = 384
+vcpus = 1
+allow_wan_egress = false
+agent_mode = "sudoer"
+
+[[stewards]]
+id = "sec-steward"
+prompt = "prompts/stewards/sec-steward.md"
+skills = "mesh-health-ops"
+startup = "startup/stewards/sec-steward.sh"
+min_ram_mb = 192
+max_ram_mb = 384
+vcpus = 1
+allow_wan_egress = false
+agent_mode = "sudoer"
+
+[[stewards]]
+id = "cap-steward"
+prompt = "prompts/stewards/cap-steward.md"
+skills = "mesh-health-ops"
+startup = "startup/stewards/cap-steward.sh"
+min_ram_mb = 192
+max_ram_mb = 384
+vcpus = 1
+allow_wan_egress = false
+agent_mode = "sudoer"

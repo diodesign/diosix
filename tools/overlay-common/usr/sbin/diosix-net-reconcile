@@ -263,12 +263,17 @@ diosix_start_dsx_daemons() {
     [ -x "$DSX_BIN" ] || return 0
 
     if [ "$hp" -eq 1 ]; then
+        if diosix_is_swarm_mode "$ed"; then
+            "$DSX_BIN" swarm guest-init >> /var/log/diosix-startup.log 2>&1 || \
+                true
+        fi
         "$DSX_BIN" tripwire init-guest >/dev/null 2>&1 || true
         if diosix_cmdline_has "diosix.decoy=1"; then
             "$DSX_BIN" tripwire decoy serve --daemon >/dev/null 2>&1 || true
         fi
     else
-        "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
+        [ ! -f "${STATE_DIR}/charter/bundle/swarm.toml" ] && \
+            "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
     fi
 
     "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
@@ -277,6 +282,12 @@ diosix_start_dsx_daemons() {
     if diosix_is_swarm_mode "$ed"; then
         "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
         "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
+        if [ "$hp" -eq 0 ] && \
+           [ -f "${STATE_DIR}/charter/bundle/swarm.toml" ] && \
+           [ ! -f "${RUN_DIR}/swarm-bootstrapped" ]; then
+            "$DSX_BIN" swarm bootstrap >> /var/log/diosix-swarm.log 2>&1 || true
+            "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
+        fi
         if [ "$hp" -eq 0 ] && { [ "$force_swarm" -eq 1 ] || \
            diosix_cmdline_has "diosix.swarm=1" || \
            diosix_cmdline_val "diosix.swarm_ip" >/dev/null 2>&1; }; then

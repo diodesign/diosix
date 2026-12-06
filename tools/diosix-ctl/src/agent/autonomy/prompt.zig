@@ -15,12 +15,15 @@ const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const appliance_quota = @import("../../swarm/appliance/quota.zig");
+const appliance_spec = @import("../../swarm/appliance/spec.zig");
 const sim = @import("../sim.zig");
 const skills = @import("../skills.zig");
 const telemetry = @import("telemetry.zig");
 const capture = @import("capture.zig");
 
-const MAX_PROMPT_DOC_BYTES: usize = 2048;
+const MAX_PROMPT_DOC_BYTES: usize = 8192;
+const MAX_STEWARD_PROMPT_BYTES: usize = 1536;
 
 fn readClippedDoc(path: []const u8, max_bytes: usize) ?[]u8 {
     return common.readBinaryFile(path, max_bytes) catch null;
@@ -82,17 +85,86 @@ pub fn buildSystemPromptWithObsAlloc(
         try out.appendSlice(allocator, "\n[/PRINCIPAL_RULES]\n");
     }
 
-    if (readClippedDoc(
-        sysconfig.MISSION_INSTRUCTIONS_PATH,
-        MAX_PROMPT_DOC_BYTES,
-    )) |inst| {
-        defer common.unmapBinaryFile(inst);
-        try out.appendSlice(allocator, "[PRINCIPAL_INSTRUCTIONS]\n");
-        try out.appendSlice(allocator, inst);
-        try out.appendSlice(allocator, "\n[/PRINCIPAL_INSTRUCTIONS]\n");
+    const is_root = !net_http.isHasParent(client);
+    const sw_cfg: ?*appliance_spec.SwarmApplianceConfig = if (is_root) blk: {
+        const sc = allocator.create(appliance_spec.SwarmApplianceConfig) catch
+            break :blk null;
+        if (appliance_spec.loadInstalledSwarmConfigInto(sc)) break :blk sc;
+        allocator.destroy(sc);
+        break :blk null;
+    } else null;
+    defer if (sw_cfg) |sc| allocator.destroy(sc);
+
+    const inst_path: []const u8 = if (is_root) blk: {
+        if (sw_cfg) |sc| {
+            const p = allocator.print(
+                "{s}/{s}",
+                .{ sysconfig.MISSION_BUNDLE_DIR, sc.rootPrompt() },
+            ) catch break :blk sysconfig.MISSION_ROOT_PROMPT_PATH;
+            defer allocator.free(p);
+            if (readClippedDoc(p, MAX_PROMPT_DOC_BYTES)) |doc| {
+                defer common.unmapBinaryFile(doc);
+                try out.appendSlice(allocator, "[PRINCIPAL_INSTRUCTIONS]\n");
+                try out.appendSlice(allocator, doc);
+                try out.appendSlice(allocator, "\n[/PRINCIPAL_INSTRUCTIONS]\n");
+                break :blk "";
+            }
+        }
+        break :blk if (common.fileExistsPath(
+            sysconfig.MISSION_ROOT_PROMPT_PATH,
+        ))
+            sysconfig.MISSION_ROOT_PROMPT_PATH
+        else
+            sysconfig.MISSION_INSTRUCTIONS_PATH;
+    } else sysconfig.MISSION_INSTRUCTIONS_PATH;
+
+    if (inst_path.len > 0) {
+        if (readClippedDoc(inst_path, MAX_PROMPT_DOC_BYTES)) |inst| {
+            defer common.unmapBinaryFile(inst);
+            try out.appendSlice(allocator, "[PRINCIPAL_INSTRUCTIONS]\n");
+            try out.appendSlice(allocator, inst);
+            try out.appendSlice(allocator, "\n[/PRINCIPAL_INSTRUCTIONS]\n");
+        }
     }
 
-    if (!net_http.isHasParent(client)) {
+    if (is_root) {
+        const snap = appliance_quota.discoverHostResources(client);
+        const hr_xml = try appliance_quota.formatHostResourcesPromptAlloc(
+            allocator,
+            snap,
+        );
+        defer allocator.free(hr_xml);
+        try out.appendSlice(allocator, hr_xml);
+
+        if (sw_cfg) |sc| {
+            if (sc.steward_count > 0) {
+                try out.appendSlice(allocator, "<steward_prompts>\n");
+                for (sc.stewards[0..sc.steward_count]) |*st| {
+                    var pbuf: [128]u8 = undefined;
+                    const prel = st.resolvePromptRel(&pbuf);
+                    const full = allocator.print(
+                        "{s}/{s}",
+                        .{ sysconfig.MISSION_BUNDLE_DIR, prel },
+                    ) catch continue;
+                    defer allocator.free(full);
+                    const pdoc = readClippedDoc(
+                        full,
+                        MAX_STEWARD_PROMPT_BYTES,
+                    ) orelse continue;
+                    defer common.unmapBinaryFile(pdoc);
+                    const hdr = try allocator.print(
+                        "<steward id=\"{s}\" prompt_path=\"{s}\">\n",
+                        .{ st.id(), prel },
+                    );
+                    defer allocator.free(hdr);
+                    try out.appendSlice(allocator, hdr);
+                    try out.appendSlice(allocator, pdoc);
+                    try out.appendSlice(allocator, "\n</steward>\n");
+                }
+                try out.appendSlice(allocator, "</steward_prompts>\n");
+            }
+        }
+
         if (charter_ops.loadActiveCharterFile()) |active| {
             const audit = charter_mod.contract.evaluatePrincipalContract(
                 allocator,
@@ -365,5 +437,8 @@ test "autonomy/prompt: builds system prompt cleanly with rules & XML" {
     );
     try std.testing.expect(
         std.mem.indexOf(u8, prompt, "delegate_task") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, prompt, "[HOST_RESOURCES]") != null,
     );
 }

@@ -231,6 +231,52 @@ For Raspberry Pi and Shelly smart-plug hardware-in-the-loop (HIL) labs:
    python3 -B scripts/hil/runner.py run --lab lab.toml --suite smoke
    ```
 
+## Compiling and booting swarm appliances
+
+A declarative swarm bundle lives under `swarms/<name>/` and packages everything
+an autonomous fleet needs before first boot:
+
+```text
+swarms/<name>/
+  swarm.toml                 # Coordinator model, quota ratios, Steward specs
+  charter.toml               # Constitutional rules, units, [bundle] digests
+  RULES.md                   # Global behavioral baseline
+  prompts/root.md            # Root agent adaptation prompt
+  prompts/stewards/<id>.md   # Base Steward prompt templates
+  skills/<skill>/SKILL.md    # Bundled agentskills.io skills
+  startup/{root,stewards/,units/}*.sh  # SHA-384-verified bootstrap scripts
+  keys/root_authorized_keys  # Optional operator SSH public keys
+```
+
+Compile either built-in example (`swarms/ha-service-mesh` or
+`swarms/secops-sentinel`) and boot in Quick Emulator (QEMU) or write the hybrid
+GUID Partition Table (GPT) image to removable media (Universal Serial Bus
+(USB), Secure Digital (SD), or Non-Volatile Memory Express (NVMe)):
+
+```bash
+python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \
+  --generate-ssh-key
+./zig-out/run-ha-service-mesh.sh
+# Or flash zig-out/ha-service-mesh-riscv64.img to removable media:
+sudo dd if=zig-out/ha-service-mesh-riscv64.img of=/dev/sdX bs=4M \
+  status=progress oflag=sync
+```
+
+On boot, Root reads host hardware limits from M-mode (`dsx swarm resources`)
+and derives proportional Steward and unit token, budget, central processing
+unit (CPU), and memory quotas. Before File Integrity Monitoring (FIM)
+initializes, Root and every child virtual machine (VM) verify each startup
+script against M-mode-sealed Module-Lattice Digital Signature Algorithm
+(ML-DSA-87) and Secure Hash Algorithm 384 (SHA-384) Charter state.
+
+Large language model (LLM) credentials stay off disk images by default so
+built images remain shareable. Provide credentials at runtime over Secure Shell
+(SSH) or opt into `--embed-llm-key` only on trusted hosts:
+
+```bash
+cat ~/.diosixrc | ssh -p 2222 root@127.0.0.1 dsx agent set-key --stdin
+```
+
 ---
 
 ## Next steps

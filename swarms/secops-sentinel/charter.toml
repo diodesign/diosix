@@ -1,0 +1,34 @@
+[charter]
+id = "secops-sentinel-01"
+version = 1
+quorum = { required = 2, total = 3 }
+stake_quorum_pct = 67
+standby_replicas = 1
+
+[spec]
+goal = "Enforce zero-trust honeytokens, FIM, and rapid containment."
+mode = "swarm"
+
+[invariants]
+min_stewards = 3
+max_simultaneous_unit_termination_pct = 33
+forbid_zero_replicas = true
+forbid_unratified_encryption = true
+
+[contract.principal_provides]
+llm_provider_configured = true
+min_daily_tokens = 5000
+
+[contract.agent_delivers]
+summary = "Keep sensor-node isolating anomalies under Steward quorum."
+health_topic = "ops"
+
+[[units]]
+id = "sensor-node"
+artifact = "diosix-node.elf"
+min_instances = 1
+target_instances = 1
+max_instances = 2
+vcpus = 1
+ram = "192M"
+allow_wan_egress = false

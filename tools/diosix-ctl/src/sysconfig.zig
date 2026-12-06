@@ -28,6 +28,12 @@ pub const BOARD_POLICY_PATH = "/run/diosix/board-policy.toml";
 pub const BOARD_PID_PATH = "/run/diosix/board.pid";
 pub const BOARD_LOG_PATH = "/var/log/diosix-board.log";
 pub const CHARTER_PENDING_PATH = "/run/diosix/charter/pending.toml";
+pub const CHARTER_BUNDLE_LOCK_PATH = "/run/diosix/charter/bundle.lock";
+pub const SWARM_BOOTSTRAP_STAMP_PATH = "/run/diosix/swarm-bootstrapped";
+pub const SWARM_TASK_SEEDED_STAMP_PATH = "/run/diosix/swarm-task-seeded";
+pub const CHILD_STARTUP_STAMP_PATH = "/run/diosix/startup-ran";
+pub const CHILD_VERIFIED_STARTUP_PATH = "/run/diosix/verified-startup.sh";
+pub const STARTUP_LOG_PATH = "/var/log/diosix-startup.log";
 pub const NODE_ENV_PATH = "/run/diosix/node-env";
 pub const AGENT_RUNTIME_DIR = "/run/diosix/agent";
 pub const AGENT_STATE_DIR = "/run/diosix/agent/state";
@@ -95,6 +101,12 @@ pub const MISSION_BUNDLE_OLD_DIR = "/var/lib/diosix/charter/bundle.old";
 pub const MISSION_INSTRUCTIONS_PATH =
     "/var/lib/diosix/charter/bundle/INSTRUCTIONS.md";
 pub const MISSION_RULES_PATH = "/var/lib/diosix/charter/bundle/RULES.md";
+pub const MISSION_SWARM_TOML_PATH =
+    "/var/lib/diosix/charter/bundle/swarm.toml";
+pub const MISSION_ROOT_PROMPT_PATH =
+    "/var/lib/diosix/charter/bundle/prompts/root.md";
+pub const MISSION_PROMPTS_DIR = "/var/lib/diosix/charter/bundle/prompts";
+pub const MISSION_STARTUP_DIR = "/var/lib/diosix/charter/bundle/startup";
 pub const MISSION_SKILLS_DIR = "/var/lib/diosix/charter/bundle/skills";
 pub const BUILTIN_SKILLS_DIR = "/usr/share/diosix/skills";
 pub const CHARTER_AUDIT_LOG_PATH = "/var/lib/diosix/charter/audit.log";
@@ -213,6 +225,7 @@ pub const RESIZE2FS_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/resize2fs";
 pub const MOUNT_BIN = "/bin/mount";
 pub const UMOUNT_BIN = "/bin/umount";
 pub const CP_BIN = "/bin/cp";
+pub const SH_BIN_PATH: [:0]const u8 = "/bin/sh";
 pub const IP_BIN: [:0]const u8 = "/sbin/ip";
 pub const IP_FALLBACK_BIN: [:0]const u8 = "/bin/ip";
 pub const IP_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/ip";

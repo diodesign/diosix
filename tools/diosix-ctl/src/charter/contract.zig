@@ -12,7 +12,7 @@ const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
 pub const board = @import("contract/board.zig");
 
-pub const MAX_BUNDLE_FILES: usize = 32;
+pub const MAX_BUNDLE_FILES: usize = 64;
 pub const SHA384_HEX_LEN: usize = 96;
 
 pub const reconcileContractOnBoard = board.reconcileContractOnBoard;

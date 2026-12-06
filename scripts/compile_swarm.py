@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+# Declarative Swarm Appliance Compiler: compiles `swarms/<name>/` into a
+# cryptographically signed hybrid GPT image (`<name>-riscv64.img`) + runner.
+#
+# Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+# SPDX-License-Identifier: MIT
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+sys.dont_write_bytecode = True
+
+LIB_DIR = Path(__file__).resolve().parent / "lib"
+sys.path.insert(0, str(LIB_DIR))
+import swarm_image  # noqa: E402
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ALLOWED_TOP_FILES = (
+    "charter.toml",
+    "swarm.toml",
+    "RULES.md",
+    "INSTRUCTIONS.md",
+)
+ALLOWED_SUBDIRS = ("prompts", "skills", "startup")
+VALID_KEY_PREFIXES = ("ssh-", "sk-", "ecdsa-")
+
+
+def ensure_host_ctl(ctl_path):
+    if ctl_path.is_file() and os.access(ctl_path, os.X_OK):
+        return
+    build_sh = REPO_ROOT / "scripts" / "build.sh"
+    res = subprocess.run([str(build_sh), "host-ctl"], cwd=str(REPO_ROOT))
+    if res.returncode != 0 or not ctl_path.is_file():
+        raise RuntimeError(f"Failed to build host diosix-ctl at {ctl_path}")
+
+
+def validate_sh_scripts(swarm_dir):
+    startup_dir = swarm_dir / "startup"
+    if not startup_dir.exists():
+        return
+    for root, _, files in os.walk(startup_dir, followlinks=False):
+        for fn in files:
+            p = Path(root) / fn
+            if p.is_symlink():
+                raise RuntimeError(f"Symlink forbidden in startup tree: {p}")
+            if fn.endswith(".sh"):
+                res = subprocess.run(
+                    ["sh", "-n", str(p)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    msg = res.stderr.strip() or f"syntax error in {p}"
+                    raise RuntimeError(msg)
+
+
+def copy_clean_bundle_tree(swarm_dir, dst_bundle_dir):
+    dst_bundle_dir.mkdir(parents=True, exist_ok=True)
+    for fn in ALLOWED_TOP_FILES:
+        src = swarm_dir / fn
+        if src.is_symlink():
+            raise RuntimeError(f"Symlink forbidden in bundle: {src}")
+        if src.is_file():
+            shutil.copy2(src, dst_bundle_dir / fn)
+
+    for sub in ALLOWED_SUBDIRS:
+        sroot = swarm_dir / sub
+        if not sroot.exists():
+            continue
+        if sroot.is_symlink():
+            raise RuntimeError(f"Symlink forbidden in bundle: {sroot}")
+        for cur_root, dirs, files in os.walk(sroot, followlinks=False):
+            cur_p = Path(cur_root)
+            rel_dir = cur_p.relative_to(swarm_dir)
+            for d in list(dirs):
+                dp = cur_p / d
+                if d.startswith(".") or dp.is_symlink():
+                    raise RuntimeError(
+                        f"Hidden or symlink dir forbidden: {dp}"
+                    )
+            (dst_bundle_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+            for fn in files:
+                fp = cur_p / fn
+                if fn.startswith(".") or fp.is_symlink():
+                    raise RuntimeError(
+                        f"Hidden or symlink file forbidden: {fp}"
+                    )
+                shutil.copy2(fp, dst_bundle_dir / rel_dir / fn)
+
+
+def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path):
+    lines = []
+    sources = []
+    default_pub = swarm_dir / "keys" / "root_authorized_keys"
+    if default_pub.is_file():
+        sources.append(default_pub)
+    for ef in extra_files:
+        p = Path(ef)
+        if not p.is_file():
+            raise RuntimeError(f"SSH public key file not found: {p}")
+        sources.append(p)
+
+    if gen_key_path is not None:
+        gen_key_path.parent.mkdir(parents=True, exist_ok=True)
+        pub_out = Path(f"{gen_key_path}.pub")
+        if not gen_key_path.is_file() or not pub_out.is_file():
+            for f in (gen_key_path, pub_out):
+                if f.exists():
+                    f.unlink()
+            swarm_image.run_cmd(
+                [
+                    "ssh-keygen",
+                    "-q",
+                    "-t",
+                    "ecdsa",
+                    "-b",
+                    "384",
+                    "-N",
+                    "",
+                    "-f",
+                    str(gen_key_path),
+                ]
+            )
+        os.chmod(gen_key_path, 0o600)
+        sources.append(pub_out)
+
+    for src in sources:
+        raw = src.read_text(encoding="utf-8")
+        if "PRIVATE KEY" in raw:
+            raise RuntimeError(
+                f"Refusing to embed private key from {src} into image."
+            )
+        for raw_l in raw.splitlines():
+            line = raw_l.strip()
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith(VALID_KEY_PREFIXES):
+                raise RuntimeError(
+                    f"Invalid SSH/passkey public line in {src}: {line[:32]}"
+                )
+            lines.append(line)
+    return lines
+
+
+def ensure_signing_key(ctl_bin, swarm_name, out_dir, signing_key_arg):
+    if signing_key_arg:
+        priv = Path(signing_key_arg)
+        if not priv.is_file():
+            raise RuntimeError(f"Signing private key not found: {priv}")
+        return priv, False
+    priv = out_dir / f"{swarm_name}-principal.key"
+    pub = out_dir / f"{swarm_name}-principal.pub"
+    if not priv.is_file() or not pub.is_file():
+        swarm_image.run_cmd(
+            [
+                str(ctl_bin),
+                "charter",
+                "keygen",
+                "--priv",
+                str(priv),
+                "--pub",
+                str(pub),
+                "--json",
+            ]
+        )
+    os.chmod(priv, 0o600)
+    return priv, True
+
+
+def run_compiler(args):
+    swarm_dir = Path(args.swarm_dir).resolve()
+    if not swarm_dir.is_dir():
+        raise RuntimeError(f"Swarm directory not found: {swarm_dir}")
+    swarm_toml_p = swarm_dir / "swarm.toml"
+    charter_toml_p = swarm_dir / "charter.toml"
+    if not swarm_toml_p.is_file() or not charter_toml_p.is_file():
+        raise RuntimeError(
+            f"Both swarm.toml and charter.toml required in {swarm_dir}"
+        )
+
+    sw_data = tomllib.loads(swarm_toml_p.read_text(encoding="utf-8"))
+    tomllib.loads(charter_toml_p.read_text(encoding="utf-8"))
+    sw_sec = sw_data.get("swarm", {})
+    swarm_name = str(sw_sec.get("name", "")).strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", swarm_name):
+        raise RuntimeError(
+            f"Invalid [swarm].name '{swarm_name}' (lowercase a-z, 0-9, -)."
+        )
+    hostname = str(sw_sec.get("hostname") or swarm_name).strip()
+
+    hv_bin = (REPO_ROOT / args.hypervisor).resolve()
+    node_elf = (REPO_ROOT / args.node_elf).resolve()
+    ctl_bin = (REPO_ROOT / args.ctl).resolve()
+    if not hv_bin.is_file():
+        raise RuntimeError(f"Missing hypervisor binary: {hv_bin}")
+    if not node_elf.is_file():
+        raise RuntimeError(f"Missing diosix-node.elf: {node_elf}")
+
+    out_img = (
+        Path(args.out).resolve()
+        if args.out
+        else (REPO_ROOT / "zig-out" / f"{swarm_name}-riscv64.img").resolve()
+    )
+    out_dir = out_img.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    objcopy_bin = swarm_image.check_host_tools()
+    validate_sh_scripts(swarm_dir)
+    ensure_host_ctl(ctl_bin)
+
+    priv_key, generated_sig = ensure_signing_key(
+        ctl_bin, swarm_name, out_dir, args.signing_key
+    )
+    op_key = out_dir / f"{swarm_name}-operator-key"
+    gen_ssh = op_key if args.generate_ssh_key else None
+    pubkeys = collect_ssh_pubkeys(swarm_dir, args.ssh_pubkey, gen_ssh)
+
+    with tempfile.TemporaryDirectory(
+        prefix="diosix-swarm-", dir=str(out_dir)
+    ) as td:
+        tmp_dir = Path(td)
+        staging = tmp_dir / "staging"
+        bundle_dst = staging / "charter" / "bundle"
+        for sub in ("images", "manifests", "keys", "disks", "state"):
+            (staging / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(staging / "keys", 0o700)
+
+        copy_clean_bundle_tree(swarm_dir, bundle_dst)
+        swarm_image.run_cmd(
+            [
+                str(ctl_bin),
+                "charter",
+                "sign",
+                "--bundle",
+                str(bundle_dst),
+                "--key",
+                str(priv_key),
+                "--json",
+            ]
+        )
+        swarm_image.run_cmd(
+            [
+                str(ctl_bin),
+                "swarm",
+                "validate-appliance",
+                "--bundle",
+                str(bundle_dst),
+                "--require-signed",
+                "--json",
+            ]
+        )
+
+        (staging / "state" / "edition").write_text("swarm\n", encoding="utf-8")
+        (staging / "state" / "hostname").write_text(
+            f"{hostname}\n", encoding="utf-8"
+        )
+
+        if pubkeys:
+            pk_path = staging / "keys" / "authorized_passkeys"
+            pk_path.write_text("\n".join(pubkeys) + "\n", encoding="utf-8")
+            os.chmod(pk_path, 0o600)
+
+        if args.embed_llm_key:
+            llm_src = Path(args.embed_llm_key)
+            if not llm_src.is_file():
+                raise RuntimeError(f"LLM credential file not found: {llm_src}")
+            llm_dst = staging / "keys" / "llm.secret"
+            shutil.copy2(llm_src, llm_dst)
+            os.chmod(llm_dst, 0o600)
+            print(f"! Embedded opt-in LLM credentials at keys/llm.secret")
+
+        swarm_image.stage_images_and_apks(REPO_ROOT, staging, node_elf)
+        esp_mb = 240
+        req_data_mb = max(384, args.size_mb - esp_mb - 16)
+        esp_img = swarm_image.build_esp_image(
+            tmp_dir, objcopy_bin, hv_bin, swarm_name, esp_mb=esp_mb
+        )
+        data_img, data_mb = swarm_image.build_data_image(
+            tmp_dir, staging, req_data_mb
+        )
+        total_mb = swarm_image.assemble_gpt_image(
+            esp_img, data_img, out_img, esp_mb, data_mb
+        )
+
+    run_sh = out_dir / f"run-{swarm_name}.sh"
+    runner_key = op_key if op_key.is_file() else (out_dir / ".diosix-ssh")
+    swarm_image.write_run_script(
+        run_sh, swarm_name, out_img, hv_bin, runner_key, len(pubkeys) > 0
+    )
+
+    print(f"✓ Swarm Appliance '{swarm_name}' compiled ({total_mb} MB GPT)!")
+    print(f"    -> Image       : {out_img}")
+    print(f"    -> QEMU runner : {run_sh}")
+    if generated_sig:
+        print(f"    -> Principal   : {priv_key} (keep off image)")
+    if gen_ssh:
+        print(f"    -> SSH key     : {gen_ssh}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Compile a declarative swarm directory into a GPT image."
+    )
+    ap.add_argument("swarm_dir", help="Path to swarms/<name>/")
+    ap.add_argument("--out", default="", help="Output .img file path")
+    ap.add_argument("--size-mb", type=int, default=640, help="Min image MiB")
+    ap.add_argument(
+        "--ssh-pubkey",
+        action="append",
+        default=[],
+        help="Authorized SSH/passkey public key file (repeatable)",
+    )
+    ap.add_argument(
+        "--generate-ssh-key",
+        action="store_true",
+        help="Generate operator SSH keypair beside output image",
+    )
+    ap.add_argument("--signing-key", default="", help="ML-DSA-87 seed file")
+    ap.add_argument("--embed-llm-key", default="", help="Opt-in .diosixrc")
+    ap.add_argument(
+        "--hypervisor",
+        default="zig-out/guest-riscv64/bin/vmdiosix",
+        help="Path to vmdiosix binary",
+    )
+    ap.add_argument(
+        "--node-elf",
+        default="zig-out/guest-riscv64/bin/diosix-node.elf",
+        help="Path to diosix-node.elf",
+    )
+    ap.add_argument(
+        "--ctl",
+        default="zig-out/bin/diosix-ctl",
+        help="Path to host diosix-ctl binary",
+    )
+    args = ap.parse_args()
+    try:
+        run_compiler(args)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

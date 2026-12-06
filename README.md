@@ -76,6 +76,11 @@ on Linux (or inside the provided Docker build containers).
    ./scripts/build.sh run-personal
    ./scripts/build.sh live-image
    ./scripts/build.sh sdk
+
+   # Or package a declarative Swarm Appliance directory into a GPT image
+   python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \
+     --generate-ssh-key
+   ./zig-out/run-ha-service-mesh.sh
    ```
 
 If you prefer a reproducible container environment instead of installing host

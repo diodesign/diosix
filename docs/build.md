@@ -80,6 +80,8 @@ Zig:
 | `./scripts/build.sh live-image` | Builds the 640 MiB hybrid GPT live disk image, flat M-mode binary, U-Boot image source, and SSH-first `zig-out/run-qemu.sh`. |
 | `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image headless (`zig-out/serial.log`) and attaches via SSH on port `2222`. |
 | `./scripts/build.sh release` | Packages edition and `libdiosix` SDK release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA256SUMS`. |
+| `./scripts/build.sh host-ctl` | Builds the host-native `zig-out/bin/diosix-ctl` binary used to sign and validate swarm appliance bundles. |
+| `./scripts/build.sh swarm-image -Dswarm=swarms/<name>` | Packages a declarative `swarms/<name>/` directory into a bootable hybrid GPT image (`zig-out/<name>-riscv64.img`) and `zig-out/run-<name>.sh` without rebuilding Buildroot. |
 | `./scripts/build.sh -h` | Lists all build targets and build-time `-D` options. |
 
 ### Build-time configuration options
@@ -178,6 +180,36 @@ runtime:
   falls back to core-local interruptor (CLINT) MMIO timer registers.
 * It reads the boot command line from the host DTB and forwards hypervisor and
   root VM boot parameters into the generated root VM DTB.
+
+### Compiling swarm appliances
+
+After building the `swarm` edition once (`./scripts/build.sh -Dedition=swarm`),
+package any declarative swarm bundle (`swarms/<name>/`) into a bootable
+hybrid GUID Partition Table (GPT) image and Quick Emulator (QEMU) runner script
+without rebuilding the Linux root filesystem:
+
+```bash
+# Build host-native CLI used to validate and sign bundles
+./scripts/build.sh host-ctl
+
+# Compile via the Zig build step (writes zig-out/<name>-riscv64.img)
+./scripts/build.sh swarm-image -Dswarm=swarms/ha-service-mesh
+./scripts/build.sh swarm-image -Dswarm=swarms/secops-sentinel \
+  -Dswarm-out=/tmp/secops.img
+
+# Or invoke the zero-rebuild packager directly with SSH public keys
+python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \
+  --ssh-pubkey ~/.ssh/id_ed25519.pub
+```
+
+`scripts/compile_swarm.py` validates shell syntax (`sh -n`), rejects private
+key material under `keys/`, signs the bundle and `charter.toml` with
+Module-Lattice Digital Signature Algorithm (ML-DSA-87) and Secure Hash Algorithm
+384 (SHA-384) digests, embeds only authorized Secure Shell (SSH) public keys,
+and emits `zig-out/<name>-riscv64.img` alongside `zig-out/run-<name>.sh`. Pass
+`--embed-llm-key /path/to/.diosixrc` only when explicitly provisioning offline
+images; by default large language model (LLM) credentials stay external until
+injected over SSH with `dsx agent set-key --stdin`.
 
 ### Booting on physical RISC-V boards
 

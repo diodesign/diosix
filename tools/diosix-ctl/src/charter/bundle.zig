@@ -265,9 +265,9 @@ pub fn deployBundleDir(
     dir_path: []const u8,
     json_mode: bool,
 ) void {
-    common.ensureParentDir("/run/diosix/charter/bundle.lock");
+    common.ensureParentDir(sysconfig.CHARTER_BUNDLE_LOCK_PATH);
     var lock = common.FileLock.acquireExclusive(
-        "/run/diosix/charter/bundle.lock",
+        sysconfig.CHARTER_BUNDLE_LOCK_PATH,
     ) catch |err| {
         common.printApiError("Acquire charter bundle lock", err);
         ops.failExit();
@@ -388,6 +388,8 @@ test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
     unlinkTree(bdir);
     defer unlinkTree(bdir);
     common.ensureDirRecursive(bdir ++ "/skills/db-ops");
+    common.ensureDirRecursive(bdir ++ "/prompts/stewards");
+    common.ensureDirRecursive(bdir ++ "/startup/stewards");
 
     const base_toml =
         \\[charter]
@@ -404,7 +406,17 @@ test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
         \\skills = "db-ops"
     ;
     try common.writeFile(bdir ++ "/charter.toml", base_toml);
+    try common.writeFile(bdir ++ "/swarm.toml", "[swarm]\nname = \"btest\"\n");
     try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Deploy primary DB\n");
+    try common.writeFile(bdir ++ "/prompts/root.md", "Root mission\n");
+    try common.writeFile(
+        bdir ++ "/prompts/stewards/ops-steward.md",
+        "Ops role\n",
+    );
+    try common.writeFile(
+        bdir ++ "/startup/stewards/ops-steward.sh",
+        "#!/bin/sh\necho ok\n",
+    );
     try common.writeFile(
         bdir ++ "/skills/db-ops/SKILL.md",
         "---\nname: db-ops\ndescription: Manage DB ops.\n---\nRun db check.\n",
@@ -419,7 +431,7 @@ test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
     _ = try crypto.generatePrincipalKeypair(priv, pubk);
 
     const signed_parsed = try signBundleDir(alloc, bdir, priv, null);
-    try t.expectEqual(@as(usize, 2), signed_parsed.bundle_file_count);
+    try t.expectEqual(@as(usize, 6), signed_parsed.bundle_file_count);
     try t.expect(signed_parsed.principal_contract.llm_provider_configured);
 
     var b1 = try readBundleDirectoryOnce(alloc, bdir);
@@ -434,6 +446,23 @@ test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
     try t.expectError(
         error.BundleDigestMismatch,
         verifyBundleInMemory(&b2, null),
+    );
+
+    // Tamper startup script -> digest mismatch.
+    try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Deploy primary DB\n");
+    try common.writeFile(
+        bdir ++ "/startup/stewards/ops-steward.sh",
+        "#!/bin/sh\necho pwned\n",
+    );
+    var b3 = try readBundleDirectoryOnce(alloc, bdir);
+    defer b3.deinit(alloc);
+    try t.expectError(
+        error.BundleDigestMismatch,
+        verifyBundleInMemory(&b3, null),
+    );
+    try common.writeFile(
+        bdir ++ "/startup/stewards/ops-steward.sh",
+        "#!/bin/sh\necho ok\n",
     );
 
     // Symlink inside bundle -> rejected cleanly during directory load.

@@ -116,7 +116,7 @@ fi
 
 if grep -Eq '(^|[[:space:]])diosix\.mode=live($|[[:space:]])' \
    /proc/cmdline 2>/dev/null; then
-    mount -t tmpfs -o size=256M tmpfs "$STATE_DIR" 2>/dev/null || true
+    mount -t tmpfs -o size=50% tmpfs "$STATE_DIR" 2>/dev/null || true
     LIVE_MNT="/run/diosix-live"
     mkdir -p "$LIVE_MNT"
     LIVE_OK=0
@@ -142,6 +142,8 @@ if grep -Eq '(^|[[:space:]])diosix\.mode=live($|[[:space:]])' \
                     *) cp -a "$item" "$STATE_DIR"/ 2>/dev/null || true ;;
                 esac
             done
+            chmod 700 "${STATE_DIR}/keys" 2>/dev/null || true
+            chmod 600 "${STATE_DIR}/keys/"* 2>/dev/null || true
             echo "Mounted read-only live storage from $dev."
             break
         fi
@@ -156,6 +158,8 @@ elif grep -Eq '(^|[[:space:]])diosix\.mode=(ephemeral|install)($|[[:space:]])' \
         if [ -b "$dev" ] && mount -t ext4 -o ro "$dev" "$LIVE_MNT" \
            2>/dev/null; then
             cp -a "$LIVE_MNT"/* "$STATE_DIR"/ 2>/dev/null || true
+            chmod 700 "${STATE_DIR}/keys" 2>/dev/null || true
+            chmod 600 "${STATE_DIR}/keys/"* 2>/dev/null || true
             umount "$LIVE_MNT" 2>/dev/null || true
             echo "Staged ephemeral live storage from $dev into RAM."
             break

@@ -12,6 +12,7 @@ const common = @import("common.zig");
 const net_http = @import("net/http.zig");
 const ssh = @import("ssh.zig");
 const sysconfig = @import("sysconfig.zig");
+pub const appliance = @import("swarm/appliance.zig");
 pub const client_mod = @import("swarm/client.zig");
 pub const enroll = @import("swarm/enroll.zig");
 pub const envelope = @import("swarm/envelope.zig");
@@ -26,6 +27,10 @@ const SwarmSubcmd = enum {
     @"allow-peer",
     propose,
     sync,
+    bootstrap,
+    @"guest-init",
+    resources,
+    @"validate-appliance",
     help,
     @"--help",
     @"-h",
@@ -38,6 +43,9 @@ const SwarmOption = enum {
     @"-d",
     @"--file",
     @"-f",
+    @"--bundle",
+    @"-b",
+    @"--require-signed",
     @"--trust-principal",
     @"--json",
     @"-j",
@@ -58,8 +66,12 @@ fn printSwarmUsage() void {
         \\  {s} swarm allow-peer <node_pubkey_hex|file> [--json]
         \\  {s} swarm propose --file <toml> [-j] Broadcast Charter proposal
         \\  {s} swarm sync [--json]              Refresh status with peers
+        \\  {s} swarm bootstrap [--json]         Bootstrap Root Swarm Appliance
+        \\  {s} swarm guest-init [--json]        Sync & run signed guest startup
+        \\  {s} swarm resources [--json]         Show host & proportional quotas
+        \\  {s} swarm validate-appliance -b DIR  Validate declarative swarm dir
         \\
-    , .{ exe, exe, exe, exe, exe, exe, exe });
+    , .{ exe, exe, exe, exe, exe, exe, exe, exe, exe, exe, exe });
 }
 
 fn freeJoinResponse(alloc: std.mem.Allocator, r: server.JoinResponse) void {
@@ -424,12 +436,21 @@ pub fn cmdSwarm(
         .@"allow-peer" => enroll.cmdAllowPeer(allocator, args, json_f),
         .propose => cmdPropose(allocator, client, args, json_f),
         .sync => cmdSync(allocator, client, json_f),
+        .bootstrap => appliance.cmdBootstrap(client, json_f),
+        .@"guest-init" => appliance.cmdGuestInit(client, json_f),
+        .resources => appliance.cmdResources(client, json_f),
+        .@"validate-appliance" => appliance.cmdValidateAppliance(
+            allocator,
+            args,
+            json_f,
+        ),
         .help, .@"--help", .@"-h" => printSwarmUsage(),
     }
 }
 
 test "swarm: subcommand enum and submodule declarations compile" {
     std.testing.refAllDecls(@This());
+    _ = appliance;
     _ = client_mod;
     _ = enroll;
     _ = protocol;

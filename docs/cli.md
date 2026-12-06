@@ -1196,7 +1196,8 @@ transmission control protocol (TCP) port `8486` (`iptables.conf` blocks child VM
 access to port `8486` over `diosix0` to preserve strict tree isolation).
 
 ```bash
-dsx swarm <status|serve|join|enroll-peer|allow-peer|propose|sync> [options]
+dsx swarm <status|serve|join|enroll-peer|allow-peer|propose|sync|
+  bootstrap|guest-init|resources|validate-appliance> [options]
 ```
 
 Subcommands:
@@ -1226,6 +1227,21 @@ Subcommands:
   an authenticated `ML-KEM-1024` + HKDF-SHA-384 + AES-256-GCM envelope signed
   by the sender's `ML-DSA-87` identity key.
 * `sync [--json]`: Refreshes peer liveness and state across the local peer list.
+* `bootstrap [--json]`: Bootstraps a Swarm Appliance on Root by syncing
+  `swarm.toml` LLM settings, executing verified `startup/root.sh`, spawning
+  Stewards with proportional quotas, and sealing the Charter and bundle in
+  M-mode.
+* `guest-init [--json]`: Verifies a child guest startup script against M-mode
+  Charter state and executes `/etc/diosix/startup.sh` once before File
+  Integrity Monitoring (FIM) initialization.
+* `resources [--json]`: Queries M-mode `GET_HV_INFO` and `GET_INFO` counters to
+  report host physical central processing units (pCPUs), random-access memory
+  (RAM), and derived proportional Swarm Appliance quotas.
+* `validate-appliance <-b|--bundle DIR> [--require-signed] [--json]`: Validates
+  a declarative `swarms/<name>/` directory (`swarm.toml`, `charter.toml`,
+  prompts, skills, and startup scripts), checking Module-Lattice Digital
+  Signature Algorithm (ML-DSA-87) and Secure Hash Algorithm 384 (SHA-384)
+  integrity when signed or `--require-signed` is passed.
 
 Examples:
 ```bash
@@ -1233,6 +1249,8 @@ dsx swarm serve --daemon
 dsx swarm allow-peer /tmp/peer.pub --json
 dsx swarm join 10.0.2.12 --trust-principal /etc/diosix/principal.pub --json
 dsx swarm propose --file /etc/diosix/charter.toml --json
+dsx swarm resources --json
+dsx swarm validate-appliance -b swarms/ha-service-mesh --require-signed --json
 ```
 
 ---
