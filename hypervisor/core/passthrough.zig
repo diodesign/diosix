@@ -13,17 +13,15 @@ const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const interface = @import("interface").sbi;
 const sbi_core = @import("sbi.zig");
 const ipc = @import("sbi/ipc.zig");
-const main = @import("../main.zig");
 
 pub const plic = @import("passthrough/plic.zig");
 pub const handleDelegateChildIrq = plic.handleDelegateChildIrq;
 pub const handleMachineExternalIrq = plic.handleMachineExternalIrq;
 pub const maybeNotifyGuestPlicWrite = plic.maybeNotifyGuestPlicWrite;
 pub const hasActiveDelegatedIrqs = plic.hasActiveDelegatedIrqs;
-pub const test_plic_base = &plic.test_plic_base;
 
 pub const MAX_MAPPED_MMIO_REGIONS: usize = 64;
-const HOST_PLIC_PROTECT_BYTES: usize = 0x40_0000;
+const HOST_PLIC_PROTECT_BYTES: usize = VIRT_PLIC_SIZE;
 const HOST_CLINT_PROTECT_BYTES: usize = 0x1_0000;
 
 const VIRT_CLINT_BASE: u64 = 0x0200_0000;
@@ -37,6 +35,7 @@ var mmio_lock = atomic.SpinLock.init();
 
 const MappedMmioRegion = struct {
     active: bool = false,
+    releasing: bool = false,
     guest_id: usize = 0,
     host_pa: u64 = 0,
     child_gpa: u64 = 0,
@@ -78,7 +77,7 @@ fn overlapsHostForbidden(
             parent.space.base_hpa,
             parent.space.range_size,
         )) return true;
-    if (main.global_root_vm) |root| {
+    if (guest_mod.loadGlobalRootVm()) |root| {
         if (root != parent and root.space.base_hpa != 0 and
             root.space.range_size > 0 and rangesOverlap(
             host_pa,
@@ -97,7 +96,7 @@ fn overlapsHostForbidden(
             return true;
         }
     }
-    if (plic.test_plic_base) |b| {
+    if (plic.getTestPlicBase()) |b| {
         if (rangesOverlap(host_pa, size, b, HOST_PLIC_PROTECT_BYTES)) {
             return true;
         }
@@ -145,6 +144,14 @@ pub fn handleMapChildMmio(
 ) void {
     const parent = vc.getGuest();
     const F = interface.MmioPassFlags;
+    if (guest_mod.containment_mod.effectiveContainmentMode(parent) == .jail) {
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
+            parent,
+            interface.DIOSIX.MAP_CHILD_MMIO,
+            0,
+        );
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
     var args = parent.space.readGuestStruct(
         interface.MapChildMmioArgs,
         args_gpa,
@@ -158,12 +165,39 @@ pub fn handleMapChildMmio(
     if ((args.flags & ~F.VALID_MASK) != 0) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
-    if (args.child_id < guest_mod.CID_FIRST_CHILD) {
+    const parent_trusted = parent.loadTrusted();
+    if ((args.flags & F.QUERY_RAM) == 0 and
+        !parent_trusted and !parent.has_host_passthrough)
+    {
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
+            parent,
+            interface.DIOSIX.MAP_CHILD_MMIO,
+            args.host_pa,
+        );
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
-    const child = parent.getGuestByCid(args.child_id) orelse
+    if (args.child_id < guest_mod.CID_FIRST_CHILD) {
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
+            parent,
+            interface.DIOSIX.MAP_CHILD_MMIO,
+            args.child_id,
+        );
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
+    const cid = std.math.cast(usize, args.child_id) orelse
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    if (child.parent != parent or ipc.isChildConfidentialLocked(child)) {
+    const child = parent.acquireGuestByCid(cid) orelse
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    defer child.releaseRef();
+
+    if (child.loadParent() != parent or ipc.isChildConfidentialLocked(child) or
+        guest_mod.containment_mod.effectiveContainmentMode(child) == .jail)
+    {
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
+            parent,
+            interface.DIOSIX.MAP_CHILD_MMIO,
+            cid,
+        );
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
 
@@ -176,7 +210,7 @@ pub fn handleMapChildMmio(
                 0,
             );
         }
-        const can_hpa = (parent.is_trusted or parent.has_host_passthrough) and
+        const can_hpa = (parent_trusted or parent.has_host_passthrough) and
             child.is_dma_trusted and child.space.is_ram_allocated;
         args.child_gpa = child.space.base_gpa;
         args.size = child.space.range_size;
@@ -194,9 +228,6 @@ pub fn handleMapChildMmio(
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_SUCCESS, 0);
     }
 
-    if (!parent.is_trusted and !parent.has_host_passthrough) {
-        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-    }
     if (child.target_arch != .riscv64 or child.space.mode != .h_paging) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
     }
@@ -232,10 +263,13 @@ pub fn handleMapChildMmio(
 
     const s = mmio_lock.lock();
     defer mmio_lock.unlock(s);
+    if (child.loadState() != .valid) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
 
     var free_slot: ?*MappedMmioRegion = null;
     for (&mmio_regions) |*r| {
-        if (!r.active) {
+        if (!r.active and !r.releasing) {
             if (free_slot == null) free_slot = r;
             continue;
         }
@@ -277,6 +311,7 @@ pub fn handleMapChildMmio(
 
     slot.* = .{
         .active = true,
+        .releasing = false,
         .guest_id = child.id,
         .host_pa = args.host_pa,
         .child_gpa = args.child_gpa,
@@ -298,7 +333,8 @@ pub fn releaseAllForGuest(g: *guest_mod.Guest) void {
             if (r.active and r.guest_id == g.id) {
                 unmap_list[unmap_count] = r.*;
                 unmap_count += 1;
-                r.* = .{};
+                r.active = false;
+                r.releasing = true;
             }
         }
     }
@@ -306,174 +342,20 @@ pub fn releaseAllForGuest(g: *guest_mod.Guest) void {
     for (unmap_list[0..unmap_count]) |r| {
         g.space.unmap(@intCast(r.child_gpa), @intCast(r.size));
     }
-    if (unmap_count > 0 and riscv.hasHExtension()) riscv.hfenceGvma();
+    if (unmap_count > 0) {
+        if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+        @import("pcore.zig").invalidateRemoteStage2Tlbs();
+
+        const s = mmio_lock.lock();
+        defer mmio_lock.unlock(s);
+        for (&mmio_regions) |*r| {
+            if (r.releasing and r.guest_id == g.id) r.* = .{};
+        }
+    }
 }
 
-test "passthrough: DMA-trust gate, exclusions, QUERY_RAM, and reuse" {
+test "passthrough module declarations" {
     _ = plic;
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    resetForTest();
-    defer resetForTest();
-    riscv.initMockHardware();
-
-    var phys_test = try physmem.initForTest(alloc, 256);
-    defer phys_test.deinit();
-
-    const parent = try guest_mod.createGuest(
-        alloc,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer parent.deinit();
-    const p_page = try physmem.allocPage();
-    try parent.space.map(
-        0x8000_0000,
-        p_page,
-        physmem.PageSize,
-        sv39x4.PTEFlags.leaf_rw_user,
-    );
-    physmem.decrementPageRef(p_page);
-
-    var pvc = vcore.VirtualCore.init(0, parent, 0x8000_0000, 0, .normal);
-    var tctx: riscv.ThreadContext = @splat(0);
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    parent.quotas.max_ram_pages = 256;
-
-    var bad_args = interface.MapChildMmioArgs{
-        .child_id = child.local_cid,
-        .host_pa = 0x8000_0000,
-        .child_gpa = 0x3000_0000,
-        .size = 0x1000,
-        .flags = interface.MmioPassFlags.READ_ONLY,
-    };
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        bad_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
-
-    var mmio_args = interface.MapChildMmioArgs{
-        .child_id = child.local_cid,
-        .host_pa = 0x3000_0000,
-        .child_gpa = 0x3000_0000,
-        .size = 0x2000,
-        .flags = 0,
-    };
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
-
-    mmio_args.flags = interface.MmioPassFlags.READ_ONLY;
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-
-    bad_args = .{
-        .child_id = child.local_cid,
-        .host_pa = 0x5000_0000,
-        .child_gpa = VIRT_PLIC_BASE,
-        .size = 0x1000,
-        .flags = interface.MmioPassFlags.READ_ONLY,
-    };
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        bad_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
-
-    child.is_dma_trusted = true;
-    try parent.setQuota(.{
-        .target_cid = child.local_cid,
-        .max_ram_pages = 4,
-    });
-    mmio_args = .{
-        .child_id = child.local_cid,
-        .flags = interface.MmioPassFlags.QUERY_RAM,
-    };
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-    const q = try parent.space.readGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-    );
-    try testing.expect(q.host_pa != 0);
-    if (q.host_pa + q.size <= sv39x4.MAX_GPA) {
-        try testing.expectEqual(q.child_gpa, q.host_pa);
-    } else {
-        try testing.expectEqual(@as(u64, 0x8000_0000), q.child_gpa);
-    }
-    try testing.expectEqual(@as(u64, 4 * physmem.PageSize), q.size);
-
-    mmio_args = .{
-        .child_id = child.local_cid,
-        .host_pa = 0x4000_0000,
-        .child_gpa = 0x4000_0000,
-        .size = 0x2000,
-        .flags = interface.MmioPassFlags.DMA_TRUSTED,
-    };
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-
-    const child2 = try parent.createChild(false, .riscv64, 1);
-    defer child2.deinit();
-    child2.is_dma_trusted = true;
-    mmio_args.child_id = child2.local_cid;
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    const busy: usize = @bitCast(sbi_core.SBI_ERR_ALREADY_AVAILABLE);
-    try testing.expectEqual(busy, tctx[sbi_core.A0_REG]);
-
-    releaseAllForGuest(child);
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-
-    child2.is_confidential = true;
-    child2.findVcore(0).?.setState(.ready);
-    mmio_args.flags = interface.MmioPassFlags.QUERY_RAM;
-    try parent.space.writeGuestStruct(
-        interface.MapChildMmioArgs,
-        0x8000_0000,
-        mmio_args,
-    );
-    handleMapChildMmio(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
+    _ = @import("passthrough/tests.zig");
+    std.testing.refAllDecls(@This());
 }

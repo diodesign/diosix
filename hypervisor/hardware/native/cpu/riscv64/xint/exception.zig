@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const emulation = @import("emulation");
 const debug = @import("../../../../../core/debug.zig");
 const interface = @import("interface").riscv;
 const riscv = @import("../mod.zig");
@@ -11,10 +12,18 @@ const sv39x4 = @import("../sv39x4.zig");
 const xint = @import("../xint.zig");
 const csr_emu = @import("csr.zig");
 const mmio_emu = @import("mmio.zig");
+const fatal = @import("fatal.zig");
 const pcore = @import("../../../../../core/pcore.zig");
 const vcore = @import("../../../../../core/vcore.zig");
+const guest_mod = @import("../../../../../core/guest.zig");
 const sbi = @import("../../../../../core/sbi.zig");
+const charter = @import("../../../../../core/sbi/charter.zig");
 const scheduler = @import("../../../../../core/scheduler.zig");
+
+pub const fatalException = fatal.fatalException;
+pub const handleGuestCrash = fatal.handleGuestCrash;
+
+const STVEC_MODE_MASK: usize = 0b11;
 
 /// Handle a synchronous exception trapped to M-mode.
 pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
@@ -68,7 +77,6 @@ pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             if (pcpu.active_vcore) |vc_raw| {
                 const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
                 if (vc.exec_path == .emulated) {
-                    // Emulator runner yielding: advance PC past ECALL.
                     vc.getNativeMachine().mepc += riscv.Instr.INSN_SIZE_BYTES;
                     scheduler.schedule();
                 } else if (irq.cause == .machine_environment_call) {
@@ -110,42 +118,36 @@ pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     }
 }
 
-const STVEC_MODE_MASK: usize = 0b11;
-
-fn handleGuestCrash(
+fn reflectAccessFault(
     vc: *vcore.VirtualCore,
     irq: xint.IRQ,
     context: *riscv.ThreadContext,
 ) void {
-    const g = vc.getGuest();
-    if (!g.has_host_passthrough) {
-        if (g.isActiveRoot()) {
-            sbi.terminateOrRestart(g, 1);
-        } else {
-            g.terminateWithCode(1);
-            scheduler.schedule();
-        }
-        return;
-    }
-    fatalException(irq, context);
+    var access_irq = irq;
+    access_irq.cause = switch (irq.cause) {
+        .guest_instruction_page_fault => .instruction_access,
+        .guest_load_page_fault => .load_access,
+        .guest_store_page_fault => .store_access,
+        else => .load_access,
+    };
+    reflectExceptionToGuest(vc, access_irq) catch {
+        handleGuestCrash(vc, irq, context);
+    };
+}
+
+fn requiredStage2Perm(cause: riscv.Cause) u64 {
+    return switch (cause) {
+        .guest_instruction_page_fault => sv39x4.PTEFlags.execute,
+        .guest_load_page_fault => sv39x4.PTEFlags.read,
+        .guest_store_page_fault => sv39x4.PTEFlags.write,
+        else => 0,
+    };
 }
 
 fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     const pcpu = pcore.this();
     const vc_raw = pcpu.active_vcore orelse return;
     const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-
-    var gpa: usize = 0;
-    if (riscv.hasHExtension()) {
-        const mtval2 = riscv.readMtval2();
-        const htval_val = riscv.readHtval();
-        gpa = if (mtval2 != 0) mtval2 else htval_val;
-        // Per the RISC-V Hypervisor specification, mtval2 and htval hold
-        // the guest physical address shifted right by 2 bits.
-        if (gpa != 0) gpa <<= interface.HTVAL_GPA_SHIFT;
-    } else {
-        gpa = irq.val;
-    }
 
     if (!riscv.hasHExtension()) {
         var reflected_irq = irq;
@@ -162,6 +164,9 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         return;
     }
 
+    // Use mtval2 exclusively for G-stage faults so a stale htval cannot
+    // misdirect faults at GPA 0x0.
+    const gpa = riscv.readMtval2() << interface.HTVAL_GPA_SHIFT;
     const g = vc.getGuest();
     if (!g.has_host_passthrough and
         mmio_emu.emulateStage2MmioFault(vc, irq, gpa, context, 0))
@@ -169,24 +174,48 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         _ = @atomicRmw(u64, &g.quotas.mmio_traps, .Add, 1, .monotonic);
         return;
     }
+
+    const is_virtual_mmio = !g.has_host_passthrough and blk: {
+        const g32 = std.math.cast(u32, gpa) orelse break :blk false;
+        break :blk emulation.Bus.isMmioAddr(g32);
+    };
+    if (is_virtual_mmio) {
+        reflectAccessFault(vc, irq, context);
+        return;
+    }
+
     _ = @atomicRmw(u64, &g.quotas.stage2_faults, .Add, 1, .monotonic);
     const is_anon_dram = (g.space.base_hpa == 0 and
         gpa >= g.space.base_gpa and
         (gpa - g.space.base_gpa) < g.space.range_size);
     const was_unmapped = is_anon_dram and
         ((g.space.translateGPA(gpa) catch null) == null);
-    const allow_2m = was_unmapped and
-        g.checkRamQuota(sv39x4.MEGAPAGE_PAGES);
-    if (was_unmapped and !allow_2m and !g.checkRamQuota(1)) {
-        debug.printf("Fault: GPA 0x{x} exceeded guest RAM quota\n", .{gpa});
-        g.onMemoryPoolExhausted();
-        if (!g.has_host_passthrough) {
-            scheduler.schedule();
-            return;
+
+    var reserved: usize = 0;
+    if (was_unmapped) {
+        if (g.tryReserveRamQuota(sv39x4.MEGAPAGE_PAGES)) {
+            reserved = sv39x4.MEGAPAGE_PAGES;
+        } else if (g.tryReserveRamQuota(1)) {
+            reserved = 1;
+        } else {
+            debug.printf("Fault: GPA 0x{x} exceeded guest RAM quota\n", .{gpa});
+            g.onMemoryPoolExhausted();
+            if (!g.has_host_passthrough) {
+                scheduler.schedule();
+                return;
+            }
         }
     }
-    const mapped_pages = g.space.handleFaultPages(gpa, allow_2m) catch |err| {
-        if (was_unmapped and err == error.OutOfMemory) {
+
+    const req_perm = requiredStage2Perm(irq.cause);
+    const allow_2m = (reserved == sv39x4.MEGAPAGE_PAGES);
+    const mapped_pages = g.space.handleFaultPages(
+        gpa,
+        req_perm,
+        allow_2m,
+    ) catch |err| {
+        if (reserved > 0) g.releaseQuota(reserved, 0);
+        if (err == error.OutOfMemory) {
             g.onMemoryPoolExhausted();
             if (!g.has_host_passthrough) {
                 scheduler.schedule();
@@ -194,13 +223,20 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             }
         }
         if (!g.has_host_passthrough) {
+            const is_sealed_steward = (g.is_steward or g.is_standby_root) and
+                charter.isCharterSealed();
+            if (is_sealed_steward) {
+                reflectAccessFault(vc, irq, context);
+                return;
+            }
             debug.printf(
-                "Fault: Guest VM (ID {}, CID {}) accessed GPA 0x{x} beyond " ++
-                    "its RAM limit (0x{x}..0x{x}). Terminating.\n",
+                "Fault: Guest VM (ID {}, CID {}) faulted GPA 0x{x} " ++
+                    "({s}; range 0x{x}..0x{x}).\n",
                 .{
                     g.id,
                     g.local_cid,
                     gpa,
+                    @errorName(err),
                     g.space.base_gpa,
                     g.space.base_gpa +| g.space.range_size,
                 },
@@ -208,6 +244,13 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             if (g.isActiveRoot()) {
                 sbi.terminateOrRestart(g, 1);
             } else {
+                guest_mod.tripwire_mod.recordSecurityTrap(
+                    g,
+                    .stage2_guard_fault,
+                    0,
+                    gpa,
+                    true,
+                );
                 g.terminateWithCode(1);
                 scheduler.schedule();
             }
@@ -217,19 +260,20 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             "Fault: GPA 0x{x} resolution failed: {s}\n",
             .{ gpa, @errorName(err) },
         );
-        var access_irq = irq;
-        access_irq.cause = switch (irq.cause) {
-            .guest_instruction_page_fault => .instruction_access,
-            .guest_load_page_fault => .load_access,
-            .guest_store_page_fault => .store_access,
-            else => .load_access,
-        };
-        reflectExceptionToGuest(vc, access_irq) catch {
-            handleGuestCrash(vc, irq, context);
-        };
+        reflectAccessFault(vc, irq, context);
         return;
     };
-    if (was_unmapped and mapped_pages > 0) g.consumeQuota(mapped_pages, 0);
+
+    if (reserved > 0) {
+        if (mapped_pages < reserved) {
+            g.releaseQuota(reserved - mapped_pages, 0);
+        } else if (mapped_pages > reserved) {
+            g.consumeQuota(mapped_pages - reserved, 0);
+        }
+    } else if (was_unmapped and mapped_pages > 0) {
+        g.consumeQuota(mapped_pages, 0);
+    }
+
     if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
         if (mapped_pages > 1) {
             riscv.hfenceGvmaVmid(g.vmid);
@@ -291,10 +335,9 @@ pub fn reflectExceptionToGuest(
     const base = gs.vstvec & ~STVEC_MODE_MASK;
     if (base == 0) {
         debug.printf(
-            "FATAL: Reflecting exception to NULL vstvec — terminating guest.\n",
+            "FATAL: Reflecting exception to NULL vstvec — returning error.\n",
             .{},
         );
-        vc.getGuest().terminateWithCode(1);
         return error.InvalidAddress;
     }
 
@@ -306,142 +349,14 @@ pub fn reflectExceptionToGuest(
     }
 }
 
-var fatal_exception_active = std.atomic.Value(bool).init(false);
-var cpu_in_fatal = std.mem.zeroes([pcore.MAX_SYSTEM_CORES]bool);
-
-/// Handle an unrecoverable exception in M-mode or an unhandled guest crash.
-pub fn fatalException(
-    irq: xint.IRQ,
-    context: ?*riscv.ThreadContext,
-) void {
-    if (irq.privilege_mode != .machine) {
-        const pcpu = pcore.this();
-        if (pcpu.active_vcore) |vc_raw| {
-            const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-            const g = vc.getGuest();
-            if (!g.has_host_passthrough) {
-                debug.printf(
-                    "\nChild guest VM (ID {}) crashed at PC 0x{x} " ++
-                        "(cause: {s}, MTVAL: 0x{x}). Terminating subtree.\n",
-                    .{
-                        g.id,
-                        irq.pc,
-                        @tagName(irq.cause),
-                        riscv.readMtval(),
-                    },
-                );
-                if (g.isActiveRoot()) {
-                    sbi.terminateOrRestart(g, 1);
-                } else {
-                    g.terminateWithCode(1);
-                    scheduler.schedule();
-                }
-                return;
-            }
-        }
-    }
-
-    const cpu_id = pcore.this().cpu_core_id;
-    if (cpu_id < cpu_in_fatal.len) {
-        if (cpu_in_fatal[cpu_id]) {
-            const rec_msg = "\n!REC!\n";
-            for (rec_msg) |ch| debug.hw_putchar(ch);
-            while (true) {}
-        }
-        cpu_in_fatal[cpu_id] = true;
-    }
-
-    if (fatal_exception_active.swap(true, .seq_cst)) {
-        while (true) {}
-    }
-
-    debug.releaseLocksForCrash();
-    debug.printf("\nBug! Fatal exception\n", .{});
-    debug.printf(
-        "Cause: {s} (0x{x})\n",
-        .{ @tagName(irq.cause), @backingInt(irq.cause) },
-    );
-    debug.printf("Privilege: {s}\n", .{@tagName(irq.privilege_mode)});
-    debug.printf("PC: 0x{x}, SP: 0x{x}\n", .{ irq.pc, irq.sp });
-    debug.printf(
-        "HTVAL: 0x{x}, MTVAL: 0x{x}\n",
-        .{ riscv.readHtval(), riscv.readMtval() },
-    );
-
-    if (context) |ctx| {
-        debug.printf("Registers:\n", .{});
-        debug.printf(
-            " ra: 0x{x}, gp: 0x{x}, tp: 0x{x}\n",
-            .{ ctx[1], ctx[3], ctx[4] },
-        );
-        debug.printf(
-            " t0: 0x{x}, t1: 0x{x}, t2: 0x{x}\n",
-            .{ ctx[5], ctx[6], ctx[7] },
-        );
-        debug.printf(" s0/fp: 0x{x}, s1: 0x{x}\n", .{ ctx[8], ctx[9] });
-        debug.printf(
-            " a0: 0x{x}, a1: 0x{x}, a2: 0x{x}, a3: 0x{x}\n",
-            .{ ctx[10], ctx[11], ctx[12], ctx[13] },
-        );
-        debug.printf(
-            " a4: 0x{x}, a5: 0x{x}, a6: 0x{x}, a7: 0x{x}\n",
-            .{ ctx[14], ctx[15], ctx[16], ctx[17] },
-        );
-        debug.printf(
-            " s2-s11: 0x{x} 0x{x} 0x{x} 0x{x} 0x{x} " ++
-                "0x{x} 0x{x} 0x{x} 0x{x} 0x{x}\n",
-            .{
-                ctx[18], ctx[19], ctx[20], ctx[21], ctx[22],
-                ctx[23], ctx[24], ctx[25], ctx[26], ctx[27],
-            },
-        );
-        debug.printf(
-            " t3-t6: 0x{x} 0x{x} 0x{x} 0x{x}\n",
-            .{ ctx[28], ctx[29], ctx[30], ctx[31] },
-        );
-    }
-
-    if (irq.privilege_mode == .machine) {
-        debug.printf("Hypervisor crashed. Halting.\n", .{});
-        pcore.parkOtherCores();
-        while (true) {
-            riscv.pause();
-        }
-    } else {
-        debug.printf("Guest environment crashed. Terminating subtree.\n", .{});
-        const pcpu = pcore.this();
-        if (pcpu.active_vcore) |vc_raw| {
-            const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-            const g = vc.getGuest();
-            sbi.terminateOrRestart(g, 1);
-            if (g.has_host_passthrough) {
-                debug.printf("Root VM crashed. Halting host.\n", .{});
-                pcore.parkOtherCores();
-                while (true) {
-                    riscv.pause();
-                }
-            }
-        } else {
-            debug.printf(
-                "No active vcore found for guest crash. Halting.\n",
-                .{},
-            );
-            pcore.parkOtherCores();
-            while (true) {
-                riscv.pause();
-            }
-        }
-    }
-}
-
 test "exception: reflectExceptionToGuest maps virtual_instruction" {
+    _ = fatal;
     std.testing.refAllDecls(@This());
     _ = mmio_emu;
     riscv.initMockHardware();
     const physmem = @import("../../../../../core/physmem.zig");
     var phys_test = try physmem.initForTest(std.testing.allocator, 2048);
     defer phys_test.deinit();
-    const guest_mod = @import("../../../../../core/guest.zig");
     const g = try guest_mod.createGuest(
         std.testing.allocator,
         false,
@@ -454,6 +369,22 @@ test "exception: reflectExceptionToGuest maps virtual_instruction" {
     );
     defer g.deinit();
     var vc = vcore.VirtualCore.init(0, g, 0x80000000, 0x80001000, .normal);
+
+    // NULL vstvec must return error without prematurely killing guest state.
+    try std.testing.expectError(
+        error.InvalidAddress,
+        reflectExceptionToGuest(&vc, .{
+            .severity = .fatal,
+            .privilege_mode = .supervisor,
+            .irq_type = .exception,
+            .cause = .illegal_instruction,
+            .pc = 0x80001000,
+            .sp = 0x80009000,
+            .val = 0,
+        }),
+    );
+    try std.testing.expectEqual(guest_mod.GuestState.valid, g.loadState());
+
     vc.getNativeGuestState().vstvec = 0x80200001; // vectored mode bit set
     vc.getNativeGuestState().vsstatus = riscv.SSTATUS.SIE;
 

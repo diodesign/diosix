@@ -55,13 +55,44 @@ jobs:
             diosix-ubuntu sh -ec '
               ./scripts/build.sh
               ./scripts/make_live_image.sh
+              python3 -B -c "
+import re, shutil, subprocess
+od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
+out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
+lines = out.splitlines()
+bad = []
+for i, l in enumerate(lines):
+    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
+    if m and abs(int(m.group(1), 0)) >= 16384:
+        bad.append(abs(int(m.group(1), 0)))
+    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
+    if m2 and i >= 2:
+        r = m2.group(1)
+        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
+        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
+        if ml and ma:
+            v = int(ml.group(1), 0)
+            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
+            sz = abs(hi + int(ma.group(1), 0))
+            if 16384 <= sz < 0x100000:
+                bad.append(sz)
+assert not bad, f\"Oversized M-mode stack frames: {bad}\"
+print(\"M-mode stack frame check OK (< 16384 bytes).\")
+"
             '
 
-      - name: Run full-stack QEMU integration tests
+      - name: Run full-stack QEMU integration and security tests
         run: |
           docker run --rm \
             -v diosix-ubuntu-zig-out:/diosix/zig-out \
-            diosix-ubuntu python3 scripts/test_manifest_integration.py
+            diosix-ubuntu sh -ec '
+              python3 -B scripts/run_swarm.py --self-test
+              python3 -B scripts/test_manifest_integration.py
+              python3 -B scripts/test_pqc.py
+              python3 -B scripts/test_tripwires.py
+              python3 -B scripts/test_tripwires_wave2.py
+              python3 -B scripts/test_tripwires_wave3.py
+            '
 
       - name: Clean up Docker image
         if: always()
@@ -104,13 +135,44 @@ jobs:
             diosix-fedora sh -ec '
               ./scripts/build.sh
               ./scripts/make_live_image.sh
+              python3 -B -c "
+import re, shutil, subprocess
+od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
+out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
+lines = out.splitlines()
+bad = []
+for i, l in enumerate(lines):
+    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
+    if m and abs(int(m.group(1), 0)) >= 16384:
+        bad.append(abs(int(m.group(1), 0)))
+    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
+    if m2 and i >= 2:
+        r = m2.group(1)
+        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
+        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
+        if ml and ma:
+            v = int(ml.group(1), 0)
+            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
+            sz = abs(hi + int(ma.group(1), 0))
+            if 16384 <= sz < 0x100000:
+                bad.append(sz)
+assert not bad, f\"Oversized M-mode stack frames: {bad}\"
+print(\"M-mode stack frame check OK (< 16384 bytes).\")
+"
             '
 
-      - name: Run full-stack QEMU integration tests
+      - name: Run full-stack QEMU integration and security tests
         run: |
           docker run --rm \
             -v diosix-fedora-zig-out:/diosix/zig-out \
-            diosix-fedora python3 scripts/test_manifest_integration.py
+            diosix-fedora sh -ec '
+              python3 -B scripts/run_swarm.py --self-test
+              python3 -B scripts/test_manifest_integration.py
+              python3 -B scripts/test_pqc.py
+              python3 -B scripts/test_tripwires.py
+              python3 -B scripts/test_tripwires_wave2.py
+              python3 -B scripts/test_tripwires_wave3.py
+            '
 
       - name: Clean up Docker image
         if: always()

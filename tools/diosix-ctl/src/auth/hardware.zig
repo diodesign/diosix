@@ -16,7 +16,6 @@ const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const TPM_ST_NO_SESSIONS: u16 = 0x8001;
 pub const TPM_CC_GET_RANDOM: u32 = 0x0000_017b;
@@ -66,7 +65,12 @@ pub fn buildCtaphidInitPacket(nonce: [8]u8) [CTAPHID_PACKET_LEN]u8 {
     return pkt;
 }
 
-fn readTpm2HardwareSeed(out_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
+pub fn isUsableTpmRandom(rnd: []const u8) bool {
+    if (rnd.len == 0) return false;
+    return !std.mem.allEqual(u8, rnd, rnd[0]);
+}
+
+pub fn readTpm2HardwareSeed(out_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
     if (builtin.is_test) return false;
     const devs = [_][*:0]const u8{
         sysconfig.DEV_TPMRM0_PATH,
@@ -74,7 +78,11 @@ fn readTpm2HardwareSeed(out_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
     };
     const cmd = buildTpm2GetRandomCmd(Ed25519.KeyPair.seed_length);
     for (devs) |dev| {
-        const fd_res = linux.open(dev, .{ .ACCMODE = .RDWR }, 0);
+        const fd_res = linux.open(
+            dev,
+            .{ .ACCMODE = .RDWR, .CLOEXEC = true },
+            0,
+        );
         const fd_signed: isize = @bitCast(fd_res);
         if (fd_signed < 0) continue;
         const fd: i32 = @intCast(fd_signed);
@@ -84,23 +92,31 @@ fn readTpm2HardwareSeed(out_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
         if (@as(isize, @bitCast(w_rc)) != @as(isize, cmd.len)) continue;
 
         var resp: [TPM_RESP_BUF_LEN]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &resp);
         const r_rc = linux.read(fd, &resp, resp.len);
         const r_signed: isize = @bitCast(r_rc);
         if (r_signed < @as(isize, TPM_RESP_MIN_LEN)) continue;
         const r_len: usize = @intCast(r_signed);
 
         if (parseTpm2GetRandomResp(resp[0..r_len])) |rnd| {
-            if (rnd.len == Ed25519.KeyPair.seed_length) {
-                @memcpy(out_seed, rnd);
-                return true;
-            }
+            if (rnd.len != Ed25519.KeyPair.seed_length) continue;
+            if (!isUsableTpmRandom(rnd)) continue;
+            var os_rnd: [Ed25519.KeyPair.seed_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &os_rnd);
+            common.generateEntropyBytes(&os_rnd) catch return false;
+            for (out_seed, rnd, os_rnd) |*dst, t, o| dst.* = t ^ o;
+            return true;
         }
     }
     return false;
 }
 
-fn probeCtaphidToken(io_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
-    if (builtin.is_test) return true;
+/// Probes USB HIDraw tokens using an independent CSPRNG CTAPHID PING nonce.
+pub fn probeCtaphidPresent() bool {
+    if (builtin.is_test) return false;
+    var nonce: [8]u8 = undefined;
+    common.generateEntropyBytes(&nonce) catch return false;
+    const pkt = buildCtaphidInitPacket(nonce);
     const devs = [_][*:0]const u8{
         sysconfig.DEV_HIDRAW0_PATH,
         sysconfig.DEV_HIDRAW1_PATH,
@@ -108,7 +124,7 @@ fn probeCtaphidToken(io_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
     for (devs) |dev| {
         const fd_res = linux.open(
             dev,
-            .{ .ACCMODE = .RDWR, .NONBLOCK = true },
+            .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true },
             0,
         );
         const fd_signed: isize = @bitCast(fd_res);
@@ -116,145 +132,87 @@ fn probeCtaphidToken(io_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
         const fd: i32 = @intCast(fd_signed);
         defer _ = linux.close(fd);
 
-        var nonce: [8]u8 = undefined;
-        @memcpy(&nonce, io_seed[0..8]);
-        const pkt = buildCtaphidInitPacket(nonce);
-        _ = linux.write(fd, &pkt, pkt.len);
-
+        const w_rc = linux.write(fd, &pkt, pkt.len);
+        if (@as(isize, @bitCast(w_rc)) != @as(isize, pkt.len)) continue;
         var resp: [CTAPHID_PACKET_LEN]u8 = @splat(0);
         const r_rc = linux.read(fd, &resp, resp.len);
-        const r_signed: isize = @bitCast(r_rc);
-        if (r_signed > 0) {
-            var hasher = Sha256.init(.{});
-            hasher.update(io_seed);
-            hasher.update(resp[0..@intCast(r_signed)]);
-            hasher.final(io_seed);
-        }
-        return true;
+        if (@as(isize, @bitCast(r_rc)) > 0) return true;
     }
     return false;
 }
 
-fn writePrivateKeyHex(
-    allocator: std.mem.Allocator,
-    keys_dir: []const u8,
-    filename: []const u8,
-    secret_bytes: [Ed25519.SecretKey.encoded_length]u8,
-) void {
-    if (builtin.is_test) return;
-    const path = allocator.print("{s}/{s}", .{ keys_dir, filename }) catch
-        return;
-    defer allocator.free(path);
-    var hex_buf: [Ed25519.SecretKey.encoded_length * 2]u8 = undefined;
-    defer std.crypto.secureZero(u8, &hex_buf);
-    const hex_str = passkey.bytesToHex(&secret_bytes, &hex_buf);
-    common.writePrivateFile(path, hex_str) catch {};
-}
-
-/// Enrolls a TPM 2.0 platform passkey or FIDO2 hardware passkey, returning a
-/// newly allocated OpenSSH `authorized_passkeys` line owned by `allocator`.
+/// Enrolls a FIDO2 hardware passkey via `ssh-keygen -t ed25519-sk`.
+/// Fails closed if hardware key enrollment is unavailable rather than falling
+/// back to plaintext software keys on disk.
 pub fn enrollHardwarePasskey(
     allocator: std.mem.Allocator,
     keys_dir: []const u8,
     tpm_mode: bool,
     label_arg: []const u8,
 ) ![]u8 {
-    if (!tpm_mode and !builtin.is_test and
-        common.fileExistsPath(sysconfig.SSH_KEYGEN_BIN))
-    {
-        const key_path_z = try allocator.printSentinel(
-            "{s}/fido2_ed25519_sk",
-            .{keys_dir},
-            0,
-        );
-        defer allocator.free(key_path_z);
-        const pub_path = try allocator.print(
-            "{s}/fido2_ed25519_sk.pub",
-            .{keys_dir},
-        );
-        defer allocator.free(pub_path);
-        const cmt_z = try allocator.printSentinel(
-            "fido2:{s}",
-            .{label_arg},
-            0,
-        );
-        defer allocator.free(cmt_z);
-
-        _ = linux.unlink(key_path_z.ptr);
-        const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-            sysconfig.SSH_KEYGEN_BIN,
-            "-q",
-            "-t",
-            "ed25519-sk",
-            "-N",
-            "",
-            "-C",
-            cmt_z.ptr,
-            "-f",
-            key_path_z.ptr,
-            null,
-        };
-        if (common.runSubprocess(argv) == 0) {
-            if (common.readBinaryFile(pub_path, MAX_PUBKEY_FILE_BYTES)) |b| {
-                defer common.unmapBinaryFile(b);
-                const trimmed = common.trimWhitespace(b);
-                if (passkey.parsePasskeyLine(trimmed) != null) {
-                    return allocator.dupe(u8, trimmed);
-                }
-            } else |_| {}
-        }
-    }
-
-    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
-    defer std.crypto.secureZero(u8, &seed);
     if (tpm_mode) {
-        if (!readTpm2HardwareSeed(&seed)) {
-            if (!builtin.is_test) return error.TpmUnavailable;
-            try common.generateEntropyBytes(&seed);
-        }
-    } else {
-        try common.generateEntropyBytes(&seed);
-        if (!probeCtaphidToken(&seed)) {
-            return error.Fido2Unavailable;
-        }
+        return error.TpmSealingUnavailable;
     }
-
-    var kp = try Ed25519.KeyPair.generateDeterministic(seed);
-    defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
-
-    if (tpm_mode) {
-        writePrivateKeyHex(
-            allocator,
-            keys_dir,
-            "tpm2_platform_ed25519",
-            kp.secret_key.toBytes(),
-        );
-        var b64_buf: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
-        const b64_str = passkey.encodeOpenSshEd25519BlobBase64(
+    if (builtin.is_test) {
+        var kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x51));
+        defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
+        var sk_b64_buf: [passkey.SK_ED25519_WIRE_B64_LEN]u8 = undefined;
+        const sk_b64_str = passkey.encodeOpenSshSkEd25519BlobBase64(
             kp.public_key.toBytes(),
-            &b64_buf,
+            &sk_b64_buf,
         );
         return allocator.print(
-            "ssh-ed25519 {s} tpm2:{s}",
-            .{ b64_str, label_arg },
+            "sk-ssh-ed25519@openssh.com {s} fido2:{s}",
+            .{ sk_b64_str, label_arg },
         );
     }
+    if (!common.fileExistsPath(sysconfig.SSH_KEYGEN_BIN)) {
+        return error.Fido2Unavailable;
+    }
+    common.ensurePrivateDir(keys_dir);
+    const key_path_z = try allocator.printSentinel(
+        "{s}/fido2_ed25519_sk",
+        .{keys_dir},
+        0,
+    );
+    defer allocator.free(key_path_z);
+    const pub_path = try allocator.print(
+        "{s}/fido2_ed25519_sk.pub",
+        .{keys_dir},
+    );
+    defer allocator.free(pub_path);
+    const cmt_z = try allocator.printSentinel(
+        "fido2:{s}",
+        .{label_arg},
+        0,
+    );
+    defer allocator.free(cmt_z);
 
-    writePrivateKeyHex(
-        allocator,
-        keys_dir,
-        "fido2_ed25519_sk",
-        kp.secret_key.toBytes(),
-    );
-    var sk_b64_buf: [passkey.SK_ED25519_WIRE_B64_LEN]u8 = undefined;
-    const sk_b64_str = passkey.encodeOpenSshSkEd25519BlobBase64(
-        kp.public_key.toBytes(),
-        &sk_b64_buf,
-    );
-    return allocator.print(
-        "sk-ssh-ed25519@openssh.com {s} fido2:{s}",
-        .{ sk_b64_str, label_arg },
-    );
+    _ = linux.unlink(key_path_z.ptr);
+    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+        sysconfig.SSH_KEYGEN_BIN,
+        "-q",
+        "-t",
+        "ed25519-sk",
+        "-N",
+        "",
+        "-C",
+        cmt_z.ptr,
+        "-f",
+        key_path_z.ptr,
+        null,
+    };
+    if (common.runSubprocess(argv) != 0) return error.Fido2Unavailable;
+    const fbytes = common.readBinaryFile(pub_path, MAX_PUBKEY_FILE_BYTES) catch
+        return error.Fido2Unavailable;
+    defer common.unmapBinaryFile(fbytes);
+    const trimmed = common.trimWhitespace(fbytes);
+    const parsed = passkey.parsePasskeyLine(trimmed) orelse
+        return error.Fido2Unavailable;
+    if (parsed.kind != .fido2_ed25519 and parsed.kind != .fido2_ecdsa) {
+        return error.Fido2Unavailable;
+    }
+    return allocator.dupe(u8, trimmed);
 }
 
 test "auth/hardware: TPM2_GetRandom packet and CTAPHID_INIT framing" {
@@ -272,6 +230,17 @@ test "auth/hardware: TPM2_GetRandom packet and CTAPHID_INIT framing" {
     std.mem.writeInt(u16, fake_resp[10..12], 32, .big);
     const parsed_rnd = parseTpm2GetRandomResp(&fake_resp).?;
     try testing.expectEqual(@as(usize, 32), parsed_rnd.len);
+    const zeroes: [32]u8 = @splat(0);
+    const ones: [32]u8 = @splat(0xff);
+    try testing.expect(!isUsableTpmRandom(&zeroes));
+    try testing.expect(!isUsableTpmRandom(&ones));
+    const pkt = buildCtaphidInitPacket(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    try testing.expectEqual(@as(u8, CTAPHID_INIT_CMD), pkt[4]);
+    try testing.expect(!probeCtaphidPresent());
+    try testing.expectError(
+        error.TpmSealingUnavailable,
+        enrollHardwarePasskey(testing.allocator, "/tmp", true, "tpm"),
+    );
 
     const fido_line = try enrollHardwarePasskey(
         testing.allocator,

@@ -121,6 +121,8 @@ tar -xzpf "$ALPINE_TAR" -C "$TARGET_DIR"
 mkdir -p "$TARGET_DIR/dev" "$TARGET_DIR/usr/local/sbin" \
     "$TARGET_DIR/usr/local/bin" "$TARGET_DIR/usr/local/lib"
 cp -a "$STAGE/usr/local/." "$TARGET_DIR/usr/local/"
+rm -f "$TARGET_DIR"/usr/lib/ossl-modules/legacy.so \
+    "$TARGET_DIR"/lib/ossl-modules/legacy.so
 
 if [ -d "$STAGE/preserve/lib/modules" ]; then
     mkdir -p "$TARGET_DIR/lib"

@@ -9,16 +9,17 @@ const lib = @import("../lib.zig");
 
 const OK = c_abi.OK;
 const ERR_INVALID_ARG = c_abi.ERR_INVALID_ARG;
-const getClient = c_abi.getClient;
+const acquireClient = c_abi.acquireClient;
 const mapErr = c_abi.mapErr;
 
 pub export fn diosix_seal_charter(
     ctx_raw: ?*anyopaque,
     args_opt: ?*const lib.CharterArgs,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const a = args_opt orelse return ERR_INVALID_ARG;
-    c.sealCharter(a) catch |err| return mapErr(err);
+    b.client.sealCharter(a) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -26,9 +27,10 @@ pub export fn diosix_get_charter(
     ctx_raw: ?*anyopaque,
     out_args: ?*lib.CharterArgs,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const out = out_args orelse return ERR_INVALID_ARG;
-    out.* = c.getCharter() catch |err| return mapErr(err);
+    out.* = b.client.getCharter() catch |err| return mapErr(err);
     return OK;
 }
 
@@ -37,9 +39,10 @@ pub export fn diosix_ratify_charter(
     target_cid: u64,
     out_votes: ?*u64,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    const votes = c.ratifyCharter(cid) catch |err| return mapErr(err);
+    const votes = b.client.ratifyCharter(cid) catch |err| return mapErr(err);
     if (out_votes) |out| out.* = @intCast(votes);
     return OK;
 }
@@ -49,9 +52,10 @@ pub export fn diosix_reset_steward(
     target_cid: u64,
     out_val: ?*u64,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    const val = c.resetSteward(cid) catch |err| return mapErr(err);
+    const val = b.client.resetSteward(cid) catch |err| return mapErr(err);
     if (out_val) |out| out.* = @intCast(val);
     return OK;
 }
@@ -61,9 +65,11 @@ pub export fn diosix_request_root_failover(
     standby_cid: u64,
     out_val: ?*u64,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const cid = std.math.cast(usize, standby_cid) orelse return ERR_INVALID_ARG;
-    const val = c.requestRootFailover(cid) catch |err| return mapErr(err);
+    const val = b.client.requestRootFailover(cid) catch |err|
+        return mapErr(err);
     if (out_val) |out| out.* = @intCast(val);
     return OK;
 }
@@ -73,10 +79,15 @@ pub export fn diosix_seal_mission(
     in_args: ?*const lib.MissionArgs,
     out_args: ?*lib.MissionArgs,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const inp = in_args orelse return ERR_INVALID_ARG;
-    const sealed = c.sealMission(inp) catch |err| return mapErr(err);
-    if (out_args) |out| out.* = sealed;
+    if (out_args) |out| {
+        b.client.sealMissionInto(inp, out) catch |err| return mapErr(err);
+        return OK;
+    }
+    var scratch: lib.MissionArgs = undefined;
+    b.client.sealMissionInto(inp, &scratch) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -85,11 +96,14 @@ pub export fn diosix_get_mission(
     proposal_hash_or_null: ?[*]const u8,
     out_args: ?*lib.MissionArgs,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const out = out_args orelse return ERR_INVALID_ARG;
-    var hash_opt: ?[32]u8 = null;
-    if (proposal_hash_or_null) |h| hash_opt = h[0..32].*;
-    out.* = c.getMission(hash_opt) catch |err| return mapErr(err);
+    var hash_opt: ?[lib.CHARTER_HASH_LEN]u8 = null;
+    if (proposal_hash_or_null) |h| {
+        hash_opt = h[0..lib.CHARTER_HASH_LEN].*;
+    }
+    b.client.getMissionInto(hash_opt, out) catch |err| return mapErr(err);
     return OK;
 }
 
@@ -99,7 +113,8 @@ pub export fn diosix_vote_mission(
     decision_raw: u8,
     out_args: ?*lib.MissionVoteArgs,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const h = proposal_hash_raw orelse return ERR_INVALID_ARG;
     const dec: lib.MissionVoteDecision = switch (decision_raw) {
         0 => .none,
@@ -107,7 +122,10 @@ pub export fn diosix_vote_mission(
         2 => .reject,
         else => return ERR_INVALID_ARG,
     };
-    const res = c.voteMission(h[0..32].*, dec) catch |err|
+    const res = b.client.voteMission(
+        h[0..lib.CHARTER_HASH_LEN].*,
+        dec,
+    ) catch |err|
         return mapErr(err);
     if (out_args) |out| out.* = res;
     return OK;
@@ -120,10 +138,11 @@ pub export fn diosix_whisper_send(
     len: usize,
     out_len: ?*usize,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
     const data = c_abi.sliceConst(buf_raw, len) orelse return ERR_INVALID_ARG;
-    const n = c.whisperSend(cid, data) catch |err| return mapErr(err);
+    const n = b.client.whisperSend(cid, data) catch |err| return mapErr(err);
     if (out_len) |out| out.* = n;
     return OK;
 }
@@ -134,9 +153,10 @@ pub export fn diosix_whisper_recv(
     max_len: usize,
     out_len: ?*usize,
 ) callconv(.c) c_int {
-    const c = getClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
+    defer b.release();
     const buf = c_abi.sliceMut(buf_raw, max_len) orelse return ERR_INVALID_ARG;
-    const n = c.whisperRecv(buf) catch |err| return mapErr(err);
+    const n = b.client.whisperRecv(buf) catch |err| return mapErr(err);
     if (out_len) |out| out.* = n;
     return OK;
 }

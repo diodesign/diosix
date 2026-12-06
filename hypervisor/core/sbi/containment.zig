@@ -27,7 +27,7 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
 fn fillContainmentQuery(g: *Guest, target: *Guest) interface.ContainmentArgs {
     const own_mode = CMod.loadGuestOwnMode(target);
     const eff_mode = CMod.effectiveContainmentMode(target);
-    var fl: u32 = 0;
+    var fl: u32 = guest.tripwire_mod.loadSecurityTrapFlags(target);
     if (eff_mode != own_mode) {
         fl |= interface.ContainmentFlags.SUBTREE_INHERITED;
     }
@@ -36,6 +36,7 @@ fn fillContainmentQuery(g: *Guest, target: *Guest) interface.ContainmentArgs {
         .target_cid = target.local_cid,
         .mode = @backingInt(own_mode),
         .effective_mode = @backingInt(eff_mode),
+        .security_traps = guest.tripwire_mod.loadSecurityTrapCount(target),
         .flags = fl,
         .containment_epoch = CMod.getContainmentEpoch(),
         .root_heartbeat_ticks = CMod.getRootHeartbeatTicks(),
@@ -53,31 +54,88 @@ pub fn handleContainment(
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
-    const in_args = g.space.readGuestStruct(
-        interface.ContainmentArgs,
-        a0,
-    ) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
+    var in_args: interface.ContainmentArgs = undefined;
+    const raw_cid: u64 = if (op == .query_flow) blk: {
+        const fs_in = g.space.readGuestStruct(
+            interface.FlowStatsArgs,
+            a0,
+        ) catch {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+            return;
+        };
+        break :blk fs_in.target_cid;
+    } else blk: {
+        in_args = g.space.readGuestStruct(
+            interface.ContainmentArgs,
+            a0,
+        ) catch {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+            return;
+        };
+        break :blk in_args.target_cid;
     };
 
-    const t_cid: usize = @intCast(in_args.target_cid);
-    if (t_cid == guest.CID_PARENT) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    const target = g.getGuestByCid(t_cid) orelse {
+    const t_cid = std.math.cast(usize, raw_cid) orelse {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
-    if (target != g and target.parent != g) {
+    if (t_cid == guest.CID_PARENT) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONTAINMENT,
+            @backingInt(op),
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    const target = g.acquireGuestByCid(t_cid) orelse {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
+    defer target.releaseRef();
+
+    if (target != g and target.loadParent() != g) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONTAINMENT,
+            raw_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
 
     switch (op) {
         .query => {},
+        .query_flow => {
+            const flow_out = guest.tripwire_mod.snapshotFlowStats(target);
+            g.space.writeGuestStruct(
+                interface.FlowStatsArgs,
+                a0,
+                flow_out,
+            ) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+                return;
+            };
+            reply(vc, ctx, sbi_core.SBI_SUCCESS, flow_out.distinct_peers);
+            return;
+        },
         .set_mode => {
+            const end_gpa = std.math.add(
+                usize,
+                a0,
+                @sizeOf(interface.ContainmentArgs) - 1,
+            ) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+                return;
+            };
+            _ = g.space.translateGPAWritable(a0) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+                return;
+            };
+            _ = g.space.translateGPAWritable(end_gpa) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+                return;
+            };
             const req_mode = std.enums.fromInt(
                 interface.ContainmentMode,
                 in_args.mode,
@@ -86,21 +144,53 @@ pub fn handleContainment(
                 return;
             };
             if (target == g) {
-                // Self-escalation must stay strictly monotonic; no un-jail.
+                if (target.isActiveRoot() and charter.isCharterSealed()) {
+                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                    return;
+                }
                 const cur = CMod.loadGuestOwnMode(g);
                 if (@backingInt(req_mode) < @backingInt(cur)) {
+                    guest.tripwire_mod.recordUntrustedSbiViolation(
+                        g,
+                        interface.DIOSIX.CONTAINMENT,
+                        raw_cid,
+                    );
                     reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                     return;
                 }
-            } else if ((target.is_steward or target.is_standby_root) and
-                charter.isCharterSealed())
-            {
-                if (!charter.checkAndConsumeQuorum(target.local_cid)) {
+                _ = CMod.escalateGuestContainmentMode(g, req_mode);
+                if (@backingInt(CMod.loadGuestOwnMode(g)) >
+                    @backingInt(req_mode))
+                {
                     reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                     return;
                 }
+            } else {
+                const caller_eff = CMod.effectiveContainmentMode(g);
+                if (caller_eff == .jail or
+                    @backingInt(req_mode) < @backingInt(caller_eff))
+                {
+                    guest.tripwire_mod.recordUntrustedSbiViolation(
+                        g,
+                        interface.DIOSIX.CONTAINMENT,
+                        raw_cid,
+                    );
+                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                    return;
+                }
+                if ((target.is_steward or target.is_standby_root) and
+                    charter.isCharterSealed())
+                {
+                    if (!charter.checkAndConsumeQuorumOp(
+                        target.local_cid,
+                        .root_contain_steward,
+                    )) {
+                        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                        return;
+                    }
+                }
+                CMod.setGuestContainmentMode(target, req_mode);
             }
-            CMod.setGuestContainmentMode(target, req_mode);
         },
     }
 
@@ -202,4 +292,26 @@ test "SBI containment: query, subtree jail propagation, and steward quorum" {
     try t.expect(
         (out_gc.flags & interface.ContainmentFlags.SUBTREE_INHERITED) != 0,
     );
+
+    guest.tripwire_mod.recordGuestTx(child, 512);
+    guest.tripwire_mod.recordLateralProbe(child, 9);
+    try root.space.writeGuestStruct(
+        interface.FlowStatsArgs,
+        0x80000000,
+        .{ .target_cid = child.local_cid },
+    );
+    handleContainment(
+        &vc_r,
+        &ctx,
+        root,
+        0x80000000,
+        @backingInt(interface.ContainmentOp.query_flow),
+    );
+    try t.expectEqual(@as(usize, 0), ctx[a0]);
+    const fs_out = try root.space.readGuestStruct(
+        interface.FlowStatsArgs,
+        0x80000000,
+    );
+    try t.expectEqual(@as(u64, 512), fs_out.tx_bytes);
+    try t.expectEqual(@as(u16, 1), fs_out.distinct_peers);
 }

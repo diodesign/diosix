@@ -26,34 +26,52 @@ pub fn getCharter(client: *api.DiosixClient) !api.CharterArgs {
     return args;
 }
 
+pub fn sealMissionInto(
+    client: *api.DiosixClient,
+    in_args: *const api.MissionArgs,
+    out_args: *api.MissionArgs,
+) !void {
+    const fd = try client.getFd();
+    out_args.* = in_args.*;
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_SEAL_MISSION, @intFromPtr(out_args)),
+    );
+}
+
 pub fn sealMission(
     client: *api.DiosixClient,
     args: *const api.MissionArgs,
 ) !api.MissionArgs {
+    var out: api.MissionArgs = undefined;
+    try sealMissionInto(client, args, &out);
+    return out;
+}
+
+pub fn getMissionInto(
+    client: *api.DiosixClient,
+    proposal_hash_opt: ?[api.CHARTER_HASH_LEN]u8,
+    out_args: *api.MissionArgs,
+) !void {
     const fd = try client.getFd();
-    var mutable = args.*;
+    @memset(std.mem.asBytes(out_args), 0);
+    if (proposal_hash_opt) |h| out_args.charter_hash = h;
     _ = try api.checkIoctlRc(
-        linux.ioctl(fd, api.IOCTL_SEAL_MISSION, @intFromPtr(&mutable)),
+        linux.ioctl(fd, api.IOCTL_GET_MISSION, @intFromPtr(out_args)),
     );
-    return mutable;
 }
 
 pub fn getMission(
     client: *api.DiosixClient,
-    proposal_hash_opt: ?[32]u8,
+    proposal_hash_opt: ?[api.CHARTER_HASH_LEN]u8,
 ) !api.MissionArgs {
-    const fd = try client.getFd();
-    var args = std.mem.zeroes(api.MissionArgs);
-    if (proposal_hash_opt) |h| args.charter_hash = h;
-    _ = try api.checkIoctlRc(
-        linux.ioctl(fd, api.IOCTL_GET_MISSION, @intFromPtr(&args)),
-    );
-    return args;
+    var out: api.MissionArgs = undefined;
+    try getMissionInto(client, proposal_hash_opt, &out);
+    return out;
 }
 
 pub fn voteMission(
     client: *api.DiosixClient,
-    proposal_hash: [32]u8,
+    proposal_hash: [api.CHARTER_HASH_LEN]u8,
     decision: api.MissionVoteDecision,
 ) !api.MissionVoteArgs {
     const fd = try client.getFd();
@@ -73,6 +91,18 @@ pub fn ratifyCharter(client: *api.DiosixClient, target_cid: usize) !usize {
         linux.ioctl(fd, api.IOCTL_RATIFY_CHARTER, target_cid),
     );
     return @intCast(signed_rc);
+}
+
+pub fn ratifyCharterOp(
+    client: *api.DiosixClient,
+    target_cid: u32,
+    op: api.CharterRatifyOp,
+    aux_cid: u16,
+) !usize {
+    const packed_arg = api.packRatifyCharterArg(target_cid, op, aux_cid);
+    const arg_usize = std.math.cast(usize, packed_arg) orelse
+        return error.InvalidArg;
+    return ratifyCharter(client, arg_usize);
 }
 
 pub fn resetSteward(client: *api.DiosixClient, target_cid: usize) !usize {

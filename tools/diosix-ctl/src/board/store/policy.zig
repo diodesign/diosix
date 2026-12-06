@@ -8,7 +8,7 @@ const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 
 pub const SHA256_HEX_LEN: usize = 64;
-pub const DEFAULT_MAX_BODY_BYTES: usize = 16384;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 49152;
 const MAX_POLICY_FILE_BYTES: usize = 64 * 1024;
 pub const RATE_WINDOW_SEC: i64 = 60;
 pub const RATE_MAX_POSTS_PER_MIN: u32 = 20;

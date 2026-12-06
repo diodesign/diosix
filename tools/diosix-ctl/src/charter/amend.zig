@@ -37,9 +37,9 @@ pub fn verifyCharterAmendment(
     }
 
     if (current.decodePrincipalPubkey()) |curr_pk| {
-        if (!crypto.verifyCharterSignature(proposed, curr_pk)) {
+        if (!crypto.verifyCharterSignature(proposed, &curr_pk)) {
             return denyResult(
-                "Invalid Ed25519 Principal signature over amendment",
+                "Invalid ML-DSA-87 Principal signature over amendment",
             );
         }
     } else if (proposed.hasPrincipalPubkey()) {
@@ -66,12 +66,28 @@ pub fn verifyCharterAmendment(
             "Cannot weaken [invariants] require_quorum_for_volume_deletion",
         );
     }
-    if (current.volume_deletion_timelock_sec > 0 and
-        proposed.volume_deletion_timelock_sec == 0)
+    if (proposed.volume_deletion_timelock_sec <
+        current.volume_deletion_timelock_sec)
     {
         return denyResult(
-            "Cannot disable [invariants] volume_deletion_timelock_sec",
+            "Cannot weaken [invariants] volume_deletion_timelock_sec",
         );
+    }
+    if (proposed.max_simultaneous_unit_termination_pct >
+        current.max_simultaneous_unit_termination_pct)
+    {
+        return denyResult(
+            "Cannot raise max_simultaneous_unit_termination_pct",
+        );
+    }
+    if (proposed.stake_quorum_pct < current.stake_quorum_pct) {
+        return denyResult("Cannot reduce stake_quorum_pct threshold");
+    }
+    if (proposed.quorum_required < current.quorum_required) {
+        return denyResult("Cannot reduce Steward quorum_required");
+    }
+    if (proposed.min_stewards < current.min_stewards) {
+        return denyResult("Cannot reduce [invariants] min_stewards");
     }
     if (current.forbid_zero_replicas and !proposed.forbid_zero_replicas) {
         return denyResult("Cannot disable [invariants] forbid_zero_replicas");
@@ -97,10 +113,9 @@ pub fn verifyCharterAmendment(
             if (pu_opt) |pu| {
                 if (pu.min_instances < u.min_instances) {
                     const lost: u64 = u.min_instances - pu.min_instances;
-                    const drop_pct = (lost * 100) / @as(u64, u.min_instances);
-                    if (drop_pct >
-                        current.max_simultaneous_unit_termination_pct)
-                    {
+                    const max_num: u64 = @as(u64, u.min_instances) *
+                        @as(u64, current.max_simultaneous_unit_termination_pct);
+                    if (lost * 100 > max_num) {
                         return denyResult(
                             "Violates max_simultaneous_unit_termination_pct",
                         );

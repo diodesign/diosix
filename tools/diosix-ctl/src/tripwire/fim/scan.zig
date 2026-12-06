@@ -1,0 +1,318 @@
+// Streaming SHA-384 Regular-File Hasher & Symlink/Permission Anomaly Scanner.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const linux = std.os.linux;
+const skills = @import("../../agent/skills.zig");
+const common = @import("../../common.zig");
+
+const Sha384 = std.crypto.hash.sha2.Sha384;
+pub const SHA384_HEX_LEN: usize = Sha384.digest_length * 2;
+pub const MAX_WATCHED_BYTES: usize = 16 * 1024 * 1024;
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+
+pub const FileHashError = error{
+    NotFound,
+    AccessDenied,
+    SymlinkOrNonRegular,
+    TooLarge,
+    IoError,
+    PathTooLong,
+};
+
+fn mapOpenErrno(rc: isize) FileHashError {
+    const e_int = -rc;
+    if (e_int == @backingInt(linux.E.NOENT)) return error.NotFound;
+    if (e_int == @backingInt(linux.E.ACCES) or
+        e_int == @backingInt(linux.E.PERM))
+    {
+        return error.AccessDenied;
+    }
+    if (e_int == @backingInt(linux.E.LOOP) or
+        e_int == @backingInt(linux.E.NOTDIR))
+    {
+        return error.SymlinkOrNonRegular;
+    }
+    return error.IoError;
+}
+
+fn openDirFdNoFollow(abs_dir: []const u8) FileHashError!i32 {
+    var dbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const dz = common.toPathZ(abs_dir, &dbuf) orelse
+        return error.PathTooLong;
+    const rc: isize = @bitCast(linux.openat(
+        linux.AT.FDCWD,
+        dz.ptr,
+        .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
+        0,
+    ));
+    if (rc < 0) return mapOpenErrno(rc);
+    return @intCast(rc);
+}
+
+pub fn hashFileSha384Hex(
+    abs_path: []const u8,
+    out_hex: *[SHA384_HEX_LEN]u8,
+) FileHashError!void {
+    const slash = std.mem.lastIndexOfScalar(u8, abs_path, '/') orelse
+        return error.NotFound;
+    const dir_p = if (slash == 0) "/" else abs_path[0..slash];
+    const base_p = abs_path[slash + 1 ..];
+    const dfd = try openDirFdNoFollow(dir_p);
+    defer _ = linux.close(dfd);
+
+    var bbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const bz = common.toPathZ(base_p, &bbuf) orelse
+        return error.PathTooLong;
+    const f_rc: isize = @bitCast(linux.openat(
+        dfd,
+        bz.ptr,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ));
+    if (f_rc < 0) return mapOpenErrno(f_rc);
+    const fd: i32 = @intCast(f_rc);
+    defer _ = linux.close(fd);
+
+    var st: linux.Statx = undefined;
+    const sx: isize = @bitCast(linux.statx(
+        fd,
+        "",
+        linux.AT.EMPTY_PATH,
+        .{ .TYPE = true, .MODE = true, .SIZE = true },
+        &st,
+    ));
+    if (sx < 0 or !st.mask.TYPE or !st.mask.SIZE) return error.IoError;
+    if (!linux.S.ISREG(@as(linux.mode_t, st.mode))) {
+        return error.SymlinkOrNonRegular;
+    }
+    if (st.size > MAX_WATCHED_BYTES) return error.TooLarge;
+
+    var h = Sha384.init(.{});
+    var buf: [8192]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n_s: isize = @bitCast(linux.read(fd, &buf, buf.len));
+        if (n_s == E_INTR) continue;
+        if (n_s < 0) return error.IoError;
+        if (n_s == 0) break;
+        const n: usize = @intCast(n_s);
+        total +|= n;
+        if (total > MAX_WATCHED_BYTES) return error.TooLarge;
+        h.update(buf[0..n]);
+    }
+    var dig: [Sha384.digest_length]u8 = undefined;
+    h.final(&dig);
+    _ = common.bytesToHex(&dig, out_hex);
+}
+
+pub fn collectWatchedPathsAlloc(
+    allocator: std.mem.Allocator,
+    watched_files: []const []const u8,
+    watched_dirs: []const []const u8,
+    anomalies_out: ?*std.ArrayList([]u8),
+) !std.ArrayList([]u8) {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (list.items) |p| allocator.free(p);
+        list.deinit(allocator);
+    }
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+
+    var dummy_hex: [SHA384_HEX_LEN]u8 = undefined;
+    for (watched_files) |fp| {
+        hashFileSha384Hex(fp, &dummy_hex) catch continue;
+        const dup = try allocator.dupe(u8, fp);
+        seen.put(dup, {}) catch {
+            allocator.free(dup);
+            return error.OutOfMemory;
+        };
+        try list.append(allocator, dup);
+    }
+    for (watched_dirs) |dp| {
+        const dfd = openDirFdNoFollow(dp) catch |err| {
+            if (err != error.NotFound) {
+                if (anomalies_out) |anoms| {
+                    const m = try allocator.print("unreadable_dir:{s}", .{dp});
+                    try anoms.append(allocator, m);
+                }
+            }
+            continue;
+        };
+        defer _ = linux.close(dfd);
+        var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
+        while (true) {
+            const rc: isize = @bitCast(
+                linux.getdents64(dfd, &dbuf, dbuf.len),
+            );
+            if (rc <= 0) break;
+            const total: usize = @intCast(rc);
+            var off: usize = 0;
+            while (off < total) {
+                const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
+                    dbuf[off..].ptr,
+                ));
+                if (de.d_reclen == 0 or off + de.d_reclen > total) break;
+                const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
+                off += de.d_reclen;
+                if (dname.len == 0 or std.mem.eql(u8, dname, ".") or
+                    std.mem.eql(u8, dname, ".."))
+                {
+                    continue;
+                }
+                const full = try allocator.print("{s}/{s}", .{ dp, dname });
+                if (seen.contains(full)) {
+                    allocator.free(full);
+                    continue;
+                }
+                if (de.d_type == linux.DT.LNK) {
+                    if (anomalies_out) |anoms| {
+                        const m = try allocator.print("symlink:{s}", .{full});
+                        allocator.free(full);
+                        try anoms.append(allocator, m);
+                        continue;
+                    }
+                    allocator.free(full);
+                    continue;
+                }
+                hashFileSha384Hex(full, &dummy_hex) catch |err| {
+                    if (anomalies_out) |anoms| {
+                        const pfx = switch (err) {
+                            error.SymlinkOrNonRegular => "symlink_or_nonreg",
+                            error.AccessDenied => "unreadable",
+                            else => "hash_error",
+                        };
+                        const m = try allocator.print(
+                            "{s}:{s}",
+                            .{ pfx, full },
+                        );
+                        allocator.free(full);
+                        try anoms.append(allocator, m);
+                        continue;
+                    }
+                    allocator.free(full);
+                    continue;
+                };
+                seen.put(full, {}) catch {
+                    allocator.free(full);
+                    return error.OutOfMemory;
+                };
+                try list.append(allocator, full);
+            }
+        }
+    }
+    return list;
+}
+
+/// Atomically updates or removes `managed_path` in an existing FIM baseline
+/// without rescanning directories or altering unrelated baseline entries.
+pub fn syncBaselineEntryAtPath(
+    allocator: std.mem.Allocator,
+    fim_path: []const u8,
+    max_baseline_bytes: usize,
+    managed_path: []const u8,
+) void {
+    const raw = common.readBinaryFile(fim_path, max_baseline_bytes) catch
+        return;
+    defer common.unmapBinaryFile(raw);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_l| {
+        const ln = common.trimWhitespace(raw_l);
+        if (ln.len == 0) continue;
+        const sp = std.mem.indexOfScalar(u8, ln, ' ') orelse continue;
+        const path = common.trimWhitespace(ln[sp + 1 ..]);
+        if (std.mem.eql(u8, path, managed_path)) continue;
+        out.appendSlice(allocator, ln) catch return;
+        out.append(allocator, '\n') catch return;
+    }
+
+    var hex: [SHA384_HEX_LEN]u8 = undefined;
+    if (hashFileSha384Hex(managed_path, &hex)) |_| {
+        const row = allocator.print(
+            "{s} {s}\n",
+            .{ hex, managed_path },
+        ) catch return;
+        defer allocator.free(row);
+        out.appendSlice(allocator, row) catch return;
+    } else |err| switch (err) {
+        error.NotFound => {},
+        else => return,
+    }
+
+    common.writePrivateFile(fim_path, out.items) catch {};
+}
+
+test "tripwire/fim/scan: flags symlinks while hashing regular files" {
+    std.testing.refAllDecls(@This());
+    const t = std.testing;
+    const d = "/tmp/diosix-fim-scan-unit";
+    const reg = d ++ "/good.txt";
+    const sym = d ++ "/link.txt";
+    const mgd = d ++ "/managed.conf";
+    const base_p = d ++ "/base.sha384";
+    const miss_p = d ++ "/missing.sha384";
+    for ([_][]const u8{ sym, reg, mgd, base_p, miss_p }) |p| {
+        var zb: [common.MAX_PATH_LEN]u8 = undefined;
+        if (common.toPathZ(p, &zb)) |pz| _ = linux.unlink(pz.ptr);
+    }
+    _ = linux.rmdir(d);
+    _ = linux.mkdir(d, 0o700);
+    defer {
+        for ([_][]const u8{ sym, reg, mgd, base_p, miss_p }) |p| {
+            var zb: [common.MAX_PATH_LEN]u8 = undefined;
+            if (common.toPathZ(p, &zb)) |pz| _ = linux.unlink(pz.ptr);
+        }
+        _ = linux.rmdir(d);
+    }
+    try common.writePrivateFile(reg, "hello");
+    _ = linux.symlink(reg, sym);
+    var anoms: std.ArrayList([]u8) = .empty;
+    defer {
+        for (anoms.items) |a| t.allocator.free(a);
+        anoms.deinit(t.allocator);
+    }
+    var files = try collectWatchedPathsAlloc(t.allocator, &.{}, &.{d}, &anoms);
+    defer {
+        for (files.items) |p| t.allocator.free(p);
+        files.deinit(t.allocator);
+    }
+    try t.expectEqual(@as(usize, 1), files.items.len);
+    try t.expectEqual(@as(usize, 1), anoms.items.len);
+
+    // Missing baseline must remain absent when syncing a managed entry.
+    try common.writePrivateFile(mgd, "v1\n");
+    syncBaselineEntryAtPath(t.allocator, miss_p, 64 * 1024, mgd);
+    try t.expect(!common.fileExistsPath(miss_p));
+
+    // Adding a managed entry preserves unrelated hashes in the baseline.
+    var keep_hex: [SHA384_HEX_LEN]u8 = undefined;
+    try hashFileSha384Hex(reg, &keep_hex);
+    const keep_row = try t.allocator.print("{s} {s}\n", .{ keep_hex, reg });
+    defer t.allocator.free(keep_row);
+    try common.writePrivateFile(base_p, keep_row);
+
+    syncBaselineEntryAtPath(t.allocator, base_p, 64 * 1024, mgd);
+    const after_add = try common.readBinaryFile(base_p, 64 * 1024);
+    defer common.unmapBinaryFile(after_add);
+    try t.expect(std.mem.indexOf(u8, after_add, keep_row) != null);
+    try t.expect(std.mem.indexOf(u8, after_add, mgd) != null);
+
+    // Unlinking the managed file drops only its entry.
+    _ = linux.unlink(mgd);
+    syncBaselineEntryAtPath(t.allocator, base_p, 64 * 1024, mgd);
+    const after_del = try common.readBinaryFile(base_p, 64 * 1024);
+    defer common.unmapBinaryFile(after_del);
+    try t.expectEqualStrings(keep_row, after_del);
+}

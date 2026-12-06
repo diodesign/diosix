@@ -28,13 +28,15 @@ extern "C" {
 #define DIOSIX_MAX_CONSOLE_IO_BYTES 4096
 #define DIOSIX_MAX_WHISPER_BYTES    1536
 
-#define DIOSIX_CHARTER_HASH_LEN     32
-#define DIOSIX_MISSION_PUBKEY_LEN   32
-#define DIOSIX_MISSION_SIG_LEN      64
-#define DIOSIX_MISSION_SIGN_MSG_LEN 96
+#define DIOSIX_CHARTER_HASH_LEN     48
+#define DIOSIX_MISSION_PUBKEY_LEN   2592
+#define DIOSIX_MISSION_SIG_LEN      4627
+#define DIOSIX_MISSION_SIGN_MSG_LEN 2680
 
 #define DIOSIX_QUOTA_ZERO_SENTINEL UINT64_MAX
 #define DIOSIX_WAIT_FLAG_NONBLOCK  (1ULL << 0)
+/* Pass in `flags` of diosix_wait_event() (or legacy target_cid) for traps. */
+#define DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG 0x40000000ULL
 
 #define DIOSIX_ARCH_RISCV64 0
 #define DIOSIX_ARCH_RISCV32 1
@@ -72,6 +74,7 @@ extern "C" {
 #define DIOSIX_EVENT_CHILD_STOPPED         2U
 #define DIOSIX_EVENT_CHILD_STARTED         3U
 #define DIOSIX_EVENT_CHILD_MEMORY_PRESSURE 4U
+#define DIOSIX_EVENT_CHILD_SECURITY_TRAP   5U
 
 #define DIOSIX_MISSION_FLAG_PROTECT_REPLICAS          (1U << 0)
 #define DIOSIX_MISSION_FLAG_FORBID_UNRATIFIED_ENCRYPT (1U << 1)
@@ -180,6 +183,7 @@ typedef struct diosix_mission_args {
     uint8_t charter_hash[DIOSIX_CHARTER_HASH_LEN];
     uint8_t principal_pubkey[DIOSIX_MISSION_PUBKEY_LEN];
     uint8_t signature[DIOSIX_MISSION_SIG_LEN];
+    uint8_t _sig_pad;
     uint32_t version;
     uint32_t min_total_replicas;
     uint32_t flags;
@@ -187,6 +191,7 @@ typedef struct diosix_mission_args {
     uint8_t max_stepdown_pct;
     uint8_t is_sealed;
     uint8_t has_pubkey;
+    uint32_t _pad0;
     uint64_t eligible_stake_pages;
     uint64_t approved_stake_pages;
     uint64_t rejected_stake_pages;
@@ -211,17 +216,48 @@ typedef struct diosix_mission_vote_args {
 #define DIOSIX_CONTAINMENT_MODE_RESTRICTED 1
 #define DIOSIX_CONTAINMENT_MODE_JAIL       2
 
-#define DIOSIX_CONTAINMENT_FLAG_SUBTREE_INHERITED (1U << 0)
+#define DIOSIX_CONTAINMENT_FLAG_SUBTREE_INHERITED   (1U << 0)
+#define DIOSIX_CONTAINMENT_FLAG_AUTO_JAILED_ON_TRAP (1U << 1)
+#define DIOSIX_CONTAINMENT_FLAG_TRAP_SBI_VIOLATION  (1U << 2)
+#define DIOSIX_CONTAINMENT_FLAG_TRAP_STAGE2_GUARD   (1U << 3)
+#define DIOSIX_CONTAINMENT_FLAG_TRAP_L2_SPOOF       (1U << 4)
+#define DIOSIX_CONTAINMENT_FLAG_TRAP_UPWARD_PROBE   (1U << 5)
+#define DIOSIX_CONTAINMENT_FLAG_TRAP_LATERAL        (1U << 6)
+
+#define DIOSIX_TRAP_NONE           0U
+#define DIOSIX_TRAP_SBI_VIOLATION  1U
+#define DIOSIX_TRAP_STAGE2_GUARD   2U
+#define DIOSIX_TRAP_L2_SPOOF       3U
+#define DIOSIX_TRAP_UPWARD_PROBE   4U
+#define DIOSIX_TRAP_EAST_WEST_SCAN 5U
+
+#define DIOSIX_SNAPSHOT_OP_PAUSE        0ULL
+#define DIOSIX_SNAPSHOT_OP_SAVE_ARCH    1ULL
+#define DIOSIX_SNAPSHOT_OP_RESUME       2ULL
+#define DIOSIX_SNAPSHOT_OP_RESTORE_ARCH 3ULL
+#define DIOSIX_SNAPSHOT_ARCH_MAX_BYTES  32768ULL
 
 typedef struct diosix_containment_args {
     uint64_t target_cid;
     uint8_t mode;
     uint8_t effective_mode;
-    uint8_t _pad0[2];
+    uint16_t security_traps;
     uint32_t flags;
     uint64_t containment_epoch;
     uint64_t root_heartbeat_ticks;
 } diosix_containment_args_t;
+
+typedef struct diosix_flow_stats_args {
+    uint64_t target_cid;
+    uint64_t tx_packets;
+    uint64_t tx_bytes;
+    uint64_t rx_packets;
+    uint64_t rx_bytes;
+    uint16_t lateral_probes;
+    uint16_t spoof_drops;
+    uint16_t distinct_peers;
+    uint16_t upward_syn_probes;
+} diosix_flow_stats_args_t;
 
 typedef struct diosix_ctx diosix_ctx_t;
 
@@ -292,7 +328,7 @@ int diosix_get_mission(diosix_ctx_t *ctx,
                        const uint8_t *proposal_hash_or_null,
                        diosix_mission_args_t *out_args);
 int diosix_vote_mission(diosix_ctx_t *ctx,
-                        const uint8_t proposal_hash[32],
+                        const uint8_t proposal_hash[DIOSIX_CHARTER_HASH_LEN],
                         uint8_t decision,
                         diosix_mission_vote_args_t *out_args);
 int diosix_whisper_send(diosix_ctx_t *ctx, uint64_t target_cid,
@@ -301,6 +337,8 @@ int diosix_whisper_recv(diosix_ctx_t *ctx, void *buf, size_t max_len,
                         size_t *out_len);
 int diosix_containment(diosix_ctx_t *ctx, uint64_t op,
                        diosix_containment_args_t *in_out_args);
+int diosix_get_flow_stats(diosix_ctx_t *ctx, uint64_t target_cid,
+                          diosix_flow_stats_args_t *out_stats);
 int diosix_snapshot_op(diosix_ctx_t *ctx, uint64_t target_cid, uint64_t op,
                        void *arch_buf, size_t arch_len);
 

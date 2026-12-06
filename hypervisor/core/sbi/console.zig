@@ -25,7 +25,7 @@ fn canAccessGuestConsole(
     caller: *const guest.Guest,
     target: *const guest.Guest,
 ) bool {
-    if (target != caller and target.parent != caller) {
+    if (target != caller and target.loadParent() != caller) {
         return false;
     }
     if (target != caller) {
@@ -49,11 +49,22 @@ pub fn handleConsoleRead(
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
-    const target = g.getGuestByCid(@intCast(cargs.target_cid)) orelse {
+    const cid = std.math.cast(usize, cargs.target_cid) orelse {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
+    const target = g.acquireGuestByCid(cid) orelse {
+        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
+    defer target.releaseRef();
+
     if (!canAccessGuestConsole(g, target)) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONSOLE_READ,
+            cid,
+        );
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -125,11 +136,22 @@ pub fn handleConsoleWrite(
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
-    const target = g.getGuestByCid(@intCast(cargs.target_cid)) orelse {
+    const cid = std.math.cast(usize, cargs.target_cid) orelse {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
+    const target = g.acquireGuestByCid(cid) orelse {
+        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
+    defer target.releaseRef();
+
     if (!canAccessGuestConsole(g, target)) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONSOLE_WRITE,
+            cid,
+        );
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

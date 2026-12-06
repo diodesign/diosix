@@ -10,7 +10,7 @@ pub const SHIM_DEFAULT_MODULES =
 pub const DEFAULT_ELF_CONSOLE = "console=tty0 console=hvc0 earlycon=sbi";
 pub const ELF_BOOTARGS_TAIL =
     "lpj=50000 rcupdate.rcu_cpu_stall_suppress=1 " ++
-    "unaligned_scalar_speed=fast";
+    "unaligned_scalar_speed=fast ipv6.disable=1";
 
 pub const BootargsOptions = struct {
     vcpus: usize = 1,
@@ -77,13 +77,20 @@ pub fn formatBootargs(
     if (opts.custom_cmdline) |custom| {
         const trimmed = std.mem.trim(u8, custom, " \t\r\n");
         if (trimmed.len > 0) {
+            const has_ipv6 =
+                std.mem.indexOf(u8, trimmed, "ipv6.disable=") != null;
+            const ipv6_sfx = if (has_ipv6) "" else " ipv6.disable=1";
             if (std.mem.indexOf(u8, trimmed, "console=") != null) {
-                return allocator.dupe(u8, trimmed);
+                return std.fmt.allocPrint(
+                    allocator,
+                    "{s}{s}",
+                    .{ trimmed, ipv6_sfx },
+                );
             }
             return std.fmt.allocPrint(
                 allocator,
-                "{s} maxcpus={d} {s}",
-                .{ default_console, base_vcpus, trimmed },
+                "{s} maxcpus={d} {s}{s}",
+                .{ default_console, base_vcpus, trimmed, ipv6_sfx },
             );
         }
     }
@@ -93,7 +100,7 @@ pub fn formatBootargs(
             if (ip_arg.len > 0) {
                 return std.fmt.allocPrint(
                     allocator,
-                    "{s} maxcpus={d} modules={s} ip={s}",
+                    "{s} maxcpus={d} modules={s} ipv6.disable=1 ip={s}",
                     .{
                         default_console,
                         base_vcpus,
@@ -105,7 +112,7 @@ pub fn formatBootargs(
         }
         return std.fmt.allocPrint(
             allocator,
-            "{s} maxcpus={d} modules={s}",
+            "{s} maxcpus={d} modules={s} ipv6.disable=1",
             .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES },
         );
     }
@@ -129,6 +136,7 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     defer alloc.free(merged);
     try testing.expect(std.mem.indexOf(u8, merged, "root=/dev/vda rw") != null);
     try testing.expect(std.mem.indexOf(u8, merged, "console=hvc0") != null);
+    try testing.expect(std.mem.indexOf(u8, merged, "ipv6.disable=1") != null);
 
     const dns = try formatDnsSuffixFromResolv(
         alloc,
@@ -149,5 +157,8 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     );
     try testing.expect(
         std.mem.indexOf(u8, shim_args, "ip=10.0.3.2::10.0.3.1") != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(u8, shim_args, "ipv6.disable=1") != null,
     );
 }

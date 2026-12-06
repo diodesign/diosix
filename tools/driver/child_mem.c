@@ -226,7 +226,8 @@ int diosix_child_mem_mmap(struct file *file, struct vm_area_struct *vma)
 {
     unsigned long size;
     unsigned long pfn = vma->vm_pgoff;
-    unsigned long base_pfn = (unsigned long)(DIOSIX_CHILD_MEM_BASE >> PAGE_SHIFT);
+    unsigned long base_pfn =
+        (unsigned long)(DIOSIX_CHILD_MEM_BASE >> PAGE_SHIFT);
     unsigned long max_pfn = (unsigned long)(
         (DIOSIX_CHILD_MEM_BASE + DIOSIX_CHILD_MEM_MAX_SIZE) >> PAGE_SHIFT);
     u64 gpa;
@@ -269,7 +270,8 @@ int diosix_child_mem_mmap(struct file *file, struct vm_area_struct *vma)
     if (diosix_child_mem_mapped_size == 0 ||
         gpa < diosix_child_mem_mapped_base ||
         gpa + size < gpa ||
-        gpa + size > diosix_child_mem_mapped_base + diosix_child_mem_mapped_size) {
+        gpa + size >
+            diosix_child_mem_mapped_base + diosix_child_mem_mapped_size) {
         mutex_unlock(&diosix_child_mem_mutex);
         return -EINVAL;
     }

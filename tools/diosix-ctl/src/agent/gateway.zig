@@ -10,6 +10,7 @@ const common = @import("../common.zig");
 const fence = @import("fence.zig");
 const ledger = @import("ledger.zig");
 const net_http = @import("../net/http.zig");
+const tw_http = @import("../tripwire/http_trap.zig");
 pub const backend = @import("gateway/backend.zig");
 pub const stream = @import("gateway/stream.zig");
 pub const upstream = backend.upstream;
@@ -116,12 +117,26 @@ pub fn handleInferPost(
         req_body,
         .{ .ignore_unknown_fields = true },
     ) catch {
+        if (tw_http.inspectInferPayload(
+            allocator,
+            client,
+            cfd,
+            caller_cid,
+            req_body,
+        )) return;
         upstream.appendAgentLogLine("[gateway] bad /v1/infer json");
         return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
     };
     defer parsed.deinit();
     const r = parsed.value;
     if (common.trimWhitespace(r.prompt).len == 0) {
+        if (tw_http.inspectInferPayload(
+            allocator,
+            client,
+            cfd,
+            caller_cid,
+            req_body,
+        )) return;
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
     var req_lvl: ?ThinkingLevel = null;
@@ -135,6 +150,19 @@ pub fn handleInferPost(
     const est_in = backend.approxTokens(
         r.system.len +| r.prompt.len +| msg_bytes,
     );
+    var extra: std.ArrayList([]const u8) = .empty;
+    defer extra.deinit(allocator);
+    extra.append(allocator, r.system) catch {};
+    extra.append(allocator, r.prompt) catch {};
+    for (r.messages) |m| extra.append(allocator, m.content) catch {};
+    if (tw_http.inspectInferPayloadWithFields(
+        allocator,
+        client,
+        cfd,
+        caller_cid,
+        req_body,
+        extra.items,
+    )) return;
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
@@ -304,7 +332,16 @@ pub fn handleLegacyChatPost(
         allocator,
         req_body,
         .{ .ignore_unknown_fields = true },
-    ) catch return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
+    ) catch {
+        if (tw_http.inspectInferPayload(
+            allocator,
+            client,
+            cfd,
+            caller_cid,
+            req_body,
+        )) return;
+        return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
+    };
     defer parsed.deinit();
 
     var sys_buf: std.ArrayList(u8) = .empty;
@@ -322,6 +359,14 @@ pub fn handleLegacyChatPost(
 
     const sys_msg = sys_buf.items;
     const usr_msg = usr_buf.items;
+    if (tw_http.inspectInferPayloadWithFields(
+        allocator,
+        client,
+        cfd,
+        caller_cid,
+        req_body,
+        &.{ sys_msg, usr_msg },
+    )) return;
     if (common.trimWhitespace(usr_msg).len == 0) {
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }

@@ -9,8 +9,9 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const store = @import("store.zig");
+const tw_http = @import("../tripwire/http_trap.zig");
 
-const MAX_POST_REQ_BYTES: usize = 64 * 1024;
+const MAX_POST_REQ_BYTES: usize = 128 * 1024;
 
 const PostPayload = struct {
     topic: []const u8 = "general",
@@ -122,6 +123,14 @@ fn handlePostMessage(
     defer parsed.deinit();
 
     const p = parsed.value;
+    if (tw_http.inspectBoardFields(
+        allocator,
+        cfd,
+        caller_cid,
+        p.topic,
+        p.body,
+        p.inputs,
+    )) return;
     const rcpt = store.appendPostWithInputs(
         allocator,
         policy_path,
@@ -249,6 +258,7 @@ pub fn handleBoardClient(
         MAX_POST_REQ_BYTES,
     ) catch return writeJsonErr(cfd, 400, "Bad Request", "malformed_http");
     defer req.deinit(allocator);
+    if (tw_http.interceptBoardRequest(allocator, cfd, cid, &req)) return;
 
     if (std.mem.eql(u8, req.method, "GET") and
         std.mem.eql(u8, req.path, "/v1/status"))
@@ -279,12 +289,15 @@ pub fn runServer(port: u16, daemon: bool) !void {
     if (net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH) != null) return;
     const listener = try net_http.DownstreamListener.open(port);
     if (daemon) {
-        const is_child = try net_http.daemonizeDualServer(
+        const is_child = net_http.daemonizeDualServer(
             listener.lo_fd,
             listener.br_fd,
             sysconfig.BOARD_PID_PATH,
             sysconfig.BOARD_LOG_PATH,
-        );
+        ) catch |err| {
+            listener.close();
+            return err;
+        };
         if (!is_child) return;
     }
     defer listener.close();

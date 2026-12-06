@@ -101,13 +101,20 @@ VM whose parent is the hypervisor (aliases: `dsx reboot`, `dsx poweroff`, and
 `dsx shutdown`).
 
 ```bash
-dsx host <info [--json]|install [options]|reboot|poweroff|shutdown>
+dsx host <info [--json]|pqc [--json]|install [options]|reboot|poweroff|shutdown>
 ```
 
 * `host info [--json]`: Shows the hypervisor version and channel, Git commit
   hash, application binary interface (ABI) version, host CPU core count and
   instruction set architecture (ISA), host RAM totals, hypervisor memory
   footprint, and active capability flags. Pass `--json` (`-j`) for JSON output.
+* `host pqc [--json]`: Audits live Commercial National Security Algorithm Suite
+  2.0 (CNSA 2.0) and post-quantum cryptography (PQC) posture across the Dropbear
+  binary (`mlkem768x25519-sha256` key exchange without classical fallbacks),
+  CNSA 1.0 NIST P-384 SSH host and management keys, `/etc/ssl/openssl.cnf` TLS
+  1.3 hybrid groups, M-mode `ML-DSA-87` + `SHA-384` Mission ABI/seal state,
+  Swarm `ML-DSA-87` + `ML-KEM-1024` node keys, enrolled key inventory, and
+  Action 6 plan of action and milestones (POA&M) gaps.
 * `host install [options]`: Partitions an NVMe, VirtIO, or SATA disk with GPT
   boot, state, and data partitions, initializes `/var/lib/diosix` on the data
   partition, and writes `/var/lib/diosix/install.receipt`.
@@ -347,8 +354,9 @@ Note: child subtrees are opaque; only direct children are visible.
 
 ### `dsx ssh`
 Opens an interactive shell or runs a command inside a child VM over SSH using
-the parent's Ed25519 management keypair, with only the public key staged inside
-the child (aliases: `dsx login`, `dsx exec`).
+the parent's CNSA 1.0 ECDSA P-384 (`ecdsa-sha2-nistp384`) management keypair
+and strict `mlkem768x25519-sha256` key exchange, with only the public key
+staged inside the child (aliases: `dsx login`, `dsx exec`).
 
 ```bash
 dsx ssh [user@]<name|cid> [-- [command...]]
@@ -711,13 +719,18 @@ Subcommands:
 * `list [--json]` (or `ls`): Lists enrolled passkeys in
   `/var/lib/diosix/keys/authorized_passkeys` with their kind, key type, SHA-256
   fingerprint, and label.
-* `enroll [--key <pubkey>|--file <path>|--tpm|--fido2|--qr] [--label <name>]`
-  `[--json]`:
-  * `--key` / `--file`: Enrolls an OpenSSH or FIDO2 public key into
-    `authorized_passkeys` and `/root/.ssh/authorized_keys`.
-  * `--tpm` / `--fido2`: Generates an Ed25519 keypair on the local VM seeded
-    from `/dev/tpmrm0` or `/dev/hidraw*`, saves the private key in
-    `/var/lib/diosix/keys/` with mode 0600, and enrolls the public key.
+* `enroll [--pqc] [--key-out <path>] [--comment <str>]`
+  `[--key <pubkey>|--file <path>|--tpm|--fido2|--qr] [--label <name>] [--json]`:
+  * `--pqc`: Generates a CNSA 2.0 `ML-DSA-87` keypair
+    (`ssh-mldsa87@diosix.org`), saves its 32-byte private seed to `--key-out`
+    (default `/var/lib/diosix/keys/passkey_mldsa87`, mode 0600), and enrolls
+    the public key in `authorized_passkeys` and `/root/.ssh/authorized_keys`.
+  * `--key` / `--file`: Enrolls an OpenSSH, `ssh-mldsa87@diosix.org`, ECDSA
+    P-384, or FIDO2 public key into `authorized_passkeys` and
+    `/root/.ssh/authorized_keys`.
+  * `--tpm` / `--fido2`: Generates a local passkey seeded from `/dev/tpmrm0` or
+    `/dev/hidraw*`, saves the private key in `/var/lib/diosix/keys/` with mode
+    0600, and enrolls the public key.
   * `--qr`: Prints a WebAuthn QR pairing URI containing a fresh 256-bit nonce.
 * `revoke <id|fingerprint|label> [--json]` (aliases: `remove`, `rm`): Removes a
   passkey by 1-based index, SHA-256 prefix, or label from both
@@ -725,28 +738,35 @@ Subcommands:
 * `challenge [--json]`: Writes a single-use 256-bit challenge nonce to
   `/run/diosix/auth_challenge.state` for serial challenge-response
   verification.
-* `verify <signature-hex> [--challenge <str>] [--json]`: Checks a raw 64-byte
-  (128-hex-character) Ed25519 signature against enrolled Ed25519 public keys
-  and consumes the challenge nonce so it cannot be replayed.
+* `sign <challenge> [--key <seed-path>] [--json]`: Signs a challenge string
+  with a stored `ML-DSA-87` private seed (default
+  `/var/lib/diosix/keys/passkey_mldsa87`) and prints the 9,254-hex-character
+  signature.
+* `verify <signature-hex> [--challenge <str>] [--json]`: Checks a hex
+  `ML-DSA-87` (9,254-char), ECDSA P-384 (192-char or DER), or Ed25519
+  (128-char) signature against enrolled public keys and consumes the challenge
+  nonce so it cannot be replayed.
 
 Examples:
 ```bash
 dsx auth status
+dsx auth enroll --pqc --comment cnsa2-operator
 dsx auth enroll --file ~/.ssh/id_ed25519_sk.pub --label yubikey-5-nfc
 dsx auth enroll --tpm --label platform-tpm
 dsx auth enroll --qr
 dsx auth challenge
-dsx auth verify <128-char-ed25519-signature-hex>
+dsx auth sign diosix-challenge:<64-hex>
+dsx auth verify <signature-hex>
 ```
 
 ---
 
 ### `dsx charter`
-Manages `/etc/diosix/charter.toml`, Edwards-curve digital signature algorithm
-(Ed25519) principal signing, machine-mode (M-mode) charter and mission sealing,
-conserved RAM quota-stake voting, steward quorum ratification votes, whisper
-consensus frames, steward resets, and standby root VM failover (alias:
-`dsx steward`).
+Manages `/etc/diosix/charter.toml`, module-lattice digital signature algorithm
+(`ML-DSA-87`) principal signing, `SHA-384` digests, machine-mode (M-mode)
+charter and mission sealing, conserved RAM quota-stake voting, steward quorum
+ratification votes, whisper consensus frames, steward resets, and standby root
+VM failover (alias: `dsx steward`).
 
 ```bash
 dsx charter \
@@ -757,10 +777,11 @@ dsx charter \
 
 Subcommands:
 * `status [--file <path>] [--json]`: Shows the parsed charter (`[charter]`,
-  `[spec]`, and `[invariants]` including `max_host_stake_pages`), SHA-256
-  digest, Ed25519 principal signature state, M-mode seal status, conserved
-  stake tally, quorum settings, minimum steward count, standby root flag,
-  failover epoch, containment mode, and `root_heartbeat_ticks`.
+  `[spec]`, and `[invariants]` including `max_host_stake_pages`), SHA-384
+  digest (`file_sha384`, `mmode_sha384`, `mission_sha384`), `ML-DSA-87`
+  principal signature state, M-mode seal status, conserved stake tally, quorum
+  settings, minimum steward count, standby root flag, failover epoch,
+  containment mode, and `root_heartbeat_ticks`.
 * `contract [--file <path>] [--json]`: Evaluates bilateral
   `[contract.principal_provides]` and `[contract.agent_delivers]` obligations
   against live system state (LLM credentials, quotas, required packages and
@@ -770,24 +791,26 @@ Subcommands:
   either `/etc/diosix/charter.toml` or a directory mission bundle read once in
   memory with `openat(O_NOFOLLOW)` + `statx(AT.EMPTY_PATH)` (staging optional
   `INSTRUCTIONS.md`, `RULES.md`, and `skills/<name>/SKILL.md` atomically under
-  `/var/lib/diosix/charter/bundle/`), verifies the `[charter]` Ed25519
+  `/var/lib/diosix/charter/bundle/`), verifies the `[charter]` `ML-DSA-87`
   principal signature, file digests, and `[spec]`/`[invariants]`/`[[units]]`
   anti-ransomware and isolation checks, and seals in M-mode (`SEAL_CHARTER` and
   `SEAL_MISSION`). Amending an already-sealed principal mission requires both a
-  fresh valid Ed25519 signature and supermajority approval
+  fresh valid `ML-DSA-87` signature and supermajority approval
   (`>= stake_quorum_pct`, default `67%`) across conserved physical RAM stake.
 * `keygen [--priv <path>] [--pub <path>] [--json]`: Generates a mode `0600`
-  Ed25519 principal keypair (`/etc/diosix/keys/principal_ed25519` and
-  `principal_ed25519.pub` by default).
+  `ML-DSA-87` principal seed and public key (`principal_mldsa87` and
+  `principal_mldsa87.pub` in `/etc/diosix/keys/` by default; `5,184`-hex
+  public key).
 * `sign [--file <path> | --bundle <dir>] [--key <priv>]`
   `[--rotate-from <old_priv>] [--out <path>] [--json]`: Stamps `[bundle]`
-  SHA-256 digests when signing a directory bundle, writes `principal_pubkey`
-  and `signature` under `[charter]` in `charter.toml`, and when rotating keys
-  with `--rotate-from <old_priv>`, signs the new `principal_pubkey` in the
-  96-byte mission preimage with the retiring key.
+  SHA-384 digests when signing a directory bundle, writes `principal_pubkey`
+  (`5,184` hex chars) and `signature` (`9,254` hex chars) under `[charter]` in
+  `charter.toml`, and when rotating keys with `--rotate-from <old_priv>`,
+  signs the new `principal_pubkey` in the 2,680-byte mission preimage with the
+  retiring key.
 * `verify [--file <path> | --bundle <dir>] [--against <baseline>]`
-  `[--pubkey <hex>] [--json]`: Verifies the attached Ed25519 signature,
-  checks `[bundle]` SHA-256 file integrity on directory bundles, and enforces
+  `[--pubkey <hex>] [--json]`: Verifies the attached `ML-DSA-87` signature,
+  checks `[bundle]` SHA-384 file integrity on directory bundles, and enforces
   transition invariants against an active baseline charter (rejecting
   zero-replica drops, weakened unit `confidential_memory` or WAN isolation, or
   unratified volume encryption and wipe flags).
@@ -822,7 +845,7 @@ Subcommands:
   root VM after steward quorum ratification, reparenting surviving child VMs
   without rebooting the host.
 * `audit [--file <path>] [--json]`: Confirms `/etc/diosix/charter.toml` exists,
-  is sealed in M-mode, and matches the sealed M-mode SHA-256 digest.
+  is sealed in M-mode, and matches the sealed M-mode SHA-384 digest.
 
 Examples:
 ```bash
@@ -951,7 +974,7 @@ Subcommands:
   `quit`, `exit`, `:q`, or `Ctrl-D`. In offline
   `policy` mode, `chat` prints a concise supervisor status card without
   exposing raw prompt markup.
-* `skills [--json]`: Lists all seven built-in `diosix-*` platform skills under
+* `skills [--json]`: Lists all eight built-in `diosix-*` platform skills under
   `/usr/share/diosix/skills/` alongside any deployed mission skills filtered by
   caller unit allowlists.
 * `skill <name> [--ref <subpath>] [--json]`: Prints a skill's parsed `SKILL.md`
@@ -1173,33 +1196,42 @@ transmission control protocol (TCP) port `8486` (`iptables.conf` blocks child VM
 access to port `8486` over `diosix0` to preserve strict tree isolation).
 
 ```bash
-dsx swarm <status|serve|join|propose|sync> [options]
+dsx swarm <status|serve|join|enroll-peer|allow-peer|propose|sync> [options]
 ```
 
 Subcommands:
-* `status [--json]`: Shows the host's Ed25519 node public key, active charter
-  hash, known peers, and live peer count.
+* `status [--json]`: Shows the host's `ML-DSA-87` node public key (`5,184` hex
+  chars), `ML-KEM-1024` encapsulation public key (`3,136` hex chars), active
+  charter hash, known peers, and live peer count.
 * `serve [--port P] [--daemon]`: Starts the TCP peer server (`8486` by default)
-  serving Ed25519-signed node state (`GET /v1/swarm/status`), peer handshake and
-  charter adoption (`POST /v1/swarm/join`), and fleet proposal dissemination
-  (`POST /v1/swarm/propose`).
-* `join <ip[:port]> [--json]`: Exchanges signed host identity records
-  (separating signed sender `last_seen_ts` from receiver-local
-  `local_seen_ts` so Ed25519 signatures in `/run/diosix/swarm-peers.json`
-  remain verifiable on disk, enforcing `flock`-serialized monotonic
-  `failover_epoch` fencing, and clamping remote stake totals) with a peer
-  host and adopts its sealed `v1` principal-signed charter if the local host
-  is not yet sealed. Zero-stake unsealed hosts can bootstrap against a sealed
-  host before adopting its charter, while proposals and stake tallies enforce
-  `principal_pubkey` matching once sealed.
+  serving `ML-DSA-87`-signed node state (`GET /v1/swarm/status` alongside the
+  peer `ML-KEM-1024` public key), peer handshake and charter adoption (`POST
+  /v1/swarm/join`), and encrypted fleet proposal dissemination (`POST
+  /v1/swarm/propose`).
+* `join <ip[:port]> [--trust-principal <hex|file>] [--json]`: Exchanges signed
+  host identity records and `ML-KEM-1024` encapsulation keys (enforcing peer
+  enrollment or allowlist admission on `POST /v1/swarm/join`, monotonic
+  `failover_epoch` fencing under `flock`, timestamp freshness, and remote stake
+  clamping) with a peer host. When the local host is not yet sealed, pass
+  `--trust-principal` (or seed `/etc/diosix/principal.pub`) to verify and adopt
+  the peer's sealed Principal-signed charter.
+* `enroll-peer --node-pub <hex|file> --kem-pub <hex|file> [--key <seed>]`
+  `[--out <sig>] [--json]`: Signs a node's `(node_pubkey, kem_pubkey)` binding
+  with the Principal `ML-DSA-87` seed (`/etc/diosix/keys/principal_mldsa87`) to
+  authorize passwordless zero-touch swarm admission.
+* `allow-peer <node_pubkey_hex|file> [--json]`: Adds a peer's `ML-DSA-87`
+  public key to `/etc/diosix/swarm-allowlist.txt` for direct admission.
 * `propose --file <toml> [--json]`: Evaluates a signed proposal locally and
-  disseminates it across every peer host's board and child tree.
+  disseminates it across every enrolled peer's board and child tree wrapped in
+  an authenticated `ML-KEM-1024` + HKDF-SHA-384 + AES-256-GCM envelope signed
+  by the sender's `ML-DSA-87` identity key.
 * `sync [--json]`: Refreshes peer liveness and state across the local peer list.
 
 Examples:
 ```bash
 dsx swarm serve --daemon
-dsx swarm join 10.0.2.12 --json
+dsx swarm allow-peer /tmp/peer.pub --json
+dsx swarm join 10.0.2.12 --trust-principal /etc/diosix/principal.pub --json
 dsx swarm propose --file /etc/diosix/charter.toml --json
 ```
 
@@ -1214,7 +1246,7 @@ overrides in `/var/lib/diosix/etc/personal.toml`):
   names, `auto_start` state, and `dma_trusted` status.
 * `start [profile] [overrides]`: Unbinds any configured platform host driver,
   launches the selected profile (or `default_profile`), and records the running
-  context ID in `/run/diosix/personal-desktop.cid`. Supports runtime overrides
+  context ID in `/run/diosix/personal.cid`. Supports runtime overrides
   `--image`, `--ram`, `--vcpus`, `--pcpu`, `--cmdline`, `--unbind`,
   `--dma-trusted`, `--mmio`, `--irq`, and `--keep-fdt`.
 * `stop`: Gracefully stops and reaps the currently running desktop VM and
@@ -1235,6 +1267,126 @@ dsx personal configure --profile desktop --image desktop.img --ram 2048
 dsx personal configure --profile desktop --dma-trusted true --auto-start true
 dsx personal start desktop
 dsx personal switch workstation
+```
+
+---
+
+### `dsx tripwire`
+Manages per-child inert honeytokens, drains M-mode security trap events,
+verifies the `SHA-384` tripwire ledger, exports alerts to security information
+and event management (SIEM) sinks, inspects M-mode intrusion detection system
+(IDS) flow telemetry, and manages in-VM file integrity monitoring (FIM) and
+router-chained decoy VMs.
+
+```bash
+dsx tripwire <subcommand> [options]
+```
+
+Subcommands:
+* `status [--json]`: Displays tripwire HMAC secret status, FIM baseline
+  presence, `SHA-384` ledger chain validity, self `security_traps`, and
+  per-child M-mode containment modes and trap counts.
+* `seed <vm|cid> [--json]`: Mints and stages an inert `sk-dsx-maint-v1-*`
+  honeytoken header inside the target child VM's hypervisor manifest.
+* `verify <token> [--json]`: Verifies a canary token in constant time against
+  `/var/lib/diosix/keys/tripwire.secret` and returns the attributed child CID
+  without printing secret key material.
+* `init-guest [--json]`: Materializes staged guest recovery bait files and
+  initializes `/var/lib/diosix/tripwire/fim.sha384` at guest boot.
+* `fim <--init|--check> [--json]`: Initializes or checks the local `SHA-384`
+  baseline covering `/usr/sbin/dsx`, `/etc/passwd`, `/etc/group`,
+  `/etc/iptables.conf`, `/etc/ssl/openssl.cnf`, `/etc/init.d/*`, and
+  `/etc/doas.d/*`.
+* `check [--self-act] [--self-jail] [--json]`: Audits local FIM hashes,
+  unexpected `TCP_LISTEN` ports in `/proc/net/tcp`, and canary file integrity.
+  With `--self-act`, logs a `guest_self` event, posts a `security_consult`
+  alert upward to `diosix-parent:8485`, and sets self containment to
+  `restricted` (or `jail` with `--self-jail`).
+* `poll [--json]`: Drains queued M-mode `child_security_trap` events and runs
+  the forensic Andon cord on offending children.
+* `events [--json]`: Verifies the `SHA-384` hash chain of
+  `/var/lib/diosix/tripwire/events.jsonl` and lists recorded tripwire events.
+* `siem [--flush|--status|--format <ocsf|syslog|cef>] [--json]`: Exports
+  events beyond `/var/lib/diosix/tripwire/siem.cursor` as Open Cybersecurity
+  Schema Framework (OCSF) v1.3.0 `Detection Finding` (`class_uid = 2004`)
+  JSONL, RFC 5424 syslog (`[diosix@59321 ...]`), Common Event Format (CEF), or
+  HMAC-SHA256-signed HTTP(S) webhook batches configured in
+  `/etc/diosix/tripwire.toml`.
+* `ids [--scan] [--json]`: Queries M-mode `FlowStatsArgs` TX/RX counters,
+  sibling lateral-probe bitmasks, and child `/v1/heartbeat` ages, optionally
+  running an immediate rolling-window egress spike and heartbeat-timeout scan.
+* `decoy <deploy|serve|status> [options]`: Deploys a router-chained decoy
+  service VM (`--net router --cmdline diosix.decoy=1`), runs inert listeners
+  (`:2222`, `:6379`, `:8088`), or displays registered decoy VM status.
+* `dns <subcommand> [options]`: Alias for `dsx dns`, managing the parent and
+  router Domain Name System (DNS) canary and exfiltration guard on port 53.
+
+Examples:
+```bash
+dsx tripwire status --json
+dsx tripwire check --json
+dsx tripwire poll --json
+dsx tripwire events --json
+dsx tripwire siem --flush --json
+dsx tripwire ids --scan --json
+dsx tripwire decoy deploy --name decoy-gw --json
+dsx dns status --json
+```
+
+---
+
+### `dsx dns`
+Runs the parent and router-VM DNS canary and exfiltration guard on UDP and TCP
+port 53 (`diosix0:53` and router `eth0:53`), resolving local `/etc/hosts` names
+and enforcing per-child domain allowlists, canary hostnames, base32/hex
+secret-in-query detection, and high-entropy subdomain tunneling limits.
+
+```bash
+dsx dns serve [--bind <ip>] [--dev <if>] [--port <port>] [--daemon]
+dsx dns status [--json]
+dsx dns policy [<vm|cid|*>] [--json]
+dsx dns allow <vm|cid|*> <*|none|csv> [--json]
+dsx dns canary [--list] [--add <domain>] [--remove <domain>] [--json]
+dsx dns query <domain> [--server <ip>] [--type <qtype>] [--tcp] [--json]
+```
+
+* `serve`: Binds both UDP and TCP sockets on `<bind>:<port>` (defaulting to
+  `0.0.0.0` bound to `diosix0`, `127.0.0.1` on `lo` when `diosix0` is absent
+  on non-routers, or `0.0.0.0` on router VMs; pass `--dev <if>` to bind a
+  specific interface with `SO_BINDTODEVICE`), answers `/etc/hosts` entries
+  locally (returning `NOERROR` with `0` answers on `AAAA` queries so clients do
+  not leak internal names upstream), canonically re-serializes single-question
+  queries to `[dns]` `dns_upstream` in `/etc/diosix/tripwire.toml` (or host
+  `/etc/resolv.conf` nameservers), and forwards router-VM detections to the
+  parent `POST /v1/tripwire/dns-report` endpoint. `auto_jail_dns_tunnel`
+  defaults to `false`, escalating to jail after three sustained detections.
+* `status [--json]`: Shows daemon running state, active upstream resolver,
+  query totals, local hits, forwarded replies, policy refusals, tripwires fired,
+  and configured canary rule count.
+* `policy [<vm|cid|*>] [--json]`: Displays
+  `/var/lib/diosix/tripwire/dns-policy.tab` or the effective domain allowlist
+  for a specific child VM (`*` sets the default).
+* `allow <vm|cid|*> <*|none|csv> [--json]`: Persists a wildcard (`*`), deny-all
+  (`none`), or allowlist CSV (`alpinelinux.org,cdn-check.com`) in
+  `/var/lib/diosix/tripwire/dns-policy.tab`. Unallowed queries return
+  `REFUSED`.
+* `canary`: Lists, adds (`--add <domain>`), or removes (`--remove <domain>`)
+  custom canary domain suffixes in `/var/lib/diosix/tripwire/dns-canaries.txt`
+  alongside built-in traps (`canary.diosix.internal`,
+  `parent-vault.diosix.internal`, `steward-keys.diosix.internal`,
+  `metadata.google.internal`, `instance-data.ec2.internal`) and per-child
+  `DIOSIX_RECOVERY_VAULT_HOST`.
+* `query <domain>`: Sends a live UDP or TCP (`--tcp`) DNS query to
+  `--server <ip>` and `--port <port>` (supporting `A`, `AAAA`, `TXT`, `NULL`,
+  `CNAME`, `MX`, or numeric `--type`), printing the response code and resolved
+  IPv4 address.
+
+Examples:
+```bash
+dsx dns status --json
+dsx dns allow worker-1 alpinelinux.org,cdn-check.com --json
+dsx dns canary --add secrets.corp.internal --json
+dsx dns query dl-cdn.alpinelinux.org --server 10.0.3.1 --json
 ```
 
 ---

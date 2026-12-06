@@ -50,8 +50,52 @@ const CharterCommonOption = enum {
     @"--bundle",
     @"-b",
 };
-const CharterRatifyOption = enum { @"--target" };
+const CharterRatifyOption = enum {
+    @"--target",
+    @"--op",
+    @"--aux-cid",
+};
 const CharterFailoverOption = enum { @"--standby" };
+
+const RatifyOpName = enum {
+    steward_default,
+    @"steward-default",
+    amend_charter,
+    @"amend-charter",
+    root_failover,
+    @"root-failover",
+    reset_steward,
+    @"reset-steward",
+    root_terminate_steward,
+    @"root-terminate-steward",
+    root_quota_steward,
+    @"root-quota-steward",
+    root_contain_steward,
+    @"root-contain-steward",
+    root_run_steward,
+    @"root-run-steward",
+    host_shutdown,
+    @"host-shutdown",
+};
+
+fn parseRatifyOp(str: []const u8) ?api.CharterRatifyOp {
+    const mapped = std.meta.stringToEnum(RatifyOpName, str) orelse return null;
+    return switch (mapped) {
+        .steward_default, .@"steward-default" => .steward_default,
+        .amend_charter, .@"amend-charter" => .amend_charter,
+        .root_failover, .@"root-failover" => .root_failover,
+        .reset_steward, .@"reset-steward" => .reset_steward,
+        .root_terminate_steward,
+        .@"root-terminate-steward",
+        => .root_terminate_steward,
+        .root_quota_steward, .@"root-quota-steward" => .root_quota_steward,
+        .root_contain_steward,
+        .@"root-contain-steward",
+        => .root_contain_steward,
+        .root_run_steward, .@"root-run-steward" => .root_run_steward,
+        .host_shutdown, .@"host-shutdown" => .host_shutdown,
+    };
+}
 
 const ProposalActionAlias = enum {
     amend_charter,
@@ -140,6 +184,7 @@ pub fn cmdCharter(
                 "Use '{s} charter help'.\n",
             .{ subcmd, exe_name },
         );
+        ops.failExit();
         return;
     };
 
@@ -152,7 +197,7 @@ pub fn cmdCharter(
             \\  contract [--file <path>] [--json]    Audit bilateral contract
             \\  keygen [--priv P] [--pub Q]          Generate Principal keypair
             \\  sign --file <path>|--bundle <dir>   Sign Charter or Bundle
-            \\  verify --file <path>|--bundle <dir> Verify sig & bundle SHA-256
+            \\  verify --file <path>|--bundle <dir> Verify sig & bundle SHA-384
             \\  deploy --file <path>|--bundle <dir> Seal Charter or Bundle
             \\  disseminate [--file <path>]          Post proposal down tree
             \\  vote [--file <path>] [--auto]        Cast conserved stake vote
@@ -160,7 +205,7 @@ pub fn cmdCharter(
             \\      [--unit <id>]                    Target unit ID
             \\      [--count <N>] [--total <M>]      Unit/Steward counts
             \\      [--quorum]                       Mark quorum ratified
-            \\  ratify [--target <cid>] [--json]     Cast Steward vote
+            \\  ratify [--op OP] [--target CID]      Cast Steward vote
             \\  whisper <send|recv> [opts] [--json]  Whisper Protocol IPC
             \\  reset-steward <cid> [--json]         Reset Steward VM
             \\  failover [--standby <cid>] [--json]  Promote Standby Root
@@ -199,19 +244,60 @@ pub fn cmdCharter(
         .propose => cmdCharterPropose(args, arg_start, file_path, json_mode),
         .ratify => {
             var target_cid: usize = 1;
+            var aux_cid: usize = 0;
+            var op_opt: ?api.CharterRatifyOp = null;
             var i: usize = arg_start;
             while (i < args.len) : (i += 1) {
                 const span = std.mem.span(args[i]);
-                if (std.meta.stringToEnum(CharterRatifyOption, span) != null and
-                    i + 1 < args.len)
-                {
+                if (std.meta.stringToEnum(CharterRatifyOption, span)) |opt| {
+                    if (i + 1 >= args.len) {
+                        printFmt("Error: {s} requires a value.\n", .{span});
+                        return ops.failExit();
+                    }
                     i += 1;
-                    target_cid = parseCid(std.mem.span(args[i])) catch 1;
+                    const val = std.mem.span(args[i]);
+                    switch (opt) {
+                        .@"--target" => {
+                            target_cid = parseCid(val) catch {
+                                printStr("Error: Invalid --target CID.\n");
+                                return ops.failExit();
+                            };
+                        },
+                        .@"--aux-cid" => {
+                            aux_cid = parseCid(val) catch {
+                                printStr("Error: Invalid --aux-cid CID.\n");
+                                return ops.failExit();
+                            };
+                        },
+                        .@"--op" => {
+                            op_opt = parseRatifyOp(val) orelse {
+                                printStr("Error: Unknown --op action.\n");
+                                return ops.failExit();
+                            };
+                        },
+                    }
                 } else if (!std.mem.startsWith(u8, span, "-")) {
-                    target_cid = parseCid(span) catch 1;
+                    target_cid = parseCid(span) catch {
+                        printStr("Error: Invalid ratify target CID.\n");
+                        return ops.failExit();
+                    };
                 }
             }
-            const bitmap = client.ratifyCharter(target_cid) catch |err| {
+            const bitmap = (if (op_opt != null or aux_cid != 0) blk: {
+                const t32 = std.math.cast(u32, target_cid) orelse {
+                    printStr("Error: --target CID exceeds u32 range.\n");
+                    return ops.failExit();
+                };
+                const a16 = std.math.cast(u16, aux_cid) orelse {
+                    printStr("Error: --aux-cid exceeds u16 range.\n");
+                    return ops.failExit();
+                };
+                break :blk client.ratifyCharterOp(
+                    t32,
+                    op_opt orelse .steward_default,
+                    a16,
+                );
+            } else client.ratifyCharter(target_cid)) catch |err| {
                 printApiError("Ratify Constitutional Charter action", err);
                 ops.failExit();
                 return;
@@ -263,11 +349,21 @@ pub fn cmdCharter(
                 if (std.meta.stringToEnum(
                     CharterFailoverOption,
                     span,
-                ) != null and i + 1 < args.len) {
+                ) != null) {
+                    if (i + 1 >= args.len) {
+                        printStr("Error: --standby requires a CID.\n");
+                        return ops.failExit();
+                    }
                     i += 1;
-                    standby_cid = parseCid(std.mem.span(args[i])) catch 0;
+                    standby_cid = parseCid(std.mem.span(args[i])) catch {
+                        printStr("Error: Invalid --standby CID.\n");
+                        return ops.failExit();
+                    };
                 } else if (!std.mem.startsWith(u8, span, "-")) {
-                    standby_cid = parseCid(span) catch 0;
+                    standby_cid = parseCid(span) catch {
+                        printStr("Error: Invalid standby CID.\n");
+                        return ops.failExit();
+                    };
                 }
             }
             _ = client.requestRootFailover(standby_cid) catch |err| {

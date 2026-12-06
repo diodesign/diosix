@@ -6,7 +6,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config");
-const main = @import("../../../../../../main.zig");
 const guest_mod = @import("../../../../../../core/guest.zig");
 const passthrough = @import("../../../../../../core/passthrough.zig");
 const physmem = @import("../../../../../../core/physmem.zig");
@@ -22,8 +21,8 @@ const EXT_IRQ_MIP_MASK: usize = riscv.MIP.SEIP | riscv.MIP.MEIP;
 /// Returns `global_root_vm` only while it owns host passthrough devices.
 /// Promoted standby roots run with virtual/delegated PLICs instead.
 pub inline fn passthroughRootGuest() ?*guest_mod.Guest {
-    const g = main.global_root_vm orelse return null;
-    if (g.state != .valid or !g.has_host_passthrough) return null;
+    const g = guest_mod.loadGlobalRootVm() orelse return null;
+    if (g.loadState() != .valid or !g.has_host_passthrough) return null;
     return g;
 }
 
@@ -32,7 +31,7 @@ pub inline fn passthroughRootGuest() ?*guest_mod.Guest {
 /// so orphaned physical PLIC interrupts cannot starve virtual VSEIP.
 pub inline fn basePhysicalMie(active_has_passthrough: bool) usize {
     if (active_has_passthrough or passthroughRootGuest() != null or
-        main.global_root_vm == null)
+        guest_mod.loadGlobalRootVm() == null)
     {
         return riscv.MIE.ALL_PHYSICAL;
     }
@@ -54,7 +53,7 @@ pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
     const has_pt_owner = active_has_pt or pt_root != null;
     const mip_val = riscv.readMip();
 
-    if (!has_pt_owner and main.global_root_vm != null) {
+    if (!has_pt_owner and guest_mod.loadGlobalRootVm() != null) {
         if ((mip_val & riscv.MIP.MEIP) != 0 and
             passthrough.hasActiveDelegatedIrqs())
         {
@@ -94,7 +93,9 @@ pub fn deliverRootExternalIrq(pcpu: *riscv.CpuContext) bool {
     else
         false;
 
-    if (pt_root == null and !active_has_pt and main.global_root_vm != null) {
+    if (pt_root == null and !active_has_pt and
+        guest_mod.loadGlobalRootVm() != null)
+    {
         if ((riscv.readMip() & riscv.MIP.MEIP) != 0 and
             passthrough.hasActiveDelegatedIrqs())
         {
@@ -260,8 +261,8 @@ test "external: promoted standby preserves VSEIP and masks orphaned SEIE" {
         null,
     );
 
-    main.global_root_vm = standby;
-    defer main.global_root_vm = null;
+    guest_mod.storeGlobalRootVm(standby);
+    defer guest_mod.storeGlobalRootVm(null);
 
     vc0.getNativeMachine().hvip = riscv.HVIP.VSEIP;
     riscv.writeMip(riscv.MIP.SEIP);

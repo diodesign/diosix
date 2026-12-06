@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const agent_admin = @import("../../agent/admin.zig");
 const agent_cfg = @import("../../agent/config.zig");
+const agent_fence = @import("../../agent/fence.zig");
 const ledger = @import("../../agent/ledger.zig");
 const common = @import("../../common.zig");
 const fdt_guest = @import("../fdt_guest.zig");
@@ -17,6 +18,9 @@ const pkg_policy = @import("../../pkg/policy.zig");
 const registry = @import("../../registry.zig");
 const run_opts = @import("../run_opts.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const tripwire_canary = @import("../../tripwire/canary.zig");
+const tripwire_decoy_policy = @import("../../tripwire/decoy/policy.zig");
+const tripwire_ids = @import("../../tripwire/ids.zig");
 const vm_stage = @import("../stage.zig");
 
 pub fn validateRunPolicyOpts(opts: run_opts.ParsedRunOptions) bool {
@@ -119,6 +123,16 @@ pub fn applyChildPoliciesAndQuotas(
     ) catch |err| {
         if (!isConfidentialLockSkip(opts, err)) return err;
     };
+    if (inject_key and !opts.trusted) {
+        tripwire_canary.stageChildCanaries(
+            allocator,
+            client,
+            child_cid,
+        ) catch |e| common.printApiError("Warning: Stage child canaries", e);
+        if (eff_net_mode != .none and shouldSeedIdsHeartbeatOnSpawn(opts)) {
+            tripwire_ids.recordChildSpawnForIds(allocator, child_cid);
+        }
+    }
     net.applyVmNetConfig(
         allocator,
         client,
@@ -212,14 +226,14 @@ pub fn buildIpAutoconfig(
         upstream_cid
     else
         1;
-    const resolv_raw = common.readBinaryFile(
-        sysconfig.RESOLV_CONF_PATH,
-        4096,
-    ) catch &[_]u8{};
-    defer common.unmapBinaryFile(resolv_raw);
+    const synth_resolv = allocator.print(
+        "nameserver {s}{d}\n",
+        .{ sys_cfg.subnetPrefix(), gw_host },
+    ) catch "";
+    defer if (synth_resolv.len > 0) allocator.free(synth_resolv);
     const dns_sfx = fdt_guest.formatDnsSuffixFromResolv(
         allocator,
-        resolv_raw,
+        synth_resolv,
     ) catch null;
     defer if (dns_sfx) |d| allocator.free(d);
     return allocator.print(
@@ -232,6 +246,34 @@ pub fn buildIpAutoconfig(
             dns_sfx orelse "",
         },
     ) catch null;
+}
+
+fn hasCmdlineToken(cmdline_opt: ?[]const u8, exact: []const u8) bool {
+    const cmdline = cmdline_opt orelse return false;
+    var tok = std.mem.tokenizeAny(u8, cmdline, " \t\n\r");
+    while (tok.next()) |t| {
+        if (std.mem.eql(u8, t, exact)) return true;
+    }
+    return false;
+}
+
+fn shouldSeedIdsHeartbeatOnSpawn(opts: run_opts.ParsedRunOptions) bool {
+    if (opts.agent_mode_str) |am| {
+        return !std.mem.eql(u8, am, "off");
+    }
+    if (hasCmdlineToken(opts.cmdline_str, "diosix.agent=1")) return true;
+    return hasCmdlineToken(opts.cmdline_str, "diosix.agent_mode=root") or
+        hasCmdlineToken(opts.cmdline_str, "diosix.agent_mode=sudoer") or
+        hasCmdlineToken(opts.cmdline_str, "diosix.agent_mode=non-sudoer");
+}
+
+/// Removes volatile per-CID security/containment state on stop, reap, or run.
+pub fn purgeChildLifecycleState(allocator: std.mem.Allocator, cid: usize) void {
+    if (cid < common.CID_FIRST_CHILD) return;
+    tripwire_canary.purgeChildCanaryNonce(cid);
+    agent_fence.purgeHold(allocator, cid);
+    tripwire_ids.purgeCidIdsState(allocator, cid);
+    tripwire_decoy_policy.unregisterDecoyCid(allocator, cid);
 }
 
 pub fn securityFlagsFromOpts(

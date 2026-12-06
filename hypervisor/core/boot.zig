@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const main = @import("../main.zig");
 const debug = @import("debug.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const atomic = @import("atomic.zig");
@@ -290,7 +289,7 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
         },
     );
 
-    main.global_root_vm = root_vm;
+    guest.storeGlobalRootVm(root_vm);
     system_ctx_ptr.* = ctx;
 }
 

@@ -13,7 +13,7 @@ dhcp_end = "10.42.0.200"
 tftp_root = "/srv/tftp"
 http_port = 8088
 node_elf = "zig-out/guest-riscv64/bin/diosix-node.elf"
-dev_keys = ".zig-cache/dev_id_ed25519.pub"
+dev_keys = ".zig-cache/dev_id_ecdsa384.pub"
 apk_dir = ".zig-cache/storage-staging/apk"
 
 [[hosts]]

@@ -18,8 +18,6 @@ pub const DEFAULT_DEVICE_PATH = "/dev/diosix";
 pub const RUN_DIOSIX_DIR = "/run/diosix";
 pub const GUEST_REGISTRY_PATH = "/run/diosix/guests.toml";
 pub const CHARTER_SECRETS_DIR = "/run/diosix/charter";
-pub const STEWARD_CONSENSUS_PATH = "/run/diosix/steward_consensus";
-pub const AUTH_PENDING_PATH = "/run/diosix/auth.pending";
 pub const CHALLENGE_STATE_PATH = "/run/diosix/auth_challenge.state";
 pub const TOUCH_SEAT_PATH = "/run/diosix/touch_seat";
 pub const DISK_STAGING_PREFIX = "/run/diosix/staging";
@@ -47,8 +45,8 @@ pub const LLM_PROXY_LOG_PATH = "/var/log/diosix-llm.log";
 pub const SWARM_PID_PATH = "/run/diosix/swarm.pid";
 pub const SWARM_LOG_PATH = "/var/log/diosix-swarm.log";
 pub const SWARM_PEERS_PATH = "/run/diosix/swarm-peers.json";
+pub const SWARM_REPLAY_CACHE_PATH = "/run/diosix/swarm-replay.cache";
 pub const PERSONAL_CID_PATH = "/run/diosix/personal.cid";
-pub const PERSONAL_LOG_PATH = "/var/log/diosix-personal.log";
 pub const GUESTS_LOCK_PATH = "/run/diosix/guests.lock";
 pub const GATEWAY_LEDGER_LOCK_PATH = "/run/diosix/gateway-ledger.lock";
 pub const BOARD_LOCK_PATH = "/run/diosix/board.lock";
@@ -63,23 +61,22 @@ pub const DOAS_AGENT_CONF_PATH = "/etc/doas.d/agent.conf";
 pub const DOAS_BIN_PATH = "/usr/bin/doas";
 
 // System configuration paths (/etc/diosix & /etc).
-pub const AUTH_ENROLLED_PATH = "/etc/diosix/auth.enrolled";
-pub const EDITION_ETC_PATH = "/etc/diosix/edition";
 pub const PERSONAL_CONFIG_PATH = "/etc/diosix/personal.toml";
-pub const NETWORK_INTERFACES_PATH = "/etc/network/interfaces";
 pub const RESOLV_CONF_PATH = "/etc/resolv.conf";
 pub const ETC_HOSTS_PATH = "/etc/hosts";
-pub const DEFAULT_SYSTEM_MANIFEST_PATH = "/etc/diosix/system.toml";
+const DEFAULT_SYSTEM_MANIFEST_PATH = "/etc/diosix/system.toml";
 pub const DEFAULT_LOCAL_MANIFEST_PATH = "/etc/diosix/manifest.toml";
 pub const DEFAULT_CATALOG_CONFIG_PATH = "/etc/diosix/catalog.toml";
 pub const DEFAULT_CHARTER_CONFIG_PATH = "/etc/diosix/charter.toml";
-pub const DEFAULT_CONSTITUTION_DOC_PATH = "/etc/diosix/constitution.md";
-pub const DEFAULT_INSTALL_CONFIG_PATH = "/etc/diosix/install.toml";
-pub const ETC_MANAGEMENT_PRIVKEY_PATH = "/etc/diosix/management_ed25519";
+const DEFAULT_CONSTITUTION_DOC_PATH = "/etc/diosix/constitution.md";
+const DEFAULT_INSTALL_CONFIG_PATH = "/etc/diosix/install.toml";
 pub const ETC_MANAGEMENT_PUBKEY_PATH = "/etc/diosix/management_ed25519.pub";
 pub const DEFAULT_AGENT_CONFIG_PATH = "/etc/diosix/agent.toml";
-pub const PRINCIPAL_PRIVKEY_PATH = "/etc/diosix/keys/principal_ed25519";
-pub const PRINCIPAL_PUBKEY_PATH = "/etc/diosix/keys/principal_ed25519.pub";
+pub const PRINCIPAL_PRIVKEY_PATH = "/etc/diosix/keys/principal_mldsa87";
+pub const PRINCIPAL_PUBKEY_PATH = "/etc/diosix/keys/principal_mldsa87.pub";
+pub const SWARM_TRUSTED_PRINCIPAL_PUB_PATH = "/etc/diosix/principal.pub";
+pub const SWARM_ALLOWLIST_PATH = "/etc/diosix/swarm-allowlist.txt";
+pub const SWARM_ENROLL_SIG_PATH = "/etc/diosix/swarm-enroll.sig";
 
 // Persistent storage & state paths (/var/lib/diosix).
 pub const VAR_LIB_DIOSIX_DIR = "/var/lib/diosix";
@@ -119,13 +116,42 @@ pub const AUTHORIZED_PASSKEYS_PATH =
     "/var/lib/diosix/keys/authorized_passkeys";
 pub const DEV_AUTHORIZED_KEYS_PATH =
     "/var/lib/diosix/keys/dev_authorized_keys";
-pub const NODE_PRIVKEY_PATH = "/var/lib/diosix/keys/node_ed25519";
-pub const NODE_PUBKEY_PATH = "/var/lib/diosix/keys/node_ed25519.pub";
+pub const NODE_PRIVKEY_PATH = "/var/lib/diosix/keys/swarm_mldsa87";
+pub const NODE_PUBKEY_PATH = "/var/lib/diosix/keys/swarm_mldsa87.pub";
+pub const SWARM_KEM_PRIVKEY_PATH = "/var/lib/diosix/keys/swarm_mlkem1024";
+pub const SWARM_KEM_PUBKEY_PATH = "/var/lib/diosix/keys/swarm_mlkem1024.pub";
 pub const LLM_SECRET_KEY_PATH = "/var/lib/diosix/keys/llm.secret";
 pub const GATEWAY_LEDGER_PATH = "/var/lib/diosix/gateway-ledger.json";
 pub const AGENT_WORK_DIR = "/var/lib/diosix/agent";
-pub const EDITION_STATE_PATH = "/var/lib/diosix/state/edition";
 pub const PERSONAL_STATE_CONFIG_PATH = "/var/lib/diosix/etc/personal.toml";
+pub const TRIPWIRE_SECRET_PATH = "/var/lib/diosix/keys/tripwire.secret";
+pub const TRIPWIRE_DIR = "/var/lib/diosix/tripwire";
+pub const TRIPWIRE_EVENTS_PATH = "/var/lib/diosix/tripwire/events.jsonl";
+pub const TRIPWIRE_FIM_PATH = "/var/lib/diosix/tripwire/fim.sha384";
+pub const TRIPWIRE_CANARY_META_PATH =
+    "/var/lib/diosix/tripwire/guest-canaries.meta";
+pub const TRIPWIRE_CONFIG_PATH = "/etc/diosix/tripwire.toml";
+pub const TRIPWIRE_LOCK_PATH = "/run/diosix/tripwire.lock";
+pub const TRIPWIRE_SIEM_LOCK_PATH = "/run/diosix/tripwire-siem.lock";
+pub const TRIPWIRE_CANARY_NONCE_DIR = "/run/diosix/tripwire/canaries";
+pub const TRIPWIRE_SIEM_CURSOR_PATH =
+    "/var/lib/diosix/tripwire/siem.cursor";
+pub const TRIPWIRE_WEBHOOK_SECRET_PATH =
+    "/var/lib/diosix/keys/tripwire-webhook.secret";
+pub const TRIPWIRE_HEARTBEATS_PATH = "/run/diosix/tripwire-heartbeats.tab";
+pub const TRIPWIRE_FLOW_STATE_PATH = "/run/diosix/tripwire-flow.tab";
+pub const TRIPWIRE_DECOYS_PATH = "/run/diosix/tripwire-decoys.tab";
+pub const DECOY_PID_PATH = "/run/diosix/decoy.pid";
+pub const DECOY_LOG_PATH = "/var/log/diosix-decoy.log";
+pub const DNS_PID_PATH = "/run/diosix/dns.pid";
+pub const DNS_LOG_PATH = "/var/log/diosix-dns.log";
+pub const DNS_LOCK_PATH = "/run/diosix/tripwire-dns.lock";
+pub const DNS_STATS_PATH = "/run/diosix/dns-stats.tab";
+pub const DNS_POLICY_PATH = "/var/lib/diosix/tripwire/dns-policy.tab";
+pub const DNS_CANARIES_PATH = "/var/lib/diosix/tripwire/dns-canaries.txt";
+pub const PARENT_RECOVERY_ENV_PATH = "/etc/diosix/.parent_recovery.env";
+pub const PARENT_MAINT_SSH_KEY_PATH = "/root/.ssh/id_ecdsa_parent_maint";
+pub const IMDS_LINK_LOCAL_IP = "169.254.169.254";
 
 // Root SSH key paths.
 pub const ROOT_SSH_DIR = "/root/.ssh";
@@ -140,10 +166,6 @@ pub const GUEST_SHIM_PATHS = [_][]const u8{
     "/usr/share/diosix/guest-shim.bin",
     "zig-out/bin/guest-shim.bin",
 };
-pub const STEWARD_DEFAULT_KERNELS = [_][]const u8{
-    "/var/lib/diosix/images/steward-kernel.bin",
-    "/boot/Image",
-};
 pub const DEFAULT_GUEST_IMAGE_PATH =
     "/var/lib/diosix/images/diosix-node.elf";
 pub const DEFAULT_CLI_IMAGE_PATH =
@@ -152,21 +174,8 @@ pub const DEFAULT_DESKTOP_IMAGE_PATH =
     "/var/lib/diosix/images/linux-desktop.elf";
 pub const LEGACY_GUEST_IMAGE_PATH =
     "/var/lib/diosix/images/diosix-base-linux.elf";
-pub const LINUX_GUEST_IMAGE_PATH = "/var/lib/diosix/images/Image";
 pub const FALLBACK_GUEST_IMAGE_PATH = "/boot/guest-default.bin";
 pub const FALLBACK_GUEST_ISO_PATH = "/boot/guest-default.iso";
-pub const BOOT_KERNEL_IMAGE_PATHS = [_][]const u8{
-    "/boot/Image",
-    "/var/lib/diosix/images/Image",
-};
-pub const BOOT_INITRD_PATHS = [_][]const u8{
-    "/boot/initramfs.cpio.gz",
-    "/boot/rootfs.cpio.gz",
-};
-pub const BOOT_SCRIPT_PATHS = [_][]const u8{
-    "/boot/boot.scr",
-    "/var/lib/diosix/boot.scr",
-};
 
 // Kernel, procfs, sysfs, and device nodes.
 pub const SYS_FIRMWARE_FDT_PATH = "/sys/firmware/fdt";
@@ -193,24 +202,12 @@ pub const TMP_SLASH_PREFIX = "/tmp/";
 pub const DEV_DIR_PREFIX = "/dev/";
 
 // System utility binary search paths and canonical tool paths.
-pub const SYSTEM_BIN_SEARCH_PATHS = [_][]const u8{
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin",
-    "/usr/local/sbin",
-    "/usr/local/bin",
-};
 pub const MKFS_EXT4_BIN: [:0]const u8 = "/sbin/mkfs.ext4";
 pub const MKFS_EXT4_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/mkfs.ext4";
 pub const MKFS_VFAT_BIN: [:0]const u8 = "/sbin/mkfs.vfat";
 pub const MKFS_VFAT_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/mkfs.vfat";
 pub const SFDISK_BIN: [:0]const u8 = "/sbin/sfdisk";
 pub const SFDISK_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/sfdisk";
-pub const BLKID_BIN: [:0]const u8 = "/sbin/blkid";
-pub const BLKID_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/blkid";
-pub const LOSETUP_BIN: [:0]const u8 = "/sbin/losetup";
-pub const LOSETUP_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/losetup";
 pub const RESIZE2FS_BIN: [:0]const u8 = "/sbin/resize2fs";
 pub const RESIZE2FS_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/resize2fs";
 pub const MOUNT_BIN = "/bin/mount";
@@ -222,22 +219,19 @@ pub const IP_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/ip";
 pub const IPTABLES_BIN: [:0]const u8 = "/usr/sbin/iptables";
 pub const IPTABLES_SBIN: [:0]const u8 = "/sbin/iptables";
 pub const IPTABLES_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/iptables";
-pub const BRCTL_BIN = "/usr/sbin/brctl";
-pub const SSH_BIN = "/usr/bin/ssh";
 pub const SSH_KEYGEN_BIN = "/usr/bin/ssh-keygen";
 pub const SSH_CLIENT_BINS = [_][]const u8{
-    "/usr/bin/ssh",
     "/usr/local/bin/dbclient",
     "/usr/bin/dbclient",
+    "/usr/bin/ssh",
     "/bin/ssh",
 };
-pub const NC_BIN = "/usr/bin/nc";
 pub const WGET_BIN: [:0]const u8 = "/usr/bin/wget";
 pub const WGET_LOCAL_BIN: [:0]const u8 = "/usr/local/bin/wget";
 pub const CURL_BIN: [:0]const u8 = "/usr/bin/curl";
 pub const CURL_LOCAL_BIN: [:0]const u8 = "/usr/local/bin/curl";
-pub const DEFAULT_SUBNET_CIDR = "10.0.3.0/24";
 pub const DEFAULT_GATEWAY_IP = "10.0.3.1";
+pub const DEFAULT_DNS_PORT: u16 = 53;
 pub const DEFAULT_PKG_PORT: u16 = 8080;
 pub const DEFAULT_LLM_PROXY_PORT: u16 = 8081;
 pub const DEFAULT_BOARD_PORT: u16 = 8485;

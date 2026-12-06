@@ -21,6 +21,9 @@ const ssh = @import("../ssh.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const swarm_srv = @import("../swarm/server.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tripwire_andon = @import("../tripwire/andon.zig");
+const tripwire_fim = @import("../tripwire/fim.zig");
+const tripwire_ids = @import("../tripwire/ids.zig");
 pub const vote = @import("loop/vote.zig");
 
 const PAGE_BYTES: u64 = 4096;
@@ -41,13 +44,18 @@ fn trySealPendingAmendmentOnRoot(
     ) catch return;
     defer common.unmapBinaryFile(raw);
 
-    const parsed = charter.parseCharterToml(raw) catch return;
+    const parsed = allocator.create(charter.ParsedCharter) catch return;
+    defer allocator.destroy(parsed);
+    charter.parseCharterTomlInto(raw, parsed) catch return;
+
     if (client.dev_fd == null) {
         const dp = autonomy.prompt_mod.resolveDoasPrefix() orelse return;
-        if (charter_ops.loadActiveCharterFile()) |act| {
+        const act = allocator.create(charter.ParsedCharter) catch return;
+        defer allocator.destroy(act);
+        if (charter_ops.loadActiveCharterFileInto(act)) {
             if (act.version >= parsed.version) return;
         }
-        const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
+        const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
         if (!chk.allowed) return;
         const dsx_bin = resolveDsxBin();
         const pend_z = allocator.printSentinel(
@@ -60,8 +68,8 @@ fn trySealPendingAmendmentOnRoot(
             dp, dsx_bin.ptr, "charter", "deploy", "--file", pend_z.ptr, null,
         };
         if (spawnLoggedSubprocess(&argv) != 0) return;
-        const sealed_act = charter_ops.loadActiveCharterFile() orelse return;
-        if (sealed_act.version < parsed.version) return;
+        if (!charter_ops.loadActiveCharterFileInto(act)) return;
+        if (act.version < parsed.version) return;
         var pzb: [common.MAX_PATH_LEN]u8 = undefined;
         if (common.toPathZ(sysconfig.CHARTER_PENDING_PATH, &pzb)) |pz| {
             _ = linux.unlink(pz.ptr);
@@ -72,17 +80,20 @@ fn trySealPendingAmendmentOnRoot(
             lo,
             sysconfig.DEFAULT_BOARD_PORT,
             raw,
-            &parsed,
+            parsed,
         ) catch {};
-        report.sealed_version = sealed_act.version;
+        report.sealed_version = act.version;
         return;
     }
 
-    const mmode = client.getMission(parsed.sha256_bytes) catch
+    const prop_hash = parsed.proposalHash() catch return;
+    const mmode = allocator.create(api.MissionArgs) catch return;
+    defer allocator.destroy(mmode);
+    mmode.* = client.getMission(prop_hash) catch
         std.mem.zeroes(api.MissionArgs);
     if (mmode.is_sealed != 0 and mmode.version >= parsed.version) return;
 
-    const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
+    const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
     if (!chk.allowed) return;
 
     if (mmode.is_sealed != 0) {
@@ -93,8 +104,12 @@ fn trySealPendingAmendmentOnRoot(
         if (lhs < rhs) return;
     }
 
-    const m_args = parsed.toMissionArgs(true) catch return;
-    const sealed = client.sealMission(&m_args) catch return;
+    const m_args = allocator.create(api.MissionArgs) catch return;
+    defer allocator.destroy(m_args);
+    m_args.* = parsed.toMissionArgs(true) catch return;
+    const sealed = allocator.create(api.MissionArgs) catch return;
+    defer allocator.destroy(sealed);
+    client.sealMissionInto(m_args, sealed) catch return;
     charter_ops.saveActiveCharterFile(raw);
 
     var pend_z: [common.MAX_PATH_LEN]u8 = undefined;
@@ -107,7 +122,7 @@ fn trySealPendingAmendmentOnRoot(
         lo,
         sysconfig.DEFAULT_BOARD_PORT,
         raw,
-        &parsed,
+        parsed,
     ) catch {};
     report.sealed_version = sealed.version;
 }
@@ -146,7 +161,7 @@ fn isCharterVerifiedForReconcile(
 ) bool {
     if (client.dev_fd == null) {
         const pk = active.decodePrincipalPubkey() orelse return false;
-        return charter.verifyCharterSignature(active, pk);
+        return charter.verifyCharterSignature(active, &pk);
     }
     const m_info = client.getMission(null) catch
         std.mem.zeroes(api.MissionArgs);
@@ -159,9 +174,9 @@ fn isCharterVerifiedForReconcile(
         return false;
     }
     const c_match = c_info.is_sealed != 0 and
-        std.mem.eql(u8, &active.sha256_bytes, &c_info.charter_hash);
+        std.mem.eql(u8, &active.sha384_bytes, &c_info.charter_hash);
     const m_match = m_info.is_sealed != 0 and
-        std.mem.eql(u8, &active.sha256_bytes, &m_info.charter_hash);
+        std.mem.eql(u8, &active.sha384_bytes, &m_info.charter_hash);
     if (m_info.is_sealed != 0 and !m_match) return false;
     if ((c_info.is_sealed != 0 or hv_sealed) and !c_match and !m_match) {
         return false;
@@ -206,7 +221,7 @@ fn nameExistsInRegistry(vm_name: []const u8) bool {
 }
 
 fn resolveNodePubkeyHex() [api.MISSION_PUBKEY_LEN * 2]u8 {
-    if (common.readBinaryFile(sysconfig.NODE_PUBKEY_PATH, 256)) |raw| {
+    if (common.readBinaryFile(sysconfig.NODE_PUBKEY_PATH, 16 * 1024)) |raw| {
         defer common.unmapBinaryFile(raw);
         const trimmed = common.trimWhitespace(raw);
         if (trimmed.len == api.MISSION_PUBKEY_LEN * 2) {
@@ -228,17 +243,19 @@ fn reconcileCharterUnitsOnRoot(
     client: *api.DiosixClient,
     report: *StepReport,
 ) void {
-    const active = charter_ops.loadActiveCharterFile() orelse return;
-    if (!isCharterVerifiedForReconcile(client, &active)) return;
+    const active = allocator.create(charter.ParsedCharter) catch return;
+    defer allocator.destroy(active);
+    if (!charter_ops.loadActiveCharterFileInto(active)) return;
+    if (!isCharterVerifiedForReconcile(client, active)) return;
 
     const contract_audit = charter.contract.evaluatePrincipalContract(
         allocator,
         client,
-        &active,
+        active,
     );
     _ = charter.contract.reconcileContractOnBoard(
         allocator,
-        &active,
+        active,
         &contract_audit,
         sysconfig.DEFAULT_BOARD_PORT,
     );
@@ -260,7 +277,7 @@ fn reconcileCharterUnitsOnRoot(
             autonomy.drift.reconcileSkillUnitDrift(
                 allocator,
                 client,
-                &active,
+                active,
                 u,
                 want_host,
                 report,
@@ -418,6 +435,10 @@ pub fn runAgentStep(
     consumeSelfWipeDirective(allocator, client);
     if (net_http.isHasParent(client)) {
         pkg_mission.syncFromParentMission(allocator, client);
+        tripwire_fim.runPeriodicSelfDefense(allocator, client);
+        tripwire_ids.sendChildAgentHeartbeat(allocator, client);
+        _ = tripwire_andon.pollAndActOnMmodeTraps(allocator, client);
+        _ = tripwire_ids.pollFlowAndHeartbeats(allocator, client);
         vote.processParentBoardProposals(allocator, client, &report);
         autonomy.processBoardTasks(allocator, client, &report);
         sim.evolveIfAutoEnabled(allocator, client, report.tasks_completed);
@@ -425,25 +446,24 @@ pub fn runAgentStep(
     }
 
     // Refresh swarm peers silently if a pending Charter awaits ratification.
-    if (common.readBinaryFile(sysconfig.CHARTER_PENDING_PATH, 64)) |p| {
-        common.unmapBinaryFile(p);
-        const peers = swarm_proto.loadPeersAlloc(allocator) catch null;
-        if (peers) |pl| {
-            defer pl.deinit();
-            for (pl.value) |peer| {
-                const ep = peer.endpoint;
-                if (swarm_srv.joinPeerEndpoint(allocator, client, ep)) |r| {
-                    allocator.free(r.peer.node_pubkey);
-                    allocator.free(r.peer.endpoint);
-                    allocator.free(r.peer.principal_pubkey);
-                    allocator.free(r.peer.charter_sha256);
-                    allocator.free(r.peer.signature);
-                    allocator.free(r.active_toml);
-                } else |_| {}
+    var pend_chk_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(sysconfig.CHARTER_PENDING_PATH, &pend_chk_buf)) |pcz| {
+        if (common.fileExistsPath(pcz.ptr)) {
+            const peers = swarm_proto.loadPeersAlloc(allocator) catch null;
+            if (peers) |pl| {
+                defer pl.deinit();
+                for (pl.value) |peer| {
+                    const ep = peer.endpoint;
+                    if (swarm_srv.joinPeerEndpoint(allocator, client, ep)) |r| {
+                        swarm_srv.freeJoinResponse(allocator, r);
+                    } else |_| {}
+                }
             }
         }
-    } else |_| {}
+    }
 
+    _ = tripwire_andon.pollAndActOnMmodeTraps(allocator, client);
+    _ = tripwire_ids.pollFlowAndHeartbeats(allocator, client);
     trySealPendingAmendmentOnRoot(allocator, client, &report);
     reconcileCharterUnitsOnRoot(allocator, client, &report);
     autonomy.processBoardTasks(allocator, client, &report);

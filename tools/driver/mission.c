@@ -151,6 +151,46 @@ static long handle_containment(unsigned int cmd, unsigned long arg)
     return ret.value;
 }
 
+static long handle_flow_stats(unsigned long arg)
+{
+    struct flow_stats_args *fargs;
+    phys_addr_t fargs_pa;
+    struct sbiret ret;
+
+    fargs = kzalloc(sizeof(*fargs), GFP_KERNEL);
+    if (!fargs)
+        return -ENOMEM;
+
+    if (copy_from_user(fargs, (void __user *)arg, sizeof(*fargs))) {
+        kfree(fargs);
+        return -EFAULT;
+    }
+
+    fargs_pa = virt_to_phys(fargs);
+    ret = sbi_ecall(
+        EXT_DIOSIX,
+        DIOSIX_FUNC_CONTAINMENT,
+        (unsigned long)fargs_pa,
+        DIOSIX_CONTAINMENT_OP_QUERY_FLOW,
+        0,
+        0,
+        0,
+        0
+    );
+    if (ret.error) {
+        kfree(fargs);
+        return diosix_sbi_to_errno(ret.error);
+    }
+
+    if (copy_to_user((void __user *)arg, fargs, sizeof(*fargs))) {
+        kfree(fargs);
+        return -EFAULT;
+    }
+
+    kfree(fargs);
+    return ret.value;
+}
+
 static long handle_snapshot(unsigned long arg)
 {
     struct snapshot_args *sargs;
@@ -160,6 +200,7 @@ static long handle_snapshot(unsigned long arg)
     struct sbiret ret;
     long rc = 0;
     size_t klen = 0;
+    uint64_t op;
 
     sargs = kzalloc(sizeof(*sargs), GFP_KERNEL);
     if (!sargs)
@@ -167,6 +208,19 @@ static long handle_snapshot(unsigned long arg)
 
     if (copy_from_user(sargs, (void __user *)arg, sizeof(*sargs))) {
         rc = -EFAULT;
+        goto out_free_sargs;
+    }
+    op = sargs->op;
+    if (op != DIOSIX_SNAPSHOT_OP_PAUSE &&
+        op != DIOSIX_SNAPSHOT_OP_SAVE_ARCH &&
+        op != DIOSIX_SNAPSHOT_OP_RESUME &&
+        op != DIOSIX_SNAPSHOT_OP_RESTORE_ARCH) {
+        rc = -EINVAL;
+        goto out_free_sargs;
+    }
+    if ((op == DIOSIX_SNAPSHOT_OP_PAUSE ||
+         op == DIOSIX_SNAPSHOT_OP_RESUME) && sargs->data_len != 0) {
+        rc = -EINVAL;
         goto out_free_sargs;
     }
     if (sargs->data_len > DIOSIX_SNAPSHOT_ARCH_MAX_BYTES) {
@@ -187,7 +241,7 @@ static long handle_snapshot(unsigned long arg)
             goto out_free_sargs;
         }
         memset(kbuf, 0, klen);
-        if (sargs->op == DIOSIX_SNAPSHOT_OP_RESTORE_ARCH) {
+        if (op == DIOSIX_SNAPSHOT_OP_RESTORE_ARCH) {
             if (copy_from_user(kbuf, uptr, klen)) {
                 rc = -EFAULT;
                 goto out_free_kbuf;
@@ -209,7 +263,7 @@ static long handle_snapshot(unsigned long arg)
         rc = diosix_sbi_to_errno(ret.error);
         goto out_free_kbuf;
     }
-    if (kbuf && sargs->op == DIOSIX_SNAPSHOT_OP_SAVE_ARCH) {
+    if (kbuf && op == DIOSIX_SNAPSHOT_OP_SAVE_ARCH) {
         if (copy_to_user(uptr, kbuf, klen)) {
             rc = -EFAULT;
             goto out_free_kbuf;
@@ -239,6 +293,9 @@ long diosix_ioctl_mission(unsigned int cmd, unsigned long arg)
     case IOCTL_GET_CONTAINMENT:
     case IOCTL_SET_CONTAINMENT:
         return handle_containment(cmd, arg);
+
+    case IOCTL_GET_FLOW_STATS:
+        return handle_flow_stats(arg);
 
     case IOCTL_SNAPSHOT:
         return handle_snapshot(arg);

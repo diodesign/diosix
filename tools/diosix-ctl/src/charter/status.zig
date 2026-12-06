@@ -29,19 +29,23 @@ pub fn cmdCharterStatus(
     file_path: []const u8,
     json_mode: bool,
 ) void {
+    const allocator = std.heap.page_allocator;
     const sys_cfg = common.loadRuntimeSystemConfig();
-    var parsed = charter.ParsedCharter{};
+    const parsed = allocator.create(charter.ParsedCharter) catch return;
+    defer allocator.destroy(parsed);
+    parsed.* = .{};
     var file_loaded = false;
     if (readBinaryFile(file_path, MAX_MANIFEST_SIZE)) |content| {
         defer unmapBinaryFile(content);
-        if (charter.parseCharterToml(content)) |p| {
-            parsed = p;
+        if (charter.parseCharterTomlInto(content, parsed)) {
             file_loaded = true;
-        } else |_| {}
+        } else |_| {
+            parsed.* = .{};
+        }
     } else |_| {}
 
     var hv_sealed = false;
-    var hv_hash_hex: [charter.SHA256_HEX_LEN]u8 = @splat('0');
+    var hv_hash_hex: [charter.SHA384_HEX_LEN]u8 = @splat('0');
     var hv_ratified_mask: u64 = 0;
     var hv_failover_epoch: u64 = 0;
     if (client.getCharter()) |hv_c| {
@@ -63,7 +67,7 @@ pub fn cmdCharterStatus(
     } else |_| {}
 
     var mission = std.mem.zeroes(api.MissionArgs);
-    var m_hex: [charter.SHA256_HEX_LEN]u8 = @splat('0');
+    var m_hex: [charter.SHA384_HEX_LEN]u8 = @splat('0');
     if (client.getMission(null)) |hv_m| {
         mission = hv_m;
         if (hv_m.is_sealed != 0) hv_sealed = true;
@@ -71,7 +75,6 @@ pub fn cmdCharterStatus(
     } else |_| {}
 
     if (json_mode) {
-        const allocator = std.heap.page_allocator;
         const safe_file = common.escapeJsonAlloc(allocator, file_path) catch
             return;
         defer allocator.free(safe_file);
@@ -81,10 +84,10 @@ pub fn cmdCharterStatus(
 
         const json_fmt =
             "{{\"file\":\"{s}\",\"file_loaded\":{s},\"id\":\"{s}\"," ++
-            "\"version\":{d},\"file_sha256\":\"{s}\"," ++
-            "\"mmode_sealed\":{s},\"mmode_sha256\":\"{s}\"," ++
+            "\"version\":{d},\"file_sha384\":\"{s}\"," ++
+            "\"mmode_sealed\":{s},\"mmode_sha384\":\"{s}\"," ++
             "\"mission_sealed\":{},\"mission_version\":{d}," ++
-            "\"mission_sha256\":\"{s}\",\"stake_quorum_pct\":{d}," ++
+            "\"mission_sha384\":\"{s}\",\"stake_quorum_pct\":{d}," ++
             "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
             "\"rejected_stake_pages\":{d}," ++
             "\"quorum_required\":{d},\"quorum_total\":{d}," ++
@@ -95,7 +98,7 @@ pub fn cmdCharterStatus(
         printFmt(json_fmt, .{
             safe_file,                    if (file_loaded) "true" else "false",
             safe_id,                      parsed.version,
-            &parsed.sha256_hex,           if (hv_sealed) "true" else "false",
+            &parsed.sha384_hex,           if (hv_sealed) "true" else "false",
             &hv_hash_hex,                 mission.is_sealed != 0,
             mission.version,              &m_hex,
             mission.stake_quorum_pct,     mission.eligible_stake_pages,
@@ -118,7 +121,7 @@ pub fn cmdCharterStatus(
             \\  Charter file       : {s} ({s})
             \\  Constitution doc   : {s}
             \\  Charter ID         : {s} (v{d})
-            \\  Charter SHA-256    : {s}
+            \\  Charter SHA-384    : {s}
             \\  M-mode enforcement : {s}
             \\  Mission governance : sealed={} v{d} (quorum: {d}%, min_rep: {d})
             \\  Quota stake tally  : {d}/{d} approved ({d} rejected)
@@ -130,7 +133,7 @@ pub fn cmdCharterStatus(
         , .{
             file_path,                     load_str,
             sys_cfg.constitutionDocPath(), parsed.id(),
-            parsed.version,                &parsed.sha256_hex,
+            parsed.version,                &parsed.sha384_hex,
             seal_str,                      mission.is_sealed != 0,
             mission.version,               mission.stake_quorum_pct,
             mission.min_total_replicas,    mission.approved_stake_pages,
@@ -165,15 +168,29 @@ pub fn cmdCharterDeploy(
         return;
     };
     defer unmapBinaryFile(content);
-    const parsed = charter.parseCharterToml(content) catch {
+    const allocator = std.heap.page_allocator;
+    const parsed = allocator.create(charter.ParsedCharter) catch {
+        printStr("Error: Out of memory parsing Constitutional Charter.\n");
+        ops.failExit();
+        return;
+    };
+    defer allocator.destroy(parsed);
+    charter.parseCharterTomlInto(content, parsed) catch {
         printStr("Error: Invalid Constitutional Charter TOML config.\n");
         ops.failExit();
         return;
     };
     if (parsed.hasPrincipalPubkey()) {
-        const sealed_m = ops.sealSignedMissionWithQuorum(
+        const sealed_m = allocator.create(api.MissionArgs) catch {
+            printStr("Error: Out of memory sealing Mission Charter.\n");
+            ops.failExit();
+            return;
+        };
+        defer allocator.destroy(sealed_m);
+        ops.sealSignedMissionWithQuorum(
             client,
-            &parsed,
+            parsed,
+            sealed_m,
         ) catch |err| {
             printApiError("Seal signed Mission Charter in M-mode", err);
             ops.failExit();
@@ -181,36 +198,69 @@ pub fn cmdCharterDeploy(
         };
         ops.saveActiveCharterFile(content);
         if (json_mode) {
-            const allocator = std.heap.page_allocator;
             const safe_id = common.escapeJsonAlloc(
                 allocator,
                 parsed.id(),
-            ) catch return;
+            ) catch return ops.failExit();
             defer allocator.free(safe_id);
             printFmt(
                 "{{\"status\":\"sealed\",\"mode\":\"mission\"," ++
-                    "\"id\":\"{s}\",\"version\":{d},\"sha256\":\"{s}\"," ++
+                    "\"id\":\"{s}\",\"version\":{d},\"sha384\":\"{s}\"," ++
                     "\"stake_quorum_pct\":{d}}}\n",
                 .{
                     safe_id,
                     sealed_m.version,
-                    &parsed.sha256_hex,
+                    &parsed.sha384_hex,
                     sealed_m.stake_quorum_pct,
                 },
             );
         } else {
             printFmt(
                 "✓ Signed Mission '{s}' v{d} sealed in M-mode " ++
-                    "(SHA-256: {s}, stake quorum: {d}%).\n",
+                    "(SHA-384: {s}, stake quorum: {d}%).\n",
                 .{
                     parsed.id(),
                     sealed_m.version,
-                    &parsed.sha256_hex,
+                    &parsed.sha384_hex,
                     sealed_m.stake_quorum_pct,
                 },
             );
         }
         return;
+    }
+
+    if (common.trimWhitespace(parsed.principalPubkeyRaw()).len > 0) {
+        printStr("Error: Invalid Principal public key in Charter TOML.\n");
+        ops.failExit();
+        return;
+    }
+    if (client.getMission(null)) |hm| {
+        if (hm.is_sealed != 0) {
+            printStr("Error: Refuse unsigned deploy over sealed Mission.\n");
+            ops.failExit();
+            return;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            printApiError("Query M-mode Mission state", err);
+            ops.failExit();
+            return;
+        }
+    }
+    if (client.getCharter()) |hc| {
+        if (hc.is_sealed != 0) {
+            printStr(
+                "Error: Constitutional Charter already sealed in M-mode.\n",
+            );
+            ops.failExit();
+            return;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            printApiError("Query M-mode Charter state", err);
+            ops.failExit();
+            return;
+        }
     }
 
     const c_args = parsed.toSbiArgs(true);
@@ -221,24 +271,23 @@ pub fn cmdCharterDeploy(
     };
     ops.saveActiveCharterFile(content);
     if (json_mode) {
-        const allocator = std.heap.page_allocator;
         const safe_id = common.escapeJsonAlloc(allocator, parsed.id()) catch
-            return;
+            return ops.failExit();
         defer allocator.free(safe_id);
         printFmt(
-            "{{\"status\":\"sealed\",\"id\":\"{s}\",\"sha256\":\"{s}\"," ++
+            "{{\"status\":\"sealed\",\"id\":\"{s}\",\"sha384\":\"{s}\"," ++
                 "\"quorum_required\":{d},\"quorum_total\":{d}}}\n",
             .{
-                safe_id,                &parsed.sha256_hex,
+                safe_id,                &parsed.sha384_hex,
                 parsed.quorum_required, parsed.quorum_total,
             },
         );
     } else {
         printFmt(
             "✓ Constitutional Charter '{s}' sealed in M-mode " ++
-                "(SHA-256: {s}, quorum: {d}-of-{d}).\n",
+                "(SHA-384: {s}, quorum: {d}-of-{d}).\n",
             .{
-                parsed.id(),            &parsed.sha256_hex,
+                parsed.id(),            &parsed.sha384_hex,
                 parsed.quorum_required, parsed.quorum_total,
             },
         );
@@ -251,6 +300,7 @@ pub fn cmdCharterPropose(
     file_path: []const u8,
     json_mode: bool,
 ) void {
+    const allocator = std.heap.page_allocator;
     if (arg_start >= args.len) {
         printStr(
             "Error: 'charter propose' requires an action " ++
@@ -258,18 +308,28 @@ pub fn cmdCharterPropose(
                 "root_failover, terminate_units, delete_volume, " ++
                 "export_volume, enable_wan_egress).\n",
         );
+        ops.failExit();
         return;
     }
     const action_str = std.mem.span(args[arg_start]);
     const action = cmd_mod.parseProposalAction(action_str) orelse {
         printStr("Error: Unknown proposal action.\n");
+        ops.failExit();
         return;
     };
 
-    var parsed = charter.ParsedCharter{};
+    const parsed = allocator.create(charter.ParsedCharter) catch {
+        printStr("Error: Out of memory parsing Charter.\n");
+        ops.failExit();
+        return;
+    };
+    defer allocator.destroy(parsed);
+    parsed.* = .{};
     if (readBinaryFile(file_path, MAX_MANIFEST_SIZE)) |content| {
         defer unmapBinaryFile(content);
-        if (charter.parseCharterToml(content)) |p| parsed = p else |_| {}
+        charter.parseCharterTomlInto(content, parsed) catch {
+            parsed.* = .{};
+        };
     } else |_| {}
 
     var unit_id: []const u8 = "";
@@ -304,7 +364,7 @@ pub fn cmdCharterPropose(
     }
 
     const res = charter.verifyProposalAgainstInvariants(
-        &parsed,
+        parsed,
         action,
         unit_id,
         affected_count,
@@ -315,14 +375,16 @@ pub fn cmdCharterPropose(
     const al_str = if (res.allowed) "true" else "false";
     const rq_str = if (res.requires_quorum) "true" else "false";
     if (json_mode) {
-        const allocator = std.heap.page_allocator;
         const safe_act = common.escapeJsonAlloc(allocator, action_str) catch
-            return;
+            return ops.failExit();
         defer allocator.free(safe_act);
+        const safe_rsn = common.escapeJsonAlloc(allocator, res.reason) catch
+            return ops.failExit();
+        defer allocator.free(safe_rsn);
         printFmt(
             "{{\"action\":\"{s}\",\"allowed\":{s}," ++
                 "\"requires_quorum\":{s},\"reason\":\"{s}\"}}\n",
-            .{ safe_act, al_str, rq_str, res.reason },
+            .{ safe_act, al_str, rq_str, safe_rsn },
         );
     } else {
         printFmt(
@@ -337,12 +399,12 @@ pub fn cmdCharterAudit(
     file_path: []const u8,
     json_mode: bool,
 ) void {
-    var file_digest: [charter.SHA256_DIGEST_LEN]u8 = @splat(0);
-    var file_hex: [charter.SHA256_HEX_LEN]u8 = @splat('0');
+    var file_digest: [charter.SHA384_DIGEST_LEN]u8 = @splat(0);
+    var file_hex: [charter.SHA384_HEX_LEN]u8 = @splat('0');
     var file_ok = false;
     if (readBinaryFile(file_path, MAX_MANIFEST_SIZE)) |content| {
         defer unmapBinaryFile(content);
-        charter.computeCharterSha256(content, &file_digest, &file_hex);
+        charter.computeCharterSha384(content, &file_digest, &file_hex);
         file_ok = true;
     } else |_| {}
 
@@ -351,13 +413,14 @@ pub fn cmdCharterAudit(
     if (client.getMission(null)) |hv_m| {
         if (hv_m.is_sealed != 0) {
             mmode_sealed = true;
-            hash_matches = std.mem.eql(u8, &hv_m.charter_hash, &file_digest);
+            hash_matches = file_ok and
+                std.mem.eql(u8, &hv_m.charter_hash, &file_digest);
         }
     } else |_| {}
     if (!mmode_sealed) {
         if (client.getCharter()) |hv_c| {
             mmode_sealed = hv_c.is_sealed != 0;
-            hash_matches = mmode_sealed and
+            hash_matches = file_ok and mmode_sealed and
                 std.mem.eql(u8, &hv_c.charter_hash, &file_digest);
         } else |_| {}
     }
@@ -365,7 +428,7 @@ pub fn cmdCharterAudit(
     if (json_mode) {
         const jfmt =
             "{{\"charter_file_present\":{s},\"mmode_sealed\":{s}," ++
-            "\"sha256_verified\":{s}}}\n";
+            "\"sha384_verified\":{s}}}\n";
         printFmt(jfmt, .{
             if (file_ok) "true" else "false",
             if (mmode_sealed) "true" else "false",
@@ -380,7 +443,7 @@ pub fn cmdCharterAudit(
             \\=== Constitutional Audit ===
             \\  Charter file present : {s}
             \\  M-mode Charter sealed: {s}
-            \\  SHA-256 hash match   : {s}
+            \\  SHA-384 hash match   : {s}
             \\
         , .{
             if (file_ok) "yes" else "no",
@@ -388,6 +451,7 @@ pub fn cmdCharterAudit(
             match_str,
         });
     }
+    if (!file_ok or !mmode_sealed or !hash_matches) ops.failExit();
 }
 
 test "charter/status: option enum parses propose flags" {

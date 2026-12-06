@@ -15,6 +15,7 @@
 #include <linux/types.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/stddef.h>
 
 #define EXT_DIOSIX 0x0a000005
 
@@ -86,19 +87,12 @@
 #define DIOSIX_NET_MAX_FRAME_SIZE   1536UL
 
 #define DIOSIX_CID_PARENT              0UL
-#define DIOSIX_CID_SELF                1UL
-#define DIOSIX_MAX_USER_CID_EXCL       4098ULL
-#define DIOSIX_RUN_FLAG_TRUSTED        (1ULL << 0)
-#define DIOSIX_RUN_FLAG_STEWARD        (1ULL << 1)
-#define DIOSIX_RUN_FLAG_STANDBY_ROOT   (1ULL << 2)
-#define DIOSIX_RUN_FLAG_CONFIDENTIAL   (1ULL << 3)
-#define DIOSIX_RUN_FLAG_NET_ISOLATED   (1ULL << 4)
-#define DIOSIX_RUN_FLAG_DELEGATE_STAKE (1ULL << 5)
-#define DIOSIX_RUN_FLAG_LEAF_NO_CHILDREN (1ULL << 6)
-#define DIOSIX_RUN_FLAG_DMA_TRUSTED    (1ULL << 7)
-#define DIOSIX_WAIT_FLAG_NONBLOCK      0x1UL
-#define DIOSIX_EVENT_POLL_MS           50
-#define DIOSIX_CHARTER_OP_QUERY        0UL
+#define DIOSIX_CID_SELF                      1UL
+#define DIOSIX_MAX_USER_CID_EXCL             4098ULL
+#define DIOSIX_WAIT_FLAG_NONBLOCK            0x1UL
+#define DIOSIX_EVENT_POLL_MS                 50
+#define DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG 0x40000000ULL
+#define DIOSIX_CHARTER_OP_QUERY              0UL
 #define DIOSIX_CHARTER_OP_SEAL         1UL
 #define DIOSIX_MAC_PREFIX_BYTE0        0x02
 
@@ -139,7 +133,7 @@ static inline long diosix_sbi_to_errno(long sbi_err)
 }
 
 struct charter_args {
-    uint8_t  charter_hash[32];
+    uint8_t  charter_hash[48];
     uint16_t quorum_required;
     uint16_t quorum_total;
     uint16_t standby_replicas;
@@ -151,9 +145,10 @@ struct charter_args {
 };
 
 struct mission_args {
-    uint8_t  charter_hash[32];
-    uint8_t  principal_pubkey[32];
-    uint8_t  signature[64];
+    uint8_t  charter_hash[48];
+    uint8_t  principal_pubkey[2592];
+    uint8_t  signature[4627];
+    uint8_t  _sig_pad;
     uint32_t version;
     uint32_t min_total_replicas;
     uint32_t flags;
@@ -161,6 +156,7 @@ struct mission_args {
     uint8_t  max_stepdown_pct;
     uint8_t  is_sealed;
     uint8_t  has_pubkey;
+    uint32_t _pad0;
     uint64_t eligible_stake_pages;
     uint64_t approved_stake_pages;
     uint64_t rejected_stake_pages;
@@ -169,7 +165,7 @@ struct mission_args {
 };
 
 struct mission_vote_args {
-    uint8_t  proposal_hash[32];
+    uint8_t  proposal_hash[48];
     uint8_t  decision;
     uint8_t  _reserved[7];
     uint64_t caller_stake_pages;
@@ -314,11 +310,31 @@ struct guest_info {
     uint64_t mmio_traps;
 };
 
-_Static_assert(sizeof(struct charter_args) == 64, "charter_args ABI size");
-_Static_assert(sizeof(struct mission_args) == 176, "mission_args ABI size");
+_Static_assert(sizeof(struct charter_args) == 80, "charter_args ABI size");
 _Static_assert(
-    sizeof(struct mission_vote_args) == 72,
+    offsetof(struct charter_args, ratified_mask) == 56,
+    "charter_args.ratified_mask offset"
+);
+_Static_assert(sizeof(struct mission_args) == 7320, "mission_args ABI size");
+_Static_assert(
+    offsetof(struct mission_args, version) == 7268,
+    "mission_args.version offset"
+);
+_Static_assert(
+    offsetof(struct mission_args, eligible_stake_pages) == 7288,
+    "mission_args.eligible_stake_pages offset"
+);
+_Static_assert(
+    offsetof(struct mission_args, voter_count) == 7312,
+    "mission_args.voter_count offset"
+);
+_Static_assert(
+    sizeof(struct mission_vote_args) == 88,
     "mission_vote_args ABI size"
+);
+_Static_assert(
+    offsetof(struct mission_vote_args, caller_stake_pages) == 56,
+    "mission_vote_args.caller_stake_pages offset"
 );
 _Static_assert(
     sizeof(struct map_child_mem_args) == 40,

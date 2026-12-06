@@ -17,6 +17,30 @@ const NetMode = net.NetMode;
 
 const MAX_IPTABLES_FLUSH_TRIES: usize = 64;
 
+fn applyMacAntiSpoofChain(
+    ipt_bin: [*:0]const u8,
+    chain: [*:0]const u8,
+    z_ip: [*:0]const u8,
+    z_mac: [*:0]const u8,
+    insert: bool,
+) void {
+    const del_argv = [_:null]?[*:0]const u8{
+        ipt_bin, "-D",  chain, "-i",           "diosix0", "-s", z_ip,
+        "-m",    "mac", "!",   "--mac-source", z_mac,     "-j", "DROP",
+        null,
+    };
+    var tries: usize = 0;
+    while (tries < MAX_IPTABLES_FLUSH_TRIES) : (tries += 1) {
+        if (common.runSubprocess(&del_argv) != 0) break;
+    }
+    if (!insert) return;
+    const ins_argv = [_:null]?[*:0]const u8{
+        ipt_bin, "-I",  chain, "1",            "-i",  "diosix0", "-s",   z_ip,
+        "-m",    "mac", "!",   "--mac-source", z_mac, "-j",      "DROP", null,
+    };
+    _ = common.runSubprocess(&ins_argv);
+}
+
 pub fn applyHostFirewall(
     cid: usize,
     ip_str: []const u8,
@@ -55,8 +79,9 @@ pub fn applyHostFirewall(
     }
     if ((mode == .wan or mode == .router) and upstream_cid == 0) {
         const ins_argv = [_:null]?[*:0]const u8{
-            ipt_bin.ptr, "-I", "FORWARD",    "1",  "-s",     z_ip.ptr,
-            "!",         "-d", z_subnet.ptr, "-j", "ACCEPT", null,
+            ipt_bin.ptr, "-A", "FORWARD",    "-s", z_ip.ptr,
+            "!",         "-d", z_subnet.ptr, "-j", "ACCEPT",
+            null,
         };
         if (common.runSubprocess(&ins_argv) != 0) {
             return error.FirewallRuleFailed;
@@ -87,20 +112,35 @@ pub fn applyHostFirewall(
         }
     }
     if (cid >= CID_FIRST_CHILD and cid <= 65535) {
-        if (mode == .none or upstream_cid >= CID_FIRST_CHILD) {
+        const hi: u8 = @intCast((cid >> 8) & 0xff);
+        const lo: u8 = @intCast(cid & 0xff);
+        const z_mac = try allocator.printSentinel(
+            "02:00:00:00:{x:0>2}:{x:0>2}",
+            .{ hi, lo },
+            0,
+        );
+        defer allocator.free(z_mac);
+        const direct_child = mode != .none and upstream_cid < CID_FIRST_CHILD;
+        applyMacAntiSpoofChain(
+            ipt_bin.ptr,
+            "INPUT",
+            z_ip.ptr,
+            z_mac.ptr,
+            direct_child,
+        );
+        applyMacAntiSpoofChain(
+            ipt_bin.ptr,
+            "FORWARD",
+            z_ip.ptr,
+            z_mac.ptr,
+            direct_child,
+        );
+        if (!direct_child) {
             const neigh_del = [_:null]?[*:0]const u8{
                 ip_bin.ptr, "neigh", "del", z_ip.ptr, "dev", "diosix0", null,
             };
             _ = common.runSubprocess(&neigh_del);
         } else {
-            const hi: u8 = @intCast((cid >> 8) & 0xff);
-            const lo: u8 = @intCast(cid & 0xff);
-            const z_mac = try allocator.printSentinel(
-                "02:00:00:00:{x:0>2}:{x:0>2}",
-                .{ hi, lo },
-                0,
-            );
-            defer allocator.free(z_mac);
             const neigh_rep = [_:null]?[*:0]const u8{
                 ip_bin.ptr, "neigh", "replace", z_ip.ptr, "lladdr",
                 z_mac.ptr,  "dev",   "diosix0", "nud",    "permanent",

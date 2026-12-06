@@ -264,20 +264,36 @@ pub fn handleSnapshot(
     a0: usize,
 ) void {
     if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SNAPSHOT,
+            0,
+        );
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     const args = g.space.readGuestStruct(snap_abi.SnapshotArgs, a0) catch
         return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
     const op = std.enums.fromInt(snap_abi.SnapshotOp, args.op) orelse
         return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    const child = g.getGuestByCid(@intCast(args.target_cid)) orelse
+    const cid = std.math.cast(usize, args.target_cid) orelse
         return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    if (args.target_cid < guest.CID_FIRST_CHILD or child.parent != g) {
+    const child = g.acquireGuestByCid(cid) orelse
+        return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    defer child.releaseRef();
+
+    if (cid < guest.CID_FIRST_CHILD or child.loadParent() != g) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SNAPSHOT,
+            cid,
+        );
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
-    if (guest.containment_mod.effectiveContainmentMode(child) == .jail or
-        ipc.isChildConfidentialLocked(child) or
-        child.is_dma_trusted)
+    if (ipc.isChildConfidentialLocked(child) or child.is_dma_trusted) {
+        return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
+    if (guest.containment_mod.effectiveContainmentMode(child) == .jail and
+        (op == .restore_arch or op == .resume_guest))
     {
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
@@ -399,10 +415,32 @@ test "sbi/snapshot: round-trip save, jail block, & privilege sanitization" {
     try t.expect(mpp_bits != riscv.MSTATUS.MPP_MACHINE);
     try t.expectEqual(@as(u16, 11), child.net_dev.queues[0].last_used_idx);
 
-    child.containment_mode = 2; // Jail blocks snapshot op.
+    child.containment_mode = 2; // Jail blocks restore/resume, allows save.
     ctx[a0i] = 0x8000_0000;
     sbi_core.handle(&vc, &ctx);
     const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
     try t.expectEqual(denied, ctx[a0i]);
+
+    const res_args = snap_abi.SnapshotArgs{
+        .target_cid = child.local_cid,
+        .op = @backingInt(snap_abi.SnapshotOp.resume_guest),
+    };
+    try parent.space.writeGuestStruct(
+        snap_abi.SnapshotArgs,
+        0x8000_0000,
+        res_args,
+    );
+    ctx[a0i] = 0x8000_0000;
+    sbi_core.handle(&vc, &ctx);
+    try t.expectEqual(denied, ctx[a0i]);
+
+    try parent.space.writeGuestStruct(
+        snap_abi.SnapshotArgs,
+        0x8000_0000,
+        s_args,
+    );
+    ctx[a0i] = 0x8000_0000;
+    sbi_core.handle(&vc, &ctx);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
     child.containment_mode = 0;
 }

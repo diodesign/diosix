@@ -166,15 +166,27 @@ pub fn hasKnownHostEntryInText(content: []const u8, host_ip: []const u8) bool {
     return false;
 }
 
-/// Returns true when `/root/.ssh/known_hosts` already pins `host_ip`.
-pub fn hasKnownHostEntry(host_ip: []const u8) bool {
-    if (@import("builtin").is_test or host_ip.len == 0) return false;
+pub const KnownHostStatus = enum {
+    pinned,
+    absent,
+    read_error,
+};
+
+pub fn lookupKnownHostStatus(host_ip: []const u8) KnownHostStatus {
+    if (@import("builtin").is_test or host_ip.len == 0) return .absent;
     const raw = common.readBinaryFile(
         sysconfig.ROOT_KNOWN_HOSTS_PATH,
         MAX_KNOWN_HOSTS_BYTES,
-    ) catch return false;
+    ) catch |err| {
+        return if (err == error.FileNotFound) .absent else .read_error;
+    };
     defer common.unmapBinaryFile(raw);
-    return hasKnownHostEntryInText(raw, host_ip);
+    return if (hasKnownHostEntryInText(raw, host_ip)) .pinned else .absent;
+}
+
+/// Returns true when `/root/.ssh/known_hosts` already pins `host_ip`.
+pub fn hasKnownHostEntry(host_ip: []const u8) bool {
+    return lookupKnownHostStatus(host_ip) == .pinned;
 }
 
 /// Returns true if `cid` routes through a sibling child router VM (`>= 2`).

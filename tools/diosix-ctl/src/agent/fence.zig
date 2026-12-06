@@ -20,8 +20,21 @@ pub const modeName = store.modeName;
 pub const parseModeStr = store.parseModeStr;
 pub const queryHoldAtPath = store.queryHoldAtPath;
 pub const recordHoldAtPath = store.recordHoldAtPath;
+pub const recordHoldTransitionAtPath = store.recordHoldTransitionAtPath;
 pub const releaseHoldAtPath = store.releaseHoldAtPath;
+pub const purgeHoldAtPath = store.purgeHoldAtPath;
 pub const wipeStatePaths = store.wipeStatePaths;
+
+/// Removes stale containment holds when a child VM stops or recycles its CID.
+pub fn purgeHold(allocator: std.mem.Allocator, cid: usize) void {
+    if (cid < common.CID_FIRST_CHILD) return;
+    purgeHoldAtPath(
+        allocator,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        @intCast(cid),
+    );
+}
 pub const resolveCallerModeWithState = store.resolveCallerModeWithState;
 pub const checkCallerPermittedWithState = store.checkCallerPermittedWithState;
 pub const resolveSelfModeWithState = store.resolveSelfModeWithState;
@@ -284,10 +297,6 @@ pub fn cmdRelease(
         }
     }
 
-    const k_res = client.setContainmentMode(target_cid, .normal) catch |e| {
-        common.printApiError("Release child containment hold", e);
-        return quota.failExit();
-    };
     const prev = releaseHoldAtPath(
         allocator,
         sysconfig.CONTAINMENT_HOLDS_PATH,
@@ -298,6 +307,15 @@ pub fn cmdRelease(
         common.printApiError("Clear quarantine fence record", e);
         return quota.failExit();
     };
+    const k_res = client.setContainmentMode(target_cid, .normal) catch |e| {
+        common.printApiError("Release child containment hold", e);
+        return quota.failExit();
+    };
+    if (prev.mode == .jail and target_cid >= common.CID_FIRST_CHILD and
+        client.dev_fd != null)
+    {
+        client.snapshotOp(target_cid, .resume_guest, null) catch {};
+    }
 
     if (json_f) {
         common.printFmt(

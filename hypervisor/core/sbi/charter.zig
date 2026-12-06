@@ -8,34 +8,25 @@ const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
-const debug = @import("../debug.zig");
 const scheduler = @import("../scheduler.zig");
 const physmem = @import("../physmem.zig");
-const atomic = @import("../atomic.zig");
 const sbi_core = @import("../sbi.zig");
 const interface = @import("interface").sbi;
 const arch = @import("interface").riscv;
 
-pub const MAX_STEWARD_QUORUM_TOTAL: u16 = 62;
-pub const MAX_STEWARD_CID_EXCL: usize =
-    guest.CID_FIRST_CHILD + MAX_STEWARD_QUORUM_TOTAL;
-
-pub const CharterState = struct {
-    sealed: bool = false,
-    charter_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0),
-    quorum_required: u16 = 2,
-    quorum_total: u16 = 3,
-    standby_replicas: u16 = 1,
-    ratified_mask: u64 = 0,
-    vote_target_cids: [MAX_STEWARD_CID_EXCL]u64 = @splat(0),
-    approved_target_cid: u64 = 0,
-    failover_epoch: u64 = 0,
-};
-
-var charter_manager = atomic.LockPayload(CharterState).init(
-    "M-mode Constitutional Charter state",
-    .{},
-);
+pub const state = @import("charter/state.zig");
+pub const MAX_STEWARD_QUORUM_TOTAL = state.MAX_STEWARD_QUORUM_TOTAL;
+pub const MAX_STEWARD_CID_EXCL = state.MAX_STEWARD_CID_EXCL;
+pub const CharterState = state.CharterState;
+pub const resetCharterForTest = state.resetCharterForTest;
+pub const isCharterSealed = state.isCharterSealed;
+pub const isStewardCharterSealed = state.isStewardCharterSealed;
+pub const rootHasStewardChild = state.rootHasStewardChild;
+pub const syncCharterHashFromMission = state.syncCharterHashFromMission;
+pub const incrementFailoverEpoch = state.incrementFailoverEpoch;
+pub const clearStewardVote = state.clearStewardVote;
+pub const checkAndConsumeQuorumOp = state.checkAndConsumeQuorumOp;
+pub const checkAndConsumeQuorumOpAux = state.checkAndConsumeQuorumOpAux;
 
 const VCore = vcore.VirtualCore;
 const Ctx = riscv.ThreadContext;
@@ -45,90 +36,10 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
     sbi_core.setResult(vc, ctx, err, val);
 }
 
-pub fn resetCharterForTest() void {
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    guard.get().* = .{};
-}
-
-pub fn isCharterSealed() bool {
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    return guard.get().sealed;
-}
-
-pub fn syncCharterHashFromMission(hash: [interface.CHARTER_HASH_LEN]u8) void {
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    const st = guard.get();
-    st.sealed = true;
-    st.charter_hash = hash;
-}
-
-pub fn incrementFailoverEpoch() usize {
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    const st = guard.get();
-    st.failover_epoch += 1;
-    return @intCast(st.failover_epoch);
-}
-
-pub fn clearStewardVote(cid: usize) void {
-    if (cid < guest.CID_FIRST_CHILD or cid >= MAX_STEWARD_CID_EXCL) return;
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    const st = guard.get();
-    st.ratified_mask &= ~(@as(u64, 1) << @intCast(cid));
-    st.vote_target_cids[cid] = 0;
-}
-
-fn countVotesForTarget(st: *const CharterState, target_cid: u64) usize {
-    var count: usize = 0;
-    for (guest.CID_FIRST_CHILD..MAX_STEWARD_CID_EXCL) |cid| {
-        const bit = @as(u64, 1) << @intCast(cid);
-        if ((st.ratified_mask & bit) != 0 and
-            st.vote_target_cids[cid] == target_cid)
-        {
-            count += 1;
-        }
-    }
-    return count;
-}
-
-pub fn checkAndConsumeQuorum(target_cid: usize) bool {
-    const guard = charter_manager.acquire();
-    defer guard.release();
-    const st = guard.get();
-    if (!st.sealed) return true;
-
-    const votes = countVotesForTarget(st, @intCast(target_cid));
-    if (votes >= st.quorum_required) {
-        st.ratified_mask = 0;
-        st.vote_target_cids = @splat(0);
-        st.approved_target_cid = 0;
-        return true;
-    }
-    return false;
-}
-
 pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
     if (a1 == 0) {
-        const out_args = blk: {
-            const guard = charter_manager.acquire();
-            defer guard.release();
-            const st = guard.get();
-            break :blk interface.CharterArgs{
-                .charter_hash = st.charter_hash,
-                .quorum_required = st.quorum_required,
-                .quorum_total = st.quorum_total,
-                .standby_replicas = st.standby_replicas,
-                .is_sealed = if (st.sealed) 1 else 0,
-                .ratified_mask = st.ratified_mask,
-                .approved_target_cid = st.approved_target_cid,
-                .failover_epoch = st.failover_epoch,
-            };
-        };
+        const out_args = state.snapshotArgs();
         if (a0 != 0) {
             const CArgs = interface.CharterArgs;
             g.space.writeGuestStruct(CArgs, a0, out_args) catch {
@@ -141,6 +52,11 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     }
 
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SEAL_CHARTER,
+            a1,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -151,68 +67,53 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     };
     if (in_args.quorum_required == 0 or
         in_args.quorum_required > in_args.quorum_total or
-        in_args.quorum_total > MAX_STEWARD_QUORUM_TOTAL)
+        in_args.quorum_total > MAX_STEWARD_QUORUM_TOTAL or
+        std.mem.allEqual(u8, &in_args.charter_hash, 0))
     {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     }
 
     if (g.hasParent() and !g.is_steward) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SEAL_CHARTER,
+            0,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
 
-    {
-        const guard = charter_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        if (!st.sealed) {
-            if (g.hasParent()) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-        } else {
-            const votes = countVotesForTarget(st, guest.CID_SELF);
-            if (votes < st.quorum_required) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-        }
-        st.sealed = true;
-        st.charter_hash = in_args.charter_hash;
-        st.quorum_required = in_args.quorum_required;
-        st.quorum_total = in_args.quorum_total;
-        st.standby_replicas = in_args.standby_replicas;
-        st.ratified_mask = 0;
-        st.vote_target_cids = @splat(0);
-        st.approved_target_cid = 0;
-    }
+    state.sealOrAmend(!g.hasParent(), g.is_steward, in_args) catch {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    };
     reply(vc, ctx, sbi_core.SBI_SUCCESS, 1);
 }
 
 pub fn handleRatifyCharter(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
-        !g.is_steward or
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.RATIFY_CHARTER,
+            a0,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    if (!g.is_steward or
         g.local_cid < guest.CID_FIRST_CHILD or
         g.local_cid >= MAX_STEWARD_CID_EXCL)
     {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    const target_cid: u64 = @intCast(a0);
-    const vote_count: usize = blk: {
-        const guard = charter_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        st.vote_target_cids[g.local_cid] = target_cid;
-        st.ratified_mask |= (@as(u64, 1) << @intCast(g.local_cid));
-        const votes = countVotesForTarget(st, target_cid);
-        if (votes >= st.quorum_required) {
-            st.approved_target_cid = target_cid;
-        }
-        break :blk votes;
+    const arg = interface.unpackRatifyCharterArg(@intCast(a0)) orelse {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
     };
+    const vote_count = state.recordVote(g.local_cid, arg);
     reply(vc, ctx, sbi_core.SBI_SUCCESS, vote_count);
 }
 
@@ -254,6 +155,7 @@ fn spawnTestSteward(alloc: std.mem.Allocator, root: *Guest) !*Guest {
 
 test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     std.testing.refAllDecls(@This());
+    _ = state;
     _ = steward;
     _ = mission;
     const testing = std.testing;
@@ -464,7 +366,80 @@ test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
     try testing.expect(!standby_root.hasParent());
     try testing.expect(!root_vm.has_host_passthrough);
-    try testing.expectEqual(standby_root, steward1.parent.?);
+    try testing.expectEqual(standby_root, steward1.loadParent().?);
+
+    // Zero charter hash and cross-op quorum binding checks.
+    resetCharterForTest();
+    var zero_cargs = interface.CharterArgs{
+        .quorum_required = 2,
+        .quorum_total = 3,
+        .standby_replicas = 1,
+    };
+    const stby_page = try physmem.allocPage();
+    try standby_root.space.map(
+        0x80000000,
+        stby_page,
+        physmem.PageSize,
+        rw,
+    );
+    physmem.decrementPageRef(stby_page);
+    var stby_vc = vcore.VirtualCore.init(
+        0,
+        standby_root,
+        0x80000000,
+        0,
+        .normal,
+    );
+    try standby_root.space.writeGuestStruct(CArgs, 0x80000000, zero_cargs);
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.SEAL_CHARTER;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&stby_vc, &ctx);
+    try testing.expectEqual(inv_param, ctx[a0_idx]);
+
+    @memset(&zero_cargs.charter_hash, 0xcd);
+    try standby_root.space.writeGuestStruct(CArgs, 0x80000000, zero_cargs);
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&stby_vc, &ctx);
+    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
+
+    // Steward vote with steward_default does NOT allow Root or Steward amend.
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.RATIFY_CHARTER;
+    ctx[a0_idx] = guest.CID_SELF;
+    sbi_core.handle(&s1_vc, &ctx);
+    ctx[a0_idx] = guest.CID_SELF;
+    sbi_core.handle(&s2_vc, &ctx);
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.SEAL_CHARTER;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&stby_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+    try steward1.space.writeGuestStruct(CArgs, 0x80000000, zero_cargs);
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&s1_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+
+    // Explicit amend_charter quorum unlocks Steward amend, still denies Root.
+    const amend_arg: usize = @intCast(
+        interface.packRatifyCharterArg(guest.CID_SELF, .amend_charter, 0),
+    );
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.RATIFY_CHARTER;
+    ctx[a0_idx] = amend_arg;
+    sbi_core.handle(&s1_vc, &ctx);
+    ctx[a0_idx] = amend_arg;
+    sbi_core.handle(&s2_vc, &ctx);
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.SEAL_CHARTER;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&stby_vc, &ctx);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+    try steward1.space.writeGuestStruct(CArgs, 0x80000000, zero_cargs);
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 1;
+    sbi_core.handle(&s1_vc, &ctx);
+    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
 
     standby_root.terminate();
     standby_root.deinit();

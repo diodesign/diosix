@@ -115,7 +115,7 @@ pub fn freeChildHandle(
 
 pub fn getGuestByCid(self: *guest_mod.Guest, cid: usize) ?*guest_mod.Guest {
     if (cid == sbi.CID_PARENT) {
-        return self.parent;
+        return self.loadParent();
     } else if (cid == sbi.CID_SELF) {
         return self;
     } else if (cid >= sbi.CID_FIRST_CHILD) {
@@ -140,8 +140,7 @@ pub fn getGuestByCid(self: *guest_mod.Guest, cid: usize) ?*guest_mod.Guest {
 /// Returns true only if `self` is the active top-of-tree Root VM. Falls
 /// back to `!self.hasParent()` in unit tests where `global_root_vm` is unset.
 pub fn isActiveRoot(self: *const guest_mod.Guest) bool {
-    const main = @import("../../main.zig");
-    if (main.global_root_vm) |root| return root == self;
+    if (guest_mod.loadGlobalRootVm()) |root| return root == self;
     return !self.hasParent();
 }
 
@@ -219,7 +218,7 @@ pub fn createChild(
     );
     errdefer {
         var p_anc: ?*guest_mod.Guest = self;
-        while (p_anc) |anc| : (p_anc = anc.parent) {
+        while (p_anc) |anc| : (p_anc = anc.loadParent()) {
             quota_mod.atomicSubSatUsize(&anc.quotas.used_descendants, 1);
         }
         child.deinit();
@@ -256,7 +255,7 @@ pub fn createChild(
     }
 
     var p_opt: ?*guest_mod.Guest = self;
-    while (p_opt) |p| : (p_opt = p.parent) {
+    while (p_opt) |p| : (p_opt = p.loadParent()) {
         quota_mod.atomicAddUsize(&p.quotas.used_vcpus, num_vcpus);
     }
     return child;
@@ -283,6 +282,9 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
         child.child_node = null;
         child.terminateWithCode(exit_code);
         self.allocator.destroy(node);
+        if (@atomicLoad(bool, &child.auto_reap_on_cascade, .acquire)) {
+            child.deinit();
+        }
     }
 
     self.stop();
@@ -290,7 +292,8 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
     self.space.deinit();
     pcore.broadcastIpi();
 
-    if (self.parent) |p| {
+    const parent = self.loadParent();
+    if (parent) |p| {
         quota_mod.atomicSubSatU32(
             &p.quotas.delegated_pcpu_pct,
             self.quotas.pcpu_quota_pct,
@@ -301,6 +304,7 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
         );
         self.quotas.pcpu_quota_pct = 0;
         self.quotas.committed_ram_pages = 0;
+        p.security_events.purgeCid(self.local_cid);
         p.events.push(.{
             .cid = self.local_cid,
             .event_type = @backingInt(sbi.EventType.child_terminated),
@@ -318,8 +322,8 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
 
     const ram_reclaim = self.quotas.used_ram_pages;
     const vcpus_reclaim = self.quotas.used_vcpus;
-    var p_opt = self.parent;
-    while (p_opt) |p| : (p_opt = p.parent) {
+    var p_opt = parent;
+    while (p_opt) |p| : (p_opt = p.loadParent()) {
         quota_mod.atomicSubSatUsize(&p.quotas.used_ram_pages, ram_reclaim);
         quota_mod.atomicSubSatUsize(&p.quotas.used_vcpus, vcpus_reclaim);
         quota_mod.atomicSubSatUsize(&p.quotas.used_descendants, 1);

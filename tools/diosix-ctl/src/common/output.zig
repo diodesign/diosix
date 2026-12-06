@@ -137,9 +137,23 @@ pub fn trimWhitespace(s: []const u8) []const u8 {
 }
 
 pub fn nowUnixSec() i64 {
-    var tv: linux.timespec = undefined;
+    var tv: linux.timespec = .{ .sec = 0, .nsec = 0 };
     _ = linux.clock_gettime(.REALTIME, &tv);
     return @intCast(tv.sec);
+}
+
+pub fn nowMonotonicSec() i64 {
+    var tv: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &tv);
+    return @intCast(tv.sec);
+}
+
+pub fn nowMonotonicMs() i64 {
+    var tv: linux.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = linux.clock_gettime(.MONOTONIC, &tv);
+    const sec: i64 = @intCast(tv.sec);
+    const ms: i64 = @intCast(@divFloor(tv.nsec, 1_000_000));
+    return sec *| 1000 +| ms;
 }
 
 pub fn isSafeTomlBasicStr(s: []const u8) bool {
@@ -219,6 +233,15 @@ pub fn sha256Hex(
     return bytesToHex(&digest, out);
 }
 
+pub fn sha384Hex(
+    data: []const u8,
+    out: *[std.crypto.hash.sha2.Sha384.digest_length * 2]u8,
+) []const u8 {
+    var digest: [std.crypto.hash.sha2.Sha384.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha384.hash(data, &digest, .{});
+    return bytesToHex(&digest, out);
+}
+
 /// Extracts the first balanced top-level `{ ... }` JSON object from `raw`
 /// while ignoring braces inside JSON string literals.
 pub fn extractJsonObject(raw: []const u8) []const u8 {
@@ -280,9 +303,16 @@ pub fn sanitizeForTtyAlloc(
 
 pub fn toPathZ(path: []const u8, buf: []u8) ?[:0]const u8 {
     if (path.len == 0 or path.len >= buf.len) return null;
+    for (path) |c| {
+        if (c < 0x20 or c == 0x7f) return null;
+    }
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     return buf[0..path.len :0];
+}
+
+pub fn failExit() void {
+    if (!@import("builtin").is_test) std.process.exit(1);
 }
 
 test "common/output: writeJsonEscaped and quote-aware TOML unquoting" {
@@ -306,4 +336,19 @@ test "common/output: writeJsonEscaped and quote-aware TOML unquoting" {
     const s2 = try sanitizeForTtyAlloc(alloc, "a\tb\nc © café");
     defer alloc.free(s2);
     try std.testing.expectEqualStrings("a b c © café", s2);
+
+    var pbuf: [64]u8 = undefined;
+    try std.testing.expect(toPathZ("/tmp/ok", &pbuf) != null);
+    try std.testing.expect(toPathZ("/tmp/bad\x00path", &pbuf) == null);
+    try std.testing.expect(toPathZ("/tmp/bad\x1fpath", &pbuf) == null);
+    try std.testing.expect(toPathZ("/tmp/bad\x7fpath", &pbuf) == null);
+
+    var sha_out: [96]u8 = undefined;
+    const kat = sha384Hex("abc", &sha_out);
+    try std.testing.expectEqualStrings(
+        "cb00753f45a35e8bb5a03d699ac65007" ++
+            "272c32ab0eded1631a8b605a43ff5bed" ++
+            "8086072ba1e7cc2358baeca134c825a7",
+        kat,
+    );
 }

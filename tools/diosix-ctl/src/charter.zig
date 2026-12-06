@@ -1,4 +1,4 @@
-// Diosix Constitutional Charter Types, Signing & SHA-256 Sealing.
+// Diosix Constitutional Charter Types, ML-DSA-87 Signing & SHA-384 Sealing.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -18,39 +18,30 @@ pub const contract = @import("charter/contract.zig");
 pub const bundle = @import("charter/bundle.zig");
 
 pub const ProposalAction = whisper.ProposalAction;
-pub const ProposalCheckResult = whisper.ProposalCheckResult;
 pub const verifyProposalAgainstInvariants =
     whisper.verifyProposalAgainstInvariants;
-pub const WhisperMessageType = whisper.WhisperMessageType;
-pub const WhisperFrame = whisper.WhisperFrame;
-pub const formatWhisperFrame = whisper.formatWhisperFrame;
-pub const parseWhisperFrame = whisper.parseWhisperFrame;
 
-pub const computeCharterSha256 = toml.computeCharterSha256;
+pub const computeCharterSha384 = toml.computeCharterSha384;
+pub const parseCharterTomlInto = toml.parseCharterTomlInto;
 pub const parseCharterToml = toml.parseCharterToml;
+pub const decodeSeedHexInto = crypto.decodeSeedHexInto;
 pub const generatePrincipalKeypair = crypto.generatePrincipalKeypair;
 pub const signCharterContent = crypto.signCharterContent;
 pub const verifyCharterSignature = crypto.verifyCharterSignature;
 pub const AmendmentCheckResult = amend.AmendmentCheckResult;
 pub const verifyCharterAmendment = amend.verifyCharterAmendment;
 
-pub const DEFAULT_CHARTER_PATH = sysconfig.DEFAULT_CHARTER_CONFIG_PATH;
-pub const DEFAULT_CONSTITUTION_PATH = sysconfig.DEFAULT_CONSTITUTION_DOC_PATH;
-pub const ACTIVE_CHARTER_STATE_PATH = sysconfig.ACTIVE_CHARTER_STATE_PATH;
-pub const CHARTER_AUDIT_LOG_PATH = sysconfig.CHARTER_AUDIT_LOG_PATH;
-pub const WHISPER_SPOOL_PATH = sysconfig.WHISPER_SPOOL_PATH;
-
 pub const MAX_CHARTER_UNITS: usize = 16;
 pub const MAX_UNIT_ID_LEN: usize = 64;
 pub const MAX_ARTIFACT_LEN: usize = 128;
-pub const MAX_PUBKEY_LEN: usize = 256;
+pub const MAX_PUBKEY_LEN: usize = 5376;
 pub const MAX_GOAL_LEN: usize = 128;
-pub const MAX_SIG_HEX_LEN: usize = 128;
+pub const MAX_SIG_HEX_LEN: usize = 9254;
 pub const MAX_BUNDLE_FILES = contract.MAX_BUNDLE_FILES;
 
-/// SHA-256 always yields a 32-byte digest, i.e. 64 lowercase hex characters.
-pub const SHA256_DIGEST_LEN: usize = std.crypto.hash.sha2.Sha256.digest_length;
-pub const SHA256_HEX_LEN: usize = SHA256_DIGEST_LEN * 2;
+/// SHA-384 always yields a 48-byte digest, i.e. 96 lowercase hex characters.
+pub const SHA384_DIGEST_LEN: usize = std.crypto.hash.sha2.Sha384.digest_length;
+pub const SHA384_HEX_LEN: usize = SHA384_DIGEST_LEN * 2;
 
 const setFixedBuf = common.setFixedBuf;
 
@@ -137,9 +128,9 @@ pub const ParsedCharter = struct {
         @splat(.{}),
     bundle_file_count: usize = 0,
 
-    // Computed 256-bit SHA-256 digest of the unsigned canonical Charter text.
-    sha256_bytes: [SHA256_DIGEST_LEN]u8 = @splat(0),
-    sha256_hex: [SHA256_HEX_LEN]u8 = @splat('0'),
+    // Computed 384-bit SHA-384 digest of the unsigned canonical Charter text.
+    sha384_bytes: [SHA384_DIGEST_LEN]u8 = @splat(0),
+    sha384_hex: [SHA384_HEX_LEN]u8 = @splat('0'),
 
     pub fn id(self: *const ParsedCharter) []const u8 {
         if (self.id_len == 0) return "autonomous-mesh-01";
@@ -174,7 +165,13 @@ pub const ParsedCharter = struct {
         }
         if (raw.len > 0) {
             if (passkey.parsePasskeyLine(raw)) |entry| {
-                return entry.ed25519_pubkey;
+                if (entry.kind == .pqc_mldsa87) {
+                    var pk: [interface.MISSION_PUBKEY_LEN]u8 = undefined;
+                    if (passkey.extractMlDsa87PubkeyFromB64(
+                        entry.base64_blob,
+                        &pk,
+                    )) return pk;
+                }
             }
         }
         return null;
@@ -229,7 +226,7 @@ pub const ParsedCharter = struct {
         is_sealed: bool,
     ) interface.CharterArgs {
         return .{
-            .charter_hash = self.sha256_bytes,
+            .charter_hash = self.sha384_bytes,
             .quorum_required = self.quorum_required,
             .quorum_total = self.quorum_total,
             .standby_replicas = self.standby_replicas,
@@ -264,7 +261,7 @@ pub const ParsedCharter = struct {
             flags |= interface.MissionFlags.DESTRUCTIVE_WIPE;
         }
         return .{
-            .charter_hash = self.sha256_bytes,
+            .charter_hash = self.sha384_bytes,
             .principal_pubkey = pk,
             .signature = sig,
             .version = self.version,
@@ -275,6 +272,16 @@ pub const ParsedCharter = struct {
             .is_sealed = if (is_sealed) 1 else 0,
             .has_pubkey = 1,
         };
+    }
+
+    pub fn proposalHash(
+        self: *const ParsedCharter,
+    ) ![interface.CHARTER_HASH_LEN]u8 {
+        const alloc = std.heap.page_allocator;
+        const sc = try alloc.create(interface.MissionArgs);
+        defer alloc.destroy(sc);
+        sc.* = try self.toMissionArgs(false);
+        return interface.hashMissionProposal(sc);
     }
 };
 

@@ -184,7 +184,7 @@ pub fn parseHostsIpv4(hosts_text: []const u8, hostname: []const u8) ?u32 {
         const ip_str = tok.next() orelse continue;
         const ip_be = ssh.parseIpv4(ip_str) orelse continue;
         while (tok.next()) |alias| {
-            if (std.mem.eql(u8, alias, hostname)) return ip_be;
+            if (std.ascii.eqlIgnoreCase(alias, hostname)) return ip_be;
         }
     }
     return null;
@@ -308,13 +308,14 @@ pub fn bindTcpOnAddr(
         @sizeOf(c_int),
     );
     if (dev_name) |dn| {
-        _ = linux.setsockopt(
+        const s_rc: isize = @bitCast(linux.setsockopt(
             fd,
             linux.SOL.SOCKET,
             linux.SO.BINDTODEVICE,
             dn.ptr,
             @intCast(dn.len + 1),
-        );
+        ));
+        if (s_rc < 0) return error.BindDeviceFailed;
     }
     var addr: linux.sockaddr.in = .{
         .family = linux.AF.INET,

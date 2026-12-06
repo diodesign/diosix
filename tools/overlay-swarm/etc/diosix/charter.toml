@@ -2,7 +2,7 @@
 #
 # Signed by the Principal (`dsx charter keygen && dsx charter sign`) and
 # sealed in M-mode (`dsx charter deploy`). Amendments require BOTH a valid
-# Principal Ed25519 signature and >= 67% conserved quota-stake ratification.
+# Principal ML-DSA-87 signature and >= 67% conserved quota-stake ratification.
 #
 # Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 # SPDX-License-Identifier: MIT
@@ -46,4 +46,3 @@ max_instances = 4
 vcpus = 2
 ram = "256MiB"
 affinity = "anti-colocate-steward"
-health_probe = "vsock-heartbeat"

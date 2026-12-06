@@ -270,7 +270,7 @@ class LocalTestVm:
         self.tag = tag
         self.ssh_port = pick_free_port()
         priv_key, pub_b64 = ensure_host_ssh_key(
-            str(REPO / ".zig-cache/ssh/id_ed25519")
+            str(REPO / ".zig-cache/ssh/id_ecdsa384")
         )
         self.ssh_opts = [
             "-i",
@@ -282,6 +282,8 @@ class LocalTestVm:
             "-o",
             "UserKnownHostsFile=/dev/null",
             "-o",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "-o",
             "LogLevel=ERROR",
             "-o",
             "ConnectTimeout=3",
@@ -290,7 +292,7 @@ class LocalTestVm:
         self.serial_log = LOG_DIR / f"{tag}-serial.log"
         self.qemu_err = LOG_DIR / f"{tag}-stderr.log"
         self.fmt, self.disk_path = prepare_host_disk(95, str(STORAGE))
-        append_s = f"diosix.mode=dev diosix.ssh_ed25519={pub_b64}"
+        append_s = f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64}"
         fwd = f"tcp:127.0.0.1:{self.ssh_port}-:22"
         cmd = [
             "qemu-system-riscv64",
@@ -411,7 +413,7 @@ class LocalTestVm:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
         self.err_f.close()
-        if str(self.disk_path).endswith(".qcow2"):
+        if str(self.disk_path).endswith((".qcow2", ".img")):
             pathlib.Path(self.disk_path).unlink(missing_ok=True)
 
 

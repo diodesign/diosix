@@ -175,7 +175,7 @@ def _test_dtb_patcher():
 def _test_diskless_qemu(kernel, node_elf):
     if not os.path.exists(node_elf):
         raise FileNotFoundError(f"missing node ELF: {node_elf}")
-    dev_pub = ".zig-cache/dev_id_ed25519.pub"
+    dev_pub = ".zig-cache/dev_id_ecdsa384.pub"
     keys_p = dev_pub if os.path.exists(dev_pub) else None
     srv = DisklessHttpServer(node_elf, keys_path=keys_p, bind_host="127.0.0.1")
     h = None
@@ -185,6 +185,8 @@ def _test_diskless_qemu(kernel, node_elf):
             "diosix.mode=diskless diosix.dev_keys=1 "
             f"diosix.boot_server=http://10.0.2.2:{srv.port}"
         )
+        if srv.sums_sha256:
+            append_s += f" diosix.sums_sha256={srv.sums_sha256}"
         argv = [
             "qemu-system-riscv64",
             "-nographic",
@@ -259,11 +261,10 @@ def run_self_test(kernel, node_elf):
     return 0
 
 
-def _host_bootargs(lab_cfg, hosts, h):
+def _host_bootargs(lab_cfg, hosts, h, sums_sha256=""):
     gw = lab_cfg["gateway_ip"]
     port = int(lab_cfg.get("http_port", 8088))
     ip_cidr = h["ip"]
-    my_ip = ip_cidr.split("/")[0]
     peers = ",".join(
         p["ip"].split("/")[0] for p in hosts if p["name"] != h["name"]
     )
@@ -272,8 +273,10 @@ def _host_bootargs(lab_cfg, hosts, h):
     args = (
         f"{cons} diosix.mode=diskless diosix.dev_keys=1 "
         f"diosix.boot_server=http://{gw}:{port} diosix.swarm_ip={ip_cidr} "
-        f"diosix.ssh_ed25519={pub_b64}"
+        f"diosix.ssh_ecdsa384={pub_b64}"
     )
+    if sums_sha256:
+        args += f" diosix.sums_sha256={sums_sha256}"
     if peers:
         args += f" diosix.swarm_peers={peers}"
     return args
@@ -337,14 +340,6 @@ def cmd_run_lab(lab_path, suite, log_dir):
     lab = cfg["lab"]
     hosts = cfg["hosts"]
     os.makedirs(log_dir, exist_ok=True)
-    for h in hosts:
-        stage_tftp_host(
-            lab.get("tftp_root", "/srv/tftp"),
-            h["mac"],
-            h["vmdiosix_bin"],
-            h.get("dtb"),
-            _host_bootargs(lab, hosts, h),
-        )
     srv = DisklessHttpServer(
         lab.get("node_elf", DEFAULT_NODE_ELF),
         keys_path=lab.get("dev_keys"),
@@ -352,6 +347,14 @@ def cmd_run_lab(lab_path, suite, log_dir):
         bind_host=lab["gateway_ip"],
         port=int(lab.get("http_port", 8088)),
     )
+    for h in hosts:
+        stage_tftp_host(
+            lab.get("tftp_root", "/srv/tftp"),
+            h["mac"],
+            h["vmdiosix_bin"],
+            h.get("dtb"),
+            _host_bootargs(lab, hosts, h, sums_sha256=srv.sums_sha256),
+        )
     ser_conns = []
     ssh_conns = []
     plugs = []
@@ -360,8 +363,13 @@ def cmd_run_lab(lab_path, suite, log_dir):
             pl = ShellyPlug(
                 h["plug_host"],
                 switch_id=int(h.get("plug_switch", 0)),
+                port=h.get("plug_port"),
                 username=h.get("plug_user", "admin"),
-                password=h.get("plug_password", ""),
+                password=h.get(
+                    "plug_password",
+                    os.environ.get("DIOSIX_HIL_PLUG_PASSWORD", ""),
+                ),
+                use_tls=bool(h.get("plug_https", False)),
             )
             plugs.append((h, pl))
             c = _open_ser2net(
@@ -391,8 +399,30 @@ def cmd_run_lab(lab_path, suite, log_dir):
             )
         elif suite in ("swarm", "chaos-powerloss") and len(ssh_conns) >= 2:
             peer_ip = plugs[1][0]["ip"].split("/")[0]
+            h0_ip = plugs[0][0]["ip"].split("/")[0]
+            run_cmd(
+                ssh_conns[0], prompts[0], "dsx swarm serve --daemon || true"
+            )
             run_cmd(
                 ssh_conns[1], prompts[1], "dsx swarm serve --daemon || true"
+            )
+            run_cmd(
+                ssh_conns[1],
+                prompts[1],
+                f"wget -qO- http://{h0_ip}:8486/v1/swarm/status | "
+                "tr -d '\\r\\n' | "
+                "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
+                "> /tmp/peer0.pub && dsx swarm allow-peer /tmp/peer0.pub --json",
+                r'"status":"allowed"',
+            )
+            run_cmd(
+                ssh_conns[0],
+                prompts[0],
+                f"wget -qO- http://{peer_ip}:8486/v1/swarm/status | "
+                "tr -d '\\r\\n' | "
+                "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
+                "> /tmp/peer1.pub && dsx swarm allow-peer /tmp/peer1.pub --json",
+                r'"status":"allowed"',
             )
             run_cmd(
                 ssh_conns[0],

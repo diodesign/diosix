@@ -10,6 +10,7 @@ const passkey = @import("passkey.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const enroll = @import("auth/enroll.zig");
+const pqc = @import("auth/pqc.zig");
 
 pub const AuthEnrollOption = enroll.AuthEnrollOption;
 pub const cmdAuthEnroll = enroll.cmdAuthEnroll;
@@ -20,7 +21,6 @@ const sanitizeJsonStr = common.sanitizeJsonStr;
 const trimWhitespace = common.trimWhitespace;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
-const writePrivateFile = common.writePrivateFile;
 const fileExistsPath = common.fileExistsPath;
 const detectSeatProfile = common.detectSeatProfile;
 const detectBootMode = common.detectBootMode;
@@ -35,22 +35,11 @@ const AuthSubcommand = enum {
     revoke,
     remove,
     rm,
+    sign,
     verify,
 };
 
-const AuthVerifyOption = enum {
-    @"--challenge",
-    @"-c",
-    @"--json",
-    @"-j",
-};
-
-/// Upper bound on the authorized_passkeys file we are willing to read.
-const MAX_AUTHORIZED_PASSKEYS_BYTES: usize = 64 * 1024;
-
-/// Upper bound on the challenge state file: "diosix-challenge:" plus the
-/// 64-character hex nonce is far smaller than this.
-const MAX_CHALLENGE_STATE_BYTES: usize = 512;
+const MAX_AUTHORIZED_PASSKEYS_BYTES = pqc.MAX_AUTHORIZED_PASSKEYS_BYTES;
 
 /// Renders the enrolled passkeys as the `dsx auth list --json` document.
 /// The caller frees the result with `allocator`.
@@ -85,33 +74,6 @@ fn passkeyListJson(
     return out.toOwnedSlice(allocator);
 }
 
-/// Removes lines containing `blob` from `path` under exclusive lock.
-fn removeBlobFromKeyFile(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    blob: []const u8,
-) void {
-    const lock_path = allocator.print("{s}.lock", .{path}) catch return;
-    defer allocator.free(lock_path);
-    var lk = common.FileLock.acquireExclusive(lock_path) catch return;
-    defer lk.release();
-
-    const content = readBinaryFile(path, MAX_AUTHORIZED_PASSKEYS_BYTES) catch
-        return;
-    defer unmapBinaryFile(content);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var line_it = std.mem.splitScalar(u8, content, '\n');
-    while (line_it.next()) |raw_line| {
-        const line = trimWhitespace(raw_line);
-        if (line.len == 0) continue;
-        if (std.mem.indexOf(u8, line, blob) != null) continue;
-        out.appendSlice(allocator, line) catch return;
-        out.append(allocator, '\n') catch return;
-    }
-    writePrivateFile(path, out.items) catch {};
-}
-
 pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
     const sys_cfg = common.loadRuntimeSystemConfig();
@@ -122,15 +84,19 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             \\Usage:
             \\  {s} auth status [--json]            Display passkey posture
             \\  {s} auth list [--json]              List enrolled passkeys
-            \\  {s} auth enroll [options] [--json]  Enroll passkey or token
+            \\  {s} auth enroll [options] [--json]  Enroll PQC/FIDO2/TPM/QR key
+            \\      [--pqc [--key-out P] [--comment C]]
             \\      [--key <pubkey>|--file <path>|--tpm|--fido2|--qr]
-            \\      [--label <name>]
             \\  {s} auth revoke <id|fp|label>       Revoke enrolled passkey
             \\  {s} auth challenge [--json]         Generate 256-bit nonce
-            \\  {s} auth verify <sig-hex> [options] Verify Ed25519 signature
+            \\  {s} auth sign <chal> [--key K] [-j] Sign with ML-DSA-87 seed
+            \\  {s} auth verify <sig-hex> [options] Verify ML-DSA-87/ECDSA/Ed
             \\      [--challenge <str>] [--json]
             \\
-        , .{ exe_name, exe_name, exe_name, exe_name, exe_name, exe_name });
+        , .{
+            exe_name, exe_name, exe_name, exe_name,
+            exe_name, exe_name, exe_name,
+        });
         return;
     }
 
@@ -143,13 +109,7 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
 
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
-    var keys_dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    if (common.toPathZ(sys_cfg.keysDir(), &keys_dir_z_buf)) |kdz| {
-        _ = linux.mkdir(kdz.ptr, 0o700);
-    } else {
-        printStr("Error: Keys directory path too long.\n");
-        return;
-    }
+    common.ensurePrivateDir(sys_cfg.keysDir());
     _ = linux.mkdir(sysconfig.RUN_DIOSIX_DIR, 0o755);
     _ = linux.mkdir(sysconfig.ROOT_SSH_DIR, 0o700);
 
@@ -161,12 +121,22 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
     var pk_mapped: ?[]u8 = null;
     defer if (pk_mapped) |m| unmapBinaryFile(m);
-    var entries: [passkey.MAX_PASSKEYS]passkey.PasskeyEntry = undefined;
+    const entries = try allocator.alloc(
+        passkey.PasskeyEntry,
+        passkey.MAX_PASSKEYS,
+    );
+    defer allocator.free(entries);
     var entry_count: usize = 0;
     if (readBinaryFile(auth_pk_path, MAX_AUTHORIZED_PASSKEYS_BYTES)) |content| {
         pk_mapped = content;
-        entry_count = passkey.parseAuthorizedPasskeys(content, &entries);
-    } else |_| {}
+        entry_count = passkey.parseAuthorizedPasskeys(content, entries);
+    } else |err| {
+        if (err != error.FileNotFound) {
+            common.printApiError("Read authorized_passkeys", err);
+            common.failExit();
+            return;
+        }
+    }
 
     const seat_profile = detectSeatProfile();
     const boot_mode = detectBootMode();
@@ -182,6 +152,7 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             "Error: Unknown auth subcommand '{s}'. Use '{s} auth' for usage.\n",
             .{ subcmd, exe_name },
         );
+        common.failExit();
         return;
     };
 
@@ -275,7 +246,7 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 .{nonce_hex},
             );
             defer allocator.free(chal_str);
-            try writePrivateFile(passkey.CHALLENGE_STATE_PATH, chal_str);
+            try pqc.storeChallengeState(allocator, chal_str);
 
             if (json_mode) {
                 printFmt(
@@ -287,141 +258,28 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             }
         },
         .enroll => try cmdAuthEnroll(args, seat_profile, json_mode),
-        .revoke, .remove, .rm => {
-            if (args.len < 2) {
-                printFmt(
-                    "Usage: {s} auth revoke <id|fingerprint|label> [--json]\n",
-                    .{exe_name},
-                );
-                return;
-            }
-            const target = std.mem.span(args[1]);
-            const target_id = std.fmt.parseInt(usize, target, 10) catch 0;
-            var match_idx: ?usize = null;
-            for (entries[0..entry_count], 0..) |entry, idx| {
-                const fp_match = target.len >= 4 and
-                    std.mem.startsWith(u8, &entry.fingerprint_hex, target);
-                const cmt_match = entry.comment.len > 0 and
-                    std.mem.eql(u8, entry.comment, target);
-                if ((target_id > 0 and target_id == idx + 1) or
-                    fp_match or
-                    cmt_match)
-                {
-                    match_idx = idx;
-                    break;
-                }
-            }
-            const rev_idx = match_idx orelse {
-                printFmt(
-                    "Error: Enrolled passkey '{s}' not found.\n",
-                    .{target},
-                );
-                return;
-            };
-            const revoked = entries[rev_idx];
-            removeBlobFromKeyFile(
-                allocator,
-                auth_pk_path,
-                revoked.base64_blob,
-            );
-            removeBlobFromKeyFile(
-                allocator,
-                passkey.ROOT_AUTHORIZED_KEYS_PATH,
-                revoked.base64_blob,
-            );
-            if (json_mode) {
-                printFmt(
-                    "{{\"status\":\"revoked\",\"fingerprint\":\"{s}\"}}\n",
-                    .{&revoked.fingerprint_hex},
-                );
-            } else {
-                printFmt(
-                    "✓ Revoked passkey ({s}, fingerprint {s})\n",
-                    .{ revoked.kind.label(), &revoked.fingerprint_hex },
-                );
-            }
-        },
-        .verify => {
-            if (args.len < 2) {
-                printStr(
-                    "Usage: dsx auth verify <signature-hex> " ++
-                        "[--challenge <challenge-str>] [--json]\n",
-                );
-                return;
-            }
-            const sig_hex = std.mem.span(args[1]);
-            var challenge_override: ?[]const u8 = null;
-            var idx: usize = 2;
-            while (idx < args.len) : (idx += 1) {
-                const span = std.mem.span(args[idx]);
-                if (std.meta.stringToEnum(AuthVerifyOption, span)) |opt| {
-                    switch (opt) {
-                        .@"--challenge", .@"-c" => if (idx + 1 < args.len) {
-                            idx += 1;
-                            challenge_override = std.mem.span(args[idx]);
-                        },
-                        .@"--json", .@"-j" => json_mode = true,
-                    }
-                }
-            }
-
-            var chal_mapped: ?[]u8 = null;
-            defer if (chal_mapped) |m| unmapBinaryFile(m);
-            const active_challenge: []const u8 = if (challenge_override) |co|
-                co
-            else blk: {
-                if (readBinaryFile(
-                    passkey.CHALLENGE_STATE_PATH,
-                    MAX_CHALLENGE_STATE_BYTES,
-                )) |cb| {
-                    chal_mapped = cb;
-                    break :blk trimWhitespace(cb);
-                } else |_| {
-                    printStr(
-                        "Error: No active challenge found. Run " ++
-                            "'dsx auth challenge' or pass '--challenge'.\n",
-                    );
-                    return;
-                }
-            };
-
-            if (challenge_override == null) {
-                _ = linux.unlink(passkey.CHALLENGE_STATE_PATH);
-            }
-
-            if (passkey.verifyChallengeSignature(
-                entries[0..entry_count],
-                active_challenge,
-                sig_hex,
-            )) |match_idx| {
-                const matched = entries[match_idx];
-                if (json_mode) {
-                    printFmt(
-                        "{{\"verified\":true,\"fingerprint\":\"{s}\"," ++
-                            "\"kind\":\"{s}\"}}\n",
-                        .{ &matched.fingerprint_hex, matched.kind.label() },
-                    );
-                } else {
-                    printFmt(
-                        "✓ Passkey signature verified ({s}, " ++
-                            "fingerprint {s})\n",
-                        .{ matched.kind.label(), &matched.fingerprint_hex },
-                    );
-                }
-            } else {
-                const fail_msg = if (json_mode)
-                    "{\"verified\":false}\n"
-                else
-                    "Error: Passkey signature verification failed.\n";
-                printStr(fail_msg);
-            }
-        },
+        .revoke, .remove, .rm => pqc.cmdAuthRevoke(
+            allocator,
+            exe_name,
+            args,
+            entries[0..entry_count],
+            auth_pk_path,
+            json_mode,
+        ),
+        .sign => try pqc.cmdAuthSign(args, json_mode),
+        .verify => try pqc.cmdAuthVerify(
+            allocator,
+            args,
+            entries[0..entry_count],
+            json_mode,
+        ),
     }
 }
 
 test "auth_cmd: subcommand and option enums parse cleanly" {
     std.testing.refAllDecls(@This());
     _ = enroll;
+    _ = pqc;
     try std.testing.expectEqual(
         AuthSubcommand.enroll,
         std.meta.stringToEnum(AuthSubcommand, "enroll").?,

@@ -38,7 +38,7 @@ from test_cto_demos import (  # noqa: E402
     load_rc,
 )
 
-SSH_KEY = REPO / ".zig-cache/ssh/id_ed25519"
+SSH_KEY = REPO / ".zig-cache/ssh/id_ecdsa384"
 
 TOTAL_TOKENS = 0
 TOTAL_COST_USD = 0.0
@@ -68,6 +68,8 @@ def ssh_direct(port, cmd, secrets, timeout=60):
         "StrictHostKeyChecking=no",
         "-o",
         "UserKnownHostsFile=/dev/null",
+        "-o",
+        "KexAlgorithms=mlkem768x25519-sha256",
         "-o",
         "LogLevel=ERROR",
         "-o",
@@ -288,7 +290,7 @@ def run_stress1(rc_text, secrets):
         stby_cmd = (
             f"dsx run {NODE_ELF} --name standby-1 --ram 384M --vcpus 1 "
             f"--standby-root {PCIE_MMIO_FLAGS} "
-            f'--cmdline "pci=nomsi diosix.ssh_ed25519={pk_b64}"'
+            f'--cmdline "pci=nomsi diosix.mode=dev diosix.ssh_ecdsa384={pk_b64}"'
         )
         assert vm.run("Spawn Warm Standby Root", stby_cmd).returncode == 0
 
@@ -876,9 +878,9 @@ def run_stress3(rc_text, secrets):
         r_pk1 = vm.run_child(
             "Read stateful-vm Host Key",
             "stateful-vm",
-            "cat /etc/dropbear/dropbear_ed25519_host_key.pub 2>/dev/null || "
-            "dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key | "
-            "grep ssh-",
+            "cat /etc/dropbear/dropbear_ecdsa_host_key.pub 2>/dev/null || "
+            "dropbearkey -y -f /etc/dropbear/dropbear_ecdsa_host_key | "
+            "grep -E '^(ecdsa-|ssh-)'",
         )
         key1 = r_pk1.stdout.strip()
         assert key1, "Failed to read Dropbear public key on stateful-vm"
@@ -949,9 +951,9 @@ def run_stress3(rc_text, secrets):
         r_pk2 = vm.run_child(
             "Read clone-vm Host Key",
             "clone-vm",
-            "cat /etc/dropbear/dropbear_ed25519_host_key.pub 2>/dev/null || "
-            "dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key | "
-            "grep ssh-",
+            "cat /etc/dropbear/dropbear_ecdsa_host_key.pub 2>/dev/null || "
+            "dropbearkey -y -f /etc/dropbear/dropbear_ecdsa_host_key | "
+            "grep -E '^(ecdsa-|ssh-)'",
         )
         key2 = r_pk2.stdout.strip()
         assert key2 and key2 != key1, "Clone Dropbear host key did not rotate!"
@@ -1310,9 +1312,31 @@ def run_stress6(rc_text, secrets):
             "dsx charter deploy --file /tmp/v1.toml --json\n"
         )
         assert h1.run("Seal v1 Signed with K1 on s6h1", prep_k1).returncode == 0
-        r_j2 = h2.run("Join s6h2 -> s6h1", "dsx swarm join 10.0.2.11")
+        pub_h1 = h1.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        pub_h2 = h2.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        pub_h3 = h3.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        k1_pub = h1.ssh("cat /tmp/k1.pub").stdout.strip()
+        for host_vm, peer_pks in (
+            (h1, (pub_h2, pub_h3)),
+            (h2, (pub_h1, pub_h3)),
+            (h3, (pub_h1, pub_h2)),
+        ):
+            for ppk in peer_pks:
+                assert (
+                    host_vm.ssh(f"dsx swarm allow-peer {ppk} --json").returncode
+                    == 0
+                )
+        for vm in (h2, h3):
+            assert vm.ssh("cat > /tmp/k1.pub", stdin_text=k1_pub).returncode == 0
+        r_j2 = h2.run(
+            "Join s6h2 -> s6h1",
+            "dsx swarm join 10.0.2.11 --trust-principal /tmp/k1.pub",
+        )
         assert r_j2.returncode == 0
-        r_j3 = h3.run("Join s6h3 -> s6h1", "dsx swarm join 10.0.2.11")
+        r_j3 = h3.run(
+            "Join s6h3 -> s6h1",
+            "dsx swarm join 10.0.2.11 --trust-principal /tmp/k1.pub",
+        )
         assert r_j3.returncode == 0
 
         # Live 1+1+1 sharding across hosts.

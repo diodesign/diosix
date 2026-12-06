@@ -333,8 +333,8 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg)
 
     if (is_send) {
         if (copy_from_user(kbuf, uptr, args.max_len)) {
-            kfree(kbuf);
-            return -EFAULT;
+            rc = -EFAULT;
+            goto out;
         }
         ret = sbi_ecall(
             EXT_DIOSIX,

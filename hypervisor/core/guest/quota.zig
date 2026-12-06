@@ -4,25 +4,19 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const atomic = @import("../atomic.zig");
 const physmem = @import("../physmem.zig");
 const debug = @import("../debug.zig");
-const scheduler = @import("../scheduler.zig");
 const guest_mod = @import("../guest.zig");
 const sbi = @import("interface").sbi;
 pub const manifest_mod = @import("manifest.zig");
 pub const vmid_mod = @import("vmid.zig");
+pub const accounting_mod = @import("quota/accounting.zig");
 
-pub const max_vmids: u16 = vmid_mod.max_vmids;
-pub const BITS_PER_WORD: usize = vmid_mod.BITS_PER_WORD;
-pub const VMID_BITMAP_WORDS: usize = vmid_mod.VMID_BITMAP_WORDS;
 pub const allocGuestId = vmid_mod.allocGuestId;
 pub const resetGuestManagerForTest = vmid_mod.resetGuestManagerForTest;
 pub const isVmidAllocated = vmid_mod.isVmidAllocated;
 pub const allocVmid = vmid_mod.allocVmid;
 pub const freeVmid = vmid_mod.freeVmid;
-pub const MAX_STOP_SPINS: usize = manifest_mod.MAX_STOP_SPINS;
-pub const STOP_IPI_RETRY_SPINS: usize = manifest_mod.STOP_IPI_RETRY_SPINS;
 
 pub const MAX_CHILD_PCPU_QUOTA_PCT: u32 = sbi.MAX_CHILD_PCPU_QUOTA_PCT;
 pub const DEFAULT_RETAINED_PCPU_PCT: u32 = sbi.DEFAULT_RETAINED_PCPU_PCT;
@@ -35,6 +29,17 @@ pub const getManifestLength = manifest_mod.getManifestLength;
 pub const hasAnyVcoreStarted = manifest_mod.hasAnyVcoreStarted;
 pub const stop = manifest_mod.stop;
 pub const resetForRun = manifest_mod.resetForRun;
+
+pub const atomicAddUsize = accounting_mod.atomicAddUsize;
+pub const atomicSubSatUsize = accounting_mod.atomicSubSatUsize;
+pub const atomicAddU32 = accounting_mod.atomicAddU32;
+pub const atomicSubSatU32 = accounting_mod.atomicSubSatU32;
+pub const checkQuota = accounting_mod.checkQuota;
+pub const checkRamQuota = accounting_mod.checkRamQuota;
+pub const checkVcpuQuota = accounting_mod.checkVcpuQuota;
+pub const tryReserveRamQuota = accounting_mod.tryReserveRamQuota;
+pub const consumeQuota = accounting_mod.consumeQuota;
+pub const releaseQuota = accounting_mod.releaseQuota;
 
 pub const QuotaSet = struct {
     max_ram_pages: usize = std.math.maxInt(usize),
@@ -70,19 +75,15 @@ pub fn maxChildPcpuPct(self: *const guest_mod.Guest) u32 {
 /// Invoked when a guest or its subtree exhausts its physical RAM quota pool
 /// (either during a Stage-2 demand-paging fault or when a parent dials down
 /// a running child's RAM quota below its currently in-use memory).
-///
-/// Emits `EventType.child_memory_pressure` to the parent VM to leave the door
-/// open for future S-mode swap/migration delegation before terminating the
-/// child with OOM exit code 1.
 pub fn onMemoryPoolExhausted(self: *guest_mod.Guest) void {
-    if (!self.hasParent()) return;
-    if (self.parent) |p| {
-        p.events.push(.{
-            .cid = self.local_cid,
-            .event_type = @backingInt(sbi.EventType.child_memory_pressure),
-            .exit_code = @truncate(self.quotas.used_ram_pages),
-        });
-    }
+    const parent = self.loadParent() orelse return;
+    parent.events.push(.{
+        .cid = self.local_cid,
+        .event_type = @backingInt(sbi.EventType.child_memory_pressure),
+        .exit_code = @truncate(
+            @atomicLoad(usize, &self.quotas.used_ram_pages, .acquire),
+        ),
+    });
     debug.printf(
         "OOM: Child guest VM (ID {}, CID {}) exceeded RAM quota " ++
             "({}/{} pages). Terminating.\n",
@@ -94,6 +95,32 @@ pub fn onMemoryPoolExhausted(self: *guest_mod.Guest) void {
         },
     );
     self.terminateWithCode(1);
+}
+
+fn computeParentOwnRamPages(ceil: *guest_mod.Guest) usize {
+    var children_used: usize = 0;
+    {
+        const s = ceil.tree_lock.lock();
+        defer ceil.tree_lock.unlock(s);
+        var it = ceil.children.start;
+        while (it) |node| : (it = node.next) {
+            children_used +|= @atomicLoad(
+                usize,
+                &node.contents.quotas.used_ram_pages,
+                .monotonic,
+            );
+        }
+    }
+    const total_used = @atomicLoad(
+        usize,
+        &ceil.quotas.used_ram_pages,
+        .monotonic,
+    );
+    const raw_own = total_used -| children_used;
+    return if (ceil.space.mode == .pmp_fallback)
+        @max(raw_own, ceil.space.range_size / physmem.PageSize)
+    else
+        raw_own;
 }
 
 fn computeParentAvailRamPages(
@@ -216,15 +243,29 @@ fn applyQuotaToTarget(
     if (args.max_ram_pages > 0) {
         const req_ram: usize = @intCast(args.max_ram_pages);
         if (target == ceil) {
-            target.quotas.max_ram_pages =
-                @min(target.quotas.max_ram_pages, req_ram);
-            target.quotas.used_ram_pages = @min(
-                target.quotas.used_ram_pages,
-                target.quotas.max_ram_pages,
+            const own_used = computeParentOwnRamPages(ceil);
+            const del_ram = @atomicLoad(
+                usize,
+                &ceil.quotas.delegated_ram_pages,
+                .acquire,
+            );
+            const total_used = @atomicLoad(
+                usize,
+                &ceil.quotas.used_ram_pages,
+                .acquire,
+            );
+            const floor_ram = @max(total_used, own_used +| del_ram);
+            if (req_ram < floor_ram) return error.AccessDenied;
+            const clamped = @min(target.quotas.max_ram_pages, req_ram);
+            @atomicStore(
+                usize,
+                &target.quotas.max_ram_pages,
+                clamped,
+                .release,
             );
             const max_bytes = std.math.mul(
                 usize,
-                target.quotas.max_ram_pages,
+                clamped,
                 physmem.PageSize,
             ) catch std.math.maxInt(usize);
             if (target.space.range_size == 0 or
@@ -268,7 +309,12 @@ fn applyQuotaToTarget(
             ceil.quotas.delegated_ram_pages =
                 (ceil.quotas.delegated_ram_pages -| old_com) +| req_ram;
             target.quotas.committed_ram_pages = req_ram;
-            target.quotas.max_ram_pages = req_ram;
+            @atomicStore(
+                usize,
+                &target.quotas.max_ram_pages,
+                req_ram,
+                .release,
+            );
 
             if (!target.is_dma_trusted and !target.hasAnyVcoreStarted() and
                 args.logical_ram_pages == 0)
@@ -286,7 +332,12 @@ fn applyQuotaToTarget(
                 target.space.range_size / physmem.PageSize
             else
                 0;
-            const in_use = @max(target.quotas.used_ram_pages, pmp_in_use);
+            const cur_used = @atomicLoad(
+                usize,
+                &target.quotas.used_ram_pages,
+                .acquire,
+            );
+            const in_use = @max(cur_used, pmp_in_use);
             if (in_use > target.quotas.max_ram_pages) {
                 onMemoryPoolExhausted(target);
                 return;
@@ -300,7 +351,10 @@ fn applyQuotaToTarget(
             ceil.quotas.max_vcpus,
             @as(usize, @intCast(args.max_vcpus)),
         );
-        target.quotas.max_vcpus = max_v;
+        if (target == ceil and max_v < target.quotas.used_vcpus) {
+            return error.AccessDenied;
+        }
+        @atomicStore(usize, &target.quotas.max_vcpus, max_v, .release);
         if (target != ceil) {
             const cur_vcpus = target.vcores.count();
             if (!target.hasAnyVcoreStarted() and
@@ -310,9 +364,9 @@ fn applyQuotaToTarget(
                 if (!ceil.checkVcpuQuota(extra)) return error.AccessDenied;
                 var added: usize = 0;
                 errdefer if (added > 0) {
-                    var p = target.parent;
-                    while (p) |anc| : (p = anc.parent) {
-                        atomicAddUsize(&anc.quotas.used_vcpus, added);
+                    var p = target.loadParent();
+                    while (p) |anc| : (p = anc.loadParent()) {
+                        atomicSubSatUsize(&anc.quotas.used_vcpus, added);
                     }
                 };
                 for (cur_vcpus..target.quotas.max_vcpus) |vid| {
@@ -327,8 +381,8 @@ fn applyQuotaToTarget(
                     added += 1;
                 }
                 if (added > 0) {
-                    var p = target.parent;
-                    while (p) |anc| : (p = anc.parent) {
+                    var p = target.loadParent();
+                    while (p) |anc| : (p = anc.loadParent()) {
                         atomicAddUsize(&anc.quotas.used_vcpus, added);
                     }
                 }
@@ -356,6 +410,9 @@ fn applyQuotaToTarget(
         else
             @intCast(args.max_descendants);
         const max_desc: usize = @min(ceil.quotas.max_descendants, raw_desc);
+        if (target == ceil and max_desc < target.quotas.used_descendants) {
+            return error.AccessDenied;
+        }
         target.quotas.max_descendants = if (target != ceil)
             max_desc
         else
@@ -367,7 +424,8 @@ pub fn setQuota(self: *guest_mod.Guest, args: sbi.QuotaArgs) !void {
     if (args.target_cid == sbi.CID_SELF) {
         try applyQuotaToTarget(self, self, args);
     } else if (args.target_cid >= sbi.CID_FIRST_CHILD) {
-        if (self.getGuestByCid(args.target_cid)) |child| {
+        if (self.acquireGuestByCid(args.target_cid)) |child| {
+            defer child.releaseRef();
             try applyQuotaToTarget(child, self, args);
         } else {
             return error.InvalidParam;
@@ -377,111 +435,9 @@ pub fn setQuota(self: *guest_mod.Guest, args: sbi.QuotaArgs) !void {
     }
 }
 
-pub fn atomicAddUsize(ptr: *usize, delta: usize) void {
-    if (delta == 0) return;
-    _ = @atomicRmw(usize, ptr, .Add, delta, .monotonic);
-}
-
-fn atomicSubSat(comptime T: type, ptr: *T, delta: T) void {
-    if (delta == 0) return;
-    var cur = @atomicLoad(T, ptr, .monotonic);
-    while (cur > 0) {
-        const next = cur -| delta;
-        if (@cmpxchgWeak(T, ptr, cur, next, .monotonic, .monotonic)) |actual| {
-            cur = actual;
-        } else {
-            return;
-        }
-    }
-}
-
-pub fn atomicSubSatUsize(ptr: *usize, delta: usize) void {
-    atomicSubSat(usize, ptr, delta);
-}
-
-pub fn atomicAddU32(ptr: *u32, delta: u32) void {
-    if (delta == 0) return;
-    _ = @atomicRmw(u32, ptr, .Add, delta, .monotonic);
-}
-
-pub fn atomicSubSatU32(ptr: *u32, delta: u32) void {
-    atomicSubSat(u32, ptr, delta);
-}
-
-pub fn checkQuota(
-    self: *const guest_mod.Guest,
-    ram_pages: usize,
-    vcpus: usize,
-    depth: usize,
-) bool {
-    const q = &self.quotas;
-    const new_ram = std.math.add(usize, q.used_ram_pages, ram_pages) catch
-        return false;
-    if (new_ram > q.max_ram_pages) return false;
-    const new_vcpus = std.math.add(usize, q.used_vcpus, vcpus) catch
-        return false;
-    if (new_vcpus > q.max_vcpus) return false;
-    if (depth > q.max_child_depth) return false;
-    const new_desc = std.math.add(usize, q.used_descendants, 1) catch
-        return false;
-    if (new_desc > q.max_descendants) return false;
-    return if (self.parent) |p| p.checkQuota(ram_pages, vcpus, depth) else true;
-}
-
-pub fn checkRamQuota(self: *const guest_mod.Guest, ram_pages: usize) bool {
-    const q = &self.quotas;
-    const new_ram = std.math.add(usize, q.used_ram_pages, ram_pages) catch
-        return false;
-    if (new_ram > q.max_ram_pages) return false;
-    return if (self.parent) |p| p.checkRamQuota(ram_pages) else true;
-}
-
-pub fn checkVcpuQuota(self: *const guest_mod.Guest, vcpus: usize) bool {
-    const q = &self.quotas;
-    const new_vcpus = std.math.add(usize, q.used_vcpus, vcpus) catch
-        return false;
-    if (new_vcpus > q.max_vcpus) return false;
-    return if (self.parent) |p| p.checkVcpuQuota(vcpus) else true;
-}
-
-pub fn consumeQuota(
-    self: *guest_mod.Guest,
-    ram_pages: usize,
-    vcpus: usize,
-) void {
-    if (ram_pages > 0) {
-        _ = @atomicRmw(
-            usize,
-            &self.quotas.used_ram_pages,
-            .Add,
-            ram_pages,
-            .monotonic,
-        );
-    }
-    if (vcpus > 0) {
-        _ = @atomicRmw(
-            usize,
-            &self.quotas.used_vcpus,
-            .Add,
-            vcpus,
-            .monotonic,
-        );
-    }
-    if (self.parent) |p| p.consumeQuota(ram_pages, vcpus);
-}
-
-pub fn releaseQuota(
-    self: *guest_mod.Guest,
-    ram_pages: usize,
-    vcpus: usize,
-) void {
-    atomicSubSatUsize(&self.quotas.used_ram_pages, ram_pages);
-    atomicSubSatUsize(&self.quotas.used_vcpus, vcpus);
-    if (self.parent) |p| p.releaseQuota(ram_pages, vcpus);
-}
-
 test "guest quota management, manifest, and VMID double-free guard" {
     _ = manifest_mod;
     _ = vmid_mod;
+    _ = accounting_mod;
     std.testing.refAllDecls(@This());
 }

@@ -133,8 +133,9 @@ dsx agent status
 dsx swarm status
 ```
 
-In a headless QEMU terminal session, press `Ctrl-a` then `x` to exit QEMU, or
-press `Ctrl-a` then `c` to switch to and from the QEMU monitor.
+Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
+VM to terminate QEMU cleanly with exit status `0` (press `Ctrl-a` then `x` only
+when invoking QEMU directly on an interactive serial terminal).
 
 Here is a terminal recording ([play the local cast](docs/diosix-demo.cast) with
 `asciinema play docs/diosix-demo.cast`) showing Diosix booting and managing
@@ -188,20 +189,35 @@ M-mode Hypervisor (Stage-2 / PMP isolation, quotas, L2 virtual switch)
   and parent-gated firewall policies.
 * Operators seal `charter.toml` files or zero-TOCTOU directory mission bundles
   (`--bundle <dir>` with instructions, rules, bilateral `[contract.*]`
-  obligations, and `agentskills.io` `SKILL.md` bundles) with Edwards-curve
-  digital signature algorithm (Ed25519) principal keys. Runtime amendments
-  require both a valid principal signature and conserved physical-RAM
-  quota-stake supermajority approval, while M-mode and node agents veto
-  ransomware transitions such as zero-replica step-downs or unratified volume
-  encryption.
+  obligations, and `agentskills.io` `SKILL.md` bundles) with Commercial
+  National Security Algorithm Suite 2.0 (CNSA 2.0) module-lattice digital
+  signature algorithm (`ML-DSA-87`) principal keys and `SHA-384` digests.
+  Runtime amendments require both a valid principal signature and conserved
+  physical-RAM quota-stake supermajority approval, while M-mode and node agents
+  veto ransomware transitions such as zero-replica step-downs or unratified
+  volume encryption.
 * Nodes run multi-turn `dsx agent` loops against a generic thinking gateway
   (`POST /v1/infer` on `diosix0:8081`) with interactive operator chat (`dsx
   agent chat`), keeping API keys strictly on the root VM while parents enforce
   conserved token/USD budgets, attenuated `:8080` `/v1/mission/` distribution,
   and deterministic `principal_contract_breach` checks.
 * Separate hosts collaborate over transmission control protocol (TCP) port
-  `8486` (`dsx swarm`) with Ed25519 peer identities, fleet-wide mission
-  dissemination, stake tallying, and deterministic replica sharding.
+  `8486` (`dsx swarm`) with `ML-DSA-87` peer identities, module-lattice key
+  encapsulation mechanism (`ML-KEM-1024`) + `AES-256-GCM` proposal envelopes,
+  fleet-wide mission dissemination, stake tallying, and deterministic replica
+  sharding, while SSH transport enforces post-quantum `mlkem768x25519-sha256`
+  key exchange exclusively.
+* Zero-authority honeytoken tripwires (`sk-dsx-maint-v1-*` tokens,
+  `169.254.169.254` instance metadata service (IMDS) decoys, and M-mode
+  escape/port-probe/lateral-scan traps) trigger an out-of-guest forensic Andon
+  cord (automatic jailing, RAM checkpoints, `SHA-384` hash-chained
+  `events.jsonl` logs, and security information and event management (SIEM)
+  export to Open Cybersecurity Schema Framework (OCSF), RFC 5424 syslog,
+  Common Event Format (CEF), and HMAC-SHA256 webhooks), while `dsx tripwire`
+  and `dsx dns` enforce intrusion detection system (IDS) flow/heartbeat checks,
+  router-chained decoy VMs, boot `SHA-384` file integrity monitoring (FIM), and
+  `diosix0:53` Domain Name System (DNS) allowlists, canary domains, and
+  covert tunneling guards.
 
 ---
 
@@ -217,7 +233,7 @@ Documentation is split into two tracks depending on what you want to do:
 | [Getting started and running Diosix](docs/run.md) | Booting in QEMU, managing hosts and guests over SSH, running diskless and Shelly hardware-in-the-loop (HIL) tests, and provisioning target disks. |
 | [Deploying and provisioning guest VMs](docs/guests.md) | Running built-in sandboxes, booting installer ISOs, seeding disk images, booting custom kernels, and managing quotas and RAM checkpoints. |
 | [Security, networking, and governance](docs/security.md) | Default guest network isolation, chaining VMs through a firewall VM, DMA passthrough security, managing SSH passkeys, Principal-signed Mission consensus, and sealing a charter. |
-| [CLI and configuration reference](docs/cli.md) | Full command reference for `dsx` (including `agent`, `swarm`, `charter`, `pkg`, and `board`) and runtime configuration files in `/etc/diosix/`. |
+| [CLI and configuration reference](docs/cli.md) | Full command reference for `dsx` (including `agent`, `swarm`, `charter`, `pkg`, `dns`, and `board`) and runtime configuration files in `/etc/diosix/`. |
 
 ### Technical reference
 

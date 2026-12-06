@@ -10,7 +10,9 @@ const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 pub const DEFAULT_MAX_HOST_STAKE_PAGES: u64 = 1_048_576;
-const MAX_EPOCHS_BYTES: usize = 128 * 1024;
+const MAX_EPOCHS_BYTES: usize = 512 * 1024;
+const MAX_EPOCH_ENTRIES: usize = 1024;
+const SHA384_HEX_LEN: usize = 96;
 
 pub const ClampedStake = struct {
     eligible: u64,
@@ -19,9 +21,16 @@ pub const ClampedStake = struct {
 };
 
 const EpochEntry = struct {
-    pubkey: []const u8,
+    key_hex: [SHA384_HEX_LEN]u8,
     max_epoch: u64,
 };
+
+pub fn epochKeyHex(
+    node_pubkey: []const u8,
+    out_hex: *[SHA384_HEX_LEN]u8,
+) []const u8 {
+    return common.sha384Hex(node_pubkey, out_hex);
+}
 
 pub fn clampPeerStake(
     eligible: u64,
@@ -51,12 +60,26 @@ pub fn loadActiveMaxHostStakePages() u64 {
     return parsed.max_host_stake_pages;
 }
 
-fn freeEpochList(
+fn appendOrUpdateParsedEpoch(
     allocator: std.mem.Allocator,
-    list: *std.ArrayList(EpochEntry),
-) void {
-    for (list.items) |e| allocator.free(e.pubkey);
-    list.deinit(allocator);
+    entries: *std.ArrayList(EpochEntry),
+    key_slice: []const u8,
+    ep: u64,
+) !void {
+    if (key_slice.len != SHA384_HEX_LEN) return;
+    var key: [SHA384_HEX_LEN]u8 = undefined;
+    for (key_slice, 0..) |c, idx| {
+        if (!std.ascii.isHex(c)) return;
+        key[idx] = std.ascii.toLower(c);
+    }
+    for (entries.items) |*e| {
+        if (std.mem.eql(u8, &e.key_hex, &key)) {
+            if (ep > e.max_epoch) e.max_epoch = ep;
+            return;
+        }
+    }
+    if (entries.items.len >= MAX_EPOCH_ENTRIES) return error.EpochTableFull;
+    try entries.append(allocator, .{ .key_hex = key, .max_epoch = ep });
 }
 
 pub fn checkAndUpdatePeerEpochAtPath(
@@ -66,19 +89,29 @@ pub fn checkAndUpdatePeerEpochAtPath(
     epoch: u64,
 ) !bool {
     if (node_pubkey.len == 0) return false;
+    var want_key: [SHA384_HEX_LEN]u8 = undefined;
+    _ = epochKeyHex(node_pubkey, &want_key);
+
     const lock_path = if (std.mem.eql(u8, path, sysconfig.SWARM_EPOCHS_PATH))
         try allocator.dupe(u8, sysconfig.SWARM_LOCK_PATH)
     else
         try std.fmt.allocPrint(allocator, "{s}.lock", .{path});
     defer allocator.free(lock_path);
+    common.ensureParentDir(lock_path);
     var lk = try common.FileLock.acquireExclusive(lock_path);
     defer lk.release();
 
-    var entries = std.ArrayList(EpochEntry).empty;
-    defer freeEpochList(allocator, &entries);
+    var entries: std.ArrayList(EpochEntry) = .empty;
+    defer entries.deinit(allocator);
 
-    if (common.readBinaryFile(path, MAX_EPOCHS_BYTES)) |raw| {
-        defer common.unmapBinaryFile(raw);
+    const raw_opt = common.readBinaryFile(path, MAX_EPOCHS_BYTES) catch |err|
+        switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+    defer if (raw_opt) |raw| common.unmapBinaryFile(raw);
+
+    if (raw_opt) |raw| {
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |line_raw| {
             const line = common.trimWhitespace(line_raw);
@@ -87,15 +120,13 @@ pub fn checkAndUpdatePeerEpochAtPath(
             const pk = it.next() orelse continue;
             const ep_s = it.next() orelse continue;
             const ep = std.fmt.parseInt(u64, ep_s, 10) catch continue;
-            const dup = try allocator.dupe(u8, pk);
-            errdefer allocator.free(dup);
-            try entries.append(allocator, .{ .pubkey = dup, .max_epoch = ep });
+            try appendOrUpdateParsedEpoch(allocator, &entries, pk, ep);
         }
-    } else |_| {}
+    }
 
     var found_idx: ?usize = null;
     for (entries.items, 0..) |e, idx| {
-        if (std.mem.eql(u8, e.pubkey, node_pubkey)) {
+        if (std.mem.eql(u8, &e.key_hex, &want_key)) {
             found_idx = idx;
             break;
         }
@@ -106,24 +137,28 @@ pub fn checkAndUpdatePeerEpochAtPath(
         if (epoch == entries.items[idx].max_epoch) return true;
         entries.items[idx].max_epoch = epoch;
     } else {
-        const dup = try allocator.dupe(u8, node_pubkey);
-        errdefer allocator.free(dup);
-        try entries.append(allocator, .{ .pubkey = dup, .max_epoch = epoch });
+        if (entries.items.len >= MAX_EPOCH_ENTRIES) {
+            return error.EpochTableFull;
+        }
+        try entries.append(allocator, .{
+            .key_hex = want_key,
+            .max_epoch = epoch,
+        });
     }
 
     net_http.ensureParentDir(path);
-    var buf = std.ArrayList(u8).empty;
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     for (entries.items) |e| {
         const row = try std.fmt.allocPrint(
             allocator,
             "{s} {d}\n",
-            .{ e.pubkey, e.max_epoch },
+            .{ &e.key_hex, e.max_epoch },
         );
         defer allocator.free(row);
         try buf.appendSlice(allocator, row);
     }
-    try common.writeFile(path, buf.items);
+    try common.writePrivateFile(path, buf.items);
     return true;
 }
 
@@ -168,4 +203,10 @@ test "swarm/fencing: monotonic epoch checks and stake cap clamping" {
     try t.expectEqual(@as(u64, 200), cl2.eligible);
     try t.expectEqual(@as(u64, 120), cl2.approved);
     try t.expectEqual(@as(u64, 80), cl2.rejected);
+
+    const saved = try common.readBinaryFile(ep_path, MAX_EPOCHS_BYTES);
+    defer common.unmapBinaryFile(saved);
+    try t.expect(std.mem.indexOf(u8, saved, "pkA") == null);
+    var kh: [SHA384_HEX_LEN]u8 = undefined;
+    try t.expect(std.mem.indexOf(u8, saved, epochKeyHex("pkA", &kh)) != null);
 }

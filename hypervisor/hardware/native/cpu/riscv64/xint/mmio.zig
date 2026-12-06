@@ -354,7 +354,9 @@ pub fn emulateStage2MmioFault(
             },
             else => return false,
         }
-        passthrough.maybeNotifyGuestPlicWrite(g, gpa32, @truncate(val));
+        if (op.width == 4) {
+            passthrough.maybeNotifyGuestPlicWrite(g, gpa32, @truncate(val));
+        }
     }
 
     syncVirtualIrqs(vc, g);

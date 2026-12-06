@@ -97,7 +97,7 @@ class HostVm:
         self.secrets = secrets
         self.ssh_port = pick_free_port()
         priv_key, pub_b64 = ensure_host_ssh_key(
-            str(REPO / ".zig-cache/ssh/id_ed25519")
+            str(REPO / ".zig-cache/ssh/id_ecdsa384")
         )
         self.ssh_opts = [
             "-i",
@@ -108,6 +108,8 @@ class HostVm:
             "StrictHostKeyChecking=no",
             "-o",
             "UserKnownHostsFile=/dev/null",
+            "-o",
+            "KexAlgorithms=mlkem768x25519-sha256",
             "-o",
             "LogLevel=ERROR",
             "-o",
@@ -124,7 +126,7 @@ class HostVm:
         else:
             self.fmt, self.disk_path = disk_tuple
         append_s = (
-            f"diosix.mode=dev diosix.ssh_ed25519={pub_b64} {append_extra}"
+            f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64} {append_extra}"
         ).strip()
         cmd = [
             "qemu-system-riscv64",
@@ -1209,6 +1211,11 @@ def run_demo5(rc_text, secrets):
                 "> /etc/resolv.conf && dsx swarm serve --daemon || true"
             )
 
+        h1_pk = h1.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        h2_pk = h2.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        assert h1.ssh(f"dsx swarm allow-peer {h2_pk} --json").returncode == 0
+        assert h2.ssh(f"dsx swarm allow-peer {h1_pk} --json").returncode == 0
+
         r_j1 = h1.run(
             "Host 1 Joins Host 2 (10.0.2.12:8486)",
             "dsx swarm join 10.0.2.12 --json",
@@ -1308,9 +1315,13 @@ def run_demo5(rc_text, secrets):
             input=b_tar.stdout,
             check=True,
         )
+        p1_pub = h1.ssh(
+            "cat /etc/diosix/keys/principal_mldsa87.pub"
+        ).stdout.strip()
+        assert h2.ssh("cat > /tmp/p1.pub", stdin_text=p1_pub).returncode == 0
         r_j2 = h2.run(
             "Host 2 Joins Host 1 & Adopts Sealed M-mode Charter",
-            "dsx swarm join 10.0.2.11 --json",
+            "dsx swarm join 10.0.2.11 --trust-principal /tmp/p1.pub --json",
         )
         assert '"adopted_charter":true' in r_j2.stdout, r_j2.stdout
 

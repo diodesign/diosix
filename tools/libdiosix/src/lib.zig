@@ -48,6 +48,11 @@ pub const MapChildMemArgs = interface.MapChildMemArgs;
 pub const UnmapChildMemArgs = interface.UnmapChildMemArgs;
 pub const StartArgs = interface.StartArgs;
 pub const CharterArgs = interface.CharterArgs;
+pub const CharterRatifyOp = interface.CharterRatifyOp;
+pub const PackedRatifyArg = interface.PackedRatifyArg;
+pub const packRatifyCharterArg = interface.packRatifyCharterArg;
+pub const unpackRatifyCharterArg = interface.unpackRatifyCharterArg;
+pub const CHARTER_HASH_LEN = interface.CHARTER_HASH_LEN;
 pub const MISSION_PUBKEY_LEN = interface.MISSION_PUBKEY_LEN;
 pub const MISSION_SIG_LEN = interface.MISSION_SIG_LEN;
 pub const MISSION_SIGN_DOMAIN = interface.MISSION_SIGN_DOMAIN;
@@ -57,6 +62,9 @@ pub const MissionArgs = interface.MissionArgs;
 pub const MissionVoteDecision = interface.MissionVoteDecision;
 pub const MissionVoteArgs = interface.MissionVoteArgs;
 pub const buildMissionSignMessage = interface.buildMissionSignMessage;
+pub const buildMissionSignMessageInto = interface.buildMissionSignMessageInto;
+pub const hashMissionProposalInto = interface.hashMissionProposalInto;
+pub const hashMissionProposal = interface.hashMissionProposal;
 pub const NetPolicyFlags = interface.NetPolicyFlags;
 pub const NetPolicyArgs = interface.NetPolicyArgs;
 pub const MAX_CHILD_MMIO_SIZE_BYTES = interface.MAX_CHILD_MMIO_SIZE_BYTES;
@@ -68,6 +76,10 @@ pub const ContainmentOp = interface.ContainmentOp;
 pub const ContainmentMode = interface.ContainmentMode;
 pub const ContainmentFlags = interface.ContainmentFlags;
 pub const ContainmentArgs = interface.ContainmentArgs;
+pub const FlowStatsArgs = interface.FlowStatsArgs;
+pub const SecurityTrapKind = interface.SecurityTrapKind;
+pub const WAIT_EVENT_SECURITY_TRAP_FLAG =
+    interface.WAIT_EVENT_SECURITY_TRAP_FLAG;
 pub const SnapshotOp = snap.SnapshotOp;
 pub const SnapshotArgs = snap.SnapshotArgs;
 pub const SnapshotArchState = snap.SnapshotArchState;
@@ -105,6 +117,7 @@ pub const IOCTL_MAP_CHILD_MMIO: u32 = IOCTL_BASE + 33;
 pub const IOCTL_DELEGATE_CHILD_IRQ: u32 = IOCTL_BASE + 34;
 pub const IOCTL_GET_CONTAINMENT: u32 = ct.IOCTL_GET_CONTAINMENT;
 pub const IOCTL_SET_CONTAINMENT: u32 = ct.IOCTL_SET_CONTAINMENT;
+pub const IOCTL_GET_FLOW_STATS: u32 = ct.IOCTL_GET_FLOW_STATS;
 pub const IOCTL_SNAPSHOT: u32 = snap.IOCTL_SNAPSHOT;
 
 const EPERM_NEG: isize = -@as(isize, @backingInt(linux.E.PERM));
@@ -113,6 +126,7 @@ const EAGAIN_NEG: isize = -@as(isize, @backingInt(linux.E.AGAIN));
 const EINVAL_NEG: isize = -@as(isize, @backingInt(linux.E.INVAL));
 const ENOMEM_NEG: isize = -@as(isize, @backingInt(linux.E.NOMEM));
 const EOPNOTSUPP_NEG: isize = -@as(isize, @backingInt(linux.E.OPNOTSUPP));
+const ENOTTY_NEG: isize = -@as(isize, @backingInt(linux.E.NOTTY));
 
 pub fn checkIoctlRc(rc: usize) !isize {
     const signed_rc: isize = @bitCast(rc);
@@ -122,7 +136,9 @@ pub fn checkIoctlRc(rc: usize) !isize {
     if (signed_rc == EAGAIN_NEG) return error.WouldBlock;
     if (signed_rc == EINVAL_NEG) return error.InvalidArg;
     if (signed_rc == ENOMEM_NEG) return error.OutOfMemory;
-    if (signed_rc == EOPNOTSUPP_NEG) return error.NotSupported;
+    if (signed_rc == EOPNOTSUPP_NEG or signed_rc == ENOTTY_NEG) {
+        return error.NotSupported;
+    }
     if (signed_rc < 0) return error.HypercallFailed;
     return signed_rc;
 }
@@ -136,7 +152,11 @@ pub const DiosixClient = struct {
     }
 
     pub fn initWithPath(path: [*:0]const u8) DiosixClient {
-        const rc = linux.open(path, .{ .ACCMODE = .RDWR }, 0);
+        const rc = linux.open(
+            path,
+            .{ .ACCMODE = .RDWR, .CLOEXEC = true },
+            0,
+        );
         const signed_rc: isize = @bitCast(rc);
         if (signed_rc >= 0) {
             return .{ .dev_fd = @intCast(signed_rc), .open_err = null };
@@ -157,6 +177,7 @@ pub const DiosixClient = struct {
             if (err == EPERM_NEG or err == EACCES_NEG) {
                 return error.PermissionDenied;
             }
+            if (err == ENOMEM_NEG) return error.OutOfMemory;
         }
         return error.DeviceNotFound;
     }
@@ -209,7 +230,7 @@ pub const DiosixClient = struct {
         const fd = try self.getFd();
         var args = RunArgs{
             .child_id = child_id,
-            .elf_ptr = @intFromPtr(elf_data.ptr),
+            .elf_ptr = if (elf_data.len > 0) @intFromPtr(elf_data.ptr) else 0,
             .elf_size = elf_data.len,
             .dtb_ptr = if (dtb_data.len > 0) @intFromPtr(dtb_data.ptr) else 0,
             .dtb_size = dtb_data.len,
@@ -282,14 +303,15 @@ pub const DiosixClient = struct {
         const fd = try self.getFd();
         var args = ManifestArgs{
             .target_cid = target_cid,
-            .data_ptr = @intFromPtr(buffer.ptr),
+            .data_ptr = if (buffer.len > 0) @intFromPtr(buffer.ptr) else 0,
             .max_len = buffer.len,
             .actual_len = 0,
         };
         _ = try checkIoctlRc(
             linux.ioctl(fd, IOCTL_GET_MANIFEST, @intFromPtr(&args)),
         );
-        return @min(@as(usize, @intCast(args.actual_len)), buffer.len);
+        const alen: usize = @intCast(args.actual_len);
+        return if (buffer.len == 0) alen else @min(alen, buffer.len);
     }
 
     pub fn setManifest(
@@ -309,69 +331,8 @@ pub const DiosixClient = struct {
         );
     }
 
-    pub fn mapChildMemory(
-        self: *DiosixClient,
-        target_cid: usize,
-        child_gpa: u64,
-        parent_gpa: u64,
-        size: usize,
-        flags: u64,
-    ) ![]u8 {
-        const fd = try self.getFd();
-        var args = MapChildMemArgs{
-            .child_id = target_cid,
-            .child_gpa = child_gpa,
-            .parent_gpa = parent_gpa,
-            .size = size,
-            .flags = flags,
-        };
-        _ = try checkIoctlRc(
-            linux.ioctl(fd, IOCTL_MAP_CHILD_MEM, @intFromPtr(&args)),
-        );
-
-        const mmap_res = linux.mmap(
-            null,
-            size,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .SHARED },
-            fd,
-            @intCast(args.parent_gpa),
-        );
-        const mmap_err = linux.errno(mmap_res);
-        if (mmap_err != .SUCCESS) {
-            var unmap_args = UnmapChildMemArgs{
-                .parent_gpa = args.parent_gpa,
-                .size = size,
-            };
-            _ = linux.ioctl(
-                fd,
-                IOCTL_UNMAP_CHILD_MEM,
-                @intFromPtr(&unmap_args),
-            );
-            return if (mmap_err == .INVAL)
-                error.InvalidArg
-            else
-                error.OutOfMemory;
-        }
-        const ptr: [*]u8 = @ptrFromInt(mmap_res);
-        return ptr[0..size];
-    }
-
-    pub fn unmapChildMemory(
-        self: *DiosixClient,
-        mapped_slice: []u8,
-        parent_gpa: u64,
-    ) !void {
-        _ = try checkIoctlRc(linux.munmap(mapped_slice.ptr, mapped_slice.len));
-        const fd = try self.getFd();
-        var args = UnmapChildMemArgs{
-            .parent_gpa = parent_gpa,
-            .size = mapped_slice.len,
-        };
-        _ = try checkIoctlRc(
-            linux.ioctl(fd, IOCTL_UNMAP_CHILD_MEM, @intFromPtr(&args)),
-        );
-    }
+    pub const mapChildMemory = pt.mapChildMemory;
+    pub const unmapChildMemory = pt.unmapChildMemory;
 
     pub fn startGuest(
         self: *DiosixClient,
@@ -393,10 +354,13 @@ pub const DiosixClient = struct {
 
     pub const sealCharter = gov.sealCharter;
     pub const getCharter = gov.getCharter;
+    pub const sealMissionInto = gov.sealMissionInto;
     pub const sealMission = gov.sealMission;
+    pub const getMissionInto = gov.getMissionInto;
     pub const getMission = gov.getMission;
     pub const voteMission = gov.voteMission;
     pub const ratifyCharter = gov.ratifyCharter;
+    pub const ratifyCharterOp = gov.ratifyCharterOp;
     pub const resetSteward = gov.resetSteward;
     pub const requestRootFailover = gov.requestRootFailover;
 
@@ -447,6 +411,7 @@ pub const DiosixClient = struct {
     pub const delegateChildIrq = pt.delegateChildIrq;
     pub const queryContainment = ct.queryContainment;
     pub const setContainmentMode = ct.setContainmentMode;
+    pub const queryFlowStats = ct.queryFlowStats;
     pub const snapshotOp = snap.snapshotOp;
 };
 

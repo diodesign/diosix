@@ -11,7 +11,7 @@ const atomic = @import("atomic.zig");
 
 pub const TABLE_ROWS: usize = 32;
 pub const MAX_SYSTEM_CORES: usize = 4096;
-pub const DYNAMIC_CORE_STACK_SIZE: usize = 16 * 1024;
+pub const DYNAMIC_CORE_STACK_SIZE: usize = 64 * 1024;
 pub const DYNAMIC_CORE_HEAP_SIZE: usize = 128 * 1024;
 pub const TP_REQUIRED_ALIGNMENT: usize = 16;
 

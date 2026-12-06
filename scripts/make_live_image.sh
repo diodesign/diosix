@@ -43,6 +43,16 @@ ESP_IMG="$TMP_DIR/esp.img"
 DATA_IMG="$TMP_DIR/data.img"
 ESP_SIZE_MB=240
 DATA_SIZE_MB=384
+MIN_SIZE_MB=$((ESP_SIZE_MB + DATA_SIZE_MB + 4))
+if ! [[ "$IMAGE_SIZE_MB" =~ ^[0-9]+$ ]] || \
+   [ "$IMAGE_SIZE_MB" -lt "$MIN_SIZE_MB" ]; then
+    echo -e "${YELLOW}Error: Invalid size_mb '${IMAGE_SIZE_MB}'" \
+        "(minimum ${MIN_SIZE_MB}MB).${RESET}" >&2
+    exit 1
+fi
+if [ "$IMAGE_SIZE_MB" -gt 640 ]; then
+    DATA_SIZE_MB=$((IMAGE_SIZE_MB - ESP_SIZE_MB - 16))
+fi
 
 # 2. Build Partition 1: ESP / Boot (FAT32).
 log_step "[1/4] Generating EFI System Partition (FAT32, ${ESP_SIZE_MB}MB)..."
@@ -97,14 +107,14 @@ for cand in llvm-objcopy riscv64-unknown-elf-objcopy \
 done
 
 VMDIOSIX_FLAT="$TMP_DIR/vmdiosix.bin"
-if [ -n "$OBJCOPY_TOOL" ] && \
-   "$OBJCOPY_TOOL" -O binary "$HYPERVISOR_BIN" "$VMDIOSIX_FLAT" \
+if [ -z "$OBJCOPY_TOOL" ] || \
+   ! "$OBJCOPY_TOOL" -O binary "$HYPERVISOR_BIN" "$VMDIOSIX_FLAT" \
    2>/dev/null; then
-    mcopy -i "$ESP_IMG" "$VMDIOSIX_FLAT" "::/boot/vmdiosix.bin"
-else
-    cp "$HYPERVISOR_BIN" "$VMDIOSIX_FLAT"
-    mcopy -i "$ESP_IMG" "$VMDIOSIX_FLAT" "::/boot/vmdiosix.bin"
+    echo -e "${YELLOW}Error: objcopy failed extracting flat binary" \
+        "from $HYPERVISOR_BIN${RESET}" >&2
+    exit 1
 fi
+mcopy -i "$ESP_IMG" "$VMDIOSIX_FLAT" "::/boot/vmdiosix.bin"
 
 FIT_ITS="$TMP_DIR/vmdiosix.its"
 cat <<'EOF' > "$FIT_ITS"
@@ -232,23 +242,32 @@ MEM="2G"
 MODE="live"
 SSH_PORT="2222"
 SERIAL_LOG="${DIR}/serial.log"
-SSH_KEY="${DIR}/.diosix-ssh-id_ed25519"
+SSH_KEY="${DIR}/.diosix-ssh-id_ecdsa384"
 NO_RC=0
+LOAD_RC="${DIOSIX_LOAD_RC:-0}"
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 DEMO=""
 EXTRA=()
+
+require_arg() {
+    if [ "$2" -lt 2 ]; then
+        echo "Error: $1 requires a value" >&2
+        exit 1
+    fi
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) DEMO="cli"; shift ;;
         --no-rc) NO_RC=1; shift ;;
-        --rc-file) RC_FILE_ARG="$2"; shift 2 ;;
-        --ssh-port) SSH_PORT="$2"; shift 2 ;;
-        --serial-log) SERIAL_LOG="$2"; shift 2 ;;
-        --ssh-key) SSH_KEY="$2"; shift 2 ;;
-        --smp) SMP="$2"; shift 2 ;;
-        --mem) MEM="$2"; shift 2 ;;
-        --mode) MODE="$2"; shift 2 ;;
+        --load-rc) LOAD_RC=1; shift ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
+        --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
+        --ssh-key) require_arg "$1" $#; SSH_KEY="$2"; shift 2 ;;
+        --smp) require_arg "$1" $#; SMP="$2"; shift 2 ;;
+        --mem) require_arg "$1" $#; MEM="$2"; shift 2 ;;
+        --mode) require_arg "$1" $#; MODE="$2"; shift 2 ;;
         *) EXTRA+=("$1"); shift ;;
     esac
 done
@@ -262,13 +281,21 @@ find_diosixrc() {
         echo "Warning: Credentials file not found: ${RC_FILE_ARG}" >&2
         return 1
     fi
+    [ -f "${PWD}/.diosixrc" ] && { printf '%s\n' "${PWD}/.diosixrc"; return 0; }
+    [ "$LOAD_RC" != "1" ] && return 1
     local dir="$PWD"
     while true; do
-        [ -f "${dir}/.diosixrc" ] && { printf '%s\n' "${dir}/.diosixrc"; return 0; }
+        if [ -f "${dir}/.diosixrc" ]; then
+            printf '%s\n' "${dir}/.diosixrc"
+            return 0
+        fi
         [ "$dir" = "/" ] && break
         dir="$(dirname "$dir")"
     done
-    [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ] && { printf '%s\n' "${HOME}/.diosixrc"; return 0; }
+    if [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ]; then
+        printf '%s\n' "${HOME}/.diosixrc"
+        return 0
+    fi
     local xdg="${XDG_CONFIG_HOME:-${HOME:-}/.config}/diosix/diosixrc"
     [ -n "${HOME:-}" ] && [ -f "$xdg" ] && { printf '%s\n' "$xdg"; return 0; }
     return 1
@@ -288,12 +315,12 @@ qemu_has_exited() {
 mkdir -p "$(dirname "$SSH_KEY")" "$(dirname "$SERIAL_LOG")"
 if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
     rm -f "$SSH_KEY" "${SSH_KEY}.pub"
-    ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY"
+    ssh-keygen -q -t ecdsa -b 384 -N "" -f "$SSH_KEY"
 fi
 chmod 600 "$SSH_KEY"
 PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
 
-APPEND="diosix.mode=${MODE} diosix.ssh_ed25519=${PUB_B64}"
+APPEND="diosix.mode=${MODE} diosix.ssh_ecdsa384=${PUB_B64}"
 : > "$SERIAL_LOG"
 QEMU_PID=""
 cleanup() {
@@ -306,6 +333,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
+touch "$KNOWN_HOSTS"
+chmod 600 "$KNOWN_HOSTS"
+ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
+    >/dev/null 2>&1 || true
+
 echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
 qemu-system-riscv64 \
@@ -316,15 +349,18 @@ qemu-system-riscv64 \
     -drive "file=${IMG},format=raw,id=hd0,if=none" \
     -device virtio-blk-device,drive=hd0 \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" </dev/null >/dev/null 2>&1 &
+    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" \
+    </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
 
-SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2)
+SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
 DEADLINE=$(($(date +%s) + 120))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     qemu_has_exited && exit 1
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true >/dev/null 2>&1; then
+    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
+       >/dev/null 2>&1; then
         break
     fi
     sleep 1
@@ -339,8 +375,10 @@ fi
 
 set +e
 if [ "$DEMO" = "cli" ]; then
-    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 \
-        "dsx run /var/lib/diosix/images/default.elf --name cli-guest --vcpus 2 --ram 256M >/dev/null 2>&1 || true; exec dsx console cli-guest"
+    CLI_CMD="dsx run /var/lib/diosix/images/default.elf --name cli-guest"
+    CLI_CMD="${CLI_CMD} --vcpus 2 --ram 256M >/dev/null 2>&1 || true;"
+    CLI_CMD="${CLI_CMD} exec dsx console cli-guest"
+    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 "$CLI_CMD"
 else
     ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1
 fi

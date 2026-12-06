@@ -212,6 +212,7 @@ pub fn allocInstallReceiptToml(
     if (!common.isSafeTomlBasicStr(plan.target_disk) or
         !common.isSafeTomlBasicStr(plan.hostname) or
         !common.isSafeTomlBasicStr(plan.seat_profile) or
+        !common.isSafeTomlBasicStr(plan.edition) or
         !common.isSafeTomlBasicStr(plan.personal_image))
     {
         return error.InvalidConfigValue;
@@ -268,6 +269,22 @@ pub fn allocInstallPlanOutput(
         else
             "";
     if (json_mode) {
+        const disk_e = try common.escapeJsonAlloc(allocator, plan.target_disk);
+        defer allocator.free(disk_e);
+        const host_e = try common.escapeJsonAlloc(allocator, plan.hostname);
+        defer allocator.free(host_e);
+        const seat_e = try common.escapeJsonAlloc(
+            allocator,
+            plan.seat_profile,
+        );
+        defer allocator.free(seat_e);
+        const ed_e = try common.escapeJsonAlloc(allocator, plan.edition);
+        defer allocator.free(ed_e);
+        const img_e = try common.escapeJsonAlloc(
+            allocator,
+            plan.personal_image,
+        );
+        defer allocator.free(img_e);
         const json_fmt =
             "{{\"status\":\"{s}\",\"mode\":\"{s}\",\"target_disk\":\"{s}\"," ++
             "\"hostname\":\"{s}\",\"seat_profile\":\"{s}\"," ++
@@ -286,23 +303,23 @@ pub fn allocInstallPlanOutput(
             .{
                 if (plan.dry_run) "dry_run" else "installed",
                 plan.mode.label(),
-                plan.target_disk,
-                plan.hostname,
-                plan.seat_profile,
-                plan.target_disk,
+                disk_e,
+                host_e,
+                seat_e,
+                disk_e,
                 p_sep,
                 plan.boot_part_mb,
                 plan.active_slot,
                 plan.standby_slot,
-                plan.target_disk,
+                disk_e,
                 p_sep,
                 plan.state_part_mb,
-                plan.target_disk,
+                disk_e,
                 p_sep,
                 if (plan.enable_stewards) "true" else "false",
                 if (plan.standby_root_vm) "true" else "false",
-                plan.edition,
-                plan.personal_image,
+                ed_e,
+                img_e,
                 if (plan.personal_dma_trusted) "true" else "false",
                 if (plan.personal_auto_start) "true" else "false",
             },

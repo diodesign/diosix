@@ -1,0 +1,383 @@
+#!/bin/sh
+#
+# diosix-net-reconcile: Shared cmdline, state-purge, firewall & daemon helpers.
+#
+# Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+# SPDX-License-Identifier: MIT
+
+STATE_DIR="/var/lib/diosix"
+ETC_DIR="/etc/diosix"
+RUN_DIR="/run/diosix"
+KEY_DIR="${STATE_DIR}/keys"
+MGT_KEY="${KEY_DIR}/id_management"
+DSX_BIN="/usr/sbin/dsx"
+
+diosix_cmdline_has() {
+    want="$1"
+    [ -r /proc/cmdline ] || return 1
+    IFS= read -r raw < /proc/cmdline || true
+    set -f
+    for tok in $raw; do
+        if [ "$tok" = "$want" ]; then
+            set +f
+            return 0
+        fi
+    done
+    set +f
+    return 1
+}
+
+diosix_cmdline_val() {
+    key="$1"
+    [ -r /proc/cmdline ] || return 1
+    IFS= read -r raw < /proc/cmdline || true
+    out=""
+    set -f
+    for tok in $raw; do
+        case "$tok" in
+            "${key}="*) out="${tok#${key}=}" ;;
+        esac
+    done
+    set +f
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
+diosix_boot_mode() {
+    m=$(diosix_cmdline_val "diosix.mode" 2>/dev/null | tr 'A-Z' 'a-z') || true
+    case "$m" in
+        dev|live|persistent|ephemeral|install|diskless) printf '%s\n' "$m" ;;
+        *) printf 'persistent\n' ;;
+    esac
+}
+
+diosix_is_swarm_mode() {
+    ed="$1"
+    [ "$ed" = "swarm" ] && return 0
+    diosix_cmdline_has "diosix.swarm=1" && return 0
+    diosix_cmdline_val "diosix.swarm_ip" >/dev/null 2>&1 && return 0
+    return 1
+}
+
+diosix_reseed_entropy() {
+    tag="${1:-rekey}"
+    {
+        cat /proc/sys/kernel/random/uuid /proc/uptime /proc/interrupts \
+            2>/dev/null
+        printf '%s\n' "$tag"
+    } > /dev/urandom 2>/dev/null || true
+}
+
+diosix_purge_clone_state() {
+    rm -f /etc/dropbear/dropbear_ecdsa_host_key \
+        /etc/dropbear/dropbear_ecdsa_host_key.pub \
+        /etc/dropbear/dropbear_ed25519_host_key \
+        /etc/dropbear/dropbear_ed25519_host_key.pub \
+        "${KEY_DIR}/dropbear_ecdsa_host_key" \
+        "${KEY_DIR}/dropbear_ecdsa_host_key.pub" \
+        "${KEY_DIR}/dropbear_ed25519_host_key" \
+        "${KEY_DIR}/dropbear_ed25519_host_key.pub" \
+        "$MGT_KEY" "${MGT_KEY}.pub" \
+        "${ETC_DIR}/keys/id_management" "${ETC_DIR}/keys/id_management.pub" \
+        "${KEY_DIR}/swarm_mldsa87" "${KEY_DIR}/swarm_mldsa87.pub" \
+        "${KEY_DIR}/swarm_mlkem1024" "${KEY_DIR}/swarm_mlkem1024.pub" \
+        "${KEY_DIR}/tripwire.secret" "${KEY_DIR}/tripwire-webhook.secret" \
+        "${KEY_DIR}/llm.secret" \
+        "${ETC_DIR}/keys/principal_mldsa87" \
+        "${ETC_DIR}/keys/principal_mldsa87.pub" \
+        "${ETC_DIR}/keys/passkey_mldsa87" \
+        "${ETC_DIR}/keys/passkey_mldsa87.pub" \
+        "${ETC_DIR}/keys/llm.secret" \
+        "${ETC_DIR}/.parent_recovery.env" \
+        /root/.ssh/id_ecdsa_parent_maint /root/.ssh/id_ecdsa_parent_maint.pub \
+        "${STATE_DIR}/tripwire/guest-canaries.meta" \
+        "${STATE_DIR}/tripwire/fim.sha384" \
+        "${RUN_DIR}/tripwire/fim-alerted.flag" \
+        "${RUN_DIR}/fim-self-alert.flag" \
+        "${STATE_DIR}/agent-voted.txt" \
+        2>/dev/null || true
+}
+
+diosix_update_toml_prefix() {
+    prefix="$1"
+    [ -f "${ETC_DIR}/diosix.toml" ] || return 0
+    if grep -q '^subnet_prefix' "${ETC_DIR}/diosix.toml"; then
+        sed -i "s|^subnet_prefix *=.*|subnet_prefix = \"${prefix}.\"|" \
+            "${ETC_DIR}/diosix.toml" 2>/dev/null || true
+    else
+        printf '\n[vm_defaults]\nsubnet_prefix = "%s."\n' "$prefix" \
+            >> "${ETC_DIR}/diosix.toml" 2>/dev/null || true
+    fi
+}
+
+diosix_apply_sysctls() {
+    sysctl -w net.ipv4.ip_forward=0 \
+        net.ipv4.conf.all.accept_redirects=0 \
+        net.ipv4.conf.all.send_redirects=0 \
+        net.ipv6.conf.all.disable_ipv6=1 \
+        net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+}
+
+diosix_apply_guest_firewall() {
+    hp="$1"
+    mode="$2"
+    down_pfx="$3"
+    net_gw="$4"
+    up_if="$5"
+
+    diosix_apply_sysctls
+    if [ -f /etc/iptables.conf ] && \
+       command -v iptables-restore >/dev/null 2>&1; then
+        iptables-restore < /etc/iptables.conf || return 1
+    fi
+    command -v iptables >/dev/null 2>&1 || return 0
+    [ -f /etc/iptables.conf ] || return 0
+
+    if [ "$hp" -eq 1 ] && [ "$up_if" = "diosix0" ] && \
+       [ "$mode" != "none" ] && [ -n "$net_gw" ]; then
+        iptables -I INPUT 1 -i diosix0 -s "$net_gw" -p tcp --dport 22 \
+            -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
+    fi
+    if [ "$hp" -eq 1 ] && [ "$mode" = "router" ]; then
+        iptables -C INPUT -i diosix0 -p udp --dport 53 -j ACCEPT \
+            2>/dev/null || \
+        iptables -I INPUT 1 -i diosix0 -p udp --dport 53 -j ACCEPT || return 1
+        iptables -C INPUT -i diosix0 -p tcp --dport 53 -j ACCEPT \
+            2>/dev/null || \
+        iptables -I INPUT 1 -i diosix0 -p tcp --dport 53 -j ACCEPT || return 1
+        if [ -n "$up_if" ] && [ "$up_if" != "diosix0" ]; then
+            gw_ip="${net_gw:-10.0.3.1}"
+            up_pfx=$(printf '%s\n' "$gw_ip" | cut -s -d. -f1-3)
+            if [ -n "$up_pfx" ]; then
+                iptables -I INPUT 1 -i "$up_if" -s "${up_pfx}.0/24" \
+                    -p udp --dport 53 -j ACCEPT || return 1
+                iptables -I INPUT 1 -i "$up_if" -s "${up_pfx}.0/24" \
+                    -p tcp --dport 53 -j ACCEPT || return 1
+                iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
+                    -s "${up_pfx}.0/24" -d "${up_pfx}.0/24" -j DROP || return 1
+                iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
+                    -s "$gw_ip" -d "${up_pfx}.0/24" -j ACCEPT || return 1
+                iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
+                    -s "${up_pfx}.0/24" -d "$gw_ip" -j ACCEPT || return 1
+                iptables -I FORWARD 1 -i "$up_if" -d "$gw_ip" -p tcp \
+                    --dport 22 -m conntrack --ctstate NEW -j DROP || return 1
+                iptables -I FORWARD 1 -i "$up_if" -d "$gw_ip" -p tcp \
+                    --dport 8486 -m conntrack --ctstate NEW -j DROP || return 1
+            fi
+        fi
+    fi
+    if [ "$hp" -eq 1 ] && diosix_cmdline_has "diosix.decoy=1"; then
+        for dp in 2222 6379 8088; do
+            iptables -I INPUT 1 -p tcp --dport "$dp" -j ACCEPT \
+                2>/dev/null || true
+        done
+    fi
+
+    [ -z "$down_pfx" ] || [ "$mode" = "none" ] && return 0
+    subnet="${down_pfx}.0/24"
+    iptables -C FORWARD -i diosix0 -o diosix0 -j DROP 2>/dev/null || \
+        iptables -I FORWARD 1 -i diosix0 -o diosix0 -j DROP || return 1
+    iptables -C FORWARD -s "$subnet" -d "$subnet" -j DROP 2>/dev/null || \
+        iptables -I FORWARD 1 -s "$subnet" -d "$subnet" -j DROP || return 1
+    if [ "$mode" = "router" ]; then
+        iptables -C FORWARD -p udp --dport 53 -j DROP 2>/dev/null || \
+            iptables -I FORWARD 1 -p udp --dport 53 -j DROP || return 1
+        iptables -C FORWARD -p tcp --dport 53 -j DROP 2>/dev/null || \
+            iptables -I FORWARD 1 -p tcp --dport 53 -j DROP || return 1
+        iptables -P FORWARD ACCEPT || return 1
+    else
+        iptables -P FORWARD DROP || return 1
+    fi
+    iptables -t nat -C POSTROUTING -s "$subnet" \
+        ! -d "$subnet" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -s "$subnet" \
+        ! -d "$subnet" -j MASQUERADE || return 1
+    iptables -C FORWARD -d "$subnet" -m conntrack \
+        --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+    iptables -A FORWARD -d "$subnet" -m conntrack \
+        --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || return 1
+}
+
+diosix_write_resolv_and_hosts() {
+    hp="$1"
+    net_gw="$2"
+    down_pfx="$3"
+    g_host="$4"
+    m_name="$5"
+    wan_dns="${6:-10.0.2.3}"
+
+    if [ "$hp" -eq 1 ]; then
+        {
+            echo "options timeout:2 attempts:1"
+            echo "nameserver ${net_gw:-10.0.3.1}"
+        } > /etc/resolv.conf
+    else
+        {
+            echo "options timeout:1 attempts:1"
+            echo "nameserver 1.1.1.1"
+            echo "nameserver 8.8.8.8"
+            echo "nameserver ${wan_dns}"
+        } > /etc/resolv.conf
+    fi
+
+    hpfx="${down_pfx:-10.0.3}"
+    pip="${hpfx}.1"
+    [ "$hp" -eq 1 ] && [ -n "$net_gw" ] && pip="$net_gw"
+    {
+        echo "127.0.0.1 localhost"
+        echo "${pip} diosix-parent parent"
+        hidx=2
+        while [ "$hidx" -le 32 ]; do
+            echo "${hpfx}.${hidx} guest-${hidx}"
+            hidx=$((hidx + 1))
+        done
+        [ -n "$g_host" ] && echo "127.0.1.1 $g_host $m_name"
+    } > /etc/hosts 2>/dev/null || true
+}
+
+diosix_stop_dsx_daemons() {
+    keep_cw="${1:-0}"
+    [ -x /usr/sbin/diosix-agent-start ] && \
+        /usr/sbin/diosix-agent-start --stop >/dev/null 2>&1 || true
+    pids="${RUN_DIR}/board.pid ${RUN_DIR}/pkg-proxy.pid ${RUN_DIR}/dns.pid"
+    pids="${pids} ${RUN_DIR}/decoy.pid ${RUN_DIR}/llm-proxy.pid"
+    pids="${pids} ${RUN_DIR}/agent/agent.pid ${RUN_DIR}/swarm.pid"
+    [ "$keep_cw" -eq 0 ] && pids="${pids} ${RUN_DIR}/diosix-clone-watch.pid"
+    for pidf in $pids; do
+        if [ -r "$pidf" ]; then
+            sv_pid=$(cat "$pidf" 2>/dev/null || true)
+            case "$sv_pid" in
+                ''|*[!0-9]*|0|1) ;;
+                *) kill "$sv_pid" 2>/dev/null || true ;;
+            esac
+            rm -f "$pidf"
+        fi
+    done
+}
+
+diosix_start_dsx_daemons() {
+    hp="$1"
+    ed="$2"
+    force_swarm="${3:-0}"
+    [ -x "$DSX_BIN" ] || return 0
+
+    if [ "$hp" -eq 1 ]; then
+        "$DSX_BIN" tripwire init-guest >/dev/null 2>&1 || true
+        if diosix_cmdline_has "diosix.decoy=1"; then
+            "$DSX_BIN" tripwire decoy serve --daemon >/dev/null 2>&1 || true
+        fi
+    else
+        "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
+    fi
+
+    "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
+    "$DSX_BIN" dns serve --daemon >/dev/null 2>&1 || true
+
+    if diosix_is_swarm_mode "$ed"; then
+        "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
+        "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
+        if [ "$hp" -eq 0 ] && { [ "$force_swarm" -eq 1 ] || \
+           diosix_cmdline_has "diosix.swarm=1" || \
+           diosix_cmdline_val "diosix.swarm_ip" >/dev/null 2>&1; }; then
+            "$DSX_BIN" swarm serve --daemon >/dev/null 2>&1 || true
+            speers=$(diosix_cmdline_val "diosix.swarm_peers" 2>/dev/null) || \
+                true
+            if [ -n "$speers" ]; then
+                (
+                    sleep 1
+                    set -f
+                    old_ifs="$IFS"; IFS=,
+                    for sp in $speers; do
+                        "$DSX_BIN" swarm join "$sp" >/dev/null 2>&1 || true
+                    done
+                    IFS="$old_ifs"
+                    set +f
+                ) &
+            fi
+        fi
+        [ -x /usr/sbin/diosix-agent-start ] && \
+            /usr/sbin/diosix-agent-start --auto >/dev/null 2>&1 || true
+    fi
+}
+
+diosix_ensure_mgt_key() {
+    old_um=$(umask)
+    umask 077
+    if [ -f "$MGT_KEY" ] && command -v dropbearkey >/dev/null 2>&1; then
+        if ! dropbearkey -y -f "$MGT_KEY" 2>/dev/null | \
+             grep -q "^ecdsa-sha2-nistp384 "; then
+            rm -f "$MGT_KEY" "${MGT_KEY}.pub" 2>/dev/null || true
+        fi
+    fi
+    if [ ! -f "$MGT_KEY" ] && command -v dropbearkey >/dev/null 2>&1; then
+        dropbearkey -t ecdsa -s 384 -f "$MGT_KEY" >/dev/null 2>&1 || true
+        if [ -f "$MGT_KEY" ] && ! chmod 600 "$MGT_KEY" 2>/dev/null; then
+            rm -f "$MGT_KEY" 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$MGT_KEY" ]; then
+        if [ ! -s "${MGT_KEY}.pub" ] && \
+           command -v dropbearkey >/dev/null 2>&1; then
+            dropbearkey -y -f "$MGT_KEY" 2>/dev/null | \
+                grep -E "^(ecdsa-|ssh-)" > "${MGT_KEY}.pub" || true
+            chmod 644 "${MGT_KEY}.pub" 2>/dev/null || true
+        fi
+        ln -sf "$MGT_KEY" "${ETC_DIR}/keys/id_management" 2>/dev/null || true
+        [ -s "${MGT_KEY}.pub" ] && ln -sf "${MGT_KEY}.pub" \
+            "${ETC_DIR}/keys/id_management.pub" 2>/dev/null || true
+    fi
+    umask "$old_um"
+}
+
+diosix_build_auth_keys() {
+    hp="$1"
+    mraw="${2:-}"
+    passkeys="${KEY_DIR}/authorized_passkeys"
+    dev_keys="${KEY_DIR}/dev_authorized_keys"
+    auth_keys="/root/.ssh/authorized_keys"
+
+    old_um=$(umask)
+    umask 077
+    : > "$auth_keys" 2>/dev/null || true
+    chmod 600 "$auth_keys" 2>/dev/null || true
+    touch "$passkeys" 2>/dev/null || true
+    chmod 600 "$passkeys" 2>/dev/null || true
+    [ -s "$passkeys" ] && cat "$passkeys" >> "$auth_keys" 2>/dev/null || true
+
+    if [ "$hp" -eq 0 ]; then
+        [ -s "${MGT_KEY}.pub" ] && \
+            cat "${MGT_KEY}.pub" >> "$auth_keys" 2>/dev/null || true
+        bmode=$(diosix_boot_mode)
+        allow_cmd=0
+        case "$bmode" in
+            dev|live) allow_cmd=1 ;;
+            diskless) diosix_cmdline_has "diosix.dev_keys=1" && allow_cmd=1 ;;
+        esac
+        if [ "$allow_cmd" -eq 1 ]; then
+            cmd_key=$(diosix_cmdline_val "diosix.ssh_ecdsa384" 2>/dev/null) || \
+                cmd_key=""
+            case "$cmd_key" in
+                *[!A-Za-z0-9+/=]*) cmd_key="" ;;
+            esac
+            if [ "${#cmd_key}" -ge 64 ]; then
+                printf 'ecdsa-sha2-nistp384 %s host-runner\n' "$cmd_key" \
+                    >> "$auth_keys" 2>/dev/null || true
+            fi
+        fi
+        if [ "$bmode" = "dev" ] || { [ "$bmode" != "persistent" ] && \
+           diosix_cmdline_has "diosix.dev_keys=1"; }; then
+            [ -s "$dev_keys" ] && \
+                cat "$dev_keys" >> "$auth_keys" 2>/dev/null || true
+        fi
+    else
+        if [ -z "$mraw" ] && [ -x "$DSX_BIN" ]; then
+            mraw=$("$DSX_BIN" manifest show --cid 1 --hv 2>/dev/null) || mraw=""
+        fi
+        printf '%s\n' "$mraw" | sed -n 's/^# diosix-authorized-key: //p' | \
+            grep -E '^(ssh-|sk-|ecdsa-)' >> "$auth_keys" 2>/dev/null || true
+    fi
+    sort -u "$auth_keys" -o "$auth_keys" 2>/dev/null || true
+    chmod 600 "$auth_keys" 2>/dev/null || true
+    umask "$old_um"
+}

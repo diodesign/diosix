@@ -60,7 +60,6 @@ pub const BASE = struct {
 // Diosix extension function IDs.
 pub const DIOSIX = struct {
     pub const TERMINATE = 0;
-    pub const EXIT = 0;
     pub const YIELD = 1;
     pub const DROP_TRUST = 3;
     pub const RUN = 4;
@@ -183,6 +182,7 @@ pub const EventType = enum(u32) {
     child_stopped = 2,
     child_started = 3,
     child_memory_pressure = 4,
+    child_security_trap = 5,
 };
 
 pub const Event = extern struct {
@@ -223,11 +223,18 @@ pub const MISSION_SIG_LEN = governance.MISSION_SIG_LEN;
 pub const MISSION_SIGN_DOMAIN = governance.MISSION_SIGN_DOMAIN;
 pub const MISSION_SIGN_MSG_LEN = governance.MISSION_SIGN_MSG_LEN;
 pub const CharterArgs = governance.CharterArgs;
+pub const CharterRatifyOp = governance.CharterRatifyOp;
+pub const PackedRatifyArg = governance.PackedRatifyArg;
+pub const packRatifyCharterArg = governance.packRatifyCharterArg;
+pub const unpackRatifyCharterArg = governance.unpackRatifyCharterArg;
 pub const MissionFlags = governance.MissionFlags;
 pub const MissionArgs = governance.MissionArgs;
 pub const MissionVoteDecision = governance.MissionVoteDecision;
 pub const MissionVoteArgs = governance.MissionVoteArgs;
+pub const buildMissionSignMessageInto = governance.buildMissionSignMessageInto;
 pub const buildMissionSignMessage = governance.buildMissionSignMessage;
+pub const hashMissionProposalInto = governance.hashMissionProposalInto;
+pub const hashMissionProposal = governance.hashMissionProposal;
 pub const MAX_CHILD_MMIO_SIZE_BYTES = passthrough.MAX_CHILD_MMIO_SIZE_BYTES;
 pub const MAX_DELEGATED_IRQS = passthrough.MAX_DELEGATED_IRQS;
 pub const MmioPassFlags = passthrough.MmioPassFlags;
@@ -238,6 +245,10 @@ pub const ContainmentOp = containment.ContainmentOp;
 pub const ContainmentMode = containment.ContainmentMode;
 pub const ContainmentFlags = containment.ContainmentFlags;
 pub const ContainmentArgs = containment.ContainmentArgs;
+pub const FlowStatsArgs = containment.FlowStatsArgs;
+pub const SecurityTrapKind = containment.SecurityTrapKind;
+pub const WAIT_EVENT_SECURITY_TRAP_FLAG =
+    containment.WAIT_EVENT_SECURITY_TRAP_FLAG;
 pub const SnapshotOp = snapshot.SnapshotOp;
 pub const SnapshotArgs = snapshot.SnapshotArgs;
 pub const SnapshotArchState = snapshot.SnapshotArchState;
@@ -409,12 +420,6 @@ pub const SRST = struct {
     pub const TYPE_WARM_REBOOT = 2;
 };
 
-// SBI call result.
-pub const Result = struct {
-    err: isize,
-    value: usize,
-};
-
 comptime {
     std.debug.assert(@sizeOf(HypervisorInfo) == 304);
     std.debug.assert(@sizeOf(GuestInfo) == 120);
@@ -451,7 +456,7 @@ test "SBI interface structures and extension IDs" {
         @offsetOf(HypervisorInfo, "version_patch"),
     );
     try testing.expectEqual(@as(usize, 24), @sizeOf(Event));
-    try testing.expectEqual(@as(usize, 64), @sizeOf(CharterArgs));
+    try testing.expectEqual(@as(usize, 80), @sizeOf(CharterArgs));
     try testing.expectEqual(@as(usize, 56), @sizeOf(RunArgs));
     try testing.expectEqual(@as(usize, 16), @sizeOf(TerminateArgs));
     try testing.expectEqual(@as(usize, 40), @sizeOf(WaitEventArgs));

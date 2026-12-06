@@ -1,0 +1,446 @@
+// Zero-Trust Router-Chained Decoy Service VM (`dsx tripwire decoy`).
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const api = @import("../api.zig");
+const capture = @import("../agent/autonomy/capture.zig");
+const common = @import("../common.zig");
+const net_http = @import("../net/http.zig");
+const registry = @import("../registry.zig");
+const sysconfig = @import("../sysconfig.zig");
+pub const policy = @import("decoy/policy.zig");
+
+const DECOY_LOCK_PATH = policy.DECOY_LOCK_PATH;
+
+const DecoyTrapSpec = struct {
+    port: u16,
+    service: []const u8,
+    banner: []const u8,
+    banner_first: bool,
+};
+
+const DECOY_TRAPS = [_]DecoyTrapSpec{
+    .{
+        .port = 2222,
+        .service = "ssh-decoy",
+        .banner = "SSH-2.0-OpenSSH_9.9p1 Diosix-Maint\r\n",
+        .banner_first = true,
+    },
+    .{
+        .port = 6379,
+        .service = "redis-decoy",
+        .banner = "-ERR NOAUTH Authentication required.\r\n",
+        .banner_first = false,
+    },
+    .{
+        .port = 8088,
+        .service = "vault-decoy",
+        .banner = "HTTP/1.1 403 Forbidden\r\n" ++
+            "Content-Type: application/json\r\nContent-Length: 31\r\n" ++
+            "Connection: close\r\n\r\n{\"errors\":[\"permission denied\"]}",
+        .banner_first = false,
+    },
+};
+
+fn closeListenerFds(fds: []const i32) void {
+    for (fds) |fd| {
+        if (fd >= 0) _ = linux.close(fd);
+    }
+}
+
+fn daemonizeThreeFds(
+    keep_fds: [3]i32,
+    pid_path: []const u8,
+    log_path: []const u8,
+) !bool {
+    if (net_http.isPidFileRunning(pid_path) != null) {
+        closeListenerFds(&keep_fds);
+        return false;
+    }
+    common.ensureParentDir(pid_path);
+    common.ensureParentDir(log_path);
+
+    const pid_s: isize = @bitCast(linux.fork());
+    if (pid_s < 0) return error.ForkFailed;
+    if (pid_s > 0) {
+        var pbuf: [32]u8 = undefined;
+        const ps = std.fmt.bufPrint(&pbuf, "{d}\n", .{pid_s}) catch
+            unreachable;
+        common.writePrivateFile(pid_path, ps) catch {};
+        closeListenerFds(&keep_fds);
+        return false;
+    }
+
+    _ = linux.setsid();
+    const null_fd_s: isize = @bitCast(linux.open(
+        sysconfig.DEV_NULL_PATH,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    ));
+    if (null_fd_s >= 0) {
+        const nfd: i32 = @intCast(null_fd_s);
+        _ = linux.dup2(nfd, linux.STDIN_FILENO);
+        if (nfd > 2) _ = linux.close(nfd);
+    }
+    var lbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(log_path, &lbuf)) |lz| {
+        const lfd_s: isize = @bitCast(linux.open(
+            lz.ptr,
+            .{
+                .ACCMODE = .WRONLY,
+                .CREAT = true,
+                .APPEND = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            },
+            common.PRIVATE_FILE_MODE,
+        ));
+        if (lfd_s >= 0) {
+            const lfd: i32 = @intCast(lfd_s);
+            _ = linux.dup2(lfd, linux.STDOUT_FILENO);
+            _ = linux.dup2(lfd, linux.STDERR_FILENO);
+            if (lfd > 2) _ = linux.close(lfd);
+        }
+    }
+    return true;
+}
+
+fn handleDecoyClient(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cfd: i32,
+    peer_addr_be: u32,
+    spec: DecoyTrapSpec,
+) void {
+    defer _ = linux.close(cfd);
+    if (peer_addr_be == 0) return;
+    var ip_buf: [16]u8 = undefined;
+    const peer_ip = net_http.formatIpv4(peer_addr_be, &ip_buf);
+    net_http.setSocketTimeouts(cfd, 1);
+
+    if (spec.banner_first) {
+        net_http.writeAllFd(cfd, spec.banner) catch {};
+        var buf: [256]u8 = undefined;
+        _ = linux.read(cfd, &buf, buf.len);
+    } else {
+        var pfd = [_]linux.pollfd{.{
+            .fd = cfd,
+            .events = linux.POLL.IN,
+            .revents = 0,
+        }};
+        if (@as(isize, @bitCast(linux.poll(&pfd, 1, 200))) > 0) {
+            var buf: [256]u8 = undefined;
+            _ = linux.read(cfd, &buf, buf.len);
+        }
+        net_http.writeAllFd(cfd, spec.banner) catch {};
+    }
+
+    const arp = common.readBinaryFile(
+        sysconfig.PROC_NET_ARP_PATH,
+        65536,
+    ) catch return;
+    defer common.unmapBinaryFile(arp);
+    const offender_cid = policy.resolveDecoyArpCid(arp, peer_ip) orelse return;
+    if (!net_http.isHasParent(client)) return;
+
+    const parent_ip = net_http.resolveParentIpv4(client);
+    const body = allocator.print(
+        "{{\"offender_cid\":{d},\"service\":\"{s}\",\"port\":{d}," ++
+            "\"peer_ip\":\"{s}\"}}",
+        .{ offender_cid, spec.service, spec.port, peer_ip },
+    ) catch return;
+    defer allocator.free(body);
+
+    const resp = net_http.httpClientRequestWithTimeout(
+        allocator,
+        parent_ip,
+        sysconfig.DEFAULT_PKG_PORT,
+        "POST",
+        "/v1/tripwire/decoy-report",
+        "application/json",
+        body,
+        4096,
+        5,
+    ) catch return;
+    resp.deinit(allocator);
+}
+
+fn serveDecoyPorts(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    daemon: bool,
+) void {
+    const bind_ip = net_http.peer.queryIfaceIpv4("eth0") orelse 0;
+    const bind_dev: ?[:0]const u8 =
+        if (common.fileExistsPath("/sys/class/net/eth0")) "eth0" else null;
+
+    var lfds: [DECOY_TRAPS.len]i32 = @splat(-1);
+    var bound: usize = 0;
+    for (DECOY_TRAPS, 0..) |spec, idx| {
+        lfds[idx] = net_http.peer.bindTcpOnAddr(
+            spec.port,
+            bind_ip,
+            bind_dev,
+        ) catch |err| {
+            common.printFmt("decoy serve bind :{d} failed: {s}\n", .{
+                spec.port, @errorName(err),
+            });
+            closeListenerFds(lfds[0..bound]);
+            return;
+        };
+        bound += 1;
+    }
+
+    if (daemon) {
+        const am_child = daemonizeThreeFds(
+            lfds,
+            sysconfig.DECOY_PID_PATH,
+            sysconfig.DECOY_LOG_PATH,
+        ) catch {
+            closeListenerFds(lfds[0..bound]);
+            return;
+        };
+        if (!am_child) return;
+    } else {
+        common.ensureParentDir(sysconfig.DECOY_PID_PATH);
+        var pbuf: [32]u8 = undefined;
+        const ps = std.fmt.bufPrint(&pbuf, "{d}\n", .{
+            linux.getpid(),
+        }) catch unreachable;
+        common.writePrivateFile(sysconfig.DECOY_PID_PATH, ps) catch {};
+    }
+    defer closeListenerFds(&lfds);
+
+    var pfds: [DECOY_TRAPS.len]linux.pollfd = undefined;
+    while (true) {
+        for (lfds, 0..) |fd, idx| {
+            pfds[idx] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+        }
+        const pr: isize = @bitCast(linux.poll(&pfds, pfds.len, 2000));
+        if (pr <= 0) continue;
+        for (pfds, 0..) |pfd, idx| {
+            if ((pfd.revents & linux.POLL.IN) == 0) continue;
+            var psa: linux.sockaddr.in = undefined;
+            var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+            const cfd_s: isize = @bitCast(linux.accept4(
+                lfds[idx],
+                @ptrCast(&psa),
+                &plen,
+                linux.SOCK.CLOEXEC,
+            ));
+            if (cfd_s < 0) continue;
+            handleDecoyClient(
+                allocator,
+                client,
+                @intCast(cfd_s),
+                psa.addr,
+                DECOY_TRAPS[idx],
+            );
+        }
+    }
+}
+
+fn isSafeDecoyImage(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128 or s[0] == '-') return false;
+    if (std.mem.indexOf(u8, s, "..") != null) return false;
+    for (s) |c| {
+        if (c <= 0x20 or c >= 0x7f) return false;
+    }
+    return true;
+}
+
+fn cmdDeployDecoy(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+    json_out: bool,
+) void {
+    var name: []const u8 = "decoy-gw";
+    var ram: []const u8 = "128M";
+    var image: []const u8 = "diosix-node";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.mem.eql(u8, s, "--name") and i + 1 < args.len) {
+            i += 1;
+            name = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, s, "--ram") and i + 1 < args.len) {
+            i += 1;
+            ram = std.mem.span(args[i]);
+        } else if (std.mem.eql(u8, s, "--image") and i + 1 < args.len) {
+            i += 1;
+            image = std.mem.span(args[i]);
+        }
+    }
+    if (!common.isSafeIdentifier(name)) {
+        common.printStr("tripwire decoy: invalid decoy VM name\n");
+        if (!builtin.is_test) std.process.exit(1);
+        return;
+    }
+    if (!isSafeDecoyImage(image) or ram.len == 0 or ram[0] == '-' or
+        common.parseMemorySizeMb(ram) == 0)
+    {
+        common.printStr("tripwire decoy: invalid --image or --ram argument\n");
+        if (!builtin.is_test) std.process.exit(1);
+        return;
+    }
+
+    const img_z = allocator.printSentinel("{s}", .{image}, 0) catch return;
+    defer allocator.free(img_z);
+    const name_z = allocator.printSentinel("{s}", .{name}, 0) catch return;
+    defer allocator.free(name_z);
+    const ram_z = allocator.printSentinel("{s}", .{ram}, 0) catch return;
+    defer allocator.free(ram_z);
+
+    const dsx_bin = sysconfig.resolveDsxBin().ptr;
+    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+        dsx_bin,          "run",     img_z.ptr, "--name", name_z.ptr,
+        "--ram",          ram_z.ptr, "--net",   "router", "--cmdline",
+        "diosix.decoy=1", null,
+    };
+    var res = capture.spawnCapturedSubprocess(allocator, argv, false);
+    defer res.deinit(allocator);
+    if (!res.ok) {
+        common.printFmt("tripwire decoy deploy failed (rc={d}): {s}{s}\n", .{
+            res.exit_code, res.stdout, res.stderr,
+        });
+        if (!builtin.is_test) std.process.exit(1);
+        return;
+    }
+
+    var cid: usize = 0;
+    var ip_buf: [32]u8 = @splat(0);
+    var ip_len: usize = 0;
+    if (common.readBinaryFile(
+        sysconfig.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    )) |reg| {
+        defer common.unmapBinaryFile(reg);
+        var it = registry.GuestRegistryIter.init(reg);
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.name, name) and
+                !std.mem.eql(u8, e.status, "stopped"))
+            {
+                cid = e.cid;
+                common.setFixedBuf(&ip_buf, &ip_len, e.ip);
+            }
+        }
+    } else |_| {}
+
+    if (cid >= common.CID_FIRST_CHILD) {
+        common.ensureParentDir(DECOY_LOCK_PATH);
+        var lk = common.FileLock.acquireExclusive(DECOY_LOCK_PATH) catch
+            null;
+        policy.registerDecoyAtPath(
+            allocator,
+            sysconfig.TRIPWIRE_DECOYS_PATH,
+            cid,
+            name,
+        ) catch {};
+        if (lk) |*l| l.release();
+        if (ip_len == 0) {
+            const fb = std.fmt.bufPrint(&ip_buf, "10.0.3.{d}", .{cid}) catch
+                "";
+            ip_len = fb.len;
+        }
+    }
+
+    const ip_s = if (ip_len > 0) ip_buf[0..ip_len] else "10.0.3.2";
+    if (json_out) {
+        const n_e = common.escapeJsonAlloc(allocator, name) catch return;
+        defer allocator.free(n_e);
+        const i_e = common.escapeJsonAlloc(allocator, ip_s) catch return;
+        defer allocator.free(i_e);
+        common.printFmt(
+            "{{\"ok\":true,\"cid\":{d},\"name\":\"{s}\",\"net\":\"router\"," ++
+                "\"ip\":\"{s}\",\"ports\":[2222,6379,8088]}}\n",
+            .{ cid, n_e, i_e },
+        );
+    } else {
+        common.printFmt(
+            "✓ Deployed router-chained decoy VM '{s}' (CID {d}, ip={s})\n",
+            .{ name, cid, ip_s },
+        );
+    }
+}
+
+fn cmdDecoyStatus(json_out: bool) void {
+    const pid = net_http.isPidFileRunning(sysconfig.DECOY_PID_PATH);
+    const raw = common.readBinaryFile(
+        sysconfig.TRIPWIRE_DECOYS_PATH,
+        16384,
+    ) catch "";
+    defer if (raw.len > 0) common.unmapBinaryFile(raw);
+    if (json_out) {
+        common.printFmt(
+            "{{\"daemon_running\":{},\"pid\":{d},\"registered\":{d}}}\n",
+            .{
+                pid != null,
+                pid orelse 0,
+                std.mem.count(u8, raw, "\n"),
+            },
+        );
+    } else {
+        common.printFmt("Decoy daemon running={} (pid={d})\n{s}", .{
+            pid != null, pid orelse 0, raw,
+        });
+    }
+}
+
+const DecoyAction = enum {
+    deploy,
+    serve,
+    @"--serve",
+    status,
+    help,
+    @"--help",
+    @"-h",
+};
+
+pub fn cmdDecoy(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    base_json: bool,
+) void {
+    var json_out = base_json;
+    var daemon = false;
+    for (args) |a| {
+        const s = std.mem.span(a);
+        if (common.isJsonFlag(s)) json_out = true;
+        if (std.mem.eql(u8, s, "--daemon")) daemon = true;
+    }
+    if (args.len == 0) {
+        cmdDecoyStatus(json_out);
+        return;
+    }
+    const act = std.meta.stringToEnum(
+        DecoyAction,
+        std.mem.span(args[0]),
+    ) orelse {
+        common.printStr("Usage: dsx tripwire decoy <deploy|serve|status>\n");
+        return;
+    };
+    switch (act) {
+        .deploy => cmdDeployDecoy(allocator, args[1..], json_out),
+        .serve, .@"--serve" => serveDecoyPorts(allocator, client, daemon),
+        .status => cmdDecoyStatus(json_out),
+        .help, .@"--help", .@"-h" => common.printStr(
+            "Usage: dsx tripwire decoy <deploy|serve [--daemon]|status>\n",
+        ),
+    }
+}
+
+test "tripwire/decoy: trap ports and action enum compile" {
+    try std.testing.expectEqual(@as(usize, 3), DECOY_TRAPS.len);
+    try std.testing.expect(!isSafeDecoyImage("--evil"));
+    try std.testing.expect(isSafeDecoyImage("diosix-node"));
+    try std.testing.expectEqual(
+        DecoyAction.deploy,
+        std.meta.stringToEnum(DecoyAction, "deploy").?,
+    );
+    std.testing.refAllDecls(@This());
+}

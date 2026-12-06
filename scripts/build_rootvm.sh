@@ -20,12 +20,15 @@ GUEST_ARCH="${4:-riscv64}"
 ROOTVM_S_PATH="${5:-}"
 EXTRA_OVERLAY_DIR="${6:-}"
 BUILDROOT_URL="https://gitlab.com/buildroot.org/buildroot.git"
-BUILDROOT_BRANCH="2026.02.x"
+BUILDROOT_COMMIT="679b9ead7620bbf193620d1ebf56f53c1764d37a"
 ALPINE_VER="3.24.3"
 ALPINE_TAR="alpine-minirootfs-${ALPINE_VER}-riscv64.tar.gz"
 ALPINE_SITE="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/riscv64"
 ALPINE_URL="${ALPINE_SITE}/${ALPINE_TAR}"
 ALPINE_SHA256="9714553757e7bf645eff5dcc52bdd206f358a7bed77874842567852e8326a51d"
+DOAS_APK_NAME="doas-6.8.2-r8.apk"
+DOAS_APK_SHA256="042cc58501d40c73046a866423726a36"
+DOAS_APK_SHA256="${DOAS_APK_SHA256}25eb3a0e939d7a9684edfa5be8d5e432"
 
 if [ -z "$CONFIG_FILE" ] || [ -z "$OUT_FILE" ] || [ -z "$BUILDROOT_DIR" ]; then
     echo "Usage: $0 <config> <out_file> <buildroot_dir> [arch] [rootvm_s]" \
@@ -46,25 +49,27 @@ mkdir -p "$(dirname "$OUT_FILE")"
 mkdir -p "$(dirname "$BUILDROOT_DIR")"
 
 HASH_FILE="${OUT_FILE}.sha256"
+CFG_DIR="$(dirname "$CONFIG_FILE")"
 CURRENT_HASH=$(
     (
-        find tools/overlay-common -type f \
-            -exec sha256sum {} + 2>/dev/null
+        find tools/overlay-common -type f -print0 | \
+            LC_ALL=C sort -z | xargs -0 -r sha256sum
         if [ -n "$EXTRA_OVERLAY_DIR" ] && [ -d "$EXTRA_OVERLAY_DIR" ]; then
-            find "$EXTRA_OVERLAY_DIR" -type f \
-                -exec sha256sum {} + 2>/dev/null
+            find "$EXTRA_OVERLAY_DIR" -type f -print0 | \
+                LC_ALL=C sort -z | xargs -0 -r sha256sum
         fi
         find tools/diosix-ctl/src tools/libdiosix hypervisor/interface \
-            -type f \( -name '*.zig' -o -name '*.h' \) \
-            | sort | xargs cat | sha256sum
-        if [ "$IS_ROOT_VM" -eq 1 ]; then
-            find tools/guest-shim -name '*.zig' | sort | xargs cat | sha256sum
-            sha256sum tools/guest-shim/linker.ld 2>/dev/null
-        fi
-        sha256sum "$CONFIG_FILE" "$0" "${SCRIPT_DIR}/lib/buildroot_common.sh" \
+            tools/guest-shim -type f \
+            \( -name '*.zig' -o -name '*.h' -o -name 'linker.ld' \) \
+            -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        find tools/driver "$CFG_DIR" -maxdepth 1 -type f \
+            \( -name '*.c' -o -name '*.h' -o -name '*.fragment' \) \
+            -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        sha256sum VERSION LICENSE.md "$CONFIG_FILE" "$0" \
+            "${SCRIPT_DIR}/lib/buildroot_common.sh" \
             "${SCRIPT_DIR}/assemble_alpine_rootfs.sh" \
-            "$(dirname "$CONFIG_FILE")"/*.fragment tools/driver/* 2>/dev/null
-    ) | awk '{print $1}' | sort | sha256sum | cut -d' ' -f1
+            "${SCRIPT_DIR}/extract_iso_apks.py"
+    ) | LC_ALL=C sort | sha256sum | cut -d' ' -f1
 )
 
 write_rootvm_s() {
@@ -136,18 +141,23 @@ log_ok "Installed diosix-ctl and 'dsx' symlink in overlay."
 APK_SEED_DIR=".zig-cache/apk-seed"
 APK_ARCH_DIR="${APK_SEED_DIR}/apk/v3.24/main/${GUEST_ARCH}"
 if [ "$GUEST_ARCH" = "riscv64" ]; then
-    if ! ls "${APK_ARCH_DIR}"/doas-*.apk >/dev/null 2>&1; then
+    DOAS_APK="${APK_ARCH_DIR}/${DOAS_APK_NAME}"
+    if ! printf "%s  %s\n" "$DOAS_APK_SHA256" "$DOAS_APK" | \
+         sha256sum -c - >/dev/null 2>&1; then
+        rm -f "${APK_ARCH_DIR}"/doas-*.apk
         stage_alpine_apk_seed "$APK_SEED_DIR"
     fi
-    DOAS_APK=$(ls "${APK_ARCH_DIR}"/doas-*.apk 2>/dev/null | head -n 1)
-    if [ -n "$DOAS_APK" ] && [ -f "$DOAS_APK" ]; then
-        mkdir -p "$DYNAMIC_OVERLAY/etc" "$DYNAMIC_OVERLAY/usr/bin"
-        tar -xzf "$DOAS_APK" -C "$DYNAMIC_OVERLAY" \
-            etc/doas.conf etc/doas.d usr/bin/doas 2>/dev/null || true
-        chmod 0755 "$DYNAMIC_OVERLAY/usr/bin/doas" 2>/dev/null || true
-        chmod 0750 "$DYNAMIC_OVERLAY/etc/doas.d" 2>/dev/null || true
-        chmod 0640 "$DYNAMIC_OVERLAY/etc/doas.conf" 2>/dev/null || true
+    if ! printf "%s  %s\n" "$DOAS_APK_SHA256" "$DOAS_APK" | \
+         sha256sum -c - >/dev/null 2>&1; then
+        log_err "SHA-256 verification failed for ${DOAS_APK_NAME}."
+        exit 1
     fi
+    mkdir -p "$DYNAMIC_OVERLAY/etc" "$DYNAMIC_OVERLAY/usr/bin"
+    tar -xzf "$DOAS_APK" -C "$DYNAMIC_OVERLAY" \
+        etc/doas.conf etc/doas.d usr/bin/doas 2>/dev/null || true
+    chmod 0755 "$DYNAMIC_OVERLAY/usr/bin/doas" 2>/dev/null || true
+    chmod 0750 "$DYNAMIC_OVERLAY/etc/doas.d" 2>/dev/null || true
+    chmod 0640 "$DYNAMIC_OVERLAY/etc/doas.conf" 2>/dev/null || true
 fi
 
 if [ -d "tools/libdiosix" ]; then
@@ -193,7 +203,8 @@ if [ -d "tools/guest-shim" ]; then
             "$DYNAMIC_OVERLAY/usr/share/diosix/guest-shim.bin"
         log_ok "Installed ${SHIM_ELF} in overlay (/usr/share/diosix/shim/)."
     else
-        log_warn "Failed to cross-compile ${SHIM_ELF}."
+        log_err "Failed to cross-compile ${SHIM_ELF}."
+        exit 1
     fi
 fi
 
@@ -228,9 +239,17 @@ if [ ! -d "$BUILDROOT_DIR/.git" ]; then
         git clone --local "$(realpath "$PRIMARY_BR")" "$TEMP_CLONE" \
             >/dev/null 2>&1
     else
-        log_info "Cloning Buildroot (${BUILDROOT_BRANCH}) -> ${BUILDROOT_DIR}"
-        git clone --depth 1 -b "$BUILDROOT_BRANCH" \
-            "$BUILDROOT_URL" "$TEMP_CLONE"
+        log_info "Fetching Buildroot (${BUILDROOT_COMMIT:0:12}) ->" \
+            "${BUILDROOT_DIR}"
+        git init -q "$TEMP_CLONE"
+        git -C "$TEMP_CLONE" remote add origin "$BUILDROOT_URL"
+        git -C "$TEMP_CLONE" fetch --depth 1 origin "$BUILDROOT_COMMIT"
+        git -C "$TEMP_CLONE" checkout -q --detach FETCH_HEAD
+    fi
+    if [ "$(git -C "$TEMP_CLONE" rev-parse HEAD)" != "$BUILDROOT_COMMIT" ]; then
+        log_err "Buildroot commit verification failed."
+        rm -rf "$TEMP_CLONE"
+        exit 1
     fi
     mv "$BUILDROOT_DIR/dl" "$TEMP_CLONE/dl" 2>/dev/null || true
     mv "$BUILDROOT_DIR/overlay-dynamic" \
@@ -239,6 +258,12 @@ if [ ! -d "$BUILDROOT_DIR/.git" ]; then
     mv "$TEMP_CLONE" "$BUILDROOT_DIR"
     log_ok "Buildroot workspace ready."
 else
+    if [ "$(git -C "$BUILDROOT_DIR" rev-parse HEAD)" != \
+         "$BUILDROOT_COMMIT" ]; then
+        log_err "Buildroot commit mismatch in $BUILDROOT_DIR" \
+            "(expected ${BUILDROOT_COMMIT})."
+        exit 1
+    fi
     log_ok "Buildroot workspace found."
 fi
 
@@ -343,22 +368,66 @@ if [ -f "$BUILDROOT_DIR/.config.old" ]; then
         log_info "Weston options changed. Reconfiguring weston..."
         make -C "$BUILDROOT_DIR" weston-dirclean >/dev/null 2>&1 || true
     fi
+    OLD_SSL=$(grep -E '^(# )?BR2_PACKAGE_LIBOPENSSL' \
+        "$BUILDROOT_DIR/.config.old" || true)
+    NEW_SSL=$(grep -E '^(# )?BR2_PACKAGE_LIBOPENSSL' \
+        "$BUILDROOT_DIR/.config" || true)
+    if [ "$OLD_SSL" != "$NEW_SSL" ] && [ -n "$OLD_SSL" ]; then
+        log_info "OpenSSL options changed. Reconfiguring libopenssl..."
+        make -C "$BUILDROOT_DIR" libopenssl-dirclean >/dev/null 2>&1 || true
+    fi
+    OLD_DROPBEAR=$(grep -E '^(# )?BR2_PACKAGE_DROPBEAR' \
+        "$BUILDROOT_DIR/.config.old" || true)
+    NEW_DROPBEAR=$(grep -E '^(# )?BR2_PACKAGE_DROPBEAR' \
+        "$BUILDROOT_DIR/.config" || true)
+    if [ "$OLD_DROPBEAR" != "$NEW_DROPBEAR" ] && [ -n "$OLD_DROPBEAR" ]; then
+        log_info "Dropbear options changed. Reconfiguring dropbear..."
+        make -C "$BUILDROOT_DIR" dropbear-dirclean >/dev/null 2>&1 || true
+    fi
     rm -f "$BUILDROOT_DIR/.config.old"
+fi
+DROPBEAR_LOCALOPTS="$(dirname "$CONFIG_FILE")/dropbear-localoptions.h"
+DROPBEAR_STAMP="$BUILDROOT_DIR/.diosix_dropbear.sha256"
+if [ -f "$DROPBEAR_LOCALOPTS" ]; then
+    DB_SHA="$(sha256sum "$DROPBEAR_LOCALOPTS" | awk '{print $1}')"
+    if [ "$(cat "$DROPBEAR_STAMP" 2>/dev/null || true)" != "$DB_SHA" ]; then
+        if ls -d "$BUILDROOT_DIR"/output/build/dropbear-* >/dev/null 2>&1; then
+            log_info "Dropbear localoptions changed. Reconfiguring dropbear..."
+            make -C "$BUILDROOT_DIR" dropbear-dirclean >/dev/null 2>&1 || true
+        fi
+        echo "$DB_SHA" > "$DROPBEAR_STAMP"
+    fi
+fi
+KFRAG_STAMP="$BUILDROOT_DIR/.diosix_kfrag.sha256"
+KFRAG_SHA="$(
+    {
+        sha256sum "$ABS_CONFIG"
+        find "$(dirname "$CONFIG_FILE")" -maxdepth 1 -type f \
+            -name '*.fragment' -print0 | LC_ALL=C sort -z | \
+            xargs -0 -r sha256sum
+    } | sha256sum | cut -d' ' -f1
+)"
+if [ "$(cat "$KFRAG_STAMP" 2>/dev/null || true)" != "$KFRAG_SHA" ]; then
+    if ls -d "$BUILDROOT_DIR"/output/build/linux-[0-9]* >/dev/null 2>&1; then
+        log_info "Kernel fragments changed. Reconfiguring Linux kernel..."
+        make -C "$BUILDROOT_DIR" linux-clean-for-reconfigure >/dev/null
+    fi
+    echo "$KFRAG_SHA" > "$KFRAG_STAMP"
 fi
 log_ok "Configured guest environment (getty: ${GETTY_PORT}, jobs: $(nproc))."
 
 # 5. Fetch and patch Kernel.
 log_step "[4/5] Preparing Linux kernel with /dev/diosix character driver..."
-WGET_EXTRA_ARGS=""
+WGET_EXTRA_ARG=""
 if wget --version 2>&1 | head -1 | grep -q "Wget2"; then
-    WGET_EXTRA_ARGS='BR2_WGET="wget -nd -t 3"'
+    WGET_EXTRA_ARG="BR2_WGET=wget -nd -t 3"
 fi
-inject_diosix_driver "$BUILDROOT_DIR" "$WGET_EXTRA_ARGS"
+inject_diosix_driver "$BUILDROOT_DIR" "$WGET_EXTRA_ARG"
 
 # 6. Build Image with Real-Time Progress Monitor.
 log_step "[5/5] Compiling Linux kernel and ${IMAGE_LABEL} ($(nproc) jobs)..."
 START_TIME=$(date +%s)
-run_buildroot_monitored "$BUILDROOT_DIR" "$WGET_EXTRA_ARGS" "$START_TIME"
+run_buildroot_monitored "$BUILDROOT_DIR" "$WGET_EXTRA_ARG" "$START_TIME"
 
 mkdir -p "$(dirname "$OUT_FILE")"
 IMAGE_PATH="$BUILDROOT_DIR/output/images/vmlinux"

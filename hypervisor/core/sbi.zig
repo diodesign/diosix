@@ -18,11 +18,6 @@ const charter = @import("sbi/charter.zig");
 const diosix_sbi = @import("sbi/diosix.zig");
 const standard = @import("sbi/standard.zig");
 
-pub const MAX_STEWARD_QUORUM_TOTAL = charter.MAX_STEWARD_QUORUM_TOTAL;
-pub const CharterState = charter.CharterState;
-pub const resetCharterForTest = charter.resetCharterForTest;
-pub const isCharterSealed = charter.isCharterSealed;
-
 pub const RV32_WORD_MASK: u64 = 0xffff_ffff;
 pub const RV32_HIGH_SHIFT: u6 = 32;
 pub const ECALL_INSTRUCTION_SIZE_BYTES: usize = 4;
@@ -167,7 +162,7 @@ pub fn handle(
     }
 
     if (vc.exec_path == .native) {
-        const self_terminated = vc.getGuest().state != .valid;
+        const self_terminated = vc.getGuest().loadState() != .valid;
         const did_yield = self_terminated or
             (extension == E.DIOSIX and function == interface.DIOSIX.YIELD) or
             (extension == E.HSM and
@@ -304,12 +299,20 @@ pub fn deliverToQueue(
 
 pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
     const builtin = @import("builtin");
-    if (g.isActiveRoot() and exit_code != 0) {
+    const is_root = g.isActiveRoot();
+    const sealed = charter.isCharterSealed();
+    const shutdown_ok = (exit_code == 0) and
+        (!sealed or
+            charter.checkAndConsumeQuorumOp(guest.CID_SELF, .host_shutdown) or
+            charter.checkAndConsumeQuorumOp(0, .host_shutdown));
+
+    if (is_root and !shutdown_ok) {
         if (g.findStandbyRoot()) |standby| {
             if (guest.Guest.promoteStandbyRoot(g, standby)) |_| {
                 _ = charter.incrementFailoverEpoch();
+                @import("passthrough.zig").releaseAllForGuest(g);
                 debug.printf(
-                    "Root VM crashed (exit code {}). Promoted Standby Root.\n",
+                    "Root VM down (code {}). Promoted Standby Root.\n",
                     .{exit_code},
                 );
                 g.terminateWithCode(exit_code);
@@ -318,12 +321,19 @@ pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
             } else |_| {}
         }
     }
-    if (g.state != .restarting) {
-        const was_root = g.isActiveRoot();
-        if (was_root) {
-            if (exit_code == 0) {
+    if (g.loadState() != .restarting) {
+        if (g.isActiveRoot()) {
+            if (exit_code == 0 and shutdown_ok) {
                 debug.printf("Root VM exited 0. Powering off host.\n", .{});
                 riscv.shutdown();
+            } else if (exit_code == 0) {
+                debug.printf(
+                    "Sealed Root exit 0 denied without shutdown quorum.\n",
+                    .{},
+                );
+                g.terminateWithCode(1);
+                if (!builtin.is_test) scheduler.schedule();
+                return;
             } else {
                 debug.printf(
                     "Root VM exited {}. Rebooting host.\n",

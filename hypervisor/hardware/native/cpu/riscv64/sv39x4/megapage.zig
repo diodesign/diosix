@@ -333,14 +333,30 @@ test "Sv39x4 resolveFaultPages 2 MiB anonymous demand paging and fallback" {
         var pt = try sv.PageTable.init(0x8000_0000, 0, 0x40_0000);
         defer pt.deinit();
 
-        const mapped_2m = try pt.resolveFaultPages(0x8005_4000, false, true);
+        const rw_p = sv.PTEFlags.read | sv.PTEFlags.write;
+        const mapped_2m = try pt.resolveFaultPages(
+            0x8005_4000,
+            false,
+            rw_p,
+            true,
+        );
         try testing.expectEqual(MEGAPAGE_PAGES, mapped_2m);
         const leaf_2m = try pt.walkLeaf(0x8005_4000);
         try testing.expectEqual(MEGAPAGE_OFFSET_MASK, leaf_2m.page_mask);
 
-        const mapped_a = try pt.resolveFaultPages(0x8020_4000, false, false);
+        const mapped_a = try pt.resolveFaultPages(
+            0x8020_4000,
+            false,
+            rw_p,
+            false,
+        );
         try testing.expectEqual(@as(usize, 1), mapped_a);
-        const mapped_b = try pt.resolveFaultPages(0x8020_8000, false, true);
+        const mapped_b = try pt.resolveFaultPages(
+            0x8020_8000,
+            false,
+            rw_p,
+            true,
+        );
         try testing.expectEqual(@as(usize, 1), mapped_b);
         const leaf_4k = try pt.walkLeaf(0x8020_8000);
         try testing.expectEqual(physmem.PageSize - 1, leaf_4k.page_mask);

@@ -65,8 +65,8 @@ mkdir -p "$STAGE_DIR"
 cp "$HV_BIN" "${STAGE_DIR}/vmdiosix"
 cp "$LIVE_IMG" "${STAGE_DIR}/diosix-live-${ARCH}.img"
 
-cat <<'EOF' > "${STAGE_DIR}/run-diosix.sh"
-#!/usr/bin/env bash
+printf '#!/usr/bin/env bash\nARCH="%s"\n' "$ARCH" > "${STAGE_DIR}/run-diosix.sh"
+cat <<'EOF' >> "${STAGE_DIR}/run-diosix.sh"
 # Launch headless Diosix in QEMU with SSH forwarded on localhost.
 #
 # Usage:
@@ -78,10 +78,11 @@ set -eo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 KERNEL="${DIR}/vmdiosix"
-IMG="${DIR}/diosix-live-riscv64.img"
+IMG="${DIR}/diosix-live-${ARCH}.img"
+QEMU_BIN="qemu-system-${ARCH}"
 
-if ! command -v qemu-system-riscv64 >/dev/null 2>&1; then
-    echo "Error: 'qemu-system-riscv64' is not installed." >&2
+if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
+    echo "Error: '${QEMU_BIN}' is not installed." >&2
     echo "Install it via your package manager:" >&2
     echo "  Ubuntu / Debian : sudo apt install qemu-system-misc" >&2
     echo "  Fedora          : sudo dnf install qemu-system-riscv" >&2
@@ -93,24 +94,33 @@ SMP=4
 MEM="2G"
 SSH_PORT="2222"
 SERIAL_LOG="${DIR}/serial.log"
-SSH_KEY="${DIR}/.diosix-ssh-id_ed25519"
+SSH_KEY="${DIR}/.diosix-ssh-id_ecdsa384"
 NO_RC=0
+LOAD_RC="${DIOSIX_LOAD_RC:-0}"
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 MODE=""
 EXTRA=()
+
+require_arg() {
+    if [ "$2" -lt 2 ]; then
+        echo "Error: $1 requires a value" >&2
+        exit 1
+    fi
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) MODE="cli"; shift ;;
         --no-rc) NO_RC=1; shift ;;
-        --rc-file) RC_FILE_ARG="$2"; shift 2 ;;
-        --ssh-port) SSH_PORT="$2"; shift 2 ;;
-        --serial-log) SERIAL_LOG="$2"; shift 2 ;;
-        --ssh-key) SSH_KEY="$2"; shift 2 ;;
-        --smp) SMP="$2"; shift 2 ;;
-        --mem) MEM="$2"; shift 2 ;;
+        --load-rc) LOAD_RC=1; shift ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
+        --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
+        --ssh-key) require_arg "$1" $#; SSH_KEY="$2"; shift 2 ;;
+        --smp) require_arg "$1" $#; SMP="$2"; shift 2 ;;
+        --mem) require_arg "$1" $#; MEM="$2"; shift 2 ;;
         -h|--help)
-            sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) EXTRA+=("$1"); shift ;;
@@ -126,13 +136,21 @@ find_diosixrc() {
         echo "Warning: Credentials file not found: ${RC_FILE_ARG}" >&2
         return 1
     fi
+    [ -f "${PWD}/.diosixrc" ] && { printf '%s\n' "${PWD}/.diosixrc"; return 0; }
+    [ "$LOAD_RC" != "1" ] && return 1
     local dir="$PWD"
     while true; do
-        [ -f "${dir}/.diosixrc" ] && { printf '%s\n' "${dir}/.diosixrc"; return 0; }
+        if [ -f "${dir}/.diosixrc" ]; then
+            printf '%s\n' "${dir}/.diosixrc"
+            return 0
+        fi
         [ "$dir" = "/" ] && break
         dir="$(dirname "$dir")"
     done
-    [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ] && { printf '%s\n' "${HOME}/.diosixrc"; return 0; }
+    if [ -n "${HOME:-}" ] && [ -f "${HOME}/.diosixrc" ]; then
+        printf '%s\n' "${HOME}/.diosixrc"
+        return 0
+    fi
     local xdg="${XDG_CONFIG_HOME:-${HOME:-}/.config}/diosix/diosixrc"
     [ -n "${HOME:-}" ] && [ -f "$xdg" ] && { printf '%s\n' "$xdg"; return 0; }
     return 1
@@ -152,12 +170,12 @@ qemu_has_exited() {
 mkdir -p "$(dirname "$SSH_KEY")" "$(dirname "$SERIAL_LOG")"
 if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
     rm -f "$SSH_KEY" "${SSH_KEY}.pub"
-    ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY"
+    ssh-keygen -q -t ecdsa -b 384 -N "" -f "$SSH_KEY"
 fi
 chmod 600 "$SSH_KEY"
 PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
 
-APPEND="diosix.mode=live diosix.ssh_ed25519=${PUB_B64}"
+APPEND="diosix.mode=live diosix.ssh_ecdsa384=${PUB_B64}"
 : > "$SERIAL_LOG"
 QEMU_PID=""
 cleanup() {
@@ -170,9 +188,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
+touch "$KNOWN_HOSTS"
+chmod 600 "$KNOWN_HOSTS"
+ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
+    >/dev/null 2>&1 || true
+
 echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
-qemu-system-riscv64 \
+"$QEMU_BIN" \
     -M virt -cpu rv64,h=true,smstateen=true,sstc=true,v=true \
     -smp "$SMP" -m "$MEM" -nographic -serial "file:${SERIAL_LOG}" \
     -bios none -kernel "$KERNEL" \
@@ -180,15 +204,18 @@ qemu-system-riscv64 \
     -drive "file=${IMG},format=raw,id=hd0,if=none" \
     -device virtio-blk-device,drive=hd0 \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" </dev/null >/dev/null 2>&1 &
+    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" \
+    </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
 
-SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2)
+SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
 DEADLINE=$(($(date +%s) + 120))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     qemu_has_exited && exit 1
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true >/dev/null 2>&1; then
+    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
+       >/dev/null 2>&1; then
         break
     fi
     sleep 1
@@ -203,8 +230,10 @@ fi
 
 set +e
 if [ "$MODE" = "cli" ]; then
-    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 \
-        "dsx run /var/lib/diosix/images/default.elf --name cli-guest --vcpus 2 --ram 256M >/dev/null 2>&1 || true; exec dsx console cli-guest"
+    CLI_CMD="dsx run /var/lib/diosix/images/default.elf --name cli-guest"
+    CLI_CMD="${CLI_CMD} --vcpus 2 --ram 256M >/dev/null 2>&1 || true;"
+    CLI_CMD="${CLI_CMD} exec dsx console cli-guest"
+    ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1 "$CLI_CMD"
 else
     ssh -tt "${SSH_OPTS[@]}" root@127.0.0.1
 fi
@@ -245,7 +274,7 @@ Contents:
 
 1. Prerequisites
 ----------------
-Install QEMU's 64-bit RISC-V system emulator (QEMU 8.2+ recommended):
+Install QEMU's 64-bit RISC-V system emulator (QEMU 10.0+ recommended):
   Ubuntu / Debian : sudo apt install qemu-system-misc
   Fedora          : sudo dnf install qemu-system-riscv
   macOS (Homebrew): brew install qemu
@@ -255,8 +284,9 @@ Install QEMU's 64-bit RISC-V system emulator (QEMU 8.2+ recommended):
   * Boot the live hypervisor & Root VM with SSH forwarded on port 2222:
       ./run-diosix.sh
 
-  * Connect via SSH once booted (or manage on the serial console):
-      ssh -p 2222 root@127.0.0.1
+  * Connect via SSH once booted (post-quantum ML-KEM KEX):
+      ssh -i .diosix-ssh-id_ecdsa384 -o KexAlgorithms=mlkem768x25519-sha256 \
+          -p 2222 root@127.0.0.1
 
   * Boot directly into an interactive Linux CLI child VM on console:
       ./run-diosix.sh --cli

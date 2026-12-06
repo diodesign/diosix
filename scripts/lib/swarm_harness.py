@@ -11,7 +11,7 @@ import pexpect
 
 DEFAULT_VDIOSIX = "zig-out/guest-riscv64/bin/vmdiosix"
 DEFAULT_STORAGE = "zig-out/storage.img"
-DEFAULT_SSH_KEY = ".zig-cache/ssh/id_ed25519"
+DEFAULT_SSH_KEY = ".zig-cache/ssh/id_ecdsa384"
 
 
 def pick_free_port():
@@ -31,7 +31,18 @@ def ensure_host_ssh_key(key_path=DEFAULT_SSH_KEY):
             if os.path.exists(p):
                 os.unlink(p)
         subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path],
+            [
+                "ssh-keygen",
+                "-q",
+                "-t",
+                "ecdsa",
+                "-b",
+                "384",
+                "-N",
+                "",
+                "-f",
+                key_path,
+            ],
             check=True,
         )
     os.chmod(key_path, 0o600)
@@ -90,14 +101,16 @@ def _inject_qemu_ssh_args(argv, serial_log, pub_b64):
             continue
         if tok == "-append" and i + 1 < len(argv):
             val = argv[i + 1]
-            if "diosix.ssh_ed25519=" not in val:
-                val = f"{val} diosix.ssh_ed25519={pub_b64}"
+            if "diosix.ssh_ecdsa384=" not in val:
+                val = f"{val} diosix.ssh_ecdsa384={pub_b64}"
             final.extend(["-append", val])
             saw_append = True
             i += 2
             continue
         if not saw_append and tok == "-bios":
-            final.extend(["-append", f"diosix.mode=dev diosix.ssh_ed25519={pub_b64}"])
+            final.extend(
+                ["-append", f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64}"]
+            )
             saw_append = True
         final.append(tok)
         i += 1
@@ -137,6 +150,8 @@ def spawn_qemu_ssh(argv, serial_log, ssh_port, timeout=120, key_path=DEFAULT_SSH
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
+        "KexAlgorithms=mlkem768x25519-sha256",
+        "-o",
         "LogLevel=ERROR",
         "-o",
         "ConnectTimeout=2",
@@ -170,6 +185,8 @@ def spawn_qemu_ssh(argv, serial_log, ssh_port, timeout=120, key_path=DEFAULT_SSH
                     "StrictHostKeyChecking=no",
                     "-o",
                     "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "KexAlgorithms=mlkem768x25519-sha256",
                     "-o",
                     "LogLevel=ERROR",
                     "root@127.0.0.1",
@@ -213,6 +230,8 @@ def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
         "-o",
         "UserKnownHostsFile=/dev/null",
         "-o",
+        "KexAlgorithms=mlkem768x25519-sha256",
+        "-o",
         "LogLevel=ERROR",
         "-o",
         "ConnectTimeout=2",
@@ -242,6 +261,8 @@ def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
                     "StrictHostKeyChecking=no",
                     "-o",
                     "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "KexAlgorithms=mlkem768x25519-sha256",
                     "-o",
                     "LogLevel=ERROR",
                     f"root@{ip}",

@@ -11,24 +11,16 @@ const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const amend = @import("amend.zig");
 const crypto = @import("crypto.zig");
+const ops_cmd = @import("ops/cmd.zig");
 
-const VoteOption = enum {
-    @"--file",
-    @"-f",
-    @"--approve",
-    @"-a",
-    @"--reject",
-    @"--auto",
-    @"--port",
-    @"-p",
-    @"--json",
-    @"-j",
-};
+pub const cmdCharterDisseminate = ops_cmd.cmdCharterDisseminate;
+pub const cmdCharterVote = ops_cmd.cmdCharterVote;
 
 pub const VoteMode = enum { auto, approve, reject };
 
 pub const VoteOutcome = struct {
-    parsed: charter.ParsedCharter,
+    version: u32,
+    sha384_hex: [charter.SHA384_HEX_LEN]u8,
     decision: api.MissionVoteDecision,
     check: amend.AmendmentCheckResult,
     vote_args: api.MissionVoteArgs,
@@ -44,13 +36,22 @@ pub fn savePendingCharterFile(content: []const u8) void {
     common.writeFile(sysconfig.CHARTER_PENDING_PATH, content) catch {};
 }
 
-pub fn loadActiveCharterFile() ?charter.ParsedCharter {
+pub fn loadActiveCharterFileInto(out: *charter.ParsedCharter) bool {
     const raw = common.readBinaryFile(
         sysconfig.ACTIVE_CHARTER_STATE_PATH,
         common.MAX_MANIFEST_SIZE,
-    ) catch return null;
+    ) catch return false;
     defer common.unmapBinaryFile(raw);
-    return charter.parseCharterToml(raw) catch null;
+    charter.parseCharterTomlInto(raw, out) catch return false;
+    return true;
+}
+
+pub fn loadActiveCharterFile() ?charter.ParsedCharter {
+    const alloc = std.heap.page_allocator;
+    const out = alloc.create(charter.ParsedCharter) catch return null;
+    defer alloc.destroy(out);
+    if (!loadActiveCharterFileInto(out)) return null;
+    return out.*;
 }
 
 pub fn postProposalToBoard(
@@ -67,8 +68,8 @@ pub fn postProposalToBoard(
 
     const inner = try allocator.print(
         "{{\"kind\":\"charter_proposal\",\"id\":\"{s}\"," ++
-            "\"version\":{d},\"sha256\":\"{s}\",\"toml\":\"{s}\"}}",
-        .{ id_esc, parsed.version, &parsed.sha256_hex, toml_esc },
+            "\"version\":{d},\"sha384\":\"{s}\",\"toml\":\"{s}\"}}",
+        .{ id_esc, parsed.version, &parsed.sha384_hex, toml_esc },
     );
     defer allocator.free(inner);
     const body_esc = try common.escapeJsonAlloc(allocator, inner);
@@ -98,17 +99,25 @@ pub fn evaluateProposalAgainstState(
     client: *api.DiosixClient,
     proposed: *const charter.ParsedCharter,
 ) amend.AmendmentCheckResult {
+    const alloc = std.heap.page_allocator;
     var has_mmode = false;
     var mmode_info = std.mem.zeroes(api.MissionArgs);
     if (client.getMission(null)) |mi| {
         mmode_info = mi;
         has_mmode = mi.is_sealed != 0;
-    } else |_| {}
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            return .{
+                .allowed = false,
+                .reason = "Failed to query M-mode Mission state",
+            };
+        }
+    }
 
     if (has_mmode and mmode_info.has_pubkey != 0) {
         if (!crypto.verifyCharterSignature(
             proposed,
-            mmode_info.principal_pubkey,
+            &mmode_info.principal_pubkey,
         )) {
             return .{
                 .allowed = false,
@@ -153,13 +162,18 @@ pub fn evaluateProposalAgainstState(
         if (!crypto.verifyCharterSignature(proposed, null)) {
             return .{
                 .allowed = false,
-                .reason = "Invalid Ed25519 signature over Charter",
+                .reason = "Invalid ML-DSA-87 signature over Charter",
             };
         }
     }
 
-    if (loadActiveCharterFile()) |active| {
-        return amend.verifyCharterAmendment(&active, proposed);
+    const active = alloc.create(charter.ParsedCharter) catch return .{
+        .allowed = false,
+        .reason = "Out of memory loading active charter",
+    };
+    defer alloc.destroy(active);
+    if (loadActiveCharterFileInto(active)) {
+        return amend.verifyCharterAmendment(active, proposed);
     }
     if (proposed.wipe_volumes or
         (proposed.forbid_unratified_encryption and proposed.encrypt_volumes))
@@ -184,11 +198,11 @@ pub fn postVoteReceiptToParent(
         return;
     defer allocator.free(r_esc);
     const inner = allocator.print(
-        "{{\"kind\":\"charter_vote\",\"version\":{d},\"sha256\":\"{s}\"," ++
+        "{{\"kind\":\"charter_vote\",\"version\":{d},\"sha384\":\"{s}\"," ++
             "\"decision\":\"{s}\",\"stake_pages\":{d},\"reason\":\"{s}\"}}",
         .{
-            out.parsed.version,
-            &out.parsed.sha256_hex,
+            out.version,
+            &out.sha384_hex,
             dec_s,
             out.vote_args.caller_stake_pages,
             r_esc,
@@ -224,8 +238,10 @@ pub fn castMissionVote(
     mode: VoteMode,
     board_port: u16,
 ) !VoteOutcome {
-    const parsed = try charter.parseCharterToml(proposed_content);
-    const check = evaluateProposalAgainstState(client, &parsed);
+    const parsed = try allocator.create(charter.ParsedCharter);
+    defer allocator.destroy(parsed);
+    try charter.parseCharterTomlInto(proposed_content, parsed);
+    const check = evaluateProposalAgainstState(client, parsed);
     if (!check.allowed and mode == .approve) {
         return error.ConstitutionalViolation;
     }
@@ -234,9 +250,11 @@ pub fn castMissionVote(
         .reject => .reject,
         .auto => if (check.allowed) .approve else .reject,
     };
-    const v_res = try client.voteMission(parsed.sha256_bytes, decision);
+    const prop_hash = try parsed.proposalHash();
+    const v_res = try client.voteMission(prop_hash, decision);
     const outcome = VoteOutcome{
-        .parsed = parsed,
+        .version = parsed.version,
+        .sha384_hex = parsed.sha384_hex,
         .decision = decision,
         .check = check,
         .vote_args = v_res,
@@ -245,211 +263,58 @@ pub fn castMissionVote(
     return outcome;
 }
 
-pub fn cmdCharterDisseminate(
-    args: []const [*:0]const u8,
-    arg_start: usize,
-    default_file: []const u8,
-    json_mode: bool,
-) void {
-    const alloc = std.heap.page_allocator;
-    var file_path = default_file;
-    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
-    var json_f = json_mode;
-    var i: usize = arg_start;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(VoteOption, s) orelse continue;
-        switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
-                i += 1;
-                file_path = std.mem.span(args[i]);
-            },
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
-            },
-            .@"--json", .@"-j" => json_f = true,
-            else => {},
-        }
-    }
-    const content = common.readBinaryFile(
-        file_path,
-        common.MAX_MANIFEST_SIZE,
-    ) catch |e| {
-        common.printApiError("Read Charter TOML", e);
-        return;
-    };
-    defer common.unmapBinaryFile(content);
-    const parsed = charter.parseCharterToml(content) catch {
-        common.printStr("Error: Invalid Charter TOML.\n");
-        return;
-    };
-    savePendingCharterFile(content);
-    const lo = @import("../ssh.zig").parseIpv4("127.0.0.1") orelse 0;
-    postProposalToBoard(alloc, lo, port, content, &parsed) catch |e| {
-        common.printApiError("Post Charter proposal to local board", e);
-        return;
-    };
-    if (json_f) {
-        common.printFmt(
-            "{{\"status\":\"disseminated\",\"version\":{d}," ++
-                "\"sha256\":\"{s}\"}}\n",
-            .{ parsed.version, &parsed.sha256_hex },
-        );
-    } else {
-        common.printFmt(
-            "✓ Disseminated Charter v{d} (SHA-256: {s}) on local board.\n",
-            .{ parsed.version, &parsed.sha256_hex },
-        );
-    }
-}
-
-pub fn cmdCharterVote(
-    client: *api.DiosixClient,
-    args: []const [*:0]const u8,
-    arg_start: usize,
-    default_file: []const u8,
-    json_mode: bool,
-) void {
-    const alloc = std.heap.page_allocator;
-    var file_path: []const u8 = sysconfig.CHARTER_PENDING_PATH;
-    var has_file = false;
-    var mode: VoteMode = .auto;
-    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
-    var json_f = json_mode;
-    var i: usize = arg_start;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(VoteOption, s) orelse continue;
-        switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
-                i += 1;
-                file_path = std.mem.span(args[i]);
-                has_file = true;
-            },
-            .@"--approve", .@"-a" => mode = .approve,
-            .@"--reject" => mode = .reject,
-            .@"--auto" => mode = .auto,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
-            },
-            .@"--json", .@"-j" => json_f = true,
-        }
-    }
-    const read_path = if (has_file)
-        file_path
-    else
-        sysconfig.CHARTER_PENDING_PATH;
-    const raw = common.readBinaryFile(
-        read_path,
-        common.MAX_MANIFEST_SIZE,
-    ) catch (if (!has_file)
-        common.readBinaryFile(default_file, common.MAX_MANIFEST_SIZE)
-    else
-        error.FileNotFound) catch |e| {
-        common.printApiError("Read Charter proposal", e);
-        return;
-    };
-    defer common.unmapBinaryFile(raw);
-
-    const parsed = charter.parseCharterToml(raw) catch {
-        common.printStr("Error: Invalid Charter proposal TOML.\n");
-        return;
-    };
-    if (client.getMission(null)) |mi| {
-        if (mi.is_sealed != 0 and
-            std.mem.eql(u8, &parsed.sha256_bytes, &mi.charter_hash) and
-            (mi.has_pubkey == 0 or
-                crypto.verifyCharterSignature(&parsed, mi.principal_pubkey)))
-        {
-            saveActiveCharterFile(raw);
-            if (json_f) {
-                common.printFmt(
-                    "{{\"decision\":\"already_sealed\",\"version\":{d}}}\n",
-                    .{parsed.version},
-                );
-            } else {
-                common.printFmt(
-                    "✓ Adopted sealed Charter v{d}.\n",
-                    .{parsed.version},
-                );
-            }
-            return;
-        }
-    } else |_| {}
-
-    const out = castMissionVote(alloc, client, raw, mode, port) catch |e| {
-        common.printApiError("Cast M-mode quota-stake vote", e);
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
-    };
-    const dec_s = if (out.decision == .approve) "approve" else "reject";
-    if (json_f) {
-        common.printFmt(
-            "{{\"decision\":\"{s}\",\"allowed\":{},\"version\":{d}," ++
-                "\"caller_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
-                "\"eligible_stake_pages\":{d},\"reason\":\"{s}\"}}\n",
-            .{
-                dec_s,
-                out.check.allowed,
-                out.parsed.version,
-                out.vote_args.caller_stake_pages,
-                out.vote_args.approved_stake_pages,
-                out.vote_args.eligible_stake_pages,
-                out.check.reason,
-            },
-        );
-    } else {
-        common.printFmt(
-            "✓ Voted {s} for Charter v{d} (stake: {d} pages, " ++
-                "tally: {d}/{d} approved; {s}).\n",
-            .{
-                dec_s,
-                out.parsed.version,
-                out.vote_args.caller_stake_pages,
-                out.vote_args.approved_stake_pages,
-                out.vote_args.eligible_stake_pages,
-                out.check.reason,
-            },
-        );
-    }
-}
-
 /// Exits the process with status 1 on CLI errors outside unit tests.
 pub fn failExit() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
+    common.failExit();
 }
 
 /// Seeds custom Steward quorum and standby counts into M-mode before sealing
-/// the first Ed25519-signed Mission Charter so `[quorum]` takes effect.
+/// the first ML-DSA-87-signed Mission Charter so `[quorum]` takes effect.
 pub fn sealSignedMissionWithQuorum(
     client: *api.DiosixClient,
     parsed: *const charter.ParsedCharter,
-) !api.MissionArgs {
-    const m_args = try parsed.toMissionArgs(true);
+    out_mission: *api.MissionArgs,
+) !void {
+    const alloc = std.heap.page_allocator;
+    const m_args = try alloc.create(api.MissionArgs);
+    defer alloc.destroy(m_args);
+    m_args.* = try parsed.toMissionArgs(true);
+
+    var pub_override: ?[api.MISSION_PUBKEY_LEN]u8 = null;
+    if (client.getMission(null)) |cur_m| {
+        if (cur_m.is_sealed != 0 and cur_m.has_pubkey != 0) {
+            pub_override = cur_m.principal_pubkey;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            return err;
+        }
+    }
+    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pub_override) |*pk| pk else null;
+    if (!crypto.verifyCharterSignature(parsed, pk_ptr)) {
+        return error.InvalidCharterSignature;
+    }
+
     const need_charter = if (client.getCharter()) |hv_c|
         hv_c.is_sealed == 0
-    else |_|
-        true;
-    if (need_charter) {
+    else |err| blk: {
+        if (client.dev_fd != null and err != error.NotSupported) return err;
+        break :blk true;
+    };
+    if (client.dev_fd != null and need_charter) {
         const c_args = parsed.toSbiArgs(true);
-        client.sealCharter(&c_args) catch {};
+        try client.sealCharter(&c_args);
     }
-    return client.sealMission(&m_args);
+    try client.sealMissionInto(m_args, out_mission);
 }
 
-test "charter/ops: VoteMode and VoteOption enum dispatch" {
+test "charter/ops: VoteMode and ops submodule dispatch" {
     std.testing.refAllDecls(@This());
+    _ = ops_cmd;
     try std.testing.expectEqual(
         VoteMode.reject,
         std.meta.stringToEnum(VoteMode, "reject").?,
-    );
-    try std.testing.expectEqual(
-        VoteOption.@"--approve",
-        std.meta.stringToEnum(VoteOption, "--approve").?,
     );
     try std.testing.expect(std.meta.hasFn(@This(), "failExit"));
     try std.testing.expect(

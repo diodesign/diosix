@@ -16,107 +16,128 @@ pub const MAX_WHISPER_PACKETS: usize = 32;
 pub const CONSOLE_TX_CAPACITY: usize = 8192;
 pub const CONSOLE_RX_CAPACITY: usize = 512;
 
-pub const EventQueue = struct {
-    events: [max_events]sbi.Event = std.mem.zeroes([max_events]sbi.Event),
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
-    lock: atomic.SpinLock = atomic.SpinLock.init(),
-
-    pub fn push(self: *EventQueue, ev: sbi.Event) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        if (self.count >= max_events) {
-            self.tail = (self.tail + 1) % max_events;
-            self.count -= 1;
-        }
-        self.events[self.head] = ev;
-        self.head = (self.head + 1) % max_events;
-        self.count += 1;
+pub fn EventQueueCap(comptime cap: usize) type {
+    comptime {
+        std.debug.assert(cap > 0);
     }
+    return struct {
+        const Self = @This();
+        events: [cap]sbi.Event = std.mem.zeroes([cap]sbi.Event),
+        head: usize = 0,
+        tail: usize = 0,
+        count: usize = 0,
+        lock: atomic.SpinLock = atomic.SpinLock.init(),
 
-    fn peekFilteredLocked(
-        self: *const EventQueue,
-        filter_cid: usize,
-    ) ?sbi.Event {
-        if (self.count == 0) return null;
-        if (filter_cid == 0) return self.events[self.tail];
-        for (0..self.count) |i| {
-            const idx = (self.tail + i) % max_events;
-            if (self.events[idx].cid == filter_cid) {
-                return self.events[idx];
-            }
-        }
-        return null;
-    }
-
-    pub fn peek(self: *EventQueue) ?sbi.Event {
-        return self.peekFiltered(0);
-    }
-
-    pub fn peekFiltered(self: *EventQueue, filter_cid: usize) ?sbi.Event {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        return self.peekFilteredLocked(filter_cid);
-    }
-
-    fn popFilteredLocked(self: *EventQueue, filter_cid: usize) ?sbi.Event {
-        if (self.count == 0) return null;
-        if (filter_cid == 0) {
-            const ev = self.events[self.tail];
-            self.tail = (self.tail + 1) % max_events;
-            self.count -= 1;
-            return ev;
-        }
-        for (0..self.count) |i| {
-            const idx = (self.tail + i) % max_events;
-            if (self.events[idx].cid == filter_cid) {
-                const found = self.events[idx];
-                var j = i;
-                while (j + 1 < self.count) : (j += 1) {
-                    const cur_slot = (self.tail + j) % max_events;
-                    const next_slot = (self.tail + j + 1) % max_events;
-                    self.events[cur_slot] = self.events[next_slot];
-                }
-                self.head = (self.head + max_events - 1) % max_events;
+        pub fn push(self: *Self, ev: sbi.Event) void {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            if (self.count >= cap) {
+                self.tail = (self.tail + 1) % cap;
                 self.count -= 1;
-                return found;
             }
+            self.events[self.head] = ev;
+            self.head = (self.head + 1) % cap;
+            self.count += 1;
         }
-        return null;
-    }
 
-    pub fn pop(self: *EventQueue) ?sbi.Event {
-        return self.popFiltered(0);
-    }
+        fn peekFilteredLocked(
+            self: *const Self,
+            filter_cid: usize,
+        ) ?sbi.Event {
+            if (self.count == 0) return null;
+            if (filter_cid == 0) return self.events[self.tail];
+            for (0..self.count) |i| {
+                const idx = (self.tail + i) % cap;
+                if (self.events[idx].cid == filter_cid) {
+                    return self.events[idx];
+                }
+            }
+            return null;
+        }
 
-    pub fn popFiltered(self: *EventQueue, filter_cid: usize) ?sbi.Event {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        return self.popFilteredLocked(filter_cid);
-    }
+        pub fn peekFiltered(self: *Self, filter_cid: usize) ?sbi.Event {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            return self.peekFilteredLocked(filter_cid);
+        }
 
-    pub fn popIfWritten(
-        self: *EventQueue,
-        filter_cid: usize,
-        g: *guest_mod.Guest,
-        event_gpa: usize,
-    ) !bool {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
+        pub fn clear(self: *Self) void {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            self.head = 0;
+            self.tail = 0;
+            self.count = 0;
+        }
 
-        const ev = self.peekFilteredLocked(filter_cid) orelse return false;
-        try g.space.writeGuestStruct(sbi.Event, event_gpa, ev);
-        _ = self.popFilteredLocked(filter_cid);
-        return true;
-    }
+        pub fn purgeCid(self: *Self, cid: usize) void {
+            if (cid == 0) return;
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            while (self.popFilteredLocked(cid) != null) {}
+        }
 
-    pub fn getCount(self: *EventQueue) usize {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        return self.count;
-    }
-};
+        fn popFilteredLocked(self: *Self, filter_cid: usize) ?sbi.Event {
+            if (self.count == 0) return null;
+            if (filter_cid == 0) {
+                const ev = self.events[self.tail];
+                self.tail = (self.tail + 1) % cap;
+                self.count -= 1;
+                return ev;
+            }
+            for (0..self.count) |i| {
+                const idx = (self.tail + i) % cap;
+                if (self.events[idx].cid == filter_cid) {
+                    const found = self.events[idx];
+                    var j = i;
+                    while (j + 1 < self.count) : (j += 1) {
+                        const cur_slot = (self.tail + j) % cap;
+                        const next_slot = (self.tail + j + 1) % cap;
+                        self.events[cur_slot] = self.events[next_slot];
+                    }
+                    self.head = (self.head + cap - 1) % cap;
+                    self.count -= 1;
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        pub fn pop(self: *Self) ?sbi.Event {
+            return self.popFiltered(0);
+        }
+
+        pub fn popFiltered(self: *Self, filter_cid: usize) ?sbi.Event {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            return self.popFilteredLocked(filter_cid);
+        }
+
+        pub fn popIfWritten(
+            self: *Self,
+            filter_cid: usize,
+            g: *guest_mod.Guest,
+            event_gpa: usize,
+        ) !bool {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+
+            const ev = self.peekFilteredLocked(filter_cid) orelse return false;
+            try g.space.writeGuestStruct(sbi.Event, event_gpa, ev);
+            _ = self.popFilteredLocked(filter_cid);
+            return true;
+        }
+
+        pub fn getCount(self: *Self) usize {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            return self.count;
+        }
+    };
+}
+
+pub const max_security_events: usize = 64;
+pub const EventQueue = EventQueueCap(max_events);
+pub const SecurityEventQueue = EventQueueCap(max_security_events);
 
 pub const Packet = struct {
     len: u16 = 0,
@@ -124,6 +145,9 @@ pub const Packet = struct {
 };
 
 pub fn PacketQueueCap(comptime cap: usize) type {
+    comptime {
+        std.debug.assert(cap > 0);
+    }
     return struct {
         const Self = @This();
         packets: [cap]Packet = undefined,
@@ -167,6 +191,7 @@ pub fn PacketQueueCap(comptime cap: usize) type {
             gpa: usize,
             max_len: usize,
         ) !usize {
+            if (max_len == 0) return 0;
             const s = self.lock.lock();
             defer self.lock.unlock(s);
             if (self.count == 0) return 0;
@@ -176,6 +201,14 @@ pub fn PacketQueueCap(comptime cap: usize) type {
             self.tail = (self.tail + 1) % cap;
             self.count -= 1;
             return copy_len;
+        }
+
+        pub fn clear(self: *Self) void {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            self.head = 0;
+            self.tail = 0;
+            self.count = 0;
         }
 
         pub fn getCount(self: *Self) usize {
@@ -190,6 +223,9 @@ pub const PacketQueue = PacketQueueCap(MAX_NET_PACKETS);
 pub const WhisperQueue = PacketQueueCap(MAX_WHISPER_PACKETS);
 
 pub fn ConsoleRing(comptime capacity: usize) type {
+    comptime {
+        std.debug.assert(capacity > 0);
+    }
     return struct {
         const Self = @This();
         data: [capacity]u8 = @splat(0),

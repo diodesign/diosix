@@ -65,23 +65,32 @@ pub fn handleMapChildMem(
     a0: usize,
 ) void {
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.MAP_CHILD_MEM,
+            0,
+        );
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const margs = g.space.readGuestStruct(
         interface.MapChildMemArgs,
         a0,
-    ) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    const child = g.getGuestByCid(@intCast(margs.child_id)) orelse {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    if (margs.child_id < guest.CID_FIRST_CHILD or
-        child.parent != g or
+    ) catch return reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+    const cid = std.math.cast(usize, margs.child_id) orelse
+        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    const child = g.acquireGuestByCid(cid) orelse
+        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    defer child.releaseRef();
+
+    if (cid < guest.CID_FIRST_CHILD or
+        child.loadParent() != g or
         ipc.isChildConfidentialLocked(child))
     {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.MAP_CHILD_MEM,
+            cid,
+        );
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const sz: usize = @intCast(margs.size);
@@ -471,15 +480,15 @@ pub fn handleUnmapChildMem(
         interface.UnmapChildMemArgs,
         a0,
     ) catch {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+        reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
     const sz: usize = @intCast(uargs.size);
     const p_gpa: usize = @intCast(uargs.parent_gpa);
     if (!isValidParentAperture(g, p_gpa, sz)) {
-        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     }
     g.space.unmapForGuest(p_gpa, sz, g.vmid, g.vcores.count() > 1);
-    sbi_core.setResult(vc, context, sbi_core.SBI_SUCCESS, 0);
+    reply(vc, context, sbi_core.SBI_SUCCESS, 0);
 }

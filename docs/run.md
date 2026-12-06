@@ -73,8 +73,8 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_ed25519=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
-| **Live** | `diosix.mode=live` | Copies pre-loaded guest images into a 768 MiB RAM-backed filesystem and leaves physical disks unmounted so you can run `dsx host install`. |
+| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_ecdsa384=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
+| **Live** | `diosix.mode=live` | Mounts a 256 MiB writable `tmpfs` at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` (copying into 768 MiB `tmpfs` and unmounting media during install or `ephemeral` staging) so you can run `dsx host install`. |
 | **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
 | **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a Trivial File Transfer Protocol (TFTP) or HTTP boot server without touching local storage. |
 
@@ -87,7 +87,8 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
   multi-host `dsx swarm` daemons alongside optional `diosix.swarm_peers=` and
   `diosix.agent_mode=<off|root|sudoer|non-sudoer>` flags.
 * Passing `diosix.demo=cli` spawns the built-in interactive `cli-guest` VM at
-  boot so `run_qemu_ssh.sh` (`--cli`) connects you into it over SSH.
+  boot and writes `/run/diosix/cli_demo_autostart` so interactive console login
+  (or `run_qemu_ssh.sh --cli`) attaches directly to it.
 
 To try the 640 MiB hybrid GPT live image in QEMU:
 
@@ -123,18 +124,21 @@ Status: vms=1 | vcpus=4 (1 run, 0 wait, 3 sleep) |
 tail -f zig-out/serial.log
 ```
 
-The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) also
-search upward from `$PWD` to `/` (then `~/.diosixrc` and
-`~/.config/diosix/diosixrc`) for a gitignored `.diosixrc` credential file. When
+The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`)
+check the current working directory (`./.diosixrc`) by default, or search upward
+from `$PWD` to `/` (then `~/.diosixrc` and `~/.config/diosix/diosixrc`) when
+given `--load-rc` (`DIOSIX_LOAD_RC=1`) or an explicit `--rc-file` path. When
 found, `run_qemu_ssh.sh` stages the file at `/run/diosix/host.diosixrc` (`0600`)
-over SSH and runs `dsx agent set-key --key-file /run/diosix/host.diosixrc`
-(`/var/lib/diosix/keys/llm.secret`, mode `0600`) instead of passing secrets on
-`/proc/cmdline`. Pass `--defer-rc` (`DIOSIX_DEFER_RC=1`) to stage
+over SSH (pinning the session host key in `known_hosts`) and runs
+`dsx agent set-key --key-file /run/diosix/host.diosixrc`, while standalone
+`run-qemu.sh` and `run-diosix.sh` pipe it directly to `dsx agent set-key
+--stdin` (`/var/lib/diosix/keys/llm.secret`, mode `0600`). Pass `--defer-rc`
+(`DIOSIX_DEFER_RC=1`) with `run_qemu_ssh.sh` to stage
 `/run/diosix/host.diosixrc` without activating it yet (allowing bare
 `dsx agent set-key` inside one SSH terminal), or pass `--no-rc`
-(`DIOSIX_NO_RC=1`) to skip staging altogether. This works identically for cloud
-OpenRouter keys and keyless local LLM servers (Ollama, `llama.cpp`, vLLM, or
-LM Studio over `10.0.2.2`); see
+(`DIOSIX_NO_RC=1`) to skip loading credentials altogether. This works
+identically for cloud OpenRouter keys and keyless local LLM servers (Ollama,
+`llama.cpp`, vLLM, or LM Studio over `10.0.2.2`); see
 [Using local LLMs](cli.md#using-local-llms-ollama-llamacpp-vllm-and-lm-studio).
 
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
@@ -160,8 +164,8 @@ dsx ssh worker -- apk info
 ```
 
 Any guest VM requiring a user interface can bind a web server or remote service
-inside its own isolated virtual network (`10.0.3.x`), and `dsx port` / parent
-routing policies control which ports reach the host LAN. Teams needing the
+inside its own isolated virtual network (`10.0.3.x`), and `dsx net` / parent
+routing policies control which guests reach the host LAN. Teams needing the
 legacy local VirtIO-GPU compositor (`diosix-gui`) can check out the `gui`
 branch (`git checkout gui`).
 
@@ -217,12 +221,14 @@ For Raspberry Pi and Shelly smart-plug hardware-in-the-loop (HIL) labs:
 1. Copy [`scripts/hil/lab.example.toml`](../scripts/hil/lab.example.toml) and
    fill in each board's serial device, build flags, and Shelly Gen1/Gen2+ plug
    IP address or hostnames.
-2. Start or run the orchestrator (or verify the full workflow in QEMU without
-   block devices using `--self-test`):
+2. Preview generated config or run a hardware-in-the-loop suite (or verify the
+   full workflow in QEMU without block devices using `--self-test`):
 
    ```bash
    python3 -B scripts/hil/runner.py --self-test
-   python3 -B scripts/hil/runner.py --config lab.toml --board spacemit-k3
+   python3 -B scripts/hil/runner.py setup-pi --lab lab.toml \
+       --out-dir /etc/diosix-hil
+   python3 -B scripts/hil/runner.py run --lab lab.toml --suite smoke
    ```
 
 ---

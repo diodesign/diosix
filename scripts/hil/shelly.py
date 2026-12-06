@@ -18,11 +18,14 @@ import urllib.request
 sys.dont_write_bytecode = True
 
 
-def _digest_header(method, uri, realm, nonce, qop, user, password, algo="MD5"):
-    hfn = hashlib.sha256 if "256" in algo.upper() else hashlib.md5
+def _digest_header(
+    method, uri, realm, nonce, qop, user, password, algo="SHA-256"
+):
+    if "256" not in algo.upper():
+        raise ValueError(f"unsupported Shelly digest algorithm: {algo}")
 
     def hx(text):
-        return hfn(text.encode("utf-8")).hexdigest()
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     ha1 = hx(f"{user}:{realm}:{password}")
     ha2 = hx(f"{method}:{uri}")
@@ -51,26 +54,38 @@ def _parse_digest_challenge(hdr):
 
 
 class ShellyPlug:
-    """Controls a stock Shelly smart plug over local HTTP."""
+    """Controls a stock Shelly smart plug over HTTPS or local HTTP."""
 
     def __init__(
         self,
         host,
         switch_id=0,
-        port=80,
+        port=None,
         username="admin",
         password="",
         timeout=10.0,
+        use_tls=False,
     ):
-        self.host = host
+        clean_host = host.strip()
+        tls = bool(use_tls)
+        if clean_host.startswith("https://"):
+            clean_host = clean_host[len("https://") :]
+            tls = True
+        elif clean_host.startswith("http://"):
+            clean_host = clean_host[len("http://") :]
+        self.host = clean_host.rstrip("/")
         self.switch_id = int(switch_id)
-        self.port = int(port)
+        self.use_tls = tls
+        self.port = int(port if port is not None else (443 if tls else 80))
         self.username = username
-        self.password = password
+        self.password = password or os.environ.get(
+            "DIOSIX_HIL_PLUG_PASSWORD", ""
+        )
         self.timeout = float(timeout)
 
     def _base(self):
-        return f"http://{self.host}:{self.port}"
+        scheme = "https" if self.use_tls else "http"
+        return f"{scheme}://{self.host}:{self.port}"
 
     def _http(self, method, path, body=None):
         url = self._base() + path
@@ -169,10 +184,13 @@ class ShellyPlug:
 def main():
     parser = argparse.ArgumentParser(description="Control a stock Shelly plug")
     parser.add_argument("--host", required=True, help="Shelly plug IP/host")
-    parser.add_argument("--port", type=int, default=80)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--https", action="store_true")
     parser.add_argument("--switch-id", type=int, default=0)
     parser.add_argument("--user", default="admin")
-    parser.add_argument("--password", default="")
+    parser.add_argument(
+        "--password", default=os.environ.get("DIOSIX_HIL_PLUG_PASSWORD", "")
+    )
     parser.add_argument(
         "--action",
         choices=("status", "info", "on", "off", "cycle"),
@@ -187,6 +205,7 @@ def main():
         port=args.port,
         username=args.user,
         password=args.password,
+        use_tls=args.https,
     )
     if args.action == "info":
         res = plug.device_info()

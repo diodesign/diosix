@@ -15,6 +15,7 @@ const pkg_mission = @import("../pkg/mission.zig");
 const skills = @import("skills.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tripwire_fim = @import("../tripwire/fim.zig");
 
 pub const AGENT_UID: linux.uid_t = 1000;
 pub const AGENT_GID: linux.gid_t = 1000;
@@ -157,6 +158,10 @@ fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
             DOAS_AGENT_CONF,
         ) catch {};
         chownAndChmodPath(sysconfig.DOAS_AGENT_CONF_PATH, 0, 0, 0o600);
+        tripwire_fim.syncManagedFileInBaseline(
+            std.heap.page_allocator,
+            sysconfig.DOAS_AGENT_CONF_PATH,
+        );
         if (common.fileExistsPath(bin_z.ptr)) {
             _ = linux.fchmodat(linux.AT.FDCWD, bin_z.ptr, 0o4755);
         }
@@ -164,6 +169,10 @@ fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
     }
 
     _ = linux.unlink(conf_z.ptr);
+    tripwire_fim.syncManagedFileInBaseline(
+        std.heap.page_allocator,
+        sysconfig.DOAS_AGENT_CONF_PATH,
+    );
     if (mode == .@"non-sudoer" and common.fileExistsPath(bin_z.ptr)) {
         _ = linux.fchmodat(linux.AT.FDCWD, bin_z.ptr, 0o0755);
     }

@@ -1,4 +1,4 @@
-// Multi-Host Ed25519-Authenticated Swarm Fleet HTTP Server (TCP 8486).
+// Multi-Host ML-DSA-87 + ML-KEM-1024 Authenticated Swarm Server (TCP 8486).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -10,23 +10,23 @@ const charter = @import("../charter.zig");
 const charter_crypto = @import("../charter/crypto.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
+const client_mod = @import("client.zig");
+const enroll = @import("enroll.zig");
+const envelope = @import("envelope.zig");
 const fencing = @import("fencing.zig");
 const net_http = @import("../net/http.zig");
 const protocol = @import("protocol.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tw_http = @import("../tripwire/http_trap.zig");
 
-const MAX_SWARM_REQ_BYTES: usize = 128 * 1024;
+const MAX_SWARM_REQ_BYTES: usize = 256 * 1024;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
-pub const JoinResponse = struct {
-    peer: protocol.SwarmPeerRecord,
-    active_toml: []const u8 = "",
-};
-
-const ProposeBody = struct {
-    toml: []const u8,
-};
+pub const JoinResponse = client_mod.JoinResponse;
+pub const freeJoinResponse = client_mod.freeJoinResponse;
+pub const joinPeerEndpoint = client_mod.joinPeerEndpoint;
+pub const joinPeerEndpointWithTrust = client_mod.joinPeerEndpointWithTrust;
 
 fn writeJsonErr(
     cfd: i32,
@@ -44,25 +44,6 @@ fn writeJsonErr(
         "application/json",
         body,
     ) catch {};
-}
-
-fn checkPrincipalMatches(
-    client: *api.DiosixClient,
-    peer: *const protocol.SwarmPeerRecord,
-) bool {
-    const m = client.getMission(null) catch {
-        return client.dev_fd == null;
-    };
-    if (m.is_sealed == 0 or m.has_pubkey == 0) return true;
-    if (peer.principal_pubkey.len == 0) {
-        return peer.charter_version == 0 and
-            peer.eligible_stake_pages == 0 and
-            peer.approved_stake_pages == 0 and
-            peer.rejected_stake_pages == 0;
-    }
-    var pk_hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
-    _ = common.bytesToHex(&m.principal_pubkey, &pk_hex);
-    return std.ascii.eqlIgnoreCase(&pk_hex, peer.principal_pubkey);
 }
 
 fn handleGetStatusOrTally(
@@ -137,7 +118,30 @@ fn handlePostJoin(
     if (!protocol.verifyPeerSignature(allocator, &peer)) {
         return writeJsonErr(cfd, 403, "Forbidden", "invalid_peer_signature");
     }
-    if (!checkPrincipalMatches(client, &peer)) {
+    if (!enroll.validatePeerRecordFields(&peer, peer_ip_be)) {
+        return writeJsonErr(cfd, 400, "Bad Request", "invalid_peer_record");
+    }
+    const now = protocol.nowUnixSec();
+    if (!enroll.isPeerTimestampFresh(peer.last_seen_ts, now)) {
+        return writeJsonErr(cfd, 409, "Conflict", "stale_peer_timestamp");
+    }
+    const enrolled = enroll.isPeerEnrolledOrAllowedAtPaths(
+        allocator,
+        client,
+        &peer,
+        sysconfig.SWARM_ALLOWLIST_PATH,
+        sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
+        sysconfig.SWARM_PEERS_PATH,
+    ) catch {
+        return writeJsonErr(cfd, 500, "Internal Server Error", "auth_fail");
+    };
+    if (!enrolled) {
+        return writeJsonErr(cfd, 403, "Forbidden", "peer_not_enrolled");
+    }
+    const prin_ok = client_mod.checkPrincipalMatches(client, &peer) catch {
+        return writeJsonErr(cfd, 500, "Internal Server Error", "mission_err");
+    };
+    if (!prin_ok) {
         return writeJsonErr(cfd, 403, "Forbidden", "principal_mismatch");
     }
     const epoch_ok = fencing.checkAndUpdatePeerEpoch(
@@ -152,9 +156,13 @@ fn handlePostJoin(
     }
 
     var saved = peer;
-    saved.local_seen_ts = protocol.nowUnixSec();
-    protocol.upsertPeerRecord(allocator, saved) catch
+    saved.local_seen_ts = now;
+    protocol.upsertPeerRecord(allocator, saved) catch |err| {
+        if (err == error.StalePeerTimestamp) {
+            return writeJsonErr(cfd, 409, "Conflict", "stale_peer_timestamp");
+        }
         return writeJsonErr(cfd, 500, "Internal Server Error", "save_fail");
+    };
 
     const self_json = protocol.buildSignedSelfRecordJson(
         allocator,
@@ -193,15 +201,52 @@ fn handlePostPropose(
     cfd: i32,
     req_body: []const u8,
 ) void {
-    const p_req = std.json.parseFromSlice(
-        ProposeBody,
-        allocator,
-        req_body,
-        .{ .ignore_unknown_fields = true },
-    ) catch return writeJsonErr(cfd, 400, "Bad Request", "invalid_json");
-    defer p_req.deinit();
+    const plain_toml = envelope.openProposal(allocator, req_body) catch |e| {
+        switch (e) {
+            error.InvalidJson => return writeJsonErr(
+                cfd,
+                400,
+                "Bad Request",
+                "invalid_json",
+            ),
+            error.PqcEnvelopeRequired => return writeJsonErr(
+                cfd,
+                403,
+                "Forbidden",
+                "pqc_envelope_required",
+            ),
+            error.UntrustedSwarmPeer => return writeJsonErr(
+                cfd,
+                403,
+                "Forbidden",
+                "untrusted_swarm_peer",
+            ),
+            error.StaleEnvelopeTimestamp => return writeJsonErr(
+                cfd,
+                409,
+                "Conflict",
+                "stale_envelope_timestamp",
+            ),
+            error.ReplayedEnvelope => return writeJsonErr(
+                cfd,
+                409,
+                "Conflict",
+                "replayed_envelope",
+            ),
+            else => return writeJsonErr(
+                cfd,
+                403,
+                "Forbidden",
+                "invalid_pqc_envelope",
+            ),
+        }
+    };
+    defer allocator.free(plain_toml);
 
-    const parsed = charter.parseCharterToml(p_req.value.toml) catch
+    const parsed = allocator.create(charter.ParsedCharter) catch
+        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    defer allocator.destroy(parsed);
+    charter.parseCharterTomlInto(plain_toml, parsed) catch
         return writeJsonErr(cfd, 400, "Bad Request", "invalid_charter_toml");
 
     if (!parsed.hasPrincipalPubkey()) {
@@ -212,14 +257,14 @@ fn handlePostPropose(
     if (client.getMission(null)) |m| {
         if (m.is_sealed != 0 and m.has_pubkey != 0) {
             sig_ok = charter_crypto.verifyCharterSignature(
-                &parsed,
-                m.principal_pubkey,
+                parsed,
+                &m.principal_pubkey,
             );
         } else {
-            sig_ok = charter_crypto.verifyCharterSignature(&parsed, null);
+            sig_ok = charter_crypto.verifyCharterSignature(parsed, null);
         }
-    } else |_| {
-        if (client.dev_fd != null) {
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
             return writeJsonErr(
                 cfd,
                 500,
@@ -227,30 +272,32 @@ fn handlePostPropose(
                 "mission_err",
             );
         }
-        sig_ok = charter_crypto.verifyCharterSignature(&parsed, null);
+        sig_ok = charter_crypto.verifyCharterSignature(parsed, null);
     }
     if (!sig_ok) {
         return writeJsonErr(cfd, 403, "Forbidden", "invalid_charter_sig");
     }
 
-    charter_ops.savePendingCharterFile(p_req.value.toml);
-    const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
-    charter_ops.postProposalToBoard(
-        allocator,
-        lo,
-        sysconfig.DEFAULT_BOARD_PORT,
-        p_req.value.toml,
-        &parsed,
-    ) catch {};
+    const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
+    if (chk.allowed) {
+        charter_ops.savePendingCharterFile(plain_toml);
+        const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
+        charter_ops.postProposalToBoard(
+            allocator,
+            lo,
+            sysconfig.DEFAULT_BOARD_PORT,
+            plain_toml,
+            parsed,
+        ) catch {};
+    }
 
-    const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
     const r_esc = common.escapeJsonAlloc(allocator, chk.reason) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
     defer allocator.free(r_esc);
     const resp = allocator.print(
-        "{{\"accepted\":{},\"version\":{d},\"sha256\":\"{s}\"," ++
+        "{{\"accepted\":{},\"version\":{d},\"sha384\":\"{s}\"," ++
             "\"reason\":\"{s}\"}}\n",
-        .{ chk.allowed, parsed.version, &parsed.sha256_hex, r_esc },
+        .{ chk.allowed, parsed.version, &parsed.sha384_hex, r_esc },
     ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
     defer allocator.free(resp);
     net_http.writeHttpResponse(
@@ -272,6 +319,7 @@ pub fn handleSwarmClient(
     net_http.setSocketTimeouts(cfd, 10);
     // Child VMs on diosix0 must never access host fleet governance.
     if (net_http.isPeerFromDiosixBridge(peer_ip_be)) {
+        tw_http.recordSwarmBridgeProbe(allocator, client, peer_ip_be);
         return writeJsonErr(cfd, 403, "Forbidden", "child_vm_denied");
     }
 
@@ -281,6 +329,8 @@ pub fn handleSwarmClient(
         MAX_SWARM_REQ_BYTES,
     ) catch return writeJsonErr(cfd, 400, "Bad Request", "malformed_http");
     defer req.deinit(allocator);
+    if (tw_http.interceptHttpRequest(allocator, client, cfd, 0, &req, false))
+        return;
 
     if (std.mem.eql(u8, req.method, "GET") and
         std.mem.eql(u8, req.path, "/v1/swarm/status"))
@@ -331,6 +381,7 @@ pub fn runSwarmServer(port: u16, daemon: bool) !void {
         if (net_http.isPidFileRunning(sysconfig.SWARM_PID_PATH) != null) return;
     }
     _ = try protocol.ensureNodeIdentity();
+    _ = try envelope.ensureKemIdentity();
     const listen_fd = try net_http.bindAndListenTcp(port);
     if (daemon) {
         const is_child = try net_http.daemonizeServer(
@@ -366,118 +417,16 @@ pub fn runSwarmServer(port: u16, daemon: bool) !void {
     }
 }
 
-pub fn joinPeerEndpoint(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    target: []const u8,
-) !JoinResponse {
-    var host_part = target;
-    var port: u16 = sysconfig.DEFAULT_SWARM_PORT;
-    if (std.mem.lastIndexOfScalar(u8, target, ':')) |colon| {
-        host_part = target[0..colon];
-        port = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch
-            sysconfig.DEFAULT_SWARM_PORT;
-    }
-    const peer_ip = ssh.parseIpv4(host_part) orelse return error.InvalidPeerIp;
-    const self_json = try protocol.buildSignedSelfRecordJson(
-        allocator,
-        client,
-        sysconfig.DEFAULT_SWARM_PORT,
-        peer_ip,
-    );
-    defer allocator.free(self_json);
-
-    const resp = try net_http.httpClientRequest(
-        allocator,
-        peer_ip,
-        port,
-        "POST",
-        "/v1/swarm/join",
-        "application/json",
-        self_json,
-        MAX_SWARM_REQ_BYTES,
-    );
-    defer resp.deinit(allocator);
-    if (resp.status >= 400) return error.JoinRejected;
-
-    const parsed = try std.json.parseFromSlice(
-        JoinResponse,
-        allocator,
-        resp.body,
-        .{ .ignore_unknown_fields = true },
-    );
-    defer parsed.deinit();
-
-    const p_rec = parsed.value.peer;
-    if (!protocol.verifyPeerSignature(allocator, &p_rec)) {
-        return error.InvalidPeerSignature;
-    }
-    if (!checkPrincipalMatches(client, &p_rec)) {
-        return error.PrincipalMismatch;
-    }
-    const epoch_ok = try fencing.checkAndUpdatePeerEpoch(
-        allocator,
-        p_rec.node_pubkey,
-        p_rec.failover_epoch,
-    );
-    if (!epoch_ok) return error.StaleFailoverEpoch;
-
-    var saved = p_rec;
-    saved.local_seen_ts = protocol.nowUnixSec();
-    try protocol.upsertPeerRecord(allocator, saved);
-
-    // Adopt remote host's sealed Charter v1 cleanly if local M-mode unsealed.
-    if (parsed.value.active_toml.len > 0) {
-        const cur_m = client.getMission(null) catch
-            std.mem.zeroes(api.MissionArgs);
-        if (cur_m.is_sealed == 0) {
-            if (charter.parseCharterToml(parsed.value.active_toml)) |rem_c| {
-                if (rem_c.hasPrincipalPubkey() and
-                    charter_crypto.verifyCharterSignature(&rem_c, null))
-                {
-                    if (rem_c.toMissionArgs(true)) |ma| {
-                        if (client.dev_fd == null) {
-                            charter_ops.saveActiveCharterFile(
-                                parsed.value.active_toml,
-                            );
-                        } else if (client.sealMission(&ma)) |_| {
-                            charter_ops.saveActiveCharterFile(
-                                parsed.value.active_toml,
-                            );
-                        } else |_| {}
-                    } else |_| {}
-                }
-            } else |_| {}
-        }
-    }
-
-    return .{
-        .peer = .{
-            .node_pubkey = try allocator.dupe(u8, p_rec.node_pubkey),
-            .endpoint = try allocator.dupe(u8, p_rec.endpoint),
-            .principal_pubkey = try allocator.dupe(u8, p_rec.principal_pubkey),
-            .charter_version = p_rec.charter_version,
-            .charter_sha256 = try allocator.dupe(u8, p_rec.charter_sha256),
-            .eligible_stake_pages = p_rec.eligible_stake_pages,
-            .approved_stake_pages = p_rec.approved_stake_pages,
-            .rejected_stake_pages = p_rec.rejected_stake_pages,
-            .last_seen_ts = saved.last_seen_ts,
-            .failover_epoch = p_rec.failover_epoch,
-            .signature = try allocator.dupe(u8, p_rec.signature),
-        },
-        .active_toml = try allocator.dupe(u8, parsed.value.active_toml),
-    };
-}
-
-test "swarm/server: constants and ProposeBody JSON parsing" {
+test "swarm/server: rejects plaintext propose & parses PQC envelope" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    const p = try std.json.parseFromSlice(
-        ProposeBody,
-        t.allocator,
-        "{\"toml\":\"[charter]\\nid=\\\"a\\\"\"}",
-        .{},
+    const wrong_seed: [envelope.KEM_SEED_BYTES]u8 = @splat(0x22);
+    try t.expectError(
+        error.PqcEnvelopeRequired,
+        envelope.openProposalWithSeed(
+            t.allocator,
+            &wrong_seed,
+            "{\"toml\":\"[charter]\\nid=\\\"a\\\"\"}",
+        ),
     );
-    defer p.deinit();
-    try t.expect(std.mem.indexOf(u8, p.value.toml, "[charter]") != null);
 }

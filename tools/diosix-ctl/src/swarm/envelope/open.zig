@@ -1,0 +1,273 @@
+// Authenticated ML-KEM-1024 + ML-DSA-87 Envelope Opener & Peer Gatekeeper.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+
+const std = @import("std");
+const api = @import("../../api.zig");
+const common = @import("../../common.zig");
+const passkey = @import("../../passkey.zig");
+const sysconfig = @import("../../sysconfig.zig");
+const envelope = @import("../envelope.zig");
+const keys = @import("keys.zig");
+const replay = @import("replay.zig");
+
+const MAX_PEERS_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+fn isSenderEnrolledInPeersFile(
+    allocator: std.mem.Allocator,
+    peers_path: []const u8,
+    sender_pubkey: []const u8,
+) !bool {
+    const PeerPubOnly = struct {
+        node_pubkey: []const u8 = "",
+    };
+    const raw = common.readBinaryFile(
+        peers_path,
+        MAX_PEERS_FILE_BYTES,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer common.unmapBinaryFile(raw);
+    if (common.trimWhitespace(raw).len == 0) return false;
+    const parsed = std.json.parseFromSlice(
+        []const PeerPubOnly,
+        allocator,
+        raw,
+        .{ .ignore_unknown_fields = true },
+    ) catch return error.CorruptPeerStore;
+    defer parsed.deinit();
+    for (parsed.value) |p| {
+        if (std.ascii.eqlIgnoreCase(p.node_pubkey, sender_pubkey)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn openProposalChecked(
+    allocator: std.mem.Allocator,
+    kem_seed: *const [keys.KEM_SEED_BYTES]u8,
+    req_body: []const u8,
+    now_sec: i64,
+    peers_path_opt: ?[]const u8,
+    replay_path_opt: ?[]const u8,
+    replay_lock_opt: ?[]const u8,
+) ![]u8 {
+    const parsed = std.json.parseFromSlice(
+        envelope.ProposeEnvelope,
+        allocator,
+        req_body,
+        .{ .ignore_unknown_fields = true },
+    ) catch return error.InvalidJson;
+    defer parsed.deinit();
+    const env = parsed.value;
+    if (env.version != envelope.ENVELOPE_VERSION or
+        env.sender_pubkey.len == 0 or
+        env.recipient_kem_pubkey.len == 0 or env.kem_ct_hex.len == 0 or
+        env.nonce_hex.len == 0 or env.tag_hex.len == 0 or
+        env.signature_hex.len == 0)
+    {
+        return error.PqcEnvelopeRequired;
+    }
+    if (env.timestamp_sec <= 0) return error.StaleEnvelopeTimestamp;
+    const age = now_sec - env.timestamp_sec;
+    const max_w = envelope.ENVELOPE_FRESH_WINDOW_SEC;
+    if (age > max_w or age < -max_w) {
+        return error.StaleEnvelopeTimestamp;
+    }
+    if (env.ciphertext_hex.len == 0 or
+        env.ciphertext_hex.len % 2 != 0 or
+        env.ciphertext_hex.len > envelope.MAX_PLAINTEXT_BYTES * 2)
+    {
+        return error.InvalidPqcEnvelope;
+    }
+
+    const DecScratch = struct {
+        sender_pk: [api.MISSION_PUBKEY_LEN]u8,
+        rec_chk: [keys.KEM_PUBKEY_LEN]u8,
+        rec_pk: [keys.KEM_PUBKEY_LEN]u8,
+        kem_ct: [keys.KEM_CT_LEN]u8,
+        nonce: [envelope.NONCE_LEN]u8,
+        tag: [envelope.TAG_LEN]u8,
+        kem_kp: keys.MLKem1024.KeyPair,
+        shared: [keys.MLKem1024.shared_length]u8,
+        aes_key: [envelope.AES_KEY_LEN]u8,
+    };
+    const sc = try allocator.create(DecScratch);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(&sc.kem_kp.secret_key));
+        std.crypto.secureZero(u8, &sc.shared);
+        std.crypto.secureZero(u8, &sc.aes_key);
+        allocator.destroy(sc);
+    }
+
+    if (!keys.decodeFixedHex(env.sender_pubkey, &sc.sender_pk) or
+        !keys.decodeFixedHex(env.recipient_kem_pubkey, &sc.rec_chk) or
+        !keys.decodeFixedHex(env.kem_ct_hex, &sc.kem_ct) or
+        !keys.decodeFixedHex(env.nonce_hex, &sc.nonce) or
+        !keys.decodeFixedHex(env.tag_hex, &sc.tag))
+    {
+        return error.InvalidPqcEnvelope;
+    }
+
+    if (peers_path_opt) |pp| {
+        const ok_peer = try isSenderEnrolledInPeersFile(
+            allocator,
+            pp,
+            env.sender_pubkey,
+        );
+        if (!ok_peer) return error.UntrustedSwarmPeer;
+    }
+
+    sc.kem_kp = try keys.MLKem1024.KeyPair.generateDeterministic(kem_seed.*);
+    sc.rec_pk = sc.kem_kp.public_key.toBytes();
+    if (!std.mem.eql(u8, &sc.rec_chk, &sc.rec_pk)) {
+        return error.InvalidRecipientKemKey;
+    }
+
+    const ct_len = env.ciphertext_hex.len / 2;
+    const ct = try allocator.alloc(u8, ct_len);
+    defer allocator.free(ct);
+    const ct_dec = passkey.hexToBytes(env.ciphertext_hex, ct) orelse
+        return error.InvalidPqcEnvelope;
+    if (ct_dec.len != ct_len) return error.InvalidPqcEnvelope;
+
+    const ts_be: [8]u8 = @bitCast(
+        std.mem.nativeToBig(i64, env.timestamp_sec),
+    );
+    const sig_msg = try envelope.buildSignatureInput(
+        allocator,
+        &ts_be,
+        &sc.sender_pk,
+        &sc.rec_pk,
+        &sc.kem_ct,
+        &sc.nonce,
+        &sc.tag,
+        ct,
+    );
+    defer allocator.free(sig_msg);
+    if (!keys.verifyMlDsa87Hex(
+        env.sender_pubkey,
+        sig_msg,
+        env.signature_hex,
+    )) {
+        return error.InvalidEnvelopeSignature;
+    }
+
+    if (replay_path_opt) |rp| {
+        const lp = replay_lock_opt orelse sysconfig.SWARM_LOCK_PATH;
+        var sh_hex: [96]u8 = undefined;
+        _ = common.sha384Hex(&sc.sender_pk, &sh_hex);
+        try replay.checkAndRecordNonceAtPath(
+            allocator,
+            rp,
+            lp,
+            &sh_hex,
+            env.timestamp_sec,
+            env.nonce_hex,
+            now_sec,
+        );
+    }
+
+    sc.shared = try sc.kem_kp.secret_key.decaps(&sc.kem_ct);
+    const ctx = envelope.computeEnvelopeContext(
+        &ts_be,
+        &sc.sender_pk,
+        &sc.rec_pk,
+        &sc.kem_ct,
+    );
+    sc.aes_key = envelope.deriveAesKey(&sc.shared, &ctx.hkdf_info);
+
+    const plain = try allocator.alloc(u8, ct_len);
+    errdefer allocator.free(plain);
+    envelope.Aes256Gcm.decrypt(
+        plain,
+        ct,
+        sc.tag,
+        &ctx.aad,
+        sc.nonce,
+        sc.aes_key,
+    ) catch return error.InvalidEnvelopeTag;
+    return plain;
+}
+
+pub fn openProposalWithSeed(
+    allocator: std.mem.Allocator,
+    kem_seed: *const [keys.KEM_SEED_BYTES]u8,
+    req_body: []const u8,
+) ![]u8 {
+    return openProposalChecked(
+        allocator,
+        kem_seed,
+        req_body,
+        common.nowUnixSec(),
+        null,
+        null,
+        null,
+    );
+}
+
+pub fn openProposal(
+    allocator: std.mem.Allocator,
+    req_body: []const u8,
+) ![]u8 {
+    _ = try keys.ensureKemIdentity();
+    var seed: [keys.KEM_SEED_BYTES]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    try keys.loadSeedHexFile(sysconfig.SWARM_KEM_PRIVKEY_PATH, &seed);
+    return openProposalChecked(
+        allocator,
+        &seed,
+        req_body,
+        common.nowUnixSec(),
+        sysconfig.SWARM_PEERS_PATH,
+        sysconfig.SWARM_REPLAY_CACHE_PATH,
+        sysconfig.SWARM_LOCK_PATH,
+    );
+}
+
+test "swarm/envelope/open: untrusted peer rejection check" {
+    std.testing.refAllDecls(@This());
+    const t = std.testing;
+    const alloc = t.allocator;
+    const sender_seed: [keys.SIGN_SEED_BYTES]u8 = @splat(0x11);
+    const rec_seed: [keys.KEM_SEED_BYTES]u8 = @splat(0x22);
+    const rec_kp = try alloc.create(keys.MLKem1024.KeyPair);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(&rec_kp.secret_key));
+        alloc.destroy(rec_kp);
+    }
+    rec_kp.* = try keys.MLKem1024.KeyPair.generateDeterministic(rec_seed);
+    const rec_pk = rec_kp.public_key.toBytes();
+    const rec_pk_hex = try alloc.alloc(u8, keys.KEM_PUBKEY_HEX_LEN);
+    defer alloc.free(rec_pk_hex);
+    _ = common.bytesToHex(&rec_pk, rec_pk_hex);
+
+    const now_ts: i64 = 1_750_000_000;
+    const sealed = try envelope.sealProposalWithSeedAtTime(
+        alloc,
+        &sender_seed,
+        rec_pk_hex,
+        "[charter]\nid = \"t\"\n",
+        now_ts,
+    );
+    defer alloc.free(sealed);
+    const empty_peers = ".zig-cache/test-empty-peers.json";
+    _ = std.os.linux.unlink(empty_peers);
+    defer _ = std.os.linux.unlink(empty_peers);
+    try common.writeFile(empty_peers, "[]");
+    try t.expectError(
+        error.UntrustedSwarmPeer,
+        openProposalChecked(
+            alloc,
+            &rec_seed,
+            sealed,
+            now_ts,
+            empty_peers,
+            null,
+            null,
+        ),
+    );
+}

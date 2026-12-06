@@ -4,76 +4,64 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const emulation = @import("emulation");
 const guest_mod = @import("../guest.zig");
+const pcore = @import("../pcore.zig");
 const sbi_core = @import("../sbi.zig");
 const sbi = @import("interface").sbi;
+pub const inspect = @import("net/inspect.zig");
 
-pub const ETH_HEADER_LEN: usize = 14;
-const ETH_SRC_MAC_OFFSET: usize = 6;
-const ETH_TYPE_OFFSET: usize = 12;
-const ETH_TYPE_ARP: u16 = 0x0806;
-const ETH_TYPE_VLAN: u16 = 0x8100;
-const ETH_TYPE_QINQ: u16 = 0x88a8;
-const ETH_TYPE_QINQ_ALT: u16 = 0x9100;
-const ARP_MIN_LEN: usize = 28;
-const ARP_HLEN_OFFSET: usize = 18;
-const ARP_SHA_OFFSET: usize = 22;
-const ARP_THA_OFFSET: usize = 32;
-const ARP_THA_END: usize = 38;
-const LOCAL_ADMIN_MAC_PREFIX: u8 = 0x02;
-const BYTE_MASK: usize = 0xff;
+pub const ETH_HEADER_LEN = inspect.ETH_HEADER_LEN;
+pub const VIRTIO_NET_IRQ: u32 = 5;
+const ETH_TYPE_OFFSET = inspect.ETH_TYPE_OFFSET;
+const ETH_TYPE_ARP = inspect.ETH_TYPE_ARP;
+const IP_PROTO_TCP = inspect.IP_PROTO_TCP;
+const PORT_SSH = inspect.PORT_SSH;
+const PORT_LLM_PROXY = inspect.PORT_LLM_PROXY;
+const TCP_SYN_BIT = inspect.TCP_SYN_BIT;
+const ARP_THA_OFFSET = inspect.ARP_THA_OFFSET;
+const ARP_THA_END = inspect.ARP_THA_END;
+const LOCAL_ADMIN_MAC_PREFIX = inspect.LOCAL_ADMIN_MAC_PREFIX;
+const BYTE_MASK = inspect.BYTE_MASK;
 
 pub const NetPort = enum { downstream_switch, upstream_nic };
-
-/// Returns a child-originated Ethernet frame copy with authentic source MAC
-/// and ARP sender hardware address stamped to `02:00:00:00:HI:LO`.
-fn sanitizeUpwardChildFrame(
-    g: *guest_mod.Guest,
-    raw: []const u8,
-    out: *[guest_mod.MAX_PACKET_LEN]u8,
-) ?[]u8 {
-    if (raw.len < ETH_HEADER_LEN or raw.len > out.len) return null;
-    const eth_type = (@as(u16, raw[ETH_TYPE_OFFSET]) << 8) |
-        raw[ETH_TYPE_OFFSET + 1];
-    if (eth_type == ETH_TYPE_VLAN or eth_type == ETH_TYPE_QINQ or
-        eth_type == ETH_TYPE_QINQ_ALT)
-    {
-        return null;
-    }
-    @memcpy(out[0..raw.len], raw);
-    const hi: u8 = @intCast((g.local_cid >> 8) & BYTE_MASK);
-    const lo: u8 = @intCast(g.local_cid & BYTE_MASK);
-    const mac = [6]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, hi, lo };
-    @memcpy(out[ETH_SRC_MAC_OFFSET .. ETH_SRC_MAC_OFFSET + 6], &mac);
-    if (eth_type == ETH_TYPE_ARP) {
-        if (raw.len < ARP_MIN_LEN or raw[ARP_HLEN_OFFSET] != 6) return null;
-        @memcpy(out[ARP_SHA_OFFSET .. ARP_SHA_OFFSET + 6], &mac);
-    }
-    return out[0..raw.len];
-}
 
 pub fn deliverToChildUpstream(
     target: *guest_mod.Guest,
     frame: []const u8,
 ) void {
     const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+    if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
+        return;
+    }
     if (target.net_dev.isRxReady()) {
         const rx = target.net_dev.deliverRxFrameNotify(frame);
+        if (rx.delivered) {
+            guest_mod.tripwire_mod.recordGuestRx(target, frame.len);
+        }
         if (rx.delivered and rx.notify) {
-            target.pic.setPending(5);
+            target.pic.setPending(VIRTIO_NET_IRQ);
             var it = target.vcores.start;
             while (it) |node| : (it = node.next) {
                 const vc = node.contents;
                 if (vc.exec_path == .native) {
-                    vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+                    _ = @atomicRmw(
+                        usize,
+                        &vc.getNativeMachine().hvip,
+                        .Or,
+                        riscv.HVIP.VSEIP,
+                        .acq_rel,
+                    );
+                    if (!builtin.is_test) {
+                        if (vc.getRunningCpu()) |cpu| {
+                            pcore.sendIpiToCpu(cpu);
+                        }
+                    }
                 }
             }
             target.wakeBlockedVcores();
         }
-        return;
-    }
-    if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
         return;
     }
     var scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
@@ -100,6 +88,7 @@ pub fn deliverToChildUpstream(
     {
         @memcpy(scratch[ARP_THA_OFFSET..ARP_THA_END], &self_mac);
     }
+    guest_mod.tripwire_mod.recordGuestRx(target, frame.len);
     sbi_core.deliverToQueue(target, &target.net_rx, scratch[0..frame.len]);
 }
 
@@ -122,76 +111,72 @@ pub fn routeEthernetFrameOnPort(
         return false;
     }
     if (g.isNetIsolated()) return false;
-    const is_jailed = guest_mod.containment_mod.effectiveContainmentMode(g) ==
-        .jail;
+    const cmod = guest_mod.containment_mod;
+    if (cmod.effectiveContainmentMode(g) == .jail) return false;
+
     const self_upstream = g.getNetUpstreamCid();
     const allow_up = (port == .upstream_nic) or !g.net_dev.isRxReady();
-    var up_scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
-    if (is_jailed) {
-        const up_ok = allow_up and (dest_cid == 0 or
-            dest_cid == guest_mod.CID_SELF);
-        if (!up_ok or self_upstream != 0) return false;
-        const p = g.parent orelse return false;
-        if (p.isNetIsolated()) return false;
-        const up_pkt = sanitizeUpwardChildFrame(g, pkt_buf, &up_scratch) orelse
-            return false;
-        deliverToParentDownstream(p, up_pkt);
-        return true;
-    }
     if (dest_cid == 0) {
-        const cmod = guest_mod.containment_mod;
+        if (g.hasParent() and allow_up) {
+            if (!inspect.sanitizeUpwardChildFrameInPlace(g, pkt_buf)) {
+                return false;
+            }
+        }
         if (port == .downstream_switch) {
             const s = g.tree_lock.lock();
+            defer g.tree_lock.unlock(s);
             var it = g.children.start;
             while (it) |node| : (it = node.next) {
                 const ch = node.contents;
-                if (!ch.isNetIsolated() and ch.getNetUpstreamCid() == 0 and
+                if (ch.loadState() == .valid and !ch.isNetIsolated() and
+                    ch.getNetUpstreamCid() == 0 and
                     cmod.effectiveContainmentMode(ch) != .jail)
                 {
                     deliverToChildUpstream(ch, pkt_buf);
                 }
             }
-            g.tree_lock.unlock(s);
         }
-        if (allow_up) if (g.parent) |p| {
-            const up_pkt = sanitizeUpwardChildFrame(
-                g,
-                pkt_buf,
-                &up_scratch,
-            ) orelse return false;
-            if (self_upstream == 0 and !p.isNetIsolated()) {
-                deliverToParentDownstream(p, up_pkt);
-            }
-            const ps = p.tree_lock.lock();
-            var pit = p.children.start;
-            while (pit) |node| : (pit = node.next) {
-                const sib = node.contents;
-                if (sib != g and !sib.isNetIsolated() and
-                    cmod.effectiveContainmentMode(sib) != .jail and
-                    (sib.local_cid == self_upstream or
-                        sib.getNetUpstreamCid() == g.local_cid))
+        if (allow_up) {
+            if (g.acquireParent()) |p| {
+                defer p.releaseRef();
+                if (self_upstream == 0 and !p.isNetIsolated() and
+                    cmod.effectiveContainmentMode(p) != .jail)
                 {
-                    deliverToChildUpstream(sib, up_pkt);
+                    deliverToParentDownstream(p, pkt_buf);
+                }
+                const ps = p.tree_lock.lock();
+                defer p.tree_lock.unlock(ps);
+                var pit = p.children.start;
+                while (pit) |node| : (pit = node.next) {
+                    const sib = node.contents;
+                    if (sib != g and sib.loadState() == .valid and
+                        !sib.isNetIsolated() and
+                        cmod.effectiveContainmentMode(sib) != .jail and
+                        (sib.local_cid == self_upstream or
+                            sib.getNetUpstreamCid() == g.local_cid))
+                    {
+                        deliverToChildUpstream(sib, pkt_buf);
+                    }
                 }
             }
-            p.tree_lock.unlock(ps);
-        };
+        }
         return true;
     } else if (dest_cid == guest_mod.CID_SELF and g.hasParent() and allow_up) {
         if (self_upstream != 0) return false;
-        const up_pkt = sanitizeUpwardChildFrame(
-            g,
-            pkt_buf,
-            &up_scratch,
-        ) orelse return false;
-        if (g.parent) |p| {
-            if (!p.isNetIsolated()) deliverToParentDownstream(p, up_pkt);
+        if (!inspect.sanitizeUpwardChildFrameInPlace(g, pkt_buf)) return false;
+        if (g.acquireParent()) |p| {
+            defer p.releaseRef();
+            if (!p.isNetIsolated() and
+                cmod.effectiveContainmentMode(p) != .jail)
+            {
+                deliverToParentDownstream(p, pkt_buf);
+            }
         }
         return true;
     } else if (dest_cid >= guest_mod.CID_FIRST_CHILD) {
-        const cmod = guest_mod.containment_mod;
         if (port == .downstream_switch) {
-            if (g.getGuestByCid(dest_cid)) |target| {
+            if (g.acquireGuestByCid(dest_cid)) |target| {
+                defer target.releaseRef();
                 const ok = !target.isNetIsolated() and
                     target.getNetUpstreamCid() == 0 and
                     cmod.effectiveContainmentMode(target) != .jail;
@@ -200,22 +185,38 @@ pub fn routeEthernetFrameOnPort(
                 return true;
             }
         }
-        if (allow_up) if (g.parent) |p| {
-            if (p.getGuestByCid(dest_cid)) |target| {
-                const allowed = target != g and !target.isNetIsolated() and
-                    cmod.effectiveContainmentMode(target) != .jail and
-                    (dest_cid == self_upstream or
-                        target.getNetUpstreamCid() == g.local_cid);
-                if (!allowed) return false;
-                const up_pkt = sanitizeUpwardChildFrame(
-                    g,
-                    pkt_buf,
-                    &up_scratch,
-                ) orelse return false;
-                deliverToChildUpstream(target, up_pkt);
-                return true;
+        if (allow_up) {
+            if (g.acquireParent()) |p| {
+                defer p.releaseRef();
+                if (p.acquireGuestByCid(dest_cid)) |target| {
+                    defer target.releaseRef();
+                    const allowed = target != g and !target.isNetIsolated() and
+                        cmod.effectiveContainmentMode(target) != .jail and
+                        (dest_cid == self_upstream or
+                            target.getNetUpstreamCid() == g.local_cid);
+                    if (!allowed) {
+                        if (dest_cid != g.local_cid and !g.isNetRouter()) {
+                            guest_mod.tripwire_mod.recordSpoofDrop(g);
+                            guest_mod.tripwire_mod.recordLateralProbe(
+                                g,
+                                dest_cid,
+                            );
+                        }
+                        return false;
+                    }
+                    if (!inspect.sanitizeUpwardChildFrameInPlace(g, pkt_buf)) {
+                        return false;
+                    }
+                    deliverToChildUpstream(target, pkt_buf);
+                    return true;
+                } else if (dest_cid != g.local_cid and
+                    dest_cid != self_upstream and !g.isNetRouter())
+                {
+                    guest_mod.tripwire_mod.recordSpoofDrop(g);
+                    guest_mod.tripwire_mod.recordLateralProbe(g, dest_cid);
+                }
             }
-        };
+        }
     }
     return false;
 }
@@ -260,30 +261,39 @@ pub fn routeVsockPacket(
     const g: *guest_mod.Guest = @ptrCast(@alignCast(mem.ctx));
     if (g.isNetIsolated()) return false;
     const cmod = guest_mod.containment_mod;
-    const jailed = cmod.effectiveContainmentMode(g) == .jail;
+    if (cmod.effectiveContainmentMode(g) == .jail) return false;
+
     const self_upstream = g.getNetUpstreamCid();
     const dst: usize = std.math.cast(usize, hdr.dst_cid) orelse return false;
-    var target: ?*guest_mod.Guest = null;
+    var target_ref: ?*guest_mod.Guest = null;
+    defer if (target_ref) |tr| tr.releaseRef();
     var auth_src_cid: u64 = g.local_cid;
+
     if (dst == sbi.CID_PARENT or (dst == sbi.CID_SELF and g.hasParent())) {
         if (self_upstream != 0) return false;
-        target = g.parent;
-    } else if (!jailed and dst >= sbi.CID_FIRST_CHILD) {
-        if (g.getGuestByCid(dst)) |child| {
-            if (child.getNetUpstreamCid() != 0) return false;
-            target = child;
+        target_ref = g.acquireParent();
+    } else if (dst >= sbi.CID_FIRST_CHILD) {
+        if (g.acquireGuestByCid(dst)) |child| {
+            if (child.getNetUpstreamCid() != 0) {
+                child.releaseRef();
+                return false;
+            }
+            target_ref = child;
             auth_src_cid = sbi.CID_PARENT;
         }
     }
-    const tgt = target orelse return false;
-    if (tgt.isNetIsolated()) return false;
+    const tgt = target_ref orelse return false;
+    if (tgt.isNetIsolated() or cmod.effectiveContainmentMode(tgt) == .jail) {
+        return false;
+    }
     var authentic_hdr = hdr.*;
     authentic_hdr.src_cid = auth_src_cid;
     authentic_hdr.len = @truncate(payload.len);
     return tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
 }
 
-test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
+test "guest/net: jail isolation, MAC/ARP stamp, IPv6 drop, & probes" {
+    _ = inspect;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const physmem = @import("../physmem.zig");
@@ -309,13 +319,16 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     const child = try parent.createChild(false, .riscv64, 1);
     defer child.deinit();
 
-    // Spoofed ARP frame sent via SBI NET_SEND path (.downstream_switch).
     var arp: [42]u8 = @splat(0);
     @memset(arp[0..6], 0xff);
     @memcpy(arp[6..12], &[_]u8{ 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 });
     arp[12] = 0x08;
     arp[13] = 0x06;
+    arp[15] = 1;
+    arp[16] = 0x08;
     arp[18] = 6;
+    arp[19] = 4;
+    arp[21] = 1;
     @memcpy(arp[22..28], &[_]u8{ 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee });
     try testing.expect(routeEthernetFrame(child, &arp, 0));
 
@@ -326,7 +339,6 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     try testing.expectEqual(@as(u8, @truncate(child.local_cid)), rx[11]);
     try testing.expectEqualSlices(u8, rx[6..12], rx[22..28]);
 
-    // 802.1Q VLAN and sub-Ethernet runt frames are rejected.
     var vlan: [32]u8 = @splat(0);
     vlan[12] = 0x81;
     vlan[13] = 0x00;
@@ -370,7 +382,11 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
     @memcpy(uni_arp[6..12], &self_mac);
     uni_arp[12] = 0x08;
     uni_arp[13] = 0x06;
+    uni_arp[15] = 1;
+    uni_arp[16] = 0x08;
     uni_arp[18] = 6;
+    uni_arp[19] = 4;
+    uni_arp[21] = 1;
     @memcpy(uni_arp[ARP_THA_OFFSET..ARP_THA_END], &ch_mac);
     deliverToChildUpstream(child, &uni_arp);
     const un = child.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
@@ -391,4 +407,36 @@ test "guest/net: stamps MAC and ARP SHA on NET_SEND and blocks 802.1Q" {
         &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
         rx[0..6],
     );
+
+    var syn_pkt: [54]u8 = @splat(0);
+    syn_pkt[12] = 0x08;
+    syn_pkt[13] = 0x00;
+    syn_pkt[14] = 0x45;
+    syn_pkt[23] = IP_PROTO_TCP;
+    @memcpy(syn_pkt[26..30], &[_]u8{ 10, 0, 3, 2 });
+    @memcpy(syn_pkt[30..34], &[_]u8{ 10, 0, 3, 1 });
+    syn_pkt[36] = 0;
+    syn_pkt[37] = PORT_SSH;
+    syn_pkt[47] = TCP_SYN_BIT;
+    try testing.expect(!routeEthernetFrame(child, &syn_pkt, 0));
+    try testing.expectEqual(
+        @as(u16, 2),
+        guest_mod.tripwire_mod.loadSecurityTrapCount(child),
+    );
+    syn_pkt[36] = @intCast(PORT_LLM_PROXY >> 8);
+    syn_pkt[37] = @intCast(PORT_LLM_PROXY & 0xff);
+    try testing.expect(routeEthernetFrame(child, &syn_pkt, 0));
+    @memcpy(syn_pkt[30..34], &[_]u8{ 140, 82, 113, 4 });
+    syn_pkt[36] = 0;
+    syn_pkt[37] = PORT_SSH;
+    try testing.expect(routeEthernetFrame(child, &syn_pkt, 0));
+
+    // Jailed children are completely cut off from L2 upward and vsock.
+    guest_mod.containment_mod.setGuestContainmentMode(child, .jail);
+    try testing.expect(!routeEthernetFrame(child, &arp, 0));
+    try testing.expect(!routeEthernetFrame(child, &syn_pkt, 0));
+    hdr.dst_cid = sbi.CID_PARENT;
+    try testing.expect(!routeVsockPacket(&child.vsock, &hdr, "no"));
+    hdr.dst_cid = child.local_cid;
+    try testing.expect(!routeVsockPacket(&parent.vsock, &hdr, "no"));
 }

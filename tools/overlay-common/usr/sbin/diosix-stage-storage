@@ -80,14 +80,25 @@ stage_diskless() {
         return 1
     fi
 
+    sums_sha=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+        sed -n 's/^diosix\.sums_sha256=//p' | head -n 1)
+    if [ -n "$sums_sha" ]; then
+        if ! printf '%s  %s\n' "$sums_sha" "$sha_file" | \
+             sha256sum -c - >/dev/null 2>&1; then
+            rm -f "$sha_file"
+            echo "Error: SHA-256 mismatch on ${boot_srv}/SHA256SUMS" >&2
+            return 1
+        fi
+    fi
+
     fetch_verified_file \
         "${boot_srv}/images/diosix-node.elf" \
         "images/diosix-node.elf" \
         "${STATE_DIR}/images/diosix-node.elf" \
         0755 "$sha_file" 1 || return 1
 
-    if grep -Eq '(^|[[:space:]])(diosix\.mode=dev|diosix\.dev_keys=1)($|[[:space:]])' \
-       /proc/cmdline 2>/dev/null; then
+    if tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+       grep -Eq '^(diosix\.mode=dev|diosix\.dev_keys=1)$'; then
         fetch_verified_file \
             "${boot_srv}/keys/dev_authorized_keys" \
             "keys/dev_authorized_keys" \

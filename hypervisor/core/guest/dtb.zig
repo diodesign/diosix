@@ -14,7 +14,8 @@ pub const MAX_DT_ITER_DEPTH: usize = 10;
 const BASE_RISCV_BOOTARGS =
     "console=hvc0 rootfstype=ramfs cma=32M no4lvl maxcpus={} " ++
     "lpj=50000 rcupdate.rcu_cpu_stall_suppress=1 rcutree.kthread_prio=1 " ++
-    "unaligned_scalar_speed=fast video=1280x800 vt.global_cursor_default=0{s}";
+    "unaligned_scalar_speed=fast video=1280x800 vt.global_cursor_default=0 " ++
+    "ipv6.disable=1{s}";
 
 fn isHostSerialNode(device_tree: *const dt.DeviceTree, path: []const u8) bool {
     const base_name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx|
@@ -337,6 +338,9 @@ test "buildRiscvGuestDtb rewrites memory, bootargs, and CPU nodes" {
     );
     try std.testing.expect(
         std.mem.indexOf(u8, bootargs, "console=hvc0") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, bootargs, "ipv6.disable=1") != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, bootargs, "earlycon") == null,

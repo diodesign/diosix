@@ -145,10 +145,31 @@ pub fn writeFileRelConfined(
             linux.write(tfd, content.ptr + off, content.len - off),
         );
         if (w_s <= 0) {
+            if (w_s < 0 and @as(usize, @intCast(-w_s)) ==
+                @backingInt(linux.E.INTR))
+            {
+                continue;
+            }
             write_ok = false;
             break;
         }
         off += @intCast(w_s);
+    }
+    if (write_ok) {
+        while (true) {
+            const fs_s: isize = @bitCast(linux.fsync(tfd));
+            if (fs_s < 0 and @as(usize, @intCast(-fs_s)) ==
+                @backingInt(linux.E.INTR))
+            {
+                continue;
+            }
+            if (fs_s < 0 and @as(usize, @intCast(-fs_s)) !=
+                @backingInt(linux.E.INVAL))
+            {
+                write_ok = false;
+            }
+            break;
+        }
     }
     _ = linux.close(tfd);
     if (!write_ok) {
@@ -162,6 +183,7 @@ pub fn writeFileRelConfined(
         _ = linux.unlinkat(dir_fd, tmp_z.ptr, 0);
         return false;
     }
+    _ = linux.fsync(dir_fd);
     return true;
 }
 

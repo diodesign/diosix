@@ -24,6 +24,8 @@ pub const board = @import("board.zig");
 pub const agent = @import("agent.zig");
 pub const swarm = @import("swarm.zig");
 pub const personal = @import("personal.zig");
+pub const tripwire = @import("tripwire.zig");
+pub const dns = @import("dns.zig");
 const main_tests = @import("tests/main.zig");
 
 pub const CID_PARENT = common.CID_PARENT;
@@ -84,6 +86,8 @@ pub const Command = enum {
     agent,
     swarm,
     personal,
+    tripwire,
+    dns,
     quota,
     @"drop-trust",
     poweroff,
@@ -100,6 +104,14 @@ const ResolveOption = enum {
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    const linux = std.os.linux;
+    const sigpipe_ign: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.IGN },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.PIPE, &sigpipe_ign, null);
+
     const argv = init.args.vector;
     if (argv.len > 0) {
         common.setExeName(argv[0]);
@@ -169,6 +181,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .agent => try agent.cmdAgent(&client, argv[2..]),
             .swarm => try swarm.cmdSwarm(&client, argv[2..]),
             .personal => try personal.cmdPersonal(&client, argv[2..]),
+            .tripwire => try tripwire.cmdTripwire(&client, argv[2..]),
+            .dns => try dns.cmdDns(&client, argv[2..]),
             .quota => {
                 var target_cid: usize = 1;
                 if (argv.len >= 3 and
@@ -222,7 +236,7 @@ pub fn formatUsage(
     allocator: std.mem.Allocator,
     exe_name: []const u8,
 ) ![]u8 {
-    return allocator.print(
+    const tmpl =
         \\{s}: Diosix type-1 hypervisor guest management CLI
         \\
         \\Usage:
@@ -274,11 +288,9 @@ pub fn formatUsage(
         \\      delete <name>                    Delete image or ISO
         \\
         \\  {s} auth <subcmd> [options]          Manage passkey authentication
-        \\      status [--json]                  Show passkey security posture
-        \\      list [--json]                    List enrolled passkeys
-        \\      enroll [options]                 Enroll FIDO2/TPM/QR passkey
-        \\      challenge [--json]               Generate 256-bit UART nonce
-        \\      verify <sig-hex> [--json]        Verify Ed25519 signature
+        \\      status | list [--json]           Show posture or enrolled keys
+        \\      enroll --pqc [options]           Enroll CNSA 2.0 ML-DSA-87 key
+        \\      challenge | sign | verify        Generate, sign & verify nonce
         \\
         \\  {s} snapshot <subcmd> [options]      Manage VM state snapshots
         \\      save <name|cid> [snap_id]        Save running VM checkpoint
@@ -287,6 +299,7 @@ pub fn formatUsage(
         \\      delete <snap_id>                 Delete saved snapshot
         \\
         \\  {s} host info [--json]               Display host hardware & HV info
+        \\  {s} host pqc [--json]                Audit CNSA 2.0 / PQC posture
         \\  {s} host install [options]           Install Diosix to host storage
         \\  {s} host reboot                      Reboot physical machine
         \\  {s} host poweroff / shutdown         Power off physical machine
@@ -321,21 +334,24 @@ pub fn formatUsage(
         \\      status | ask | step | run        Inspect, query, or run agent
         \\      proxy [--port 8081] [--daemon]   Serve child LLM proxy
         \\
-        \\  {s} swarm <subcmd> [options]         Multi-host Ed25519 fleet mesh
+        \\  {s} swarm <subcmd> [options]         Multi-host PQC fleet mesh
         \\      status | join | propose | sync   Coordinate multi-host swarms
         \\      serve [--port 8486] [--daemon]   Run fleet coordination server
+        \\
+        \\  {s} tripwire <subcmd> [options]      Honeytokens, Andon cord & FIM
+        \\      status | seed | verify | check   Inspect traps & guest integrity
+        \\      fim | poll | events | siem       Manage FIM, traps & SIEM
+        \\      ids | decoy | dns                Flow/heartbeat IDS, decoy & DNS
+        \\
+        \\  {s} dns <subcmd> [options]           DNS canary & exfil guard (:53)
+        \\      serve | status | policy | allow  Daemon & per-child allowlist
+        \\      canary | query                   Manage canary domains & resolve
         \\
         \\  {s} drop-trust                       Relinquish hardware trust
         \\  {s} help                             Show this help message
         \\
-    , .{
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-        exe_name, exe_name, exe_name, exe_name, exe_name,
-    });
+    ;
+    return std.mem.replaceOwned(u8, allocator, tmpl, "{s}", exe_name);
 }
 
 test "help text is formatted in full and is not truncated" {

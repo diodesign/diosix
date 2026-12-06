@@ -30,6 +30,7 @@ fn ensureGuestDramRangeMapped(
     g: *guest_mod.Guest,
     addr: usize,
     len: usize,
+    req_perm: u64,
 ) bool {
     if (len == 0 or g.space.mode != .h_paging or g.space.base_hpa != 0) {
         return true;
@@ -47,11 +48,28 @@ fn ensureGuestDramRangeMapped(
         {
             return false;
         }
-        const allow_2m = g.checkRamQuota(sv39x4.MEGAPAGE_PAGES);
-        if (!allow_2m and !g.checkRamQuota(1)) return false;
-        const mapped = g.space.handleFaultPages(page_gpa, allow_2m) catch
+        var reserved: usize = 0;
+        if (g.tryReserveRamQuota(sv39x4.MEGAPAGE_PAGES)) {
+            reserved = sv39x4.MEGAPAGE_PAGES;
+        } else if (g.tryReserveRamQuota(1)) {
+            reserved = 1;
+        } else {
             return false;
-        if (mapped > 0) g.consumeQuota(mapped, 0);
+        }
+        const allow_2m = (reserved == sv39x4.MEGAPAGE_PAGES);
+        const mapped = g.space.handleFaultPages(
+            page_gpa,
+            req_perm,
+            allow_2m,
+        ) catch {
+            g.releaseQuota(reserved, 0);
+            return false;
+        };
+        if (mapped < reserved) {
+            g.releaseQuota(reserved - mapped, 0);
+        } else if (mapped > reserved) {
+            g.consumeQuota(mapped - reserved, 0);
+        }
         if (!builtin.is_test) {
             if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
                 if (mapped > 1) {
@@ -85,7 +103,9 @@ fn ensureGuestDramRangeMapped(
 pub fn guestReadMemory(ctx: *anyopaque, gpa: u64, buf: []u8) bool {
     const g: *guest_mod.Guest = @ptrCast(@alignCast(ctx));
     const addr: usize = std.math.cast(usize, gpa) orelse return false;
-    if (!ensureGuestDramRangeMapped(g, addr, buf.len)) return false;
+    if (!ensureGuestDramRangeMapped(g, addr, buf.len, sv39x4.PTEFlags.read)) {
+        return false;
+    }
     g.space.copyFromGuest(buf, addr) catch return false;
     return true;
 }
@@ -93,7 +113,8 @@ pub fn guestReadMemory(ctx: *anyopaque, gpa: u64, buf: []u8) bool {
 pub fn guestWriteMemory(ctx: *anyopaque, gpa: u64, buf: []const u8) bool {
     const g: *guest_mod.Guest = @ptrCast(@alignCast(ctx));
     const addr: usize = std.math.cast(usize, gpa) orelse return false;
-    if (!ensureGuestDramRangeMapped(g, addr, buf.len)) return false;
+    const rw_perm = sv39x4.PTEFlags.read | sv39x4.PTEFlags.write;
+    if (!ensureGuestDramRangeMapped(g, addr, buf.len, rw_perm)) return false;
     g.space.copyToGuest(addr, buf) catch return false;
     return true;
 }
@@ -117,6 +138,46 @@ pub fn initVirtualDevices(self: *guest_mod.Guest) void {
     self.net_dev.tx_fn = onVirtioNetTx;
 }
 
+fn parseIpv4Be(raw: []const u8) ?u32 {
+    const s = std.mem.trim(u8, raw, " \t\r");
+    var it = std.mem.splitScalar(u8, s, '.');
+    var val: u32 = 0;
+    for (0..4) |_| {
+        const tok = it.next() orelse return null;
+        const oct = std.fmt.parseInt(u8, tok, 10) catch return null;
+        val = (val << 8) | oct;
+    }
+    if (it.next() != null) return null;
+    return val;
+}
+
+fn syncNetPolicyFromManifest(self: *guest_mod.Guest, data: []const u8) void {
+    var net_ip: u32 = 0;
+    var net_gw: u32 = 0;
+    var net_router = false;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, t, "# diosix-net-ip:")) {
+            if (parseIpv4Be(t["# diosix-net-ip:".len..])) |ip| net_ip = ip;
+        } else if (std.mem.startsWith(u8, t, "# diosix-net-gateway:")) {
+            if (parseIpv4Be(t["# diosix-net-gateway:".len..])) |gw| {
+                net_gw = gw;
+            }
+        } else if (std.mem.startsWith(u8, t, "# diosix-net-mode:")) {
+            const m = std.mem.trim(
+                u8,
+                t["# diosix-net-mode:".len..],
+                " \t\r",
+            );
+            net_router = std.mem.eql(u8, m, "router");
+        }
+    }
+    self.setNetAssignedIpv4(net_ip);
+    self.setNetGatewayIpv4(net_gw);
+    self.setNetRouter(net_router);
+}
+
 pub fn setManifest(self: *guest_mod.Guest, data: []const u8) !void {
     if (data.len > guest_mod.MAX_MANIFEST_SIZE_BYTES) {
         return error.ManifestTooLarge;
@@ -128,6 +189,7 @@ pub fn setManifest(self: *guest_mod.Guest, data: []const u8) !void {
         defer self.manifest_lock.unlock(s);
         const old = self.manifest;
         self.manifest = new_buf;
+        syncNetPolicyFromManifest(self, data);
         break :blk old;
     };
     if (old_buf) |m| self.allocator.free(m);
@@ -208,9 +270,11 @@ pub fn stop(self: *guest_mod.Guest) void {
 }
 
 pub fn resetForRun(self: *guest_mod.Guest, entry: usize, dtb: usize) void {
-    self.state = .valid;
+    @atomicStore(guest_mod.GuestState, &self.state, .valid, .release);
     self.initial_entry_point = entry;
     self.initial_dtb_ptr = dtb;
+    guest_mod.tripwire_mod.resetTripwireState(self);
+    if (self.loadParent()) |p| p.security_events.purgeCid(self.local_cid);
     self.uart = .{
         .guest_id = self.id,
         .out_ctx = self,
@@ -306,12 +370,19 @@ test "guest quota management, H-mode OOM, PMP, manifest, and VMID guard" {
     try child.setQuota(.{
         .target_cid = sbi.CID_SELF,
         .max_ram_pages = 512,
-        .max_vcpus = 1,
+        .max_vcpus = 2,
         .max_child_depth = 2,
         .max_descendants = 5,
     });
     try testing.expectEqual(@as(usize, 512), child.quotas.max_ram_pages);
-    try testing.expectEqual(@as(usize, 1), child.quotas.max_vcpus);
+    try testing.expectEqual(@as(usize, 2), child.quotas.max_vcpus);
+    try testing.expectError(
+        error.AccessDenied,
+        child.setQuota(.{
+            .target_cid = sbi.CID_SELF,
+            .max_vcpus = 1,
+        }),
+    );
 
     try testing.expectError(
         error.AccessDenied,

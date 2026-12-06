@@ -45,7 +45,7 @@ static long handle_get_info(unsigned long arg)
 {
     struct guest_info *kinfo = kzalloc(sizeof(*kinfo), GFP_KERNEL);
     phys_addr_t pa;
-    unsigned long target_cid = DIOSIX_CID_SELF;
+    unsigned long target_cid;
     struct sbiret ret;
 
     if (!kinfo)
@@ -59,8 +59,7 @@ static long handle_get_info(unsigned long arg)
         kfree(kinfo);
         return -EINVAL;
     }
-    if (kinfo->guest_id > 0)
-        target_cid = (unsigned long)kinfo->guest_id;
+    target_cid = (unsigned long)kinfo->guest_id;
 
     pa = virt_to_phys(kinfo);
     ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_GET_INFO, target_cid,
@@ -215,6 +214,7 @@ static long handle_wait_event(unsigned long arg)
     struct wait_event_args wargs;
     struct diosix_event *kev = kzalloc(sizeof(*kev), GFP_KERNEL);
     phys_addr_t pa;
+    unsigned long poll_arg;
     struct sbiret ret;
     long ret_val = 0;
 
@@ -225,13 +225,21 @@ static long handle_wait_event(unsigned long arg)
         kfree(kev);
         return -EFAULT;
     }
+    if (wargs.flags & ~(DIOSIX_WAIT_FLAG_NONBLOCK |
+                        DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG)) {
+        kfree(kev);
+        return -EINVAL;
+    }
 
+    poll_arg = (unsigned long)wargs.target_cid;
+    if (wargs.flags & DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG)
+        poll_arg |= DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG;
     pa = virt_to_phys(kev);
 
     while (1) {
         ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_POLL_EVENT,
                         (unsigned long)pa, sizeof(*kev),
-                        wargs.target_cid, 0, 0, 0);
+                        poll_arg, 0, 0, 0);
         if (ret.error) {
             ret_val = diosix_sbi_to_errno(ret.error);
             break;
@@ -354,7 +362,7 @@ static const struct file_operations diosix_fops = {
     .release        = diosix_release,
     .mmap           = diosix_child_mem_mmap,
     .unlocked_ioctl = diosix_ioctl,
-    .compat_ioctl   = diosix_ioctl,
+    .compat_ioctl   = compat_ptr_ioctl,
 };
 
 static struct miscdevice diosix_dev = {

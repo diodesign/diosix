@@ -10,7 +10,7 @@ allowed-tools: dsx-charter dsx-board report_board
 
 Every swarm mission runs under a Principal-signed `charter.toml` (or signed
 directory mission bundle staged at `/var/lib/diosix/charter/bundle/`) whose
-SHA-256 digest and mission invariants are sealed in M-mode.
+SHA-384 digest and mission invariants are sealed in M-mode.
 
 ## Trust Hierarchy (Never Invert)
 
@@ -59,7 +59,7 @@ a `principal_contract_breach` event naming `clause`, `details`, and
 ## Amendments & Deterministic Anti-Ransomware Vetoes
 
 - Runtime charter updates (`version > active.version`) require BOTH a valid
-  Principal Ed25519 signature (`[charter]`) AND conserved physical-RAM
+  Principal ML-DSA-87 signature (`[charter]`) AND conserved physical-RAM
   quota-stake approval (`>= stake_quorum_pct`, default `67%`) via
   `VOTE_MISSION`.
 - `dsx agent step` and M-mode independently reject any charter proposal that:

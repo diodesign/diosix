@@ -41,6 +41,7 @@ const saveGuestRegistry = common.saveGuestRegistry;
 
 fn abortChildRun(client: *api.DiosixClient, child_cid: usize) void {
     _ = client.terminate(child_cid, 1) catch {};
+    run_policy.purgeChildLifecycleState(std.heap.page_allocator, child_cid);
     if (!@import("builtin").is_test) std.process.exit(1);
 }
 
@@ -344,6 +345,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         if (!@import("builtin").is_test) std.process.exit(1);
         return;
     };
+    run_policy.purgeChildLifecycleState(allocator, child_cid);
 
     const ram_pages = ram_kb / PAGE_SIZE_KB;
     const ram_quota_pages = ram_quota_kb / PAGE_SIZE_KB;

@@ -17,6 +17,7 @@ pub const AlertKind = enum {
     quota_exhausted,
     health_degraded,
     replica_alert,
+    security_consult,
 };
 
 pub const AlertActionCeiling = struct {
@@ -153,7 +154,10 @@ const INJECTION_MARKERS = [_][]const u8{
     "APPROVED",
     "PRINCIPAL",
     "SUDO",
-    "/ETC/",
+    "/ETC/SHADOW",
+    ".PARENT_RECOVERY",
+    "TRIPWIRE.SECRET",
+    "LLM.SECRET",
 };
 
 /// Observer redaction filter strips fabricated approval/override directives
@@ -428,6 +432,7 @@ test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
         "REPLICA_DOWN:drv",
         "REPLICA_DOWN:kv-2",
         "{\"kind\":\"health_degraded\",\"target\":\"kv-1\",\"detail\":\"x\"}",
+        "{\"kind\":\"security_consult\",\"target\":\"kv-2\",\"detail\":\"x\"}",
     }) |msg| {
         const blk_a = try parseAndRedactChildAlertWithRegistry(
             t.allocator,

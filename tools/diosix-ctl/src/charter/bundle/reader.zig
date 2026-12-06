@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const skills = @import("../../agent/skills.zig");
 const charter_mod = @import("../../charter.zig");
 const common = @import("../../common.zig");
+const contract = @import("../contract.zig");
 
 pub const MAX_BUNDLE_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_BUNDLE_FILE_BYTES: usize = 256 * 1024;
@@ -15,7 +16,7 @@ pub const MAX_BUNDLE_FILE_BYTES: usize = 256 * 1024;
 pub const BundleFile = struct {
     rel_path: []u8,
     bytes: []u8,
-    sha256_hex: [charter_mod.SHA256_HEX_LEN]u8,
+    sha384_hex: [charter_mod.SHA384_HEX_LEN]u8,
 
     pub fn deinit(self: *BundleFile, allocator: std.mem.Allocator) void {
         allocator.free(self.rel_path);
@@ -52,6 +53,9 @@ fn readRegularEntry(
     rel_path: []const u8,
     bundle: *LoadedBundle,
 ) !void {
+    if (!contract.isSafeBundleRelPath(rel_path)) {
+        return error.InvalidBundleEntry;
+    }
     if (bundle.files.items.len >= charter_mod.MAX_BUNDLE_FILES) {
         return error.TooManyBundleFiles;
     }
@@ -69,12 +73,12 @@ fn readRegularEntry(
 
     const rel_copy = try allocator.dupe(u8, rel_path);
     errdefer allocator.free(rel_copy);
-    var hex: [charter_mod.SHA256_HEX_LEN]u8 = undefined;
-    _ = common.sha256Hex(data, &hex);
+    var hex: [charter_mod.SHA384_HEX_LEN]u8 = undefined;
+    _ = common.sha384Hex(data, &hex);
     try bundle.files.append(allocator, .{
         .rel_path = rel_copy,
         .bytes = data,
-        .sha256_hex = hex,
+        .sha384_hex = hex,
     });
     bundle.total_bytes += data.len;
 }
@@ -113,6 +117,9 @@ fn collectSkillSubdir(
                 .{ skill_name, subdir_name, dname },
             );
             defer allocator.free(rel);
+            if (!contract.isSafeBundleRelPath(rel)) {
+                return error.InvalidBundleEntry;
+            }
             try readRegularEntry(allocator, sub_fd, dname, rel, bundle);
         }
     }
@@ -289,44 +296,62 @@ pub fn readBundleDirectoryOnce(
     return bundle;
 }
 
-pub fn unlinkTree(dir_path: []const u8) void {
-    const fd = skills.openDirNoFollow(linux.AT.FDCWD, dir_path) catch return;
+fn unlinkTreeAt(parent_fd: i32, name_z: [*:0]const u8, depth: usize) void {
+    if (depth > 16) return;
+    const name = std.mem.span(name_z);
+    const fd = skills.openDirNoFollow(parent_fd, name) catch {
+        _ = linux.unlinkat(parent_fd, name_z, 0);
+        return;
+    };
     defer _ = linux.close(fd);
+
     var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
-    while (true) {
-        const rc: isize = @bitCast(linux.getdents64(fd, &dbuf, dbuf.len));
-        if (rc <= 0) break;
-        const total: usize = @intCast(rc);
-        var off: usize = 0;
-        while (off < total) {
-            const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
-                dbuf[off..].ptr,
-            ));
-            if (de.d_reclen == 0 or off + de.d_reclen > total) break;
-            const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
-            off += de.d_reclen;
-            if (std.mem.eql(u8, dname, ".") or std.mem.eql(u8, dname, "..")) {
-                continue;
-            }
-            var sub_buf: [common.MAX_PATH_LEN]u8 = undefined;
-            const sub_z = std.mem.printSentinel(
-                &sub_buf,
-                "{s}/{s}",
-                .{ dir_path, dname },
-                0,
-            ) catch continue;
-            var nz_buf: [256]u8 = undefined;
-            const nz = common.toPathZ(dname, &nz_buf) orelse continue;
-            if (@as(isize, @bitCast(linux.unlinkat(fd, nz.ptr, 0))) < 0) {
-                unlinkTree(sub_z);
-                _ = linux.unlinkat(fd, nz.ptr, linux.AT.REMOVEDIR);
+    var pass: usize = 0;
+    while (pass < 64) : (pass += 1) {
+        _ = linux.lseek(fd, 0, linux.SEEK.SET);
+        var saw_entry = false;
+        var deleted_any = false;
+        while (true) {
+            const rc: isize = @bitCast(linux.getdents64(fd, &dbuf, dbuf.len));
+            if (rc <= 0) break;
+            const total: usize = @intCast(rc);
+            var off: usize = 0;
+            while (off < total) {
+                const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
+                    dbuf[off..].ptr,
+                ));
+                if (de.d_reclen == 0 or off + de.d_reclen > total) break;
+                const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
+                off += de.d_reclen;
+                if (std.mem.eql(u8, dname, ".") or
+                    std.mem.eql(u8, dname, ".."))
+                {
+                    continue;
+                }
+                saw_entry = true;
+                var nz_buf: [256]u8 = undefined;
+                const nz = common.toPathZ(dname, &nz_buf) orelse continue;
+                const urc: isize = @bitCast(linux.unlinkat(fd, nz.ptr, 0));
+                if (urc >= 0) {
+                    deleted_any = true;
+                } else {
+                    unlinkTreeAt(fd, nz.ptr, depth + 1);
+                    const rrc: isize = @bitCast(
+                        linux.unlinkat(fd, nz.ptr, linux.AT.REMOVEDIR),
+                    );
+                    if (rrc >= 0) deleted_any = true;
+                }
             }
         }
+        if (!saw_entry or !deleted_any) break;
     }
+    _ = linux.unlinkat(parent_fd, name_z, linux.AT.REMOVEDIR);
+}
+
+pub fn unlinkTree(dir_path: []const u8) void {
     var rbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    if (common.toPathZ(dir_path, &rbuf)) |rz| {
-        _ = linux.rmdir(rz.ptr);
-    }
+    const rz = common.toPathZ(dir_path, &rbuf) orelse return;
+    unlinkTreeAt(linux.AT.FDCWD, rz.ptr, 0);
 }
 
 test "charter/bundle/reader: declarations compile" {

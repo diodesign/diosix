@@ -11,6 +11,30 @@ pub const MAX_PATH_LEN: usize = output.MAX_PATH_LEN;
 pub const DEFAULT_FILE_MODE: usize = 0o644;
 pub const PRIVATE_FILE_MODE: usize = 0o600;
 
+fn fillRandomBytes(out: []u8) !void {
+    const gr_rc = linux.getrandom(out.ptr, out.len, 0);
+    const gr_signed: isize = @bitCast(gr_rc);
+    if (gr_signed == @as(isize, @intCast(out.len))) return;
+
+    const fd_res = linux.open(
+        "/dev/urandom",
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    const fd_signed: isize = @bitCast(fd_res);
+    if (fd_signed < 0) return error.EntropyUnavailable;
+    const fd: i32 = @intCast(fd_signed);
+    defer _ = linux.close(fd);
+    var total: usize = 0;
+    while (total < out.len) {
+        const rc = linux.read(fd, out.ptr + total, out.len - total);
+        const r_s: isize = @bitCast(rc);
+        if (r_s < 0 and linux.errno(rc) == .INTR) continue;
+        if (r_s <= 0) return error.EntropyUnavailable;
+        total += @intCast(r_s);
+    }
+}
+
 pub fn writeFileWithMode(
     path: []const u8,
     content: []const u8,
@@ -20,12 +44,15 @@ pub fn writeFileWithMode(
     const zpath = output.toPathZ(path, &path_buf) orelse
         return error.PathTooLong;
 
+    var rnd: [8]u8 = undefined;
+    try fillRandomBytes(&rnd);
+    const hex = std.fmt.bytesToHex(rnd, .lower);
+
     var raw_tmp_buf: [MAX_PATH_LEN]u8 = undefined;
-    const pid = linux.getpid();
     const raw_tmp = std.fmt.bufPrint(
         &raw_tmp_buf,
-        "{s}.tmp.{d}",
-        .{ path, pid },
+        "{s}.tmp.{s}",
+        .{ path, &hex },
     ) catch return error.PathTooLong;
     var tmp_buf: [MAX_PATH_LEN]u8 = undefined;
     const tmp_slice = output.toPathZ(raw_tmp, &tmp_buf) orelse
@@ -34,7 +61,9 @@ pub fn writeFileWithMode(
     const flags: linux.O = .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
-        .TRUNC = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
     };
     const fd_res = linux.open(tmp_slice.ptr, flags, @intCast(mode));
     const fd_signed: isize = @bitCast(fd_res);
@@ -52,6 +81,7 @@ pub fn writeFileWithMode(
             const rem = content.len - written;
             const rc = linux.write(fd, content.ptr + written, rem);
             const signed_rc: isize = @bitCast(rc);
+            if (signed_rc < 0 and linux.errno(rc) == .INTR) continue;
             if (signed_rc <= 0) return error.WriteFailed;
             written += @intCast(signed_rc);
         }
@@ -76,10 +106,9 @@ pub fn ensureDirRecursive(path: []const u8) void {
     var i: usize = 1;
     while (i <= path.len) : (i += 1) {
         if (i == path.len or path[i] == '/') {
-            @memcpy(buf[0..i], path[0..i]);
-            buf[i] = 0;
-            const z: [*:0]const u8 = @ptrCast(buf[0..i :0]);
-            _ = linux.mkdir(z, 0o755);
+            if (output.toPathZ(path[0..i], &buf)) |z| {
+                _ = linux.mkdir(z.ptr, 0o755);
+            }
         }
     }
 }
@@ -90,11 +119,65 @@ pub fn ensureParentDir(file_path: []const u8) void {
     }
 }
 
-/// Exclusive advisory file lock backed by `flock(2)`.
+const SHARED_TRAVERSAL_DIRS = [_][]const u8{
+    "/",
+    "/tmp",
+    "/var/tmp",
+    "/etc",
+    "/etc/diosix",
+    "/run",
+    "/var/run",
+    "/run/diosix",
+    "/run/diosix/agent",
+    "/run/diosix/charter",
+    "/var",
+    "/var/log",
+    "/var/lib",
+    "/var/lib/diosix",
+    "/var/lib/diosix/charter",
+    "/var/lib/diosix/agent",
+};
+
+/// Returns true if `raw_path` names a shared multi-UID traversal directory
+/// that must never be `chmod 0o700`.
+pub fn isSharedTraversalDir(raw_path: []const u8) bool {
+    var trimmed = raw_path;
+    while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    for (SHARED_TRAVERSAL_DIRS) |shared| {
+        if (std.mem.eql(u8, trimmed, shared)) return true;
+    }
+    return false;
+}
+
+pub fn ensurePrivateDir(path: []const u8) void {
+    if (path.len == 0 or path.len >= MAX_PATH_LEN) return;
+    if (isSharedTraversalDir(path)) {
+        ensureDirRecursive(path);
+        return;
+    }
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        if (slash > 0) ensureDirRecursive(path[0..slash]);
+    }
+    var buf: [MAX_PATH_LEN]u8 = undefined;
+    if (output.toPathZ(path, &buf)) |z| {
+        _ = linux.mkdir(z.ptr, 0o700);
+        _ = linux.chmod(z.ptr, 0o700);
+    }
+}
+
+pub fn ensurePrivateParentDir(file_path: []const u8) void {
+    if (std.mem.lastIndexOfScalar(u8, file_path, '/')) |slash| {
+        if (slash > 0) ensurePrivateDir(file_path[0..slash]);
+    }
+}
+
+/// Advisory file lock backed by `flock(2)`.
 pub const FileLock = struct {
     fd: i32,
 
-    pub fn acquireExclusive(lock_path: []const u8) !FileLock {
+    fn acquireWithOp(lock_path: []const u8, lock_op: i32) !FileLock {
         ensureParentDir(lock_path);
         var z_buf: [MAX_PATH_LEN]u8 = undefined;
         const z = output.toPathZ(lock_path, &z_buf) orelse
@@ -111,13 +194,30 @@ pub const FileLock = struct {
         errdefer _ = linux.close(fd);
 
         while (true) {
-            const rc = linux.flock(fd, std.posix.LOCK.EX);
+            const rc = linux.flock(fd, lock_op);
             const signed_rc: isize = @bitCast(rc);
             if (signed_rc >= 0) break;
-            if (linux.errno(rc) == .INTR) continue;
+            const err = linux.errno(rc);
+            if (err == .INTR) continue;
+            if (err == .AGAIN) return error.WouldBlock;
             return error.LockFailed;
         }
         return .{ .fd = fd };
+    }
+
+    pub fn acquireExclusive(lock_path: []const u8) !FileLock {
+        return acquireWithOp(lock_path, std.posix.LOCK.EX);
+    }
+
+    pub fn tryAcquireExclusive(lock_path: []const u8) !FileLock {
+        return acquireWithOp(
+            lock_path,
+            std.posix.LOCK.EX | std.posix.LOCK.NB,
+        );
+    }
+
+    pub fn acquireShared(lock_path: []const u8) !FileLock {
+        return acquireWithOp(lock_path, std.posix.LOCK.SH);
     }
 
     pub fn release(self: *FileLock) void {
@@ -128,8 +228,9 @@ pub const FileLock = struct {
     }
 };
 
-test "common/flock: acquireExclusive and release round-trip" {
+test "common/flock: shared traversal guard and FileLock round-trip" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
     const lock_path = "/tmp/diosix-test-common.lock";
     var z_buf: [MAX_PATH_LEN]u8 = undefined;
     const pz = output.toPathZ(lock_path, &z_buf).?;
@@ -139,4 +240,62 @@ test "common/flock: acquireExclusive and release round-trip" {
     lk.release();
     // Releasing twice must be a safe no-op.
     lk.release();
+
+    try t.expect(isSharedTraversalDir("/tmp"));
+    try t.expect(isSharedTraversalDir("/tmp/"));
+    try t.expect(isSharedTraversalDir("/run/diosix"));
+    try t.expect(isSharedTraversalDir("/etc/diosix"));
+    try t.expect(isSharedTraversalDir("/var/log"));
+    try t.expect(isSharedTraversalDir("/run/diosix/agent"));
+    try t.expect(!isSharedTraversalDir("/var/lib/diosix/keys"));
+    try t.expect(!isSharedTraversalDir("/var/lib/diosix/tripwire"));
+    try t.expect(!isSharedTraversalDir("/root/.ssh"));
+    try t.expect(!isSharedTraversalDir("/run/diosix/tripwire/canaries"));
+
+    var tmp_st_before: linux.Statx = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.statx(
+            linux.AT.FDCWD,
+            "/tmp",
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .MODE = true },
+            &tmp_st_before,
+        ))),
+    );
+    const priv_dir = "/tmp/diosix-test-privdir";
+    _ = linux.rmdir(priv_dir);
+    defer _ = linux.rmdir(priv_dir);
+
+    ensurePrivateDir("/tmp");
+    ensurePrivateParentDir("/tmp/diosix-test-privdir/secret");
+
+    var tmp_st_after: linux.Statx = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.statx(
+            linux.AT.FDCWD,
+            "/tmp",
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .MODE = true },
+            &tmp_st_after,
+        ))),
+    );
+    try t.expectEqual(
+        tmp_st_before.mode & 0o777,
+        tmp_st_after.mode & 0o777,
+    );
+
+    var priv_st: linux.Statx = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.statx(
+            linux.AT.FDCWD,
+            priv_dir,
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .MODE = true },
+            &priv_st,
+        ))),
+    );
+    try t.expectEqual(@as(u16, 0o700), priv_st.mode & 0o777);
 }

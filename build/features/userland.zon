@@ -19,11 +19,13 @@
             "tools/overlay-common/etc/init.d/S50diosix",
             "tools/overlay-common/etc/init.d/S50dropbear",
             "tools/overlay-common/etc/iptables.conf",
+            "tools/overlay-common/etc/ssl/openssl.cnf",
             "tools/overlay-common/etc/issue",
             "tools/overlay-common/etc/motd",
             "tools/overlay-common/etc/passwd",
             "tools/overlay-common/etc/profile",
             "tools/overlay-common/usr/sbin/diosix-clone-watch",
+            "tools/overlay-common/usr/sbin/diosix-net-reconcile",
             "tools/overlay-common/usr/sbin/diosix-stage-storage",
             "tools/overlay-swarm/etc/diosix/agent.toml",
             "tools/overlay-swarm/etc/diosix/charter.toml",
@@ -34,6 +36,7 @@
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-charter-and-contracts/SKILL.md",
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-incident-containment/SKILL.md",
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-quotas-and-budgets/SKILL.md",
+            "tools/overlay-swarm/usr/share/diosix/skills/diosix-self-defense/SKILL.md",
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-swarm-and-failover/SKILL.md",
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-vm-hierarchy/SKILL.md",
             "tools/overlay-swarm/usr/share/diosix/skills/diosix-workload-provisioning/SKILL.md",
@@ -132,6 +135,7 @@
         .files = .{
             "tools/diosix-ctl/src/host.zig",
             "tools/diosix-ctl/src/host/info.zig",
+            "tools/diosix-ctl/src/host/pqc.zig",
             "tools/diosix-ctl/src/installer.zig",
             "tools/diosix-ctl/src/installer/apply.zig",
         },
@@ -146,6 +150,7 @@
             "docs/cli.md#dsx-host",
             "docs/run.md#managing-hosts-and-guests-over-ssh",
             "docs/run.md#provisioning-a-target-disk",
+            "docs/security.md#post-quantum-cryptography-and-cnsa-20-posture",
         },
     },
     .{
@@ -212,7 +217,7 @@
         },
         .summary =
         \\Per-VM network isolation and router-VM chaining, firewall NAT and
-        \\forwarding rule synchronization, and downward Ed25519 SSH shell
+        \\forwarding rule synchronization, and downward PQC-hybrid SSH shell
         \\and command execution.
         ,
         .activated_by = .{
@@ -270,7 +275,9 @@
             "tools/diosix-ctl/src/auth.zig",
             "tools/diosix-ctl/src/auth/enroll.zig",
             "tools/diosix-ctl/src/auth/hardware.zig",
+            "tools/diosix-ctl/src/auth/pqc.zig",
             "tools/diosix-ctl/src/passkey.zig",
+            "tools/diosix-ctl/src/passkey/verify.zig",
             "tools/diosix-ctl/src/manifest.zig",
             "tools/diosix-ctl/src/manifest/cmd.zig",
             "tools/diosix-ctl/src/manifest/headers.zig",
@@ -285,9 +292,11 @@
             "tools/diosix-ctl/src/charter/contract/board.zig",
             "tools/diosix-ctl/src/charter/crypto.zig",
             "tools/diosix-ctl/src/charter/ops.zig",
+            "tools/diosix-ctl/src/charter/ops/cmd.zig",
             "tools/diosix-ctl/src/charter/sign.zig",
             "tools/diosix-ctl/src/charter/status.zig",
             "tools/diosix-ctl/src/charter/toml.zig",
+            "tools/diosix-ctl/src/charter/toml/fields.zig",
             "tools/diosix-ctl/src/charter/whisper.zig",
             "tools/diosix-ctl/src/whisper.zig",
         },
@@ -413,6 +422,8 @@
             "tools/diosix-ctl/src/agent/llm.zig",
             "tools/diosix-ctl/src/agent/llm/policy.zig",
             "tools/diosix-ctl/src/agent/loop.zig",
+            "tools/diosix-ctl/src/agent/loop/history.zig",
+            "tools/diosix-ctl/src/agent/loop/proc.zig",
             "tools/diosix-ctl/src/agent/loop/vote.zig",
             "tools/diosix-ctl/src/agent/proxy.zig",
             "tools/diosix-ctl/src/agent/sim.zig",
@@ -441,19 +452,25 @@
     },
     .{
         .id = "cli-multihost-swarm",
-        .name = "Multi-host Ed25519 swarm fleet mesh (`dsx swarm`)",
+        .name = "Multi-host PQC swarm fleet mesh (`dsx swarm`)",
         .layer = .u_mode_cli,
         .status = .active,
         .files = .{
             "tools/diosix-ctl/src/swarm.zig",
+            "tools/diosix-ctl/src/swarm/client.zig",
+            "tools/diosix-ctl/src/swarm/enroll.zig",
+            "tools/diosix-ctl/src/swarm/envelope.zig",
+            "tools/diosix-ctl/src/swarm/envelope/keys.zig",
+            "tools/diosix-ctl/src/swarm/envelope/open.zig",
+            "tools/diosix-ctl/src/swarm/envelope/replay.zig",
             "tools/diosix-ctl/src/swarm/fencing.zig",
             "tools/diosix-ctl/src/swarm/protocol.zig",
             "tools/diosix-ctl/src/swarm/server.zig",
         },
         .summary =
-        \\Host-to-host TCP peer collaboration using Ed25519 node identities,
-        \\fleet-wide Mission dissemination, stake vote aggregation,
-        \\deterministic replica sharding, and firewall denial of child VMs.
+        \\Host-to-host TCP peer collaboration using ML-DSA-87 node identities,
+        \\ML-KEM-1024 proposal envelopes, fleet Mission dissemination, stake
+        \\vote aggregation, deterministic sharding, and child firewall denial.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -463,6 +480,89 @@
         .docs = .{
             "docs/cli.md#dsx-swarm",
             "docs/architecture.md#multi-host-fleet-collaboration",
+        },
+    },
+    .{
+        .id = "cli-tripwire-ids",
+        .name = "Honeytoken tripwires, Andon cord, SIEM exporter, flow IDS, and guest FIM (`dsx tripwire`)",
+        .layer = .u_mode_cli,
+        .status = .active,
+        .files = .{
+            "tools/diosix-ctl/src/tripwire.zig",
+            "tools/diosix-ctl/src/tripwire/andon.zig",
+            "tools/diosix-ctl/src/tripwire/andon/forensics.zig",
+            "tools/diosix-ctl/src/tripwire/andon/ledger.zig",
+            "tools/diosix-ctl/src/tripwire/andon/ledger_rotate.zig",
+            "tools/diosix-ctl/src/tripwire/canary.zig",
+            "tools/diosix-ctl/src/tripwire/canary/nonce.zig",
+            "tools/diosix-ctl/src/tripwire/decoy.zig",
+            "tools/diosix-ctl/src/tripwire/decoy/policy.zig",
+            "tools/diosix-ctl/src/tripwire/fim.zig",
+            "tools/diosix-ctl/src/tripwire/fim/ports.zig",
+            "tools/diosix-ctl/src/tripwire/fim/scan.zig",
+            "tools/diosix-ctl/src/tripwire/http_trap.zig",
+            "tools/diosix-ctl/src/tripwire/http_trap/decode.zig",
+            "tools/diosix-ctl/src/tripwire/http_trap/dlp.zig",
+            "tools/diosix-ctl/src/tripwire/ids.zig",
+            "tools/diosix-ctl/src/tripwire/ids/config.zig",
+            "tools/diosix-ctl/src/tripwire/ids/store.zig",
+            "tools/diosix-ctl/src/tripwire/siem.zig",
+            "tools/diosix-ctl/src/tripwire/siem/cli.zig",
+            "tools/diosix-ctl/src/tripwire/siem/cursor.zig",
+            "tools/diosix-ctl/src/tripwire/siem/format.zig",
+            "tools/diosix-ctl/src/tripwire/siem/sink.zig",
+            "tools/diosix-ctl/src/tripwire/siem/taxonomy.zig",
+            "tools/diosix-ctl/src/tripwire/views.zig",
+        },
+        .summary =
+        \\Zero-authority per-child honeytokens, HTTP/IMDS and LLM gateway
+        \\tripwires, SHA-384 event ledger, forensic Andon-cord containment,
+        \\OCSF/RFC 5424/CEF/HMAC-webhook SIEM export, M-mode flow and heartbeat
+        \\IDS, zero-trust router-chained decoy VMs, and cooperative guest FIM.
+        ,
+        .activated_by = .{
+            "cli-core-dispatch",
+            "cli-net-ssh",
+            "cli-autonomous-agent",
+            "mmode-guest-hierarchy",
+        },
+        .docs = .{
+            "docs/cli.md#dsx-tripwire",
+            "docs/security.md#honeytoken-tripwires-m-mode-escape-traps-and-self-defense",
+        },
+    },
+    .{
+        .id = "cli-dns-guard",
+        .name = "Parent & router DNS canary and exfiltration guard (`dsx dns`)",
+        .layer = .u_mode_cli,
+        .status = .active,
+        .files = .{
+            "tools/diosix-ctl/src/dns.zig",
+            "tools/diosix-ctl/src/dns/cache.zig",
+            "tools/diosix-ctl/src/dns/fanout.zig",
+            "tools/diosix-ctl/src/dns/inspect.zig",
+            "tools/diosix-ctl/src/dns/packet.zig",
+            "tools/diosix-ctl/src/dns/policy.zig",
+            "tools/diosix-ctl/src/dns/report.zig",
+            "tools/diosix-ctl/src/dns/secret_exfil.zig",
+            "tools/diosix-ctl/src/dns/server.zig",
+            "tools/diosix-ctl/src/dns/store.zig",
+            "tools/diosix-ctl/src/dns/transport.zig",
+        },
+        .summary =
+        \\Parent and router DNS resolver proxy (`diosix0:53`) enforcing per-child
+        \\domain allowlists, Thinkst-style canary domains, secret-in-QNAME
+        \\blocking, and high-entropy/fanout DNS tunneling containment.
+        ,
+        .activated_by = .{
+            "cli-core-dispatch",
+            "cli-net-ssh",
+            "cli-tripwire-ids",
+            "rootvm-init-overlay",
+        },
+        .docs = .{
+            "docs/cli.md#dsx-dns",
+            "docs/security.md#honeytoken-tripwires-m-mode-escape-traps-and-self-defense",
         },
     },
     .{

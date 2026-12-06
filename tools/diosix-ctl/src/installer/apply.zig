@@ -27,8 +27,12 @@ fn makeDirPath(path: []const u8, mode: usize) void {
     }
 }
 
-/// Checks whether `disk_path` is currently mounted according to `/proc/mounts`.
+/// Checks whether `disk_path` is mounted, and optionally at `mount_point`.
 pub fn isDiskMounted(disk_path: []const u8) bool {
+    return isDiskMountedAt(disk_path, null);
+}
+
+fn isDiskMountedAt(disk_path: []const u8, req_mnt: ?[]const u8) bool {
     const content = common.readBinaryFile(
         sysconfig.PROC_MOUNTS_PATH,
         MAX_MOUNTS_BYTES,
@@ -37,13 +41,15 @@ pub fn isDiskMounted(disk_path: []const u8) bool {
 
     var line_it = std.mem.splitScalar(u8, content, '\n');
     while (line_it.next()) |line| {
-        if (std.mem.startsWith(u8, line, disk_path)) {
-            const rest = line[disk_path.len..];
-            if (rest.len == 0 or rest[0] == ' ' or rest[0] == '\t' or
-                std.ascii.isDigit(rest[0]) or rest[0] == 'p')
-            {
-                return true;
-            }
+        if (!std.mem.startsWith(u8, line, disk_path)) continue;
+        const rest = line[disk_path.len..];
+        if (!(rest.len == 0 or rest[0] == ' ' or rest[0] == '\t' or
+            std.ascii.isDigit(rest[0]) or rest[0] == 'p')) continue;
+        const target = req_mnt orelse return true;
+        var tok = std.mem.tokenizeAny(u8, line, " \t");
+        _ = tok.next();
+        if (tok.next()) |mp| {
+            if (std.mem.eql(u8, mp, target)) return true;
         }
     }
     return false;
@@ -77,8 +83,9 @@ fn runSubprocessWithStdinFile(
         const in_res = linux.open(stdin_path_z, .{ .ACCMODE = .RDONLY }, 0);
         const in_signed: isize = @bitCast(in_res);
         if (in_signed >= 0) {
-            _ = linux.dup2(@intCast(in_signed), linux.STDIN_FILENO);
-            _ = linux.close(@intCast(in_signed));
+            const in_fd: i32 = @intCast(in_signed);
+            _ = linux.dup2(in_fd, linux.STDIN_FILENO);
+            if (in_fd > 2) _ = linux.close(in_fd);
         }
         const devnull_res = linux.open(
             sysconfig.DEV_NULL_PATH,
@@ -87,9 +94,10 @@ fn runSubprocessWithStdinFile(
         );
         const devnull_signed: isize = @bitCast(devnull_res);
         if (devnull_signed >= 0) {
-            _ = linux.dup2(@intCast(devnull_signed), linux.STDOUT_FILENO);
-            _ = linux.dup2(@intCast(devnull_signed), linux.STDERR_FILENO);
-            _ = linux.close(@intCast(devnull_signed));
+            const dn_fd: i32 = @intCast(devnull_signed);
+            _ = linux.dup2(dn_fd, linux.STDOUT_FILENO);
+            _ = linux.dup2(dn_fd, linux.STDERR_FILENO);
+            if (dn_fd > 2) _ = linux.close(dn_fd);
         }
         const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
             "PATH=/usr/sbin:/usr/bin:/sbin:/bin:" ++
@@ -188,7 +196,7 @@ fn seedKeyFiles(
         .{ .name = "id_management", .mode = common.PRIVATE_FILE_MODE },
         .{ .name = "id_management.pub", .mode = common.DEFAULT_FILE_MODE },
         .{
-            .name = "dropbear_ed25519_host_key",
+            .name = "dropbear_ecdsa_host_key",
             .mode = common.PRIVATE_FILE_MODE,
         },
         .{ .name = "llm.secret", .mode = common.PRIVATE_FILE_MODE },
@@ -303,6 +311,36 @@ fn seedTargetRoot(
     try seedKeyFiles(allocator, root_dir, plan.llm_key_file);
 }
 
+fn randomStagingHex() ![16]u8 {
+    var rnd: [8]u8 = undefined;
+    try common.generateEntropyBytes(&rnd);
+    return std.fmt.bytesToHex(rnd, .lower);
+}
+
+fn rescanAndWaitPartitions(target_z: [*:0]const u8, parts: [3][:0]u8) !void {
+    const fd_res = linux.open(
+        target_z,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    const fd_s: isize = @bitCast(fd_res);
+    if (fd_s >= 0) {
+        const fd: i32 = @intCast(fd_s);
+        defer _ = linux.close(fd);
+        _ = linux.ioctl(fd, 0x125f, 0); // BLKRRPART
+    }
+    var attempt: usize = 0;
+    while (attempt < 20) : (attempt += 1) {
+        if (common.fileExistsPath(parts[0].ptr) and
+            common.fileExistsPath(parts[1].ptr) and
+            common.fileExistsPath(parts[2].ptr)) return;
+        var req = linux.timespec{ .sec = 0, .nsec = 100 * 1000 * 1000 };
+        var rem: linux.timespec = undefined;
+        _ = linux.nanosleep(&req, &rem);
+    }
+    return error.PartitionNodeMissing;
+}
+
 /// Applies `plan` to `plan.target_disk`, partitioning and formatting unmounted
 /// block devices or image files and seeding the A/B boot slots, state
 /// directory, and base guest image.
@@ -322,143 +360,126 @@ pub fn applyInstallPlan(
     const target_z = common.toPathZ(plan.target_disk, &target_z_buf) orelse
         return error.PathTooLong;
 
-    // If targeting a regular file path under /tmp/ or /var/lib/diosix/ that
-    // does not yet exist, allocate the backing disk file first.
     if (!std.mem.startsWith(u8, plan.target_disk, sysconfig.DEV_DIR_PREFIX) and
         !common.fileExistsPath(target_z.ptr))
     {
         const fd_res = linux.open(
             target_z.ptr,
-            .{ .ACCMODE = .RDWR, .CREAT = true },
+            .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
             common.DEFAULT_FILE_MODE,
         );
         const fd_signed: isize = @bitCast(fd_res);
-        if (fd_signed >= 0) {
-            const fd: i32 = @intCast(fd_signed);
-            defer _ = linux.close(fd);
-            const total_mb = plan.boot_part_mb +
-                plan.state_part_mb +
-                DEFAULT_DATA_PART_MB;
-            const total_bytes: u64 = @as(u64, total_mb) * MIB_BYTES;
-            _ = linux.ftruncate(fd, @intCast(total_bytes));
-        }
+        if (fd_signed < 0) return error.CannotOpenTarget;
+        const fd: i32 = @intCast(fd_signed);
+        defer _ = linux.close(fd);
+        const total_mb = plan.boot_part_mb +
+            plan.state_part_mb +
+            DEFAULT_DATA_PART_MB;
+        const total_bytes: u64 = @as(u64, total_mb) * MIB_BYTES;
+        if (@as(isize, @bitCast(linux.ftruncate(fd, @intCast(total_bytes)))) <
+            0) return error.WriteFailed;
     }
 
-    // Partition and format if the target exists and is not currently mounted.
-    if (common.fileExistsPath(target_z.ptr) and
-        !isDiskMounted(plan.target_disk))
-    {
-        const sfdisk_bin = sysconfig.resolveBin(
-            sysconfig.SFDISK_BIN,
-            sysconfig.SFDISK_LOCAL_BIN,
+    if (!common.fileExistsPath(target_z.ptr)) return error.DeviceNotFound;
+
+    if (isDiskMounted(plan.target_disk)) {
+        if (!isDiskMountedAt(plan.target_disk, sysconfig.VAR_LIB_DIOSIX_DIR)) {
+            return error.TargetDiskBusy;
+        }
+        try seedTargetRoot(
+            allocator,
+            sysconfig.VAR_LIB_DIOSIX_DIR,
+            plan,
+            rec_toml,
         );
-        if (common.fileExistsPath(sfdisk_bin.ptr)) {
-            makeDirPath(sysconfig.RUN_DIOSIX_DIR, 0o755);
-            const pid_val: u32 = @bitCast(linux.getpid());
-            const script_path_z = try allocator.printSentinel(
-                "{s}/sfdisk.{d}.in",
-                .{ sysconfig.RUN_DIOSIX_DIR, pid_val },
-                0,
-            );
-            defer allocator.free(script_path_z);
-            const script = try allocSfdiskScript(allocator, plan);
-            defer allocator.free(script);
-            if (common.writeFile(script_path_z, script)) |_| {
-                defer _ = linux.unlink(script_path_z.ptr);
-                const sfdisk_argv: [*:null]const ?[*:0]const u8 =
-                    &[_:null]?[*:0]const u8{
-                        sfdisk_bin.ptr,
-                        "--quiet",
-                        "--force",
-                        target_z.ptr,
-                        null,
-                    };
-                _ = runSubprocessWithStdinFile(sfdisk_argv, script_path_z.ptr);
-            } else |_| {}
-        }
-
-        const p_sep: []const u8 =
-            if (std.mem.indexOf(u8, plan.target_disk, "nvme") != null or
-            std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null)
-                "p"
-            else
-                "";
-        var parts: [3][:0]u8 = undefined;
-        var p_cnt: usize = 0;
-        defer for (parts[0..p_cnt]) |pz| allocator.free(pz);
-        for (0..3) |idx| {
-            parts[idx] = try allocator.printSentinel(
-                "{s}{s}{d}",
-                .{ plan.target_disk, p_sep, idx + 1 },
-                0,
-            );
-            p_cnt += 1;
-        }
-
-        const mkfs_vfat_bin = sysconfig.resolveBin(
-            sysconfig.MKFS_VFAT_BIN,
-            sysconfig.MKFS_VFAT_LOCAL_BIN,
-        );
-        if (common.fileExistsPath(mkfs_vfat_bin.ptr) and
-            common.fileExistsPath(parts[0].ptr))
-        {
-            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
-                mkfs_vfat_bin.ptr, "-n", "DIOSIX_BOOT", parts[0].ptr, null,
-            });
-        }
-        const mkfs_ext4_bin = sysconfig.resolveBin(
-            sysconfig.MKFS_EXT4_BIN,
-            sysconfig.MKFS_EXT4_LOCAL_BIN,
-        );
-        if (common.fileExistsPath(mkfs_ext4_bin.ptr) and
-            common.fileExistsPath(parts[1].ptr))
-        {
-            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
-                mkfs_ext4_bin.ptr, "-F",         "-q", "-L",
-                "DIOSIX_STATE",    parts[1].ptr, null,
-            });
-        }
-        if (common.fileExistsPath(mkfs_ext4_bin.ptr)) {
-            const data_dev = if (common.fileExistsPath(parts[2].ptr))
-                parts[2].ptr
-            else
-                target_z.ptr;
-            _ = common.runSubprocess(&[_:null]?[*:0]const u8{
-                mkfs_ext4_bin.ptr, "-F",     "-q", "-L",
-                "DIOSIX_DATA",     data_dev, null,
-            });
-
-            makeDirPath(sysconfig.RUN_DIOSIX_DIR, 0o755);
-            const pid_val: u32 = @bitCast(linux.getpid());
-            const mnt_z = try allocator.printSentinel(
-                "{s}.inst.{d}",
-                .{ sysconfig.DISK_STAGING_PREFIX, pid_val },
-                0,
-            );
-            defer allocator.free(mnt_z);
-            _ = linux.mkdir(mnt_z.ptr, 0o700);
-            defer _ = linux.rmdir(mnt_z.ptr);
-
-            if (common.runSubprocess(&[_:null]?[*:0]const u8{
-                sysconfig.MOUNT_BIN, data_dev, mnt_z.ptr, null,
-            }) == 0) {
-                defer _ = common.runSubprocess(&[_:null]?[*:0]const u8{
-                    sysconfig.UMOUNT_BIN, mnt_z.ptr, null,
-                });
-                try seedTargetRoot(allocator, mnt_z, plan, rec_toml);
-                return;
-            }
-        }
+        return;
     }
 
-    // Seed the active /var/lib/diosix hierarchy directly when the target disk
-    // is already mounted as the system data partition.
-    try seedTargetRoot(
-        allocator,
-        sysconfig.VAR_LIB_DIOSIX_DIR,
-        plan,
-        rec_toml,
+    const sfdisk_bin = sysconfig.resolveBin(
+        sysconfig.SFDISK_BIN,
+        sysconfig.SFDISK_LOCAL_BIN,
     );
+    if (!common.fileExistsPath(sfdisk_bin.ptr)) {
+        return error.MissingPartitionTool;
+    }
+    makeDirPath(sysconfig.RUN_DIOSIX_DIR, 0o755);
+    const s_hex = try randomStagingHex();
+    const script_path_z = try allocator.printSentinel(
+        "{s}/sfdisk.{s}.in",
+        .{ sysconfig.RUN_DIOSIX_DIR, &s_hex },
+        0,
+    );
+    defer allocator.free(script_path_z);
+    const script = try allocSfdiskScript(allocator, plan);
+    defer allocator.free(script);
+    try common.writePrivateFile(script_path_z, script);
+    defer _ = linux.unlink(script_path_z.ptr);
+    const sfdisk_argv = [_:null]?[*:0]const u8{
+        sfdisk_bin.ptr, "--quiet", "--force", target_z.ptr, null,
+    };
+    if (runSubprocessWithStdinFile(&sfdisk_argv, script_path_z.ptr) != 0) {
+        return error.PartitionFailed;
+    }
+
+    const p_sep: []const u8 = if (std.mem.indexOf(
+        u8,
+        plan.target_disk,
+        "nvme",
+    ) != null or std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null)
+        "p"
+    else
+        "";
+    var parts: [3][:0]u8 = undefined;
+    var p_cnt: usize = 0;
+    defer for (parts[0..p_cnt]) |pz| allocator.free(pz);
+    for (0..3) |idx| {
+        parts[idx] = try allocator.printSentinel(
+            "{s}{s}{d}",
+            .{ plan.target_disk, p_sep, idx + 1 },
+            0,
+        );
+        p_cnt += 1;
+    }
+    try rescanAndWaitPartitions(target_z.ptr, parts);
+
+    const mkfs_vfat = sysconfig.resolveBin(
+        sysconfig.MKFS_VFAT_BIN,
+        sysconfig.MKFS_VFAT_LOCAL_BIN,
+    );
+    const mkfs_ext4 = sysconfig.resolveBin(
+        sysconfig.MKFS_EXT4_BIN,
+        sysconfig.MKFS_EXT4_LOCAL_BIN,
+    );
+    if (!common.fileExistsPath(mkfs_vfat.ptr) or
+        !common.fileExistsPath(mkfs_ext4.ptr)) return error.MissingFormatTool;
+    if (common.runSubprocess(&[_:null]?[*:0]const u8{
+        mkfs_vfat.ptr, "-n", "DIOSIX_BOOT", parts[0].ptr, null,
+    }) != 0) return error.FormatFailed;
+    if (common.runSubprocess(&[_:null]?[*:0]const u8{
+        mkfs_ext4.ptr, "-F", "-q", "-L", "DIOSIX_STATE", parts[1].ptr, null,
+    }) != 0 or common.runSubprocess(&[_:null]?[*:0]const u8{
+        mkfs_ext4.ptr, "-F", "-q", "-L", "DIOSIX_DATA", parts[2].ptr, null,
+    }) != 0) return error.FormatFailed;
+
+    const m_hex = try randomStagingHex();
+    const mnt_z = try allocator.printSentinel(
+        "{s}.inst.{s}",
+        .{ sysconfig.DISK_STAGING_PREFIX, &m_hex },
+        0,
+    );
+    defer allocator.free(mnt_z);
+    if (@as(isize, @bitCast(linux.mkdir(mnt_z.ptr, 0o700))) < 0) {
+        return error.StagingDirFailed;
+    }
+    defer _ = linux.rmdir(mnt_z.ptr);
+
+    if (common.runSubprocess(&[_:null]?[*:0]const u8{
+        sysconfig.MOUNT_BIN, parts[2].ptr, mnt_z.ptr, null,
+    }) != 0) return error.MountFailed;
+    defer _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+        sysconfig.UMOUNT_BIN, mnt_z.ptr, null,
+    });
+    try seedTargetRoot(allocator, mnt_z, plan, rec_toml);
 }
 
 test "installer/apply: allocSfdiskScript formats 3-partition GPT layout" {

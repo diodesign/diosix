@@ -13,7 +13,11 @@ pub const peer = @import("http/peer.zig");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_CHUNK_BYTES: usize = 8192;
 const CLIENT_TIMEOUT_SEC: i64 = 35;
+const SERVER_READ_TIMEOUT_SEC: i64 = 15;
+const WRITE_TIMEOUT_MS: i64 = 15_000;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+const E_AGAIN: isize = -@as(isize, @backingInt(linux.E.AGAIN));
+const E_NOTSOCK: isize = -@as(isize, @backingInt(linux.E.NOTSOCK));
 
 pub const setSocketTimeouts = peer.setSocketTimeouts;
 pub const formatIpv4 = peer.formatIpv4;
@@ -46,6 +50,12 @@ pub const HttpRequest = struct {
     query: []const u8,
     body: []const u8,
     raw_buf: []u8,
+
+    pub fn headersSlice(self: *const HttpRequest) []const u8 {
+        const end = std.mem.indexOf(u8, self.raw_buf, "\r\n\r\n") orelse
+            self.raw_buf.len;
+        return self.raw_buf[0..end];
+    }
 
     pub fn deinit(self: *const HttpRequest, allocator: std.mem.Allocator) void {
         allocator.free(self.raw_buf);
@@ -112,11 +122,31 @@ const HttpRawFrame = struct {
     content_len_opt: ?usize,
 };
 
+fn pollUntilReady(fd: i32, events: i16, deadline_ms: i64) !void {
+    while (true) {
+        const rem = deadline_ms - common.nowMonotonicMs();
+        if (rem <= 0) return error.Timeout;
+        const slice: i32 = @intCast(@min(rem, 5000));
+        var pfds = [1]linux.pollfd{.{
+            .fd = fd,
+            .events = events,
+            .revents = 0,
+        }};
+        const prc: isize = @bitCast(linux.poll(&pfds, 1, slice));
+        if (prc == E_INTR) continue;
+        if (prc < 0) return error.ReadFailed;
+        if (prc == 0) continue;
+        const mask = events | linux.POLL.HUP | linux.POLL.ERR;
+        if ((pfds[0].revents & mask) != 0) return;
+    }
+}
+
 fn readHttpFrame(
     allocator: std.mem.Allocator,
     fd: i32,
     max_body: usize,
     default_zero_cl: bool,
+    total_timeout_sec: i64,
 ) !HttpRawFrame {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
@@ -125,6 +155,8 @@ fn readHttpFrame(
     var cl_opt: ?usize = null;
     const cap = std.math.add(usize, max_body, MAX_HEADER_BYTES) catch
         std.math.maxInt(usize);
+    const secs: i64 = @max(1, total_timeout_sec);
+    const deadline_ms = common.nowMonotonicMs() +| (secs *| 1000);
 
     while (true) {
         if (hdr_end_opt) |hend| {
@@ -136,10 +168,12 @@ fn readHttpFrame(
         } else if (buf.items.len > MAX_HEADER_BYTES) {
             return error.HeadersTooLarge;
         }
+        try pollUntilReady(fd, linux.POLL.IN, deadline_ms);
         const rs: isize = @bitCast(
             linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
         );
         if (rs == E_INTR) continue;
+        if (rs == E_AGAIN) continue;
         if (rs < 0) return error.ReadFailed;
         if (rs == 0) break;
         const rlen: usize = @intCast(rs);
@@ -171,24 +205,39 @@ pub fn readHttpRequest(
     fd: i32,
     max_body: usize,
 ) !HttpRequest {
-    const f = try readHttpFrame(allocator, fd, max_body, true);
+    const f = try readHttpFrame(
+        allocator,
+        fd,
+        max_body,
+        true,
+        SERVER_READ_TIMEOUT_SEC,
+    );
     errdefer allocator.free(f.buf);
     return parseHttpRequestBuffer(f.buf, f.hdr_end, f.content_len_opt orelse 0);
 }
 
 pub fn writeAllFd(fd: i32, data: []const u8) !void {
+    const deadline_ms = common.nowMonotonicMs() +| WRITE_TIMEOUT_MS;
     var sent: usize = 0;
+    var is_socket = true;
     while (sent < data.len) {
-        const rc = linux.sendto(
-            fd,
-            data.ptr + sent,
-            data.len - sent,
-            linux.MSG.NOSIGNAL,
-            null,
-            0,
-        );
+        const ptr = data.ptr + sent;
+        const rem = data.len - sent;
+        const rc = if (is_socket)
+            linux.sendto(fd, ptr, rem, linux.MSG.NOSIGNAL, null, 0)
+        else
+            linux.write(fd, ptr, rem);
         const s_rc: isize = @bitCast(rc);
         if (s_rc == E_INTR) continue;
+        if (is_socket and s_rc == E_NOTSOCK) {
+            is_socket = false;
+            continue;
+        }
+        if (s_rc == E_AGAIN) {
+            pollUntilReady(fd, linux.POLL.OUT, deadline_ms) catch
+                return error.WriteFailed;
+            continue;
+        }
         if (s_rc <= 0) return error.WriteFailed;
         sent += @intCast(s_rc);
     }
@@ -275,7 +324,13 @@ pub fn httpClientRequestWithTimeout(
     try writeAllFd(fd, req_hdr);
     if (req_body.len > 0) try writeAllFd(fd, req_body);
 
-    const frame = readHttpFrame(allocator, fd, max_resp, false) catch |e| {
+    const frame = readHttpFrame(
+        allocator,
+        fd,
+        max_resp,
+        false,
+        timeout_sec,
+    ) catch |e| {
         return if (e == error.InvalidHttpRequest)
             error.InvalidHttpResponse
         else
@@ -357,6 +412,9 @@ test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {
     try t.expectEqualStrings("/v1/messages", parsed.path);
     try t.expectEqualStrings("topic=ops&since=4", parsed.query);
     try t.expectEqualStrings("hi", parsed.body);
+    try t.expect(
+        std.mem.indexOf(u8, parsed.headersSlice(), "Content-Length: 2") != null,
+    );
 
     try t.expectError(
         error.UnsupportedTransferEncoding,

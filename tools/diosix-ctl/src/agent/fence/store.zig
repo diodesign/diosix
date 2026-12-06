@@ -7,7 +7,6 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 
 const MAX_HOLDS_BYTES: usize = 256 * 1024;
 
@@ -101,7 +100,7 @@ fn writeHoldsUnlocked(
     holds_path: []const u8,
     parsed: *const ParsedHolds,
 ) !void {
-    net_http.ensureParentDir(holds_path);
+    common.ensureParentDir(holds_path);
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     const hdr = try std.fmt.allocPrint(
@@ -120,7 +119,7 @@ fn writeHoldsUnlocked(
         defer allocator.free(row);
         try buf.appendSlice(allocator, row);
     }
-    try common.writeFile(holds_path, buf.items);
+    try common.writePrivateFile(holds_path, buf.items);
 }
 
 pub fn queryHoldAtPath(
@@ -139,18 +138,30 @@ pub fn queryHoldAtPath(
     return null;
 }
 
-pub fn recordHoldAtPath(
+pub const HoldTransition = struct {
+    rec: HoldRecord,
+    prev_mode: api.ContainmentMode,
+};
+
+pub fn recordHoldTransitionAtPath(
     allocator: std.mem.Allocator,
     holds_path: []const u8,
     lock_path: []const u8,
     cid: u64,
     mode: api.ContainmentMode,
-) !HoldRecord {
+) !HoldTransition {
     var lk = try common.FileLock.acquireExclusive(lock_path);
     defer lk.release();
     var parsed = readHoldsUnlocked(allocator, holds_path);
     defer parsed.deinit(allocator);
 
+    var prev_mode: api.ContainmentMode = .normal;
+    for (parsed.records.items) |r| {
+        if (r.cid == cid) {
+            prev_mode = r.mode;
+            break;
+        }
+    }
     parsed.next_seq += 1;
     const seq = parsed.next_seq;
     const rec = HoldRecord{ .cid = cid, .mode = mode, .fence_seq = seq };
@@ -165,7 +176,24 @@ pub fn recordHoldAtPath(
     }
     if (!updated) try parsed.records.append(allocator, rec);
     try writeHoldsUnlocked(allocator, holds_path, &parsed);
-    return rec;
+    return .{ .rec = rec, .prev_mode = prev_mode };
+}
+
+pub fn recordHoldAtPath(
+    allocator: std.mem.Allocator,
+    holds_path: []const u8,
+    lock_path: []const u8,
+    cid: u64,
+    mode: api.ContainmentMode,
+) !HoldRecord {
+    const tr = try recordHoldTransitionAtPath(
+        allocator,
+        holds_path,
+        lock_path,
+        cid,
+        mode,
+    );
+    return tr.rec;
 }
 
 pub fn releaseHoldAtPath(
@@ -196,6 +224,31 @@ pub fn releaseHoldAtPath(
     _ = parsed.records.orderedRemove(idx);
     try writeHoldsUnlocked(allocator, holds_path, &parsed);
     return prev;
+}
+
+/// Removes any recorded hold for `cid` without requiring `--ack-seq`.
+/// Strictly for VM termination, zombie reap, or fresh spawn reuse.
+pub fn purgeHoldAtPath(
+    allocator: std.mem.Allocator,
+    holds_path: []const u8,
+    lock_path: []const u8,
+    cid: u64,
+) void {
+    var lk = common.FileLock.acquireExclusive(lock_path) catch return;
+    defer lk.release();
+    var parsed = readHoldsUnlocked(allocator, holds_path);
+    defer parsed.deinit(allocator);
+
+    var idx_opt: ?usize = null;
+    for (parsed.records.items, 0..) |r, idx| {
+        if (r.cid == cid) {
+            idx_opt = idx;
+            break;
+        }
+    }
+    const idx = idx_opt orelse return;
+    _ = parsed.records.orderedRemove(idx);
+    writeHoldsUnlocked(allocator, holds_path, &parsed) catch {};
 }
 
 pub fn wipeStatePaths(paths: []const []const u8) void {
@@ -315,4 +368,6 @@ test "agent/fence/store: monotonic fence_seq, ack enforcement & state wipe" {
         api.ContainmentMode.normal,
         resolveSelfModeWithState(t.allocator, holds, lock, .normal),
     );
+    purgeHoldAtPath(t.allocator, holds, lock, 2);
+    try t.expect(queryHoldAtPath(t.allocator, holds, lock, 2) == null);
 }

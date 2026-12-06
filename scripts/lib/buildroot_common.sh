@@ -39,11 +39,12 @@ log_err() {
 
 inject_diosix_driver() {
     local br_dir="$1"
-    local wget_args="$2"
+    local wget_arg="$2"
 
     if ! ls -d "$br_dir"/output/build/linux-[0-9]* >/dev/null 2>&1; then
-        eval make -C "$br_dir" -j"$(nproc)" \
-            linux-patch $wget_args >/dev/null 2>&1 || true
+        local patch_cmd=(make -C "$br_dir" -j"$(nproc)" linux-patch)
+        [ -n "$wget_arg" ] && patch_cmd+=("$wget_arg")
+        "${patch_cmd[@]}" >/dev/null 2>&1 || true
     fi
 
     local injected=0
@@ -95,7 +96,7 @@ inject_diosix_driver() {
 
 run_buildroot_monitored() {
     local br_dir="$1"
-    local wget_args="$2"
+    local wget_arg="$2"
     local start_time="$3"
 
     local total_packages
@@ -114,8 +115,9 @@ run_buildroot_monitored() {
     }
     trap cleanup_monitor EXIT INT TERM
 
-    eval make -C "$br_dir" -j"$(nproc)" \
-        $wget_args > "$make_log" 2>&1 &
+    local make_cmd=(make -C "$br_dir" -j"$(nproc)")
+    [ -n "$wget_arg" ] && make_cmd+=("$wget_arg")
+    "${make_cmd[@]}" > "$make_log" 2>&1 &
     local make_pid=$!
 
     local spin_chars=("⣾" "⣽" "⣻" "⢿" "⡿" "⣟" "⣯" "⣷")

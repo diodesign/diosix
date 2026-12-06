@@ -5,11 +5,11 @@
 # Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 # SPDX-License-Identifier: MIT
 
-export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 find_bin() {
     name="$1"
-    for dir in /usr/sbin /usr/bin /sbin /bin /usr/local/sbin /usr/local/bin
+    for dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin
     do
         if [ -x "${dir}/${name}" ]; then
             printf '%s\n' "${dir}/${name}"
@@ -32,15 +32,23 @@ start() {
         return 0
     fi
 
-    HOST_KEY="/etc/dropbear/dropbear_ed25519_host_key"
-    PERSIST_KEY="/var/lib/diosix/keys/dropbear_ed25519_host_key"
+    HOST_KEY="/etc/dropbear/dropbear_ecdsa_host_key"
+    PERSIST_KEY="/var/lib/diosix/keys/dropbear_ecdsa_host_key"
     OLD_UMASK=$(umask)
     umask 077
     if [ -s "$PERSIST_KEY" ] && [ ! -s "$HOST_KEY" ]; then
         cp "$PERSIST_KEY" "$HOST_KEY" 2>/dev/null || true
     fi
+    if [ -s "$HOST_KEY" ] && [ -n "$DROPBEARKEY_BIN" ]; then
+        if ! "$DROPBEARKEY_BIN" -y -f "$HOST_KEY" 2>/dev/null | \
+             grep -q "^ecdsa-sha2-nistp384 "; then
+            rm -f "$HOST_KEY" "${HOST_KEY}.pub" "$PERSIST_KEY" \
+                2>/dev/null || true
+        fi
+    fi
     if [ ! -s "$HOST_KEY" ] && [ -n "$DROPBEARKEY_BIN" ]; then
-        "$DROPBEARKEY_BIN" -t ed25519 -f "$HOST_KEY" >/dev/null 2>&1 || true
+        "$DROPBEARKEY_BIN" -t ecdsa -s 384 -f "$HOST_KEY" \
+            >/dev/null 2>&1 || true
     fi
     if [ -s "$HOST_KEY" ] && ! chmod 600 "$HOST_KEY" 2>/dev/null; then
         umask "$OLD_UMASK"
@@ -56,7 +64,7 @@ start() {
     fi
     if [ -s "$HOST_KEY" ] && [ -n "$DROPBEARKEY_BIN" ]; then
         HOST_PUB=$("$DROPBEARKEY_BIN" -y -f "$HOST_KEY" 2>/dev/null | \
-            grep "^ssh-" | awk '{print $1 " " $2}')
+            grep -E "^(ecdsa-|ssh-)" | awk '{print $1 " " $2}')
         if [ -n "$HOST_PUB" ]; then
             echo "$HOST_PUB" > "${HOST_KEY}.pub" 2>/dev/null || true
             chmod 644 "${HOST_KEY}.pub" 2>/dev/null || true
@@ -85,7 +93,8 @@ start() {
         esac
     fi
 
-    "$DROPBEAR_BIN" -P /var/run/dropbear.pid -r "$HOST_KEY" -s -g -j -k -p 22
+    "$DROPBEAR_BIN" -P /var/run/dropbear.pid -r "$HOST_KEY" -s -g -j -k \
+        -p 0.0.0.0:22
     rc=$?
     [ "$rc" -eq 0 ] && echo "OK" || echo "FAIL"
     return "$rc"
@@ -97,7 +106,12 @@ stop() {
         DB_PID=$(cat /var/run/dropbear.pid 2>/dev/null || true)
         case "$DB_PID" in
             ''|*[!0-9]*|0|1) ;;
-            *) kill "$DB_PID" 2>/dev/null || true ;;
+            *)
+                if [ "$(cat "/proc/${DB_PID}/comm" 2>/dev/null)" = "dropbear" ]
+                then
+                    kill "$DB_PID" 2>/dev/null || true
+                fi
+                ;;
         esac
         rm -f /var/run/dropbear.pid
     fi

@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const emulation = @import("emulation");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+const atomic = @import("../atomic.zig");
 const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
 const physmem = @import("../physmem.zig");
@@ -14,15 +15,18 @@ const scheduler = @import("../scheduler.zig");
 const quota_mod = @import("quota.zig");
 const sbi = @import("interface").sbi;
 
+var failover_lock = atomic.SpinLock.init();
+
 /// Non-destructively reset a Steward VM back to its golden boot entry point
 /// without terminating or disturbing any of its child Leaf VMs.
 pub fn resetSteward(self: *guest_mod.Guest, override_entry: usize) void {
     self.stop();
-    self.steward_reset_count += 1;
+    _ = @atomicRmw(usize, &self.steward_reset_count, .Add, 1, .acq_rel);
     @import("../sbi/mission.zig").clearGuestMissionVote(self);
-    self.events = .{};
-    self.net_rx = .{};
-    self.whisper_rx = .{};
+    self.events.clear();
+    self.security_events.clear();
+    self.net_rx.clear();
+    self.whisper_rx.clear();
     self.console_tx.clear();
     const entry = if (override_entry != 0)
         override_entry
@@ -35,16 +39,16 @@ pub fn resetSteward(self: *guest_mod.Guest, override_entry: usize) void {
 }
 
 /// Locate a healthy warm Standby Root VM among this Root VM's direct children.
+/// Checks the standby's own containment mode so a quarantined failing Root
+/// cannot block promotion of an unjailed Standby Root.
 pub fn findStandbyRoot(self: *guest_mod.Guest) ?*guest_mod.Guest {
     const s = self.tree_lock.lock();
     defer self.tree_lock.unlock(s);
     var it = self.children.start;
     while (it) |node| {
         const child = node.contents;
-        const c_mode = guest_mod.containment_mod.effectiveContainmentMode(
-            child,
-        );
-        if (child.is_standby_root and child.state == .valid and
+        const c_mode = guest_mod.containment_mod.loadGuestOwnMode(child);
+        if (child.is_standby_root and child.loadState() == .valid and
             c_mode != .jail)
         {
             return child;
@@ -61,11 +65,15 @@ pub fn promoteStandbyRoot(
     old_root: *guest_mod.Guest,
     standby: *guest_mod.Guest,
 ) !void {
+    const f_irq = failover_lock.lock();
+    defer failover_lock.unlock(f_irq);
+
     if (!old_root.isActiveRoot() or
         old_root.hasParent() or
         !standby.is_standby_root or
-        standby.parent != old_root or
-        guest_mod.containment_mod.effectiveContainmentMode(standby) == .jail)
+        standby.loadState() != .valid or
+        standby.loadParent() != old_root or
+        guest_mod.containment_mod.loadGuestOwnMode(standby) == .jail)
     {
         return error.InvalidParam;
     }
@@ -84,14 +92,8 @@ pub fn promoteStandbyRoot(
     @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
     standby.is_standby_root = false;
     standby.has_voting_stake = false;
-    standby.is_trusted = true;
-    standby.space.is_trusted = true;
-    @atomicStore(
-        u8,
-        &standby.containment_mode,
-        @backingInt(sbi.ContainmentMode.normal),
-        .release,
-    );
+    standby.storeTrusted(true);
+    guest_mod.containment_mod.setGuestContainmentMode(standby, .normal);
     standby.setNetIsolated(false);
     standby.setNetUpstreamCid(0);
     emulation.global_vsock_router.unregisterDevice(&standby.vsock);
@@ -189,8 +191,7 @@ pub fn promoteStandbyRoot(
         );
     }
 
-    const main = @import("../../main.zig");
-    if (main.global_root_vm == old_root) main.global_root_vm = standby;
+    _ = guest_mod.casGlobalRootVm(old_root, standby);
 
     old_root.dropTrust();
     old_root.has_host_passthrough = false;
@@ -221,9 +222,8 @@ test "Steward reset and Standby Root failover promotion" {
     defer root.deinit();
     _ = try root.addVcore(0, 0x80200000, 0x81000000, .normal, null);
 
-    const main = @import("../../main.zig");
-    main.global_root_vm = root;
-    defer main.global_root_vm = null;
+    guest_mod.storeGlobalRootVm(root);
+    defer guest_mod.storeGlobalRootVm(null);
 
     const standby = try root.createChild(true, .riscv64, 1);
     defer standby.deinit();
@@ -245,16 +245,19 @@ test "Steward reset and Standby Root failover promotion" {
     try testing.expect(standby.isActiveRoot());
     try testing.expect(!root.isActiveRoot());
     try testing.expect(!root.has_host_passthrough);
-    try testing.expect(standby.is_trusted);
-    try testing.expect(!root.is_trusted);
-    try testing.expectEqual(standby, main.global_root_vm);
-    try testing.expectEqual(standby, steward.parent);
+    try testing.expect(standby.loadTrusted());
+    try testing.expect(!root.loadTrusted());
+    try testing.expectEqual(standby, guest_mod.loadGlobalRootVm());
+    try testing.expectEqual(standby, steward.loadParent());
 
     @import("../sbi.zig").terminateOrRestart(root, 1);
-    try testing.expectEqual(guest_mod.GuestLifecycleState.dying, root.state);
-    try testing.expectEqual(standby, main.global_root_vm);
+    try testing.expectEqual(
+        guest_mod.GuestLifecycleState.dying,
+        root.loadState(),
+    );
+    try testing.expectEqual(standby, guest_mod.loadGlobalRootVm());
     try testing.expectEqual(
         guest_mod.GuestLifecycleState.valid,
-        standby.state,
+        standby.loadState(),
     );
 }

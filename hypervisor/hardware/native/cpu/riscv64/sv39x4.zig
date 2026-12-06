@@ -9,6 +9,7 @@
 const std = @import("std");
 const physmem = @import("../../../../core/physmem.zig");
 pub const megapage = @import("sv39x4/megapage.zig");
+pub const fault = @import("sv39x4/fault.zig");
 
 pub const MEGAPAGE_ORDER = megapage.MEGAPAGE_ORDER;
 pub const MEGAPAGE_PAGES = megapage.MEGAPAGE_PAGES;
@@ -303,117 +304,16 @@ pub const PageTable = struct {
         self: *PageTable,
         gpa: usize,
         is_trusted: bool,
+        req_perm: u64,
         allow_megapage: bool,
     ) !usize {
-        const gpa_page = std.mem.alignBackward(usize, gpa, physmem.PageSize);
-
-        if (self.walkLeaf(gpa)) |leaf| {
-            if ((leaf.pte & PTEFlags.valid) != 0) return 0;
-        } else |_| {}
-
-        const dram_limit = if (self.root_range_size > 0)
-            self.root_range_size
-        else
-            DEFAULT_GUEST_DRAM_LIMIT;
-
-        const in_guest_dram = (self.root_base_gpa > 0 and
-            gpa >= self.root_base_gpa and
-            (gpa - self.root_base_gpa) < dram_limit) or
-            (self.root_base_gpa == 0 and
-                physmem.isRam(gpa, physmem.PageSize) and
-                gpa < dram_limit);
-
-        // Identity-map standard MMIO/peripheral regions (below RAM or PCIe).
-        if (!in_guest_dram and
-            (gpa < physmem.getRamBase() or
-                physmem.isMmio(gpa, physmem.PageSize)))
-        {
-            if (physmem.isHostUart(gpa_page, physmem.PageSize)) {
-                return error.AccessDenied;
-            }
-            if (!is_trusted) return error.AccessDenied;
-            try self.mapPage(
-                gpa_page,
-                gpa_page,
-                PTEFlags.leaf_rw_user,
-                is_trusted,
-            );
-            return 1;
-        }
-
-        // Root VM pre-allocated DRAM mapping (prefer 2 MiB megapages).
-        if (self.root_base_hpa > 0 and in_guest_dram) {
-            const offset = gpa - self.root_base_gpa;
-            const hpa = std.math.add(usize, self.root_base_hpa, offset) catch
-                return error.UnhandledFault;
-            const hpa_page = std.mem.alignBackward(
-                usize,
-                hpa,
-                physmem.PageSize,
-            );
-            const gpa_2m = std.mem.alignBackward(usize, gpa, MEGAPAGE_SIZE);
-            const hpa_2m = std.mem.alignBackward(usize, hpa, MEGAPAGE_SIZE);
-            if (gpa_2m >= self.root_base_gpa and
-                (gpa_2m - self.root_base_gpa) + MEGAPAGE_SIZE <= dram_limit and
-                (self.root_base_hpa % MEGAPAGE_SIZE) ==
-                    (self.root_base_gpa % MEGAPAGE_SIZE) and
-                self.isMegapageSlotEmpty(gpa_2m))
-            {
-                self.mapMegapage(
-                    gpa_2m,
-                    hpa_2m,
-                    PTEFlags.leaf_rwx_user,
-                    is_trusted,
-                ) catch |err| {
-                    if (err == error.AccessDenied or
-                        err == SV39x4Error.MappingOverlap)
-                    {} else {
-                        return err;
-                    }
-                };
-                if (self.walkLeaf(gpa)) |leaf| {
-                    if ((leaf.pte & PTEFlags.valid) != 0) return 1;
-                } else |_| {}
-            }
-            if (physmem.isHypervisorMemory(hpa_page, physmem.PageSize)) {
-                return error.AccessDenied;
-            }
-            try self.mapPage(
-                gpa_page,
-                hpa_page,
-                PTEFlags.leaf_rwx_user,
-                is_trusted,
-            );
-            return 1;
-        }
-
-        // On-demand anonymous page allocation for guest DRAM.
-        if (in_guest_dram) {
-            if (allow_megapage and try megapage.tryResolveAnonMegapage(
-                self,
-                gpa,
-                dram_limit,
-                is_trusted,
-            )) {
-                return MEGAPAGE_PAGES;
-            }
-            const new_hpa = try physmem.allocPage();
-            errdefer physmem.freePage(new_hpa);
-            @memset(
-                @as([*]u8, @ptrFromInt(new_hpa))[0..physmem.PageSize],
-                0,
-            );
-            try self.mapPage(
-                gpa_page,
-                new_hpa,
-                PTEFlags.leaf_rwx_user,
-                is_trusted,
-            );
-            physmem.decrementPageRef(new_hpa);
-            return 1;
-        }
-
-        return error.UnhandledFault;
+        return fault.resolveFaultPages(
+            self,
+            gpa,
+            is_trusted,
+            req_perm,
+            allow_megapage,
+        );
     }
 
     pub fn hgatp(self: PageTable, vmid: u16) u64 {
@@ -426,6 +326,7 @@ pub const PageTable = struct {
 
 test "stage-2 paging and shielding" {
     _ = megapage;
+    _ = fault;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const allocator = testing.allocator;
@@ -464,7 +365,7 @@ test "stage-2 paging and shielding" {
     );
     try testing.expectError(
         error.AccessDenied,
-        pt.resolveFaultPages(mmio_hpa, false, false),
+        pt.resolveFaultPages(mmio_hpa, false, PTEFlags.read, false),
     );
 
     // Read-only Stage-2 user mapping (Tier 1 scanout) sets R|V|A|U with W=X=D=0
@@ -474,6 +375,14 @@ test "stage-2 paging and shielding" {
     try testing.expectEqual(@as(u32, 1), physmem.getPageRef(ro_hpa));
     const ro_gpa = gpa + 0x2000;
     try pt.mapPage(ro_gpa, ro_hpa, PTEFlags.leaf_ro_user, false);
+    try testing.expectError(
+        error.AccessDenied,
+        pt.resolveFaultPages(ro_gpa, false, PTEFlags.write, false),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        try pt.resolveFaultPages(ro_gpa, false, PTEFlags.read, false),
+    );
     try testing.expectEqual(@as(u32, 2), physmem.getPageRef(ro_hpa));
     const ro_pte = (try pt.walk(ro_gpa, false)).*;
     try testing.expect((ro_pte & PTEFlags.valid) != 0);

@@ -42,12 +42,22 @@ pub fn handleGetManifest(
     var margs = g.space.readGuestStruct(interface.ManifestArgs, a0) catch {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
     };
-    const target = g.getGuestByCid(@intCast(margs.target_cid)) orelse {
+    const cid = std.math.cast(usize, margs.target_cid) orelse {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     };
+    const target = g.acquireGuestByCid(cid) orelse {
+        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    };
+    defer target.releaseRef();
+
     if (target != g and
-        (target.parent != g or isChildConfidentialLocked(target)))
+        (target.loadParent() != g or isChildConfidentialLocked(target)))
     {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.GET_MANIFEST,
+            cid,
+        );
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const max_len: usize = @intCast(margs.max_len);
@@ -97,14 +107,24 @@ pub fn handleSetManifest(
     const margs = g.space.readGuestStruct(interface.ManifestArgs, a0) catch {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
     };
-    const target = g.getGuestByCid(@intCast(margs.target_cid)) orelse {
+    const cid = std.math.cast(usize, margs.target_cid) orelse {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     };
+    const target = g.acquireGuestByCid(cid) orelse {
+        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    };
+    defer target.releaseRef();
+
     const can_set = if (target == g)
-        (g.is_trusted or !g.hasParent())
+        (g.loadTrusted() or !g.hasParent())
     else
-        (target.parent == g and !isChildConfidentialLocked(target));
+        (target.loadParent() == g and !isChildConfidentialLocked(target));
     if (!can_set) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SET_MANIFEST,
+            cid,
+        );
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const max_len: usize = @intCast(margs.max_len);
@@ -140,20 +160,31 @@ pub fn handleSetNetPolicy(
     if (target_cid < guest.CID_FIRST_CHILD) {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
-    const child = g.getGuestByCid(target_cid) orelse {
+    const child = g.acquireGuestByCid(target_cid) orelse {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     };
-    if (child.parent != g or isChildConfidentialLocked(child)) {
+    defer child.releaseRef();
+
+    if (child.loadParent() != g or isChildConfidentialLocked(child)) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SET_NET_POLICY,
+            target_cid,
+        );
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const norm_upstream: usize = if (upstream_cid == guest.CID_SELF)
         0
     else
         upstream_cid;
-    if (norm_upstream != 0 and
-        (norm_upstream == target_cid or g.getGuestByCid(norm_upstream) == null))
-    {
-        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    if (norm_upstream != 0) {
+        if (norm_upstream == target_cid) {
+            return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        }
+        const up = g.acquireGuestByCid(norm_upstream) orelse {
+            return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        };
+        up.releaseRef();
     }
     child.setNetIsolated((flags & interface.NetPolicyFlags.ISOLATED) != 0);
     child.setNetUpstreamCid(norm_upstream);
@@ -250,9 +281,10 @@ test "SBI IPC manifest and network handlers" {
         sv39x4.PTEFlags.leaf_rw_user,
     );
     physmem.decrementPageRef(p_app);
-    var eth_pkt: [14]u8 = @splat(0);
+    var eth_pkt: [34]u8 = @splat(0);
     eth_pkt[12] = 0x08;
     eth_pkt[13] = 0x00;
+    eth_pkt[14] = 0x45;
     try c_app.space.copyToGuest(0x80000000, &eth_pkt);
     var vc_app = vcore.VirtualCore.init(0, c_app, 0x80000000, 0, .normal);
 
@@ -262,7 +294,7 @@ test "SBI IPC manifest and network handlers" {
     try testing.expectEqual(inv_param, ctx[@backingInt(arch.Register.a0)]);
 
     // Direct sibling-to-sibling frame injection is denied by default.
-    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, c_peer.local_cid);
+    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 34, c_peer.local_cid);
     const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
     try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
     try testing.expectEqual(@as(usize, 0), c_peer.net_rx.getCount());
@@ -271,16 +303,16 @@ test "SBI IPC manifest and network handlers" {
     // is permitted while traffic to unrelated c_peer remains denied.
     handleSetNetPolicy(&vc, &ctx, g, c_app.local_cid, 0, c_router.local_cid);
     try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
-    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, guest.CID_SELF);
+    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 34, guest.CID_SELF);
     try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
-    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, c_router.local_cid);
+    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 34, c_router.local_cid);
     try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
     try testing.expectEqual(@as(usize, 1), c_router.net_rx.getCount());
 
     // Isolate c_app completely; all outbound frames are denied.
     const iso_flag = interface.NetPolicyFlags.ISOLATED;
     handleSetNetPolicy(&vc, &ctx, g, c_app.local_cid, iso_flag, 0);
-    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 14, guest.CID_SELF);
+    handleNetSend(&vc_app, &ctx, c_app, 0x80000000, 34, guest.CID_SELF);
     try testing.expectEqual(denied, ctx[@backingInt(arch.Register.a0)]);
 
     // Pre-boot confidential child allows initial load under sealed Charter,

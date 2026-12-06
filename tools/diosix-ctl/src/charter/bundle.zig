@@ -12,6 +12,7 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const confined = @import("../storage/seed/confined.zig");
 const sysconfig = @import("../sysconfig.zig");
+const contract = @import("contract.zig");
 const crypto = @import("crypto.zig");
 const ops = @import("ops.zig");
 pub const reader = @import("bundle/reader.zig");
@@ -52,9 +53,12 @@ fn rewriteTomlWithBundleSection(
     }
     try out.appendSlice(allocator, "[bundle]\n");
     for (files) |f| {
+        if (!contract.isSafeBundleRelPath(f.rel_path)) {
+            return error.InvalidBundleEntry;
+        }
         const line = try allocator.print(
             "\"{s}\" = \"{s}\"\n",
-            .{ f.rel_path, &f.sha256_hex },
+            .{ f.rel_path, &f.sha384_hex },
         );
         defer allocator.free(line);
         try out.appendSlice(allocator, line);
@@ -62,12 +66,13 @@ fn rewriteTomlWithBundleSection(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn verifyBundleInMemory(
+pub fn verifyBundleInMemoryInto(
     bundle: *const LoadedBundle,
-    pub_override: ?[api.MISSION_PUBKEY_LEN]u8,
-) !charter_mod.ParsedCharter {
-    const parsed = try charter_mod.parseCharterToml(bundle.charter_bytes);
-    if (!crypto.verifyCharterSignature(&parsed, pub_override)) {
+    pub_override: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    parsed: *charter_mod.ParsedCharter,
+) !void {
+    try charter_mod.parseCharterTomlInto(bundle.charter_bytes, parsed);
+    if (!crypto.verifyCharterSignature(parsed, pub_override)) {
         return error.InvalidBundleSignature;
     }
     if (parsed.bundle_file_count != bundle.files.items.len) {
@@ -76,11 +81,21 @@ pub fn verifyBundleInMemory(
     for (parsed.bundle_files[0..parsed.bundle_file_count]) |entry| {
         const actual = bundle.findFile(entry.path()) orelse
             return error.BundleFileMissing;
-        if (!std.mem.eql(u8, &actual.sha256_hex, &entry.sha256_hex)) {
+        if (!std.mem.eql(u8, &actual.sha384_hex, &entry.sha384_hex)) {
             return error.BundleDigestMismatch;
         }
     }
-    return parsed;
+}
+
+pub fn verifyBundleInMemory(
+    bundle: *const LoadedBundle,
+    pub_override: ?*const [api.MISSION_PUBKEY_LEN]u8,
+) !charter_mod.ParsedCharter {
+    const alloc = std.heap.page_allocator;
+    const parsed = try alloc.create(charter_mod.ParsedCharter);
+    defer alloc.destroy(parsed);
+    try verifyBundleInMemoryInto(bundle, pub_override, parsed);
+    return parsed.*;
 }
 
 pub fn signBundleDir(
@@ -96,12 +111,12 @@ pub fn signBundleDir(
     defer bundle.deinit(allocator);
 
     const key_raw = try common.readBinaryFile(priv_key_path, 4096);
-    defer common.unmapBinaryFile(key_raw);
+    defer common.zeroAndUnmapBinaryFile(key_raw);
     const old_raw = if (rotate_path) |rp|
         try common.readBinaryFile(rp, 4096)
     else
         null;
-    defer if (old_raw) |oraw| common.unmapBinaryFile(oraw);
+    defer if (old_raw) |oraw| common.zeroAndUnmapBinaryFile(oraw);
 
     const with_bundle = try rewriteTomlWithBundleSection(
         allocator,
@@ -126,17 +141,34 @@ pub fn signBundleDir(
     )) {
         return error.WriteFailed;
     }
-    return charter_mod.parseCharterToml(signed);
+    const parsed = try allocator.create(charter_mod.ParsedCharter);
+    defer allocator.destroy(parsed);
+    try charter_mod.parseCharterTomlInto(signed, parsed);
+    return parsed.*;
 }
 
-pub fn stageVerifiedBundle(bundle: *const LoadedBundle) !void {
-    unlinkTree(sysconfig.MISSION_BUNDLE_TMP_DIR);
-    unlinkTree(sysconfig.MISSION_BUNDLE_OLD_DIR);
-    net_http.ensureDirRecursive(sysconfig.MISSION_BUNDLE_TMP_DIR);
+fn writeStagedBundleDir(
+    allocator: std.mem.Allocator,
+    bundle: *const LoadedBundle,
+) ![]u8 {
+    var rnd: [8]u8 = undefined;
+    try common.generateEntropyBytes(&rnd);
+    var rhex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rhex);
 
-    const tmp_fd = confined.openRootDirFd(
-        sysconfig.MISSION_BUNDLE_TMP_DIR,
-    ) orelse return error.StageFailed;
+    const tmp_dir = try std.fmt.allocPrint(
+        allocator,
+        "{s}.{s}",
+        .{ sysconfig.MISSION_BUNDLE_TMP_DIR, &rhex },
+    );
+    errdefer {
+        unlinkTree(tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    net_http.ensureDirRecursive(tmp_dir);
+    const tmp_fd = confined.openRootDirFd(tmp_dir) orelse
+        return error.StageFailed;
     defer _ = linux.close(tmp_fd);
 
     if (!confined.writeFileRelConfined(
@@ -156,31 +188,75 @@ pub fn stageVerifiedBundle(bundle: *const LoadedBundle) !void {
             return error.StageFailed;
         }
     }
+    _ = linux.fsync(tmp_fd);
+    return tmp_dir;
+}
 
+fn activateStagedBundleDir(
+    allocator: std.mem.Allocator,
+    tmp_dir: []const u8,
+) !void {
     var cur_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     var tmp_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     var old_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const cur_z = common.toPathZ(sysconfig.MISSION_BUNDLE_DIR, &cur_z_buf).?;
-    const tmp_z = common.toPathZ(
-        sysconfig.MISSION_BUNDLE_TMP_DIR,
-        &tmp_z_buf,
-    ).?;
-    const old_z = common.toPathZ(
-        sysconfig.MISSION_BUNDLE_OLD_DIR,
-        &old_z_buf,
-    ).?;
+    const cur_z = common.toPathZ(
+        sysconfig.MISSION_BUNDLE_DIR,
+        &cur_z_buf,
+    ) orelse return error.StageFailed;
+    const tmp_z = common.toPathZ(tmp_dir, &tmp_z_buf) orelse
+        return error.StageFailed;
 
-    const had_cur = common.fileExistsPath(cur_z.ptr);
-    if (had_cur) {
-        if (@as(isize, @bitCast(linux.rename(cur_z.ptr, old_z.ptr))) < 0) {
-            return error.StageFailed;
-        }
+    if (!common.fileExistsPath(cur_z.ptr)) {
+        const r_s: isize = @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr));
+        if (r_s < 0) return error.StageFailed;
+        return;
     }
-    if (@as(isize, @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr))) < 0) {
-        if (had_cur) _ = linux.rename(old_z.ptr, cur_z.ptr);
+
+    const ex_rc = linux.renameat2(
+        linux.AT.FDCWD,
+        tmp_z.ptr,
+        linux.AT.FDCWD,
+        cur_z.ptr,
+        .{ .EXCHANGE = true },
+    );
+    const ex_s: isize = @bitCast(ex_rc);
+    if (ex_s >= 0) {
+        unlinkTree(tmp_dir);
+        return;
+    }
+
+    var rnd: [8]u8 = undefined;
+    try common.generateEntropyBytes(&rnd);
+    var rhex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rhex);
+    const old_dir = try std.fmt.allocPrint(
+        allocator,
+        "{s}.{s}",
+        .{ sysconfig.MISSION_BUNDLE_OLD_DIR, &rhex },
+    );
+    defer allocator.free(old_dir);
+    const old_z = common.toPathZ(old_dir, &old_z_buf) orelse
+        return error.StageFailed;
+
+    unlinkTree(old_dir);
+    if (@as(isize, @bitCast(linux.rename(cur_z.ptr, old_z.ptr))) < 0) {
         return error.StageFailed;
     }
-    if (had_cur) unlinkTree(sysconfig.MISSION_BUNDLE_OLD_DIR);
+    if (@as(isize, @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr))) < 0) {
+        _ = linux.rename(old_z.ptr, cur_z.ptr);
+        return error.StageFailed;
+    }
+    unlinkTree(old_dir);
+}
+
+pub fn stageVerifiedBundle(bundle: *const LoadedBundle) !void {
+    const allocator = std.heap.page_allocator;
+    const tmp_dir = try writeStagedBundleDir(allocator, bundle);
+    defer {
+        unlinkTree(tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    try activateStagedBundleDir(allocator, tmp_dir);
 }
 
 pub fn deployBundleDir(
@@ -189,6 +265,7 @@ pub fn deployBundleDir(
     dir_path: []const u8,
     json_mode: bool,
 ) void {
+    common.ensureParentDir("/run/diosix/charter/bundle.lock");
     var lock = common.FileLock.acquireExclusive(
         "/run/diosix/charter/bundle.lock",
     ) catch |err| {
@@ -205,23 +282,67 @@ pub fn deployBundleDir(
     };
     defer bundle.deinit(allocator);
 
-    const parsed = verifyBundleInMemory(&bundle, null) catch |err| {
+    var pub_override: ?[api.MISSION_PUBKEY_LEN]u8 = null;
+    if (client.getMission(null)) |cur_m| {
+        if (cur_m.is_sealed != 0 and cur_m.has_pubkey != 0) {
+            pub_override = cur_m.principal_pubkey;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            common.printApiError("Query M-mode Mission state", err);
+            ops.failExit();
+            return;
+        }
+    }
+    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pub_override) |*pk| pk else null;
+
+    const parsed = allocator.create(charter_mod.ParsedCharter) catch {
+        common.printStr("Error: Out of memory verifying bundle.\n");
+        ops.failExit();
+        return;
+    };
+    defer allocator.destroy(parsed);
+    verifyBundleInMemoryInto(&bundle, pk_ptr, parsed) catch |err| {
         common.printApiError("Verify signed mission bundle", err);
         ops.failExit();
         return;
     };
 
-    const sealed_m = ops.sealSignedMissionWithQuorum(
-        client,
-        &parsed,
-    ) catch |err| {
+    const chk = ops.evaluateProposalAgainstState(client, parsed);
+    if (!chk.allowed) {
+        common.printFmt(
+            "Error: Constitutional amendment rejected: {s}\n",
+            .{chk.reason},
+        );
+        ops.failExit();
+        return;
+    }
+
+    const tmp_dir = writeStagedBundleDir(allocator, &bundle) catch |err| {
+        common.printApiError("Stage verified mission bundle", err);
+        ops.failExit();
+        return;
+    };
+    defer {
+        unlinkTree(tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    const sealed_m = allocator.create(api.MissionArgs) catch {
+        common.printStr("Error: Out of memory sealing Mission.\n");
+        ops.failExit();
+        return;
+    };
+    defer allocator.destroy(sealed_m);
+    ops.sealSignedMissionWithQuorum(client, parsed, sealed_m) catch |err| {
         common.printApiError("Seal signed Mission Charter in M-mode", err);
         ops.failExit();
         return;
     };
 
-    stageVerifiedBundle(&bundle) catch |err| {
-        common.printApiError("Stage verified mission bundle", err);
+    activateStagedBundleDir(allocator, tmp_dir) catch |err| {
+        common.printApiError("Activate staged mission bundle", err);
         ops.failExit();
         return;
     };
@@ -233,12 +354,12 @@ pub fn deployBundleDir(
         defer allocator.free(safe_id);
         common.printFmt(
             "{{\"status\":\"sealed\",\"mode\":\"mission\",\"bundle\":true," ++
-                "\"id\":\"{s}\",\"version\":{d},\"sha256\":\"{s}\"," ++
+                "\"id\":\"{s}\",\"version\":{d},\"sha384\":\"{s}\"," ++
                 "\"files\":{d},\"stake_quorum_pct\":{d}}}\n",
             .{
                 safe_id,
                 sealed_m.version,
-                &parsed.sha256_hex,
+                &parsed.sha384_hex,
                 bundle.files.items.len + 1,
                 sealed_m.stake_quorum_pct,
             },
@@ -246,12 +367,12 @@ pub fn deployBundleDir(
     } else {
         common.printFmt(
             "✓ Sealed verified mission bundle '{s}' v{d} " ++
-                "({d} files, SHA-256: {s}).\n",
+                "({d} files, SHA-384: {s}).\n",
             .{
                 parsed.id(),
                 sealed_m.version,
                 bundle.files.items.len + 1,
-                &parsed.sha256_hex,
+                &parsed.sha384_hex,
             },
         );
     }

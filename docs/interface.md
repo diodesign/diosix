@@ -117,6 +117,7 @@ for the optional `gui` branch and return `SBI_ERR_NOT_SUPPORTED` on mainline.
 | `MAP_CHILD_MMIO` | `33` | Map scoped host physical MMIO or query contiguous identity RAM |
 | `DELEGATE_CHILD_IRQ` | `34` | Delegate or release a physical PLIC IRQ to a child VM |
 | `CONTAINMENT` | `35` | Query or update bidirectional subtree containment mode |
+| `SNAPSHOT` | `36` | Pause, resume, save, or restore child vCPU and device state |
 
 ---
 
@@ -155,8 +156,9 @@ The `flags` bitmask in `struct run_args` accepts:
   M-mode charter quorum rules.
 * `RUN_FLAG_STANDBY_ROOT` (`1 << 2`): Marks the child as a warm standby root VM
   eligible for failover promotion.
-* `RUN_FLAG_CONFIDENTIAL` (`1 << 3`): Blocks parent `MAP_CHILD_MEM` access once
-  a charter is sealed.
+* `RUN_FLAG_CONFIDENTIAL` (`1 << 3`): Blocks parent `MAP_CHILD_MEM` access,
+  console reads, and checkpoints once any child virtual CPU starts, regardless
+  of charter seal state.
 * `RUN_FLAG_NET_ISOLATED` (`1 << 4`): Air-gaps the child VM in M-mode so all
   Ethernet and virtual socket (vsock) frames are rejected.
 * `RUN_FLAG_DELEGATE_STAKE` (`1 << 5`): Delegates voting stake eligibility for
@@ -211,7 +213,9 @@ pointer to `struct quota_args` (`QuotaArgs`) in `a0`:
 Pops the oldest pending lifecycle event from the caller's event queue.
 * `a0`: GPA pointer to `struct diosix_event` (`Event`).
 * `a1`: Buffer size in bytes.
-* `a2`: Child CID filter (`0` for any child, or `>= 2` for a specific child).
+* `a2`: Child CID filter (`0` for any child, or `>= 2` for a specific child); OR
+  in `WAIT_EVENT_SECURITY_TRAP_FLAG` (`0x4000_0000`, passed via `wargs.flags` or
+  legacy `target_cid` in `IOCTL_WAIT_EVENT`) to pop from `SecurityEventQueue`.
 
 Returns `SBI_SUCCESS` in `a0`, with `1` in `a1` if the hypervisor popped an
 event or `0` if no matching event was queued.
@@ -241,7 +245,7 @@ GPA space for image loading or shared-memory inter-process communication (IPC):
   (`MapChildMemArgs`), mapping writable pages inside the child's RAM bounds
   while excluding read-only Stage-2 apertures such as `SCANOUT_MAP_GPA_BASE`.
   Returns `SBI_SUCCESS` and mapped byte count in `a1`, or `SBI_ERR_DENIED` if
-  the child is confidential under a sealed charter or targets read-only pages.
+  the child is confidential (with any started vCPU) or targets read-only pages.
 * `UNMAP_CHILD_MEM`: `a0` points to `struct unmap_child_mem_args`
   (`UnmapChildMemArgs`). Returns `SBI_SUCCESS` on success.
 
@@ -260,9 +264,9 @@ M-mode virtual switch:
 * `NET_POLL`: Returns queued incoming frame count in `a1`.
 
 #### `SEAL_CHARTER` (`FID 19`) and `RATIFY_CHARTER` (`FID 20`)
-* `SEAL_CHARTER`: Queries (`a1 = 0`) or seals (`a1 = 1`) the SHA-256 charter
-  digest and steward quorum settings in `struct charter_args` (`a0`). Returns
-  `is_sealed` (`1` or `0`) in `a1`.
+* `SEAL_CHARTER`: Queries (`a1 = 0`) or seals (`a1 = 1`) the SHA-384 charter
+  digest and steward quorum settings in `struct charter_args` (`a0`, `80`
+  bytes). Returns `is_sealed` (`1` or `0`) in `a1`.
 * `RATIFY_CHARTER`: Records a steward VM's ratification vote for `target_cid`
   (`a0 = 1` for root failover or charter amendment, `>= 2` for a steward CID).
   Only steward VMs (CIDs 2 through 63) can call `RATIFY_CHARTER`; calls from
@@ -305,18 +309,19 @@ M-mode ring buffers connecting parents with direct child stewards:
 
 #### `SEAL_MISSION` (`FID 31`) and `VOTE_MISSION` (`FID 32`)
 * `SEAL_MISSION`: Reads, verifies, seals, or amends a Principal-signed
-  `MissionArgs` descriptor (`176` bytes at GPA `a0`). When `a1` is `1` (seal or
-  amend), M-mode verifies the Edwards-curve digital signature algorithm
-  (Ed25519) signature over the canonical 96-byte mission preimage, enforces
-  monotonic anti-rollback version numbers, rejects anti-ransomware threshold
-  violations (zero-replica step-downs or unratified volume encryption/wipe
-  flags), and—when amending an existing sealed Mission—requires both a valid
-  signature and eligible physical-RAM stake supermajority approval. When `a1`
-  is `0`, writes the active Mission state and vote tally for optional proposal
-  hash `a2` into `a0`. Returns `SBI_SUCCESS` or `SBI_ERR_DENIED` on
-  policy/signature rejection.
+  `MissionArgs` descriptor (`7,320` bytes at GPA `a0`). When `a1` is `1` (seal
+  or amend), M-mode verifies the module-lattice digital signature algorithm
+  (ML-DSA-87) signature over the canonical 2,680-byte mission preimage
+  (`diosix-mission-mldsa87-v2:`), enforces monotonic anti-rollback version
+  numbers, rejects anti-ransomware threshold violations (zero-replica
+  step-downs or unratified volume encryption/wipe flags), and—when amending an
+  existing sealed Mission—requires both a valid signature and eligible
+  physical-RAM stake supermajority approval. When `a1` is `0`, writes the active
+  Mission state and vote tally for optional proposal SHA-384 hash `a2` into
+  `a0`. Returns `SBI_SUCCESS` or `SBI_ERR_DENIED` on policy or signature
+  rejection.
 * `VOTE_MISSION`: Records a VM's approval or rejection against a candidate
-  `MissionVoteArgs` proposal (`72` bytes at GPA `a0`). Only VMs holding
+  `MissionVoteArgs` proposal (`88` bytes at GPA `a0`). Only VMs holding
   `RUN_FLAG_DELEGATE_STAKE` with `guest_id <= proposal_cutoff_guest_id` can
   vote (calls without stake return `SBI_ERR_DENIED`), weighted by retained
   committed physical RAM pages (`committed_ram_pages -| stake_delegated_pages`).
@@ -357,10 +362,15 @@ requests (IRQs) when a child VM exits or is terminated.
     delegation entry.
 
 #### Subtree containment
-`CONTAINMENT` (`FID 35`) enforces bidirectional subtree containment:
-* `a0`: Points to a 32-byte `ContainmentArgs` (`struct containment_args`)
-  buffer.
-* `a1`: Selects `ContainmentOp` (`0 = query`, `1 = set_mode`).
+`CONTAINMENT` (`FID 35`) enforces bidirectional subtree containment and exposes
+per-child L2 flow counters:
+* `a0`: Points to a 32-byte `ContainmentArgs` (`struct containment_args`) buffer
+  for ops `0`–`1`, or a 48-byte `FlowStatsArgs` (`struct flow_stats_args`)
+  buffer for op `2`.
+* `a1`: Selects `ContainmentOp` (`0 = query`, `1 = set_mode`,
+  `2 = query_flow`). Op `2` returns atomic TX/RX packet and byte totals,
+  unauthorized lateral-probe counts, distinct sibling-CID count, spoof drops,
+  and upward SYN probe totals for `target_cid`.
 * Containment modes (`normal = 0`, `restricted = 1`, `jail = 2`) propagate down
   subtrees by ancestor maximum (`effective_mode`). Under `restricted` or `jail`,
   M-mode blocks child creation (`RUN`), child startup/mapping/passthrough
@@ -476,13 +486,13 @@ struct terminate_args {
 
 struct diosix_event {
     uint64_t cid;        /* Source child CID */
-    uint32_t event_type; /* 0=none, 1=terminated, 2=stopped, 3=started, 4=oom */
-    uint32_t exit_code;  /* Exit code or in-use page count on memory pressure */
-    uint64_t _reserved;
+    uint32_t event_type; /* 0..4 lifecycle/oom, 5=child_security_trap */
+    uint32_t exit_code;  /* Exit code, pressure pages, or trap code */
+    uint64_t _reserved;  /* Trap GPA / diagnostic value when event_type==5 */
 };
 
 struct wait_event_args {
-    uint64_t            target_cid; /* 0 for any child, >= 2 for child CID */
+    uint64_t            target_cid; /* 0=any, >=2=CID, |0x40000000=traps */
     uint64_t            flags;      /* Bit 0: WAIT_EVENT_FLAG_NOHANG */
     struct diosix_event event;      /* Populated event output */
 };
@@ -524,7 +534,7 @@ struct start_args {
 };
 
 struct charter_args {
-    uint8_t  charter_hash[32];    /* SHA-256 digest of charter.toml */
+    uint8_t  charter_hash[48];    /* SHA-384 digest of charter.toml */
     uint16_t quorum_required;     /* M required steward votes */
     uint16_t quorum_total;        /* N total steward nodes */
     uint16_t standby_replicas;    /* Standby root VM count */
@@ -536,25 +546,27 @@ struct charter_args {
 };
 
 struct mission_args {
-    uint8_t  charter_hash[32];     /* SHA-256 digest of canonical mission */
-    uint8_t  principal_pubkey[32]; /* Ed25519 public key of principal */
-    uint8_t  signature[64];        /* Ed25519 signature over 96-byte preimage */
-    uint32_t version;              /* Monotonic anti-rollback sequence */
-    uint32_t min_total_replicas;   /* Constitutional minimum total replicas */
-    uint32_t flags;                /* Bitmask: enc, wipe, zero, unratified */
-    uint8_t  stake_quorum_pct;     /* Supermajority percentage (default 67) */
-    uint8_t  max_stepdown_pct;     /* Max replica drop percentage per step */
-    uint8_t  is_sealed;            /* Output: 1 if sealed in M-mode */
-    uint8_t  has_pubkey;           /* Output: 1 if principal key pinned */
-    uint64_t eligible_stake_pages; /* Snapshot of eligible RAM stake pages */
-    uint64_t approved_stake_pages; /* Accumulated approval stake pages */
-    uint64_t rejected_stake_pages; /* Accumulated rejection stake pages */
-    uint32_t voter_count;          /* Count of distinct VMs that voted */
+    uint8_t  charter_hash[48];       /* SHA-384 digest of canonical mission */
+    uint8_t  principal_pubkey[2592]; /* ML-DSA-87 public key of principal */
+    uint8_t  signature[4627];        /* ML-DSA-87 sig over 2680B preimage */
+    uint8_t  _sig_pad;               /* Explicit alignment padding */
+    uint32_t version;                /* Monotonic anti-rollback sequence */
+    uint32_t min_total_replicas;     /* Constitutional minimum total replicas */
+    uint32_t flags;                  /* Bitmask: enc, wipe, zero, unratified */
+    uint8_t  stake_quorum_pct;       /* Supermajority percentage (default 67) */
+    uint8_t  max_stepdown_pct;       /* Max replica drop percentage per step */
+    uint8_t  is_sealed;              /* Output: 1 if sealed in M-mode */
+    uint8_t  has_pubkey;             /* Output: 1 if principal key pinned */
+    uint32_t _pad0;                  /* Explicit alignment padding */
+    uint64_t eligible_stake_pages;   /* Snapshot of eligible RAM stake pages */
+    uint64_t approved_stake_pages;   /* Accumulated approval stake pages */
+    uint64_t rejected_stake_pages;   /* Accumulated rejection stake pages */
+    uint32_t voter_count;            /* Count of distinct VMs that voted */
     uint32_t _reserved;
 };
 
 struct mission_vote_args {
-    uint8_t  proposal_hash[32];    /* SHA-256 of candidate charter proposal */
+    uint8_t  proposal_hash[48];    /* SHA-384 of candidate charter proposal */
     uint8_t  decision;             /* 1 = approve, 2 = reject */
     uint8_t  _reserved[7];
     uint64_t caller_stake_pages;   /* Output: voter's conserved RAM pages */
@@ -645,10 +657,22 @@ struct containment_args {
     uint64_t target_cid;           /* 1 for self, >= 2 for direct child */
     uint8_t  mode;                 /* Own ContainmentMode (0..2) */
     uint8_t  effective_mode;       /* Output: ancestor-max mode (0..2) */
-    uint8_t  _pad0[2];
-    uint32_t flags;                /* Bit 0: SUBTREE_INHERITED */
+    uint16_t security_traps;       /* Output: saturated M-mode trap count */
+    uint32_t flags;                /* Bit 0: inherited; 1..5: M-mode traps */
     uint64_t containment_epoch;    /* Output: monotonic global epoch */
     uint64_t root_heartbeat_ticks; /* Output: monotonic root M-mode ticks */
+};
+
+struct flow_stats_args {
+    uint64_t target_cid;           /* 1 for self, >= 2 for direct child */
+    uint64_t tx_packets;           /* Transmitted L2 frames */
+    uint64_t tx_bytes;             /* Transmitted L2 frame bytes */
+    uint64_t rx_packets;           /* Received L2 frames */
+    uint64_t rx_bytes;             /* Received L2 frame bytes */
+    uint16_t lateral_probes;       /* Denied sibling-to-sibling L2 probes */
+    uint16_t spoof_drops;          /* Dropped source MAC/IP/ARP/VLAN spoofs */
+    uint16_t distinct_peers;       /* Saturated bitmask count of peers */
+    uint16_t upward_syn_probes;    /* Upward SYN probes to root SSH/Swarm */
 };
 
 struct snapshot_args {
@@ -694,7 +718,7 @@ hypercalls:
 | `IOCTL_SET_NET_POLICY` | `0x1018` | Updates child VM M-mode L2 network policy |
 | `IOCTL_WHISPER_SEND` | `0x1019` | Sends steward whisper frame (up to 1,536 bytes) |
 | `IOCTL_WHISPER_RECV` | `0x101a` | Reads steward whisper frame (up to 1,536 bytes) |
-| `IOCTL_SEAL_MISSION` | `0x101e` | Verifies Ed25519 signature, anti-ransomware guards, and seals Mission (`SEAL_MISSION`) |
+| `IOCTL_SEAL_MISSION` | `0x101e` | Verifies ML-DSA-87 signature, anti-ransomware guards, and seals Mission (`SEAL_MISSION`) |
 | `IOCTL_GET_MISSION` | `0x101f` | Reads active M-mode Mission state and stake tally (`SEAL_MISSION`) |
 | `IOCTL_VOTE_MISSION` | `0x1020` | Casts caller VM's conserved RAM quota-stake vote (`VOTE_MISSION`) |
 | `IOCTL_MAP_CHILD_MMIO` | `0x1021` | Maps scoped host MMIO or queries child identity RAM (`MAP_CHILD_MMIO`) |
@@ -702,6 +726,7 @@ hypercalls:
 | `IOCTL_GET_CONTAINMENT` | `0x1023` | Queries `ContainmentArgs` state and root heartbeat (`CONTAINMENT` op `0`) |
 | `IOCTL_SET_CONTAINMENT` | `0x1024` | Updates containment mode (`normal`, `restricted`, `jail`) (`CONTAINMENT` op `1`) |
 | `IOCTL_SNAPSHOT` | `0x1025` | Pauses, resumes, saves, or restores child vCPU and device state (`SNAPSHOT`) |
+| `IOCTL_GET_FLOW_STATS` | `0x1026` | Reads per-child TX/RX and lateral-probe flow counters (`CONTAINMENT` op `2`) |
 
 Legacy desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved
 and return `-EOPNOTSUPP` on mainline Linux guest kernels.
@@ -721,7 +746,7 @@ Key C API functions:
 | :--- | :--- |
 | Context lifecycle | `diosix_open()`, `diosix_open_path()`, `diosix_open_status()`, `diosix_close()`, `diosix_fd()`, `diosix_strerror()` |
 | Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()` |
-| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_snapshot_op()` |
+| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_get_flow_stats()`, `diosix_snapshot_op()` |
 | Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
 
 See [`vm_info.c`](../tools/libdiosix/examples/vm_info.c) for a complete
@@ -752,7 +777,7 @@ VirtIO slots 1, 2, and 5–7 return `0` for `DEVICE_ID`):
 | :--- | :--- | :--- | :--- | :--- |
 | `0x00101000` | `0x1000` | - | `GoldfishRtc` | Goldfish real-time clock (`google,goldfish-rtc`) |
 | `0x02000000` | `0x10000` | - | `CLINT` | Core-local interruptor (`msip`, `mtimecmp`, `mtime`) |
-| `0x0c000000` | `0x04000000` | - | `PLIC` | Platform-level interrupt controller (interrupts 1..63) |
+| `0x0c000000` | `0x04000000` | - | `PLIC` | Platform-level interrupt controller (interrupts 1..127; delegatable IRQs 16..127) |
 | `0x10000000` | `0x100` | - | `UART0` | Universal asynchronous receiver-transmitter (16550A, transmit-only) |
 | `0x10001000` | `0x1000` | `1` | `VirtioVsock` | VirtIO 1.1 socket device (`VIRTIO_ID_VSOCK = 19`) |
 | `0x10002000` | `0x1000` | `2` | Reserved | Reserved slot (`VirtioGpu` on `gui` branch) |

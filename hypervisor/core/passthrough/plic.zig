@@ -34,7 +34,8 @@ const PLIC_REG_CLAIM_COMPLETE: usize = 0x4;
 const VIRT_PLIC_BASE: u32 = 0x0c00_0000;
 const VIRT_PLIC_SIZE: u32 = 0x0400_0000;
 
-pub var test_plic_base: ?usize = null;
+var test_plic_base: if (builtin.is_test) ?usize else void =
+    if (builtin.is_test) null else {};
 var plic_lock = atomic.SpinLock.init();
 var active_count = std.atomic.Value(usize).init(0);
 
@@ -60,6 +61,9 @@ pub fn hasActiveDelegatedIrqs() bool {
 }
 
 pub fn resetForTest() void {
+    if (!builtin.is_test) {
+        @compileError("plic.resetForTest is restricted to unit tests");
+    }
     const s = plic_lock.lock();
     defer plic_lock.unlock(s);
     delegated_irqs = @splat(.{});
@@ -67,8 +71,13 @@ pub fn resetForTest() void {
     test_plic_base = null;
 }
 
+pub fn getTestPlicBase() ?usize {
+    return if (builtin.is_test) test_plic_base else null;
+}
+
 pub fn getPlicBase() ?usize {
-    return test_plic_base orelse riscv.plic_base;
+    if (builtin.is_test) return test_plic_base orelse riscv.plic_base;
+    return riscv.plic_base;
 }
 
 fn getHandlerBootHartId() usize {
@@ -152,7 +161,14 @@ pub fn handleDelegateChildIrq(
     args_gpa: usize,
 ) void {
     const parent = vc.getGuest();
-    if (!parent.is_trusted and !parent.has_host_passthrough) {
+    if ((!parent.loadTrusted() and !parent.has_host_passthrough) or
+        guest_mod.containment_mod.effectiveContainmentMode(parent) == .jail)
+    {
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
+            parent,
+            interface.DIOSIX.DELEGATE_CHILD_IRQ,
+            0,
+        );
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     const F = interface.IrqPassFlags;
@@ -172,9 +188,15 @@ pub fn handleDelegateChildIrq(
     if (args.child_id < guest_mod.CID_FIRST_CHILD) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
-    const child = parent.getGuestByCid(args.child_id) orelse
+    const cid = std.math.cast(usize, args.child_id) orelse
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    if (child.parent != parent or ipc.isChildConfidentialLocked(child)) {
+    const child = parent.acquireGuestByCid(cid) orelse
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    defer child.releaseRef();
+
+    if (child.loadParent() != parent or ipc.isChildConfidentialLocked(child) or
+        guest_mod.containment_mod.effectiveContainmentMode(child) == .jail)
+    {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     if (child.target_arch != .riscv64 or child.space.mode != .h_paging) {
@@ -184,10 +206,9 @@ pub fn handleDelegateChildIrq(
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
 
-    const s = plic_lock.lock();
-    defer plic_lock.unlock(s);
-
     if ((args.flags & F.RELEASE) != 0) {
+        const s = plic_lock.lock();
+        defer plic_lock.unlock(s);
         for (&delegated_irqs) |*e| {
             if (e.active and e.guest_id == child.id and
                 e.phys_irq == args.phys_irq)
@@ -205,60 +226,75 @@ pub fn handleDelegateChildIrq(
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
 
-    var free_slot: ?*DelegatedIrq = null;
-    for (&delegated_irqs) |*e| {
-        if (!e.active) {
-            if (free_slot == null) free_slot = e;
-            continue;
+    var slot_idx: usize = 0;
+    {
+        const s = plic_lock.lock();
+        defer plic_lock.unlock(s);
+        if (child.loadState() != .valid) {
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         }
-        if (e.phys_irq == args.phys_irq and e.guest_id != child.id) {
-            return sbi_core.setResult(
-                vc,
-                ctx,
-                sbi_core.SBI_ERR_ALREADY_AVAILABLE,
-                0,
-            );
+        var free_idx: ?usize = null;
+        for (delegated_irqs, 0..) |e, idx| {
+            if (!e.active) {
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (e.phys_irq == args.phys_irq or
+                (e.guest_id == child.id and e.virt_irq == virt_irq))
+            {
+                return sbi_core.setResult(
+                    vc,
+                    ctx,
+                    sbi_core.SBI_ERR_ALREADY_AVAILABLE,
+                    0,
+                );
+            }
         }
-        if (e.guest_id == child.id and e.phys_irq == args.phys_irq) {
-            free_slot = e;
-        } else if (e.guest_id == child.id and e.virt_irq == virt_irq) {
-            return sbi_core.setResult(
-                vc,
-                ctx,
-                sbi_core.SBI_ERR_ALREADY_AVAILABLE,
-                0,
-            );
-        }
+        slot_idx = free_idx orelse
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+        delegated_irqs[slot_idx] = .{
+            .active = true,
+            .in_flight = false,
+            .guest = null,
+            .guest_id = child.id,
+            .phys_irq = args.phys_irq,
+            .virt_irq = virt_irq,
+            .m_ctx = 0,
+        };
     }
-    const slot = free_slot orelse
-        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
-
-    const m_ctx: u32 = @truncate(getHandlerBootHartId() * 2);
-    if (getPlicBase()) |base| {
-        configurePlicIrqLocked(base, m_ctx, args.phys_irq);
-    }
-    slot.* = .{
-        .active = true,
-        .in_flight = false,
-        .guest = child,
-        .guest_id = child.id,
-        .phys_irq = args.phys_irq,
-        .virt_irq = virt_irq,
-        .m_ctx = m_ctx,
-    };
-    updateDelegatedCountLocked();
 
     args.virt_irq = virt_irq;
     parent.space.writeGuestStruct(
         interface.DelegateChildIrqArgs,
         args_gpa,
         args,
-    ) catch return sbi_core.setResult(
-        vc,
-        ctx,
-        sbi_core.SBI_ERR_INVALID_ADDRESS,
-        0,
-    );
+    ) catch {
+        const s = plic_lock.lock();
+        defer plic_lock.unlock(s);
+        delegated_irqs[slot_idx] = .{};
+        return sbi_core.setResult(
+            vc,
+            ctx,
+            sbi_core.SBI_ERR_INVALID_ADDRESS,
+            0,
+        );
+    };
+
+    const m_ctx: u32 = @truncate(getHandlerBootHartId() * 2);
+    {
+        const s = plic_lock.lock();
+        defer plic_lock.unlock(s);
+        if (child.loadState() != .valid) {
+            delegated_irqs[slot_idx] = .{};
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        }
+        if (getPlicBase()) |base| {
+            configurePlicIrqLocked(base, m_ctx, args.phys_irq);
+        }
+        delegated_irqs[slot_idx].guest = child;
+        delegated_irqs[slot_idx].m_ctx = m_ctx;
+        updateDelegatedCountLocked();
+    }
     sbi_core.setResult(vc, ctx, sbi_core.SBI_SUCCESS, virt_irq);
 }
 
@@ -270,12 +306,18 @@ fn injectGuestExternalIrq(pcpu: *riscv.CpuContext, g: *guest_mod.Guest) bool {
         if (tvc.getState() == .stopped) continue;
         if (!g.pic.hasDeliverableIrqForHart(tvc.id)) continue;
 
-        tvc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+        const new_hvip = @atomicRmw(
+            usize,
+            &tvc.getNativeMachine().hvip,
+            .Or,
+            riscv.HVIP.VSEIP,
+            .acq_rel,
+        ) | riscv.HVIP.VSEIP;
         if (pcpu.active_vcore) |opaque_vc| {
             const active_vc: *vcore.VirtualCore =
                 @ptrCast(@alignCast(opaque_vc));
             if (active_vc == tvc and riscv.hasHExtension()) {
-                riscv.writeHvip(tvc.getNativeMachine().hvip);
+                riscv.writeHvip(new_hvip);
             }
         }
         if (tvc.tryWake()) {
@@ -305,7 +347,7 @@ pub fn handleMachineExternalIrq(pcpu: *riscv.CpuContext) ExtIrqResult {
         const claim_ptr = plicRegPtr(base, plicClaimOff(m_ctx));
         const phys_irq = claim_ptr.*;
         if (phys_irq == 0) break;
-        if (test_plic_base != null) claim_ptr.* = 0;
+        if (builtin.is_test and test_plic_base != null) claim_ptr.* = 0;
         handled = true;
 
         var matched_guest: ?*guest_mod.Guest = null;
@@ -316,7 +358,7 @@ pub fn handleMachineExternalIrq(pcpu: *riscv.CpuContext) ExtIrqResult {
             for (&delegated_irqs) |*e| {
                 if (e.active and e.m_ctx == m_ctx and e.phys_irq == phys_irq) {
                     if (e.guest) |g| {
-                        if (g.state == .valid) {
+                        if (g.tryAcquireRef()) {
                             e.in_flight = true;
                             matched_guest = g;
                             matched_virt = e.virt_irq;
@@ -328,6 +370,7 @@ pub fn handleMachineExternalIrq(pcpu: *riscv.CpuContext) ExtIrqResult {
         }
 
         if (matched_guest) |g| {
+            defer g.releaseRef();
             g.pic.setPending(matched_virt);
             if (injectGuestExternalIrq(pcpu, g)) woke_child = true;
         } else {
@@ -371,102 +414,21 @@ pub fn releaseGuestIrqs(guest_id: usize) void {
     updateDelegatedCountLocked();
 }
 
-test "passthrough plic: claim, VSEIP injection, EOI, and exclusive release" {
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    resetForTest();
-    defer resetForTest();
-    riscv.initMockHardware();
+pub fn setTestPlicBase(val: ?usize) void {
+    if (!builtin.is_test) @compileError("setTestPlicBase is test-only");
+    test_plic_base = val;
+}
 
-    var phys_test = try physmem.initForTest(alloc, 128);
-    defer phys_test.deinit();
+pub fn plicRegPtrForTest(base: usize, offset: usize) *volatile u32 {
+    if (!builtin.is_test) @compileError("plicRegPtrForTest is test-only");
+    return plicRegPtr(base, offset);
+}
 
-    const plic_mem = try alloc.alignedAlloc(u8, .@"4", 0x21_0000);
-    defer alloc.free(plic_mem);
-    @memset(plic_mem, 0);
-    test_plic_base = @intFromPtr(plic_mem.ptr);
+pub fn plicClaimOffForTest(ctx: u32) usize {
+    if (!builtin.is_test) @compileError("plicClaimOffForTest is test-only");
+    return plicClaimOff(ctx);
+}
 
-    const parent = try guest_mod.createGuest(
-        alloc,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer parent.deinit();
-    const p_page = try physmem.allocPage();
-    try parent.space.map(
-        0x8000_0000,
-        p_page,
-        physmem.PageSize,
-        sv39x4.PTEFlags.leaf_rw_user,
-    );
-    physmem.decrementPageRef(p_page);
-
-    var pvc = vcore.VirtualCore.init(0, parent, 0x8000_0000, 0, .normal);
-    var tctx: riscv.ThreadContext = @splat(0);
-
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    const child2 = try parent.createChild(false, .riscv64, 1);
-    defer child2.deinit();
-
-    var irq_args = interface.DelegateChildIrqArgs{
-        .child_id = child.local_cid,
-        .phys_irq = 32,
-        .virt_irq = 0,
-    };
-    try parent.space.writeGuestStruct(
-        interface.DelegateChildIrqArgs,
-        0x8000_0000,
-        irq_args,
-    );
-    handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-    try testing.expectEqual(@as(usize, 32), tctx[sbi_core.A1_REG]);
-    try testing.expect(hasActiveDelegatedIrqs());
-
-    const child_vc = child.findVcore(0).?;
-    child_vc.setState(.ready);
-    child.pic.write(0x2000 + 1 * 0x80 + 4, 1 << 0);
-    child.pic.write(32 * 4, 1);
-
-    const pcpu = riscv.getCPUContext();
-    plicRegPtr(test_plic_base.?, plicClaimOff(0)).* = 32;
-    const ext = handleMachineExternalIrq(pcpu);
-    try testing.expect(ext.handled);
-    try testing.expect(
-        (child_vc.getNativeMachine().hvip & riscv.HVIP.VSEIP) != 0,
-    );
-    plicRegPtr(test_plic_base.?, plicClaimOff(0)).* = 0;
-
-    maybeNotifyGuestPlicWrite(child, 0x0c20_1004, 32);
-    try testing.expectEqual(
-        @as(u32, 32),
-        plicRegPtr(test_plic_base.?, plicClaimOff(0)).*,
-    );
-
-    irq_args.child_id = child2.local_cid;
-    try parent.space.writeGuestStruct(
-        interface.DelegateChildIrqArgs,
-        0x8000_0000,
-        irq_args,
-    );
-    handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
-    const busy: usize = @bitCast(sbi_core.SBI_ERR_ALREADY_AVAILABLE);
-    try testing.expectEqual(busy, tctx[sbi_core.A0_REG]);
-
-    releaseGuestIrqs(child.id);
-    try testing.expect(!hasActiveDelegatedIrqs());
-    handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
-    try testing.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
-
-    child2.is_confidential = true;
-    child2.findVcore(0).?.setState(.ready);
-    handleDelegateChildIrq(&pvc, &tctx, 0x8000_0000);
-    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    try testing.expectEqual(denied, tctx[sbi_core.A0_REG]);
+test "passthrough plic declarations" {
+    std.testing.refAllDecls(@This());
 }

@@ -32,23 +32,29 @@ chmod 700 "$STAGING_DIR/keys"
 
 # Zero-toil developer passkey staging for diosix.mode=dev (never written into
 # production authorized_passkeys at build time).
-DEV_KEY=".zig-cache/dev_id_ed25519"
+DEV_KEY=".zig-cache/dev_id_ecdsa384"
 if [ ! -f "$DEV_KEY" ] && command -v ssh-keygen >/dev/null 2>&1; then
-    ssh-keygen -t ed25519 -N "" -f "$DEV_KEY" \
+    ssh-keygen -t ecdsa -b 384 -N "" -f "$DEV_KEY" \
         -C "dev@diosix-host" >/dev/null 2>&1 || true
 fi
 
 DEV_AUTH="$STAGING_DIR/keys/dev_authorized_keys"
 PASS_AUTH="$STAGING_DIR/keys/authorized_passkeys"
 touch "$DEV_AUTH" "$PASS_AUTH"
-for pubkey in "${DEV_KEY}.pub" \
-    "$HOME/.ssh/id_ed25519_sk.pub" \
-    "$HOME/.ssh/id_ecdsa_sk.pub" \
-    "$HOME/.ssh/id_ed25519.pub"; do
-    if [ -f "$pubkey" ] && [ -r "$pubkey" ]; then
-        cat "$pubkey" >> "$DEV_AUTH" 2>/dev/null || true
-    fi
-done
+if [ -f "${DEV_KEY}.pub" ] && [ -r "${DEV_KEY}.pub" ]; then
+    cat "${DEV_KEY}.pub" >> "$DEV_AUTH" 2>/dev/null || true
+fi
+if [ "${DIOSIX_INCLUDE_HOST_SSH_KEYS:-0}" = "1" ]; then
+    for pubkey in \
+        "$HOME/.ssh/id_ed25519_sk.pub" \
+        "$HOME/.ssh/id_ecdsa_sk.pub" \
+        "$HOME/.ssh/id_ecdsa.pub" \
+        "$HOME/.ssh/id_ed25519.pub"; do
+        if [ -f "$pubkey" ] && [ -r "$pubkey" ]; then
+            cat "$pubkey" >> "$DEV_AUTH" 2>/dev/null || true
+        fi
+    done
+fi
 sort -u "$DEV_AUTH" -o "$DEV_AUTH" 2>/dev/null || true
 chmod 600 "$DEV_AUTH" "$PASS_AUTH" 2>/dev/null || true
 
@@ -62,6 +68,7 @@ if [ -n "$EXTRA_ISO_DIR" ] && [ -d "$EXTRA_ISO_DIR" ]; then
     for iso_file in "$EXTRA_ISO_DIR"/*.iso; do
         [ -f "$iso_file" ] || continue
         iso_base="$(basename "$iso_file")"
+        exp_hash=""
         if [ -f "$CATALOG_TOML" ] && command -v sha256sum >/dev/null 2>&1; then
             exp_hash="$(awk -v fn="\"$iso_base\"" '
                 $1 == "filename" && $3 == fn { found = 1 }
@@ -69,13 +76,17 @@ if [ -n "$EXTRA_ISO_DIR" ] && [ -d "$EXTRA_ISO_DIR" ]; then
                     gsub(/"/, "", $3); print $3; exit
                 }
             ' "$CATALOG_TOML")"
-            if [ -n "$exp_hash" ]; then
-                got_hash="$(sha256sum "$iso_file" | awk '{print $1}')"
-                if [ "$got_hash" != "$exp_hash" ]; then
-                    echo "Error: SHA-256 mismatch for $iso_file" >&2
-                    exit 1
-                fi
+        fi
+        if [ -n "$exp_hash" ]; then
+            got_hash="$(sha256sum "$iso_file" | awk '{print $1}')"
+            if [ "$got_hash" != "$exp_hash" ]; then
+                echo "Error: SHA-256 mismatch for $iso_file" >&2
+                exit 1
             fi
+        elif [ "${DIOSIX_ALLOW_UNVERIFIED_ISO:-0}" != "1" ]; then
+            echo "Error: Unverified non-catalog ISO '$iso_base'" \
+                "(set DIOSIX_ALLOW_UNVERIFIED_ISO=1 to override)." >&2
+            exit 1
         fi
         cp "$iso_file" "$STAGING_DIR/iso/"
     done

@@ -7,6 +7,7 @@ const std = @import("std");
 const passkey = @import("../passkey.zig");
 const common = @import("../common.zig");
 const hardware = @import("hardware.zig");
+const pqc = @import("pqc.zig");
 
 const printStr = common.printStr;
 const sanitizeJsonStr = common.sanitizeJsonStr;
@@ -16,9 +17,7 @@ const unmapBinaryFile = common.unmapBinaryFile;
 const appendFileLine = common.appendFileLine;
 const generateEntropyBytes = common.generateEntropyBytes;
 
-/// Largest public key file accepted by `--file`: one OpenSSH key line, far
-/// below a page.
-const MAX_PUBKEY_FILE_BYTES: usize = 4096;
+const MAX_PUBKEY_FILE_BYTES: usize = 8192;
 
 pub const AuthEnrollOption = enum {
     @"--key",
@@ -27,6 +26,9 @@ pub const AuthEnrollOption = enum {
     @"-f",
     @"--label",
     @"-l",
+    @"--comment",
+    @"--key-out",
+    @"--pqc",
     @"--tpm",
     @"--fido2",
     @"--qr",
@@ -43,6 +45,9 @@ pub fn cmdAuthEnroll(
     var key_arg: ?[]const u8 = null;
     var file_arg: ?[]const u8 = null;
     var label_arg: []const u8 = "operator@diosix";
+    var comment_arg: ?[]const u8 = null;
+    var key_out_arg: ?[]const u8 = null;
+    var pqc_mode = false;
     var tpm_mode = false;
     var fido2_mode = false;
     var qr_mode = false;
@@ -83,6 +88,27 @@ pub fn cmdAuthEnroll(
                     i += 1;
                     label_arg = std.mem.span(args[i]);
                 },
+                .@"--comment" => {
+                    if (i + 1 >= args.len) {
+                        printStr(
+                            "Error: Option '--comment' requires a value.\n",
+                        );
+                        return;
+                    }
+                    i += 1;
+                    comment_arg = std.mem.span(args[i]);
+                },
+                .@"--key-out" => {
+                    if (i + 1 >= args.len) {
+                        printStr(
+                            "Error: Option '--key-out' requires a path.\n",
+                        );
+                        return;
+                    }
+                    i += 1;
+                    key_out_arg = std.mem.span(args[i]);
+                },
+                .@"--pqc" => pqc_mode = true,
                 .@"--tpm" => tpm_mode = true,
                 .@"--fido2" => fido2_mode = true,
                 .@"--qr" => qr_mode = true,
@@ -99,6 +125,12 @@ pub fn cmdAuthEnroll(
         defer std.crypto.secureZero(u8, &nonce_bytes);
         var nonce_hex_buf: [passkey.CHALLENGE_HEX_LEN]u8 = undefined;
         const nonce_hex = passkey.bytesToHex(&nonce_bytes, &nonce_hex_buf);
+        const qr_chal = try allocator.print(
+            "diosix-challenge:{s}",
+            .{nonce_hex},
+        );
+        defer allocator.free(qr_chal);
+        try pqc.storeChallengeState(allocator, qr_chal);
         const uri = try passkey.formatEnrollmentQrUri(
             allocator,
             nonce_hex,
@@ -107,10 +139,17 @@ pub fn cmdAuthEnroll(
         defer allocator.free(uri);
 
         if (json_mode) {
+            const uri_esc = try common.escapeJsonAlloc(allocator, uri);
+            defer allocator.free(uri_esc);
+            const seat_esc = try common.escapeJsonAlloc(
+                allocator,
+                seat_profile,
+            );
+            defer allocator.free(seat_esc);
             common.printFmt(
                 "{{\"status\":\"qr_ready\",\"uri\":\"{s}\"," ++
                     "\"seat\":\"{s}\",\"challenge\":\"{s}\"}}\n",
-                .{ uri, seat_profile, nonce_hex },
+                .{ uri_esc, seat_esc, qr_chal },
             );
         } else {
             common.printFmt("WebAuthn passkey QR URI : {s}\n", .{uri});
@@ -130,16 +169,37 @@ pub fn cmdAuthEnroll(
             line_to_enroll = trimWhitespace(fbytes);
         } else |_| {
             printStr("Error: Could not read public key file.\n");
+            common.failExit();
             return;
         }
+    } else if (line_to_enroll == null and pqc_mode) {
+        const def_pqc = try std.fmt.allocPrint(
+            allocator,
+            "{s}/{s}",
+            .{ sys_cfg.keysDir(), pqc.DEFAULT_PQC_KEY_FILENAME },
+        );
+        defer allocator.free(def_pqc);
+        const key_dest = key_out_arg orelse def_pqc;
+        const cmt = comment_arg orelse label_arg;
+        synth_line = pqc.generatePqcKeyAndLine(
+            allocator,
+            key_dest,
+            cmt,
+        ) catch |err| {
+            common.printApiError("Generate ML-DSA-87 passkey", err);
+            common.failExit();
+            return;
+        };
+        line_to_enroll = synth_line;
     } else if (line_to_enroll == null and (tpm_mode or fido2_mode)) {
         synth_line = hardware.enrollHardwarePasskey(
             allocator,
             sys_cfg.keysDir(),
             tpm_mode,
             label_arg,
-        ) catch {
-            printStr("Error: Could not enroll hardware passkey.\n");
+        ) catch |err| {
+            common.printApiError("Enroll hardware passkey", err);
+            common.failExit();
             return;
         };
         line_to_enroll = synth_line;
@@ -147,9 +207,10 @@ pub fn cmdAuthEnroll(
 
     if (line_to_enroll == null) {
         printStr(
-            "Error: Specify '--key <pubkey>', '--file <path>', " ++
+            "Error: Specify '--pqc', '--key <pubkey>', '--file <path>', " ++
                 "'--tpm', '--fido2', or '--qr'.\n",
         );
+        common.failExit();
         return;
     }
 
@@ -157,6 +218,7 @@ pub fn cmdAuthEnroll(
         printStr(
             "Error: Invalid OpenSSH or FIDO2 passkey public key format.\n",
         );
+        common.failExit();
         return;
     };
 

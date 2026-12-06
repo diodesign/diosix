@@ -9,6 +9,7 @@ const installer = @import("installer.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const host_info = @import("host/info.zig");
+const host_pqc = @import("host/pqc.zig");
 
 pub const MAX_VERSION_STR_LEN = host_info.MAX_VERSION_STR_LEN;
 pub const formatVersionChannel = host_info.formatVersionChannel;
@@ -26,6 +27,7 @@ const loadRuntimeSystemConfig = common.loadRuntimeSystemConfig;
 
 const HostSubcommand = enum {
     info,
+    pqc,
     install,
     reboot,
     poweroff,
@@ -61,7 +63,7 @@ pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
     if (args.len == 0) {
         common.printFmt(
-            "Usage: {s} host <info|install|reboot|poweroff|shutdown> " ++
+            "Usage: {s} host <info|pqc|install|reboot|poweroff|shutdown> " ++
                 "[--json]\n",
             .{exe_name},
         );
@@ -77,6 +79,7 @@ pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (std.meta.stringToEnum(HostSubcommand, subcmd)) |cmd| {
         switch (cmd) {
             .info => try cmdHostInfo(client, json_mode),
+            .pqc => try host_pqc.cmdHostPqc(client, json_mode),
             .install => try cmdHostInstall(args[1..]),
             .reboot => try cmdReboot(client),
             .poweroff, .shutdown => try cmdPoweroff(client),
@@ -84,7 +87,7 @@ pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     } else {
         common.printFmt(
             "Unknown host subcommand '{s}'. " ++
-                "Use '{s} host <info|install|reboot|poweroff>'.\n",
+                "Use '{s} host <info|pqc|install|reboot|poweroff>'.\n",
             .{ subcmd, exe_name },
         );
     }
@@ -300,6 +303,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
             loaded_config_file = true;
         } else |_| {
             printStr("Error: Could not read installer configuration file.\n");
+            common.failExit();
             return;
         }
     } else if (readBinaryFile(
@@ -321,6 +325,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                 "Error: Invalid target disk path (must be /dev/<disk>, " ++
                     "/tmp/<img>, or /var/lib/diosix/<img>).\n",
             );
+            common.failExit();
             return;
         }
         plan.target_disk = d;
@@ -344,17 +349,39 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                 "Error: Invalid hostname (must be 1..64 RFC-1123 " ++
                     "alphanumeric/hyphen characters).\n",
             );
+            common.failExit();
             return;
         }
         plan.hostname = hn;
     }
-    if (edition_opt) |ed| plan.edition = ed;
-    if (personal_img_opt) |img| plan.personal_image = img;
+    if (edition_opt) |ed| {
+        if (!installer.isValidEdition(ed)) {
+            printStr(
+                "Error: Invalid edition (must be 'core', 'swarm', or " ++
+                    "'personal').\n",
+            );
+            common.failExit();
+            return;
+        }
+        plan.edition = ed;
+    }
+    if (personal_img_opt) |img| {
+        if (!common.isSafeTomlBasicStr(img) or
+            std.mem.indexOf(u8, img, "..") != null or
+            std.mem.indexOfAny(u8, img, "\r\n") != null)
+        {
+            printStr("Error: Invalid '--personal-image' path.\n");
+            common.failExit();
+            return;
+        }
+        plan.personal_image = img;
+    }
     if (llm_key_file_opt) |kf| {
         if (!common.isSafeTomlBasicStr(kf) or
             std.mem.indexOf(u8, kf, "..") != null)
         {
             printStr("Error: Invalid '--llm-key-file' path.\n");
+            common.failExit();
             return;
         }
         plan.llm_key_file = kf;
@@ -365,7 +392,11 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     if (!plan.dry_run) {
         const rec_toml = try installer.allocInstallReceiptToml(allocator, plan);
         defer allocator.free(rec_toml);
-        try installer.applyInstallPlan(allocator, plan, rec_toml);
+        installer.applyInstallPlan(allocator, plan, rec_toml) catch |err| {
+            printApiError("Apply host installation plan", err);
+            common.failExit();
+            return;
+        };
     }
 
     const out = try installer.allocInstallPlanOutput(
@@ -380,4 +411,5 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
 test "host: submodules are wired in" {
     std.testing.refAllDecls(@This());
     _ = host_info;
+    _ = host_pqc;
 }

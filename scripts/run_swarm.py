@@ -192,7 +192,33 @@ def run_self_test(kernel, storage_img):
         p2 = login_host(h2, "host2")
         print("\n[1/11] Both QEMU Diosix hosts booted on shared socket LAN.")
 
+        run_cmd(h1, p1, "dsx swarm serve --daemon || true")
         run_cmd(h2, p2, "dsx swarm serve --daemon || true")
+        run_cmd(
+            h1,
+            p1,
+            "dsx swarm join 10.0.2.12 --json >/dev/null 2>&1 "
+            "&& echo UNEXPECTED_OK || echo REJECTED_OK",
+            r"REJECTED_OK",
+        )
+        run_cmd(
+            h2,
+            p2,
+            "wget -qO- http://10.0.2.11:8486/v1/swarm/status | "
+            "tr -d '\\r\\n' | "
+            "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
+            "> /tmp/p1.pub && dsx swarm allow-peer /tmp/p1.pub --json",
+            r'"status":"allowed"',
+        )
+        run_cmd(
+            h1,
+            p1,
+            "wget -qO- http://10.0.2.12:8486/v1/swarm/status | "
+            "tr -d '\\r\\n' | "
+            "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
+            "> /tmp/p2.pub && dsx swarm allow-peer /tmp/p2.pub --json",
+            r'"status":"allowed"',
+        )
         run_cmd(
             h1,
             p1,
@@ -200,7 +226,7 @@ def run_self_test(kernel, storage_img):
             r'"status":"joined"',
             r'"peer_endpoint":"10\.0\.2\.12:8486"',
         )
-        print("\n[2/11] Multi-host Ed25519 peer mesh verified.")
+        print("\n[2/11] Multi-host ML-DSA-87 + ML-KEM-1024 peer mesh verified.")
 
         run_cmd(h1, p1, "dsx charter keygen --priv /tmp/p.key --pub /tmp/p.pub")
         write_charter(h1, p1, "/tmp/v1.toml", 1, 2, 2, "false")
@@ -220,7 +246,11 @@ def run_self_test(kernel, storage_img):
         run_cmd(
             h2,
             p2,
-            "dsx swarm join 10.0.2.11 --json",
+            "wget -qO- http://10.0.2.11:8486/v1/swarm/status | "
+            "tr -d '\\r\\n' | "
+            "sed -n 's/.*\"principal_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
+            "> /tmp/prin1.pub && "
+            "dsx swarm join 10.0.2.11 --trust-principal /tmp/prin1.pub --json",
             r'"adopted_charter":true',
         )
         run_cmd(h2, p2, "dsx charter status --json", r'"mission_sealed":true')

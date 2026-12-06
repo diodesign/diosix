@@ -50,18 +50,26 @@ pub fn handleGetInfo(
         return;
     }
     if (target_cid == guest.CID_PARENT) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.GET_INFO,
+            target_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    const tg_opt = if (target_cid == guest.CID_SELF)
-        g
-    else
-        g.getGuestByCid(target_cid);
-    const tg = tg_opt orelse {
+    const tg = g.acquireGuestByCid(target_cid) orelse {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
-    if (target_cid != guest.CID_SELF and tg.parent != g) {
+    defer tg.releaseRef();
+
+    if (target_cid != guest.CID_SELF and tg.loadParent() != g) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.GET_INFO,
+            target_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -69,14 +77,28 @@ pub fn handleGetInfo(
     const is_self = (tg == g);
     const has_parent = tg.hasParent();
     const max_u = std.math.maxInt(usize);
+    const used_ram = @atomicLoad(usize, &tg.quotas.used_ram_pages, .acquire);
+    const max_ram = @atomicLoad(usize, &tg.quotas.max_ram_pages, .acquire);
+    const used_vcpus = @atomicLoad(usize, &tg.quotas.used_vcpus, .acquire);
+    const max_vcpus = @atomicLoad(usize, &tg.quotas.max_vcpus, .acquire);
+    const del_pcpu = @atomicLoad(
+        u32,
+        &tg.quotas.delegated_pcpu_pct,
+        .acquire,
+    );
+    const del_ram = @atomicLoad(
+        usize,
+        &tg.quotas.delegated_ram_pages,
+        .acquire,
+    );
     const eff_ram: usize = if (tg.space.range_size > 0)
         tg.space.range_size / physmem.PageSize
     else if (!has_parent)
         sbi_core.DEFAULT_ROOT_RAM_BYTES / physmem.PageSize
-    else if (tg.quotas.used_ram_pages > 0 and tg.quotas.used_ram_pages != max_u)
-        tg.quotas.used_ram_pages
-    else if (tg.quotas.max_ram_pages > 0 and tg.quotas.max_ram_pages != max_u)
-        tg.quotas.max_ram_pages
+    else if (used_ram > 0 and used_ram != max_u)
+        used_ram
+    else if (max_ram > 0 and max_ram != max_u)
+        max_ram
     else
         sbi_core.DEFAULT_CHILD_RAM_BYTES / physmem.PageSize;
 
@@ -117,7 +139,7 @@ pub fn handleGetInfo(
     const info = interface.GuestInfo{
         .guest_id = if (is_self) guest.CID_SELF else target_cid,
         .parent_id = if (is_self) self_parent_id else guest.CID_SELF,
-        .is_trusted = if (tg.is_trusted) 1 else 0,
+        .is_trusted = if (tg.loadTrusted()) 1 else 0,
         .has_parent = if (has_parent) 1 else 0,
         .target_arch = @backingInt(tg.target_arch),
         .assigned_cid = if (is_self)
@@ -127,35 +149,31 @@ pub fn handleGetInfo(
         .cpu_khz_ticks = @truncate(active_ticks / 1_000),
         .vcpus = vcpus,
         .self_ram_pages = eff_ram,
-        .used_vcpus = if (is_self and tg.quotas.used_vcpus > 0)
-            tg.quotas.used_vcpus
+        .used_vcpus = if (is_self and used_vcpus > 0)
+            used_vcpus
         else
             vcpus,
-        .max_vcpus = if (tg.quotas.max_vcpus == max_u)
+        .max_vcpus = if (max_vcpus == max_u)
             guest.DEFAULT_ROOT_MAX_VCPUS
         else
-            tg.quotas.max_vcpus,
-        .used_ram_pages = if (tg.quotas.used_ram_pages > 0 and
-            tg.quotas.used_ram_pages != max_u)
-            tg.quotas.used_ram_pages
+            max_vcpus,
+        .used_ram_pages = if (used_ram > 0 and used_ram != max_u)
+            used_ram
         else if (has_parent and tg.space.mode == .pmp_fallback)
             eff_ram
         else
             0,
-        .max_ram_pages = if (tg.quotas.max_ram_pages == max_u)
+        .max_ram_pages = if (max_ram == max_u)
             (if (physmem.getFreeRamBytes() > 0)
                 physmem.getFreeRamBytes() / physmem.PageSize
             else
                 eff_ram)
         else
-            tg.quotas.max_ram_pages,
+            max_ram,
         .child_count = child_count,
         .pcpu_quota_pct = tg.quotas.pcpu_quota_pct,
-        .delegated_pcpu_pct = if (is_self) tg.quotas.delegated_pcpu_pct else 0,
-        .delegated_ram_pages = if (is_self)
-            tg.quotas.delegated_ram_pages
-        else
-            0,
+        .delegated_pcpu_pct = if (is_self) del_pcpu else 0,
+        .delegated_ram_pages = if (is_self) del_ram else 0,
         .runqueue_wait_khz_ticks = wait_khz,
         .throttled_windows = throttled,
         .stage2_faults = @atomicLoad(u64, &tg.quotas.stage2_faults, .acquire),

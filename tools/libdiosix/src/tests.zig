@@ -9,6 +9,7 @@ const lib = @import("lib.zig");
 const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
 const ct = @import("containment.zig");
+const snap = @import("snapshot.zig");
 const c_abi = @import("c_abi.zig");
 
 test "libdiosix: wire submodules" {
@@ -16,14 +17,18 @@ test "libdiosix: wire submodules" {
     _ = gov;
     _ = pt;
     _ = ct;
+    _ = snap;
     _ = c_abi;
     std.testing.refAllDecls(lib);
     std.testing.refAllDecls(gov);
     std.testing.refAllDecls(pt);
     std.testing.refAllDecls(ct);
+    std.testing.refAllDecls(snap);
     std.testing.refAllDecls(c_abi);
     std.testing.refAllDecls(c_abi.pt);
     std.testing.refAllDecls(c_abi.ct);
+    std.testing.refAllDecls(c_abi.gov);
+    std.testing.refAllDecls(c_abi.snap);
 }
 
 test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
@@ -51,6 +56,9 @@ test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
     ));
     try std.testing.expectEqual(@sizeOf(lib.ContainmentArgs), @sizeOf(
         c.diosix_containment_args_t,
+    ));
+    try std.testing.expectEqual(@sizeOf(lib.FlowStatsArgs), @sizeOf(
+        c.diosix_flow_stats_args_t,
     ));
 
     try std.testing.expectEqual(
@@ -80,6 +88,38 @@ test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
     try std.testing.expectEqual(
         @offsetOf(lib.MissionArgs, "voter_count"),
         @offsetOf(c.diosix_mission_args_t, "voter_count"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.MissionArgs, "version"),
+        @offsetOf(c.diosix_mission_args_t, "version"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.MissionArgs, "eligible_stake_pages"),
+        @offsetOf(c.diosix_mission_args_t, "eligible_stake_pages"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.CharterArgs, "ratified_mask"),
+        @offsetOf(c.diosix_charter_args_t, "ratified_mask"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.MissionVoteArgs, "caller_stake_pages"),
+        @offsetOf(c.diosix_mission_vote_args_t, "caller_stake_pages"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.ContainmentArgs, "security_traps"),
+        @offsetOf(c.diosix_containment_args_t, "security_traps"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.ContainmentArgs, "flags"),
+        @offsetOf(c.diosix_containment_args_t, "flags"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.FlowStatsArgs, "distinct_peers"),
+        @offsetOf(c.diosix_flow_stats_args_t, "distinct_peers"),
+    );
+    try std.testing.expectEqual(
+        @offsetOf(lib.FlowStatsArgs, "upward_syn_probes"),
+        @offsetOf(c.diosix_flow_stats_args_t, "upward_syn_probes"),
     );
 }
 
@@ -144,5 +184,33 @@ test "libdiosix: C ABI error guards and strerror" {
     try std.testing.expectEqual(
         c_abi.ERR_INVALID_ARG,
         c_abi.gov.diosix_ratify_charter(null, 2, &votes),
+    );
+    try std.testing.expectEqual(
+        lib.CHARTER_HASH_LEN,
+        @as(usize, c.DIOSIX_CHARTER_HASH_LEN),
+    );
+    try std.testing.expectEqual(
+        lib.MISSION_PUBKEY_LEN,
+        @as(usize, c.DIOSIX_MISSION_PUBKEY_LEN),
+    );
+    try std.testing.expectEqual(
+        lib.MISSION_SIG_LEN,
+        @as(usize, c.DIOSIX_MISSION_SIG_LEN),
+    );
+    try std.testing.expectEqual(
+        lib.WAIT_EVENT_SECURITY_TRAP_FLAG,
+        @as(u64, c.DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG),
+    );
+    try std.testing.expectEqual(
+        lib.ContainmentFlags.TRAP_LATERAL_SCAN,
+        @as(u32, c.DIOSIX_CONTAINMENT_FLAG_TRAP_LATERAL),
+    );
+    try std.testing.expectEqual(
+        @backingInt(lib.SecurityTrapKind.east_west_lateral_scan),
+        @as(u8, c.DIOSIX_TRAP_EAST_WEST_SCAN),
+    );
+    try std.testing.expectEqual(
+        @backingInt(lib.SnapshotOp.save_arch),
+        @as(u64, c.DIOSIX_SNAPSHOT_OP_SAVE_ARCH),
     );
 }

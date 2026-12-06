@@ -55,6 +55,70 @@ pub fn queryChildRam(
     };
 }
 
+pub fn mapChildMemory(
+    client: *api.DiosixClient,
+    target_cid: usize,
+    child_gpa: u64,
+    parent_gpa: u64,
+    size: usize,
+    flags: u64,
+) ![]u8 {
+    const fd = try client.getFd();
+    var args = api.MapChildMemArgs{
+        .child_id = target_cid,
+        .child_gpa = child_gpa,
+        .parent_gpa = parent_gpa,
+        .size = size,
+        .flags = flags,
+    };
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_MAP_CHILD_MEM, @intFromPtr(&args)),
+    );
+
+    const mmap_res = linux.mmap(
+        null,
+        size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        fd,
+        @intCast(args.parent_gpa),
+    );
+    const mmap_err = linux.errno(mmap_res);
+    if (mmap_err != .SUCCESS) {
+        var unmap_args = api.UnmapChildMemArgs{
+            .parent_gpa = args.parent_gpa,
+            .size = size,
+        };
+        _ = linux.ioctl(
+            fd,
+            api.IOCTL_UNMAP_CHILD_MEM,
+            @intFromPtr(&unmap_args),
+        );
+        return if (mmap_err == .INVAL)
+            error.InvalidArg
+        else
+            error.OutOfMemory;
+    }
+    const ptr: [*]u8 = @ptrFromInt(mmap_res);
+    return ptr[0..size];
+}
+
+pub fn unmapChildMemory(
+    client: *api.DiosixClient,
+    mapped_slice: []u8,
+    parent_gpa: u64,
+) !void {
+    _ = try api.checkIoctlRc(linux.munmap(mapped_slice.ptr, mapped_slice.len));
+    const fd = try client.getFd();
+    var args = api.UnmapChildMemArgs{
+        .parent_gpa = parent_gpa,
+        .size = mapped_slice.len,
+    };
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_UNMAP_CHILD_MEM, @intFromPtr(&args)),
+    );
+}
+
 pub fn delegateChildIrq(
     client: *api.DiosixClient,
     target_cid: usize,

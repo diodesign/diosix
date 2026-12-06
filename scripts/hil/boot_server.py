@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
 import hashlib
 import os
 import posixpath
+import re
 import shutil
 import struct
 import sys
@@ -159,10 +160,24 @@ def patch_dtb_bootargs(dtb_bytes, new_bootargs):
     return new_hdr + rsvmap + bytes(out_st) + bytes(strings)
 
 
+_MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+
+
+def _validate_mac(mac):
+    low = mac.strip().lower()
+    if not _MAC_RE.fullmatch(low):
+        raise ValueError(f"invalid MAC address: {mac!r}")
+    return low
+
+
 def stage_tftp_host(tftp_root, mac, vmdiosix_bin, dtb_path, bootargs):
     """Populate per-MAC TFTP boot directory with binary and patched DTB."""
-    mac_dir = mac.lower().replace(":", "-")
-    dst_dir = os.path.join(tftp_root, mac_dir)
+    clean_mac = _validate_mac(mac)
+    mac_dir = clean_mac.replace(":", "-")
+    real_root = os.path.realpath(tftp_root)
+    dst_dir = os.path.realpath(os.path.join(real_root, mac_dir))
+    if not dst_dir.startswith(real_root + os.sep):
+        raise ValueError(f"unsafe TFTP target path: {dst_dir}")
     os.makedirs(dst_dir, exist_ok=True)
     shutil.copy2(vmdiosix_bin, os.path.join(dst_dir, "vmdiosix.bin"))
     if dtb_path and os.path.exists(dtb_path):
@@ -187,6 +202,16 @@ def _sha256_file(path):
 class DisklessHttpServer:
     """Serves SHA256SUMS, images/diosix-node.elf, keys, and APK seeds."""
 
+    def _build_sums(self):
+        lines = [
+            f"{_sha256_file(self.node_elf_path)}  images/diosix-node.elf\n"
+        ]
+        if self.keys_path and os.path.isfile(self.keys_path):
+            lines.append(
+                f"{_sha256_file(self.keys_path)}  keys/dev_authorized_keys\n"
+            )
+        return "".join(lines).encode("utf-8")
+
     def __init__(
         self,
         node_elf_path,
@@ -198,6 +223,11 @@ class DisklessHttpServer:
         self.node_elf_path = os.path.abspath(node_elf_path)
         self.keys_path = os.path.abspath(keys_path) if keys_path else None
         self.apk_dir = os.path.abspath(apk_dir) if apk_dir else None
+        self.sums_sha256 = (
+            hashlib.sha256(self._build_sums()).hexdigest()
+            if os.path.isfile(self.node_elf_path)
+            else ""
+        )
         self.lock = threading.Lock()
         self.requests = []
         outer = self
@@ -234,16 +264,7 @@ class DisklessHttpServer:
                 with outer.lock:
                     outer.requests.append(clean)
                 if clean == "/SHA256SUMS":
-                    lines = [
-                        f"{_sha256_file(outer.node_elf_path)}  "
-                        "images/diosix-node.elf\n"
-                    ]
-                    if outer.keys_path and os.path.isfile(outer.keys_path):
-                        lines.append(
-                            f"{_sha256_file(outer.keys_path)}  "
-                            "keys/dev_authorized_keys\n"
-                        )
-                    body = "".join(lines).encode("utf-8")
+                    body = outer._build_sums()
                     self._send_bytes(200, "text/plain", body)
                     return
                 if clean == "/images/diosix-node.elf":
@@ -254,10 +275,15 @@ class DisklessHttpServer:
                     return
                 if clean.startswith("/apk/") and outer.apk_dir:
                     rel = clean[len("/apk/") :]
-                    if ".." in rel.split("/"):
+                    real_root = os.path.realpath(outer.apk_dir)
+                    real_path = os.path.realpath(os.path.join(real_root, rel))
+                    if (
+                        not real_path.startswith(real_root + os.sep)
+                        or ".." in rel.split("/")
+                    ):
                         self._send_bytes(403, "text/plain", b"forbidden\n")
                         return
-                    self._send_file(os.path.join(outer.apk_dir, rel))
+                    self._send_file(real_path)
                     return
                 self._send_bytes(404, "text/plain", b"not found\n")
 
@@ -286,7 +312,7 @@ def render_dnsmasq_conf(
         f"tftp-root={tftp_root}",
     ]
     for h in hosts:
-        mac = h["mac"].lower()
+        mac = _validate_mac(h["mac"])
         ip = h["ip"].split("/")[0]
         name = h["name"]
         lines.append(f"dhcp-host={mac},{ip},{name},12h")

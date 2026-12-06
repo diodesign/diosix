@@ -129,6 +129,8 @@ pub const GuestSpace = struct {
     }
 
     pub fn deinit(self: *GuestSpace) void {
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
         if (self.mode == .h_paging) {
             if (self.paging) |*p| {
                 p.deinit();
@@ -315,18 +317,27 @@ pub const GuestSpace = struct {
     pub fn handleFaultPages(
         self: *GuestSpace,
         gpa: usize,
+        req_perm: u64,
         allow_megapage: bool,
     ) !usize {
         const s = self.lock.lock();
         defer self.lock.unlock(s);
         if (self.mode != .h_paging) return error.NotSupported;
         const pt = &(self.paging orelse return error.NotSupported);
-        const already_mapped = if (pt.walkLeaf(gpa)) |leaf|
-            (leaf.pte & sv39x4.PTEFlags.valid) != 0
-        else |_|
-            false;
-        if (already_mapped) return 0;
-        return pt.resolveFaultPages(gpa, self.is_trusted, allow_megapage);
+        if (pt.walkLeaf(gpa)) |leaf| {
+            if ((leaf.pte & sv39x4.PTEFlags.valid) != 0) {
+                if (req_perm != 0 and (leaf.pte & req_perm) != req_perm) {
+                    return error.AccessDenied;
+                }
+                return 0;
+            }
+        } else |_| {}
+        return pt.resolveFaultPages(
+            gpa,
+            self.is_trusted,
+            req_perm,
+            allow_megapage,
+        );
     }
 
     /// Loads `hgatp` for Stage-2 paging or applies PMP registers for fallback.

@@ -10,6 +10,7 @@ const net = @import("net.zig");
 const ssh = @import("ssh.zig");
 const vm_info = @import("vm/info.zig");
 const vm_run = @import("vm/run.zig");
+const run_policy = @import("vm/run/policy.zig");
 const vm_install = @import("vm/install.zig");
 const vm_restart = @import("vm/restart.zig");
 const vm_console = @import("vm/console.zig");
@@ -131,6 +132,7 @@ pub fn cmdList(client: *api.DiosixClient) !void {
                 (client.getInfo(entry.cid) catch null) == null)
             {
                 net.applyHostFirewall(entry.cid, entry.ip, .none, 0) catch {};
+                run_policy.purgeChildLifecycleState(allocator, entry.cid);
                 removeGuestFromRegistry(entry.cid);
                 continue;
             }
@@ -270,12 +272,17 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
             (client.getInfo(target_cid) catch null) == null)
         {
             net.applyHostFirewall(target_cid, "", .none, 0) catch {};
+            run_policy.purgeChildLifecycleState(
+                std.heap.page_allocator,
+                target_cid,
+            );
             removeGuestFromRegistry(target_cid);
         }
         printApiError("Stop VM", err);
         return false;
     };
     net.applyHostFirewall(target_cid, "", .none, 0) catch {};
+    run_policy.purgeChildLifecycleState(std.heap.page_allocator, target_cid);
     if (owned_ip) |ip| ssh.pruneKnownHost(ip);
     removeGuestFromRegistry(target_cid);
 

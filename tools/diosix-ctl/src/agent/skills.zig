@@ -30,6 +30,7 @@ pub const PLATFORM_RESERVED_SKILLS = [_][]const u8{
     "diosix-quotas-and-budgets",
     "diosix-workload-provisioning",
     "diosix-swarm-and-failover",
+    "diosix-self-defense",
 };
 
 pub const SkillSource = enum {
@@ -323,6 +324,29 @@ pub fn parseSkillMd(
     };
 }
 
+fn appendXmlEscaped(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    raw: []const u8,
+) !void {
+    for (raw) |c| {
+        switch (c) {
+            '&' => try buf.appendSlice(allocator, "&amp;"),
+            '<' => try buf.appendSlice(allocator, "&lt;"),
+            '>' => try buf.appendSlice(allocator, "&gt;"),
+            '"' => try buf.appendSlice(allocator, "&quot;"),
+            '\'' => try buf.appendSlice(allocator, "&apos;"),
+            else => {
+                if (c >= 0x20 and c != 0x7f) {
+                    try buf.append(allocator, c);
+                } else if (c == '\t' or c == '\n') {
+                    try buf.append(allocator, ' ');
+                }
+            },
+        }
+    }
+}
+
 pub fn renderAvailableSkillsXml(
     allocator: std.mem.Allocator,
     skills_list: []const SkillEntry,
@@ -333,11 +357,11 @@ pub fn renderAvailableSkillsXml(
     for (skills_list) |s| {
         const src_str = @tagName(s.source);
         try buf.appendSlice(allocator, "  <skill><name>");
-        try buf.appendSlice(allocator, s.name);
+        try appendXmlEscaped(allocator, &buf, s.name);
         try buf.appendSlice(allocator, "</name><source>");
-        try buf.appendSlice(allocator, src_str);
+        try appendXmlEscaped(allocator, &buf, src_str);
         try buf.appendSlice(allocator, "</source><description>");
-        try buf.appendSlice(allocator, s.description);
+        try appendXmlEscaped(allocator, &buf, s.description);
         try buf.appendSlice(allocator, "</description></skill>\n");
     }
     try buf.appendSlice(allocator, "</available_skills>");

@@ -29,10 +29,10 @@ Diosix restricts M-mode to four responsibilities:
   physical CPU share ceilings while remaining work-conserving when idle cycles
   exist.
 * Trapping and emulating virtual peripherals for child guests, including
-  VirtIO 1.1 block, network, socket, 2D display, and input devices alongside
-  the platform-level interrupt controller (PLIC), core-local interruptor
-  (CLINT), Goldfish real-time clock (RTC), and 16550A universal asynchronous
-  receiver-transmitter (UART).
+  VirtIO 1.1 block, network, and socket devices alongside the platform-level
+  interrupt controller (PLIC), core-local interruptor (CLINT), Goldfish
+  real-time clock (RTC), and 16550A universal asynchronous receiver-transmitter
+  (UART).
 * Dispatching supervisor binary interface (SBI) hypercalls, switching layer-2
   (L2) Ethernet and virtual socket (vsock) frames, and enforcing charter
   governance rules.
@@ -191,7 +191,8 @@ is configured as the other's upstream router VM. Likewise, both VirtIO socket
 tree edges so autonomous child agents cannot establish covert lateral channels.
 
 Any parent VM serves as a local gateway over `diosix0` (`10.0.3.1/24` at depth
-0, stepping to `10.0.<3+depth>.1/24` in nested subtrees), hosting an
+0, stepping to `10.0.<3+depth>.1/24` in nested subtrees), hosting a DNS canary
+guard (`diosix0:53`), a cloud metadata decoy trap (`169.254.169.254:80`), an
 attenuating `apk` package proxy (`diosix0:8080`), a large language model (LLM)
 inference proxy (`diosix0:8081`), and a hash-chained message board
 (`diosix0:8485`) for its direct children.
@@ -243,7 +244,7 @@ flowchart TD
     ROOT <==>|"M-mode whisper rings (CID 0 / >=2)"| S1 & S2 & S3
 ```
 
-* Sealing a charter records the SHA-256 digest of the charter manifest and the
+* Sealing a charter records the SHA-384 digest of the charter manifest and the
   required steward quorum threshold in M-mode.
 * M-mode blocks parent console, graphical scanout, and virtual input access to
   steward VMs, and once sealed, blocks foreign memory mapping and denies
@@ -271,23 +272,27 @@ vehicles coordinating across a shared fleet:
 
 ```mermaid
 flowchart LR
-    P["Principal (Ed25519 root key)"]
+    P["Principal (ML-DSA-87 root key)"]
     H1["Host 1 (`dsx swarm`:8486)"]
     H2["Host 2 (`dsx swarm`:8486)"]
     P ==>|"Signed Charter v1/v2"| H1
     P ==>|"Signed Charter v1/v2"| H2
-    H1 <-->|"Signed peer state & proposals"| H2
+    H1 <-->|"ML-DSA-87 state & ML-KEM-1024 proposals"| H2
     H1 --> C1["Host 1 subtrees (`diosix0`:8485/8081/8080)"]
     H2 --> C2["Host 2 subtrees (`diosix0`:8485/8081/8080)"]
 ```
 
-* Each host generates an Ed25519 node identity keypair
-  (`/var/lib/diosix/keys/node_ed25519` and `node_ed25519.pub`) and signs peer
-  records with its node key, sender timestamp (`last_seen_ts`), active charter
-  digest, and M-mode conserved stake metrics, while receivers track local
-  liveness separately (`local_seen_ts`) so persisted signatures stay intact.
-  Firewall rules (`iptables.conf`) drop incoming `diosix0` child traffic to TCP
-  port `8486` so lateral host mesh connections never bridge child subtrees.
+* Each host generates post-quantum module-lattice digital signature algorithm
+  (`ML-DSA-87`) identity and module-lattice key encapsulation mechanism
+  (`ML-KEM-1024`) keypairs (`/var/lib/diosix/keys/swarm_mldsa87` and
+  `swarm_mlkem1024`), signs peer records with `ML-DSA-87` alongside sender
+  timestamp (`last_seen_ts`), active SHA-384 charter digest, and M-mode
+  conserved stake metrics, and wraps fleet proposals in authenticated
+  `ML-KEM-1024` + HMAC-based key derivation function (`HKDF-SHA-384`) +
+  `AES-256-GCM` envelopes while receivers track local liveness separately
+  (`local_seen_ts`) so persisted signatures stay intact. Firewall rules
+  (`iptables.conf`) drop incoming `diosix0` child traffic to TCP port `8486` so
+  lateral host mesh connections never bridge child subtrees.
 * Parents mediate inference over `diosix0:8081` (`POST /v1/infer`) using
   `minimal`, `low`, `medium`, and `high` tiers, conserving total tokens and
   micro-USD budgets across every edge of the tree without placing API secrets

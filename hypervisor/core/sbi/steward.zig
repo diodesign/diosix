@@ -13,6 +13,7 @@ const debug = @import("../debug.zig");
 const scheduler = @import("../scheduler.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
+const interface = @import("interface").sbi;
 
 const VCore = vcore.VirtualCore;
 const Ctx = riscv.ThreadContext;
@@ -32,6 +33,11 @@ pub fn handleWhisperSend(
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
         (g.hasParent() and !g.is_steward))
     {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.WHISPER_SEND,
+            a2,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -73,10 +79,11 @@ pub fn handleWhisperSend(
     };
     const dest_cid = a2;
     if (dest_cid == guest.CID_PARENT) {
-        const parent = g.parent orelse {
+        const parent = g.acquireParent() orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         };
+        defer parent.releaseRef();
         if (claimed_cid != g.local_cid) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
@@ -85,13 +92,19 @@ pub fn handleWhisperSend(
         reply(vc, ctx, sbi_core.SBI_SUCCESS, msg_len);
     } else if (dest_cid >= guest.CID_FIRST_CHILD) {
         if (g.hasParent()) {
+            guest.tripwire_mod.recordUntrustedSbiViolation(
+                g,
+                interface.DIOSIX.WHISPER_SEND,
+                dest_cid,
+            );
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        const child = g.getGuestByCid(dest_cid) orelse {
+        const child = g.acquireGuestByCid(dest_cid) orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         };
+        defer child.releaseRef();
         if (!child.is_steward and !child.is_standby_root) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
@@ -105,6 +118,11 @@ pub fn handleWhisperSend(
         sbi_core.deliverToQueue(child, &child.whisper_rx, msg_buf);
         reply(vc, ctx, sbi_core.SBI_SUCCESS, msg_len);
     } else {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.WHISPER_SEND,
+            dest_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
 }
@@ -122,6 +140,11 @@ pub fn handleWhisperRecv(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.RESET_STEWARD,
+            a0,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -134,21 +157,42 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     if (charter.isCharterSealed() and
         (!g.is_steward or override_entry != 0))
     {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.RESET_STEWARD,
+            target_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    const root_parent: ?*guest.Guest =
-        if (!g.hasParent()) g else if (g.is_steward) g.parent else null;
-    if (root_parent == null) {
+    const root_parent_opt: ?*guest.Guest = if (!g.hasParent())
+        (if (g.tryAcquireRef()) g else null)
+    else if (g.is_steward)
+        g.acquireParent()
+    else
+        null;
+    const root_parent = root_parent_opt orelse {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.RESET_STEWARD,
+            target_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
-    }
-    if (root_parent.?.getGuestByCid(target_cid)) |target| {
+    };
+    defer root_parent.releaseRef();
+
+    if (root_parent.acquireGuestByCid(target_cid)) |target| {
+        defer target.releaseRef();
         if (!target.is_steward) {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
             return;
         }
-        if (!charter.checkAndConsumeQuorum(target_cid)) {
+        if (target == g) {
+            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+            return;
+        }
+        if (!charter.checkAndConsumeQuorumOp(target_cid, .reset_steward)) {
             debug.printf("SBI: RESET_STEWARD CID {} denied\n", .{target_cid});
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
@@ -159,7 +203,12 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             scheduler.queue(vc_node.contents);
             sbi_core.broadcastPhysicalIPI();
         }
-        reply(vc, ctx, sbi_core.SBI_SUCCESS, target.steward_reset_count);
+        const resets = @atomicLoad(
+            usize,
+            &target.steward_reset_count,
+            .acquire,
+        );
+        reply(vc, ctx, sbi_core.SBI_SUCCESS, resets);
     } else {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
@@ -168,47 +217,111 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.REQUEST_ROOT_FAILOVER,
+            a0,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
     const requested_standby_cid = a0;
-    const root_vm: ?*guest.Guest =
-        if (g.isActiveRoot()) g else if (g.is_steward) g.parent else null;
-    if (root_vm == null or !root_vm.?.isActiveRoot()) {
+    if (charter.isCharterSealed() and !g.is_steward) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.REQUEST_ROOT_FAILOVER,
+            requested_standby_cid,
+        );
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    const standby_opt: ?*guest.Guest =
-        if (requested_standby_cid >= guest.CID_FIRST_CHILD)
-            root_vm.?.getGuestByCid(requested_standby_cid)
-        else
-            root_vm.?.findStandbyRoot();
+    const root_vm_opt: ?*guest.Guest = if (g.isActiveRoot())
+        (if (g.tryAcquireRef()) g else null)
+    else if (g.is_steward)
+        g.acquireParent()
+    else
+        null;
+    const old_root = root_vm_opt orelse {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.REQUEST_ROOT_FAILOVER,
+            requested_standby_cid,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    };
+    defer old_root.releaseRef();
+    if (!old_root.isActiveRoot()) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.REQUEST_ROOT_FAILOVER,
+            requested_standby_cid,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
 
-    if (standby_opt) |standby| {
-        if (!standby.is_standby_root) {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
+    const standby = blk: {
+        if (requested_standby_cid >= guest.CID_FIRST_CHILD) {
+            break :blk old_root.acquireGuestByCid(
+                requested_standby_cid,
+            ) orelse {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+                return;
+            };
         }
-        if (!charter.checkAndConsumeQuorum(guest.CID_SELF)) {
-            debug.printf("SBI: REQUEST_ROOT_FAILOVER denied\n", .{});
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        }
-        const old_root = root_vm.?;
-        guest.Guest.promoteStandbyRoot(old_root, standby) catch {
+        const found = old_root.findStandbyRoot() orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
             return;
         };
-        const new_epoch = charter.incrementFailoverEpoch();
-        passthrough.releaseAllForGuest(old_root);
-        const self_terminated = g == old_root;
-        old_root.terminateWithCode(1);
-        reply(vc, ctx, sbi_core.SBI_SUCCESS, new_epoch);
-        if (self_terminated and !builtin.is_test) {
-            scheduler.schedule();
+        if (!found.tryAcquireRef()) {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+            return;
         }
-    } else {
+        break :blk found;
+    };
+    defer standby.releaseRef();
+
+    const expected_aux: u16 = if (requested_standby_cid >=
+        guest.CID_FIRST_CHILD)
+        std.math.cast(u16, requested_standby_cid) orelse {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+            return;
+        }
+    else
+        0;
+
+    if (!standby.is_standby_root or
+        standby.loadState() != .valid or
+        standby.loadParent() != old_root or
+        guest.containment_mod.loadGuestOwnMode(standby) == .jail)
+    {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    }
+    if (!charter.checkAndConsumeQuorumOpAux(
+        guest.CID_SELF,
+        .root_failover,
+        expected_aux,
+    )) {
+        debug.printf("SBI: REQUEST_ROOT_FAILOVER denied\n", .{});
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    guest.Guest.promoteStandbyRoot(old_root, standby) catch {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    };
+    const new_epoch = charter.incrementFailoverEpoch();
+    passthrough.releaseAllForGuest(old_root);
+    const self_terminated = g == old_root;
+    old_root.terminateWithCode(1);
+    reply(vc, ctx, sbi_core.SBI_SUCCESS, new_epoch);
+    if (!builtin.is_test and !self_terminated) {
+        old_root.deinit();
+    }
+    if (self_terminated and !builtin.is_test) {
+        scheduler.schedule();
     }
 }
 

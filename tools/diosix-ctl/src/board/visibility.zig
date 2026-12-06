@@ -37,10 +37,15 @@ pub fn canCallerSeeEntry(
     if (caller_cid < common.CID_FIRST_CHILD) return true;
     if (author_cid == caller_cid) return true;
 
-    // Suppress peer charter vote transcripts so voters cannot herd or collude.
+    // Suppress peer charter vote transcripts and parent tripwire receipts.
     if ((std.mem.eql(u8, topic, "charter-vote") or
         std.mem.eql(u8, topic, "charter")) and
         std.mem.indexOf(u8, body, "charter_vote") != null)
+    {
+        return false;
+    }
+    if (std.mem.eql(u8, topic, "ops") and
+        std.mem.indexOf(u8, body, "tripwire_fired") != null)
     {
         return false;
     }
@@ -149,4 +154,18 @@ test "board/visibility: blocks sibling broadcasts and peer charter votes" {
             "{\"kind\":\"charter_vote\"}",
         ),
     );
+    try t.expect(!canCallerSeeEntry(
+        2,
+        0,
+        0,
+        "ops",
+        "{\"kind\":\"tripwire_fired\",\"trap\":\"imds_probe\"}",
+    ));
+    try t.expect(canCallerSeeEntry(
+        0,
+        0,
+        0,
+        "ops",
+        "{\"kind\":\"tripwire_fired\",\"trap\":\"imds_probe\"}",
+    ));
 }

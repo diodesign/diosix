@@ -6,11 +6,15 @@
 const std = @import("std");
 const api = @import("api.zig");
 const charter = @import("charter.zig");
+const charter_crypto = @import("charter/crypto.zig");
 const charter_ops = @import("charter/ops.zig");
 const common = @import("common.zig");
 const net_http = @import("net/http.zig");
 const ssh = @import("ssh.zig");
 const sysconfig = @import("sysconfig.zig");
+pub const client_mod = @import("swarm/client.zig");
+pub const enroll = @import("swarm/enroll.zig");
+pub const envelope = @import("swarm/envelope.zig");
 pub const protocol = @import("swarm/protocol.zig");
 pub const server = @import("swarm/server.zig");
 
@@ -18,6 +22,8 @@ const SwarmSubcmd = enum {
     status,
     serve,
     join,
+    @"enroll-peer",
+    @"allow-peer",
     propose,
     sync,
     help,
@@ -32,34 +38,32 @@ const SwarmOption = enum {
     @"-d",
     @"--file",
     @"-f",
+    @"--trust-principal",
     @"--json",
     @"-j",
 };
 
 fn failExit() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
+    common.failExit();
 }
 
 fn printSwarmUsage() void {
     const exe = common.getExeName();
     common.printFmt(
         \\Usage:
-        \\  {s} swarm status [--json]             Show node identity and peers
-        \\  {s} swarm serve [--port P] [--daemon]  Start multi-host fleet server
-        \\  {s} swarm join <ip[:port]> [--json]    Join a peer host in the fleet
-        \\  {s} swarm propose --file <toml> [-j]   Broadcast Charter proposal
-        \\  {s} swarm sync [--json]                Refresh status with all peers
+        \\  {s} swarm status [--json]            Show node identity and peers
+        \\  {s} swarm serve [--port P] [-d]      Start multi-host fleet server
+        \\  {s} swarm join <ip[:port]> [--trust-principal P] [--json]
+        \\  {s} swarm enroll-peer --node-pub P --kem-pub K [--key S] [--out O]
+        \\  {s} swarm allow-peer <node_pubkey_hex|file> [--json]
+        \\  {s} swarm propose --file <toml> [-j] Broadcast Charter proposal
+        \\  {s} swarm sync [--json]              Refresh status with peers
         \\
-    , .{ exe, exe, exe, exe, exe });
+    , .{ exe, exe, exe, exe, exe, exe, exe });
 }
 
 fn freeJoinResponse(alloc: std.mem.Allocator, r: server.JoinResponse) void {
-    alloc.free(r.peer.node_pubkey);
-    alloc.free(r.peer.endpoint);
-    alloc.free(r.peer.principal_pubkey);
-    alloc.free(r.peer.charter_sha256);
-    alloc.free(r.peer.signature);
-    alloc.free(r.active_toml);
+    server.freeJoinResponse(alloc, r);
 }
 
 fn cmdStatus(
@@ -68,7 +72,11 @@ fn cmdStatus(
     json_f: bool,
 ) void {
     const id = protocol.ensureNodeIdentity() catch |e| {
-        common.printApiError("Initialize node Ed25519 identity", e);
+        common.printApiError("Initialize node ML-DSA-87 identity", e);
+        return failExit();
+    };
+    const kem = envelope.ensureKemIdentity() catch |e| {
+        common.printApiError("Initialize node ML-KEM-1024 identity", e);
         return failExit();
     };
     const peers_parsed = protocol.loadPeersAlloc(allocator) catch return;
@@ -84,14 +92,19 @@ fn cmdStatus(
     const adv_ip = protocol.detectLocalAdvertiseIp(null, &ip_buf);
 
     if (json_f) {
+        const ep_e = common.escapeJsonAlloc(allocator, adv_ip) catch
+            return failExit();
+        defer allocator.free(ep_e);
         common.printFmt(
-            "{{\"node_pubkey\":\"{s}\",\"endpoint\":\"{s}:{d}\"," ++
-                "\"daemon_running\":{},\"live_hosts\":{d}," ++
-                "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
-                "\"rejected_stake_pages\":{d},\"peer_count\":{d}}}\n",
+            "{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
+                "\"endpoint\":\"{s}:{d}\",\"daemon_running\":{}," ++
+                "\"live_hosts\":{d},\"eligible_stake_pages\":{d}," ++
+                "\"approved_stake_pages\":{d},\"rejected_stake_pages\":{d}," ++
+                "\"peer_count\":{d}}}\n",
             .{
                 &id.pubkey_hex,
-                adv_ip,
+                &kem.pubkey_hex,
+                ep_e,
                 sysconfig.DEFAULT_SWARM_PORT,
                 pid != null,
                 tally.live_hosts,
@@ -106,14 +119,18 @@ fn cmdStatus(
 
     common.printFmt(
         \\=== Diosix Swarm Fleet Status ===
-        \\  Node Ed25519 pubkey : {s}
+        \\  ML-DSA-87 pubkey    : {s}... ({d}B)
+        \\  ML-KEM-1024 pubkey  : {s}... ({d}B)
         \\  Advertise endpoint  : {s}:{d}
         \\  Swarm daemon        : {s}
         \\  Live fleet hosts    : {d} (peers tracked: {d})
         \\  Fleet quota stake   : {d}/{d} approved ({d} rejected)
         \\
     , .{
-        &id.pubkey_hex,
+        id.pubkey_hex[0..32],
+        api.MISSION_PUBKEY_LEN,
+        kem.pubkey_hex[0..32],
+        envelope.KEM_PUBKEY_LEN,
         adv_ip,
         sysconfig.DEFAULT_SWARM_PORT,
         if (pid != null) "running" else "stopped",
@@ -144,30 +161,76 @@ fn cmdJoin(
     json_f: bool,
 ) void {
     var target_opt: ?[]const u8 = null;
-    for (args[1..]) |a| {
-        const s = std.mem.span(a);
+    var trust_arg: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.meta.stringToEnum(SwarmOption, s)) |opt| {
+            if (opt == .@"--trust-principal") {
+                if (i + 1 >= args.len) {
+                    common.printStr(
+                        "Error: --trust-principal requires hex or file.\n",
+                    );
+                    return failExit();
+                }
+                i += 1;
+                trust_arg = std.mem.span(args[i]);
+            } else if ((opt == .@"--port" or opt == .@"-p" or
+                opt == .@"--file" or opt == .@"-f") and i + 1 < args.len)
+            {
+                i += 1;
+            }
+            continue;
+        }
         if (!std.mem.startsWith(u8, s, "-") and target_opt == null) {
             target_opt = s;
         }
     }
     const target = target_opt orelse {
-        common.printStr("Usage: dsx swarm join <ip[:port]> [--json]\n");
+        common.printStr(
+            "Usage: dsx swarm join <ip[:port]> " ++
+                "[--trust-principal <hex|file>] [--json]\n",
+        );
         return failExit();
     };
-    const res = server.joinPeerEndpoint(allocator, client, target) catch |e| {
+    const trusted_hex = if (trust_arg) |ta|
+        enroll.readHexArgOrFileAlloc(
+            allocator,
+            ta,
+            api.MISSION_PUBKEY_LEN * 2,
+        ) catch |e| {
+            common.printApiError("Load trusted Principal public key", e);
+            return failExit();
+        }
+    else
+        null;
+    defer if (trusted_hex) |th| allocator.free(th);
+
+    const res = server.joinPeerEndpointWithTrust(
+        allocator,
+        client,
+        target,
+        trusted_hex,
+    ) catch |e| {
         common.printApiError("Join swarm peer", e);
         return failExit();
     };
     defer freeJoinResponse(allocator, res);
     if (json_f) {
+        const ep_e = common.escapeJsonAlloc(
+            allocator,
+            res.peer.endpoint,
+        ) catch return failExit();
+        defer allocator.free(ep_e);
+        const np_e = common.escapeJsonAlloc(
+            allocator,
+            res.peer.node_pubkey,
+        ) catch return failExit();
+        defer allocator.free(np_e);
         common.printFmt(
             "{{\"status\":\"joined\",\"peer_endpoint\":\"{s}\"," ++
                 "\"peer_pubkey\":\"{s}\",\"adopted_charter\":{}}}\n",
-            .{
-                res.peer.endpoint,
-                res.peer.node_pubkey,
-                res.active_toml.len > 0,
-            },
+            .{ ep_e, np_e, res.adopted_charter },
         );
     } else {
         common.printFmt("✓ Joined swarm peer {s} (key: {s}...).\n", .{
@@ -222,49 +285,73 @@ fn cmdPropose(
     }
     const content = common.readBinaryFile(
         file_path,
-        common.MAX_MANIFEST_SIZE,
+        envelope.MAX_PLAINTEXT_BYTES,
     ) catch |e| {
         common.printApiError("Read Charter proposal", e);
         return failExit();
     };
     defer common.unmapBinaryFile(content);
-    const parsed = charter.parseCharterToml(content) catch {
+    const parsed = allocator.create(charter.ParsedCharter) catch
+        return failExit();
+    defer allocator.destroy(parsed);
+    charter.parseCharterTomlInto(content, parsed) catch {
         common.printStr("Error: Invalid Charter TOML.\n");
         return failExit();
     };
 
-    charter_ops.savePendingCharterFile(content);
-    const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
-    charter_ops.postProposalToBoard(
-        allocator,
-        lo,
-        sysconfig.DEFAULT_BOARD_PORT,
-        content,
-        &parsed,
-    ) catch {};
+    var sig_valid = parsed.hasPrincipalPubkey();
+    if (sig_valid) {
+        if (client.getMission(null)) |m| {
+            if (m.is_sealed != 0 and m.has_pubkey != 0) {
+                sig_valid = charter_crypto.verifyCharterSignature(
+                    parsed,
+                    &m.principal_pubkey,
+                );
+            } else {
+                sig_valid = charter_crypto.verifyCharterSignature(parsed, null);
+            }
+        } else |_| {
+            sig_valid = charter_crypto.verifyCharterSignature(parsed, null);
+        }
+    }
+    if (sig_valid) {
+        charter_ops.savePendingCharterFile(content);
+        const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
+        charter_ops.postProposalToBoard(
+            allocator,
+            lo,
+            sysconfig.DEFAULT_BOARD_PORT,
+            content,
+            parsed,
+        ) catch {};
+    }
 
-    const chk = charter_ops.evaluateProposalAgainstState(client, &parsed);
-    const t_esc = common.escapeJsonAlloc(allocator, content) catch return;
-    defer allocator.free(t_esc);
-    const req_json = allocator.print("{{\"toml\":\"{s}\"}}", .{t_esc}) catch
-        return;
-    defer allocator.free(req_json);
-
+    const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
     const peers_parsed = protocol.loadPeersAlloc(allocator) catch return;
     defer peers_parsed.deinit();
     var sent: usize = 0;
     var accepted: usize = @intFromBool(chk.allowed);
     for (peers_parsed.value) |p| {
+        if (p.kem_pubkey.len != envelope.KEM_PUBKEY_HEX_LEN) continue;
         sent += 1;
-        if (postProposeToEndpoint(allocator, p.endpoint, req_json)) {
+        const env_json = envelope.sealProposal(
+            allocator,
+            p.kem_pubkey,
+            content,
+        ) catch continue;
+        defer allocator.free(env_json);
+        if (postProposeToEndpoint(allocator, p.endpoint, env_json)) {
             accepted += 1;
         }
     }
     if (json_f) {
+        const r_e = common.escapeJsonAlloc(allocator, chk.reason) catch
+            return failExit();
+        defer allocator.free(r_e);
         common.printFmt(
             "{{\"version\":{d},\"local_allowed\":{},\"peers_notified\":{d}," ++
                 "\"hosts_accepting\":{d},\"reason\":\"{s}\"}}\n",
-            .{ parsed.version, chk.allowed, sent, accepted, chk.reason },
+            .{ parsed.version, chk.allowed, sent, accepted, r_e },
         );
     } else {
         const m = if (chk.allowed) "✓" else "!";
@@ -333,6 +420,8 @@ pub fn cmdSwarm(
             failExit();
         },
         .join => cmdJoin(allocator, client, args, json_f),
+        .@"enroll-peer" => enroll.cmdEnrollPeer(allocator, args, json_f),
+        .@"allow-peer" => enroll.cmdAllowPeer(allocator, args, json_f),
         .propose => cmdPropose(allocator, client, args, json_f),
         .sync => cmdSync(allocator, client, json_f),
         .help, .@"--help", .@"-h" => printSwarmUsage(),
@@ -341,10 +430,16 @@ pub fn cmdSwarm(
 
 test "swarm: subcommand enum and submodule declarations compile" {
     std.testing.refAllDecls(@This());
+    _ = client_mod;
+    _ = enroll;
     _ = protocol;
     _ = server;
     try std.testing.expectEqual(
         SwarmSubcmd.propose,
         std.meta.stringToEnum(SwarmSubcmd, "propose").?,
+    );
+    try std.testing.expectEqual(
+        SwarmSubcmd.@"enroll-peer",
+        std.meta.stringToEnum(SwarmSubcmd, "enroll-peer").?,
     );
 }

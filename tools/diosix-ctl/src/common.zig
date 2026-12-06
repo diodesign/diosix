@@ -14,6 +14,8 @@ const output = @import("common/output.zig");
 pub const FileLock = flock.FileLock;
 pub const ensureDirRecursive = flock.ensureDirRecursive;
 pub const ensureParentDir = flock.ensureParentDir;
+pub const ensurePrivateDir = flock.ensurePrivateDir;
+pub const ensurePrivateParentDir = flock.ensurePrivateParentDir;
 pub const writeFileWithMode = flock.writeFileWithMode;
 pub const writeFile = flock.writeFile;
 pub const writePrivateFile = flock.writePrivateFile;
@@ -41,6 +43,8 @@ pub const escapeJsonAlloc = output.escapeJsonAlloc;
 pub const trimAscii = output.trimAscii;
 pub const trimWhitespace = output.trimWhitespace;
 pub const nowUnixSec = output.nowUnixSec;
+pub const nowMonotonicSec = output.nowMonotonicSec;
+pub const nowMonotonicMs = output.nowMonotonicMs;
 pub const isSafeTomlBasicStr = output.isSafeTomlBasicStr;
 pub const stripTomlComment = output.stripTomlComment;
 pub const unquoteToml = output.unquoteToml;
@@ -48,9 +52,11 @@ pub const copyStr = output.copyStr;
 pub const setFixedBuf = output.setFixedBuf;
 pub const bytesToHex = output.bytesToHex;
 pub const sha256Hex = output.sha256Hex;
+pub const sha384Hex = output.sha384Hex;
 pub const extractJsonObject = output.extractJsonObject;
 pub const sanitizeForTtyAlloc = output.sanitizeForTtyAlloc;
 pub const toPathZ = output.toPathZ;
+pub const failExit = output.failExit;
 
 pub const CID_PARENT: usize = api.CID_PARENT;
 pub const CID_SELF: usize = api.CID_SELF;
@@ -66,7 +72,7 @@ pub const MAX_MANIFEST_SIZE: usize = 1024 * 1024;
 
 pub const PAGE_SIZE_KB: usize = 4;
 pub const KB_PER_MB: usize = 1024;
-pub const DEV_MEM_PAGE_SIZE: usize = 4096;
+const DEV_MEM_PAGE_SIZE: usize = 4096;
 pub const DEFAULT_FILE_MODE: usize = flock.DEFAULT_FILE_MODE;
 pub const PRIVATE_FILE_MODE: usize = flock.PRIVATE_FILE_MODE;
 pub const CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;
@@ -146,6 +152,9 @@ fn matchesPathPrefix(path: []const u8, prefix: []const u8) bool {
 
 pub fn isSafeStoragePath(path: []const u8, allowed_prefix: []const u8) bool {
     if (path.len == 0 or path.len >= MAX_PATH_LEN) return false;
+    for (path) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
     if (std.mem.indexOf(u8, path, "..") != null) return false;
     if (std.mem.startsWith(u8, path, "/")) {
         return matchesPathPrefix(path, allowed_prefix) or
@@ -178,15 +187,24 @@ pub fn parseMemorySizeMb(str: []const u8) usize {
 
 pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
     if (max_size == 0) return @constCast(&[_]u8{});
+    if (path.len == 0) return error.FileNotFound;
     var path_buf: [MAX_PATH_LEN]u8 = undefined;
     if (path.len >= path_buf.len) return error.PathTooLong;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
+    const zpath = output.toPathZ(path, &path_buf) orelse
+        return error.InvalidPath;
 
-    const zpath: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
-    const fd_res = linux.open(zpath, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_res = linux.open(
+        zpath.ptr,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
     const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return error.FileNotFound;
+    if (fd_signed < 0) {
+        return if (linux.errno(fd_res) == .NOENT)
+            error.FileNotFound
+        else
+            error.CannotOpenFile;
+    }
     const fd: i32 = @intCast(fd_signed);
     defer _ = linux.close(fd);
 
@@ -214,7 +232,7 @@ pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
             fd,
             0,
         );
-        if (@as(isize, @bitCast(file_map_res)) >= 0) {
+        if (linux.errno(file_map_res) == .SUCCESS) {
             const mapped: [*]u8 = @ptrFromInt(file_map_res);
             return mapped[0..file_size];
         }
@@ -228,14 +246,14 @@ pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
         -1,
         0,
     );
-    const anon_signed: isize = @bitCast(anon_res);
-    if (anon_signed < 0) return error.OutOfMemory;
+    if (linux.errno(anon_res) != .SUCCESS) return error.OutOfMemory;
     const buf: [*]u8 = @ptrFromInt(anon_res);
     var total_read: usize = 0;
     while (total_read < file_size) {
         const rem = file_size - total_read;
         const read_res = linux.read(fd, buf + total_read, rem);
         const r_signed: isize = @bitCast(read_res);
+        if (r_signed < 0 and linux.errno(read_res) == .INTR) continue;
         if (r_signed <= 0) break;
         total_read += @intCast(r_signed);
     }
@@ -265,6 +283,13 @@ pub fn unmapBinaryFile(slice: []const u8) void {
     }
 }
 
+pub fn zeroAndUnmapBinaryFile(slice: []u8) void {
+    if (slice.len > 0) {
+        std.crypto.secureZero(u8, slice);
+        unmapBinaryFile(slice);
+    }
+}
+
 pub fn fileExistsPath(path: [*:0]const u8) bool {
     const fd_res = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
     const fd_signed: isize = @bitCast(fd_res);
@@ -280,6 +305,7 @@ pub fn appendFileLine(path: [*:0]const u8, line: []const u8) !void {
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
+        .CLOEXEC = true,
     };
     const fd_res = linux.open(path, flags, PRIVATE_FILE_MODE);
     const fd_signed: isize = @bitCast(fd_res);
@@ -306,6 +332,7 @@ pub fn appendFileLine(path: [*:0]const u8, line: []const u8) !void {
             payload.len - written,
         );
         const signed_rc: isize = @bitCast(rc);
+        if (signed_rc < 0 and linux.errno(rc) == .INTR) continue;
         if (signed_rc <= 0) return error.WriteFailed;
         written += @intCast(signed_rc);
     }
@@ -383,13 +410,22 @@ pub fn detectBootMode() []const u8 {
 }
 
 pub fn generateEntropyBytes(out: []u8) !void {
-    const gr_rc = linux.getrandom(out.ptr, out.len, 0);
-    const gr_signed: isize = @bitCast(gr_rc);
-    if (gr_signed == @as(isize, @intCast(out.len))) return;
+    var total: usize = 0;
+    while (total < out.len) {
+        const gr_rc = linux.getrandom(out.ptr + total, out.len - total, 0);
+        const gr_signed: isize = @bitCast(gr_rc);
+        if (gr_signed < 0) {
+            if (linux.errno(gr_rc) == .INTR) continue;
+            break;
+        }
+        if (gr_signed == 0) break;
+        total += @intCast(gr_signed);
+    }
+    if (total == out.len) return;
 
     const fd_res = linux.open(
         sysconfig.DEV_URANDOM_PATH,
-        .{ .ACCMODE = .RDONLY },
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
         0,
     );
     const fd_signed: isize = @bitCast(fd_res);
@@ -401,6 +437,7 @@ pub fn generateEntropyBytes(out: []u8) !void {
             const rem = out.len - read_total;
             const rc = linux.read(fd, out.ptr + read_total, rem);
             const r_signed: isize = @bitCast(rc);
+            if (r_signed < 0 and linux.errno(rc) == .INTR) continue;
             if (r_signed <= 0) break;
             read_total += @intCast(r_signed);
         }
@@ -435,15 +472,17 @@ test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     try std.testing.expectEqual(@as(usize, 2), parseMemorySizeMb("2048K"));
     try std.testing.expectEqual(@as(usize, 256), parseMemorySizeMb(""));
 
+    const t = std.testing;
     const dir = "/var/lib/diosix/disks";
-    try std.testing.expect(
-        isSafeStoragePath("/var/lib/diosix/disks/a.img", dir),
-    );
-    try std.testing.expect(
-        !isSafeStoragePath("/var/lib/diosix/disks-evil/a.img", dir),
-    );
-    try std.testing.expect(!isSafeStoragePath("/tmp-evil/a.img", dir));
-    try std.testing.expect(isValidVmIdentifier("worker-1.prod"));
-    try std.testing.expect(!isValidVmIdentifier("bad'$(id)"));
-    try std.testing.expect(!isValidVmIdentifier("-flag"));
+    try t.expect(isSafeStoragePath(dir ++ "/a.img", dir));
+    try t.expect(!isSafeStoragePath(dir ++ "-evil/a.img", dir));
+    try t.expect(!isSafeStoragePath("/tmp-evil/a.img", dir));
+    try t.expect(!isSafeStoragePath(dir ++ "/a\x00b", dir));
+    try t.expect(!isSafeStoragePath(dir ++ "/a\x1fb", dir));
+    try t.expect(!isSafeStoragePath(dir ++ "/a\x7fb", dir));
+    try t.expectError(error.InvalidPath, readBinaryFile("/tmp/a\x00b", 64));
+    try t.expectError(error.InvalidPath, readBinaryFile("/tmp/a\x1fb", 64));
+    try t.expect(isValidVmIdentifier("worker-1.prod"));
+    try t.expect(!isValidVmIdentifier("bad'$(id)"));
+    try t.expect(!isValidVmIdentifier("-flag"));
 }

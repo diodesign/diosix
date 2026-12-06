@@ -14,13 +14,15 @@ VMs are blocked from `:8486` by `/etc/iptables.conf` (`! -i diosix0`).
 
 ## Fleet Collaboration (`dsx swarm` on Tier 0)
 
-- **Peering:** Root VMs authenticate peers with Ed25519 keys (`dsx swarm join
-  <ip>`), tracking state under `flock`-protected `/run/diosix/swarm-peers.json`
-  and `SWARM_EPOCHS_PATH` (`/run/diosix/swarm-epochs.txt`).
+- **Peering:** Root VMs authenticate peers with ML-DSA-87 keys (`dsx swarm join
+  <ip>`) and exchange `ML-KEM-1024` encapsulation keys, tracking state under
+  `flock`-protected `/run/diosix/swarm-peers.json` and `SWARM_EPOCHS_PATH`
+  (`/run/diosix/swarm-epochs.txt`).
 - **Deterministic Sharding & Proposals:** `dsx swarm propose --file <v2.toml>`
-  verifies the Principal Ed25519 signature (`principal_pubkey`) and M-mode
-  constitutional guards locally and across peers, then distributes the signed
-  amendment down each host's `:8485` tree for `VOTE_MISSION`.
+  verifies the Principal ML-DSA-87 signature (`principal_pubkey`) and M-mode
+  constitutional guards locally and across peers over `ML-KEM-1024` +
+  `AES-256-GCM` envelopes, then distributes the signed amendment down each
+  host's `:8485` tree for `VOTE_MISSION`.
 - **Failover Epoch Fencing:** Monotonic `failover_epoch` fences prevent split
   brain or stale replayed actions from an isolated ex-leader.
 

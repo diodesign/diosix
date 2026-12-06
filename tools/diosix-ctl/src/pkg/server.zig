@@ -10,6 +10,7 @@ const common = @import("../common.zig");
 const image = @import("../image.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tw = @import("../tripwire.zig");
 const index = @import("index.zig");
 const mission = @import("mission.zig");
 const policy = @import("policy.zig");
@@ -220,14 +221,12 @@ fn checkChildPkgAccess(
     );
 }
 
+fn writeTextResp(cfd: i32, st: u16, reason: []const u8, msg: []const u8) void {
+    net_http.writeHttpResponse(cfd, st, reason, "text/plain", msg) catch {};
+}
+
 fn writeForbidden(cfd: i32, msg: []const u8) void {
-    net_http.writeHttpResponse(
-        cfd,
-        403,
-        "Forbidden",
-        "text/plain",
-        msg,
-    ) catch {};
+    writeTextResp(cfd, 403, "Forbidden", msg);
 }
 
 fn handleServeNodeImage(
@@ -294,15 +293,10 @@ fn handlePkgClient(
     cfd: i32,
     caller_cid: ?usize,
     port: u16,
+    is_imds: bool,
 ) void {
     const cid = caller_cid orelse {
-        net_http.writeHttpResponse(
-            cfd,
-            403,
-            "Forbidden",
-            "text/plain",
-            "Peer CID authentication failed\n",
-        ) catch {};
+        writeForbidden(cfd, "Peer CID authentication failed\n");
         return;
     };
     const req = net_http.readHttpRequest(
@@ -310,27 +304,35 @@ fn handlePkgClient(
         cfd,
         MAX_HTTP_REQ_BODY,
     ) catch {
-        net_http.writeHttpResponse(
-            cfd,
-            400,
-            "Bad Request",
-            "text/plain",
-            "Malformed HTTP request\n",
-        ) catch {};
+        writeTextResp(cfd, 400, "Bad Request", "Malformed HTTP request\n");
         return;
     };
     defer req.deinit(allocator);
+    if (tw.http_trap.interceptHttpRequest(
+        allocator,
+        client,
+        cfd,
+        cid,
+        &req,
+        is_imds,
+    )) return;
+    if (tw.ids.handlePkgAuxEndpoint(
+        allocator,
+        client,
+        cfd,
+        cid,
+        &req,
+    )) return;
 
     const is_get = std.mem.eql(u8, req.method, "GET");
     const is_head = std.mem.eql(u8, req.method, "HEAD");
     if (!is_get and !is_head) {
-        net_http.writeHttpResponse(
+        writeTextResp(
             cfd,
             405,
             "Method Not Allowed",
-            "text/plain",
             "Only GET and HEAD are supported\n",
-        ) catch {};
+        );
         return;
     }
     if (std.mem.eql(u8, req.path, "/healthz")) {
@@ -359,29 +361,18 @@ fn handlePkgClient(
     }
 
     const rp = parseRepoPath(req.path) orelse {
-        net_http.writeHttpResponse(
-            cfd,
-            404,
-            "Not Found",
-            "text/plain",
-            "Unknown APK repository path\n",
-        ) catch {};
+        writeTextResp(cfd, 404, "Not Found", "Unknown APK repository path\n");
         return;
     };
 
     const allowed = checkChildPkgAccess(allocator, client, cid, rp, port) catch
         false;
     if (!allowed) {
+        tw.http_trap.inspectDeniedPkgRequest(allocator, client, cid, rp.file);
         common.printFmt("[pkg] cid={d} {s} {s} -> 403\n", .{
             cid, req.method, req.path,
         });
-        net_http.writeHttpResponse(
-            cfd,
-            403,
-            "Forbidden",
-            "text/plain",
-            "Package denied by parent policy\n",
-        ) catch {};
+        writeForbidden(cfd, "Package denied by parent policy\n");
         return;
     }
 
@@ -405,25 +396,13 @@ fn handlePkgClient(
         common.printFmt("[pkg] cid={d} {s} {s} -> {d}\n", .{
             cid, req.method, req.path, st,
         });
-        net_http.writeHttpResponse(
-            cfd,
-            st,
-            rsn,
-            "text/plain",
-            "Package unavailable\n",
-        ) catch {};
+        writeTextResp(cfd, st, rsn, "Package unavailable\n");
         return;
     };
     defer allocator.free(art_path);
 
     const data = common.readBinaryFile(art_path, MAX_APK_ARTIFACT_BYTES) catch {
-        net_http.writeHttpResponse(
-            cfd,
-            404,
-            "Not Found",
-            "text/plain",
-            "Artifact unreadable\n",
-        ) catch {};
+        writeTextResp(cfd, 404, "Not Found", "Artifact unreadable\n");
         return;
     };
     defer common.unmapBinaryFile(data);
@@ -449,21 +428,38 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
     }
     const listener = try net_http.DownstreamListener.open(port);
     if (daemon) {
-        const is_child = try net_http.daemonizeDualServer(
+        const is_child = net_http.daemonizeDualServer(
             listener.lo_fd,
             listener.br_fd,
             sysconfig.PKG_PROXY_PID_PATH,
             sysconfig.PKG_PROXY_LOG_PATH,
-        );
+        ) catch |err| {
+            listener.close();
+            return err;
+        };
         if (!is_child) return;
     }
     defer listener.close();
 
     const allocator = std.heap.page_allocator;
+    const imds_fd = tw.http_trap.openImdsTrapFd();
+    defer if (imds_fd >= 0) {
+        _ = linux.close(imds_fd);
+    };
     while (true) {
-        const acc = listener.accept(10) orelse continue;
+        _ = tw.andon.pollAndActOnMmodeTraps(allocator, client);
+        _ = tw.ids.pollFlowAndHeartbeats(allocator, client);
+        const acc = tw.http_trap.acceptPkgWithImds(&listener, imds_fd) orelse
+            continue;
         defer _ = linux.close(acc.cfd);
-        handlePkgClient(allocator, client, acc.cfd, acc.caller_cid, port);
+        handlePkgClient(
+            allocator,
+            client,
+            acc.cfd,
+            acc.caller_cid,
+            port,
+            acc.is_imds,
+        );
     }
 }
 

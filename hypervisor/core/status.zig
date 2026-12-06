@@ -8,7 +8,6 @@ const builtin = @import("builtin");
 const config = @import("config");
 const debug = @import("debug.zig");
 const guest = @import("guest.zig");
-const main = @import("../main.zig");
 const pcore = @import("pcore.zig");
 const physmem = @import("physmem.zig");
 const scheduler = @import("scheduler.zig");
@@ -119,7 +118,7 @@ pub fn collectSnapshot() Snapshot {
     const acc = physmem.getMemAccounting();
     const heap = pcore.getHeapStats();
 
-    const root_used_bytes: usize = if (main.global_root_vm) |root|
+    const root_used_bytes: usize = if (guest.loadGlobalRootVm()) |root|
         @atomicLoad(usize, &root.quotas.used_ram_pages, .acquire) *
             physmem.PageSize
     else

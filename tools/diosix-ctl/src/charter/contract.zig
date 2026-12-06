@@ -13,7 +13,7 @@ const sysconfig = @import("../sysconfig.zig");
 pub const board = @import("contract/board.zig");
 
 pub const MAX_BUNDLE_FILES: usize = 32;
-pub const SHA256_HEX_LEN: usize = 64;
+pub const SHA384_HEX_LEN: usize = 96;
 
 pub const reconcileContractOnBoard = board.reconcileContractOnBoard;
 pub const cmdCharterContract = board.cmdCharterContract;
@@ -24,14 +24,14 @@ const unquote = common.unquoteToml;
 pub const BundleDigestEntry = struct {
     path_buf: [128]u8 = @splat(0),
     path_len: usize = 0,
-    sha256_hex: [SHA256_HEX_LEN]u8 = @splat('0'),
+    sha384_hex: [SHA384_HEX_LEN]u8 = @splat('0'),
 
     pub fn path(self: *const BundleDigestEntry) []const u8 {
         return self.path_buf[0..self.path_len];
     }
 
     pub fn hex(self: *const BundleDigestEntry) []const u8 {
-        return &self.sha256_hex;
+        return &self.sha384_hex;
     }
 };
 
@@ -181,8 +181,8 @@ pub fn applyAgentKey(
     }
 }
 
-fn isValidSha256Hex(hex: []const u8) bool {
-    if (hex.len != SHA256_HEX_LEN) return false;
+fn isValidSha384Hex(hex: []const u8) bool {
+    if (hex.len != SHA384_HEX_LEN) return false;
     for (hex) |c| {
         const is_hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
         if (!is_hex) return false;
@@ -215,10 +215,10 @@ pub fn applyBundleEntry(
 ) void {
     const rel = unquote(raw_key);
     const hex = unquote(raw_val);
-    if (!isSafeBundleRelPath(rel) or !isValidSha256Hex(hex)) return;
+    if (!isSafeBundleRelPath(rel) or !isValidSha384Hex(hex)) return;
     for (entries[0..count.*]) |*e| {
         if (std.mem.eql(u8, e.path(), rel)) {
-            @memcpy(&e.sha256_hex, hex);
+            @memcpy(&e.sha384_hex, hex);
             return;
         }
     }
@@ -226,7 +226,7 @@ pub fn applyBundleEntry(
     var item = &entries[count.*];
     item.* = .{};
     setFixedBuf(&item.path_buf, &item.path_len, rel);
-    @memcpy(&item.sha256_hex, hex);
+    @memcpy(&item.sha384_hex, hex);
     count.* += 1;
 }
 
@@ -344,7 +344,12 @@ pub fn evaluateContractWithInputs(
                 "{s}/{s}",
                 .{ inp.images_dir, img },
                 0,
-            ) catch continue;
+            ) catch return setBreach(
+                &out,
+                "required_image_missing",
+                "Contracted guest image path too long: {s}",
+                .{img},
+            );
             if (!common.fileExistsPath(pz.ptr)) {
                 return setBreach(
                     &out,
@@ -373,7 +378,12 @@ pub fn evaluateContractWithInputs(
     if (pc.wan_uplink_required) {
         var rbuf: [common.MAX_PATH_LEN]u8 = undefined;
         const rz = common.toPathZ(inp.resolv_conf_path, &rbuf) orelse
-            return out;
+            return setBreach(
+                &out,
+                "wan_uplink_missing",
+                "Invalid WAN resolver/uplink path",
+                .{},
+            );
         if (!common.fileExistsPath(rz.ptr)) {
             return setBreach(
                 &out,

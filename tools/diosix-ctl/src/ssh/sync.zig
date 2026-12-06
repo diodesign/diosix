@@ -1,4 +1,4 @@
-// Guest SSH Default Image Syncing for Nested Virtualization.
+// Guest SSH IPv4 Parsing and Non-Blocking Port Reachability Helpers.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -7,6 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
+const ssh_quote = @import("quote.zig");
 const ssh = @import("../ssh.zig");
 
 pub fn parseIpv4(s: []const u8) ?u32 {
@@ -77,113 +78,120 @@ pub fn isSshPortOpen(ip_str: []const u8) bool {
         if (poll_signed > 0 and ready) {
             var so_error: i32 = 0;
             var optlen: u32 = @sizeOf(i32);
-            _ = linux.getsockopt(
+            const gs_rc: isize = @bitCast(linux.getsockopt(
                 fd,
                 linux.SOL.SOCKET,
                 linux.SO.ERROR,
                 @ptrCast(&so_error),
                 &optlen,
-            );
-            return so_error == 0;
+            ));
+            return gs_rc == 0 and so_error == 0;
         }
     }
     return false;
 }
 
-const ASCII_PRINTABLE_MIN: u8 = 0x20;
-const ASCII_DEL: u8 = 0x7f;
-
-/// Validates a remote destination file path before passing it over SSH to
-/// prevent remote command injection via single quotes or shell metacharacters.
-pub fn isValidRemotePath(path: []const u8) bool {
-    if (path.len == 0 or path.len >= common.MAX_PATH_LEN) return false;
-    if (std.mem.indexOf(u8, path, "..") != null) return false;
-    for (path) |c| {
-        if (c < ASCII_PRINTABLE_MIN or c >= ASCII_DEL) return false;
-        switch (c) {
-            '\'', '"', ';', '|', '&', '`', '$', '<', '>', '\\', '(', ')' => {
-                return false;
-            },
-            else => {},
-        }
+pub fn isDropbearBinary(bin_z: [:0]const u8) bool {
+    const bin = std.mem.span(bin_z.ptr);
+    if (std.mem.endsWith(u8, bin, "dbclient") or
+        std.mem.endsWith(u8, bin, "dropbear"))
+    {
+        return true;
     }
-    return true;
+    var link_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const rl_res = linux.readlink(bin_z.ptr, &link_buf, link_buf.len);
+    const rl_signed: isize = @bitCast(rl_res);
+    if (rl_signed > 0) {
+        const target = link_buf[0..@intCast(rl_signed)];
+        return std.mem.indexOf(u8, target, "dropbear") != null or
+            std.mem.indexOf(u8, target, "dbclient") != null;
+    }
+    return false;
 }
 
-pub fn copyFileOverSsh(
+fn redirectStderrToDevNull() void {
+    const devnull_res = linux.open(
+        sysconfig.DEV_NULL_PATH,
+        .{ .ACCMODE = .WRONLY },
+        0,
+    );
+    const devnull_signed: isize = @bitCast(devnull_res);
+    if (devnull_signed >= 0) {
+        const fd: i32 = @intCast(devnull_signed);
+        _ = linux.dup2(fd, linux.STDERR_FILENO);
+        if (fd > 2) _ = linux.close(fd);
+    }
+}
+
+pub fn runSshCommand(
     key_str: ?[:0]const u8,
     dest_str: [:0]const u8,
-    src_path_z: [*:0]const u8,
-    remote_dest: [:0]const u8,
-) bool {
-    if (!isValidRemotePath(remote_dest)) return false;
-    const src_fd_res = linux.open(src_path_z, .{ .ACCMODE = .RDONLY }, 0);
-    const src_fd_signed: isize = @bitCast(src_fd_res);
-    if (src_fd_signed < 0) return false;
-    const src_fd: i32 = @intCast(src_fd_signed);
-    defer _ = linux.close(src_fd);
-
-    const allocator = std.heap.page_allocator;
-    const remote_cmd_z = allocator.printSentinel(
-        "cat > '{s}'",
-        .{remote_dest},
-        0,
-    ) catch {
-        common.printStr(OOM_MESSAGE);
-        return false;
-    };
-    defer allocator.free(remote_cmd_z);
+    cmd_str: ?[:0]const u8,
+    silence_stderr: bool,
+) u32 {
+    const dest_span = std.mem.span(dest_str.ptr);
+    const host_ip = if (std.mem.indexOfScalar(u8, dest_span, '@')) |at|
+        dest_span[at + 1 ..]
+    else
+        dest_span;
+    const kh_status = ssh_quote.lookupKnownHostStatus(host_ip);
+    if (kh_status == .read_error) {
+        common.printStr(
+            "Error: /root/.ssh/known_hosts unreadable or exceeds limit; " ++
+                "refusing SSH.\n",
+        );
+        return 1;
+    }
 
     const pid_res = linux.fork();
     const pid_signed: isize = @bitCast(pid_res);
-    if (pid_signed < 0) return false;
+    if (pid_signed < 0) return 255;
     if (pid_signed == 0) {
-        _ = linux.dup2(src_fd, linux.STDIN_FILENO);
-        _ = linux.close(src_fd);
-
-        const devnull_res = linux.open(
-            sysconfig.DEV_NULL_PATH,
-            .{ .ACCMODE = .WRONLY },
-            0,
-        );
-        const devnull_signed: isize = @bitCast(devnull_res);
-        if (devnull_signed >= 0) {
-            const dn_fd: i32 = @intCast(devnull_signed);
-            _ = linux.dup2(dn_fd, linux.STDOUT_FILENO);
-            _ = linux.dup2(dn_fd, linux.STDERR_FILENO);
-            _ = linux.close(dn_fd);
-        }
-
-        const dest_span = std.mem.span(dest_str.ptr);
-        const host_ip = if (std.mem.indexOfScalar(u8, dest_span, '@')) |at|
-            dest_span[at + 1 ..]
-        else
-            dest_span;
-        const kh_mod = @import("../ssh/quote.zig");
-        const kh_opt: [:0]const u8 = if (kh_mod.hasKnownHostEntry(host_ip))
+        if (silence_stderr) redirectStderrToDevNull();
+        const kh_opt: [:0]const u8 = if (kh_status == .pinned)
             "StrictHostKeyChecking=yes"
         else
             "StrictHostKeyChecking=accept-new";
         const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
             "HOME=/root",
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin:" ++
-                "/usr/local/sbin:/usr/local/bin",
+            "TERM=xterm",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:" ++
+                "/sbin:/bin",
             null,
         };
         for (sysconfig.SSH_CLIENT_BINS) |bin| {
             var z_bin_buf: [common.MAX_PATH_LEN]u8 = undefined;
             const bin_z = common.toPathZ(bin, &z_bin_buf) orelse continue;
-            const is_db = std.mem.endsWith(u8, bin, "dbclient");
-            var argv_buf: [16:null]?[*:0]const u8 = @splat(null);
+            const is_db = isDropbearBinary(bin_z);
+            var argv_buf: [26:null]?[*:0]const u8 = @splat(null);
             var argc: usize = 0;
             argv_buf[argc] = bin_z.ptr;
             argc += 1;
-            if (!is_db) {
+            if (is_db) {
+                if (cmd_str != null) {
+                    argv_buf[argc] = "-o";
+                    argv_buf[argc + 1] = "BatchMode=yes";
+                    argc += 2;
+                }
+            } else {
                 argv_buf[argc] = "-F";
                 argv_buf[argc + 1] = sysconfig.DEV_NULL_PATH;
                 argv_buf[argc + 2] = "-o";
                 argv_buf[argc + 3] = "BatchMode=yes";
-                argc += 4;
+                argv_buf[argc + 4] = "-o";
+                argv_buf[argc + 5] = "KexAlgorithms=mlkem768x25519-sha256";
+                argv_buf[argc + 6] = "-o";
+                argv_buf[argc + 7] =
+                    "Ciphers=aes256-gcm@openssh.com," ++
+                    "chacha20-poly1305@openssh.com";
+                argv_buf[argc + 8] = "-o";
+                argv_buf[argc + 9] =
+                    "MACs=hmac-sha2-512-etm@openssh.com," ++
+                    "hmac-sha2-256-etm@openssh.com";
+                argv_buf[argc + 10] = "-o";
+                argv_buf[argc + 11] =
+                    "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384";
+                argc += 12;
             }
             if (key_str) |ks| {
                 argv_buf[argc] = "-i";
@@ -193,134 +201,108 @@ pub fn copyFileOverSsh(
             argv_buf[argc] = "-o";
             argv_buf[argc + 1] = kh_opt.ptr;
             argv_buf[argc + 2] = dest_str.ptr;
-            argv_buf[argc + 3] = remote_cmd_z.ptr;
-            argv_buf[argc + 4] = null;
+            argc += 3;
+            if (cmd_str) |cs| {
+                argv_buf[argc] = cs.ptr;
+                argc += 1;
+            }
+            argv_buf[argc] = null;
             _ = linux.execve(bin_z.ptr, &argv_buf, envp);
         }
         linux.exit(127);
     }
 
-    const pid: i32 = @intCast(pid_signed);
+    const child_pid: linux.pid_t = @intCast(pid_signed);
     var status: i32 = 0;
+    var wait_ok = false;
     while (true) {
-        const wait_res = linux.waitpid(pid, &status, 0);
+        const wait_res = linux.waitpid(child_pid, &status, 0);
         const wait_signed: isize = @bitCast(wait_res);
-        if (wait_signed >= 0) break;
-        if (wait_signed == -@as(isize, @backingInt(linux.E.INTR))) continue;
-        return false;
-    }
-    return status == 0;
-}
-
-const OOM_MESSAGE = "Error: Out of memory preparing SSH command.\n";
-
-pub fn ensureGuestDefaultImage(
-    key_str: ?[:0]const u8,
-    ip_addr: []const u8,
-) void {
-    if (!ssh.isValidSshIp(ip_addr)) return;
-    const allocator = std.heap.page_allocator;
-    const candidate_sources = [_][:0]const u8{
-        sysconfig.LINUX_GUEST_IMAGE_PATH,
-        sysconfig.DEFAULT_GUEST_IMAGE_PATH,
-    };
-    var found_src: ?[:0]const u8 = null;
-    var found_fd: i32 = -1;
-    var src_size: usize = 0;
-    for (candidate_sources) |src_candidate| {
-        const fd_src = linux.open(
-            src_candidate.ptr,
-            .{ .ACCMODE = .RDONLY },
-            0,
-        );
-        const fd_signed: isize = @bitCast(fd_src);
-        if (fd_signed < 0) continue;
-        const fd: i32 = @intCast(fd_signed);
-
-        const end_offset = linux.lseek(fd, 0, linux.SEEK.END);
-        _ = linux.lseek(fd, 0, linux.SEEK.SET);
-        const end_signed: isize = @bitCast(end_offset);
-        if (end_signed <= 0) {
-            _ = linux.close(fd);
-            continue;
+        if (wait_signed >= 0) {
+            wait_ok = true;
+            break;
         }
-        found_src = src_candidate;
-        found_fd = fd;
-        src_size = @intCast(end_signed);
+        if (linux.errno(wait_res) == .INTR) continue;
         break;
     }
-    const src_z = found_src orelse return;
-    if (found_fd < 0) return;
-    defer _ = linux.close(found_fd);
+    if (!wait_ok) return common.SUBPROCESS_WAIT_ERR;
+    return if (status == 0) 0 else 1;
+}
 
-    const dest_str = allocator.printSentinel(
-        "root@{s}",
-        .{ip_addr},
+pub fn execSsh(
+    key_path: ?[]const u8,
+    username: []const u8,
+    ip_addr: []const u8,
+    remote_cmd: ?[]const u8,
+) !void {
+    if (!ssh.isValidSshUsername(username) or !ssh.isValidSshIp(ip_addr)) {
+        return error.InvalidSshTarget;
+    }
+    const allocator = std.heap.page_allocator;
+    const key_str: ?[:0]const u8 = if (key_path) |kp|
+        try allocator.dupeSentinel(u8, kp, 0)
+    else
+        null;
+    defer if (key_str) |ks| allocator.free(ks);
+
+    const dest_str = try allocator.printSentinel(
+        "{s}@{s}",
+        .{ username, ip_addr },
         0,
-    ) catch {
-        common.printStr(OOM_MESSAGE);
-        return;
-    };
+    );
     defer allocator.free(dest_str);
 
-    const check_cmd: [:0]const u8 =
-        "test -s " ++ sysconfig.DEFAULT_GUEST_IMAGE_PATH ++ " || " ++
-        "test -s " ++ sysconfig.LINUX_GUEST_IMAGE_PATH;
-    if (ssh.runSshCommand(key_str, dest_str, check_cmd, true) == 0) return;
+    const cmd_str: ?[:0]const u8 = if (remote_cmd) |rc|
+        try allocator.dupeSentinel(u8, rc, 0)
+    else
+        null;
+    defer if (cmd_str) |cs| allocator.free(cs);
 
-    const test_cmd_z = allocator.printSentinel(
-        "[ $(wc -c < {s} 2>/dev/null || echo 0) -eq {d} ]",
-        .{ sysconfig.DEFAULT_GUEST_IMAGE_PATH, src_size },
-        0,
-    ) catch {
-        common.printStr(OOM_MESSAGE);
-        return;
-    };
-    defer allocator.free(test_cmd_z);
-    if (ssh.runSshCommand(key_str, dest_str, test_cmd_z, true) == 0) return;
-
-    common.printStr(
-        "Syncing default guest image to child VM for nested " ++
-            "virtualization...\n",
-    );
-
-    const mkdir_cmd: [:0]const u8 = "mkdir -p " ++ sysconfig.DEFAULT_IMAGES_DIR;
-    _ = ssh.runSshCommand(key_str, dest_str, mkdir_cmd, true);
-
-    const remote_tmp: [:0]const u8 =
-        sysconfig.DEFAULT_IMAGES_DIR ++ "/.default.bin.tmp";
-    const cleanup_cmd: [:0]const u8 = "rm -f " ++ remote_tmp;
-    if (copyFileOverSsh(key_str, dest_str, src_z.ptr, remote_tmp)) {
-        const verify_z = allocator.printSentinel(
-            "[ $(wc -c < {s} 2>/dev/null || echo 0) -eq {d} ]",
-            .{ remote_tmp, src_size },
-            0,
-        ) catch {
-            common.printStr(OOM_MESSAGE);
-            return;
-        };
-        defer allocator.free(verify_z);
-
-        if (ssh.runSshCommand(key_str, dest_str, verify_z, true) == 0) {
-            const install_cmd: [:0]const u8 =
-                "mv -f " ++ remote_tmp ++ " " ++
-                sysconfig.DEFAULT_GUEST_IMAGE_PATH ++ " && " ++
-                "chmod +x " ++ sysconfig.DEFAULT_GUEST_IMAGE_PATH;
-            _ = ssh.runSshCommand(key_str, dest_str, install_cmd, true);
-            common.printStr("✓ Guest image verified and ready on child VM.\n");
-        } else {
-            _ = ssh.runSshCommand(key_str, dest_str, cleanup_cmd, true);
-            common.printStr(
-                "Warning: Guest image transfer incomplete; " ++
-                    "temporary file cleaned up.\n",
-            );
+    const LoopbackHost = enum { @"127.0.0.1", localhost };
+    const is_local = std.meta.stringToEnum(LoopbackHost, ip_addr) != null;
+    if (!is_local) {
+        var attempts: usize = 0;
+        var printed_waiting = false;
+        var ssh_ready = false;
+        while (attempts < 45) : (attempts += 1) {
+            if (isSshPortOpen(ip_addr)) {
+                ssh_ready = true;
+                break;
+            }
+            if (!printed_waiting) {
+                common.printStr(
+                    "Waiting for guest to finish booting and " ++
+                        "start SSH service...\n",
+                );
+                printed_waiting = true;
+            }
+            var req = linux.timespec{ .sec = 1, .nsec = 0 };
+            var rem: linux.timespec = undefined;
+            _ = linux.nanosleep(&req, &rem);
         }
-    } else {
-        _ = ssh.runSshCommand(key_str, dest_str, cleanup_cmd, true);
-        common.printStr("Warning: Failed to copy guest image to child VM.\n");
+        if (!ssh_ready) {
+            common.printStr(
+                "Error: SSH service not reachable on guest " ++
+                    "(port 22 closed or timed out).\n",
+            );
+            common.printStr(
+                "Note: If the guest is running a minimal payload without " ++
+                    "an SSH daemon, SSH connections are not supported.\n",
+            );
+            return error.SshUnreachable;
+        }
+    }
+
+    if (runSshCommand(key_str, dest_str, cmd_str, false) != 0) {
+        return error.SshCommandFailed;
     }
 }
 
-test "ssh_sync: declarations compile cleanly" {
+test "ssh_sync: parseIpv4 and declarations compile cleanly" {
     std.testing.refAllDecls(@This());
+    try std.testing.expect(parseIpv4("127.0.0.1") != null);
+    try std.testing.expect(parseIpv4("10.0.3.2") != null);
+    try std.testing.expect(parseIpv4("256.0.0.1") == null);
+    try std.testing.expect(!isDropbearBinary("/usr/bin/openssh-ssh"));
+    try std.testing.expect(isDropbearBinary("/usr/local/bin/dbclient"));
 }

@@ -45,7 +45,6 @@ jobs:
             diosix-release-ubuntu sh -ec '
               for ed in core personal swarm; do
                 ./scripts/build.sh -Dedition="$ed"
-                ./scripts/make_live_image.sh
                 ./scripts/package_release.sh riscv64 "$ed"
               done
             '

@@ -14,7 +14,8 @@ pub export fn diosix_snapshot_op(
     arch_buf: ?*anyopaque,
     arch_len: usize,
 ) callconv(.c) c_int {
-    const c = c_abi.getClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    defer b.release();
     const cid = std.math.cast(usize, target_cid) orelse
         return c_abi.ERR_INVALID_ARG;
     const op_enum = std.enums.fromInt(lib.SnapshotOp, op) orelse
@@ -23,7 +24,8 @@ pub export fn diosix_snapshot_op(
         c_abi.sliceMut(arch_buf, arch_len) orelse return c_abi.ERR_INVALID_ARG
     else
         null;
-    c.snapshotOp(cid, op_enum, buf_opt) catch |err| return c_abi.mapErr(err);
+    b.client.snapshotOp(cid, op_enum, buf_opt) catch |err|
+        return c_abi.mapErr(err);
     return c_abi.OK;
 }
 

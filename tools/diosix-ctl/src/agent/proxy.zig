@@ -14,6 +14,7 @@ const common = @import("../common.zig");
 const gateway = @import("gateway.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tw_http = @import("../tripwire/http_trap.zig");
 
 const MAX_LLM_REQ_BYTES: usize = 64 * 1024;
 
@@ -56,6 +57,18 @@ pub fn handleProxyClient(
     ) catch
         return gateway.writeJsonErr(cfd, 400, "Bad Request", "malformed_http");
     defer req.deinit(allocator);
+    const is_infer = std.mem.eql(u8, req.method, "POST") and
+        (std.mem.eql(u8, req.path, "/v1/infer") or
+            std.mem.eql(u8, req.path, "/v1/chat/completions"));
+    if (tw_http.interceptHttpRequestWithScope(
+        allocator,
+        client,
+        cfd,
+        cid,
+        &req,
+        false,
+        !is_infer,
+    )) return;
 
     if (std.mem.eql(u8, req.method, "GET") and
         std.mem.eql(u8, req.path, "/v1/status"))
@@ -94,12 +107,15 @@ pub fn runProxyServer(port: u16, daemon: bool) !void {
     }
     const listener = try net_http.DownstreamListener.open(port);
     if (daemon) {
-        const is_child = try net_http.daemonizeDualServer(
+        const is_child = net_http.daemonizeDualServer(
             listener.lo_fd,
             listener.br_fd,
             sysconfig.LLM_PROXY_PID_PATH,
             sysconfig.LLM_PROXY_LOG_PATH,
-        );
+        ) catch |err| {
+            listener.close();
+            return err;
+        };
         if (!is_child) return;
     }
     defer listener.close();
