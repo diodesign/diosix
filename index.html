@@ -73,7 +73,7 @@
               and siblings cannot probe sideways.
             </p>
           </div>
-          <div class="seg-track seg-track-surface" data-seg-track role="group" aria-label="Use case">
+          <div class="seg-track seg-track-surface tree-case-switch" id="tree-case-switch" data-seg-track role="group" aria-label="Use case">
             <span class="seg-thumb" aria-hidden="true"></span>
             <button class="seg-btn" type="button" data-tree-case="swarm" aria-pressed="true">Agent swarm</button>
             <button class="seg-btn" type="button" data-tree-case="personal" aria-pressed="false">Personal device</button>
@@ -81,175 +81,163 @@
         </div>
 
         <div class="tree-frame">
-          <svg class="tree-svg" viewBox="0 0 960 380" role="img" aria-labelledby="tree-title">
+          <svg class="tree-svg" viewBox="0 0 960 396" role="img" aria-labelledby="tree-title">
             <title id="tree-title">Interactive symmetric Diosix VM hierarchy diagram</title>
-            <rect class="tree-hv-bar" x="20" y="8" width="920" height="32" rx="4"/>
-            <text class="tree-hv-text" x="480" y="28" text-anchor="middle">M-mode hypervisor</text>
-            <path class="tree-hv-link is-dim" id="tree-hv-link" d="M 480 40 V 58"/>
+            <rect class="tree-hv-bar" x="0" y="6" width="960" height="36" rx="4"/>
+            <text class="tree-hv-text" x="480" y="29" text-anchor="middle">M-mode hypervisor</text>
+            <path class="tree-hv-link is-dim" id="tree-hv-link" d="M 480 42 V 60"/>
 
             <g class="tree-scene is-active" data-scene="swarm">
               <g class="tree-edges">
-                <path id="e-s-root-service" class="tree-edge is-dim" d="M 480 108 V 126 H 700 V 144"/>
-                <path id="e-s-service-firewall" class="tree-edge is-dim" d="M 700 194 V 212 H 607 V 230"/>
-                <path id="e-s-service-metrics" class="tree-edge is-dim" d="M 700 194 V 212 H 793 V 230"/>
-                <path id="e-s-lead-wa" class="tree-edge is-dim" d="M 170 280 V 298 H 92 V 316"/>
-                <path id="e-s-lead-wb" class="tree-edge is-dim" d="M 170 280 V 298 H 248 V 316"/>
-                <path id="e-s-firewall-web" class="tree-edge is-dim" d="M 607 280 V 316"/>
-                <path id="e-s-root-steward" class="tree-edge is-active" d="M 480 108 V 126 H 263 V 144"/>
-                <path id="e-s-steward-lead" class="tree-edge is-active" d="M 263 194 V 212 H 170 V 230"/>
-                <path id="e-s-steward-review" class="tree-edge is-active" d="M 263 194 V 212 H 356 V 230"/>
-              </g>
-
-              <g class="tree-barrier is-highlighted" data-barrier="swarm" aria-hidden="true">
-                <line class="tree-lateral" x1="364" y1="169" x2="598" y2="169"/>
-                <circle class="tree-cut-bg" cx="481" cy="169" r="10"/>
-                <path class="tree-cut-mark" d="M 476 164 L 486 174 M 486 164 L 476 174"/>
+                <path id="e-s-root-service" class="tree-edge is-dim" d="M 480 116 V 133 H 704 V 150"/>
+                <path id="e-s-service-firewall" class="tree-edge is-dim" d="M 704 206 V 223 H 610 V 240"/>
+                <path id="e-s-service-metrics" class="tree-edge is-dim" d="M 704 206 V 223 H 798 V 240"/>
+                <path id="e-s-lead-wa" class="tree-edge is-dim" d="M 162 296 V 313 H 78 V 330"/>
+                <path id="e-s-lead-wb" class="tree-edge is-dim" d="M 162 296 V 313 H 246 V 330"/>
+                <path id="e-s-firewall-web" class="tree-edge is-dim" d="M 610 296 V 330"/>
+                <path id="e-s-root-steward" class="tree-edge is-active" d="M 480 116 V 133 H 256 V 150"/>
+                <path id="e-s-steward-lead" class="tree-edge is-active" d="M 256 206 V 223 H 162 V 240"/>
+                <path id="e-s-steward-review" class="tree-edge is-active" d="M 256 206 V 223 H 350 V 240"/>
               </g>
 
               <g class="tree-node is-parent" data-node="root" tabindex="0" role="button" aria-label="Root VM" aria-pressed="false">
-                <rect x="392" y="58" width="176" height="50" rx="6"/>
-                <text class="node-name" x="480" y="79" text-anchor="middle">Root VM</text>
-                <text class="node-cid" x="480" y="97" text-anchor="middle">CID 0 (parent)</text>
+                <rect x="384" y="60" width="192" height="56" rx="6"/>
+                <text class="node-name" x="480" y="84" text-anchor="middle">Root VM</text>
+                <text class="node-cid" x="480" y="104" text-anchor="middle">CID 0 (parent)</text>
               </g>
 
               <g class="tree-node is-self" data-node="steward" tabindex="0" role="button" aria-label="Build steward" aria-pressed="true">
-                <rect x="177" y="144" width="172" height="50" rx="6"/>
-                <text class="node-name" x="263" y="165" text-anchor="middle">Build steward</text>
-                <text class="node-cid" x="263" y="183" text-anchor="middle">CID 1 (self)</text>
+                <rect x="162" y="150" width="188" height="56" rx="6"/>
+                <text class="node-name" x="256" y="174" text-anchor="middle">Build steward</text>
+                <text class="node-cid" x="256" y="194" text-anchor="middle">CID 1 (self)</text>
               </g>
 
               <g class="tree-node is-opaque" data-node="service" tabindex="0" role="button" aria-label="Service steward" aria-pressed="false">
-                <rect x="614" y="144" width="172" height="50" rx="6"/>
-                <text class="node-name" x="700" y="165" text-anchor="middle"></text>
-                <text class="node-cid" x="700" y="183" text-anchor="middle"></text>
+                <rect x="610" y="150" width="188" height="56" rx="6"/>
+                <text class="node-name" x="704" y="174" text-anchor="middle"></text>
+                <text class="node-cid" x="704" y="194" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node is-child" data-node="lead" tabindex="0" role="button" aria-label="Lead agent" aria-pressed="false">
-                <rect x="94" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="170" y="251" text-anchor="middle">Lead agent</text>
-                <text class="node-cid" x="170" y="269" text-anchor="middle">CID 2 (child)</text>
+                <rect x="79" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="162" y="264" text-anchor="middle">Lead agent</text>
+                <text class="node-cid" x="162" y="284" text-anchor="middle">CID 2 (child)</text>
               </g>
 
               <g class="tree-node is-child" data-node="review" tabindex="0" role="button" aria-label="Review agent" aria-pressed="false">
-                <rect x="280" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="356" y="251" text-anchor="middle">Review agent</text>
-                <text class="node-cid" x="356" y="269" text-anchor="middle">CID 3 (child)</text>
+                <rect x="267" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="350" y="264" text-anchor="middle">Review agent</text>
+                <text class="node-cid" x="350" y="284" text-anchor="middle">CID 3 (child)</text>
               </g>
 
               <g class="tree-node is-opaque" data-node="firewall" tabindex="0" role="button" aria-label="Firewall VM" aria-pressed="false">
-                <rect x="531" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="607" y="251" text-anchor="middle"></text>
-                <text class="node-cid" x="607" y="269" text-anchor="middle"></text>
+                <rect x="527" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="610" y="264" text-anchor="middle"></text>
+                <text class="node-cid" x="610" y="284" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node is-opaque" data-node="metrics" tabindex="0" role="button" aria-label="Metrics leaf" aria-pressed="false">
-                <rect x="717" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="793" y="251" text-anchor="middle"></text>
-                <text class="node-cid" x="793" y="269" text-anchor="middle"></text>
+                <rect x="715" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="798" y="264" text-anchor="middle"></text>
+                <text class="node-cid" x="798" y="284" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node is-opaque" data-node="worker-a" tabindex="0" role="button" aria-label="Worker A" aria-pressed="false">
-                <rect x="24" y="316" width="136" height="50" rx="6"/>
-                <text class="node-name" x="92" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="92" y="355" text-anchor="middle"></text>
+                <rect x="2" y="330" width="152" height="56" rx="6"/>
+                <text class="node-name" x="78" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="78" y="374" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node is-opaque" data-node="worker-b" tabindex="0" role="button" aria-label="Worker B" aria-pressed="false">
-                <rect x="180" y="316" width="136" height="50" rx="6"/>
-                <text class="node-name" x="248" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="248" y="355" text-anchor="middle"></text>
+                <rect x="170" y="330" width="152" height="56" rx="6"/>
+                <text class="node-name" x="246" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="246" y="374" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node is-opaque" data-node="web-leaf" tabindex="0" role="button" aria-label="Web leaf" aria-pressed="false">
-                <rect x="533" y="316" width="148" height="50" rx="6"/>
-                <text class="node-name" x="607" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="607" y="355" text-anchor="middle"></text>
+                <rect x="530" y="330" width="160" height="56" rx="6"/>
+                <text class="node-name" x="610" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="610" y="374" text-anchor="middle"></text>
               </g>
             </g>
 
             <g class="tree-scene" data-scene="personal">
               <g class="tree-edges">
-                <path id="e-p-mgmt-desktop" class="tree-edge" d="M 480 108 V 126 H 250 V 144"/>
-                <path id="e-p-mgmt-workspace" class="tree-edge" d="M 480 108 V 126 H 710 V 144"/>
-                <path id="e-p-desktop-browser" class="tree-edge" d="M 250 194 V 212 H 158 V 230"/>
-                <path id="e-p-desktop-media" class="tree-edge" d="M 250 194 V 212 H 342 V 230"/>
-                <path id="e-p-workspace-agent" class="tree-edge" d="M 710 194 V 230"/>
-                <path id="e-p-browser-pdf" class="tree-edge" d="M 158 280 V 316"/>
-                <path id="e-p-agent-build" class="tree-edge" d="M 710 280 V 298 H 554 V 316"/>
-                <path id="e-p-agent-test" class="tree-edge" d="M 710 280 V 316"/>
-                <path id="e-p-agent-check" class="tree-edge" d="M 710 280 V 298 H 866 V 316"/>
-              </g>
-
-              <g class="tree-barrier" data-barrier="personal" aria-hidden="true">
-                <line class="tree-lateral" x1="352" y1="169" x2="608" y2="169"/>
-                <circle class="tree-cut-bg" cx="480" cy="169" r="10"/>
-                <path class="tree-cut-mark" d="M 475 164 L 485 174 M 485 164 L 475 174"/>
+                <path id="e-p-mgmt-desktop" class="tree-edge" d="M 480 116 V 133 H 242 V 150"/>
+                <path id="e-p-mgmt-workspace" class="tree-edge" d="M 480 116 V 133 H 716 V 150"/>
+                <path id="e-p-desktop-browser" class="tree-edge" d="M 242 206 V 223 H 148 V 240"/>
+                <path id="e-p-desktop-media" class="tree-edge" d="M 242 206 V 223 H 336 V 240"/>
+                <path id="e-p-workspace-agent" class="tree-edge" d="M 716 206 V 240"/>
+                <path id="e-p-browser-pdf" class="tree-edge" d="M 148 296 V 330"/>
+                <path id="e-p-agent-build" class="tree-edge" d="M 716 296 V 313 H 550 V 330"/>
+                <path id="e-p-agent-test" class="tree-edge" d="M 716 296 V 330"/>
+                <path id="e-p-agent-check" class="tree-edge" d="M 716 296 V 313 H 882 V 330"/>
               </g>
 
               <g class="tree-node" data-node="mgmt" tabindex="-1" role="button" aria-label="Management VM" aria-pressed="false">
-                <rect x="392" y="58" width="176" height="50" rx="6"/>
-                <text class="node-name" x="480" y="79" text-anchor="middle"></text>
-                <text class="node-cid" x="480" y="97" text-anchor="middle"></text>
+                <rect x="384" y="60" width="192" height="56" rx="6"/>
+                <text class="node-name" x="480" y="84" text-anchor="middle"></text>
+                <text class="node-cid" x="480" y="104" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="desktop" tabindex="-1" role="button" aria-label="Desktop VM" aria-pressed="false">
-                <rect x="164" y="144" width="172" height="50" rx="6"/>
-                <text class="node-name" x="250" y="165" text-anchor="middle"></text>
-                <text class="node-cid" x="250" y="183" text-anchor="middle"></text>
+                <rect x="148" y="150" width="188" height="56" rx="6"/>
+                <text class="node-name" x="242" y="174" text-anchor="middle"></text>
+                <text class="node-cid" x="242" y="194" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="workspace" tabindex="-1" role="button" aria-label="Dev workspace" aria-pressed="false">
-                <rect x="624" y="144" width="172" height="50" rx="6"/>
-                <text class="node-name" x="710" y="165" text-anchor="middle"></text>
-                <text class="node-cid" x="710" y="183" text-anchor="middle"></text>
+                <rect x="622" y="150" width="188" height="56" rx="6"/>
+                <text class="node-name" x="716" y="174" text-anchor="middle"></text>
+                <text class="node-cid" x="716" y="194" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="browser" tabindex="-1" role="button" aria-label="Browser VM" aria-pressed="false">
-                <rect x="82" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="158" y="251" text-anchor="middle"></text>
-                <text class="node-cid" x="158" y="269" text-anchor="middle"></text>
+                <rect x="65" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="148" y="264" text-anchor="middle"></text>
+                <text class="node-cid" x="148" y="284" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="media" tabindex="-1" role="button" aria-label="Media VM" aria-pressed="false">
-                <rect x="266" y="230" width="152" height="50" rx="6"/>
-                <text class="node-name" x="342" y="251" text-anchor="middle"></text>
-                <text class="node-cid" x="342" y="269" text-anchor="middle"></text>
+                <rect x="253" y="240" width="166" height="56" rx="6"/>
+                <text class="node-name" x="336" y="264" text-anchor="middle"></text>
+                <text class="node-cid" x="336" y="284" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="agent" tabindex="-1" role="button" aria-label="Coding agent" aria-pressed="false">
-                <rect x="630" y="230" width="160" height="50" rx="6"/>
-                <text class="node-name" x="710" y="251" text-anchor="middle"></text>
-                <text class="node-cid" x="710" y="269" text-anchor="middle"></text>
+                <rect x="630" y="240" width="172" height="56" rx="6"/>
+                <text class="node-name" x="716" y="264" text-anchor="middle"></text>
+                <text class="node-cid" x="716" y="284" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="pdf-leaf" tabindex="-1" role="button" aria-label="File sandbox" aria-pressed="false">
-                <rect x="84" y="316" width="148" height="50" rx="6"/>
-                <text class="node-name" x="158" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="158" y="355" text-anchor="middle"></text>
+                <rect x="68" y="330" width="160" height="56" rx="6"/>
+                <text class="node-name" x="148" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="148" y="374" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="build-vm" tabindex="-1" role="button" aria-label="Build VM" aria-pressed="false">
-                <rect x="486" y="316" width="136" height="50" rx="6"/>
-                <text class="node-name" x="554" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="554" y="355" text-anchor="middle"></text>
+                <rect x="476" y="330" width="148" height="56" rx="6"/>
+                <text class="node-name" x="550" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="550" y="374" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="test-vm" tabindex="-1" role="button" aria-label="Test VM" aria-pressed="false">
-                <rect x="642" y="316" width="136" height="50" rx="6"/>
-                <text class="node-name" x="710" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="710" y="355" text-anchor="middle"></text>
+                <rect x="642" y="330" width="148" height="56" rx="6"/>
+                <text class="node-name" x="716" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="716" y="374" text-anchor="middle"></text>
               </g>
 
               <g class="tree-node" data-node="check-vm" tabindex="-1" role="button" aria-label="Check VM" aria-pressed="false">
-                <rect x="798" y="316" width="136" height="50" rx="6"/>
-                <text class="node-name" x="866" y="337" text-anchor="middle"></text>
-                <text class="node-cid" x="866" y="355" text-anchor="middle"></text>
+                <rect x="808" y="330" width="148" height="56" rx="6"/>
+                <text class="node-name" x="882" y="354" text-anchor="middle"></text>
+                <text class="node-cid" x="882" y="374" text-anchor="middle"></text>
               </g>
             </g>
           </svg>
 
           <div class="perspective-bar">
-            <span id="cid-readout">The build steward sees the root VM as CID 0, itself as CID 1, and its two agents as CID 2 and CID 3; sibling subtrees and grandchildren stay hidden.</span>
+            <span id="cid-readout">The build steward sees the root VM as CID 0, itself as CID 1, and its two agents as CID 2 and CID 3.</span>
             <span class="perspective-hint">Select any VM</span>
           </div>
         </div>
@@ -299,7 +287,6 @@
           <div>
             <h2>One hypervisor core, three editions.</h2>
           </div>
-          <span class="release-pill" id="release-pill">Latest release</span>
         </div>
 
         <div class="editions-grid">

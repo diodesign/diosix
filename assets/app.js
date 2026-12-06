@@ -93,14 +93,6 @@
       }
     });
 
-    const barrier = activeScene.querySelector(".tree-barrier");
-    if (barrier) {
-      const onBarrier =
-        Array.isArray(sceneData.barrierNodes) &&
-        sceneData.barrierNodes.includes(id);
-      barrier.classList.toggle("is-highlighted", onBarrier);
-      barrier.classList.toggle("is-dim", !onBarrier && sel.parent !== null);
-    }
     if (readout) readout.textContent = sel.text;
   }
 
@@ -205,7 +197,7 @@
             }
           });
         },
-        { rootMargin: "-52px 0px 0px 0px", threshold: [0.05, 0.45] },
+        { rootMargin: "-56px 0px 0px 0px", threshold: [0.05, 0.45] },
       ).observe(hero);
     }
 
@@ -254,8 +246,6 @@
       if (!res.ok) return;
       const data = await res.json();
       const assets = Array.isArray(data.assets) ? data.assets : [];
-      const pill = document.getElementById("release-pill");
-      if (pill && data.tag_name) pill.textContent = `${data.tag_name} (riscv64)`;
 
       const sdk = assets.find((a) =>
         a.name.startsWith("libdiosix-") && a.name.endsWith(".tar.xz"),

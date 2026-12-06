@@ -7,15 +7,13 @@
 
 .tree-svg {
   width: 100%;
-  max-width: 900px;
   height: auto;
   display: block;
-  margin: 0 auto;
   overflow: visible;
 }
 
 .tree-hv-bar { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1; }
-.tree-hv-text { fill: var(--ink-muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.03em; }
+.tree-hv-text { fill: var(--ink-muted); font-family: var(--mono); font-size: 13px; letter-spacing: 0.03em; }
 
 .tree-hv-link {
   stroke: var(--rule-strong);
@@ -45,29 +43,6 @@
 .tree-edge.is-dim { opacity: 0.22; }
 .tree-edge.is-active { stroke: var(--accent); stroke-width: 2; }
 
-.tree-barrier { transition: opacity 0.2s ease; }
-.tree-barrier.is-dim { opacity: 0.25; }
-
-.tree-lateral {
-  stroke: var(--ink-faint);
-  stroke-width: 1.25;
-  stroke-dasharray: 4 4;
-  opacity: 0.5;
-  transition: opacity 0.2s ease, stroke 0.2s ease;
-}
-
-.tree-cut-bg { fill: var(--bg); }
-
-.tree-cut-mark {
-  stroke: var(--ink-faint);
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  transition: stroke 0.2s ease;
-}
-
-.tree-barrier.is-highlighted .tree-lateral { stroke: var(--ink-muted); opacity: 0.85; }
-.tree-barrier.is-highlighted .tree-cut-mark { stroke: var(--accent); }
-
 .tree-node {
   cursor: pointer;
   outline: none;
@@ -84,14 +59,14 @@
 .tree-node .node-name {
   fill: var(--ink);
   font-family: var(--sans);
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
 }
 
 .tree-node .node-cid {
   fill: var(--ink-muted);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .tree-node.is-self rect {
@@ -129,21 +104,23 @@
 }
 
 .perspective-bar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 0.6rem 1.25rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.25rem;
+  height: 3.5rem;
   margin-top: 0.85rem;
-  padding-top: 0.7rem;
+  padding-top: 0.5rem;
   border-top: 1px solid var(--rule);
   font-family: var(--mono);
-  font-size: 0.78rem;
+  font-size: 0.85rem;
+  line-height: 1.42;
 }
 
 .perspective-hint {
   color: var(--ink-faint);
-  font-size: 0.76rem;
+  font-size: 0.8rem;
+  white-space: nowrap;
 }
 
 .pillars {
@@ -159,10 +136,10 @@
 }
 
 .pillar p {
-  margin: 0.35rem 0 0;
+  margin: 0.4rem 0 0;
   color: var(--ink-muted);
-  font-size: 0.84rem;
-  line-height: 1.46;
+  font-size: 0.92rem;
+  line-height: 1.52;
 }
 
 /* Stage 03: Editions */
@@ -185,22 +162,23 @@
 .edition-desc {
   margin: 0.45rem 0 0.85rem;
   color: var(--ink-muted);
-  font-size: 0.86rem;
-  line-height: 1.48;
+  font-size: 0.94rem;
+  line-height: 1.52;
 }
 
 .edition-facts {
   list-style: none;
   padding: 0;
   margin: 0 0 1.1rem;
-  font-size: 0.81rem;
+  font-size: 0.89rem;
   color: var(--ink-muted);
 }
 
-.edition-facts li { padding: 0.3rem 0; border-top: 1px solid var(--rule); }
+.edition-facts li { padding: 0.36rem 0; border-top: 1px solid var(--rule); }
 
 .edition-note {
-  font-size: 0.76rem;
+  font-size: 0.82rem;
+  line-height: 1.48;
   color: var(--ink-faint);
   margin: -0.45rem 0 0.9rem;
 }
@@ -217,7 +195,7 @@
   justify-content: flex-start;
   gap: 1rem;
   font-family: var(--mono);
-  font-size: 0.76rem;
+  font-size: 0.82rem;
   color: var(--ink-muted);
 }
 
@@ -231,8 +209,8 @@
 }
 
 .doc-group h3 {
-  margin-bottom: 0.6rem;
-  font-size: 0.88rem;
+  margin-bottom: 0.65rem;
+  font-size: 0.96rem;
   font-family: var(--sans);
   font-weight: 600;
   color: var(--ink);
@@ -249,10 +227,10 @@
 
 .doc-list a {
   display: grid;
-  grid-template-columns: minmax(168px, auto) 1fr auto;
+  grid-template-columns: minmax(185px, auto) 1fr auto;
   align-items: baseline;
   gap: 0.4rem 0.85rem;
-  padding: 0.46rem 0.45rem;
+  padding: 0.52rem 0.45rem;
   margin: 0 -0.45rem;
   border-radius: 4px;
   transition: background-color 0.14s ease;
@@ -262,19 +240,19 @@
 
 .doc-file {
   font-family: var(--mono);
-  font-size: 0.79rem;
+  font-size: 0.84rem;
   color: var(--ink);
   transition: color 0.16s ease;
 }
 
 .doc-summary {
-  font-size: 0.83rem;
+  font-size: 0.9rem;
   color: var(--ink-muted);
 }
 
 .doc-arrow {
   font-family: var(--mono);
-  font-size: 0.82rem;
+  font-size: 0.86rem;
   color: var(--ink-faint);
   transition: transform 0.18s ease, color 0.16s ease;
 }
@@ -282,28 +260,45 @@
 .doc-list a:hover .doc-file, .doc-list a:hover .doc-arrow { color: var(--accent); }
 .doc-list a:hover .doc-arrow { transform: translate(2px, -2px); }
 
-@media (max-width: 960px) {
+@media (max-width: 1020px) {
   .pillars {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-}
-
-@media (max-width: 860px) {
-  .editions-grid,
   .docs-grid {
     grid-template-columns: 1fr;
+    gap: 1.75rem;
+  }
+}
+
+@media (max-width: 920px) {
+  .editions-grid {
+    grid-template-columns: 1fr;
+    gap: 1.15rem;
+  }
+  .edition-col {
+    background: var(--surface);
+    border: 1px solid var(--rule-strong);
+    border-top: 2px solid var(--ink);
+    border-radius: var(--radius);
+    padding: 1.15rem 1.25rem;
+  }
+}
+
+@media (max-width: 720px) {
+  .tree-frame,
+  .tree-case-switch {
+    display: none;
   }
 }
 
 @media (max-width: 620px) {
   .pillars {
     grid-template-columns: 1fr;
+    gap: 1rem;
   }
-}
-
-@media (max-width: 520px) {
   .doc-list a {
     grid-template-columns: 1fr auto;
+    gap: 0.25rem 0.75rem;
   }
   .doc-summary {
     grid-column: 1 / -1;
