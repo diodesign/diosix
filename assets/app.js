@@ -27,20 +27,61 @@
     const activeScene = document.querySelector(
       `.tree-scene[data-scene="${curScene}"]`,
     );
-    if (!sceneData || !activeScene) return;
-    const view = sceneData.perspectives[id];
-    if (!view) return;
+    const nodes = sceneData && sceneData.nodes;
+    const sel = nodes && nodes[id];
+    if (!sel || !activeScene) return;
+
+    const hvLink = document.getElementById("tree-hv-link");
+    if (hvLink) {
+      hvLink.classList.toggle("is-active", sel.parent === null);
+      hvLink.classList.toggle("is-dim", sel.parent !== null);
+    }
+
+    const activeEdges = [];
+    if (sel.edgeFromParent) activeEdges.push(sel.edgeFromParent);
+    sel.children.forEach((cid) => {
+      if (nodes[cid] && nodes[cid].edgeFromParent) {
+        activeEdges.push(nodes[cid].edgeFromParent);
+      }
+    });
 
     activeScene.querySelectorAll(".tree-node[data-node]").forEach((el) => {
       const nid = el.dataset.node;
+      const info = nodes[nid];
+      if (!info) return;
+
+      let role = "is-opaque";
+      let nameStr = "";
+      let cidStr = "";
+      const childIdx = sel.children.indexOf(nid);
+
+      if (nid === id) {
+        role = "is-self";
+        nameStr = info.name;
+        cidStr = "CID 1 (self)";
+      } else if (nid === sel.parent) {
+        role = "is-parent";
+        nameStr = info.name;
+        cidStr = "CID 0 (parent)";
+      } else if (childIdx !== -1) {
+        role = "is-child";
+        nameStr = info.name;
+        cidStr = `CID ${childIdx + 2} (child)`;
+      }
+
       el.classList.remove("is-self", "is-parent", "is-child", "is-opaque");
-      el.classList.add(view.roles[nid]);
+      el.classList.add(role);
       el.setAttribute("aria-pressed", String(nid === id));
-      const label = el.querySelector(".node-cid");
-      if (label) label.textContent = view.cids[nid];
+      el.setAttribute("aria-label", info.name);
+
+      const nameEl = el.querySelector(".node-name");
+      const cidEl = el.querySelector(".node-cid");
+      if (nameEl) nameEl.textContent = nameStr;
+      if (cidEl) cidEl.textContent = cidStr;
     });
+
     activeScene.querySelectorAll(".tree-edge[id]").forEach((edge) => {
-      const active = view.edges.includes(edge.id);
+      const active = activeEdges.includes(edge.id);
       edge.classList.toggle("is-active", active);
       edge.classList.toggle("is-dim", !active);
       if (active && edge.parentNode) edge.parentNode.appendChild(edge);
@@ -51,9 +92,16 @@
         edge.style.strokeDashoffset = "";
       }
     });
+
     const barrier = activeScene.querySelector(".tree-barrier");
-    if (barrier) barrier.classList.toggle("is-highlighted", view.barrier);
-    if (readout) readout.textContent = view.text;
+    if (barrier) {
+      const onBarrier =
+        Array.isArray(sceneData.barrierNodes) &&
+        sceneData.barrierNodes.includes(id);
+      barrier.classList.toggle("is-highlighted", onBarrier);
+      barrier.classList.toggle("is-dim", !onBarrier && sel.parent !== null);
+    }
+    if (readout) readout.textContent = sel.text;
   }
 
   function setTreeScene(name, syncThumbs = true) {
@@ -232,7 +280,7 @@
   const initScene = SCENES[initCase] ? initCase : "swarm";
   const initNode = params.get("node");
   setTreeScene(initScene, false);
-  if (initNode && SCENES[initScene].perspectives[initNode]) {
+  if (initNode && SCENES[initScene].nodes[initNode]) {
     selectNode(initNode, false);
   }
   requestAnimationFrame(syncAllThumbs);

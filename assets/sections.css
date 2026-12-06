@@ -7,7 +7,7 @@
 
 .tree-svg {
   width: 100%;
-  max-width: 780px;
+  max-width: 900px;
   height: auto;
   display: block;
   margin: 0 auto;
@@ -16,7 +16,16 @@
 
 .tree-hv-bar { fill: var(--surface); stroke: var(--rule-strong); stroke-width: 1; }
 .tree-hv-text { fill: var(--ink-muted); font-family: var(--mono); font-size: 11px; letter-spacing: 0.03em; }
-.tree-hv-link { stroke: var(--rule-strong); stroke-width: 1.5; fill: none; }
+
+.tree-hv-link {
+  stroke: var(--rule-strong);
+  stroke-width: 1.5;
+  fill: none;
+  transition: opacity 0.2s ease, stroke 0.2s ease;
+}
+
+.tree-hv-link.is-dim { opacity: 0.22; }
+.tree-hv-link.is-active { stroke: var(--accent); stroke-width: 2; }
 
 .tree-scene {
   opacity: 0;
@@ -33,9 +42,11 @@
   transition: opacity 0.2s ease, stroke 0.2s ease, stroke-dashoffset 0.3s ease-out;
 }
 
-.tree-edge-hw { stroke-dasharray: 5 3; }
 .tree-edge.is-dim { opacity: 0.22; }
 .tree-edge.is-active { stroke: var(--accent); stroke-width: 2; }
+
+.tree-barrier { transition: opacity 0.2s ease; }
+.tree-barrier.is-dim { opacity: 0.25; }
 
 .tree-lateral {
   stroke: var(--ink-faint);
@@ -70,11 +81,6 @@
   transition: stroke 0.16s ease, fill 0.16s ease;
 }
 
-.tree-hw-node rect {
-  fill: var(--surface);
-  stroke-dasharray: 5 3;
-}
-
 .tree-node .node-name {
   fill: var(--ink);
   font-family: var(--sans);
@@ -104,9 +110,18 @@
   stroke: var(--ink);
 }
 
-.tree-node.is-opaque {
-  opacity: 0.38;
+.tree-node.is-opaque rect {
+  fill: color-mix(in srgb, var(--ink) 7%, var(--bg));
+  stroke: var(--rule-strong);
+  stroke-width: 1.25;
 }
+
+.tree-node.is-opaque:hover rect {
+  fill: color-mix(in srgb, var(--ink) 12%, var(--bg));
+  stroke: var(--ink-faint);
+}
+
+.tree-node.is-opaque text { display: none; }
 
 .tree-node:focus-visible rect {
   stroke: var(--accent);
