@@ -48,6 +48,7 @@ pub const TaskActionJson = struct {
     packages: []const u8 = "",
     vcpus: u16 = 0,
     mode: []const u8 = "",
+    net: []const u8 = "",
     target: []const u8 = "",
     cmd: []const u8 = "",
     argv: []const []const u8 = &.{},

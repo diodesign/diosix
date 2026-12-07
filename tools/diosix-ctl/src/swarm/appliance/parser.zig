@@ -20,6 +20,7 @@ const SwarmKey = enum {
     root_prompt,
     root_startup,
     hostname,
+    expose_ports,
 };
 const QuotasKey = enum {
     steward_ram_pool_pct,
@@ -52,6 +53,22 @@ const StewardKey = enum {
     allow_wan_egress,
     agent_mode,
 };
+
+fn isValidExposePortsCsv(val: []const u8) bool {
+    const trimmed = common.trimWhitespace(val);
+    if (trimmed.len == 0) return true;
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    while (it.next()) |raw| {
+        const tok = common.trimWhitespace(raw);
+        if (tok.len == 0) return false;
+        const p = std.fmt.parseInt(u16, tok, 10) catch return false;
+        if (p < 1024) return false;
+        if (p == 8080 or p == 8081 or p == 8484 or p == 8485 or p == 8486) {
+            return false;
+        }
+    }
+    return true;
+}
 
 fn parseBoolStr(val: []const u8) !bool {
     if (std.mem.eql(u8, val, "true")) return true;
@@ -96,6 +113,16 @@ fn applySwarmKey(
                 return error.InvalidSwarmHostname;
             }
             try spec.copyBounded(&cfg.hostname_buf, &cfg.hostname_len, val);
+        },
+        .expose_ports => {
+            if (!isValidExposePortsCsv(val)) {
+                return error.InvalidExposePorts;
+            }
+            try spec.copyBounded(
+                &cfg.expose_ports_buf,
+                &cfg.expose_ports_len,
+                val,
+            );
         },
     }
 }
@@ -318,5 +345,18 @@ test "swarm/appliance/parser: rejects duplicate steward ids & bad quotas" {
                 "workload_ram_pool_pct=50\n",
             cfg,
         ),
+    );
+    try parseSwarmTomlInto(
+        "[swarm]\nname=\"d\"\nexpose_ports=\"8088, 9090\"\n",
+        cfg,
+    );
+    try t.expectEqualStrings("8088, 9090", cfg.exposePorts());
+    try t.expectError(
+        error.InvalidExposePorts,
+        parseSwarmTomlInto("[swarm]\nname=\"d\"\nexpose_ports=\"8080\"\n", cfg),
+    );
+    try t.expectError(
+        error.InvalidExposePorts,
+        parseSwarmTomlInto("[swarm]\nname=\"d\"\nexpose_ports=\"80\"\n", cfg),
     );
 }

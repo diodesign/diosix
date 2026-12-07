@@ -22,4 +22,5 @@ system_default = system_default_sect
 MinProtocol = TLSv1.3
 Ciphersuites = TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
 Groups = SecP384r1MLKEM1024:X25519MLKEM768:MLKEM1024
-SignatureAlgorithms = mldsa87:mldsa65:ecdsa_secp384r1_sha384:ed25519:rsa_pss_rsae_sha384
+SignatureAlgorithms = mldsa87:mldsa65:ecdsa_secp384r1_sha384:\
+ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256

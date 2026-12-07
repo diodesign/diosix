@@ -122,6 +122,8 @@ pub const SwarmApplianceConfig = struct {
     root_startup_len: usize = 0,
     hostname_buf: [64]u8 = @splat(0),
     hostname_len: usize = 0,
+    expose_ports_buf: [64]u8 = @splat(0),
+    expose_ports_len: usize = 0,
     quotas: ApplianceQuotasPolicy = .{},
     llm: ApplianceLlmPolicy = .{},
     stewards: [MAX_APPLIANCE_STEWARDS]StewardSpec = @splat(.{}),
@@ -154,6 +156,10 @@ pub const SwarmApplianceConfig = struct {
             return self.hostname_buf[0..self.hostname_len];
         }
         return self.name();
+    }
+
+    pub fn exposePorts(self: *const SwarmApplianceConfig) []const u8 {
+        return self.expose_ports_buf[0..self.expose_ports_len];
     }
 
     pub fn findSteward(

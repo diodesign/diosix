@@ -175,6 +175,103 @@ def ensure_signing_key(ctl_bin, swarm_name, out_dir, signing_key_arg):
     return priv, True
 
 
+def parse_expose_ports(raw_val):
+    raw = str(raw_val or "").strip()
+    if not raw:
+        return []
+    reserved = {8080, 8081, 8484, 8485, 8486}
+    ports = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok or not tok.isdigit():
+            raise RuntimeError(f"Invalid [swarm].expose_ports token: '{tok}'")
+        port = int(tok)
+        if port < 1024 or port > 65535 or port in reserved:
+            raise RuntimeError(
+                f"Disallowed [swarm].expose_ports value: {port}"
+            )
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def unquote_cred_val(val):
+    v = val.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        return v[1:-1]
+    return v
+
+
+def normalize_llm_secret_text(raw_text):
+    """Normalize .diosixrc / .env / TOML secrets to canonical llm.secret."""
+    prov = ""
+    api_key = ""
+    endpoint = ""
+    model = ""
+    thinking = ""
+    saw_kv = False
+    single_raw = ""
+    for raw_ln in raw_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln[0] in ("#", "["):
+            continue
+        if ln.startswith("export "):
+            ln = ln[len("export "):].strip()
+        if "=" not in ln:
+            if not saw_kv and not single_raw:
+                single_raw = ln
+            continue
+        saw_kv = True
+        k, v = ln.split("=", 1)
+        k, v = k.strip(), unquote_cred_val(v)
+        if not v:
+            continue
+        if k in ("provider", "PROVIDER", "DIOSIX_LLM_PROVIDER"):
+            prov = v
+        elif k in ("OPENROUTER_API_KEY", "openrouter_api_key"):
+            api_key = v
+            prov = prov or "openrouter"
+        elif k in ("OPENCODE_API_KEY", "opencode_api_key"):
+            api_key = v
+            prov = prov or "opencode"
+        elif k in (
+            "api_key", "API_KEY", "DIOSIX_API_KEY", "DIOSIX_LLM_API_KEY",
+            "diosix_llm_api_key", "LOCAL_LLM_API_KEY", "local_llm_api_key",
+        ):
+            api_key = v
+        elif k in (
+            "endpoint", "ENDPOINT", "base_url", "BASE_URL",
+            "DIOSIX_LLM_BASE_URL", "OPENCODE_BASE_URL",
+        ):
+            endpoint = v
+        elif k in ("model", "MODEL", "DIOSIX_LLM_MODEL"):
+            model = v
+        elif k in ("default_thinking", "thinking", "THINKING",
+                   "DIOSIX_LLM_THINKING"):
+            thinking = v
+    if not saw_kv and single_raw:
+        api_key = single_raw
+    if not prov:
+        if api_key:
+            prov = "openrouter"
+        elif endpoint:
+            prov = "local"
+    if not (prov or api_key or endpoint):
+        raise RuntimeError("No recognizable LLM credentials found")
+    rows = []
+    for k, v in (
+        ("provider", prov),
+        ("api_key", api_key),
+        ("endpoint", endpoint),
+        ("model", model),
+        ("default_thinking", thinking),
+    ):
+        if v:
+            esc = v.replace("\\", "\\\\").replace('"', '\\"')
+            rows.append(f'{k} = "{esc}"')
+    return "\n".join(rows) + "\n"
+
+
 def run_compiler(args):
     swarm_dir = Path(args.swarm_dir).resolve()
     if not swarm_dir.is_dir():
@@ -195,6 +292,7 @@ def run_compiler(args):
             f"Invalid [swarm].name '{swarm_name}' (lowercase a-z, 0-9, -)."
         )
     hostname = str(sw_sec.get("hostname") or swarm_name).strip()
+    expose_ports = parse_expose_ports(sw_sec.get("expose_ports", ""))
 
     hv_bin = (REPO_ROOT / args.hypervisor).resolve()
     node_elf = (REPO_ROOT / args.node_elf).resolve()
@@ -272,10 +370,13 @@ def run_compiler(args):
             llm_src = Path(args.embed_llm_key)
             if not llm_src.is_file():
                 raise RuntimeError(f"LLM credential file not found: {llm_src}")
+            norm_sec = normalize_llm_secret_text(
+                llm_src.read_text(encoding="utf-8")
+            )
             llm_dst = staging / "keys" / "llm.secret"
-            shutil.copy2(llm_src, llm_dst)
+            llm_dst.write_text(norm_sec, encoding="utf-8")
             os.chmod(llm_dst, 0o600)
-            print(f"! Embedded opt-in LLM credentials at keys/llm.secret")
+            print("! Embedded normalized LLM credentials at keys/llm.secret")
 
         swarm_image.stage_images_and_apks(REPO_ROOT, staging, node_elf)
         esp_mb = 240
@@ -293,7 +394,13 @@ def run_compiler(args):
     run_sh = out_dir / f"run-{swarm_name}.sh"
     runner_key = op_key if op_key.is_file() else (out_dir / ".diosix-ssh")
     swarm_image.write_run_script(
-        run_sh, swarm_name, out_img, hv_bin, runner_key, len(pubkeys) > 0
+        run_sh,
+        swarm_name,
+        out_img,
+        hv_bin,
+        runner_key,
+        len(pubkeys) > 0,
+        expose_ports=expose_ports,
     )
 
     print(f"✓ Swarm Appliance '{swarm_name}' compiled ({total_mb} MB GPT)!")

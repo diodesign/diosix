@@ -1,0 +1,22 @@
+[swarm]
+name = "sec-sibling-ctf"
+version = "1.0.0"
+description = "Internal lateral-containment security test with two sibling VMs."
+root_prompt = "prompts/root.md"
+root_startup = "startup/root.sh"
+hostname = "sec-sibling-ctf"
+
+[quotas]
+steward_ram_pool_pct = 0
+workload_ram_pool_pct = 75
+retained_root_pcpu_pct = 20
+steward_token_share_pct = 0
+workload_token_share_pct = 70
+default_unit_tokens = 200000
+default_unit_budget_usd = "2.00"
+
+[llm]
+provider = "auto"
+default_thinking = "low"
+poll_interval_sec = 2
+user_mode = "sudoer"

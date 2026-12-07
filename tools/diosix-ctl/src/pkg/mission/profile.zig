@@ -149,6 +149,40 @@ pub fn resolveProfileForVmName(
         }
         return prof;
     }
+    if (appliance_spec.isValidSwarmSlug(vm_name)) {
+        var pbuf: [128]u8 = undefined;
+        const u_prompt = std.fmt.bufPrint(
+            &pbuf,
+            "prompts/units/{s}.md",
+            .{vm_name},
+        ) catch "";
+        var sbuf: [128]u8 = undefined;
+        const u_start = std.fmt.bufPrint(
+            &sbuf,
+            "startup/units/{s}.sh",
+            .{vm_name},
+        ) catch "";
+        const has_p = bundleRelExists(u_prompt);
+        const has_s = bundleHasSignedEntry(active, u_start) and
+            bundleRelExists(u_start);
+        if (has_p or has_s) {
+            var prof = WorkloadProfile{
+                .role = .unit,
+                .allowed_csv = allocator.dupe(u8, "*") catch return null,
+            };
+            common.setFixedBuf(&prof.unit_buf, &prof.unit_len, vm_name);
+            const p_src = if (has_p) u_prompt else "INSTRUCTIONS.md";
+            common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, p_src);
+            if (has_s) {
+                common.setFixedBuf(
+                    &prof.startup_buf,
+                    &prof.startup_len,
+                    u_start,
+                );
+            }
+            return prof;
+        }
+    }
     var prof = WorkloadProfile{
         .role = .unknown,
         .allowed_csv = allocator.dupe(u8, "") catch return null,
@@ -211,4 +245,8 @@ test "pkg/mission/profile: matches units and steward profiles" {
     defer prof.deinit(t.allocator);
     try t.expectEqual(RoleKind.steward, prof.role);
     try t.expectEqualStrings("mesh-health-ops", prof.allowed_csv);
+    const dyn_p = resolveProfileForVmName(t.allocator, "child-a", ch, sw).?;
+    defer @constCast(&dyn_p).deinit(t.allocator);
+    try t.expectEqual(RoleKind.unknown, dyn_p.role);
+    try t.expect(appliance_spec.isValidSwarmSlug("child-a"));
 }

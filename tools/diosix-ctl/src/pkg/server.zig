@@ -236,24 +236,9 @@ fn handleServeNodeImage(
     cid: usize,
     is_head: bool,
 ) void {
-    if (cid >= common.CID_FIRST_CHILD) {
-        _ = client.getInfo(cid) catch {
-            writeForbidden(cfd, "Child policy lookup failed\n");
-            return;
-        };
-        const raw_buf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch {
-            writeForbidden(cfd, "Child policy lookup failed\n");
-            return;
-        };
-        defer allocator.free(raw_buf);
-        const mlen = client.getManifest(cid, raw_buf) catch {
-            writeForbidden(cfd, "Child policy lookup failed\n");
-            return;
-        };
-        if (policy.isLeafManifest(raw_buf[0..mlen])) {
-            writeForbidden(cfd, "Leaf VMs cannot pull nested node images\n");
-            return;
-        }
+    if (!policy.canChildPullNodeImage(allocator, client, cid)) {
+        writeForbidden(cfd, "Child policy denies nested node images\n");
+        return;
     }
     const cands = [_][]const u8{
         sysconfig.DEFAULT_GUEST_IMAGE_PATH,

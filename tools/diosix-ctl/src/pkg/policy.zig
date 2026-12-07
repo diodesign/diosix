@@ -25,6 +25,42 @@ pub fn isLeafManifest(raw: []const u8) bool {
     return false;
 }
 
+/// Checks `/run/diosix/guests.toml` for cached child pull eligibility without
+/// invoking `GET_MANIFEST` on sealed Stewards or confidential VMs.
+pub fn checkRegistryNodeImagePull(reg_raw: []const u8, cid: usize) ?bool {
+    var it = common.GuestRegistryIter.init(reg_raw);
+    while (it.next()) |e| {
+        if (e.cid != cid) continue;
+        if (e.leaf or std.mem.eql(u8, e.status, "stopped")) return false;
+        if (e.steward or e.confidential or e.standby_root) return true;
+        return null;
+    }
+    return null;
+}
+
+/// Authorizes nested `diosix-node.elf` downloads for running non-leaf VMs.
+pub fn canChildPullNodeImage(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cid: usize,
+) bool {
+    if (cid < common.CID_FIRST_CHILD) return true;
+    _ = client.getInfo(cid) catch return false;
+    if (common.readBinaryFile(
+        common.GUEST_REGISTRY_PATH,
+        common.MAX_MANIFEST_SIZE,
+    )) |reg_raw| {
+        defer common.unmapBinaryFile(reg_raw);
+        if (checkRegistryNodeImagePull(reg_raw, cid)) |dec| return dec;
+    } else |_| {}
+
+    const raw_buf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch
+        return false;
+    defer allocator.free(raw_buf);
+    const mlen = client.getManifest(cid, raw_buf) catch return false;
+    return !isLeafManifest(raw_buf[0..mlen]);
+}
+
 pub const PkgPolicy = struct {
     allow_all: bool = true,
     allow: std.ArrayList([]const u8) = .empty,
@@ -405,4 +441,39 @@ test "pkg/policy: header parsing, monotonic ceiling, and manifest update" {
     try t.expect(!isLeafManifest(m));
     try t.expect(isLeafManifest("# diosix-leaf: true\n[vm]\n"));
     try t.expect(!isLeafManifest("# diosix-leaf: false\n[vm]\n"));
+
+    const pull_reg =
+        \\[[guest]]
+        \\cid = 2
+        \\status = "running"
+        \\steward = true
+        \\leaf = false
+        \\[[guest]]
+        \\cid = 3
+        \\status = "running"
+        \\leaf = true
+        \\[[guest]]
+        \\cid = 4
+        \\status = "stopped"
+        \\steward = true
+        \\[[guest]]
+        \\cid = 5
+        \\status = "running"
+    ;
+    try t.expectEqual(
+        @as(?bool, true),
+        checkRegistryNodeImagePull(pull_reg, 2),
+    );
+    try t.expectEqual(
+        @as(?bool, false),
+        checkRegistryNodeImagePull(pull_reg, 3),
+    );
+    try t.expectEqual(
+        @as(?bool, false),
+        checkRegistryNodeImagePull(pull_reg, 4),
+    );
+    try t.expectEqual(
+        @as(?bool, null),
+        checkRegistryNodeImagePull(pull_reg, 5),
+    );
 }

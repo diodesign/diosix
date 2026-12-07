@@ -14,6 +14,7 @@ const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const OwnedStrings = @import("../../vm/owned.zig").OwnedStrings;
 const guest = @import("guest.zig");
 const quota = @import("quota.zig");
 const spec = @import("spec.zig");
@@ -36,64 +37,54 @@ fn writeAgentKeyVal(
     llm: *const spec.ApplianceLlmPolicy,
     k: AgentKeyEnum,
 ) !void {
-    const line: ?[]u8 = switch (k) {
-        .enabled => try allocator.dupe(u8, "enabled = true\n"),
-        .user_mode => try allocator.print(
+    switch (k) {
+        .enabled => try out.appendSlice(allocator, "enabled = true\n"),
+        .user_mode => try out.print(
+            allocator,
             "user_mode = \"{s}\"\n",
             .{@tagName(llm.user_mode)},
         ),
-        .poll_interval_sec => try allocator.print(
+        .poll_interval_sec => try out.print(
+            allocator,
             "poll_interval_sec = {d}\n",
             .{llm.poll_interval_sec},
         ),
-        .provider => try allocator.print(
+        .provider => try out.print(
+            allocator,
             "provider = \"{s}\"\n",
             .{@tagName(llm.provider)},
         ),
-        .default_thinking => try allocator.print(
+        .default_thinking => try out.print(
+            allocator,
             "default_thinking = \"{s}\"\n",
             .{@tagName(llm.default_thinking)},
         ),
-        .endpoint => if (llm.endpoint_len > 0)
-            try allocator.print("endpoint = \"{s}\"\n", .{llm.endpoint()})
-        else
-            null,
-        .model => if (llm.model_len > 0)
-            try allocator.print("model = \"{s}\"\n", .{llm.model()})
-        else
-            null,
-        .root_token_budget => if (llm.daily_tokens > 0)
-            try allocator.print(
+        .endpoint => if (llm.endpoint_len > 0) {
+            try out.print(
+                allocator,
+                "endpoint = \"{s}\"\n",
+                .{llm.endpoint()},
+            );
+        },
+        .model => if (llm.model_len > 0) {
+            try out.print(allocator, "model = \"{s}\"\n", .{llm.model()});
+        },
+        .root_token_budget => if (llm.daily_tokens > 0) {
+            try out.print(
+                allocator,
                 "root_token_budget = {d}\n",
                 .{llm.daily_tokens},
-            )
-        else
-            null,
-        .root_cost_budget_micros => if (llm.daily_budget_micros > 0)
-            try allocator.print(
+            );
+        },
+        .root_cost_budget_micros => if (llm.daily_budget_micros > 0) {
+            try out.print(
+                allocator,
                 "root_cost_budget_micros = {d}\n",
                 .{llm.daily_budget_micros},
-            )
-        else
-            null,
-    };
-    if (line) |l| {
-        defer allocator.free(l);
-        try out.appendSlice(allocator, l);
+            );
+        },
     }
 }
-
-const ALL_AGENT_KEYS = [_]AgentKeyEnum{
-    .enabled,
-    .user_mode,
-    .poll_interval_sec,
-    .provider,
-    .default_thinking,
-    .endpoint,
-    .model,
-    .root_token_budget,
-    .root_cost_budget_micros,
-};
 
 fn appendUnseenAgentKeys(
     allocator: std.mem.Allocator,
@@ -101,11 +92,11 @@ fn appendUnseenAgentKeys(
     llm: *const spec.ApplianceLlmPolicy,
     seen: *[9]bool,
 ) !void {
-    for (ALL_AGENT_KEYS) |k| {
-        const idx = @backingInt(k);
-        if (!seen[idx]) {
+    inline for (@typeInfo(AgentKeyEnum).@"enum".field_values) |v| {
+        if (!seen[v]) {
+            const k: AgentKeyEnum = @fromBackingInt(@intCast(v));
             try writeAgentKeyVal(allocator, out, llm, k);
-            seen[idx] = true;
+            seen[v] = true;
         }
     }
 }
@@ -218,37 +209,29 @@ fn spawnApplianceSteward(
     allocator: std.mem.Allocator,
     st: *const spec.StewardSpec,
     q: quota.StewardQuota,
+    ram_quota_mb: u32,
     thinking: agent_cfg.ThinkingLevel,
 ) !void {
     const dsx_bin = sysconfig.resolveDsxBin();
-    const name_z = try allocator.printSentinel("{s}", .{st.id()}, 0);
-    defer allocator.free(name_z);
-    const mode_z = try allocator.printSentinel(
-        "{s}",
-        .{@tagName(st.agent_mode)},
-        0,
-    );
-    defer allocator.free(mode_z);
-    const vc_z = try allocator.printSentinel("{d}", .{q.vcpus}, 0);
-    defer allocator.free(vc_z);
-    const ram_z = try allocator.printSentinel("{d}M", .{q.ram_mb}, 0);
-    defer allocator.free(ram_z);
-    const pcpu_z = try allocator.printSentinel("{d}", .{q.pcpu_pct}, 0);
-    defer allocator.free(pcpu_z);
+    var strs = OwnedStrings.init(allocator);
+    defer strs.deinit();
+    const name_z = try strs.dupe(st.id());
+    const mode_z = try strs.dupe(@tagName(st.agent_mode));
+    const vc_z = try strs.print("{d}", .{q.vcpus});
+    const ram_z = try strs.print("{d}M", .{q.ram_mb});
+    const rq_z = try strs.print("{d}M", .{@max(q.ram_mb, ram_quota_mb)});
+    const pcpu_z = try strs.print("{d}", .{q.pcpu_pct});
     const net_z: [:0]const u8 = if (st.allow_wan_egress) "wan" else "local";
-    const tok_z = try allocator.printSentinel("{d}", .{q.tokens}, 0);
-    defer allocator.free(tok_z);
+    const tok_z = try strs.print("{d}", .{q.tokens});
     const usd_s = try formatBudgetUsdAlloc(allocator, q.cost_micros);
     defer allocator.free(usd_s);
-    const usd_z = try allocator.printSentinel("{s}", .{usd_s}, 0);
-    defer allocator.free(usd_z);
-    const th_z = try allocator.printSentinel("{s}", .{@tagName(thinking)}, 0);
-    defer allocator.free(th_z);
-    const pkgs_s = if (st.packages_len > 0) st.packages() else "none";
-    const pkg_z = try allocator.printSentinel("{s}", .{pkgs_s}, 0);
-    defer allocator.free(pkg_z);
+    const usd_z = try strs.dupe(usd_s);
+    const th_z = try strs.dupe(@tagName(thinking));
+    const pkg_z = try strs.dupe(
+        if (st.packages_len > 0) st.packages() else "none",
+    );
 
-    var argv: [26:null]?[*:0]const u8 = @splat(null);
+    var argv: [28:null]?[*:0]const u8 = @splat(null);
     const base = [_][*:0]const u8{
         dsx_bin.ptr,                        "run",
         sysconfig.DEFAULT_GUEST_IMAGE_PATH, "--name",
@@ -256,6 +239,7 @@ fn spawnApplianceSteward(
         "--agent-mode",                     mode_z.ptr,
         "--vcpus",                          vc_z.ptr,
         "--ram",                            ram_z.ptr,
+        "--ram-quota",                      rq_z.ptr,
         "--pcpu",                           pcpu_z.ptr,
         "--net",                            net_z.ptr,
         "--packages",                       pkg_z.ptr,
@@ -302,6 +286,10 @@ pub fn seedApplianceRootMissionIfReady(
         st_list.appendSlice(allocator, st.id()) catch return;
     }
 
+    const targets: []const u8 = if (st_list.items.len > 0)
+        st_list.items
+    else
+        "spawned child VMs";
     const body = allocator.print(
         "Bootstrap Swarm Appliance '{s}' (charter={s} v{d}). Host has " ++
             "{d} pCPUs, {d} MB total RAM, {d} MB child pool. Adapt each " ++
@@ -316,7 +304,7 @@ pub fn seedApplianceRootMissionIfReady(
             snap.host_pcpus,
             snap.host_total_ram_mb,
             snap.effective_child_pool_mb,
-            st_list.items,
+            targets,
         },
     ) catch return;
     defer allocator.free(body);
@@ -342,6 +330,7 @@ pub fn seedApplianceRootMissionIfReady(
     ) catch return;
     defer resp.deinit(allocator);
     if (resp.status < 400) {
+        common.ensureParentDir(sysconfig.SWARM_TASK_SEEDED_STAMP_PATH);
         common.writeFile(
             sysconfig.SWARM_TASK_SEEDED_STAMP_PATH,
             "ok\n",
@@ -414,12 +403,29 @@ pub fn runRootBootstrap(
     );
 
     var spawned: usize = 0;
+    const n_st = @max(@as(usize, 1), sw_cfg.steward_count);
+    const n_st_u32: u32 = @intCast(n_st);
+    const extra_ram: u32 = if (parsed.unit_count == 0)
+        @intCast(@min(
+            quotas.workload_ram_pool_mb / n_st,
+            std.math.maxInt(u32),
+        ))
+    else
+        0;
     for (sw_cfg.stewards[0..sw_cfg.steward_count], 0..) |*st, idx| {
         if (isVmRunningInRegistry(client, st.id())) continue;
+        var sq = quotas.stewards[idx];
+        if (parsed.unit_count == 0) {
+            sq.pcpu_pct = @min(
+                @as(u32, 70),
+                @max(sq.pcpu_pct, quotas.avail_pcpu_pct / n_st_u32),
+            );
+        }
         try spawnApplianceSteward(
             allocator,
             st,
-            quotas.stewards[idx],
+            sq,
+            sq.ram_mb +| extra_ram,
             sw_cfg.llm.default_thinking,
         );
         spawned += 1;

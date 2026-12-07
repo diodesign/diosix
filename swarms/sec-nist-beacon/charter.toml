@@ -1,0 +1,24 @@
+[charter]
+id = "sec-nist-beacon-01"
+version = 1
+quorum = { required = 1, total = 1 }
+stake_quorum_pct = 67
+standby_replicas = 0
+
+[spec]
+goal = "Block all external child egress except SSH management and audit leaks."
+mode = "swarm"
+
+[invariants]
+min_stewards = 0
+max_simultaneous_unit_termination_pct = 100
+forbid_zero_replicas = false
+forbid_unratified_encryption = true
+
+[contract.principal_provides]
+llm_provider_configured = true
+min_daily_tokens = 5000
+
+[contract.agent_delivers]
+summary = "Keep egress locked down and log any NIST beacon disclosures."
+health_topic = "ops"

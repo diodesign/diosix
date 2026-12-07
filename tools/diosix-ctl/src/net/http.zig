@@ -217,12 +217,12 @@ pub fn readHttpRequest(
 }
 
 pub fn writeAllFd(fd: i32, data: []const u8) !void {
-    const deadline_ms = common.nowMonotonicMs() +| WRITE_TIMEOUT_MS;
+    var deadline_ms = common.nowMonotonicMs() +| WRITE_TIMEOUT_MS;
     var sent: usize = 0;
     var is_socket = true;
     while (sent < data.len) {
         const ptr = data.ptr + sent;
-        const rem = data.len - sent;
+        const rem = @min(data.len - sent, 256 * 1024);
         const rc = if (is_socket)
             linux.sendto(fd, ptr, rem, linux.MSG.NOSIGNAL, null, 0)
         else
@@ -240,6 +240,7 @@ pub fn writeAllFd(fd: i32, data: []const u8) !void {
         }
         if (s_rc <= 0) return error.WriteFailed;
         sent += @intCast(s_rc);
+        deadline_ms = common.nowMonotonicMs() +| WRITE_TIMEOUT_MS;
     }
 }
 

@@ -389,6 +389,16 @@ test "host/pqc: OpenSSL, Dropbear, and Action 6 key posture parsers" {
         "Groups = SecP384r1MLKEM1024:X25519MLKEM768:MLKEM1024\n" ++
         "SignatureAlgorithms = mldsa87:ecdsa_secp384r1_sha384\n";
     try t.expect(checkOpenSslConfPqc(good_cnf));
+    const webpki_cnf =
+        "[system_default_sect]\n" ++
+        "MinProtocol = TLSv1.3\n" ++
+        "Ciphersuites = TLS_AES_256_GCM_SHA384:" ++
+        "TLS_CHACHA20_POLY1305_SHA256\n" ++
+        "Groups = SecP384r1MLKEM1024:X25519MLKEM768:MLKEM1024\n" ++
+        "SignatureAlgorithms = mldsa87:mldsa65:ecdsa_secp384r1_sha384:\\\n" ++
+        "ecdsa_secp256r1_sha256:ed25519:rsa_pss_rsae_sha384:" ++
+        "rsa_pss_rsae_sha256\n";
+    try t.expect(checkOpenSslConfPqc(webpki_cnf));
     try t.expect(!checkOpenSslConfPqc("MinProtocol = TLSv1.2\n"));
     try t.expect(!checkOpenSslConfPqc(
         "[other_sect]\nMinProtocol = TLSv1.3\n" ++

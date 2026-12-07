@@ -243,15 +243,29 @@ swarms/<name>/
   RULES.md                   # Global behavioral baseline
   prompts/root.md            # Root agent adaptation prompt
   prompts/stewards/<id>.md   # Base Steward prompt templates
+  prompts/units/<id>.md      # Base workload unit prompt templates
   skills/<skill>/SKILL.md    # Bundled agentskills.io skills
   startup/{root,stewards/,units/}*.sh  # SHA-384-verified bootstrap scripts
   keys/root_authorized_keys  # Optional operator SSH public keys
 ```
 
-Compile either built-in example (`swarms/ha-service-mesh` or
-`swarms/secops-sentinel`) and boot in Quick Emulator (QEMU) or write the hybrid
-GUID Partition Table (GPT) image to removable media (Universal Serial Bus
-(USB), Secure Digital (SD), or Non-Volatile Memory Express (NVMe)):
+Six built-in bundles ship under `swarms/`:
+
+* `swarms/ha-service-mesh`: three-Steward high-availability web service mesh.
+* `swarms/secops-sentinel`: continuous security operations monitoring triad.
+* `swarms/hello-web`: delegated Hello World web server (`hello-leaf:8088`).
+* `swarms/personal-todo`: `ext4`-persisted Todo web app (`todo-leaf:8088`).
+* `swarms/sec-sibling-ctf`: lateral isolation benchmark between siblings.
+* `swarms/sec-nist-beacon`: external egress lockdown test targeting NIST Beacon.
+
+Optional `[swarm].expose_ports` lists non-reserved Transmission Control Protocol
+(TCP) ports (`1024`-`65535`, excluding `8080`, `8081`, and `8484`-`8486`) that
+`run-<name>.sh` forwards onto localhost (`PORT_<P>:-<P>`).
+
+Compile any built-in example (`swarms/ha-service-mesh`, `swarms/hello-web`, or
+security bundles) and boot in Quick Emulator (QEMU) or write the hybrid GUID
+Partition Table (GPT) image to removable media (Universal Serial Bus (USB),
+Secure Digital (SD), or Non-Volatile Memory Express (NVMe)):
 
 ```bash
 python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \

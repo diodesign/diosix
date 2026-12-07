@@ -293,7 +293,10 @@ REMOTE_CMD=""
 EXTRA=()
 
 require_arg() {
-    [ "$2" -lt 2 ] && { echo "Error: $1 requires a value" >&2; exit 1; }
+    if [ "$2" -lt 2 ]; then
+        echo "Error: $1 requires a value" >&2
+        exit 1
+    fi
 }
 
 while [ $# -gt 0 ]; do
@@ -354,7 +357,9 @@ chmod 600 "$SSH_KEY"
 PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
 
 APPEND="diosix.mode=${MODE} diosix.swarm=1 diosix.agent=1"
-[ "$BAKED_KEYS" -eq 0 ] && APPEND="${APPEND} diosix.ssh_ecdsa384=${PUB_B64}"
+if [ "$BAKED_KEYS" -eq 0 ]; then
+    APPEND="${APPEND} diosix.ssh_ecdsa384=${PUB_B64}"
+fi
 : > "$SERIAL_LOG"
 QEMU_PID=""
 cleanup() {
@@ -372,13 +377,15 @@ ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \\
 
 echo "Serial log : ${SERIAL_LOG}"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
+NET_OPTS="user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
+__EXPOSE_SETUP__
 qemu-system-riscv64 \\
     -M virt -cpu rv64,h=true,smstateen=true,sstc=true,v=true \\
     -smp "$SMP" -m "$MEM" -nographic -serial "file:${SERIAL_LOG}" \\
     -bios none -kernel "$KERNEL" -append "$APPEND" \\
     -drive "file=${IMG},format=raw,id=hd0,if=none" \\
     -device virtio-blk-device,drive=hd0 \\
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \\
+    -netdev "$NET_OPTS" \\
     -device virtio-net-device,netdev=net0 "${EXTRA[@]}" \\
     </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
@@ -401,7 +408,8 @@ done
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
     ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \\
-        "dsx agent set-key --stdin >/dev/null" < "$RC_FILE" || true
+        "dsx agent set-key --stdin >/dev/null && \\
+         dsx agent models --refresh >/dev/null 2>&1" < "$RC_FILE" || true
 fi
 
 if [ "$SHOW_STATUS" -eq 1 ]; then
@@ -428,13 +436,26 @@ def write_run_script(
     hv_bin,
     default_key_path,
     has_baked_keys,
+    expose_ports=None,
 ):
+    fwd_lines = []
+    for port in expose_ports or []:
+        fwd_lines.append(
+            f'NET_OPTS="${{NET_OPTS}},hostfwd=tcp:127.0.0.1:'
+            f'${{PORT_{port}:-{port}}}-:{port}"'
+        )
+        fwd_lines.append(
+            f'echo "-> HTTP/TCP port : 127.0.0.1:'
+            f'${{PORT_{port}:-{port}}} -> guest :{port}"'
+        )
+    expose_blk = "\n".join(fwd_lines)
     text = (
         RUNNER_TEMPLATE.replace("__KERNEL__", str(hv_bin.resolve()))
         .replace("__IMG__", str(img_path.resolve()))
         .replace("__SWARM__", swarm_name)
         .replace("__DEFAULT_KEY__", str(default_key_path))
         .replace("__BAKED_KEYS__", "1" if has_baked_keys else "0")
+        .replace("__EXPOSE_SETUP__", expose_blk)
     )
     run_sh.write_text(text, encoding="utf-8")
     os.chmod(run_sh, 0o755)

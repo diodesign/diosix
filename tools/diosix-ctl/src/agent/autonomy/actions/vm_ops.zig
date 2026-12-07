@@ -61,7 +61,7 @@ fn ensureLocalDefaultImage(
         sysconfig.WGET_BIN,
     );
     const wget_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr, "-q", "-T", "15", "-O", part_z.ptr, url_z.ptr, null,
+        wget_bin.ptr, "-q", "-T", "60", "-O", part_z.ptr, url_z.ptr, null,
     };
     var wres = capture.spawnCapturedSubprocess(allocator, wget_argv, true);
     defer wres.deinit(allocator);
@@ -146,8 +146,24 @@ pub fn runSpawnVm(
     else
         null;
     defer if (tier_z) |v| allocator.free(v);
+    const mode_z: ?[:0]u8 = if (a.mode.len > 0) blk: {
+        const am = std.meta.stringToEnum(cfg_mod.AgentUserMode, a.mode) orelse
+            return failRes(allocator, "invalid agent mode");
+        if (am == .off) return failRes(allocator, "invalid agent mode");
+        break :blk allocator.printSentinel("{s}", .{@tagName(am)}, 0) catch
+            return failRes(allocator, "oom");
+    } else null;
+    defer if (mode_z) |v| allocator.free(v);
+    const SpawnNetMode = enum { local, wan, none };
+    const net_z: ?[:0]u8 = if (a.net.len > 0) blk: {
+        const nm = std.meta.stringToEnum(SpawnNetMode, a.net) orelse
+            return failRes(allocator, "invalid net mode");
+        break :blk allocator.printSentinel("{s}", .{@tagName(nm)}, 0) catch
+            return failRes(allocator, "oom");
+    } else null;
+    defer if (net_z) |v| allocator.free(v);
 
-    var argv: [32:null]?[*:0]const u8 = @splat(null);
+    var argv: [36:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
     if (resolveDoasPrefix()) |dp| {
         argv[argc] = dp;
@@ -197,6 +213,16 @@ pub fn runSpawnVm(
     }
     if (tier_z) |v| {
         argv[argc] = "--max-thinking";
+        argv[argc + 1] = v.ptr;
+        argc += 2;
+    }
+    if (mode_z) |v| {
+        argv[argc] = "--agent-mode";
+        argv[argc + 1] = v.ptr;
+        argc += 2;
+    }
+    if (net_z) |v| {
+        argv[argc] = "--net";
         argv[argc + 1] = v.ptr;
         argc += 2;
     }

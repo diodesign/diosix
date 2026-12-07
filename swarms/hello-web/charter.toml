@@ -1,0 +1,26 @@
+[charter]
+id = "hello-web-01"
+version = 1
+quorum = { required = 1, total = 1 }
+stake_quorum_pct = 67
+standby_replicas = 0
+
+[spec]
+goal = "Serve hello world from a delegated leaf VM tree without local hosting."
+mode = "swarm"
+
+[invariants]
+min_stewards = 1
+max_simultaneous_unit_termination_pct = 100
+forbid_zero_replicas = false
+forbid_unratified_encryption = true
+
+[contract.principal_provides]
+llm_provider_configured = true
+min_daily_tokens = 5000
+
+[contract.agent_delivers]
+summary = "Delegate Hello World HTTP serving to web-steward -> hello-leaf:8088."
+health_topic = "ops"
+health_port = 8088
+health_expect = "hello world"

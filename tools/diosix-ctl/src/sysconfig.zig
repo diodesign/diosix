@@ -30,7 +30,8 @@ pub const BOARD_LOG_PATH = "/var/log/diosix-board.log";
 pub const CHARTER_PENDING_PATH = "/run/diosix/charter/pending.toml";
 pub const CHARTER_BUNDLE_LOCK_PATH = "/run/diosix/charter/bundle.lock";
 pub const SWARM_BOOTSTRAP_STAMP_PATH = "/run/diosix/swarm-bootstrapped";
-pub const SWARM_TASK_SEEDED_STAMP_PATH = "/run/diosix/swarm-task-seeded";
+pub const SWARM_TASK_SEEDED_STAMP_PATH =
+    "/run/diosix/agent/state/swarm-task-seeded";
 pub const CHILD_STARTUP_STAMP_PATH = "/run/diosix/startup-ran";
 pub const CHILD_VERIFIED_STARTUP_PATH = "/run/diosix/verified-startup.sh";
 pub const STARTUP_LOG_PATH = "/var/log/diosix-startup.log";
