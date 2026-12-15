@@ -7,13 +7,22 @@
 set -eo pipefail
 
 CLI_MODE=0
-NO_RC=0
-LOAD_RC="${DIOSIX_LOAD_RC:-0}"
-DEFER_RC="${DIOSIX_DEFER_RC:-0}"
+RC_MODE="${DIOSIX_RC_MODE:-}"
+if [ -z "$RC_MODE" ]; then
+    if [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+        RC_MODE="off"
+    elif [ "${DIOSIX_DEFER_RC:-0}" = "1" ]; then
+        RC_MODE="defer"
+    elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
+        RC_MODE="search"
+    else
+        RC_MODE="local"
+    fi
+fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 SERIAL_LOG="${DIOSIX_SERIAL_LOG:-zig-out/serial.log}"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
-SSH_KEY="${DIOSIX_SSH_KEY:-.zig-cache/ssh/id_ecdsa384}"
+SSH_KEY="${DIOSIX_SSH_KEY:-.zig-cache/ssh/id_launcher}"
 BOOT_TIMEOUT="${DIOSIX_BOOT_TIMEOUT:-120}"
 
 require_arg() {
@@ -23,12 +32,48 @@ require_arg() {
     fi
 }
 
+check_port_free() {
+    local port="$1" purpose="$2" hint="${3:-}"
+    if ! python3 -B -c '
+import socket, sys
+p = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", p))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$port" 2>/dev/null; then
+        local msg="Error: Host TCP port 127.0.0.1:${port} (${purpose})"
+        echo "${msg} is already in use." >&2
+        if [ -n "$hint" ]; then
+            echo "       Another VM or service holds it; try: ${hint}" >&2
+        fi
+        exit 1
+    fi
+}
+
+report_qemu_failure() {
+    local label="$1"
+    echo "Error: ${label}" >&2
+    if [ -s "$QEMU_ERR" ]; then
+        echo "--- QEMU stderr (${QEMU_ERR}) ---" >&2
+        cat "$QEMU_ERR" >&2 || true
+    fi
+    if [ -s "$SERIAL_LOG" ]; then
+        echo "--- Serial tail (${SERIAL_LOG}) ---" >&2
+        tail -n 20 "$SERIAL_LOG" >&2 || true
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) CLI_MODE=1; shift ;;
-        --no-rc) NO_RC=1; shift ;;
-        --load-rc) LOAD_RC=1; shift ;;
-        --defer-rc) DEFER_RC=1; shift ;;
+        --rc-mode) require_arg "$1" $#; RC_MODE="$2"; shift 2 ;;
+        --no-rc) RC_MODE="off"; shift ;;
+        --load-rc) RC_MODE="search"; shift ;;
+        --defer-rc) RC_MODE="defer"; shift ;;
         --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
@@ -39,8 +84,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$RC_MODE" in
+    local|search|defer|off) ;;
+    *)
+        echo "Error: Invalid --rc-mode '${RC_MODE}'." >&2
+        echo "       Expected: local | search | defer | off" >&2
+        exit 1
+        ;;
+esac
+
 find_diosixrc() {
-    if [ "$NO_RC" -eq 1 ] || [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+    if [ "$RC_MODE" = "off" ]; then
         return 1
     fi
     if [ -n "$RC_FILE_ARG" ]; then
@@ -55,7 +109,7 @@ find_diosixrc() {
         printf '%s\n' "${PWD}/.diosixrc"
         return 0
     fi
-    if [ "$LOAD_RC" != "1" ]; then
+    if [ "$RC_MODE" != "search" ]; then
         return 1
     fi
     local dir="$PWD"
@@ -98,9 +152,9 @@ if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
     ssh-keygen -q -t ecdsa -b 384 -N "" -f "$SSH_KEY"
 fi
 chmod 600 "$SSH_KEY"
-PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
-if [ -z "$PUB_B64" ]; then
-    echo "Error: Failed to read ECDSA-384 pubkey from ${SSH_KEY}.pub" >&2
+PUB_SPEC=$(awk '{print $1 ":" $2}' "${SSH_KEY}.pub")
+if [ -z "$PUB_SPEC" ] || [ "$PUB_SPEC" = ":" ]; then
+    echo "Error: Failed to read SSH public key from ${SSH_KEY}.pub" >&2
     exit 1
 fi
 
@@ -119,7 +173,7 @@ while [ "$i" -lt "${#RAW_ARGS[@]}" ]; do
             ;;
         -append)
             next_val="${RAW_ARGS[$((i + 1))]:-}"
-            FINAL_ARGS+=("-append" "${next_val} diosix.ssh_ecdsa384=${PUB_B64}")
+            FINAL_ARGS+=("-append" "${next_val} diosix.ssh_pubkey=${PUB_SPEC}")
             SAW_APPEND=1
             i=$((i + 2))
             ;;
@@ -143,13 +197,53 @@ if [ "$SAW_SERIAL" -eq 0 ]; then
     FINAL_ARGS+=("-serial" "file:${SERIAL_LOG}")
 fi
 if [ "$SAW_APPEND" -eq 0 ]; then
-    FINAL_ARGS+=("-append" "diosix.mode=dev diosix.ssh_ecdsa384=${PUB_B64}")
+    FINAL_ARGS+=("-append" "diosix.mode=dev diosix.ssh_pubkey=${PUB_SPEC}")
 fi
 
 : > "$SERIAL_LOG"
 QEMU_ERR="${SERIAL_LOG}.stderr"
 : > "$QEMU_ERR"
 QEMU_PID=""
+
+check_qemu_ports() {
+    check_port_free "$SSH_PORT" "SSH forwarding" \
+        "--ssh-port <free_port> or -Dqemu-ssh-port=<free_port>"
+    local idx=0 n="${#FINAL_ARGS[@]}" arg nxt gp hps hp
+    while [ "$idx" -lt "$n" ]; do
+        arg="${FINAL_ARGS[$idx]}"
+        case "$arg" in
+            -s)
+                check_port_free 1234 "QEMU GDB stub (-s)" \
+                    "-Dqemu-gdb-port=<free_port> or -Dqemu-gdb-port=0"
+                ;;
+            -gdb)
+                nxt="${FINAL_ARGS[$((idx + 1))]:-}"
+                gp=$(printf '%s' "$nxt" | \
+                    sed -nE 's/^tcp:[^:]*:([0-9]+).*/\1/p')
+                if [ -n "$gp" ]; then
+                    check_port_free "$gp" "QEMU GDB stub" \
+                        "-Dqemu-gdb-port=<free_port> or -Dqemu-gdb-port=0"
+                fi
+                idx=$((idx + 1))
+                ;;
+            -netdev)
+                nxt="${FINAL_ARGS[$((idx + 1))]:-}"
+                hps=$(printf '%s' "$nxt" | \
+                    grep -oE 'hostfwd=tcp:[0-9.]*:[0-9]+-' | \
+                    sed -E 's/.*:([0-9]+)-/\1/' || true)
+                for hp in $hps; do
+                    [ "$hp" = "$SSH_PORT" ] && continue
+                    check_port_free "$hp" "hostfwd TCP port" \
+                        "use an unused host forwarding port"
+                done
+                idx=$((idx + 1))
+                ;;
+        esac
+        idx=$((idx + 1))
+    done
+}
+
+check_qemu_ports
 
 qemu_has_exited() {
     [ -z "$QEMU_PID" ] && return 0
@@ -208,8 +302,13 @@ DEADLINE=$(($(date +%s) + BOOT_TIMEOUT))
 READY=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     if qemu_has_exited; then
-        echo "Error: QEMU exited prematurely before SSH became ready." >&2
-        cat "$QEMU_ERR" >&2 || true
+        set +e
+        wait "$QEMU_PID" 2>/dev/null
+        QEMU_RC=$?
+        set -e
+        QEMU_PID=""
+        report_qemu_failure \
+            "QEMU exited prematurely (rc=${QEMU_RC}) before SSH became ready."
         exit 1
     fi
     if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
@@ -221,8 +320,8 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
 done
 
 if [ "$READY" -ne 1 ]; then
-    echo "Error: Timed out waiting for SSH after ${BOOT_TIMEOUT}s." >&2
-    echo "Check hypervisor serial output in ${SERIAL_LOG}" >&2
+    report_qemu_failure \
+        "Timed out waiting for SSH (:127.0.0.1:${SSH_PORT}, ${BOOT_TIMEOUT}s)."
     exit 1
 fi
 
@@ -231,7 +330,7 @@ if RC_FILE=$(find_diosixrc); then
         "umask 077 && mkdir -p /run/diosix && cat > /run/diosix/host.diosixrc" \
         < "$RC_FILE" || \
         echo "Warning: Failed to stage credentials from ${RC_FILE}" >&2
-    if [ "$DEFER_RC" -eq 1 ]; then
+    if [ "$RC_MODE" = "defer" ]; then
         echo "Credentials staged: ${RC_FILE} -> /run/diosix/host.diosixrc"
         echo "Run 'dsx agent set-key' inside the guest when ready."
     else
@@ -275,9 +374,13 @@ if [ "$SSH_RC" -eq 255 ] && [ -n "$QEMU_PID" ]; then
             if [ "$QEMU_RC" -eq 0 ]; then
                 exit 0
             fi
+            report_qemu_failure "QEMU exited unexpectedly (rc=${QEMU_RC})."
             break
         fi
         sleep 0.1
     done
+fi
+if [ "$SSH_RC" -ne 0 ] && [ -s "$QEMU_ERR" ]; then
+    report_qemu_failure "SSH session failed (rc=${SSH_RC})."
 fi
 exit "$SSH_RC"

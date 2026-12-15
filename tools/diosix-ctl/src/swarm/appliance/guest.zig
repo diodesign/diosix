@@ -262,7 +262,15 @@ pub fn executeVerifiedScript(
     if (res.stderr.len > 0) {
         appendStartupLog(sysconfig.STARTUP_LOG_PATH, "[stderr]\n", res.stderr);
     }
-    if (!res.ok) return error.GuestStartupFailed;
+    if (!res.ok) {
+        if (!@import("builtin").is_test) {
+            common.printFmt(
+                "Error: Startup '{s}' exited {d}; see {s}\n",
+                .{ label, res.exit_code, sysconfig.STARTUP_LOG_PATH },
+            );
+        }
+        return error.GuestStartupFailed;
+    }
 }
 
 pub fn runGuestInit(

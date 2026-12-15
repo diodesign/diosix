@@ -50,6 +50,7 @@ fn appendBootArgs(
 const QemuRunner = struct {
     b: *std.Build,
     kernel: *std.Build.Step.Compile,
+    ssh_port: u16,
 
     fn add(
         self: QemuRunner,
@@ -69,10 +70,13 @@ const QemuRunner = struct {
         if (cli_mode) {
             wrapped.append(self.b.allocator, "--cli") catch @panic("OOM");
         }
-        wrapped.appendSlice(
-            self.b.allocator,
-            &.{ "--serial-log", "zig-out/serial.log", "--" },
-        ) catch @panic("OOM");
+        wrapped.appendSlice(self.b.allocator, &.{
+            "--ssh-port",
+            self.b.fmt("{d}", .{self.ssh_port}),
+            "--serial-log",
+            "zig-out/serial.log",
+            "--",
+        }) catch @panic("OOM");
         wrapped.appendSlice(self.b.allocator, argv) catch @panic("OOM");
 
         const cmd = self.b.addSystemCommand(wrapped.items);
@@ -101,6 +105,8 @@ pub const QemuConfig = struct {
     qemu_extra_opt: ?[]const u8,
     qemu_tpm_opt: bool,
     qemu_usb_key_opt: ?[]const u8,
+    qemu_ssh_port: u16 = 2222,
+    qemu_gdb_port: u16 = 1234,
 };
 
 pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
@@ -131,10 +137,13 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     if (cfg.guest_images_step) |gs| create_storage_cmd.step.dependOn(gs);
     b.getInstallStep().dependOn(&create_storage_cmd.step);
 
+    const net_arg = b.fmt(
+        "user,id=net0,hostfwd=tcp::{d}-:22",
+        .{cfg.qemu_ssh_port},
+    );
     try qemu_args.appendSlice(b.allocator, &.{
         layout.qemu.system_bin,
         "-nographic",
-        "-s",
         "-machine",
         "virt",
         "-cpu",
@@ -148,10 +157,18 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         "-device",
         "virtio-blk-device,drive=hd0",
         "-netdev",
-        "user,id=net0,hostfwd=tcp::2222-:22",
+        net_arg,
         "-device",
         "virtio-net-device,netdev=net0",
     });
+    if (cfg.qemu_gdb_port == 1234) {
+        try qemu_args.append(b.allocator, "-s");
+    } else if (cfg.qemu_gdb_port > 0) {
+        try qemu_args.appendSlice(
+            b.allocator,
+            &.{ "-gdb", b.fmt("tcp::{d}", .{cfg.qemu_gdb_port}) },
+        );
+    }
 
     const setup_tpm_cmd = b.addSystemCommand(
         &.{ "bash", layout.qemu.swtpm_script, "start" },
@@ -159,7 +176,11 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     const opt_tpm_step: ?*std.Build.Step =
         if (cfg.qemu_tpm_opt) &setup_tpm_cmd.step else null;
 
-    const qemu = QemuRunner{ .b = b, .kernel = cfg.vmdiosix };
+    const qemu = QemuRunner{
+        .b = b,
+        .kernel = cfg.vmdiosix,
+        .ssh_port = cfg.qemu_ssh_port,
+    };
     var run_step_args = ArrayList([]const u8).empty;
     defer run_step_args.deinit(b.allocator);
     try run_step_args.appendSlice(b.allocator, qemu_args.items);

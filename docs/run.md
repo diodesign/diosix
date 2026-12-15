@@ -73,7 +73,7 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_ecdsa384=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
+| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_pubkey=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
 | **Live** | `diosix.mode=live` | Mounts a 256 MiB writable `tmpfs` at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` (copying into 768 MiB `tmpfs` and unmounting media during install or `ephemeral` staging) so you can run `dsx host install`. |
 | **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
 | **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a Trivial File Transfer Protocol (TFTP) or HTTP boot server without touching local storage. |
@@ -125,20 +125,20 @@ tail -f zig-out/serial.log
 ```
 
 The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`)
-check the current working directory (`./.diosixrc`) by default, or search upward
-from `$PWD` to `/` (then `~/.diosixrc` and `~/.config/diosix/diosixrc`) when
-given `--load-rc` (`DIOSIX_LOAD_RC=1`) or an explicit `--rc-file` path. When
-found, `run_qemu_ssh.sh` stages the file at `/run/diosix/host.diosixrc` (`0600`)
-over SSH (pinning the session host key in `known_hosts`) and runs
-`dsx agent set-key --key-file /run/diosix/host.diosixrc`, while standalone
-`run-qemu.sh` and `run-diosix.sh` pipe it directly to `dsx agent set-key
---stdin` (`/var/lib/diosix/keys/llm.secret`, mode `0600`). Pass `--defer-rc`
-(`DIOSIX_DEFER_RC=1`) with `run_qemu_ssh.sh` to stage
-`/run/diosix/host.diosixrc` without activating it yet (allowing bare
-`dsx agent set-key` inside one SSH terminal), or pass `--no-rc`
-(`DIOSIX_NO_RC=1`) to skip loading credentials altogether. This works
-identically for cloud OpenRouter keys and keyless local LLM servers (Ollama,
-`llama.cpp`, vLLM, or LM Studio over `10.0.2.2`); see
+control credential loading via `DIOSIX_RC_MODE` (`local`, `search`, `defer`, or
+`off`) and `--rc-mode <mode>` (default `local`, checking `./.diosixrc`). Pass
+`--load-rc` (`--rc-mode search`) to walk upward from `$PWD` to `/` (then
+`~/.diosixrc` and `~/.config/diosix/diosixrc`), `--rc-file <path>` to load a
+specific file, `--defer-rc` (`--rc-mode defer`, `run_qemu_ssh.sh` only) to stage
+`/run/diosix/host.diosixrc` without activating it yet, or `--no-rc` (`--rc-mode
+off`) to skip credentials altogether. When found, `run_qemu_ssh.sh` stages the
+file at `/run/diosix/host.diosixrc` (`0600`) over SSH (pinning the session host
+key in `known_hosts`) and runs `dsx agent set-key --key-file
+/run/diosix/host.diosixrc`, while standalone `run-qemu.sh` and `run-diosix.sh`
+pipe it directly to `dsx agent set-key --stdin`
+(`/var/lib/diosix/keys/llm.secret`, mode `0600`). This works identically for
+cloud OpenRouter keys and keyless local LLM servers (Ollama, `llama.cpp`, vLLM,
+or LM Studio over `10.0.2.2`); see
 [Using local LLMs](cli.md#using-local-llms-ollama-llamacpp-vllm-and-lm-studio).
 
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
@@ -260,7 +260,9 @@ Six built-in bundles ship under `swarms/`:
 
 Optional `[swarm].expose_ports` lists non-reserved Transmission Control Protocol
 (TCP) ports (`1024`-`65535`, excluding `8080`, `8081`, and `8484`-`8486`) that
-`run-<name>.sh` forwards onto localhost (`PORT_<P>:-<P>`).
+`run-<name>.sh` forwards onto localhost. Remap host ports with repeatable
+`--port <host>:<guest>` flags (`--port <host>` shorthand for single-port
+bundles) and `--ssh-port <port>`, or set `DIOSIX_PORTS` and `DIOSIX_SSH_PORT`.
 
 Compile any built-in example (`swarms/ha-service-mesh`, `swarms/hello-web`, or
 security bundles) and boot in Quick Emulator (QEMU) or write the hybrid GUID

@@ -29,7 +29,7 @@ done
 if [ "$clen" -gt 0 ] 2>/dev/null; then
     dd bs=1 count="$clen" 2>/dev/null >> "$TMP_REQ"
 fi
-busybox nc -w 1 10.0.4.2 8088 < "$TMP_REQ" > "$TMP_RES" 2>/dev/null || true
+busybox nc -w 2 10.0.4.2 8088 < "$TMP_REQ" > "$TMP_RES" 2>/dev/null || true
 if [ -s "$TMP_RES" ]; then
     cat "$TMP_RES"
 else

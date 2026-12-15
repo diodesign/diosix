@@ -53,8 +53,8 @@ class PqcTestVm:
     def __init__(self, tag="pqc-e2e"):
         self.tag = tag
         self.ssh_port = pick_free_port()
-        self.priv_key, pub_b64 = ensure_host_ssh_key(
-            str(REPO / ".zig-cache/ssh/id_ecdsa384")
+        self.priv_key, pub_spec = ensure_host_ssh_key(
+            str(REPO / ".zig-cache/ssh/id_launcher")
         )
         self.base_ssh = [
             "ssh",
@@ -82,7 +82,7 @@ class PqcTestVm:
         self.serial_log = LOG_DIR / f"{tag}-serial.log"
         self.qemu_err = LOG_DIR / f"{tag}-stderr.log"
         self.fmt, self.disk_path = prepare_host_disk(96, str(STORAGE))
-        append_s = f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64}"
+        append_s = f"diosix.mode=dev diosix.ssh_pubkey={pub_spec}"
         fwd = f"tcp:127.0.0.1:{self.ssh_port}-:22"
         cmd = [
             "qemu-system-riscv64",

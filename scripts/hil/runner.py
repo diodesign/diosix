@@ -175,7 +175,7 @@ def _test_dtb_patcher():
 def _test_diskless_qemu(kernel, node_elf):
     if not os.path.exists(node_elf):
         raise FileNotFoundError(f"missing node ELF: {node_elf}")
-    dev_pub = ".zig-cache/dev_id_ecdsa384.pub"
+    dev_pub = ".zig-cache/dev_id_launcher.pub"
     keys_p = dev_pub if os.path.exists(dev_pub) else None
     srv = DisklessHttpServer(node_elf, keys_path=keys_p, bind_host="127.0.0.1")
     h = None
@@ -185,8 +185,8 @@ def _test_diskless_qemu(kernel, node_elf):
             "diosix.mode=diskless diosix.dev_keys=1 "
             f"diosix.boot_server=http://10.0.2.2:{srv.port}"
         )
-        if srv.sums_sha256:
-            append_s += f" diosix.sums_sha256={srv.sums_sha256}"
+        if srv.sums_digest:
+            append_s += f" diosix.sums_digest={srv.sums_digest}"
         argv = [
             "qemu-system-riscv64",
             "-nographic",
@@ -261,22 +261,22 @@ def run_self_test(kernel, node_elf):
     return 0
 
 
-def _host_bootargs(lab_cfg, hosts, h, sums_sha256=""):
+def _host_bootargs(lab_cfg, hosts, h, sums_digest=""):
     gw = lab_cfg["gateway_ip"]
     port = int(lab_cfg.get("http_port", 8088))
     ip_cidr = h["ip"]
     peers = ",".join(
         p["ip"].split("/")[0] for p in hosts if p["name"] != h["name"]
     )
-    _, pub_b64 = ensure_host_ssh_key()
+    _, pub_spec = ensure_host_ssh_key()
     cons = h.get("console_args", "console=ttyS0,115200 earlycon")
     args = (
         f"{cons} diosix.mode=diskless diosix.dev_keys=1 "
         f"diosix.boot_server=http://{gw}:{port} diosix.swarm_ip={ip_cidr} "
-        f"diosix.ssh_ecdsa384={pub_b64}"
+        f"diosix.ssh_pubkey={pub_spec}"
     )
-    if sums_sha256:
-        args += f" diosix.sums_sha256={sums_sha256}"
+    if sums_digest:
+        args += f" diosix.sums_digest={sums_digest}"
     if peers:
         args += f" diosix.swarm_peers={peers}"
     return args
@@ -353,7 +353,7 @@ def cmd_run_lab(lab_path, suite, log_dir):
             h["mac"],
             h["vmdiosix_bin"],
             h.get("dtb"),
-            _host_bootargs(lab, hosts, h, sums_sha256=srv.sums_sha256),
+            _host_bootargs(lab, hosts, h, sums_digest=srv.sums_digest),
         )
     ser_conns = []
     ssh_conns = []

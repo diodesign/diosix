@@ -228,6 +228,7 @@
         .files = .{
             "scripts/compile_swarm.py",
             "scripts/lib/swarm_image.py",
+            "scripts/lib/swarm_runner.py",
             "swarms/ha-service-mesh/RULES.md",
             "swarms/ha-service-mesh/charter.toml",
             "swarms/ha-service-mesh/prompts/root.md",

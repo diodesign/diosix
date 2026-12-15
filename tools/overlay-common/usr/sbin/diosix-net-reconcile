@@ -366,13 +366,20 @@ diosix_build_auth_keys() {
             diskless) diosix_cmdline_has "diosix.dev_keys=1" && allow_cmd=1 ;;
         esac
         if [ "$allow_cmd" -eq 1 ]; then
-            cmd_key=$(diosix_cmdline_val "diosix.ssh_ecdsa384" 2>/dev/null) || \
-                cmd_key=""
+            cmd_spec=$(diosix_cmdline_val "diosix.ssh_pubkey" 2>/dev/null) || \
+                cmd_spec=""
+            cmd_type="${cmd_spec%%:*}"
+            cmd_key="${cmd_spec#*:}"
+            case "$cmd_type" in
+                ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|\
+                ssh-mldsa87@diosix.org) ;;
+                *) cmd_type=""; cmd_key="" ;;
+            esac
             case "$cmd_key" in
                 *[!A-Za-z0-9+/=]*) cmd_key="" ;;
             esac
-            if [ "${#cmd_key}" -ge 64 ]; then
-                printf 'ecdsa-sha2-nistp384 %s host-runner\n' "$cmd_key" \
+            if [ -n "$cmd_type" ] && [ "${#cmd_key}" -ge 32 ]; then
+                printf '%s %s host-runner\n' "$cmd_type" "$cmd_key" \
                     >> "$auth_keys" 2>/dev/null || true
             fi
         fi

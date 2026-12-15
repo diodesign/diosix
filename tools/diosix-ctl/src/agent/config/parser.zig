@@ -7,6 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
+const ledger_parse = @import("../ledger/parse.zig");
 const sysconfig = @import("../../sysconfig.zig");
 pub const creds = @import("creds.zig");
 
@@ -36,6 +37,7 @@ const AgentKey = enum {
     proxy_port,
     max_tokens,
     root_token_budget,
+    root_budget_usd,
     root_cost_budget_micros,
     tokens_per_min,
     requests_per_min,
@@ -45,15 +47,23 @@ const AgentKey = enum {
 
 const TierKey = enum {
     minimal_model,
+    minimal_in_usd_per_1m,
+    minimal_out_usd_per_1m,
     minimal_in_micros_1k,
     minimal_out_micros_1k,
     low_model,
+    low_in_usd_per_1m,
+    low_out_usd_per_1m,
     low_in_micros_1k,
     low_out_micros_1k,
     medium_model,
+    medium_in_usd_per_1m,
+    medium_out_usd_per_1m,
     medium_in_micros_1k,
     medium_out_micros_1k,
     high_model,
+    high_in_usd_per_1m,
+    high_out_usd_per_1m,
     high_in_micros_1k,
     high_out_micros_1k,
     steward_models,
@@ -61,6 +71,18 @@ const TierKey = enum {
 
 fn parseU64Or(val: []const u8, fallback: u64) u64 {
     return std.fmt.parseInt(u64, val, 10) catch fallback;
+}
+
+fn parseUsdMicrosOr(val: []const u8, fallback: u64) u64 {
+    const p = ledger_parse.parseUsdToMicros(val) catch return fallback;
+    return if (p.is_delta) fallback else p.value;
+}
+
+fn parseUsdPer1mOr(val: []const u8, fallback: u64) u64 {
+    const sentinel = std.math.maxInt(u64);
+    const micros = parseUsdMicrosOr(val, sentinel);
+    if (micros == sentinel) return fallback;
+    return micros / 1000;
 }
 
 const DEFAULT_TIER_MODELS = [4][]const u8{
@@ -86,21 +108,37 @@ fn applyTierKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
     const tk = std.meta.stringToEnum(TierKey, key) orelse return;
     switch (tk) {
         .minimal_model => setTierModelOverride(cfg, 0, val),
+        .minimal_in_usd_per_1m => cfg.tiers[0].in_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[0].in_micros_1k),
+        .minimal_out_usd_per_1m => cfg.tiers[0].out_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[0].out_micros_1k),
         .minimal_in_micros_1k => cfg.tiers[0].in_micros_1k =
             parseU64Or(val, cfg.tiers[0].in_micros_1k),
         .minimal_out_micros_1k => cfg.tiers[0].out_micros_1k =
             parseU64Or(val, cfg.tiers[0].out_micros_1k),
         .low_model => setTierModelOverride(cfg, 1, val),
+        .low_in_usd_per_1m => cfg.tiers[1].in_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[1].in_micros_1k),
+        .low_out_usd_per_1m => cfg.tiers[1].out_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[1].out_micros_1k),
         .low_in_micros_1k => cfg.tiers[1].in_micros_1k =
             parseU64Or(val, cfg.tiers[1].in_micros_1k),
         .low_out_micros_1k => cfg.tiers[1].out_micros_1k =
             parseU64Or(val, cfg.tiers[1].out_micros_1k),
         .medium_model => setTierModelOverride(cfg, 2, val),
+        .medium_in_usd_per_1m => cfg.tiers[2].in_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[2].in_micros_1k),
+        .medium_out_usd_per_1m => cfg.tiers[2].out_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[2].out_micros_1k),
         .medium_in_micros_1k => cfg.tiers[2].in_micros_1k =
             parseU64Or(val, cfg.tiers[2].in_micros_1k),
         .medium_out_micros_1k => cfg.tiers[2].out_micros_1k =
             parseU64Or(val, cfg.tiers[2].out_micros_1k),
         .high_model => setTierModelOverride(cfg, 3, val),
+        .high_in_usd_per_1m => cfg.tiers[3].in_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[3].in_micros_1k),
+        .high_out_usd_per_1m => cfg.tiers[3].out_micros_1k =
+            parseUsdPer1mOr(val, cfg.tiers[3].out_micros_1k),
         .high_in_micros_1k => cfg.tiers[3].in_micros_1k =
             parseU64Or(val, cfg.tiers[3].in_micros_1k),
         .high_out_micros_1k => cfg.tiers[3].out_micros_1k =
@@ -144,6 +182,8 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
         },
         .root_token_budget => cfg.root_token_budget =
             parseU64Or(val, cfg.root_token_budget),
+        .root_budget_usd => cfg.root_cost_budget_micros =
+            parseUsdMicrosOr(val, cfg.root_cost_budget_micros),
         .root_cost_budget_micros => cfg.root_cost_budget_micros =
             parseU64Or(val, cfg.root_cost_budget_micros),
         .tokens_per_min => cfg.tokens_per_min =
@@ -352,4 +392,13 @@ test "agent/config/parser: TOML sections and secret file fields" {
         cfg_mod.DEFAULT_ALLOWED_EXEC_BINS,
         cfg3.allowedExecBins(),
     );
+
+    const cfg4 = parseAgentToml(
+        "[agent]\nroot_budget_usd = \"12.50\"\n[tiers]\n" ++
+            "minimal_in_usd_per_1m = \"0.825\"\n" ++
+            "low_out_usd_per_1m = \"7.50\"\n",
+    );
+    try t.expectEqual(@as(u64, 12_500_000), cfg4.root_cost_budget_micros);
+    try t.expectEqual(@as(u64, 825), cfg4.tiers[0].in_micros_1k);
+    try t.expectEqual(@as(u64, 7500), cfg4.tiers[1].out_micros_1k);
 }

@@ -51,6 +51,8 @@ const BoardOption = enum {
     @"-d",
     @"--json",
     @"-j",
+    @"--timestamps",
+    @"-T",
     @"--allow-topics",
     @"--mute",
     @"--unmute",
@@ -82,7 +84,8 @@ fn printBoardUsage() void {
         \\Usage:
         \\  {s} board post <msg> [--topic T] [--to all|parent|vm|cid]
         \\      [--inputs h1,#seq,...] [--parent|--local]
-        \\  {s} board list [--topic T] [--since seq] [--parent|--local]
+        \\  {s} board list [--topic T] [--since seq] [--timestamps|-T]
+        \\      [--parent|--local] [--json]
         \\  {s} board trace <seq|hash> [--forward|--backward] [--json]
         \\  {s} board status [--parent|--local] [--json]
         \\  {s} board policy [--allow-topics *|csv] [--mute vm]
@@ -220,6 +223,24 @@ fn cmdPost(
     });
 }
 
+/// Formats Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn formatUtcIso8601(ts: i64, buf: *[20]u8) []const u8 {
+    const secs: u64 = if (ts > 0) @intCast(ts) else 0;
+    const es = std.time.epoch.EpochSeconds{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    const iso_fmt = "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z";
+    return std.fmt.bufPrint(buf, iso_fmt, .{
+        yd.year,
+        md.month.numeric(),
+        @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
 fn cmdList(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -230,6 +251,7 @@ fn cmdList(
     var parent_override: ?bool = null;
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
     var json_flag = false;
+    var show_ts = false;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -251,6 +273,7 @@ fn cmdList(
                     sysconfig.DEFAULT_BOARD_PORT;
             },
             .@"--json", .@"-j" => json_flag = true,
+            .@"--timestamps", .@"-T" => show_ts = true,
             else => {},
         }
     }
@@ -323,13 +346,16 @@ fn cmdList(
         const sb = common.sanitizeForTtyAlloc(allocator, m.body) catch
             continue;
         defer allocator.free(sb);
+        var ts_buf: [20]u8 = undefined;
+        const ts_s = if (show_ts) formatUtcIso8601(m.ts, &ts_buf) else "";
+        const ts_sep: []const u8 = if (show_ts) " " else "";
         if (m.target_cid == 0) {
-            common.printFmt("#{d} [{s}] cid {d} -> all: {s}\n", .{
-                m.seq, st, m.author_cid, sb,
+            common.printFmt("#{d}{s}{s} [{s}] cid {d} -> all: {s}\n", .{
+                m.seq, ts_sep, ts_s, st, m.author_cid, sb,
             });
         } else {
-            common.printFmt("#{d} [{s}] cid {d} -> cid {d}: {s}\n", .{
-                m.seq, st, m.author_cid, m.target_cid, sb,
+            common.printFmt("#{d}{s}{s} [{s}] cid {d} -> cid {d}: {s}\n", .{
+                m.seq, ts_sep, ts_s, st, m.author_cid, m.target_cid, sb,
             });
         }
     }
@@ -440,5 +466,22 @@ test "board: missing flag argument rejected and submodules compile" {
     try std.testing.expectEqualStrings(
         "hi",
         nextArgValue(&args, &idx, "post").?,
+    );
+    var tb: [20]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1970-01-01T00:00:00Z",
+        formatUtcIso8601(0, &tb),
+    );
+    try std.testing.expectEqualStrings(
+        "1970-01-01T00:00:00Z",
+        formatUtcIso8601(-42, &tb),
+    );
+    try std.testing.expectEqualStrings(
+        "2024-02-29T23:59:59Z",
+        formatUtcIso8601(1709251199, &tb),
+    );
+    try std.testing.expectEqualStrings(
+        "2026-12-14T22:47:10Z",
+        formatUtcIso8601(1797288430, &tb),
     );
 }

@@ -11,13 +11,23 @@ import pexpect
 
 DEFAULT_VDIOSIX = "zig-out/guest-riscv64/bin/vmdiosix"
 DEFAULT_STORAGE = "zig-out/storage.img"
-DEFAULT_SSH_KEY = ".zig-cache/ssh/id_ecdsa384"
+DEFAULT_SSH_KEY = ".zig-cache/ssh/id_launcher"
 
 
 def pick_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def assert_port_free(port, label):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", int(port)))
+        except OSError as exc:
+            raise RuntimeError(
+                f"TCP port 127.0.0.1:{port} ({label}) is in use: {exc}"
+            ) from exc
 
 
 def ensure_host_ssh_key(key_path=DEFAULT_SSH_KEY):
@@ -47,8 +57,8 @@ def ensure_host_ssh_key(key_path=DEFAULT_SSH_KEY):
         )
     os.chmod(key_path, 0o600)
     with open(pub_path, "r", encoding="utf-8") as f:
-        pub_b64 = f.read().strip().split()[1]
-    return key_path, pub_b64
+        parts = f.read().strip().split()
+    return key_path, f"{parts[0]}:{parts[1]}"
 
 
 class SshQemuSession(pexpect.spawn):
@@ -87,7 +97,7 @@ class SshQemuSession(pexpect.spawn):
                     pass
 
 
-def _inject_qemu_ssh_args(argv, serial_log, pub_b64):
+def _inject_qemu_ssh_args(argv, serial_log, pub_spec):
     final = []
     saw_serial = False
     saw_append = False
@@ -101,15 +111,15 @@ def _inject_qemu_ssh_args(argv, serial_log, pub_b64):
             continue
         if tok == "-append" and i + 1 < len(argv):
             val = argv[i + 1]
-            if "diosix.ssh_ecdsa384=" not in val:
-                val = f"{val} diosix.ssh_ecdsa384={pub_b64}"
+            if "diosix.ssh_pubkey=" not in val:
+                val = f"{val} diosix.ssh_pubkey={pub_spec}"
             final.extend(["-append", val])
             saw_append = True
             i += 2
             continue
         if not saw_append and tok == "-bios":
             final.extend(
-                ["-append", f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64}"]
+                ["-append", f"diosix.mode=dev diosix.ssh_pubkey={pub_spec}"]
             )
             saw_append = True
         final.append(tok)
@@ -119,14 +129,17 @@ def _inject_qemu_ssh_args(argv, serial_log, pub_b64):
     return final
 
 
-def spawn_qemu_ssh(argv, serial_log, ssh_port, timeout=120, key_path=DEFAULT_SSH_KEY):
+def spawn_qemu_ssh(
+    argv, serial_log, ssh_port, timeout=120, key_path=DEFAULT_SSH_KEY
+):
+    assert_port_free(ssh_port, "SSH hostfwd")
     os.makedirs(os.path.dirname(serial_log) or ".", exist_ok=True)
     with open(serial_log, "w", encoding="utf-8"):
         pass
     err_path = f"{serial_log}.stderr"
     priv_key, pub_b64 = ensure_host_ssh_key(key_path)
     final_argv = _inject_qemu_ssh_args(argv, serial_log, pub_b64)
-    print(f"[qemu] serial={serial_log} (tail -f {serial_log}) ssh=127.0.0.1:{ssh_port}")
+    print(f"[qemu] serial={serial_log} ssh=127.0.0.1:{ssh_port}")
 
     err_file = open(err_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -359,6 +372,8 @@ class FrameSwitch:
 
 
 def prepare_host_disk(idx, storage_img):
+    if not os.path.isfile(storage_img):
+        raise FileNotFoundError(f"Storage image not found: {storage_img}")
     os.makedirs(".zig-cache", exist_ok=True)
     disk_path = f".zig-cache/swarm-host-{idx}.img"
     if os.path.exists(disk_path):
@@ -386,6 +401,8 @@ def prepare_host_disk(idx, storage_img):
 
 
 def spawn_host(idx, num_hosts, switch_port, kernel, disk_fmt, disk_path):
+    if not os.path.isfile(kernel):
+        raise FileNotFoundError(f"Hypervisor kernel not found: {kernel}")
     mac = f"52:54:00:12:34:{idx + 1:02x}"
     mgmt_mac = f"52:54:00:12:99:{idx + 1:02x}"
     ssh_port = pick_free_port()

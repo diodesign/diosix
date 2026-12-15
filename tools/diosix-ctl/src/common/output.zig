@@ -62,6 +62,39 @@ pub fn printApiError(action: []const u8, err: anyerror) void {
                 "is recognized but not yet supported.\n",
             .{action},
         ),
+        error.AddressInUse => printFmt(
+            "Error: {s} failed: TCP address/port is already in use by " ++
+                "another process.\n",
+            .{action},
+        ),
+        error.BindDeviceFailed => printFmt(
+            "Error: {s} failed: could not bind socket to network " ++
+                "interface.\n",
+            .{action},
+        ),
+        error.BindFailed => printFmt(
+            "Error: {s} failed: could not bind local TCP listener port.\n",
+            .{action},
+        ),
+        error.InsufficientHostRam => printFmt(
+            "Error: {s} failed: insufficient host DRAM for appliance " ++
+                "quotas.\n",
+            .{action},
+        ),
+        error.QuotaExceeded => printFmt(
+            "Error: {s} failed: hypervisor VM, RAM, or CPU quota exceeded.\n",
+            .{action},
+        ),
+        error.StewardSpawnFailed => printFmt(
+            "Error: {s} failed: steward spawn failed (see " ++
+                "/var/log/diosix-startup.log).\n",
+            .{action},
+        ),
+        error.GuestStartupFailed => printFmt(
+            "Error: {s} failed: verified startup script exited non-zero " ++
+                "(see /var/log/diosix-startup.log).\n",
+            .{action},
+        ),
         else => printFmt(
             "Error: {s} failed ({s}).\n",
             .{ action, @errorName(err) },

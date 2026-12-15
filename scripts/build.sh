@@ -16,11 +16,13 @@ BUILD_USER=$(whoami 2>/dev/null || echo "unknown")
 BUILD_HOSTNAME=$(hostname 2>/dev/null || echo "unknown")
 BUILD_DATE=$(date 2>/dev/null || echo "unknown")
 
-# Load M-mode hypervisor build-time configuration defaults if present.
-if [ -f "boot/hypervisor.conf" ]; then
-    # shellcheck source=/dev/null
-    source "boot/hypervisor.conf"
-fi
+# Load M-mode hypervisor build-time configuration defaults if present,
+# allowing namespaced DIOSIX_* environment overrides.
+conf_val() {
+    [ -f "boot/hypervisor.conf" ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" \
+        boot/hypervisor.conf | head -n 1 | tr -d ' \t\r'
+}
 
 has_flag() {
     local prefix="$1"
@@ -34,23 +36,24 @@ has_flag() {
 }
 
 BUILD_ARGS=()
-if [ -n "${ROOT_RAM_MIN_MB:-}" ] && ! has_flag "-Droot-ram-min-mb" "$@"; then
-    BUILD_ARGS+=("-Droot-ram-min-mb=$ROOT_RAM_MIN_MB")
-fi
-if [ -n "${ROOT_RAM_MAX_MB:-}" ] && ! has_flag "-Droot-ram-max-mb" "$@"; then
-    BUILD_ARGS+=("-Droot-ram-max-mb=$ROOT_RAM_MAX_MB")
-fi
-if [ -n "${ROOT_RAM_HOST_DIVISOR:-}" ] && \
-   ! has_flag "-Droot-ram-divisor" "$@"; then
-    BUILD_ARGS+=("-Droot-ram-divisor=$ROOT_RAM_HOST_DIVISOR")
-fi
-if [ -n "${ROOT_VCPUS_MAX:-}" ] && ! has_flag "-Droot-vcpus-max" "$@"; then
-    BUILD_ARGS+=("-Droot-vcpus-max=$ROOT_VCPUS_MAX")
-fi
-if [ -n "${STATUS_INTERVAL_SEC:-}" ] && \
-   ! has_flag "-Dstatus-interval-sec" "$@"; then
-    BUILD_ARGS+=("-Dstatus-interval-sec=$STATUS_INTERVAL_SEC")
-fi
+add_conf_opt() {
+    local flag="$1" env_v="$2" conf_k="$3" val=""
+    val="${env_v:-$(conf_val "$conf_k")}"
+    if [ -n "$val" ] && ! has_flag "$flag" "${@:4}"; then
+        BUILD_ARGS+=("${flag}=${val}")
+    fi
+}
+
+add_conf_opt "-Droot-ram-min-mb" "${DIOSIX_ROOT_RAM_MIN_MB:-}" \
+    "ROOT_RAM_MIN_MB" "$@"
+add_conf_opt "-Droot-ram-max-mb" "${DIOSIX_ROOT_RAM_MAX_MB:-}" \
+    "ROOT_RAM_MAX_MB" "$@"
+add_conf_opt "-Droot-ram-divisor" "${DIOSIX_ROOT_RAM_DIVISOR:-}" \
+    "ROOT_RAM_HOST_DIVISOR" "$@"
+add_conf_opt "-Droot-vcpus-max" "${DIOSIX_ROOT_VCPUS_MAX:-}" \
+    "ROOT_VCPUS_MAX" "$@"
+add_conf_opt "-Dstatus-interval-sec" "${DIOSIX_STATUS_INTERVAL_SEC:-}" \
+    "STATUS_INTERVAL_SEC" "$@"
 
 # Parse command line arguments for --debug.
 for arg in "$@"; do

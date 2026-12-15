@@ -384,7 +384,11 @@ def main():
     args = parser.parse_args()
 
     if args.self_test:
-        sys.exit(run_self_test(args.kernel, args.storage))
+        try:
+            sys.exit(run_self_test(args.kernel, args.storage))
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            print(f"Error: Swarm self-test failed: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     sw = FrameSwitch()
     disks = []
@@ -403,6 +407,9 @@ def main():
         hosts[0].interact()
     except KeyboardInterrupt:
         pass
+    except (RuntimeError, TimeoutError, OSError) as exc:
+        print(f"Error: Swarm cluster failed: {exc}", file=sys.stderr)
+        sys.exit(1)
     finally:
         for h in hosts:
             try:

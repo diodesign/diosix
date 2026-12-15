@@ -38,7 +38,7 @@ from test_cto_demos import (  # noqa: E402
     load_rc,
 )
 
-SSH_KEY = REPO / ".zig-cache/ssh/id_ecdsa384"
+SSH_KEY = REPO / ".zig-cache/ssh/id_launcher"
 
 TOTAL_TOKENS = 0
 TOTAL_COST_USD = 0.0
@@ -281,16 +281,16 @@ def run_stress1(rc_text, secrets):
         pk_r = vm.run(
             "Extract Principal Public Key",
             "grep host-runner /root/.ssh/authorized_keys | "
-            "awk '{print $2}' | head -n 1",
+            "awk '{print $1 \":\" $2}' | head -n 1",
         )
-        pk_b64 = pk_r.stdout.strip()
-        assert pk_r.returncode == 0 and len(pk_b64) >= 32, combined_out(pk_r)
-        assert all(c.isalnum() or c in "+/=" for c in pk_b64), pk_b64
+        pk_spec = pk_r.stdout.strip()
+        assert pk_r.returncode == 0 and ":" in pk_spec, combined_out(pk_r)
+        assert len(pk_spec.split(":", 1)[1]) >= 32, pk_spec
 
         stby_cmd = (
             f"dsx run {NODE_ELF} --name standby-1 --ram 384M --vcpus 1 "
             f"--standby-root {PCIE_MMIO_FLAGS} "
-            f'--cmdline "pci=nomsi diosix.mode=dev diosix.ssh_ecdsa384={pk_b64}"'
+            f'--cmdline "pci=nomsi diosix.mode=dev diosix.ssh_pubkey={pk_spec}"'
         )
         assert vm.run("Spawn Warm Standby Root", stby_cmd).returncode == 0
 

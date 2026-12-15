@@ -223,8 +223,8 @@ class DisklessHttpServer:
         self.node_elf_path = os.path.abspath(node_elf_path)
         self.keys_path = os.path.abspath(keys_path) if keys_path else None
         self.apk_dir = os.path.abspath(apk_dir) if apk_dir else None
-        self.sums_sha256 = (
-            hashlib.sha256(self._build_sums()).hexdigest()
+        self.sums_digest = (
+            f"sha256:{hashlib.sha256(self._build_sums()).hexdigest()}"
             if os.path.isfile(self.node_elf_path)
             else ""
         )

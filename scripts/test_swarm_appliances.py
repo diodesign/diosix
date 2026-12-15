@@ -204,8 +204,10 @@ def http_call(port, path="/", data=None):
 def test_hello_web():
     print("\n=== [1/4] Test hello-web Appliance ===", flush=True)
     img, key, run_sh = compile_appliance("hello-web")
-    exp_fwd = "hostfwd=tcp:127.0.0.1:${PORT_8088:-8088}-:8088"
-    assert exp_fwd in run_sh.read_text(encoding="utf-8")
+    run_txt = run_sh.read_text(encoding="utf-8")
+    assert "EXPOSE_PORTS=(8088)" in run_txt
+    assert "hostfwd=tcp:127.0.0.1:${hp}-:${gp}" in run_txt
+    assert "PORT_8088" not in run_txt
     port = pick_free_port()
     llm = ScriptedLlm(hello_llm)
     vm = ApplianceVm("hello-web", img, key, http_port=port)

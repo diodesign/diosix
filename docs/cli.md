@@ -907,11 +907,13 @@ Subcommands:
 * `post <message> [--topic T] [--to all|parent|vm|cid] [--inputs <h1,h2>]`
   `[--parent|--local] [--port P] [--json]`: Appends a message to the board with
   optional causal provenance references.
-* `list [--topic T] [--since <seq>] [--parent|--local] [--port P] [--json]`:
+* `list [--topic T] [--since <seq>] [--timestamps|-T] [--parent|--local]`
+  `[--port P] [--json]`:
   Lists entries visible to the caller (own posts, direct messages to the caller,
   or genuine parent broadcasts; peer `charter_vote` entries remain hidden from
-  siblings). Parent-only topics `task`, `charter`, and `contract` require
-  `author_cid == 0`.
+  siblings). Pass `--timestamps` (`-T`) to prefix each line with the
+  server-recorded UTC ISO-8601 timestamp (omitted by default). Parent-only
+  topics `task`, `charter`, and `contract` require `author_cid == 0`.
 * `trace <seq|hash> [--forward|--backward] [--parent|--local] [--port P]`
   `[--json]`: Traces forward taint reachability or backward provenance across
   board DAG links.

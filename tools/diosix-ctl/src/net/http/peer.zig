@@ -14,6 +14,8 @@ const sysconfig = @import("../../sysconfig.zig");
 const LISTEN_BACKLOG: u32 = 32;
 const PROC_READ_MAX: usize = 64 * 1024;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+const E_ACCES: isize = -@as(isize, @backingInt(linux.E.ACCES));
+const E_ADDRINUSE: isize = -@as(isize, @backingInt(linux.E.ADDRINUSE));
 
 const KernelTimeval = extern struct {
     sec: isize,
@@ -326,7 +328,11 @@ pub fn bindTcpOnAddr(
     const b: isize = @bitCast(
         linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
     );
-    if (b < 0) return error.BindFailed;
+    if (b < 0) {
+        if (b == E_ADDRINUSE) return error.AddressInUse;
+        if (b == E_ACCES) return error.PermissionDenied;
+        return error.BindFailed;
+    }
     const l: isize = @bitCast(linux.listen(fd, LISTEN_BACKLOG));
     if (l < 0) return error.ListenFailed;
     return fd;
@@ -479,4 +485,14 @@ test "net/http/peer: ARP bridge check, CID lookup, and hosts parser" {
     const rt = "Iface\tDestination\tGateway\ndiosix0\t0303000A\t0203000A\n";
     try t.expect(hasGatewayRouteOnDev(rt, ip3, "diosix0"));
     try t.expect(!hasGatewayRouteOnDev(rt, ip2, "diosix0"));
+
+    const lo_ip = ssh.parseIpv4("127.0.0.1").?;
+    const fd1 = try bindTcpOnAddr(0, lo_ip, null);
+    defer _ = linux.close(fd1);
+    var sa: linux.sockaddr.in = undefined;
+    var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    const gs: isize = @bitCast(linux.getsockname(fd1, @ptrCast(&sa), &sl));
+    try t.expect(gs == 0);
+    const p1 = std.mem.bigToNative(u16, sa.port);
+    try t.expectError(error.AddressInUse, bindTcpOnAddr(p1, lo_ip, null));
 }

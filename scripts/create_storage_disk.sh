@@ -32,7 +32,7 @@ chmod 700 "$STAGING_DIR/keys"
 
 # Zero-toil developer passkey staging for diosix.mode=dev (never written into
 # production authorized_passkeys at build time).
-DEV_KEY=".zig-cache/dev_id_ecdsa384"
+DEV_KEY=".zig-cache/dev_id_launcher"
 if [ ! -f "$DEV_KEY" ] && command -v ssh-keygen >/dev/null 2>&1; then
     ssh-keygen -t ecdsa -b 384 -N "" -f "$DEV_KEY" \
         -C "dev@diosix-host" >/dev/null 2>&1 || true

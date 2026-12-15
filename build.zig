@@ -157,6 +157,16 @@ pub fn build(b: *std.Build) !void {
         .personal => "tools/overlay-personal",
     };
     const qemu_extra_opt = b.option([]const u8, "qemu-extra", "Extra args");
+    const qemu_ssh_port: u16 = @intCast(std.math.clamp(
+        optU32(b, "qemu-ssh-port", "QEMU host SSH forward TCP port", 2222),
+        1,
+        65535,
+    ));
+    const qemu_gdb_port: u16 = @intCast(std.math.clamp(
+        optU32(b, "qemu-gdb-port", "QEMU host GDB TCP port (0 off)", 1234),
+        0,
+        65535,
+    ));
     const qemu_tpm_opt = optBool(b, "tpm", "Enable virtual TPM 2.0", false);
     const qemu_usb_key_opt = b.option([]const u8, "usb-key", "USB key vid:pid");
     const extra_guests_opt = optBool(
@@ -417,6 +427,8 @@ pub fn build(b: *std.Build) !void {
         .qemu_extra_opt = qemu_extra_opt,
         .qemu_tpm_opt = qemu_tpm_opt,
         .qemu_usb_key_opt = qemu_usb_key_opt,
+        .qemu_ssh_port = qemu_ssh_port,
+        .qemu_gdb_port = qemu_gdb_port,
     });
 
     // Run all unit tests on the host system.

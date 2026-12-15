@@ -187,7 +187,7 @@ class VmRunner:
         self.serial_log = LOG_DIR / f"{tag}-serial.log"
         self.qemu_err = LOG_DIR / f"{tag}-stderr.log"
         self.fmt, self.disk_path = prepare_host_disk(99, str(STORAGE))
-        append_s = f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64}"
+        append_s = f"diosix.mode=dev diosix.ssh_pubkey={pub_b64}"
         fwd = f"tcp:127.0.0.1:{self.ssh_port}-:22"
         cmd = [
             "qemu-system-riscv64",

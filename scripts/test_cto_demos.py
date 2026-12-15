@@ -96,8 +96,8 @@ class HostVm:
         self.tag = tag
         self.secrets = secrets
         self.ssh_port = pick_free_port()
-        priv_key, pub_b64 = ensure_host_ssh_key(
-            str(REPO / ".zig-cache/ssh/id_ecdsa384")
+        priv_key, pub_spec = ensure_host_ssh_key(
+            str(REPO / ".zig-cache/ssh/id_launcher")
         )
         self.ssh_opts = [
             "-i",
@@ -126,7 +126,7 @@ class HostVm:
         else:
             self.fmt, self.disk_path = disk_tuple
         append_s = (
-            f"diosix.mode=dev diosix.ssh_ecdsa384={pub_b64} {append_extra}"
+            f"diosix.mode=dev diosix.ssh_pubkey={pub_spec} {append_extra}"
         ).strip()
         cmd = [
             "qemu-system-riscv64",

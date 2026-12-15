@@ -80,13 +80,24 @@ stage_diskless() {
         return 1
     fi
 
-    sums_sha=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
-        sed -n 's/^diosix\.sums_sha256=//p' | head -n 1)
-    if [ -n "$sums_sha" ]; then
-        if ! printf '%s  %s\n' "$sums_sha" "$sha_file" | \
-             sha256sum -c - >/dev/null 2>&1; then
+    sums_spec=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+        sed -n 's/^diosix\.sums_digest=//p' | head -n 1)
+    if [ -n "$sums_spec" ]; then
+        sums_alg="${sums_spec%%:*}"
+        sums_hex="${sums_spec#*:}"
+        case "$sums_alg" in
+            sha256) sum_bin="sha256sum" ;;
+            sha384) sum_bin="sha384sum" ;;
+            *)
+                rm -f "$sha_file"
+                echo "Error: Unsupported sums_digest alg: $sums_alg" >&2
+                return 1
+                ;;
+        esac
+        if ! printf '%s  %s\n' "$sums_hex" "$sha_file" | \
+             "$sum_bin" -c - >/dev/null 2>&1; then
             rm -f "$sha_file"
-            echo "Error: SHA-256 mismatch on ${boot_srv}/SHA256SUMS" >&2
+            echo "Error: Digest mismatch on ${boot_srv}/SHA256SUMS" >&2
             return 1
         fi
     fi

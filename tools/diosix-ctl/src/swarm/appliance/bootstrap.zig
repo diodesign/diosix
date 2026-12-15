@@ -28,7 +28,7 @@ const AgentKeyEnum = enum {
     endpoint,
     model,
     root_token_budget,
-    root_cost_budget_micros,
+    root_budget_usd,
 };
 
 fn writeAgentKeyVal(
@@ -76,12 +76,13 @@ fn writeAgentKeyVal(
                 .{llm.daily_tokens},
             );
         },
-        .root_cost_budget_micros => if (llm.daily_budget_micros > 0) {
-            try out.print(
-                allocator,
-                "root_cost_budget_micros = {d}\n",
-                .{llm.daily_budget_micros},
-            );
+        .root_budget_usd => if (llm.daily_budget_micros > 0) {
+            var b: [24]u8 = undefined;
+            const c = @max(@as(u64, 10_000), llm.daily_budget_micros);
+            const u = std.fmt.bufPrint(&b, "{d}.{d:0>2}", .{
+                c / 1_000_000, (c % 1_000_000) / 10_000,
+            }) catch return;
+            try out.print(allocator, "root_budget_usd = \"{s}\"\n", .{u});
         },
     }
 }
@@ -137,7 +138,7 @@ pub fn formatSyncedAgentTomlAlloc(
                     const skip = (ek == .endpoint and llm.endpoint_len == 0) or
                         (ek == .model and llm.model_len == 0) or
                         (ek == .root_token_budget and llm.daily_tokens == 0) or
-                        (ek == .root_cost_budget_micros and
+                        (ek == .root_budget_usd and
                             llm.daily_budget_micros == 0);
                     if (!skip) {
                         try writeAgentKeyVal(allocator, &out, llm, ek);
@@ -257,6 +258,12 @@ fn spawnApplianceSteward(
             "[bootstrap] steward spawn failed\n",
             res.stderr,
         );
+        if (!@import("builtin").is_test) {
+            common.printFmt(
+                "Error: Spawn steward '{s}' failed (rc={d}).\n",
+                .{ st.id(), res.exit_code },
+            );
+        }
         return error.StewardSpawnFailed;
     }
 }

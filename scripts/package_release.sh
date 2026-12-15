@@ -92,11 +92,19 @@ fi
 
 SMP=4
 MEM="2G"
-SSH_PORT="2222"
+SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 SERIAL_LOG="${DIR}/serial.log"
-SSH_KEY="${DIR}/.diosix-ssh-id_ecdsa384"
-NO_RC=0
-LOAD_RC="${DIOSIX_LOAD_RC:-0}"
+SSH_KEY="${DIR}/.diosix-ssh-key"
+RC_MODE="${DIOSIX_RC_MODE:-}"
+if [ -z "$RC_MODE" ]; then
+    if [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+        RC_MODE="off"
+    elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
+        RC_MODE="search"
+    else
+        RC_MODE="local"
+    fi
+fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 MODE=""
 EXTRA=()
@@ -111,8 +119,9 @@ require_arg() {
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) MODE="cli"; shift ;;
-        --no-rc) NO_RC=1; shift ;;
-        --load-rc) LOAD_RC=1; shift ;;
+        --rc-mode) require_arg "$1" $#; RC_MODE="$2"; shift 2 ;;
+        --no-rc) RC_MODE="off"; shift ;;
+        --load-rc) RC_MODE="search"; shift ;;
         --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
@@ -127,8 +136,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$RC_MODE" in
+    local|search|off) ;;
+    *)
+        echo "Error: Invalid --rc-mode '${RC_MODE}' (local|search|off)." >&2
+        exit 1
+        ;;
+esac
+
 find_diosixrc() {
-    if [ "$NO_RC" -eq 1 ] || [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
+    if [ "$RC_MODE" = "off" ]; then
         return 1
     fi
     if [ -n "$RC_FILE_ARG" ]; then
@@ -137,7 +154,7 @@ find_diosixrc() {
         return 1
     fi
     [ -f "${PWD}/.diosixrc" ] && { printf '%s\n' "${PWD}/.diosixrc"; return 0; }
-    [ "$LOAD_RC" != "1" ] && return 1
+    [ "$RC_MODE" != "search" ] && return 1
     local dir="$PWD"
     while true; do
         if [ -f "${dir}/.diosixrc" ]; then
@@ -173,9 +190,9 @@ if [ ! -f "$SSH_KEY" ] || [ ! -f "${SSH_KEY}.pub" ]; then
     ssh-keygen -q -t ecdsa -b 384 -N "" -f "$SSH_KEY"
 fi
 chmod 600 "$SSH_KEY"
-PUB_B64=$(awk '{print $2}' "${SSH_KEY}.pub")
+PUB_SPEC=$(awk '{print $1 ":" $2}' "${SSH_KEY}.pub")
 
-APPEND="diosix.mode=live diosix.ssh_ecdsa384=${PUB_B64}"
+APPEND="diosix.mode=live diosix.ssh_pubkey=${PUB_SPEC}"
 : > "$SERIAL_LOG"
 QEMU_PID=""
 cleanup() {
@@ -285,7 +302,7 @@ Install QEMU's 64-bit RISC-V system emulator (QEMU 10.0+ recommended):
       ./run-diosix.sh
 
   * Connect via SSH once booted (post-quantum ML-KEM KEX):
-      ssh -i .diosix-ssh-id_ecdsa384 -o KexAlgorithms=mlkem768x25519-sha256 \
+      ssh -i .diosix-ssh-key -o KexAlgorithms=mlkem768x25519-sha256 \
           -p 2222 root@127.0.0.1
 
   * Boot directly into an interactive Linux CLI child VM on console:
