@@ -53,6 +53,12 @@ pub const ComputedApplianceQuotas = struct {
     per_unit_cost_micros: u64 = 1_000_000,
 };
 
+fn parseMeminfoKb(raw_l: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, raw_l, " \t:");
+    _ = it.next() orelse return null;
+    return std.fmt.parseInt(u64, it.next() orelse return null, 10) catch null;
+}
+
 fn readProcMemAvailableMb() u64 {
     const raw = common.readBinaryFile("/proc/meminfo", 8192) catch return 512;
     defer common.unmapBinaryFile(raw);
@@ -61,19 +67,11 @@ fn readProcMemAvailableMb() u64 {
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_l| {
         if (std.mem.startsWith(u8, raw_l, "MemTotal:")) {
-            var it = std.mem.tokenizeAny(u8, raw_l, " \t:");
-            _ = it.next() orelse continue;
-            const n_str = it.next() orelse continue;
-            const kb = std.fmt.parseInt(u64, n_str, 10) catch continue;
-            total_mb = kb / KB_MB;
+            if (parseMeminfoKb(raw_l)) |kb| total_mb = kb / KB_MB;
         } else if (std.mem.startsWith(u8, raw_l, "MemAvailable:") or
             (avail_mb == 0 and std.mem.startsWith(u8, raw_l, "MemFree:")))
         {
-            var it = std.mem.tokenizeAny(u8, raw_l, " \t:");
-            _ = it.next() orelse continue;
-            const n_str = it.next() orelse continue;
-            const kb = std.fmt.parseInt(u64, n_str, 10) catch continue;
-            avail_mb = kb / KB_MB;
+            if (parseMeminfoKb(raw_l)) |kb| avail_mb = kb / KB_MB;
         }
     }
     return if (avail_mb > 0) avail_mb else if (total_mb > 0) total_mb else 512;
@@ -155,6 +153,8 @@ const DoasResourcesJson = struct {
     root_ram_mb: u64 = 0,
     child_pool_avail_mb: u64 = 0,
     pcpu_quota_pct: u32 = 100,
+    retained_pcpu_pct: u32 = 0,
+    delegated_pcpu_pct: u32 = 0,
     delegable_pcpu_pct: u32 = 0,
     from_hypervisor: bool = false,
 };
@@ -163,11 +163,7 @@ fn discoverViaDoasSnapshot() ?HostResourceSnapshot {
     const alloc = std.heap.page_allocator;
     const dsx_bin = sysconfig.resolveDsxBin();
     const argv = [_:null]?[*:0]const u8{
-        sysconfig.DOAS_BIN_PATH,
-        dsx_bin.ptr,
-        "swarm",
-        "resources",
-        "--json",
+        sysconfig.DOAS_BIN_PATH, dsx_bin.ptr, "swarm", "resources", "--json",
         null,
     };
     var res = capture.spawnCapturedSubprocess(alloc, &argv, false);
@@ -187,8 +183,16 @@ fn discoverViaDoasSnapshot() ?HostResourceSnapshot {
     const v = parsed.value;
     if (!v.from_hypervisor or v.host_total_ram_mb == 0) return null;
     const pq = if (v.pcpu_quota_pct > 0) v.pcpu_quota_pct else 100;
-    const ret_min = @min(pq -| 1, api.DEFAULT_RETAINED_PCPU_PCT);
-    const max_del = pq -| ret_min;
+    const ret_eff = @min(
+        pq -| 1,
+        @max(api.DEFAULT_RETAINED_PCPU_PCT, v.retained_pcpu_pct),
+    );
+    const max_del = pq -| ret_eff;
+    const del_eff = if (v.delegated_pcpu_pct > 0 or
+        v.delegable_pcpu_pct == max_del)
+        @min(v.delegated_pcpu_pct, max_del)
+    else
+        max_del -| @min(max_del, v.delegable_pcpu_pct);
     return .{
         .host_pcpus = @max(@as(u32, 1), v.host_pcpus),
         .host_total_ram_mb = v.host_total_ram_mb,
@@ -199,8 +203,8 @@ fn discoverViaDoasSnapshot() ?HostResourceSnapshot {
             v.child_pool_avail_mb,
         .effective_child_pool_mb = v.child_pool_avail_mb,
         .pcpu_quota_pct = pq,
-        .retained_pcpu_pct = ret_min,
-        .delegated_pcpu_pct = max_del -| @min(max_del, v.delegable_pcpu_pct),
+        .retained_pcpu_pct = ret_eff,
+        .delegated_pcpu_pct = del_eff,
         .from_hypervisor = true,
     };
 }
@@ -213,18 +217,35 @@ pub fn discoverHostResources(client: *api.DiosixClient) HostResourceSnapshot {
     {
         if (discoverViaDoasSnapshot()) |doas_snap| return doas_snap;
     }
-    const hv_opt: ?api.HypervisorInfo = if (client.dev_fd != null)
+    const hv_opt = if (client.dev_fd != null)
         (client.getHypervisorInfo() catch null)
     else
         null;
-    const self_opt: ?api.GuestInfo = if (client.dev_fd != null)
+    const self_opt = if (client.dev_fd != null)
         (client.getInfo(common.CID_SELF) catch null)
     else
         null;
-    const cpu_cnt_usize = std.Thread.getCpuCount() catch 1;
-    const fb_cpus: u32 = @intCast(@min(cpu_cnt_usize, 1024));
-    const fb_ram = readProcMemAvailableMb();
-    return buildHostResourceSnapshot(hv_opt, self_opt, fb_ram, fb_cpus);
+    const fb_cpus: u32 = @intCast(@min(std.Thread.getCpuCount() catch 1, 1024));
+    var snap = buildHostResourceSnapshot(
+        hv_opt,
+        self_opt,
+        readProcMemAvailableMb(),
+        fb_cpus,
+    );
+    if (!builtin.is_test) applyPolicyRetainedPcpu(&snap);
+    return snap;
+}
+
+fn applyPolicyRetainedPcpu(snap: *HostResourceSnapshot) void {
+    const sw = std.heap.page_allocator.create(spec.SwarmApplianceConfig) catch
+        return;
+    defer std.heap.page_allocator.destroy(sw);
+    if (!spec.loadInstalledSwarmConfigInto(sw)) return;
+    const pr: u32 = sw.quotas.retained_root_pcpu_pct;
+    snap.retained_pcpu_pct = @min(
+        snap.pcpu_quota_pct -| 1,
+        @max(snap.retained_pcpu_pct, pr),
+    );
 }
 
 /// Computes proportional RAM, vCPU, pCPU, and LLM budgets from host limits.
@@ -235,18 +256,11 @@ pub fn computeApplianceQuotas(
     root_tokens: u64,
     root_cost_micros: u64,
 ) !ComputedApplianceQuotas {
-    var out = ComputedApplianceQuotas{
-        .steward_count = stewards.len,
-    };
-
-    const eff_ret: u32 = @max(
-        snap.retained_pcpu_pct,
-        @as(u32, policy.retained_root_pcpu_pct),
-    );
-    const max_del: u32 = snap.pcpu_quota_pct -| @min(
-        snap.pcpu_quota_pct -| 1,
-        eff_ret,
-    );
+    var out = ComputedApplianceQuotas{ .steward_count = stewards.len };
+    const pol_ret: u32 = policy.retained_root_pcpu_pct;
+    const eff_ret: u32 = @max(snap.retained_pcpu_pct, pol_ret);
+    const max_del: u32 = snap.pcpu_quota_pct -|
+        @min(snap.pcpu_quota_pct -| 1, eff_ret);
     const avail_pcpu: u32 = max_del -| @min(snap.delegated_pcpu_pct, max_del);
     out.avail_pcpu_pct = avail_pcpu;
 
@@ -317,21 +331,17 @@ pub fn computeApplianceQuotas(
         out.per_unit_pcpu_pct = std.math.clamp(avail_pcpu / 2, 5, 40);
     }
 
-    const work_tok = (root_tokens *
-        @as(u64, policy.workload_token_share_pct)) / 100;
-    const work_usd = (root_cost_micros *
-        @as(u64, policy.workload_token_share_pct)) / 100;
-    out.per_unit_tokens = if (policy.default_unit_tokens > 0)
-        @min(policy.default_unit_tokens, @max(@as(u64, 10_000), work_tok / 2))
+    const wt: u64 = policy.workload_token_share_pct;
+    const base_tok = @max(@as(u64, 10_000), ((root_tokens * wt) / 100) / 2);
+    const half_usd = ((root_cost_micros * wt) / 100) / 2;
+    const base_usd = @max(@as(u64, 50_000), half_usd);
+    const d_tok = policy.default_unit_tokens;
+    const d_usd = policy.default_unit_budget_micros;
+    out.per_unit_tokens = if (d_tok > 0) @min(d_tok, base_tok) else base_tok;
+    out.per_unit_cost_micros = if (d_usd > 0)
+        @min(d_usd, base_usd)
     else
-        @max(@as(u64, 10_000), work_tok / 2);
-    out.per_unit_cost_micros = if (policy.default_unit_budget_micros > 0)
-        @min(
-            policy.default_unit_budget_micros,
-            @max(@as(u64, 50_000), work_usd / 2),
-        )
-    else
-        @max(@as(u64, 50_000), work_usd / 2);
+        base_usd;
     return out;
 }
 
@@ -340,25 +350,22 @@ pub fn formatHostResourcesPromptAlloc(
     allocator: std.mem.Allocator,
     snap: HostResourceSnapshot,
 ) ![]u8 {
-    const avail_pcpu = snap.pcpu_quota_pct -| snap.retained_pcpu_pct -|
-        snap.delegated_pcpu_pct;
+    const live_pcpu = snap.pcpu_quota_pct -| snap.delegated_pcpu_pct;
+    const avail_pcpu = live_pcpu -| snap.retained_pcpu_pct;
     return allocator.print(
         "[HOST_RESOURCES]\nhost_pcpus={d} host_total_ram_mb={d} " ++
             "host_free_ram_mb={d} root_ram_mb={d} child_pool_avail_mb={d} " ++
             "vcpus_used={d} vcpus_max={d} pcpu_quota_pct={d} " ++
+            "delegated_pcpu_pct={d} root_live_pcpu_pct={d} " ++
             "retained_root_pcpu_pct={d} delegable_pcpu_pct={d}\n" ++
             "[/HOST_RESOURCES]\n",
         .{
-            snap.host_pcpus,
-            snap.host_total_ram_mb,
-            snap.host_free_ram_mb,
-            snap.self_ram_mb,
-            snap.effective_child_pool_mb,
-            snap.used_vcpus,
-            snap.max_vcpus,
-            snap.pcpu_quota_pct,
-            snap.retained_pcpu_pct,
-            avail_pcpu,
+            snap.host_pcpus,              snap.host_total_ram_mb,
+            snap.host_free_ram_mb,        snap.self_ram_mb,
+            snap.effective_child_pool_mb, snap.used_vcpus,
+            snap.max_vcpus,               snap.pcpu_quota_pct,
+            snap.delegated_pcpu_pct,      live_pcpu,
+            snap.retained_pcpu_pct,       avail_pcpu,
         },
     );
 }
@@ -387,46 +394,45 @@ pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
         common.printApiError("Compute proportional appliance quotas", e);
         return common.failExit();
     };
+    const eff_ret = @max(
+        snap.retained_pcpu_pct,
+        @as(u32, policy.retained_root_pcpu_pct),
+    );
+    const live_pcpu = snap.pcpu_quota_pct -| snap.delegated_pcpu_pct;
 
     if (json_mode) {
         common.printFmt(
             "{{\"host_pcpus\":{d},\"host_total_ram_mb\":{d}," ++
                 "\"host_free_ram_mb\":{d},\"root_ram_mb\":{d}," ++
                 "\"child_pool_avail_mb\":{d},\"pcpu_quota_pct\":{d}," ++
+                "\"retained_pcpu_pct\":{d},\"delegated_pcpu_pct\":{d}," ++
                 "\"delegable_pcpu_pct\":{d},\"steward_count\":{d}," ++
                 "\"workload_ram_pool_mb\":{d},\"per_unit_pcpu_pct\":{d}," ++
                 "\"from_hypervisor\":{}}}\n",
             .{
-                snap.host_pcpus,
-                snap.host_total_ram_mb,
-                snap.host_free_ram_mb,
-                snap.self_ram_mb,
-                snap.effective_child_pool_mb,
-                snap.pcpu_quota_pct,
-                q.avail_pcpu_pct,
-                q.steward_count,
-                q.workload_ram_pool_mb,
-                q.per_unit_pcpu_pct,
+                snap.host_pcpus,              snap.host_total_ram_mb,
+                snap.host_free_ram_mb,        snap.self_ram_mb,
+                snap.effective_child_pool_mb, snap.pcpu_quota_pct,
+                eff_ret,                      snap.delegated_pcpu_pct,
+                q.avail_pcpu_pct,             q.steward_count,
+                q.workload_ram_pool_mb,       q.per_unit_pcpu_pct,
                 snap.from_hypervisor,
             },
         );
     } else {
         common.printFmt(
             \\=== Diosix Swarm Appliance Host Resources ===
-            \\  Host physical CPUs : {d} (pCPU avail to delegate: {d}%)
+            \\  Host physical CPUs : {d} (live: {d}%, floor: {d}%, avail: {d}%)
             \\  Host DRAM          : {d} MB total ({d} MB free)
             \\  Root VM RAM        : {d} MB ({d} MB child pool available)
             \\  Workloads pool     : {d} MB (~{d}% pCPU per unit)
             \\
         , .{
-            snap.host_pcpus,
-            q.avail_pcpu_pct,
-            snap.host_total_ram_mb,
-            snap.host_free_ram_mb,
-            snap.self_ram_mb,
-            snap.effective_child_pool_mb,
-            q.workload_ram_pool_mb,
-            q.per_unit_pcpu_pct,
+            snap.host_pcpus,        live_pcpu,
+            eff_ret,                q.avail_pcpu_pct,
+            snap.host_total_ram_mb, snap.host_free_ram_mb,
+            snap.self_ram_mb,       snap.effective_child_pool_mb,
+            q.workload_ram_pool_mb, q.per_unit_pcpu_pct,
         });
     }
 }
@@ -441,50 +447,48 @@ test "swarm/appliance/quota: proportional sizing from 2G QEMU to 64G host" {
         s.vcpus = 2;
     }
     const pol = spec.ApplianceQuotasPolicy{};
-
-    // Case 1: 2 GiB / 4-pCPU QEMU (Root uses 512 MB, ~1400 MB free).
     const q_hv = api.HypervisorInfo{
         .host_physical_cores = 4,
         .host_total_ram_kb = 2048 * 1024,
         .host_free_ram_kb = 1400 * 1024,
     };
-    const q_self = api.GuestInfo{
-        .guest_id = 1,
-        .parent_id = 0,
-        .is_trusted = 1,
-        .has_parent = 0,
-        .target_arch = 0,
-        .vcpus = 4,
-        .self_ram_pages = (512 * 1024) / 4,
-        .used_vcpus = 4,
-        .max_vcpus = 16,
-        .used_ram_pages = (512 * 1024) / 4,
-        .max_ram_pages = (1912 * 1024) / 4,
-        .child_count = 0,
-    };
+    var q_self = std.mem.zeroes(api.GuestInfo);
+    q_self.guest_id = 1;
+    q_self.is_trusted = 1;
+    q_self.vcpus = 4;
+    q_self.self_ram_pages = 512 * 256;
+    q_self.used_vcpus = 4;
+    q_self.max_vcpus = 16;
+    q_self.used_ram_pages = 512 * 256;
+    q_self.max_ram_pages = 1912 * 256;
     const s1 = buildHostResourceSnapshot(q_hv, q_self, 512, 4);
     const c1 = try computeApplianceQuotas(s1, pol, &st, 10_000_000, 50_000_000);
     try t.expectEqual(@as(u32, 192), c1.stewards[0].ram_mb);
-    try t.expect(
-        c1.stewards[0].pcpu_pct >= 5 and c1.stewards[0].pcpu_pct <= 15,
-    );
+    const sp0 = c1.stewards[0].pcpu_pct;
+    try t.expect(sp0 >= 5 and sp0 <= 15);
     try t.expect(c1.workload_ram_pool_mb >= 600);
 
-    // Case 2: 64 GiB / 32-pCPU server (clamped cleanly at max_ram_mb = 512).
     var big_hv = q_hv;
     big_hv.host_physical_cores = 32;
     big_hv.host_total_ram_kb = 65536 * 1024;
     big_hv.host_free_ram_kb = 60000 * 1024;
     var big_self = q_self;
-    big_self.max_ram_pages = (62000 * 1024) / 4;
+    big_self.max_ram_pages = 62000 * 256;
     const s2 = buildHostResourceSnapshot(big_hv, big_self, 512, 32);
     const c2 = try computeApplianceQuotas(s2, pol, &st, 10_000_000, 50_000_000);
     try t.expectEqual(@as(u32, 512), c2.stewards[0].ram_mb);
 
-    // Case 3: Tight 256 MiB host -> rejects cleanly instead of overcommitting.
     const s_tiny = buildHostResourceSnapshot(null, null, 256, 1);
     try t.expectError(
         error.InsufficientHostRam,
         computeApplianceQuotas(s_tiny, pol, &st, 10_000_000, 50_000_000),
     );
+    var sp = s1;
+    sp.retained_pcpu_pct = 20;
+    sp.delegated_pcpu_pct = 55;
+    const hr = try formatHostResourcesPromptAlloc(t.allocator, sp);
+    defer t.allocator.free(hr);
+    try t.expect(std.mem.indexOf(u8, hr, "root_live_pcpu_pct=45") != null);
+    try t.expect(std.mem.indexOf(u8, hr, "retained_root_pcpu_pct=20") != null);
+    try t.expect(std.mem.indexOf(u8, hr, "delegable_pcpu_pct=25") != null);
 }

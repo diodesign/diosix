@@ -11,6 +11,7 @@ const common = @import("../common.zig");
 const ops = @import("ops.zig");
 const sign = @import("sign.zig");
 const status = @import("status.zig");
+const sysconfig = @import("../sysconfig.zig");
 
 pub const cmdCharterStatus = status.cmdCharterStatus;
 pub const cmdCharterDeploy = status.cmdCharterDeploy;
@@ -144,6 +145,20 @@ pub fn parseProposalAction(str: []const u8) ?charter.ProposalAction {
     return null;
 }
 
+/// Resolves the Charter path for read-only inspection (`status`, `contract`,
+/// `audit`): uses `active_path` when present unless `--file` was passed.
+pub fn resolveReadCharterPath(
+    explicit_file: bool,
+    requested: []const u8,
+    active_path: []const u8,
+) []const u8 {
+    if (explicit_file) return requested;
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = common.toPathZ(active_path, &pbuf) orelse return requested;
+    if (common.fileExistsPath(pz.ptr)) return active_path;
+    return requested;
+}
+
 pub fn cmdCharter(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
@@ -161,6 +176,7 @@ pub fn cmdCharter(
     }
 
     var file_path: []const u8 = sys_cfg.charterConfigPath();
+    var explicit_file = false;
     var bundle_dir: ?[]const u8 = null;
     var json_mode = false;
     for (args[arg_start..], arg_start..) |arg, idx| {
@@ -170,6 +186,7 @@ pub fn cmdCharter(
                 .@"--json", .@"-j" => json_mode = true,
                 .@"--file", .@"-f" => if (idx + 1 < args.len) {
                     file_path = std.mem.span(args[idx + 1]);
+                    explicit_file = true;
                 },
                 .@"--bundle", .@"-b" => if (idx + 1 < args.len) {
                     bundle_dir = std.mem.span(args[idx + 1]);
@@ -177,6 +194,11 @@ pub fn cmdCharter(
             }
         }
     }
+    const read_path = resolveReadCharterPath(
+        explicit_file,
+        file_path,
+        sysconfig.ACTIVE_CHARTER_STATE_PATH,
+    );
 
     const cmd = std.meta.stringToEnum(CharterSubcommand, subcmd) orelse {
         printFmt(
@@ -212,11 +234,11 @@ pub fn cmdCharter(
             \\  audit [--file <path>] [--json]       Audit M-mode Charter
             \\
         , .{exe_name}),
-        .status => cmdCharterStatus(client, file_path, json_mode),
+        .status => cmdCharterStatus(client, read_path, json_mode),
         .contract => charter.contract.cmdCharterContract(
             std.heap.page_allocator,
             client,
-            file_path,
+            read_path,
             json_mode,
         ),
         .deploy, .seal => cmdCharterDeploy(
@@ -377,17 +399,40 @@ pub fn cmdCharter(
                 "✓ Standby Root VM promoted via M-mode " ++
                     "Constitutional Guard.\n");
         },
-        .audit => cmdCharterAudit(client, file_path, json_mode),
+        .audit => cmdCharterAudit(client, read_path, json_mode),
     }
 }
 
-test "charter_cmd: parseProposalAction maps CLI proposal verbs" {
+test "charter_cmd: parseProposalAction & resolveReadCharterPath" {
     std.testing.refAllDecls(@This());
     _ = status;
+    const t = std.testing;
     const A = charter.ProposalAction;
-    const p1 = parseProposalAction("amend-charter").?;
-    const p2 = parseProposalAction("promote-standby-root").?;
-    try std.testing.expectEqual(A.amend_charter, p1);
-    try std.testing.expectEqual(A.root_failover, p2);
-    try std.testing.expect(parseProposalAction("invalid") == null);
+    try t.expectEqual(A.amend_charter, parseProposalAction("amend-charter").?);
+    try t.expectEqual(
+        A.root_failover,
+        parseProposalAction("promote-standby-root").?,
+    );
+    try t.expect(parseProposalAction("invalid") == null);
+
+    const active_tmp = "/tmp/dsx-test-active-charter.toml";
+    common.writeFileWithMode(active_tmp, "[charter]\nid = \"a\"\n", 0o644) catch
+        unreachable;
+    defer _ = std.os.linux.unlink(active_tmp);
+    try t.expectEqualStrings(
+        active_tmp,
+        resolveReadCharterPath(false, "/etc/diosix/charter.toml", active_tmp),
+    );
+    try t.expectEqualStrings(
+        "/etc/diosix/charter.toml",
+        resolveReadCharterPath(true, "/etc/diosix/charter.toml", active_tmp),
+    );
+    try t.expectEqualStrings(
+        "/etc/diosix/charter.toml",
+        resolveReadCharterPath(
+            false,
+            "/etc/diosix/charter.toml",
+            "/tmp/dsx-nonexistent-active-charter.toml",
+        ),
+    );
 }

@@ -28,7 +28,11 @@ pub const VoteOutcome = struct {
 
 pub fn saveActiveCharterFile(content: []const u8) void {
     net_http.ensureParentDir(sysconfig.ACTIVE_CHARTER_STATE_PATH);
-    common.writeFile(sysconfig.ACTIVE_CHARTER_STATE_PATH, content) catch {};
+    common.writeFileWithMode(
+        sysconfig.ACTIVE_CHARTER_STATE_PATH,
+        content,
+        0o644,
+    ) catch {};
 }
 
 pub fn savePendingCharterFile(content: []const u8) void {

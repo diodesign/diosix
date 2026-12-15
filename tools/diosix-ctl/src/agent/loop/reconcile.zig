@@ -203,6 +203,7 @@ pub fn reconcileCharterUnitsOnRoot(
     else
         1_000_000;
     const unit_pcpu: u32 = if (q_opt) |q| q.per_unit_pcpu_pct else 0;
+    var avail_pcpu: u32 = if (q_opt) |q| q.avail_pcpu_pct else 0;
     var avail_mb = if (has_sw and snap.effective_child_pool_mb > 0)
         snap.effective_child_pool_mb
     else
@@ -237,6 +238,11 @@ pub fn reconcileCharterUnitsOnRoot(
         var slot: usize = 1;
         while (needed > 0 and slot <= 32) : (slot += 1) {
             if (avail_mb < u.ram_mb + 64) break;
+            if (q_opt != null and avail_pcpu < 5) break;
+            const grant_pcpu: u32 = if (q_opt != null)
+                @min(unit_pcpu, avail_pcpu)
+            else
+                unit_pcpu;
             const vm_name = allocator.print("{s}-{d}", .{
                 u.id(),
                 slot,
@@ -286,8 +292,8 @@ pub fn reconcileCharterUnitsOnRoot(
             const usd_z = allocator.printSentinel("{s}", .{usd_s}, 0) catch
                 break;
             defer allocator.free(usd_z);
-            const pcpu_z: ?[:0]u8 = if (unit_pcpu > 0)
-                allocator.printSentinel("{d}", .{unit_pcpu}, 0) catch null
+            const pcpu_z: ?[:0]u8 = if (grant_pcpu > 0)
+                allocator.printSentinel("{d}", .{grant_pcpu}, 0) catch null
             else
                 null;
             defer if (pcpu_z) |pz| allocator.free(pz);
@@ -336,6 +342,7 @@ pub fn reconcileCharterUnitsOnRoot(
             if (vote.spawnLoggedSubprocess(&argv) == 0) {
                 report.replicas_spawned += 1;
                 avail_mb -|= u.ram_mb;
+                avail_pcpu -|= grant_pcpu;
                 needed -= 1;
             }
         }

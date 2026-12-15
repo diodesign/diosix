@@ -354,8 +354,66 @@ pub fn isSafeBudgetToken(s: []const u8) bool {
 
 pub fn resolveDoasPrefix() ?[*:0]const u8 {
     if (linux.geteuid() == 0) return null;
-    if (common.fileExistsPath("/usr/bin/doas")) return "/usr/bin/doas";
-    return null;
+    if (common.readBinaryFile(sysconfig.AGENT_MODE_PATH, 64)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        if (std.mem.eql(u8, common.trimWhitespace(raw), "non-sudoer")) {
+            return null;
+        }
+    } else |_| {}
+    return if (common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
+        sysconfig.DOAS_BIN_PATH
+    else
+        null;
+}
+
+fn hasOnlyFlags(args: []const []const u8, allowed: []const []const u8) bool {
+    for (args) |tok| {
+        var ok = false;
+        for (allowed) |a| {
+            if (std.mem.eql(u8, tok, a)) ok = true;
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Strictly allowlists read-only `dsx` audit subcommands eligible for `doas`
+/// elevation in `.sudoer` mode (never mutators, `--init`, or `--file`).
+pub fn isReadOnlyElevatedDsxArgv(argv: []const []const u8) bool {
+    if (argv.len < 3) return false;
+    const DsxPath = enum {
+        @"/usr/sbin/dsx",
+        @"/usr/bin/dsx",
+        @"/usr/sbin/diosix-ctl",
+    };
+    if (std.meta.stringToEnum(DsxPath, argv[0]) == null) return false;
+    const j_only = [_][]const u8{ "--json", "-j" };
+    const fim_f = [_][]const u8{ "--check", "--json", "-j" };
+    const ids_f = [_][]const u8{ "--status", "--json", "-j" };
+    const Top = enum { tripwire, charter, swarm };
+    const top = std.meta.stringToEnum(Top, argv[1]) orelse return false;
+    return switch (top) {
+        .tripwire => blk: {
+            const Sub = enum { check, events, status, fim, ids };
+            const s = std.meta.stringToEnum(Sub, argv[2]) orelse
+                break :blk false;
+            break :blk switch (s) {
+                .check, .events, .status => hasOnlyFlags(argv[3..], &j_only),
+                .fim => hasOnlyFlags(argv[3..], &fim_f),
+                .ids => hasOnlyFlags(argv[3..], &ids_f),
+            };
+        },
+        .charter => blk: {
+            const Sub = enum { status, contract, audit };
+            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
+            break :blk hasOnlyFlags(argv[3..], &j_only);
+        },
+        .swarm => blk: {
+            const Sub = enum { resources, status };
+            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
+            break :blk hasOnlyFlags(argv[3..], &j_only);
+        },
+    };
 }
 
 /// Applies token, USD, or thinking-tier budget grants to an authorized child
@@ -374,18 +432,18 @@ pub fn runGrantQuotaCaptured(
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
         return capture.makeResult(allocator, false, 1, "", "oom");
     defer allocator.free(tgt_z);
-    const tok_z: ?[:0]u8 = if (isSafeBudgetToken(tokens))
-        allocator.printSentinel("{s}", .{tokens}, 0) catch null
+    const tok_z = if (isSafeBudgetToken(tokens))
+        allocator.dupeSentinel(u8, tokens, 0) catch null
     else
         null;
     defer if (tok_z) |v| allocator.free(v);
-    const usd_z: ?[:0]u8 = if (isSafeBudgetToken(budget_usd))
-        allocator.printSentinel("{s}", .{budget_usd}, 0) catch null
+    const usd_z = if (isSafeBudgetToken(budget_usd))
+        allocator.dupeSentinel(u8, budget_usd, 0) catch null
     else
         null;
     defer if (usd_z) |v| allocator.free(v);
-    const tier_z: ?[:0]u8 = if (cfg_mod.parseThinkingLevel(max_thinking)) |l|
-        allocator.printSentinel("{s}", .{@tagName(l)}, 0) catch null
+    const tier_z = if (cfg_mod.parseThinkingLevel(max_thinking)) |l|
+        allocator.dupeSentinel(u8, @tagName(l), 0) catch null
     else
         null;
     defer if (tier_z) |v| allocator.free(v);
@@ -396,14 +454,13 @@ pub fn runGrantQuotaCaptured(
     var argv: [12:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
     if (resolveDoasPrefix()) |dp| {
-        argv[argc] = dp;
+        argv[0] = dp;
+        argc = 1;
+    }
+    for ([_][*:0]const u8{ dsx_bin.ptr, "agent", "grant", tgt_z.ptr }) |a| {
+        argv[argc] = a;
         argc += 1;
     }
-    argv[argc] = dsx_bin.ptr;
-    argv[argc + 1] = "agent";
-    argv[argc + 2] = "grant";
-    argv[argc + 3] = tgt_z.ptr;
-    argc += 4;
     if (tok_z) |v| {
         argv[argc] = "--tokens";
         argv[argc + 1] = v.ptr;
@@ -432,13 +489,8 @@ test "autonomy/prompt: builds system prompt cleanly with rules & XML" {
         "",
     );
     defer std.testing.allocator.free(prompt);
-    try std.testing.expect(
-        std.mem.indexOf(u8, prompt, "<loaded_skills>") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, prompt, "delegate_task") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, prompt, "[HOST_RESOURCES]") != null,
-    );
+    const t = std.testing;
+    try t.expect(std.mem.indexOf(u8, prompt, "<loaded_skills>") != null);
+    try t.expect(std.mem.indexOf(u8, prompt, "delegate_task") != null);
+    try t.expect(std.mem.indexOf(u8, prompt, "[HOST_RESOURCES]") != null);
 }

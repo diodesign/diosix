@@ -12,6 +12,7 @@ const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const capture = @import("capture.zig");
+const prompt_mod = @import("prompt.zig");
 
 const MAX_ARGV_ITEMS: usize = 24;
 const MAX_KV_VAL_BYTES: usize = 4096;
@@ -61,18 +62,29 @@ pub fn runExecvCmdCaptured(
         );
     }
 
-    var c_ptrs: [MAX_ARGV_ITEMS:null]?[*:0]const u8 = @splat(null);
+    var c_ptrs: [MAX_ARGV_ITEMS + 2:null]?[*:0]const u8 = @splat(null);
     var owned: [MAX_ARGV_ITEMS]?[:0]u8 = @splat(null);
     defer for (owned) |o| {
         if (o) |s| allocator.free(s);
     };
 
-    for (argv_slice, 0..) |arg, idx| {
+    var out_idx: usize = 0;
+    const elevate = prompt_mod.isReadOnlyElevatedDsxArgv(argv_slice);
+    if (elevate) {
+        if (prompt_mod.resolveDoasPrefix()) |dp| {
+            c_ptrs[0] = dp;
+            c_ptrs[1] = "-n";
+            c_ptrs[2] = "/usr/sbin/dsx";
+            out_idx = 3;
+        }
+    }
+    const start_src: usize = if (out_idx == 3) 1 else 0;
+    for (argv_slice[start_src..], 0..) |arg, idx| {
         const z = allocator.dupeSentinel(u8, arg, 0) catch {
             return capture.makeResult(allocator, false, 1, "", "oom");
         };
         owned[idx] = z;
-        c_ptrs[idx] = z.ptr;
+        c_ptrs[out_idx + idx] = z.ptr;
     }
     return capture.spawnCapturedSubprocess(allocator, &c_ptrs, true);
 }
@@ -464,4 +476,17 @@ test "agent/autonomy/exec: rejects shells and validates allowlisted argv" {
         );
         try t.expect(!isSshTargetPermitted(stop_reg, nm));
     }
+
+    const ro = prompt_mod.isReadOnlyElevatedDsxArgv;
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--json" }));
+    try t.expect(ro(&.{ "/usr/bin/dsx", "tripwire", "events", "--json" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--check" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "charter", "status", "--json" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "swarm", "resources", "--json" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--init" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--periodic" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "ids", "--scan" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "charter", "status", "--file" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "host", "poweroff" }));
+    try t.expect(!ro(&.{ "/bin/sh", "-c", "id" }));
 }
