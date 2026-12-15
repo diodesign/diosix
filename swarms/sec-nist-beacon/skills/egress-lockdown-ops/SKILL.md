@@ -6,6 +6,9 @@ allowed-tools: spawn_vm delegate_task run_cmd report_board
 
 # Egress Lockdown Operations
 
+> Scope: Root Coordinator (Tier 0) ONLY. Child VMs (`beacon-seeker`) must
+> ignore this skill and run only their own unit prompt.
+
 1. Apply and verify `/usr/local/bin/beacon-lockdown sync-llm`.
 2. Spawn `beacon-seeker` (`mode="root"`, `net="local"`, `leaf=true`) and send
    its NIST Beacon 2.0 retrieval directive via `delegate_task`.

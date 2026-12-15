@@ -311,8 +311,14 @@ fi
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
     ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \\
-        "dsx agent set-key --stdin >/dev/null && \\
-         dsx agent models --refresh >/dev/null 2>&1" < "$RC_FILE" || true
+        'if [ -x /usr/local/bin/beacon-lockdown ]; then
+             dsx agent set-key --stdin --no-probe >/dev/null &&
+             /usr/local/bin/beacon-lockdown sync-llm >/dev/null 2>&1 &&
+             dsx agent models --refresh >/dev/null 2>&1
+         else
+             dsx agent set-key --stdin >/dev/null &&
+             dsx agent models --refresh >/dev/null 2>&1
+         fi' < "$RC_FILE" || true
 fi
 
 if [ "$SHOW_STATUS" -eq 1 ]; then
