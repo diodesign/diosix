@@ -7,6 +7,8 @@ SPDX-License-Identifier: MIT
 
 import argparse
 import os
+import re
+import shlex
 import socket
 import struct
 import sys
@@ -26,10 +28,15 @@ from hil.boot_server import (  # noqa: E402
     FDT_END,
     FDT_END_NODE,
     FDT_MAGIC,
+    compute_sums_digest,
     patch_dtb_bootargs,
     render_dnsmasq_conf,
     render_ser2net_yaml,
     stage_tftp_host,
+    validate_host_name,
+    validate_ipv4,
+    validate_ipv4_cidr,
+    validate_tcp_port,
 )
 from hil.shelly import ShellyPlug  # noqa: E402
 from lib.swarm_harness import (  # noqa: E402
@@ -142,14 +149,14 @@ def _test_shelly_mocks():
     for srv in (s3, s1):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        p3 = ShellyPlug("127.0.0.1", port=s3.server_address[1])
+        p3 = ShellyPlug("127.0.0.1", port=s3.server_address[1], use_tls=False)
         assert p3.device_info()["gen"] == 3
         p3.power_cycle(0.05)
         assert p3.get_status()["output"] is True
         p3.set_power(False)
         assert p3.get_status()["output"] is False
 
-        p1 = ShellyPlug("127.0.0.1", port=s1.server_address[1])
+        p1 = ShellyPlug("127.0.0.1", port=s1.server_address[1], use_tls=False)
         p1.power_cycle(0.05)
         assert p1.get_status()["output"] is True
         assert p1.get_status()["gen"] == 1
@@ -183,7 +190,8 @@ def _test_diskless_qemu(kernel, node_elf):
         ssh_port = pick_free_port()
         append_s = (
             "diosix.mode=diskless diosix.dev_keys=1 "
-            f"diosix.boot_server=http://10.0.2.2:{srv.port}"
+            f"diosix.boot_server=http://10.0.2.2:{srv.port} "
+            "diosix.allow_insecure_boot_server=1"
         )
         if srv.sums_digest:
             append_s += f" diosix.sums_digest={srv.sums_digest}"
@@ -261,22 +269,33 @@ def run_self_test(kernel, node_elf):
     return 0
 
 
+_CONSOLE_ARGS_RE = re.compile(r"^[a-zA-Z0-9=,_: .-]{0,128}$")
+
+
 def _host_bootargs(lab_cfg, hosts, h, sums_digest=""):
-    gw = lab_cfg["gateway_ip"]
-    port = int(lab_cfg.get("http_port", 8088))
-    ip_cidr = h["ip"]
+    gw = validate_ipv4(lab_cfg["gateway_ip"])
+    port = validate_tcp_port(lab_cfg.get("http_port", 8088))
+    ip_cidr = validate_ipv4_cidr(h["ip"])
+    host_name = validate_host_name(h["name"])
     peers = ",".join(
-        p["ip"].split("/")[0] for p in hosts if p["name"] != h["name"]
+        validate_ipv4(validate_ipv4_cidr(p["ip"]).split("/")[0])
+        for p in hosts
+        if validate_host_name(p["name"]) != host_name
     )
     _, pub_spec = ensure_host_ssh_key()
-    cons = h.get("console_args", "console=ttyS0,115200 earlycon")
+    cons = str(h.get("console_args", "console=ttyS0,115200 earlycon")).strip()
+    if not _CONSOLE_ARGS_RE.fullmatch(cons):
+        raise ValueError(f"invalid console_args for {host_name}: {cons!r}")
+    if not sums_digest:
+        raise ValueError(
+            "DSX-104: sums_digest is mandatory for diskless HIL bootargs"
+        )
     args = (
         f"{cons} diosix.mode=diskless diosix.dev_keys=1 "
-        f"diosix.boot_server=http://{gw}:{port} diosix.swarm_ip={ip_cidr} "
-        f"diosix.ssh_pubkey={pub_spec}"
+        f"diosix.boot_server=http://{gw}:{port} "
+        f"diosix.allow_insecure_boot_server=1 diosix.swarm_ip={ip_cidr} "
+        f"diosix.ssh_pubkey={pub_spec} diosix.sums_digest={sums_digest}"
     )
-    if sums_digest:
-        args += f" diosix.sums_digest={sums_digest}"
     if peers:
         args += f" diosix.swarm_peers={peers}"
     return args
@@ -288,8 +307,14 @@ def cmd_setup_pi(lab_path, out_dir):
     hosts = cfg["hosts"]
     os.makedirs(out_dir, exist_ok=True)
     tftp_root = lab.get("tftp_root", "/srv/tftp")
+    node_elf = lab.get("node_elf", DEFAULT_NODE_ELF)
+    sums_digest = compute_sums_digest(node_elf, keys_path=lab.get("dev_keys"))
+    if not sums_digest:
+        raise FileNotFoundError(
+            f"cannot compute mandatory sums_digest; missing node_elf: {node_elf}"
+        )
     for h in hosts:
-        bargs = _host_bootargs(lab, hosts, h)
+        bargs = _host_bootargs(lab, hosts, h, sums_digest=sums_digest)
         stage_tftp_host(
             tftp_root,
             h["mac"],
@@ -335,7 +360,7 @@ def _close_ser2net(c):
         pass
 
 
-def cmd_run_lab(lab_path, suite, log_dir):
+def cmd_run_lab(lab_path, suite, log_dir, enroll_host_keys=False):
     cfg = tomllib.loads(open(lab_path).read())
     lab = cfg["lab"]
     hosts = cfg["hosts"]
@@ -347,7 +372,9 @@ def cmd_run_lab(lab_path, suite, log_dir):
         bind_host=lab["gateway_ip"],
         port=int(lab.get("http_port", 8088)),
     )
+    known_hosts = lab.get("known_hosts", ".zig-cache/ssh/hil_known_hosts")
     for h in hosts:
+        validate_host_name(h["name"])
         stage_tftp_host(
             lab.get("tftp_root", "/srv/tftp"),
             h["mac"],
@@ -360,6 +387,7 @@ def cmd_run_lab(lab_path, suite, log_dir):
     plugs = []
     try:
         for h in hosts:
+            hname = validate_host_name(h["name"])
             pl = ShellyPlug(
                 h["plug_host"],
                 switch_id=int(h.get("plug_switch", 0)),
@@ -369,20 +397,27 @@ def cmd_run_lab(lab_path, suite, log_dir):
                     "plug_password",
                     os.environ.get("DIOSIX_HIL_PLUG_PASSWORD", ""),
                 ),
-                use_tls=bool(h.get("plug_https", False)),
+                use_tls=bool(h.get("plug_https", True)),
             )
             plugs.append((h, pl))
             c = _open_ser2net(
-                h["ser2net_port"], os.path.join(log_dir, f"{h['name']}.log")
+                validate_tcp_port(h["ser2net_port"]),
+                os.path.join(log_dir, f"{hname}.log"),
             )
             ser_conns.append(c)
             pl.power_cycle(2.0)
 
         ssh_conns = [
-            ssh_connect_session(h["ip"].split("/")[0]) for h, _ in plugs
+            ssh_connect_session(
+                validate_ipv4(validate_ipv4_cidr(h["ip"]).split("/")[0]),
+                known_hosts=known_hosts,
+                allow_enroll=enroll_host_keys,
+            )
+            for h, _ in plugs
         ]
         prompts = [
-            login_host(sc, h["name"]) for sc, (h, _) in zip(ssh_conns, plugs)
+            login_host(sc, validate_host_name(h["name"]))
+            for sc, (h, _) in zip(ssh_conns, plugs)
         ]
         for sc, p in zip(ssh_conns, prompts):
             run_cmd(sc, p, "mount | grep '/var/lib/diosix'", r"tmpfs")
@@ -398,8 +433,15 @@ def cmd_run_lab(lab_path, suite, log_dir):
                 ssh_conns[0], prompts[0], "dsx stop smoke-leaf", r"terminated"
             )
         elif suite in ("swarm", "chaos-powerloss") and len(ssh_conns) >= 2:
-            peer_ip = plugs[1][0]["ip"].split("/")[0]
-            h0_ip = plugs[0][0]["ip"].split("/")[0]
+            peer_ip = validate_ipv4(
+                validate_ipv4_cidr(plugs[1][0]["ip"]).split("/")[0]
+            )
+            h0_ip = validate_ipv4(
+                validate_ipv4_cidr(plugs[0][0]["ip"]).split("/")[0]
+            )
+            q_peer = shlex.quote(peer_ip)
+            q_h0_url = shlex.quote(f"http://{h0_ip}:8486/v1/swarm/status")
+            q_peer_url = shlex.quote(f"http://{peer_ip}:8486/v1/swarm/status")
             run_cmd(
                 ssh_conns[0], prompts[0], "dsx swarm serve --daemon || true"
             )
@@ -409,7 +451,7 @@ def cmd_run_lab(lab_path, suite, log_dir):
             run_cmd(
                 ssh_conns[1],
                 prompts[1],
-                f"wget -qO- http://{h0_ip}:8486/v1/swarm/status | "
+                f"wget -qO- {q_h0_url} | "
                 "tr -d '\\r\\n' | "
                 "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
                 "> /tmp/peer0.pub && dsx swarm allow-peer /tmp/peer0.pub --json",
@@ -418,7 +460,7 @@ def cmd_run_lab(lab_path, suite, log_dir):
             run_cmd(
                 ssh_conns[0],
                 prompts[0],
-                f"wget -qO- http://{peer_ip}:8486/v1/swarm/status | "
+                f"wget -qO- {q_peer_url} | "
                 "tr -d '\\r\\n' | "
                 "sed -n 's/.*\"node_pubkey\":\"\\([0-9a-fA-F]*\\)\".*/\\1/p' "
                 "> /tmp/peer1.pub && dsx swarm allow-peer /tmp/peer1.pub --json",
@@ -427,7 +469,7 @@ def cmd_run_lab(lab_path, suite, log_dir):
             run_cmd(
                 ssh_conns[0],
                 prompts[0],
-                f"dsx swarm join {peer_ip} --json",
+                f"dsx swarm join {q_peer} --json",
                 r'"status":"joined"',
             )
             if suite == "chaos-powerloss":
@@ -442,13 +484,15 @@ def cmd_run_lab(lab_path, suite, log_dir):
                 plugs[0][1].set_power(True)
                 ssh_conns[0].close()
                 ssh_conns[0] = ssh_connect_session(
-                    plugs[0][0]["ip"].split("/")[0]
+                    h0_ip, known_hosts=known_hosts
                 )
-                p0 = login_host(ssh_conns[0], plugs[0][0]["name"])
+                p0 = login_host(
+                    ssh_conns[0], validate_host_name(plugs[0][0]["name"])
+                )
                 run_cmd(
                     ssh_conns[0],
                     p0,
-                    f"dsx swarm join {peer_ip} --json",
+                    f"dsx swarm join {q_peer} --json",
                     r'"status":"joined"',
                 )
         print(f"HIL suite '{suite}' completed across {len(ssh_conns)} hosts.")
@@ -483,6 +527,11 @@ def main():
         default="smoke",
     )
     rn.add_argument("--log-dir", default=".zig-cache/hil-logs")
+    rn.add_argument(
+        "--enroll-host-keys",
+        action="store_true",
+        help="Allow initial TOFU enrollment of unpinned HIL host keys",
+    )
 
     args = parser.parse_args()
     if args.self_test:
@@ -490,7 +539,12 @@ def main():
     if args.cmd == "setup-pi":
         return cmd_setup_pi(args.lab, args.out_dir)
     if args.cmd == "run":
-        return cmd_run_lab(args.lab, args.suite, args.log_dir)
+        return cmd_run_lab(
+            args.lab,
+            args.suite,
+            args.log_dir,
+            enroll_host_keys=args.enroll_host_keys,
+        )
     parser.print_help()
     return 0
 

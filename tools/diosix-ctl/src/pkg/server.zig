@@ -11,160 +11,21 @@ const image = @import("../image.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const tw = @import("../tripwire.zig");
+const cache = @import("cache.zig");
 const index = @import("index.zig");
 const mission = @import("mission.zig");
 const policy = @import("policy.zig");
+const repo = @import("repo.zig");
+const verify = @import("verify.zig");
 
 const MAX_HTTP_REQ_BODY: usize = 4096;
-const MAX_APK_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_APK_ARTIFACT_BYTES = repo.MAX_APK_ARTIFACT_BYTES;
 
-pub const RepoPath = struct {
-    branch: []const u8,
-    repo: []const u8,
-    arch: []const u8,
-    file: []const u8,
-};
-
-pub fn parseRepoPath(url_path: []const u8) ?RepoPath {
-    const trimmed = std.mem.trimStart(u8, url_path, "/");
-    var it = std.mem.splitScalar(u8, trimmed, '/');
-    const branch = it.next() orelse return null;
-    const repo = it.next() orelse return null;
-    const arch = it.next() orelse return null;
-    const file = it.next() orelse return null;
-    if (it.next() != null) return null;
-    if (!index.isSafeRepoSegment(branch) or
-        !index.isSafeRepoSegment(repo) or
-        !index.isSafeRepoSegment(arch) or
-        !index.isSafeRepoSegment(file))
-    {
-        return null;
-    }
-    const is_idx = std.mem.eql(u8, file, "APKINDEX.tar.gz");
-    if (!is_idx and index.parseApkFilenamePkgName(file) == null) return null;
-    return .{ .branch = branch, .repo = repo, .arch = arch, .file = file };
-}
-
-fn joinRepoPath(
-    allocator: std.mem.Allocator,
-    base_dir: []const u8,
-    rp: RepoPath,
-) ![]u8 {
-    return allocator.print(
-        "{s}/{s}/{s}/{s}/{s}",
-        .{ base_dir, rp.branch, rp.repo, rp.arch, rp.file },
-    );
-}
-
-pub fn ensureRepoArtifact(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    rp: RepoPath,
-    force_refresh: bool,
-    port: u16,
-) ![]u8 {
-    const cache_path = try joinRepoPath(
-        allocator,
-        sysconfig.DEFAULT_PKG_CACHE_DIR,
-        rp,
-    );
-    errdefer allocator.free(cache_path);
-
-    if (!force_refresh) {
-        var zb: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(cache_path, &zb)) |cz| {
-            if (common.fileExistsPath(cz.ptr)) return cache_path;
-        }
-        const seed_path = try joinRepoPath(
-            allocator,
-            sysconfig.DEFAULT_APK_SEED_DIR,
-            rp,
-        );
-        if (common.toPathZ(seed_path, &zb)) |sz| {
-            if (common.fileExistsPath(sz.ptr)) {
-                allocator.free(cache_path);
-                return seed_path;
-            }
-        }
-        allocator.free(seed_path);
-    }
-
-    net_http.ensureParentDir(cache_path);
-    var rnd: [8]u8 = @splat(0x5a);
-    common.generateEntropyBytes(&rnd) catch {};
-    var tag: [16]u8 = undefined;
-    const part_z = try allocator.printSentinel(
-        "{s}.part.{s}",
-        .{ cache_path, common.bytesToHex(&rnd, &tag) },
-        0,
-    );
-    defer allocator.free(part_z);
-    if (part_z.len >= common.MAX_PATH_LEN) return error.PathTooLong;
-    var cache_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const cache_z = common.toPathZ(cache_path, &cache_z_buf) orelse
-        return error.PathTooLong;
-
-    if (net_http.isHasParent(client)) {
-        const parent_ip = net_http.resolveParentIpv4(client);
-        const req_path = try allocator.print(
-            "/{s}/{s}/{s}/{s}",
-            .{ rp.branch, rp.repo, rp.arch, rp.file },
-        );
-        defer allocator.free(req_path);
-        const resp = try net_http.httpClientRequest(
-            allocator,
-            parent_ip,
-            port,
-            "GET",
-            req_path,
-            null,
-            "",
-            MAX_APK_ARTIFACT_BYTES,
-        );
-        defer resp.deinit(allocator);
-        if (resp.status == 403) return error.UpstreamForbidden;
-        if (resp.status == 404) return error.FileNotFound;
-        if (resp.status != 200) return error.UpstreamFailed;
-        common.writeFile(part_z, resp.body) catch |werr| {
-            _ = linux.unlink(part_z.ptr);
-            return werr;
-        };
-    } else {
-        var bs_buf: [128]u8 = undefined;
-        var fetched_boot = false;
-        if (net_http.readNodeEnvValue("BOOT_SERVER", &bs_buf)) |bs_raw| {
-            const bs = std.mem.trimEnd(u8, bs_raw, "/");
-            if (std.mem.startsWith(u8, bs, "http://")) {
-                const boot_url = try allocator.print(
-                    "{s}/apk/{s}/{s}/{s}/{s}",
-                    .{ bs, rp.branch, rp.repo, rp.arch, rp.file },
-                );
-                defer allocator.free(boot_url);
-                if (image.fetchRemoteFile(boot_url, part_z.ptr)) {
-                    fetched_boot = true;
-                } else |_| _ = linux.unlink(part_z.ptr);
-            }
-        }
-        if (!fetched_boot) {
-            const url = try joinRepoPath(
-                allocator,
-                sysconfig.ALPINE_CDN_BASE_URL,
-                rp,
-            );
-            defer allocator.free(url);
-            image.fetchRemoteFile(url, part_z.ptr) catch {
-                _ = linux.unlink(part_z.ptr);
-                return error.DownloadFailed;
-            };
-        }
-    }
-
-    if (@as(isize, @bitCast(linux.rename(part_z.ptr, cache_z.ptr))) < 0) {
-        _ = linux.unlink(part_z.ptr);
-        return error.RenameFailed;
-    }
-    return cache_path;
-}
+pub const RepoPath = repo.RepoPath;
+pub const isAllowedRepoTuple = repo.isAllowedRepoTuple;
+pub const parseRepoPath = repo.parseRepoPath;
+pub const resolveBootServerUrl = repo.resolveBootServerUrl;
+pub const ensureRepoArtifact = repo.ensureRepoArtifact;
 
 fn checkChildPkgAccess(
     allocator: std.mem.Allocator,
@@ -190,25 +51,13 @@ fn checkChildPkgAccess(
     );
     defer child_pol.deinit(allocator);
 
-    var graph_opt: ?index.ApkGraph = null;
+    var graph_opt: ?index.ApkGraph = repo.loadVerifiedIndexGraph(
+        allocator,
+        client,
+        rp,
+        port,
+    ) catch null;
     defer if (graph_opt) |*g| g.deinit(allocator);
-
-    const idx_rp = RepoPath{
-        .branch = rp.branch,
-        .repo = rp.repo,
-        .arch = rp.arch,
-        .file = "APKINDEX.tar.gz",
-    };
-    if (ensureRepoArtifact(allocator, client, idx_rp, false, port)) |idx_p| {
-        defer allocator.free(idx_p);
-        if (common.readBinaryFile(idx_p, MAX_APK_ARTIFACT_BYTES)) |gz| {
-            defer common.unmapBinaryFile(gz);
-            if (index.extractApkIndexFromTarGz(allocator, gz)) |raw_idx| {
-                defer allocator.free(raw_idx);
-                graph_opt = index.ApkGraph.parse(allocator, raw_idx) catch null;
-            } else |_| {}
-        } else |_| {}
-    } else |_| {}
 
     const g_ptr: ?*const index.ApkGraph = if (graph_opt) |*g| g else null;
     return index.isPackagePermitted(
@@ -238,7 +87,6 @@ fn handleServeNodeImage(
     if (!policy.canChildPullNodeImage(allocator, client, cid)) {
         return writeForbidden(cfd, "Child policy denies nested node images\n");
     }
-    // DSX-017: serve ONLY root-owned O_NOFOLLOW image under DEFAULT_IMAGES_DIR.
     const data = image.mmapVerifiedNodeImage(
         sysconfig.DEFAULT_IMAGES_DIR,
         "diosix-node.elf",
@@ -336,11 +184,13 @@ fn handlePkgClient(
         const st: u16 = switch (err) {
             error.UpstreamForbidden => 403,
             error.FileNotFound, error.DownloadFailed => 404,
+            error.CacheQuotaExceeded => 507,
             else => 502,
         };
         const rsn = switch (st) {
             403 => "Forbidden",
             404 => "Not Found",
+            507 => "Insufficient Storage",
             else => "Bad Gateway",
         };
         common.printFmt("[pkg] cid={d} {s} {s} -> {d}\n", .{
@@ -350,6 +200,15 @@ fn handlePkgClient(
     };
     defer allocator.free(art_path);
 
+    _ = repo.verifyDownloadedArtifact(
+        allocator,
+        client,
+        rp,
+        art_path,
+        port,
+    ) catch {
+        return writeTextResp(cfd, 502, "Bad Gateway", "APK verify failed\n");
+    };
     const data = common.readBinaryFile(art_path, MAX_APK_ARTIFACT_BYTES) catch {
         return writeTextResp(cfd, 404, "Not Found", "Artifact unreadable\n");
     };
@@ -413,10 +272,7 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
     }
     defer listener.close();
 
-    // DSX-051: M-mode trap & IDS polling run in isolated `diosix-watchdog`,
-    // never co-hosted inside the :8080 HTTP proxy loop.
     tw.watchdog.ensureWatchdogDaemonStarted();
-
     const imds_fd = tw.http_trap.openImdsTrapFd();
     defer if (imds_fd >= 0) {
         _ = linux.close(imds_fd);
@@ -451,22 +307,14 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
     }
 }
 
-test "pkg/server: parseRepoPath validation and path traversal defense" {
+test "pkg/server: DSX-019 submodule wiring and DSX-044 CID auth" {
     std.testing.refAllDecls(@This());
+    _ = cache;
+    _ = repo;
+    _ = verify;
     const t = std.testing;
     const a = t.allocator;
-    const rp1 = parseRepoPath("/v3.24/main/riscv64/APKINDEX.tar.gz").?;
-    try t.expectEqualStrings("v3.24", rp1.branch);
-    try t.expectEqualStrings("APKINDEX.tar.gz", rp1.file);
-    try t.expectEqualStrings(
-        "doas-6.8.2-r8.apk",
-        parseRepoPath("/v3.24/main/riscv64/doas-6.8.2-r8.apk").?.file,
-    );
-    try t.expect(parseRepoPath("/v3.24/main/../etc/passwd") == null);
-    try t.expect(parseRepoPath("/v3.24/main/riscv64/random.txt") == null);
-    try t.expect(parseRepoPath("/v3.24/main") == null);
 
-    // DSX-044: UID 1000 local caller (CID_SELF) cannot inherit Root cid=0.
     var cl = api.DiosixClient{ .dev_fd = null, .open_err = null };
     for ([_][]const u8{
         "/v1/images/diosix-node.elf",
@@ -475,10 +323,10 @@ test "pkg/server: parseRepoPath validation and path traversal defense" {
     }) |p| {
         var pair: [2]i32 = undefined;
         const st = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-        const sp: isize = @bitCast(
-            linux.socketpair(linux.AF.UNIX, st, 0, &pair),
+        try t.expectEqual(
+            @as(isize, 0),
+            @as(isize, @bitCast(linux.socketpair(linux.AF.UNIX, st, 0, &pair))),
         );
-        try t.expectEqual(@as(isize, 0), sp);
         defer {
             _ = linux.close(pair[0]);
             _ = linux.close(pair[1]);

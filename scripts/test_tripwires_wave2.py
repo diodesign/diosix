@@ -63,7 +63,7 @@ class UdpSyslogCollector:
         self.lock = threading.Lock()
         self.stop_ev = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", port))
+        self.sock.bind(("127.0.0.1", port))
         self.sock.settimeout(0.3)
         self.thr = threading.Thread(target=self._run, daemon=True)
         self.thr.start()
@@ -122,7 +122,7 @@ class HmacWebhookCollector:
                 self.end_headers()
                 self.wfile.write(resp)
 
-        self.srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.thr = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thr.start()
 

@@ -7,8 +7,21 @@ const std = @import("std");
 const ArrayList = std.ArrayList;
 const layout = @import("../build/layout.zon");
 
+fn resolveTpmDir(b: *std.Build) []const u8 {
+    if (b.graph.environ_map.get("DIOSIX_TPM_DIR")) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    if (b.graph.environ_map.get("XDG_RUNTIME_DIR")) |xdg| {
+        if (xdg.len > 0) return b.fmt("{s}/diosix-tpm", .{xdg});
+    }
+    return ".zig-cache/diosix-tpm";
+}
+
 fn appendTpmArgs(b: *std.Build, args: *ArrayList([]const u8)) !void {
-    const sock_arg = "socket,id=chrtpm,path=" ++ layout.qemu.swtpm_socket;
+    const sock_arg = b.fmt(
+        "socket,id=chrtpm,path={s}/swtpm-sock",
+        .{resolveTpmDir(b)},
+    );
     try args.appendSlice(b.allocator, &.{
         "-chardev", sock_arg,
         "-tpmdev",  "emulator,id=tpm0,chardev=chrtpm",
@@ -106,7 +119,7 @@ pub const QemuConfig = struct {
     qemu_tpm_opt: bool,
     qemu_usb_key_opt: ?[]const u8,
     qemu_ssh_port: u16 = 2222,
-    qemu_gdb_port: u16 = 1234,
+    qemu_gdb_port: u16 = 0,
 };
 
 pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
@@ -138,7 +151,7 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     b.getInstallStep().dependOn(&create_storage_cmd.step);
 
     const net_arg = b.fmt(
-        "user,id=net0,hostfwd=tcp::{d}-:22",
+        "user,id=net0,hostfwd=tcp:127.0.0.1:{d}-:22",
         .{cfg.qemu_ssh_port},
     );
     try qemu_args.appendSlice(b.allocator, &.{
@@ -161,18 +174,17 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         "-device",
         "virtio-net-device,netdev=net0",
     });
-    if (cfg.qemu_gdb_port == 1234) {
-        try qemu_args.append(b.allocator, "-s");
-    } else if (cfg.qemu_gdb_port > 0) {
+    if (cfg.qemu_gdb_port > 0) {
         try qemu_args.appendSlice(
             b.allocator,
-            &.{ "-gdb", b.fmt("tcp::{d}", .{cfg.qemu_gdb_port}) },
+            &.{ "-gdb", b.fmt("tcp:127.0.0.1:{d}", .{cfg.qemu_gdb_port}) },
         );
     }
 
     const setup_tpm_cmd = b.addSystemCommand(
         &.{ "bash", layout.qemu.swtpm_script, "start" },
     );
+    setup_tpm_cmd.setEnvironmentVariable("DIOSIX_TPM_DIR", resolveTpmDir(b));
     const opt_tpm_step: ?*std.Build.Step =
         if (cfg.qemu_tpm_opt) &setup_tpm_cmd.step else null;
 

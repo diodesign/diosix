@@ -253,19 +253,19 @@ pub fn buildRiscvGuestDtb(
     );
 
     const guest_cpus: usize = if (guest_arch != .riscv64) 1 else cpu_count;
-    const mitigations = if (guest_arch != .riscv64)
-        " mitigations=off clocksource=riscv_clocksource"
+    const arch_args = if (guest_arch != .riscv64)
+        " clocksource=riscv_clocksource"
     else
         "";
     const bootargs = if (host_bootargs.len > 0)
         try cpu_allocator.print(
             BASE_RISCV_BOOTARGS ++ " {s}",
-            .{ guest_cpus, mitigations, host_bootargs },
+            .{ guest_cpus, arch_args, host_bootargs },
         )
     else
         try cpu_allocator.print(
             BASE_RISCV_BOOTARGS,
-            .{ guest_cpus, mitigations },
+            .{ guest_cpus, arch_args },
         );
     defer cpu_allocator.free(bootargs);
 
@@ -456,6 +456,34 @@ pub fn buildRiscvGuestDtb(
     }
 
     return device_tree.toBlob();
+}
+
+test "DSX-076: guest DTB bootargs never emit mitigations=off" {
+    const a = std.testing.allocator;
+    const P = dt.DeviceTreeProperty;
+    for ([_]guest.TargetArch{ .riscv64, .riscv32 }) |arch| {
+        const tree = try dt.DeviceTree.init(a);
+        defer tree.deinit();
+        try tree.editProperty("/", "#address-cells", try P.fromU32(a, 2));
+        try tree.editProperty("/", "#size-cells", try P.fromU32(a, 2));
+        try tree.editProperty("/cpus/cpu@0", "reg", try P.fromU32(a, 0));
+        var harts: [2]usize = @splat(0);
+        const blob = try buildRiscvGuestDtb(
+            a,
+            tree,
+            arch,
+            0x8000_0000,
+            0x1000_0000,
+            1,
+            "diosix.mode=live",
+            &harts,
+        );
+        defer a.free(blob);
+        const args = try (try tree.getProperty("/chosen", "bootargs")).asText();
+        try std.testing.expect(
+            std.mem.indexOf(u8, args, "mitigations=off") == null,
+        );
+    }
 }
 
 test "guest/dtb declarations and submodule tests" {

@@ -21,6 +21,8 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "scripts" / "lib"))
+import swarm_image  # noqa: E402
 from lib.swarm_harness import pick_free_port  # noqa: E402
 
 CTL_BIN = REPO / "zig-out/bin/diosix-ctl"
@@ -303,7 +305,120 @@ class ApplianceQemu:
         self.err_f.close()
 
 
+def test_symlink_refusals():
+    """DSX-040: Refuse symlinked --key-dir, <out_dir>/keys, and --out paths."""
+    with tempfile.TemporaryDirectory(prefix="diosix-dsx040-") as td:
+        root = pathlib.Path(td)
+        fake_hv = root / "vmdiosix"
+        fake_elf = root / "diosix-node.elf"
+        fake_ctl = root / "diosix-ctl"
+        for p in (fake_hv, fake_elf, fake_ctl):
+            p.write_bytes(b"stub")
+        fake_ctl.chmod(0o755)
+        base_cmd = [
+            sys.executable,
+            "-B",
+            str(COMPILER),
+            str(REPO / "swarms/ha-service-mesh"),
+            "--hypervisor",
+            str(fake_hv),
+            "--node-elf",
+            str(fake_elf),
+            "--ctl",
+            str(fake_ctl),
+        ]
+
+        # 1. Symlinked --key-dir must be refused before chmod or key creation.
+        victim_dir = root / "victim_keys"
+        victim_dir.mkdir(mode=0o755)
+        victim_dir.chmod(0o755)
+        key_link = root / "keys_link"
+        key_link.symlink_to(victim_dir)
+        r_kd = subprocess.run(
+            [*base_cmd, "--out", str(root / "ok1.img"), "--key-dir", str(key_link)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        assert r_kd.returncode != 0, "Symlinked --key-dir must fail"
+        assert "symlink" in r_kd.stderr.lower(), r_kd.stderr
+        assert stat.S_IMODE(victim_dir.stat().st_mode) == 0o755
+        assert list(victim_dir.iterdir()) == []
+
+        # 2. Dangling symlink --key-dir must be refused.
+        dangling_kd = root / "dangling_keys"
+        dangling_kd.symlink_to(root / "nonexistent_dir")
+        r_dkd = subprocess.run(
+            [*base_cmd, "--out", str(root / "ok2.img"), "--key-dir", str(dangling_kd)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        assert r_dkd.returncode != 0, "Dangling --key-dir symlink must fail"
+        assert "symlink" in r_dkd.stderr.lower(), r_dkd.stderr
+
+        # 3. Pre-planted <out_dir>/keys symlink must be refused.
+        out_sub = root / "out_sub"
+        out_sub.mkdir()
+        victim_default = root / "victim_default_keys"
+        victim_default.mkdir(mode=0o755)
+        victim_default.chmod(0o755)
+        (out_sub / "keys").symlink_to(victim_default)
+        r_def = subprocess.run(
+            [*base_cmd, "--out", str(out_sub / "mesh.img")],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        assert r_def.returncode != 0, "Pre-planted <out_dir>/keys symlink must fail"
+        assert "symlink" in r_def.stderr.lower(), r_def.stderr
+        assert stat.S_IMODE(victim_default.stat().st_mode) == 0o755
+        assert list(victim_default.iterdir()) == []
+
+        # 4. Symlinked --out (intact and dangling) must be refused.
+        victim_file = root / "victim.img"
+        victim_file.write_bytes(b"SENTINEL_UNTOUCHED")
+        out_link = root / "out_link.img"
+        out_link.symlink_to(victim_file)
+        r_out = subprocess.run(
+            [*base_cmd, "--out", str(out_link)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        assert r_out.returncode != 0, "Symlinked --out must fail"
+        assert "symlink" in r_out.stderr.lower(), r_out.stderr
+        assert victim_file.read_bytes() == b"SENTINEL_UNTOUCHED"
+
+        dangling_out = root / "dangling_out.img"
+        dangling_out.symlink_to(root / "no_such_target.img")
+        r_dout = subprocess.run(
+            [*base_cmd, "--out", str(dangling_out)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        assert r_dout.returncode != 0, "Dangling --out symlink must fail"
+        assert "symlink" in r_dout.stderr.lower(), r_dout.stderr
+
+        # 5. Direct assemble_gpt_image() must refuse symlink out_img in both modes.
+        for sens in (False, True):
+            try:
+                swarm_image.assemble_gpt_image(
+                    fake_hv, fake_elf, out_link, 1, 1, sensitive=sens
+                )
+            except RuntimeError as exc:
+                assert "symlink" in str(exc).lower(), str(exc)
+            else:
+                raise AssertionError(
+                    f"assemble_gpt_image(sensitive={sens}) accepted symlink"
+                )
+        assert victim_file.read_bytes() == b"SENTINEL_UNTOUCHED"
+    print("✓ DSX-040 symlink refusal unit tests passed", flush=True)
+
+
 def test_compile_and_tamper():
+    test_symlink_refusals()
     shutil.rmtree(OUT_DIR, ignore_errors=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -329,13 +444,41 @@ def test_compile_and_tamper():
     print(f"✓ Compiled ha-service-mesh in {elapsed:.2f}s", flush=True)
 
     run_sh = OUT_DIR / "run-ha-service-mesh.sh"
-    op_key = OUT_DIR / "ha-service-mesh-operator-key"
-    prin_key = OUT_DIR / "ha-service-mesh-principal.key"
+    key_dir = OUT_DIR / "keys"
+    op_key = key_dir / "ha-service-mesh-operator-key"
+    prin_key = key_dir / "ha-service-mesh-principal.key"
     assert mesh_img.is_file() and run_sh.is_file()
+    assert key_dir.is_dir() and stat.S_IMODE(key_dir.stat().st_mode) == 0o700
     assert op_key.is_file() and prin_key.is_file()
+    assert not (OUT_DIR / "ha-service-mesh-operator-key").exists()
+    assert not (OUT_DIR / "ha-service-mesh-principal.key").exists()
     assert stat.S_IMODE(op_key.stat().st_mode) == 0o600
     assert stat.S_IMODE(prin_key.stat().st_mode) == 0o600
     assert subprocess.run(["sh", "-n", str(run_sh)]).returncode == 0
+
+    # DSX-040: Credentialed image with --embed-llm-key must be mode 0o600.
+    cred_f = OUT_DIR / ".tmp-cred.secret"
+    cred_f.write_text('OPENROUTER_API_KEY="sk-or-v1-test-dummy-0000"\n')
+    cred_img = OUT_DIR / "ha-cred-riscv64.img"
+    res_cred = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(COMPILER),
+            str(REPO / "swarms/ha-service-mesh"),
+            "--out",
+            str(cred_img),
+            "--embed-llm-key",
+            str(cred_f),
+        ],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+    )
+    cred_f.unlink(missing_ok=True)
+    assert res_cred.returncode == 0, res_cred.stderr
+    assert stat.S_IMODE(cred_img.stat().st_mode) == 0o600
+    cred_img.unlink(missing_ok=True)
 
     sec_img = OUT_DIR / "secops-sentinel-riscv64.img"
     res2 = subprocess.run(
@@ -485,4 +628,7 @@ def run_suite():
 
 
 if __name__ == "__main__":
-    run_suite()
+    if "--unit-only" in sys.argv[1:]:
+        test_symlink_refusals()
+    else:
+        run_suite()

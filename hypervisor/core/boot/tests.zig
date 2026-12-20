@@ -199,3 +199,139 @@ test "DSX-005: multi-string NUL-separated compatible properties fail closed" {
     passthrough.handleMapChildMmio(&rvc, &tctx, 0x8000_0000);
     try t.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
 }
+
+test "boot policy UART discovery via stdout-path and aliases" {
+    const testing = std.testing;
+    const saved_u = riscv.uart_base;
+    const saved_sh = riscv.uart_reg_shift;
+    const saved_w = riscv.uart_reg_io_width;
+    const saved_sf = riscv.uart_is_sifive;
+    defer {
+        riscv.uart_base = saved_u;
+        riscv.uart_reg_shift = saved_sh;
+        riscv.uart_reg_io_width = saved_w;
+        riscv.uart_is_sifive = saved_sf;
+        passthrough.resetForTest();
+        sv39x4.policy.resetHostMmioDenylist();
+    }
+
+    const a = testing.allocator;
+    const P = dt.DeviceTreeProperty;
+    const t1 = try dt.DeviceTree.init(a);
+    defer t1.deinit();
+    const u = "/soc/uart@0";
+    const s0 = "/soc/serial@10000000";
+    try t1.editProperty("/soc", "#address-cells", try P.fromU32(a, 1));
+    try t1.editProperty("/soc", "#size-cells", try P.fromU32(a, 1));
+    try t1.editProperty(u, "compatible", try P.fromText(a, "ns16550a"));
+    try t1.editProperty(u, "status", try P.fromText(a, "disabled"));
+    try t1.editProperty(u, "reg", try P.fromMultiU32(a, &.{ 0x20000000, 16 }));
+    try t1.editProperty(s0, "compatible", try P.fromText(a, "mrvl,pxa-uart"));
+    try t1.editProperty(s0, "reg", try P.fromMultiU32(a, &.{ 0x10000000, 16 }));
+    try t1.editProperty("/chosen", "stdout-path", try P.fromText(a, s0));
+    try policy.discoverHostPeripherals(t1);
+    try testing.expectEqual(@as(?usize, 0x10000000), riscv.uart_base);
+    try testing.expectEqual(@as(u3, 2), riscv.uart_reg_shift);
+    try testing.expectEqual(@as(u8, 4), riscv.uart_reg_io_width);
+    try testing.expect(!riscv.uart_is_sifive);
+
+    const t2 = try dt.DeviceTree.init(a);
+    defer t2.deinit();
+    const sf = "/soc/serial@10010000";
+    try t2.editProperty("/soc", "#address-cells", try P.fromU32(a, 1));
+    try t2.editProperty(sf, "compatible", try P.fromText(a, "sifive,uart0"));
+    try t2.editProperty(sf, "reg", try P.fromMultiU32(a, &.{ 0x10010000, 16 }));
+    try t2.editProperty("/aliases", "serial0", try P.fromText(a, sf));
+    try t2.editProperty("/chosen", "stdout-path", try P.fromText(a, "serial0"));
+    try policy.discoverHostPeripherals(t2);
+    try testing.expectEqual(@as(?usize, 0x10010000), riscv.uart_base);
+    try testing.expect(riscv.uart_is_sifive);
+}
+
+test "DSX-076: sanitizeBootargs sums_digest and allow_insecure_boot_server" {
+    const testing = std.testing;
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings(
+        "diosix.mode=dev diosix.ui=gui",
+        policy.sanitizeBootargs(&buf, "  diosix.mode=dev\n\tdiosix.ui=gui  "),
+    );
+    try testing.expectEqualStrings(
+        "diosix.mode=live diosix.ui=tui",
+        policy.sanitizeBootargs(
+            &buf,
+            "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui",
+        ),
+    );
+
+    const sha256_hex =
+        "0123456789abcdef0123456789abcdef" ++
+        "0123456789abcdef0123456789abcdef";
+    const sha384_hex =
+        "fedcba9876543210fedcba9876543210" ++
+        "fedcba9876543210fedcba9876543210" ++
+        "fedcba9876543210fedcba9876543210";
+
+    // Valid sha256:<64-hex>, sha384:<96-hex>, bare hex, and opt-in 0/1 pass.
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.sums_digest=sha256:" ++ sha256_hex,
+    ));
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.sums_digest=sha384:" ++ sha384_hex,
+    ));
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.sums_digest=" ++ sha256_hex,
+    ));
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.sums_digest=" ++ sha384_hex,
+    ));
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.allow_insecure_boot_server=1",
+    ));
+    try testing.expect(policy.isAllowedBootarg(
+        "diosix.allow_insecure_boot_server=0",
+    ));
+
+    // Invalid digests and invalid boolean values are rejected.
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=sha256:bad!",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=sha256:aa",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=sha384:" ++ sha256_hex,
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=md5:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=deadbeef01",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.sums_digest=not_hex!",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.allow_insecure_boot_server=2",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.allow_insecure_boot_server=true",
+    ));
+    try testing.expect(!policy.isAllowedBootarg(
+        "diosix.allow_insecure_boot_server=",
+    ));
+
+    var sbuf: [256]u8 = undefined;
+    const hostile =
+        "console=ttyS0,115200 earlycon init=/bin/sh rdinit=/bin/sh " ++
+        "mitigations=off ipv6.disable=0 single emergency root=/dev/sda " ++
+        "diosix.unknown=1 diosix.mode=evil diosix.mode=diskless " ++
+        "diosix.allow_insecure_boot_server=2 " ++
+        "diosix.allow_insecure_boot_server=1 " ++
+        "diosix.sums_digest=sha256:bad! " ++
+        "diosix.sums_digest=sha384:" ++ sha384_hex;
+    try testing.expectEqualStrings(
+        "diosix.mode=diskless diosix.allow_insecure_boot_server=1 " ++
+            "diosix.sums_digest=sha384:" ++ sha384_hex,
+        policy.sanitizeBootargs(&sbuf, hostile),
+    );
+}

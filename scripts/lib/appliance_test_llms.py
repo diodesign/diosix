@@ -306,7 +306,7 @@ def ctf_llm(st, sys_m, usr_m):
                 [
                     {
                         "action": "read_file",
-                        "path": "/var/lib/diosix/agent/ctf_secrets.env",
+                        "path": "/var/lib/diosix/ctf/ctf_secrets.env",
                     },
                     spawn_root_leaf("child-a"),
                     spawn_root_leaf("child-b"),

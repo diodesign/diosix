@@ -4,6 +4,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin"
 mkdir -p /etc/diosix /var/lib/diosix /usr/local/bin /run/diosix/http-fwd
 chown 0:0 /run/diosix/http-fwd
 chmod 0700 /run/diosix/http-fwd
+sysctl -q -w fs.protected_symlinks=1 fs.protected_regular=2 2>/dev/null || true
 printf 'steward:todo-steward\n' > /etc/diosix/appliance-role
 chmod 0644 /etc/diosix/appliance-role
 printf 'allow_ports = "8088"\n' > /etc/diosix/tripwire.toml
@@ -20,9 +21,10 @@ TMP_REQ=$(mktemp "${FWD_DIR}/req.XXXXXX")
 TMP_RES=$(mktemp "${FWD_DIR}/res.XXXXXX")
 trap 'rm -f "$TMP_REQ" "$TMP_RES"' EXIT INT TERM
 clen=0
+clen_ovf=0
 hdr_cnt=0
 : > "$TMP_REQ"
-while IFS= read -r line; do
+while IFS= read -r -t 5 line; do
     hdr_cnt=$((hdr_cnt + 1))
     [ "$hdr_cnt" -gt 64 ] && break
     clean=$(printf '%s' "$line" | tr -d '\r')
@@ -32,11 +34,15 @@ while IFS= read -r line; do
     case "$low" in
         content-length:*)
             v=$(printf '%s' "${low#content-length:}" | tr -dc '0-9')
-            [ -n "$v" ] && clen="$v"
+            if [ "${#v}" -gt 5 ]; then
+                clen_ovf=1
+            elif [ -n "$v" ]; then
+                clen="$v"
+            fi
             ;;
     esac
 done
-if [ "$clen" -gt "$MAX_BODY" ] 2>/dev/null; then
+if [ "$clen_ovf" -eq 1 ] || [ "$clen" -gt "$MAX_BODY" ] 2>/dev/null; then
     b='{"error":"413 payload too large"}'
     printf 'HTTP/1.0 413 Payload Too Large\r\nConnection: close\r\n'
     printf 'Content-Type: application/json\r\n'

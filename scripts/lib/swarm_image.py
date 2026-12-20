@@ -6,6 +6,7 @@
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 
 
@@ -319,7 +320,9 @@ def build_data_image(tmp_dir, staging_dir, req_data_mb):
     return data_img, data_mb
 
 
-def assemble_gpt_image(esp_img, data_img, out_img, esp_mb, data_mb):
+def assemble_gpt_image(
+    esp_img, data_img, out_img, esp_mb, data_mb, sensitive=False
+):
     esp_start = 4096
     esp_sectors = esp_mb * 1024 * 1024 // 512
     data_start = esp_start + esp_sectors
@@ -328,7 +331,31 @@ def assemble_gpt_image(esp_img, data_img, out_img, esp_mb, data_mb):
     esp_type = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
     data_type = "0FC63DE6-8442-43D4-BA40-5242857580A6"
 
+    out_img = Path(os.path.abspath(str(out_img)))
+    if out_img.is_symlink():
+        raise RuntimeError(f"Refusing symlink output image path: {out_img}")
+    if out_img.parent.is_symlink():
+        raise RuntimeError(
+            f"Refusing symlink output directory: {out_img.parent}"
+        )
     out_img.parent.mkdir(parents=True, exist_ok=True)
+    # DSX-040: Open output image with O_NOFOLLOW (and 0o600 when credentialed)
+    # before writing so symlinks are never followed and credentialed images
+    # are never world-readable.
+    init_mode = 0o600 if sensitive else 0o644
+    flags = (
+        os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(str(out_img), flags, init_mode)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(
+                f"Refusing non-regular output image path: {out_img}"
+            )
+        if sensitive:
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     run_cmd(["truncate", "-s", f"{total_mb}M", str(out_img)])
     script = (
         "label: gpt\nunit: sectors\nsector-size: 512\n\n"
@@ -369,6 +396,17 @@ def assemble_gpt_image(esp_img, data_img, out_img, esp_mb, data_mb):
             "status=none",
         ]
     )
+    if sensitive:
+        fd = os.open(str(out_img), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fchmod(fd, 0o600)
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            if (mode & 0o077) != 0:
+                raise RuntimeError(
+                    f"Credentialed image {out_img} has unsafe mode {oct(mode)}"
+                )
+        finally:
+            os.close(fd)
     return total_mb
 
 

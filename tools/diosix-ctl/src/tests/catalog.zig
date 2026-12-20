@@ -61,7 +61,9 @@ test "isValidImageName and isValidUrl security sanitization" {
     try testing.expect(
         isValidUrl("https://images.diosix.org/26.2/riscv64/steward.elf"),
     );
-    try testing.expect(isValidUrl("http://mirror.example.org/freebsd.iso"));
+    try testing.expect(!isValidUrl("http://mirror.example.org/freebsd.iso"));
+    try testing.expect(!isValidUrl("file:///var/lib/diosix/../etc/passwd"));
+    try testing.expect(isValidUrl("file:///var/lib/diosix/images/node.elf"));
     try testing.expect(!isValidUrl("ftp://mirror.example.org/file.iso"));
     try testing.expect(!isValidUrl("https://example.org/bad\"url"));
     try testing.expect(!isValidUrl("https://example.org/bad;id"));
@@ -82,9 +84,15 @@ test "computeSha256Hex, verifySha256Hex, and hasPinnedSha256" {
     try testing.expect(!verifySha256Hex("tampered", empty_sha));
     try testing.expect(!verifySha256Hex("", "not-a-valid-sha256"));
 
+    var sha384_buf: [catalog.SHA384_HEX_LEN]u8 = undefined;
+    const abc_384 = catalog.computeSha384Hex("abc", &sha384_buf);
+    try testing.expect(catalog.verifyDigestHex("abc", abc_384));
+    try testing.expect(!catalog.verifyDigestHex("abd", abc_384));
+
     for (OFFICIAL_CATALOG) |entry| {
         try testing.expect(hasPinnedSha256(entry));
         try testing.expect(isValidUrl(entry.url));
+        try testing.expect(catalog.isImmutableCatalogUrl(entry.url));
         try testing.expect(isValidImageName(entry.filename));
     }
 }

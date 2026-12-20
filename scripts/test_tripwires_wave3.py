@@ -37,7 +37,7 @@ TUNNEL_SUB = "k9m2p7q4r8t5v3w6x2y7z4a3b5c6d7e2f4g5h6j7k2"
 def pick_free_udp_port():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.bind(("0.0.0.0", 0))
+        s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
     finally:
         s.close()
@@ -102,7 +102,7 @@ class MockUpstreamDnsServer:
         self.lock = threading.Lock()
         self.stop_ev = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", port))
+        self.sock.bind(("127.0.0.1", port))
         self.sock.settimeout(0.3)
         self.thr = threading.Thread(target=self._run, daemon=True)
         self.thr.start()

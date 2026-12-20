@@ -34,6 +34,17 @@ if [ ! -f "$HYPERVISOR_BIN" ]; then
     echo "Run './scripts/build.sh' first to compile the hypervisor." >&2
     exit 1
 fi
+if [ ! -f "$KERNEL_ELF" ]; then
+    echo -e "${YELLOW}Error: Missing guest image at $KERNEL_ELF${RESET}" >&2
+    exit 1
+fi
+if [ -n "${DIOSIX_EXPECTED_SUMS_DIGEST:-}" ]; then
+    ACTUAL_DIGEST=$(sha256sum "$HYPERVISOR_BIN" "$KERNEL_ELF" | sha256sum | awk '{print $1}')
+    if [ "$ACTUAL_DIGEST" != "$DIOSIX_EXPECTED_SUMS_DIGEST" ]; then
+        echo -e "${YELLOW}Error: Input digest mismatch (DSX-103).${RESET}" >&2
+        exit 1
+    fi
+fi
 
 mkdir -p "$(dirname "$OUT_IMG")"
 TMP_DIR=$(mktemp -d -p "$(dirname "$OUT_IMG")")
@@ -242,6 +253,7 @@ MODE="live"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 SERIAL_LOG="${DIR}/serial.log"
 SSH_KEY="${DIR}/.diosix-ssh-key"
+HOST_KEY_PIN="${DIOSIX_KNOWN_HOSTS:-}"
 RC_MODE="${DIOSIX_RC_MODE:-}"
 if [ -z "$RC_MODE" ]; then
     if [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
@@ -249,7 +261,7 @@ if [ -z "$RC_MODE" ]; then
     elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
         RC_MODE="search"
     else
-        RC_MODE="local"
+        RC_MODE="off"
     fi
 fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
@@ -263,13 +275,38 @@ require_arg() {
     fi
 }
 
+is_valid_port() {
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+check_port_free() {
+    local port="$1" purpose="$2"
+    if ! python3 -B -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$port" 2>/dev/null; then
+        echo "Error: Host TCP port 127.0.0.1:${port} (${purpose}) is in use." >&2
+        exit 1
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) DEMO="cli"; shift ;;
         --rc-mode) require_arg "$1" $#; RC_MODE="$2"; shift 2 ;;
         --no-rc) RC_MODE="off"; shift ;;
         --load-rc) RC_MODE="search"; shift ;;
-        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; RC_MODE="local"; shift 2 ;;
+        --known-hosts) require_arg "$1" $#; HOST_KEY_PIN="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
         --ssh-key) require_arg "$1" $#; SSH_KEY="$2"; shift 2 ;;
@@ -279,6 +316,12 @@ while [ $# -gt 0 ]; do
         *) EXTRA+=("$1"); shift ;;
     esac
 done
+
+if ! is_valid_port "$SSH_PORT"; then
+    echo "Error: Invalid --ssh-port '${SSH_PORT}' (expected 1-65535)." >&2
+    exit 1
+fi
+check_port_free "$SSH_PORT" "SSH forwarding"
 
 case "$RC_MODE" in
     local|search|off) ;;
@@ -349,11 +392,21 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
-touch "$KNOWN_HOSTS"
-chmod 600 "$KNOWN_HOSTS"
-ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
-    >/dev/null 2>&1 || true
+if [ -n "$HOST_KEY_PIN" ]; then
+    KNOWN_HOSTS="$HOST_KEY_PIN"
+    if [ ! -s "$KNOWN_HOSTS" ]; then
+        echo "Error: Pinned known_hosts file missing or empty: $KNOWN_HOSTS" >&2
+        exit 1
+    fi
+    PROBE_STRICT="yes"
+else
+    KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
+    touch "$KNOWN_HOSTS"
+    chmod 600 "$KNOWN_HOSTS"
+    ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
+        >/dev/null 2>&1 || true
+    PROBE_STRICT="accept-new"
+fi
 
 echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
@@ -369,18 +422,28 @@ qemu-system-riscv64 \
     </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
 
-SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+PROBE_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking="$PROBE_STRICT" \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
+SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=yes \
     -o KexAlgorithms=mlkem768x25519-sha256 \
     -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
 DEADLINE=$(($(date +%s) + 120))
+READY=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     qemu_has_exited && exit 1
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
+    if ssh -o BatchMode=yes "${PROBE_OPTS[@]}" root@127.0.0.1 true \
        >/dev/null 2>&1; then
+        READY=1
         break
     fi
     sleep 1
 done
+
+if [ "$READY" -ne 1 ]; then
+    echo "Error: Timed out waiting for SSH on 127.0.0.1:${SSH_PORT}." >&2
+    exit 1
+fi
 
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
@@ -421,6 +484,8 @@ exit "$SSH_RC"
 EOF
 chmod +x "$RUN_QEMU_SH"
 
+sha384sum "$OUT_IMG" > "${OUT_IMG}.sha384"
+sha384sum -c "${OUT_IMG}.sha384" >/dev/null
 echo ""
 echo -e "${BOLD}${GREEN}✓ Live & Installer disk image built!${RESET}"
 IMG_SZ=$(du -h "$OUT_IMG" | cut -f1)

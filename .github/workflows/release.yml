@@ -7,8 +7,10 @@ on:
       - '2*'
   workflow_dispatch:
 
+# DSX-064: Least-privilege top-level GITHUB_TOKEN; write/attestation scopes are
+# isolated strictly to the artifact-only publish-release job.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,30 +21,46 @@ jobs:
     name: Build and package RISC-V 64-bit release bundle
     timeout-minutes: 120
     runs-on: self-hosted
+    permissions:
+      contents: read
+    env:
+      DOCKER_IMG: diosix-release-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_VOL: diosix-release-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           clean: true
+          persist-credentials: false
 
       - name: Build Ubuntu 26.04 release container
         run: >-
           docker build -f dockerfiles/ubuntu-26.04.Dockerfile
-          -t diosix-release-ubuntu .
+          -t "$DOCKER_IMG" .
+
+      - name: Verify container hygiene (no .git or secret material)
+        run: |
+          docker run --rm "$DOCKER_IMG" sh -ec '
+            test "$(id -u)" -ne 0
+            test ! -e /diosix/.git
+            test ! -e /diosix/.diosixrc
+            test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+          '
 
       - name: Verify formatting and unit tests
         run: |
-          docker run --rm diosix-release-ubuntu sh -ec '
+          docker run --rm "$DOCKER_IMG" sh -ec '
             zig fmt --check build.zig build hypervisor tools scripts
             ./scripts/build.sh test --summary all
           '
 
       - name: Build editions, live images, and standalone release bundles
         run: |
-          docker volume rm -f diosix-release-zig-out >/dev/null 2>&1 || true
+          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
-            -v diosix-release-zig-out:/diosix/zig-out \
-            diosix-release-ubuntu sh -ec '
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" sh -ec '
               for ed in core personal swarm; do
                 ./scripts/build.sh -Dedition="$ed"
                 ./scripts/package_release.sh riscv64 "$ed"
@@ -52,36 +70,85 @@ jobs:
       - name: Run full-stack QEMU integration tests
         run: |
           docker run --rm \
-            -v diosix-release-zig-out:/diosix/zig-out \
-            diosix-release-ubuntu python3 scripts/test_manifest_integration.py
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" python3 scripts/test_manifest_integration.py
 
-      - name: Export release artifacts from container volume
+      - name: Export and verify release artifacts from container volume
         run: |
           rm -rf dist && mkdir -p dist
-          CID=$(docker create -v diosix-release-zig-out:/zig-out \
-            diosix-release-ubuntu)
+          CID=$(docker create -v "${DOCKER_VOL}:/zig-out" "$DOCKER_IMG")
           docker cp "${CID}:/zig-out/release/." dist/
           docker rm -f "$CID"
+          (
+            cd dist
+            sha384sum *.tar.xz > SHA384SUMS
+            sha384sum -c SHA384SUMS
+            for f in *.tar.xz.sha256; do sha256sum -c "$f"; done
+            for f in *.tar.xz.sha384; do sha384sum -c "$f"; done
+          )
           ls -lh dist/
 
-      - name: Publish GitHub Release assets on tag push
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Upload verified release artifacts for isolated publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: diosix-release-riscv64
+          path: |
+            dist/*.tar.xz
+            dist/*.tar.xz.sha256
+            dist/*.tar.xz.sha384
+            dist/SHA384SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up Docker image and run-scoped build volume
+        if: always()
+        run: |
+          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker rmi "$DOCKER_IMG" || true
+
+  publish-release:
+    name: Attest provenance and publish GitHub Release
+    needs: release-riscv64
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: diosix-release-riscv64
+          path: dist
+
+      - name: Verify SHA-256 and SHA-384 checksums before publishing
+        run: |
+          cd dist
+          sha384sum -c SHA384SUMS
+          for f in *.tar.xz.sha256; do sha256sum -c "$f"; done
+          for f in *.tar.xz.sha384; do sha384sum -c "$f"; done
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.xz
+            dist/SHA384SUMS
+
+      - name: Publish GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
-              dist/*.tar.xz dist/*.tar.xz.sha256 --clobber
+              dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sha384 \
+              dist/SHA384SUMS --clobber
           else
             gh release create "$TAG_NAME" \
-              dist/*.tar.xz dist/*.tar.xz.sha256 \
+              dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sha384 \
+              dist/SHA384SUMS \
               --title "Diosix ${TAG_NAME}" \
               --generate-notes
           fi
-
-      - name: Clean up Docker image and build volume
-        if: always()
-        run: |
-          docker volume rm -f diosix-release-zig-out >/dev/null 2>&1 || true
-          docker rmi diosix-release-ubuntu || true

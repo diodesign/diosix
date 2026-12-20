@@ -43,15 +43,87 @@ pub fn computeRootVmVcpuCount(host_cpu_count: usize) usize {
     );
 }
 
-fn isForbiddenConsoleArg(tok: []const u8) bool {
-    return std.mem.startsWith(u8, tok, "console=") or
-        std.mem.eql(u8, tok, "earlycon") or
-        std.mem.startsWith(u8, tok, "earlycon=");
+const AllowedKey = enum {
+    mode,
+    ui,
+    demo,
+    swarm,
+    swarm_ip,
+    swarm_peers,
+    mgmt_ip,
+    mgmt_mac,
+    boot_server,
+    sums_digest,
+    ssh_pubkey,
+    dev_keys,
+    agent,
+    decoy,
+    allow_insecure_boot_server,
+};
+const AllowedMode = enum { dev, live, install, diskless, persistent };
+const AllowedUi = enum { gui, tui, cli };
+const DigestAlg = enum { sha256, sha384 };
+
+fn isSafeArgValue(val: []const u8, hex_only: bool) bool {
+    if (val.len == 0) return false;
+    for (val) |ch| {
+        if (hex_only) {
+            if (!std.ascii.isHex(ch)) return false;
+        } else if (!std.ascii.isAlphanumeric(ch) and
+            std.mem.indexOfScalar(u8, "._:/,+-=@", ch) == null)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isValidSumsDigest(val: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, val, ':')) |colon| {
+        const alg = std.meta.stringToEnum(DigestAlg, val[0..colon]) orelse
+            return false;
+        const hex = val[colon + 1 ..];
+        const want_len: usize = switch (alg) {
+            .sha256 => 64,
+            .sha384 => 96,
+        };
+        return hex.len == want_len and isSafeArgValue(hex, true);
+    }
+    return (val.len == 64 or val.len == 96) and isSafeArgValue(val, true);
+}
+
+/// Strict DSX-076 allowlist for host-supplied `/chosen/bootargs` tokens.
+pub fn isAllowedBootarg(tok: []const u8) bool {
+    if (!std.mem.startsWith(u8, tok, "diosix.")) return false;
+    const rest = tok["diosix.".len..];
+    const eq = std.mem.indexOfScalar(u8, rest, '=') orelse return false;
+    const key = std.meta.stringToEnum(AllowedKey, rest[0..eq]) orelse
+        return false;
+    const val = rest[eq + 1 ..];
+    return switch (key) {
+        .mode => std.meta.stringToEnum(AllowedMode, val) != null,
+        .ui => std.meta.stringToEnum(AllowedUi, val) != null,
+        .demo => std.mem.eql(u8, val, "cli"),
+        .swarm,
+        .dev_keys,
+        .agent,
+        .decoy,
+        .allow_insecure_boot_server,
+        => std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "1"),
+        .sums_digest => isValidSumsDigest(val),
+        .swarm_ip,
+        .swarm_peers,
+        .mgmt_ip,
+        .mgmt_mac,
+        .boot_server,
+        .ssh_pubkey,
+        => isSafeArgValue(val, false),
+    };
 }
 
 /// Sanitizes host-supplied `/chosen/bootargs` by stripping control characters,
-/// collapsing consecutive whitespace, dropping host console/earlycon flags,
-/// and bounding length to `buf.len`.
+/// collapsing consecutive whitespace, keeping only strictly allowlisted
+/// `diosix.*` parameters, and bounding length to `buf.len`.
 pub fn sanitizeBootargs(buf: []u8, raw: []const u8) []const u8 {
     var out_len: usize = 0;
     var i: usize = 0;
@@ -65,17 +137,15 @@ pub fn sanitizeBootargs(buf: []u8, raw: []const u8) []const u8 {
         {}
         if (i == start) break;
         const tok = raw[start..i];
-        if (isForbiddenConsoleArg(tok)) continue;
+        if (!isAllowedBootarg(tok)) continue;
         const need_space: usize = if (out_len > 0) 1 else 0;
-        if (out_len + need_space >= buf.len) break;
+        if (out_len + need_space + tok.len > buf.len) break;
         if (need_space > 0) {
             buf[out_len] = ' ';
             out_len += 1;
         }
-        const take = @min(buf.len - out_len, tok.len);
-        @memcpy(buf[out_len .. out_len + take], tok[0..take]);
-        out_len += take;
-        if (take < tok.len) break;
+        @memcpy(buf[out_len .. out_len + tok.len], tok);
+        out_len += tok.len;
     }
     return buf[0..out_len];
 }
@@ -204,26 +274,11 @@ fn readRegRange(
 
 fn isCriticalForbiddenCompat(compat: []const u8) bool {
     const needles = [_][]const u8{
-        "clint",
-        "plic",
-        "riscv,aplic",
-        "riscv,imsics",
-        "riscv,iommu",
-        "riscv,iopmp",
-        "pci-host-ecam",
-        "pci-host-cam",
-        "pcie",
-        "tpm",
-        "syscon",
-        "sifive,test",
-        "reboot",
-        "poweroff",
-        "watchdog",
-        "wdt",
-        "uart",
-        "ns16550",
-        "serial",
-        "clock-controller",
+        "clint",            "plic",        "riscv,aplic",   "riscv,imsics",
+        "riscv,iommu",      "riscv,iopmp", "pci-host-ecam", "pci-host-cam",
+        "pcie",             "tpm",         "syscon",        "sifive,test",
+        "reboot",           "poweroff",    "watchdog",      "wdt",
+        "uart",             "ns16550",     "serial",        "clock-controller",
         "reset-controller",
     };
     return compatListContainsAny(compat, &needles);
@@ -231,13 +286,7 @@ fn isCriticalForbiddenCompat(compat: []const u8) bool {
 
 fn isStage2ExcludedCompat(compat: []const u8) bool {
     const needles = [_][]const u8{
-        "riscv,iopmp",
-        "syscon",
-        "reboot",
-        "poweroff",
-        "watchdog",
-        "wdt",
-        "tpm",
+        "riscv,iopmp", "syscon", "reboot", "poweroff", "watchdog", "wdt", "tpm",
     };
     return compatListContainsAny(compat, &needles);
 }
@@ -389,110 +438,20 @@ pub fn discoverHostPeripherals(device_tree: *const dt.DeviceTree) !void {
     }
 }
 
-test "boot policy RAM scaling, vCPU clamping, and bootargs sanitization" {
+test "boot policy RAM scaling, vCPU clamping, and compat matching" {
     _ = @import("tests.zig");
     std.testing.refAllDecls(@This());
     const testing = std.testing;
-    const saved_u = riscv.uart_base;
-    const saved_sh = riscv.uart_reg_shift;
-    const saved_w = riscv.uart_reg_io_width;
-    const saved_sf = riscv.uart_is_sifive;
-    defer {
-        riscv.uart_base = saved_u;
-        riscv.uart_reg_shift = saved_sh;
-        riscv.uart_reg_io_width = saved_w;
-        riscv.uart_is_sifive = saved_sf;
-        passthrough.resetForTest();
-        sv39x4.policy.resetHostMmioDenylist();
-    }
-
-    const a = testing.allocator;
-    const P = dt.DeviceTreeProperty;
-    const t1 = try dt.DeviceTree.init(a);
-    defer t1.deinit();
-    try t1.editProperty("/soc", "#address-cells", try P.fromU32(a, 1));
-    try t1.editProperty("/soc", "#size-cells", try P.fromU32(a, 1));
-    try t1.editProperty(
-        "/soc/uart@0",
-        "compatible",
-        try P.fromText(a, "ns16550a"),
-    );
-    try t1.editProperty("/soc/uart@0", "status", try P.fromText(a, "disabled"));
-    try t1.editProperty(
-        "/soc/uart@0",
-        "reg",
-        try P.fromMultiU32(a, &.{ 0x20000000, 0x100 }),
-    );
-    try t1.editProperty(
-        "/soc/serial@10000000",
-        "compatible",
-        try P.fromText(a, "snps,dw-apb-uart"),
-    );
-    try t1.editProperty(
-        "/soc/serial@10000000",
-        "reg",
-        try P.fromMultiU32(a, &.{ 0x10000000, 0x100 }),
-    );
-    try t1.editProperty(
-        "/chosen",
-        "stdout-path",
-        try P.fromText(a, "/soc/serial@10000000:115200n8"),
-    );
-    try discoverHostPeripherals(t1);
-    try testing.expectEqual(@as(?usize, 0x10000000), riscv.uart_base);
-    try testing.expectEqual(@as(u3, 2), riscv.uart_reg_shift);
-    try testing.expectEqual(@as(u8, 4), riscv.uart_reg_io_width);
-    try testing.expect(!riscv.uart_is_sifive);
-
-    const t2 = try dt.DeviceTree.init(a);
-    defer t2.deinit();
-    try t2.editProperty("/soc", "#address-cells", try P.fromU32(a, 1));
-    try t2.editProperty(
-        "/soc/serial@10010000",
-        "compatible",
-        try P.fromText(a, "sifive,uart0"),
-    );
-    try t2.editProperty(
-        "/soc/serial@10010000",
-        "reg",
-        try P.fromMultiU32(a, &.{ 0x10010000, 0x100 }),
-    );
-    try t2.editProperty(
-        "/aliases",
-        "serial0",
-        try P.fromText(a, "/soc/serial@10010000"),
-    );
-    try t2.editProperty(
-        "/chosen",
-        "stdout-path",
-        try P.fromText(a, "serial0:115200"),
-    );
-    try discoverHostPeripherals(t2);
-    try testing.expectEqual(@as(?usize, 0x10010000), riscv.uart_base);
-    try testing.expect(riscv.uart_is_sifive);
-    var buf: [32]u8 = undefined;
-    const s1 = sanitizeBootargs(&buf, "  diosix.mode=dev\n\tdiosix.ui=gui  ");
-    try testing.expectEqualStrings("diosix.mode=dev diosix.ui=gui", s1);
-    const raw2 = "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui";
-    const s2 = sanitizeBootargs(&buf, raw2);
-    try testing.expectEqualStrings("diosix.mode=live [2J diosix.ui=t", s2);
-
-    var sbuf: [64]u8 = undefined;
-    const raw3 = "console=ttyS0,115200 earlycon earlycon=sbi diosix.mode=live";
-    const s3 = sanitizeBootargs(&sbuf, raw3);
-    try testing.expectEqualStrings("diosix.mode=live", s3);
-
     const mib: usize = 1024 * 1024;
     const gib: usize = 1024 * mib;
-    try testing.expectEqual(128 * mib, computeRootVmRamBytes(512 * mib));
-    try testing.expectEqual(256 * mib, computeRootVmRamBytes(1 * gib));
-    try testing.expectEqual(384 * mib, computeRootVmRamBytes(1536 * mib));
-    try testing.expectEqual(512 * mib, computeRootVmRamBytes(2 * gib));
-    try testing.expectEqual(512 * mib, computeRootVmRamBytes(128 * gib));
-    try testing.expectEqual(@as(usize, 4), computeRootVmVcpuCount(0));
-    try testing.expectEqual(@as(usize, 1), computeRootVmVcpuCount(1));
-    try testing.expectEqual(@as(usize, 2), computeRootVmVcpuCount(2));
-    try testing.expectEqual(@as(usize, 4), computeRootVmVcpuCount(64));
+    for ([_][2]usize{
+        .{ 512 * mib, 128 * mib },  .{ 1 * gib, 256 * mib },
+        .{ 1536 * mib, 384 * mib }, .{ 2 * gib, 512 * mib },
+        .{ 128 * gib, 512 * mib },
+    }) |c| try testing.expectEqual(c[1], computeRootVmRamBytes(c[0]));
+    for ([_][2]usize{ .{ 0, 4 }, .{ 1, 1 }, .{ 2, 2 }, .{ 64, 4 } }) |c| {
+        try testing.expectEqual(c[1], computeRootVmVcpuCount(c[0]));
+    }
     try testing.expect(isCriticalForbiddenCompat("jh7110-crg\x00syscon\x00"));
     try testing.expect(!isCriticalForbiddenCompat("foo,sys\x00con,bar\x00"));
 }

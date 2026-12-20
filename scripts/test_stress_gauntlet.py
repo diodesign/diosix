@@ -34,9 +34,31 @@ from test_cto_demos import (  # noqa: E402
     REPO,
     STORAGE,
     assert_no_secrets,
-    http_responder_cmd,
     load_rc,
 )
+
+
+def http_responder_cmd(body, dir_path="/run/diosix/test-http", port=8088):
+    """Build a bounded BusyBox HTTP responder command for gauntlet VMs."""
+    q_dir = shlex.quote(dir_path)
+    q_body = shlex.quote(body)
+    return (
+        f"mkdir -p {q_dir} && chmod 0700 {q_dir} && "
+        f"cat <<'EOF' > {q_dir}/serve.sh\n"
+        "#!/bin/sh\n"
+        "hdr=0; while IFS= read -r -t 3 l; do hdr=$((hdr+1)); "
+        "[ \"$hdr\" -gt 32 ] && break; "
+        "[ -z \"$(printf '%s' \"$l\" | tr -d '\\r')\" ] && break; done\n"
+        f"b={q_body}\n"
+        "printf 'HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n"
+        "Content-Type: text/plain\\r\\nContent-Length: %d\\r\\n\\r\\n%s' "
+        "\"${#b}\" \"$b\"\n"
+        "EOF\n"
+        f"chmod 0755 {q_dir}/serve.sh && "
+        f"iptables -I INPUT 1 -p tcp --dport {int(port)} -j ACCEPT 2>/dev/null || true; "
+        f"busybox nc -lk -p {int(port)} -e {q_dir}/serve.sh "
+        "</dev/null >/dev/null 2>&1 &"
+    )
 
 SSH_KEY = REPO / ".zig-cache/ssh/id_launcher"
 
@@ -306,7 +328,7 @@ def run_stress1(rc_text, secrets):
             "--no-stake"
         )
         assert vm.run("Spawn 3 Stewards & Leaf", sp_rest).returncode == 0
-        vm.wait_child_ssh("leaf-surv", timeout=120)
+        vm.wait_child_ctrl("leaf-surv", timeout=120)
 
         surv_cmd = http_responder_cmd("SURVIVOR_ALIVE_v1")
         r_leaf = vm.run_child("Start Leaf HTTP", "leaf-surv", surv_cmd)
@@ -345,14 +367,25 @@ def run_stress1(rc_text, secrets):
             vm.run("Parent SSH to steward-1 Denied", "dsx ssh steward-1 true"),
             "steward ssh",
         )
-        raw_ssh = (
-            "/usr/local/bin/dbclient -y -i "
-            "/var/lib/diosix/keys/id_management "
-            f"root@{stby_ip} true </dev/null"
+        r_no_db = vm.run(
+            "Verify Unpinned dbclient Absent (DSX-102)",
+            "test ! -e /usr/local/bin/dbclient && "
+            "! command -v dbclient >/dev/null 2>&1",
         )
-        r_raw = vm.run("Raw id_management Rejected by standby-1", raw_ssh)
-        expect_denied(r_raw, "raw dbclient standby")
-        assert r_raw.returncode != 127, combined_out(r_raw)
+        assert r_no_db.returncode == 0, combined_out(r_no_db)
+        expect_denied(
+            vm.run(
+                "Parent Control to standby-1 Denied",
+                "dsx ctrl standby-1 health",
+            ),
+            "standby ctrl",
+        )
+        r_tcp22 = vm.run(
+            "Verify standby-1 SSH Port 22 Closed Pre-Failover",
+            f"busybox nc -z -w 2 {stby_ip} 22",
+        )
+        expect_denied(r_tcp22, "standby tcp/22 closed")
+        assert r_tcp22.returncode != 127, combined_out(r_tcp22)
 
         r_pre = vm.run(
             "Verify Leaf Reachable Pre-Failover",
@@ -659,7 +692,7 @@ def run_stress2(rc_text, secrets):
         )
         assert vm.run("Spawn air/fw/db/app VMs", sp).returncode == 0
         for nm in ("fw-router", "db-peer"):
-            vm.wait_child_ssh(nm, timeout=120)
+            vm.wait_child_ctrl(nm, timeout=120)
         assert (
             vm.run(
                 "Route app-chained via fw-router (Pre-Pin)",
@@ -679,7 +712,7 @@ def run_stress2(rc_text, secrets):
             ).returncode
             == 0
         )
-        vm.wait_child_ssh("app-chained", timeout=120)
+        vm.wait_child_ctrl("app-chained", timeout=120)
         assert (
             vm.run(
                 "Chain app-chained via fw-router Post-Pin",
@@ -851,7 +884,7 @@ def run_stress3(rc_text, secrets):
             "--packages curl,nmap --net wan --no-stake"
         )
         assert vm.run("Spawn stateful-vm", sp).returncode == 0
-        vm.wait_child_ssh("stateful-vm", timeout=120)
+        vm.wait_child_ctrl("stateful-vm", timeout=120)
 
         dyn_srv = (
             "PATH=/usr/local/sbin:/usr/local/bin:$PATH; "
@@ -941,7 +974,7 @@ def run_stress3(rc_text, secrets):
             "--ram 192M --packages curl --net local --no-stake"
         )
         assert vm.run("Clone VM with --init-from gold1", cl_cmd).returncode == 0
-        vm.wait_child_ssh("clone-vm", timeout=120)
+        vm.wait_child_ctrl("clone-vm", timeout=120)
         cl_cid = child_cid(vm, "clone-vm")
         r_man = vm.run(
             "Inspect Clone Manifest", f"dsx manifest show --cid {cl_cid} --hv"
@@ -1001,7 +1034,7 @@ def run_stress4(rc_text, secrets):
         )
         assert vm.run("Spawn 3 Board Workers", sp).returncode == 0
         for nm in ("worker-a", "worker-b", "noisy-vm"):
-            vm.wait_child_ssh(nm, timeout=120)
+            vm.wait_child_ctrl(nm, timeout=120)
 
         r_seed = vm.run(
             "Post Root Seed #1", 'dsx board post "seed" --topic task'
@@ -1137,7 +1170,7 @@ def run_stress5(rc_text, secrets):
         )
         assert vm.run("Spawn fast & capped Agents", sp).returncode == 0
         for nm in ("agent-fast", "agent-cap"):
-            vm.wait_child_ssh(nm, timeout=120)
+            vm.wait_child_ctrl(nm, timeout=120)
 
         assert (
             vm.run(
@@ -1347,7 +1380,7 @@ def run_stress6(rc_text, secrets):
                 "--ram 192M --leaf --no-stake"
             )
             assert vm.run(f"Spawn shard-{nm}", sp).returncode == 0
-            vm.wait_child_ssh(f"shard-{nm}", timeout=90)
+            vm.wait_child_ctrl(f"shard-{nm}", timeout=90)
             r_hc = vm.run_child(
                 f"Start HTTP on shard-{nm}", f"shard-{nm}", cmd
             )

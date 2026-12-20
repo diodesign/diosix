@@ -29,6 +29,9 @@ ALPINE_SHA256="9714553757e7bf645eff5dcc52bdd206f358a7bed77874842567852e8326a51d"
 DOAS_APK_NAME="doas-6.8.2-r8.apk"
 DOAS_APK_SHA256="042cc58501d40c73046a866423726a36"
 DOAS_APK_SHA256="${DOAS_APK_SHA256}25eb3a0e939d7a9684edfa5be8d5e432"
+LINUX_VER="7.0.10"
+LINUX_TAR="linux-${LINUX_VER}.tar.xz"
+LINUX_SHA256="094977eb62c20e3d1939fe81a92958a1f987f339446e532fa86963b2804e32dc"
 
 if [ -z "$CONFIG_FILE" ] || [ -z "$OUT_FILE" ] || [ -z "$BUILDROOT_DIR" ]; then
     echo "Usage: $0 <config> <out_file> <buildroot_dir> [arch] [rootvm_s]" \
@@ -126,6 +129,7 @@ mkdir -p "$DYNAMIC_OVERLAY/usr/sbin" "$DYNAMIC_OVERLAY/usr/bin" \
 ZIG_TARGET="${GUEST_ARCH}-linux-musl"
 log_info "Compiling diosix-ctl for ${BOLD}${ZIG_TARGET}${RESET}..."
 zig build-exe -target "$ZIG_TARGET" -O ReleaseSmall -fstrip \
+    -fPIE -z relro -z now \
     --dep interface --dep libdiosix \
     -Mroot=tools/diosix-ctl/src/main.zig \
     --dep interface \
@@ -169,7 +173,7 @@ if [ -d "tools/libdiosix" ]; then
     )
     zig build-lib "${LIB_ARGS[@]}" -static \
         -femit-bin="$DYNAMIC_OVERLAY/usr/lib/libdiosix.a" >/dev/null 2>&1
-    zig build-lib "${LIB_ARGS[@]}" -dynamic \
+    zig build-lib "${LIB_ARGS[@]}" -dynamic -z relro -z now \
         -femit-bin="$DYNAMIC_OVERLAY/usr/lib/libdiosix.so" >/dev/null 2>&1
     cp -f tools/libdiosix/include/diosix.h \
         "$DYNAMIC_OVERLAY/usr/include/diosix.h"
@@ -204,6 +208,17 @@ if [ -d "tools/guest-shim" ]; then
         log_ok "Installed ${SHIM_ELF} in overlay (/usr/share/diosix/shim/)."
     else
         log_err "Failed to cross-compile ${SHIM_ELF}."
+        exit 1
+    fi
+fi
+
+# DSX-122: Fail closed if stray key material sits in static overlay-common.
+if [ -d "tools/overlay-common/etc/diosix/keys" ]; then
+    STRAY_KEYS=$(find tools/overlay-common/etc/diosix/keys \
+        -mindepth 1 ! -name '.gitkeep' -print 2>/dev/null || true)
+    if [ -n "$STRAY_KEYS" ]; then
+        log_err "Refusing build: stray files found in tools/overlay-common/etc/diosix/keys/:"
+        printf '%s\n' "$STRAY_KEYS" >&2
         exit 1
     fi
 fi
@@ -286,6 +301,14 @@ OVERLAY_LIST="${OVERLAY_LIST} ${DYNAMIC_OVERLAY}"
 SHARED_DL_DIR="$(realpath "$(dirname "$BUILDROOT_DIR")")/dl"
 mkdir -p "$SHARED_DL_DIR"
 echo "BR2_DL_DIR=\"$SHARED_DL_DIR\"" >> "$BUILDROOT_DIR/.config"
+
+# DSX-076: Provide pinned SHA-256 hash file for custom Linux kernel version
+# so BR2_DOWNLOAD_FORCE_CHECK_HASHES=y verifies every downloaded tarball.
+PATCH_HASH_DIR="$(realpath "$BUILDROOT_DIR")/diosix-patches"
+mkdir -p "${PATCH_HASH_DIR}/linux"
+printf "sha256  %s  %s\n" "$LINUX_SHA256" "$LINUX_TAR" \
+    > "${PATCH_HASH_DIR}/linux/linux.hash"
+echo "BR2_GLOBAL_PATCH_DIR=\"${PATCH_HASH_DIR}\"" >> "$BUILDROOT_DIR/.config"
 
 USE_ALPINE_NODE=0
 if [ "$(basename "$CONFIG_FILE")" = "riscv64-linux-node.config" ] && \

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const layout = @import("../../build/layout.zon");
+const build_guests = @import("../guests.zig");
 
 pub fn registerFeatureSteps(
     b: *std.Build,
@@ -19,6 +20,7 @@ pub fn registerFeatureSteps(
             .target = b.graph.host,
         }),
     });
+    build_guests.hardenLinuxUserland(exe, true);
 
     const write_cmd = b.addRunArtifact(exe);
     write_cmd.setCwd(b.path("."));

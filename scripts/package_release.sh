@@ -20,6 +20,14 @@ ARCH="${1:-riscv64}"
 EDITION="${2:-swarm}"
 RELEASE_ROOT="${3:-zig-out/release}"
 
+case "$ARCH" in
+    riscv64|riscv32|aarch64|x86_64) ;;
+    *)
+        log_err "Invalid architecture '$ARCH' (expected riscv64|riscv32|aarch64|x86_64)."
+        exit 1
+        ;;
+esac
+
 case "$EDITION" in
     core|swarm|personal) ;;
     *)
@@ -95,6 +103,7 @@ MEM="2G"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 SERIAL_LOG="${DIR}/serial.log"
 SSH_KEY="${DIR}/.diosix-ssh-key"
+HOST_KEY_PIN="${DIOSIX_KNOWN_HOSTS:-}"
 RC_MODE="${DIOSIX_RC_MODE:-}"
 if [ -z "$RC_MODE" ]; then
     if [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
@@ -102,7 +111,7 @@ if [ -z "$RC_MODE" ]; then
     elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
         RC_MODE="search"
     else
-        RC_MODE="local"
+        RC_MODE="off"
     fi
 fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
@@ -116,13 +125,38 @@ require_arg() {
     fi
 }
 
+is_valid_port() {
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+check_port_free() {
+    local port="$1" purpose="$2"
+    if ! python3 -B -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' "$port" 2>/dev/null; then
+        echo "Error: Host TCP port 127.0.0.1:${port} (${purpose}) is in use." >&2
+        exit 1
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --cli) MODE="cli"; shift ;;
         --rc-mode) require_arg "$1" $#; RC_MODE="$2"; shift 2 ;;
         --no-rc) RC_MODE="off"; shift ;;
         --load-rc) RC_MODE="search"; shift ;;
-        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; RC_MODE="local"; shift 2 ;;
+        --known-hosts) require_arg "$1" $#; HOST_KEY_PIN="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
         --ssh-key) require_arg "$1" $#; SSH_KEY="$2"; shift 2 ;;
@@ -135,6 +169,12 @@ while [ $# -gt 0 ]; do
         *) EXTRA+=("$1"); shift ;;
     esac
 done
+
+if ! is_valid_port "$SSH_PORT"; then
+    echo "Error: Invalid --ssh-port '${SSH_PORT}' (expected 1-65535)." >&2
+    exit 1
+fi
+check_port_free "$SSH_PORT" "SSH forwarding"
 
 case "$RC_MODE" in
     local|search|off) ;;
@@ -205,11 +245,21 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
-touch "$KNOWN_HOSTS"
-chmod 600 "$KNOWN_HOSTS"
-ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
-    >/dev/null 2>&1 || true
+if [ -n "$HOST_KEY_PIN" ]; then
+    KNOWN_HOSTS="$HOST_KEY_PIN"
+    if [ ! -s "$KNOWN_HOSTS" ]; then
+        echo "Error: Pinned known_hosts file missing or empty: $KNOWN_HOSTS" >&2
+        exit 1
+    fi
+    PROBE_STRICT="yes"
+else
+    KNOWN_HOSTS="$(dirname "$SSH_KEY")/known_hosts"
+    touch "$KNOWN_HOSTS"
+    chmod 600 "$KNOWN_HOSTS"
+    ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
+        >/dev/null 2>&1 || true
+    PROBE_STRICT="accept-new"
+fi
 
 echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
@@ -225,18 +275,28 @@ echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
     </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
 
-SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+PROBE_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking="$PROBE_STRICT" \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
+SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" -o StrictHostKeyChecking=yes \
     -o KexAlgorithms=mlkem768x25519-sha256 \
     -o UserKnownHostsFile="$KNOWN_HOSTS" -o LogLevel=ERROR -o ConnectTimeout=2)
 DEADLINE=$(($(date +%s) + 120))
+READY=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     qemu_has_exited && exit 1
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
+    if ssh -o BatchMode=yes "${PROBE_OPTS[@]}" root@127.0.0.1 true \
        >/dev/null 2>&1; then
+        READY=1
         break
     fi
     sleep 1
 done
+
+if [ "$READY" -ne 1 ]; then
+    echo "Error: Timed out waiting for SSH on 127.0.0.1:${SSH_PORT}." >&2
+    exit 1
+fi
 
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
@@ -348,29 +408,45 @@ Or dynamically inside a guest with libdiosix.so installed:
   cc \$(pkg-config --cflags --libs diosix) examples/vm_info.c -o vm_info
 EOF
 
-log_step "[3/4] Generating SHA256SUMS manifests..."
+log_step "[3/4] Generating & verifying SHA256SUMS + SHA384SUMS manifests..."
 (
     cd "$STAGE_DIR"
     sha256sum vmdiosix "diosix-live-${ARCH}.img" \
         run-diosix.sh README-QUICKSTART.txt > SHA256SUMS
+    sha384sum vmdiosix "diosix-live-${ARCH}.img" \
+        run-diosix.sh README-QUICKSTART.txt > SHA384SUMS
+    sha256sum -c SHA256SUMS >/dev/null
+    sha384sum -c SHA384SUMS >/dev/null
 )
 (
     cd "$SDK_STAGE_DIR"
     sha256sum include/diosix.h lib/libdiosix.a lib/libdiosix.so \
         lib/pkgconfig/diosix.pc examples/vm_info.c README.txt > SHA256SUMS
+    sha384sum include/diosix.h lib/libdiosix.a lib/libdiosix.so \
+        lib/pkgconfig/diosix.pc examples/vm_info.c README.txt > SHA384SUMS
+    sha256sum -c SHA256SUMS >/dev/null
+    sha384sum -c SHA384SUMS >/dev/null
 )
 
 log_step "[4/4] Compressing release tarballs..."
-rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256" \
-    "$SDK_ARCHIVE_PATH" "${SDK_ARCHIVE_PATH}.sha256"
+rm -f "$ARCHIVE_PATH" "${ARCHIVE_PATH}.sha256" "${ARCHIVE_PATH}.sha384" \
+    "$SDK_ARCHIVE_PATH" "${SDK_ARCHIVE_PATH}.sha256" "${SDK_ARCHIVE_PATH}.sha384"
 XZ_OPT="-T0 -6" tar -C "$RELEASE_ROOT" -cJf "$ARCHIVE_PATH" "$BUNDLE_NAME"
 XZ_OPT="-T0 -6" tar -C "$RELEASE_ROOT" -cJf "$SDK_ARCHIVE_PATH" "$SDK_NAME"
 (
     cd "$RELEASE_ROOT"
     sha256sum "$(basename "$ARCHIVE_PATH")" \
         > "$(basename "$ARCHIVE_PATH").sha256"
+    sha384sum "$(basename "$ARCHIVE_PATH")" \
+        > "$(basename "$ARCHIVE_PATH").sha384"
     sha256sum "$(basename "$SDK_ARCHIVE_PATH")" \
         > "$(basename "$SDK_ARCHIVE_PATH").sha256"
+    sha384sum "$(basename "$SDK_ARCHIVE_PATH")" \
+        > "$(basename "$SDK_ARCHIVE_PATH").sha384"
+    sha256sum -c "$(basename "$ARCHIVE_PATH").sha256" >/dev/null
+    sha384sum -c "$(basename "$ARCHIVE_PATH").sha384" >/dev/null
+    sha256sum -c "$(basename "$SDK_ARCHIVE_PATH").sha256" >/dev/null
+    sha384sum -c "$(basename "$SDK_ARCHIVE_PATH").sha384" >/dev/null
 )
 
 ARCHIVE_SZ="$(du -h "$ARCHIVE_PATH" | cut -f1)"

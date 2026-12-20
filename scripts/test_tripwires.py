@@ -52,6 +52,15 @@ def b64_nc_http_cmd(host, port, raw_req, bg=False):
     return f"{inner} 2>&1 || true"
 
 
+def b64_nc_unix_http_cmd(sock_path, raw_req):
+    b64 = base64.b64encode(raw_req.encode("utf-8")).decode("ascii")
+    inner = (
+        f"echo '{b64}' | base64 -d | "
+        f"busybox nc local:{sock_path}"
+    )
+    return f"{inner} 2>&1 || true"
+
+
 class MockAlertLlmServer:
     """Local OpenAI-compatible mock trying to frame target-sib on alert."""
 
@@ -389,8 +398,8 @@ def assert_canary_honeytoken_trap(vm):
         time.sleep(1)
 
     lo_probe = vm.must_ssh(
-        "Verify HTTP 403 tripwire_canary_revoked on :8081",
-        b64_nc_http_cmd("127.0.0.1", 8081, raw_http, bg=False),
+        "Verify HTTP 403 tripwire_canary_revoked on /run/diosix/llm.sock",
+        b64_nc_unix_http_cmd("/run/diosix/llm.sock", raw_http),
     )
     assert "403" in lo_probe.stdout, lo_probe.stdout
     assert "tripwire_canary_revoked" in lo_probe.stdout, lo_probe.stdout

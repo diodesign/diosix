@@ -437,7 +437,7 @@ def run_suite(live_url=None):
         # 1. Keyless set-key + /v1/models auto-discovery.
         r_sk = vm.must_ssh(
             "Keyless local set-key with /v1/models discovery",
-            f"dsx agent set-key --provider local --endpoint {ep} --json",
+            f"dsx agent set-key --provider local --endpoint {shlex.quote(ep)} --json",
         )
         sk_j = json.loads(r_sk.stdout)
         assert sk_j["provider"] == "local", sk_j

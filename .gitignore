@@ -23,7 +23,17 @@ tools/overlay-common/etc/diosix/keys/*
 # Local developer custom agent configurations.
 .agents
 
-# Local LLM gateway credentials (never commit API keys).
+# Local LLM gateway credentials, HIL secrets, and generated private keys
+# (DSX-040 / DSX-104: never commit keys, passkeys, or lab credentials).
 .diosixrc
 .diosix.env
 *.secret
+*.key
+*.pem
+*-principal.key
+*-operator-key
+*-operator-key.pub
+*_mldsa*
+*known_hosts*
+lab.toml
+scripts/hil/lab.toml

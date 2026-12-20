@@ -54,9 +54,9 @@ def timed_spawn(vm, name, ram="256M", vcpus=2, pcpu=40):
         raise RuntimeError(
             f"dsx run {name} failed rc={r.returncode}: {r.stdout} {r.stderr}"
         )
-    vm.wait_child_ssh(name, timeout=120)
+    vm.wait_child_ctrl(name, timeout=120)
     boot_ms = (time.monotonic() - t0) * 1000.0
-    return {"run_ms": round(run_ms, 1), "boot_to_ssh_ms": round(boot_ms, 1)}
+    return {"run_ms": round(run_ms, 1), "boot_to_ctrl_ms": round(boot_ms, 1)}
 
 
 def ensure_pkg_proxy(vm, timeout=15):
@@ -86,7 +86,7 @@ def measure_l2_throughput(vm, child_name, trials=3):
     )
     for _ in range(trials):
         t_host0 = time.monotonic()
-        r = vm.ssh_child(child_name, dl_cmd, timeout=90)
+        r = vm.run_child("L2 throughput probe", child_name, dl_cmd, timeout=90)
         host_elapsed = time.monotonic() - t_host0
         if r.returncode != 0:
             raise RuntimeError(f"L2 HTTP fetch failed: {r.stderr}")
@@ -210,11 +210,11 @@ def print_summary(res):
     )
     print(
         f"Spawn bench-a (35M ELF): run={sa['run_ms']} ms, "
-        f"ssh={sa['boot_to_ssh_ms']} ms"
+        f"ctrl={sa['boot_to_ctrl_ms']} ms"
     )
     print(
         f"Spawn bench-b (35M ELF): run={sb['run_ms']} ms, "
-        f"ssh={sb['boot_to_ssh_ms']} ms"
+        f"ctrl={sb['boot_to_ctrl_ms']} ms"
     )
     print(
         f"Child Stage-2 faults   : bench-a={ca['stage2_faults']} "

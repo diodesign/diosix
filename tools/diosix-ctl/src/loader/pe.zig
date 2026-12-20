@@ -8,6 +8,7 @@ const api = @import("../api.zig");
 const console = @import("../console.zig");
 const fdt_patch = @import("../vm/fdt_patch.zig");
 const fdt_guest = @import("../vm/fdt_guest.zig");
+const shim_verify = @import("../vm/run/verify.zig");
 
 pub const SHIM_HEADER_OFFSET: usize = 0x0010_0000;
 pub const SHIM_HEADER_MAGIC: u64 = 0x4d49_4853_5853_4f44; // "DOSXSHIM".
@@ -39,6 +40,8 @@ pub const GuestBootExtras = struct {
     is_shim_boot: bool = false,
     ip_autoconfig: ?[]const u8 = null,
     keep_fdt_prefixes: []const []const u8 = &.{},
+    kernel_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
+    initrd_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
     start_vcpus: bool = true,
 };
 
@@ -354,12 +357,20 @@ pub fn finalizeChildBootState(
             rsv_count = 2;
         }
 
-        // DSX-087: always fall back to injectChosenProperties when in-place
-        // bootargs patching did not fit so host bootargs are never leaked.
+        const shim_digs = shim_verify.resolveShimVerifiedDigests(
+            extras.is_shim_boot,
+            shim_payload,
+            extras.initrd_data,
+            extras.kernel_sha384,
+            extras.initrd_sha384,
+        );
+        // DSX-087 / DSX-035: inject /chosen bootargs & verified-boot digests.
         const need_inject = !bootargs_patched or
             extras.is_shim_boot or
             extras.cmdline != null or
             initrd_start_gpa != 0 or
+            shim_digs.kernel_sha384 != null or
+            shim_digs.initrd_sha384 != null or
             rsv_count > 0;
         const injected = if (need_inject)
             fdt_guest.injectChosenProperties(
@@ -372,6 +383,8 @@ pub fn finalizeChildBootState(
                     .ip_autoconfig = extras.ip_autoconfig,
                     .initrd_start = initrd_start_gpa,
                     .initrd_end = initrd_end_gpa,
+                    .kernel_sha384 = shim_digs.kernel_sha384,
+                    .initrd_sha384 = shim_digs.initrd_sha384,
                     .reserved_regions = rsv_entries[0..rsv_count],
                 },
             )

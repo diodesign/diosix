@@ -12,6 +12,28 @@ pub const GuestBuildResult = struct {
     cli_stamp: ?std.Build.LazyPath,
 };
 
+/// Applies userland ELF hardening (PIE/PIC, Full RELRO, and stack probing /
+/// SSP where supported by the target) to Linux userland artifacts without
+/// affecting freestanding bare-metal targets.
+pub fn hardenLinuxUserland(
+    compile: *std.Build.Step.Compile,
+    is_exe: bool,
+) void {
+    const resolved = compile.root_module.resolved_target orelse return;
+    if (resolved.result.os.tag != .linux) return;
+    compile.root_module.pic = true;
+    compile.link_z_relro = true;
+    compile.link_z_lazy = false;
+    if (is_exe) compile.pie = true;
+    if (compile.root_module.link_libc == true) {
+        compile.root_module.stack_protector = true;
+    } else if (resolved.result.cpu.arch == .x86_64 or
+        resolved.result.cpu.arch == .aarch64)
+    {
+        compile.root_module.stack_check = true;
+    }
+}
+
 pub fn addTreeInputs(
     b: *std.Build,
     cmd: *std.Build.Step.Run,
@@ -154,7 +176,6 @@ pub fn registerSdkStep(
         .root_source_file = b.path(layout.modules.libdiosix_c_abi),
         .optimize = optimize,
         .target = sdk_target,
-        .pic = true,
     });
     static_mod.addImport("interface", iface);
     const lib_static = b.addLibrary(.{
@@ -162,12 +183,12 @@ pub fn registerSdkStep(
         .name = layout.libdiosix.name,
         .root_module = static_mod,
     });
+    hardenLinuxUserland(lib_static, false);
 
     const shared_mod = b.createModule(.{
         .root_source_file = b.path(layout.modules.libdiosix_c_abi),
         .optimize = optimize,
         .target = sdk_target,
-        .pic = true,
     });
     shared_mod.addImport("interface", iface);
     const lib_shared = b.addLibrary(.{
@@ -175,6 +196,7 @@ pub fn registerSdkStep(
         .name = layout.libdiosix.name,
         .root_module = shared_mod,
     });
+    hardenLinuxUserland(lib_shared, false);
 
     const ver = std.mem.trim(
         u8,
@@ -246,6 +268,7 @@ pub fn registerSwarmApplianceSteps(
         .name = layout.swarm_appliance.host_ctl_name,
         .root_module = ctl_mod,
     });
+    hardenLinuxUserland(host_ctl, true);
     const inst_ctl = b.addInstallArtifact(host_ctl, .{});
     const host_ctl_step = b.step(
         "host-ctl",

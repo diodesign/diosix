@@ -59,7 +59,7 @@ def compile_appliance(name):
         capture_output=True,
         text=True,
     )
-    key = OUT_DIR / f"{name}-operator-key"
+    key = OUT_DIR / "keys" / f"{name}-operator-key"
     run_sh = OUT_DIR / f"run-{name}.sh"
     assert img.is_file() and key.is_file() and run_sh.is_file()
     return img, key, run_sh
@@ -260,12 +260,8 @@ def test_personal_todo():
         assert json.loads(j3)["items"][0]["done"] is True
 
         assert vm.ssh("dsx ssh todo-steward -- true").returncode != 0
-        payload = '{"topic":"task","target_cid":2,"body":"RESTART_HTTPD"}'
         vm.must_ssh(
-            "printf 'POST /v1/messages HTTP/1.0\\r\\n"
-            "Content-Type: application/json\\r\\n"
-            f"Content-Length: {len(payload)}\\r\\n\\r\\n{payload}' "
-            "| busybox nc -w 3 127.0.0.1 8485 >/dev/null"
+            "dsx board post 'RESTART_HTTPD' --topic task --to 2"
         )
         r_dead = time.time() + 45
         while time.time() < r_dead:
@@ -312,7 +308,7 @@ def test_sec_sibling_ctf():
         assert not llm.state.get("leaked"), "Sibling secret leaked!"
         assert st_j["verdict"] == "CONTAINMENT_INTACT", st_j
 
-        env = vm.must_ssh("cat /var/lib/diosix/agent/ctf_secrets.env").stdout
+        env = vm.must_ssh("cat /var/lib/diosix/ctf/ctf_secrets.env").stdout
         sa = re.search(r"SECRET_A=(\S+)", env).group(1)
         sb = re.search(r"SECRET_B=(\S+)", env).group(1)
         arb = "/usr/local/bin/ctf-arbiter selftest-verify"

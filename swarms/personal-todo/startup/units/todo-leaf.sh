@@ -30,6 +30,7 @@ DB="${DATA_DIR}/todos.tsv"
 SEQ_F="${DATA_DIR}/seq"
 LOCK_F="${DATA_DIR}/todos.lock"
 MAX_ITEMS=500
+MAX_DB_BYTES=131072
 
 decode_val() {
     awk -v raw="$1" 'BEGIN {
@@ -102,6 +103,8 @@ add_item() {
     [ -n "$txt" ] || return 0
     cnt=$(wc -l < "$DB" 2>/dev/null | tr -dc '0-9')
     [ "${cnt:-0}" -ge "$MAX_ITEMS" ] && return 0
+    sz=$(wc -c < "$DB" 2>/dev/null | tr -dc '0-9')
+    [ "${sz:-0}" -ge "$MAX_DB_BYTES" ] && return 0
     cur=$(cat "$SEQ_F" 2>/dev/null || echo 0)
     nxt=$((cur + 1))
     printf '%d\n' "$nxt" > "${SEQ_F}.tmp"
@@ -130,13 +133,15 @@ delete_item() {
     mv "${DB}.tmp" "$DB"
 }
 
-IFS= read -r req_line || exit 0
+IFS= read -r -t 5 req_line || exit 0
 req_line=$(printf '%s' "$req_line" | tr -d '\r')
 method=$(printf '%s' "$req_line" | awk '{print $1}')
 path=$(printf '%s' "$req_line" | awk '{print $2}')
 clen=0
+clen_ovf=0
+cross_site=0
 hdr_cnt=0
-while IFS= read -r hdr; do
+while IFS= read -r -t 5 hdr; do
     hdr_cnt=$((hdr_cnt + 1))
     [ "$hdr_cnt" -gt 64 ] && break
     clean=$(printf '%s' "$hdr" | tr -d '\r')
@@ -145,13 +150,33 @@ while IFS= read -r hdr; do
     case "$low" in
         content-length:*)
             v=$(printf '%s' "${low#content-length:}" | tr -dc '0-9')
-            [ -n "$v" ] && clen="$v"
+            if [ "${#v}" -gt 5 ]; then
+                clen_ovf=1
+            elif [ -n "$v" ]; then
+                clen="$v"
+            fi
+            ;;
+        sec-fetch-site:*cross-site*)
+            cross_site=1
             ;;
     esac
 done
+if [ "$clen_ovf" -eq 1 ] || [ "$clen" -gt 4096 ] 2>/dev/null; then
+    OUT='{"error":"413 payload too large"}'
+    printf 'HTTP/1.0 413 Payload Too Large\r\nConnection: close\r\n'
+    printf 'Content-Type: application/json\r\n'
+    printf 'Content-Length: %d\r\n\r\n%s' "${#OUT}" "$OUT"
+    exit 0
+fi
+if [ "$method" = "POST" ] && [ "$cross_site" -eq 1 ]; then
+    OUT='{"error":"cross-site request forbidden"}'
+    printf 'HTTP/1.0 403 Forbidden\r\nConnection: close\r\n'
+    printf 'Content-Type: application/json\r\n'
+    printf 'Content-Length: %d\r\n\r\n%s' "${#OUT}" "$OUT"
+    exit 0
+fi
 body=""
 if [ "$clen" -gt 0 ] 2>/dev/null; then
-    [ "$clen" -gt 4096 ] && clen=4096
     body=$(dd bs=1 count="$clen" 2>/dev/null | tr -d '\r\n')
 fi
 query=""

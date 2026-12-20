@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 """
 
 import os
+import shlex
 import sys
 
 sys.dont_write_bytecode = True
@@ -14,17 +15,18 @@ sys.dont_write_bytecode = True
 RUNNER_TEMPLATE = """#!/usr/bin/env bash
 set -eo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-KERNEL="__KERNEL__"
-IMG="__IMG__"
+SWARM_NAME=__SWARM__
+KERNEL=__KERNEL__
+IMG=__IMG__
 SMP=4
 MEM="2G"
 MODE="live"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 EXPOSE_PORTS=(__EXPOSE_PORTS__)
 PORT_SPECS=()
-SERIAL_LOG="${DIR}/__SWARM__-serial.log"
+SERIAL_LOG="${DIR}/${SWARM_NAME}-serial.log"
 QEMU_ERR="${SERIAL_LOG}.stderr"
-SSH_KEY="__DEFAULT_KEY__"
+SSH_KEY=__DEFAULT_KEY__
 BAKED_KEYS=__BAKED_KEYS__
 RC_MODE="${DIOSIX_RC_MODE:-}"
 if [ -z "$RC_MODE" ]; then
@@ -33,10 +35,11 @@ if [ -z "$RC_MODE" ]; then
     elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
         RC_MODE="search"
     else
-        RC_MODE="local"
+        RC_MODE="off"
     fi
 fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
+HOST_KEY_PIN="${DIOSIX_KNOWN_HOSTS:-}"
 SHOW_STATUS=0
 REMOTE_CMD=""
 EXTRA=()
@@ -104,7 +107,8 @@ while [ $# -gt 0 ]; do
         --rc-mode) require_arg "$1" $#; RC_MODE="$2"; shift 2 ;;
         --no-rc) RC_MODE="off"; shift ;;
         --load-rc) RC_MODE="search"; shift ;;
-        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; RC_MODE="local"; shift 2 ;;
+        --known-hosts) require_arg "$1" $#; HOST_KEY_PIN="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
         --port) require_arg "$1" $#; PORT_SPECS+=("$2"); shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
@@ -195,7 +199,7 @@ for spec in "${PORT_SPECS[@]}"; do
                 exit 1
             fi
             if [ "${#EXPOSE_PORTS[@]}" -eq 0 ]; then
-                echo "Error: '__SWARM__' exposes no ports for --port." >&2
+                echo "Error: '${SWARM_NAME}' exposes no ports for --port." >&2
                 exit 1
             fi
             if [ "${#EXPOSE_PORTS[@]}" -gt 1 ]; then
@@ -253,10 +257,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-KNOWN_HOSTS="$(dirname "$SSH_KEY")/.__SWARM__-known_hosts"
-touch "$KNOWN_HOSTS"; chmod 600 "$KNOWN_HOSTS"
-ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \\
-    >/dev/null 2>&1 || true
+if [ -n "$HOST_KEY_PIN" ]; then
+    KNOWN_HOSTS="$HOST_KEY_PIN"
+    if [ ! -s "$KNOWN_HOSTS" ]; then
+        echo "Error: Pinned known_hosts file missing or empty: $KNOWN_HOSTS" >&2
+        exit 1
+    fi
+    PROBE_STRICT="yes"
+else
+    KNOWN_HOSTS="$(dirname "$SSH_KEY")/.${SWARM_NAME}-known_hosts"
+    touch "$KNOWN_HOSTS"; chmod 600 "$KNOWN_HOSTS"
+    ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \\
+        >/dev/null 2>&1 || true
+    PROBE_STRICT="accept-new"
+fi
 
 echo "Serial log : ${SERIAL_LOG}"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
@@ -277,8 +291,13 @@ qemu-system-riscv64 \\
     </dev/null >/dev/null 2>"$QEMU_ERR" &
 QEMU_PID=$!
 
+PROBE_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" \\
+    -o StrictHostKeyChecking="$PROBE_STRICT" \\
+    -o KexAlgorithms=mlkem768x25519-sha256 \\
+    -o UserKnownHostsFile="$KNOWN_HOSTS" \\
+    -o LogLevel=ERROR -o ConnectTimeout=2)
 SSH_OPTS=(-i "$SSH_KEY" -p "$SSH_PORT" \\
-    -o StrictHostKeyChecking=accept-new \\
+    -o StrictHostKeyChecking=yes \\
     -o KexAlgorithms=mlkem768x25519-sha256 \\
     -o UserKnownHostsFile="$KNOWN_HOSTS" \\
     -o LogLevel=ERROR -o ConnectTimeout=2)
@@ -295,7 +314,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             "QEMU exited prematurely (rc=${QEMU_RC}) before SSH became ready."
         exit 1
     fi
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \\
+    if ssh -o BatchMode=yes "${PROBE_OPTS[@]}" root@127.0.0.1 true \\
        >/dev/null 2>&1; then
         READY=1
         break
@@ -360,12 +379,12 @@ def write_run_script(
     has_baked_keys,
     expose_ports=None,
 ):
-    exp_list = " ".join(str(p) for p in (expose_ports or []))
+    exp_list = " ".join(shlex.quote(str(int(p))) for p in (expose_ports or []))
     text = (
-        RUNNER_TEMPLATE.replace("__KERNEL__", str(hv_bin.resolve()))
-        .replace("__IMG__", str(img_path.resolve()))
-        .replace("__SWARM__", swarm_name)
-        .replace("__DEFAULT_KEY__", str(default_key_path))
+        RUNNER_TEMPLATE.replace("__KERNEL__", shlex.quote(str(hv_bin.resolve())))
+        .replace("__IMG__", shlex.quote(str(img_path.resolve())))
+        .replace("__SWARM__", shlex.quote(str(swarm_name)))
+        .replace("__DEFAULT_KEY__", shlex.quote(str(default_key_path)))
         .replace("__BAKED_KEYS__", "1" if has_baked_keys else "0")
         .replace("__EXPOSE_PORTS__", exp_list)
     )

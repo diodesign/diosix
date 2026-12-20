@@ -4,7 +4,9 @@ Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 SPDX-License-Identifier: MIT
 """
 
+import collections
 import hashlib
+import ipaddress
 import os
 import posixpath
 import re
@@ -161,6 +163,12 @@ def patch_dtb_bootargs(dtb_bytes, new_bootargs):
 
 
 _MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$")
+_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$")
+_SERIAL_RE = re.compile(r"^/dev/[a-zA-Z0-9._/-]{1,64}$")
+_MAX_REQUEST_LOG = 256
+_MAX_PATH_LEN = 512
+_HTTP_CLIENT_TIMEOUT = 10.0
 
 
 def _validate_mac(mac):
@@ -168,6 +176,75 @@ def _validate_mac(mac):
     if not _MAC_RE.fullmatch(low):
         raise ValueError(f"invalid MAC address: {mac!r}")
     return low
+
+
+def validate_host_name(name):
+    s = str(name).strip()
+    if not _NAME_RE.fullmatch(s):
+        raise ValueError(f"invalid HIL host name: {name!r}")
+    return s
+
+
+def validate_iface(iface):
+    s = str(iface).strip()
+    if not _IFACE_RE.fullmatch(s):
+        raise ValueError(f"invalid network interface name: {iface!r}")
+    return s
+
+
+def validate_ipv4(addr):
+    s = str(addr).strip()
+    try:
+        ip = ipaddress.IPv4Address(s)
+    except ValueError as exc:
+        raise ValueError(f"invalid IPv4 address: {addr!r}") from exc
+    return str(ip)
+
+
+def validate_ipv4_cidr(addr):
+    s = str(addr).strip()
+    try:
+        iface = ipaddress.IPv4Interface(s)
+    except ValueError as exc:
+        raise ValueError(f"invalid IPv4/CIDR: {addr!r}") from exc
+    return str(iface)
+
+
+def validate_serial_dev(dev):
+    s = str(dev).strip()
+    if ".." in s or not _SERIAL_RE.fullmatch(s):
+        raise ValueError(f"invalid serial device path: {dev!r}")
+    return s
+
+
+def validate_tcp_port(port):
+    p = int(port)
+    if p < 1 or p > 65535:
+        raise ValueError(f"invalid TCP port: {port!r}")
+    return p
+
+
+def validate_dir_path(path):
+    s = str(path).strip()
+    if not s or any(ord(c) < 32 or c in "\r\n" for c in s):
+        raise ValueError(f"invalid directory path: {path!r}")
+    return s
+
+
+def compute_sums_bytes(node_elf_path, keys_path=None):
+    lines = [f"{_sha256_file(node_elf_path)}  images/diosix-node.elf\n"]
+    if keys_path and os.path.isfile(keys_path):
+        lines.append(
+            f"{_sha256_file(keys_path)}  keys/dev_authorized_keys\n"
+        )
+    return "".join(lines).encode("utf-8")
+
+
+def compute_sums_digest(node_elf_path, keys_path=None):
+    if not node_elf_path or not os.path.isfile(node_elf_path):
+        return ""
+    body = compute_sums_bytes(node_elf_path, keys_path=keys_path)
+    return f"sha256:{hashlib.sha256(body).hexdigest()}"
 
 
 def stage_tftp_host(tftp_root, mac, vmdiosix_bin, dtb_path, bootargs):
@@ -203,14 +280,9 @@ class DisklessHttpServer:
     """Serves SHA256SUMS, images/diosix-node.elf, keys, and APK seeds."""
 
     def _build_sums(self):
-        lines = [
-            f"{_sha256_file(self.node_elf_path)}  images/diosix-node.elf\n"
-        ]
-        if self.keys_path and os.path.isfile(self.keys_path):
-            lines.append(
-                f"{_sha256_file(self.keys_path)}  keys/dev_authorized_keys\n"
-            )
-        return "".join(lines).encode("utf-8")
+        return compute_sums_bytes(
+            self.node_elf_path, keys_path=self.keys_path
+        )
 
     def __init__(
         self,
@@ -223,16 +295,27 @@ class DisklessHttpServer:
         self.node_elf_path = os.path.abspath(node_elf_path)
         self.keys_path = os.path.abspath(keys_path) if keys_path else None
         self.apk_dir = os.path.abspath(apk_dir) if apk_dir else None
+        # DSX-104: Cache SHA256SUMS payload once at startup instead of
+        # re-hashing diosix-node.elf on every GET /SHA256SUMS request.
+        self._sums_cache = (
+            self._build_sums() if os.path.isfile(self.node_elf_path) else b""
+        )
         self.sums_digest = (
-            f"sha256:{hashlib.sha256(self._build_sums()).hexdigest()}"
-            if os.path.isfile(self.node_elf_path)
+            f"sha256:{hashlib.sha256(self._sums_cache).hexdigest()}"
+            if self._sums_cache
             else ""
         )
         self.lock = threading.Lock()
-        self.requests = []
+        self.requests = collections.deque(maxlen=_MAX_REQUEST_LOG)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = _HTTP_CLIENT_TIMEOUT
+
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(_HTTP_CLIENT_TIMEOUT)
+
             def log_message(self, fmt, *args):
                 return
 
@@ -260,12 +343,17 @@ class DisklessHttpServer:
                         self.wfile.write(blk)
 
             def do_GET(self):
+                if len(self.path) > _MAX_PATH_LEN:
+                    self._send_bytes(414, "text/plain", b"uri too long\n")
+                    return
                 clean = posixpath.normpath(self.path.split("?")[0])
                 with outer.lock:
                     outer.requests.append(clean)
                 if clean == "/SHA256SUMS":
-                    body = outer._build_sums()
-                    self._send_bytes(200, "text/plain", body)
+                    if not outer._sums_cache:
+                        self._send_bytes(404, "text/plain", b"not found\n")
+                        return
+                    self._send_bytes(200, "text/plain", outer._sums_cache)
                     return
                 if clean == "/images/diosix-node.elf":
                     self._send_file(outer.node_elf_path)
@@ -275,12 +363,13 @@ class DisklessHttpServer:
                     return
                 if clean.startswith("/apk/") and outer.apk_dir:
                     rel = clean[len("/apk/") :]
+                    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                        self._send_bytes(403, "text/plain", b"forbidden\n")
+                        return
                     real_root = os.path.realpath(outer.apk_dir)
-                    real_path = os.path.realpath(os.path.join(real_root, rel))
-                    if (
-                        not real_path.startswith(real_root + os.sep)
-                        or ".." in rel.split("/")
-                    ):
+                    joined = os.path.join(real_root, rel)
+                    real_path = os.path.realpath(joined)
+                    if not real_path.startswith(real_root + os.sep):
                         self._send_bytes(403, "text/plain", b"forbidden\n")
                         return
                     self._send_file(real_path)
@@ -302,19 +391,24 @@ class DisklessHttpServer:
 def render_dnsmasq_conf(
     iface, gateway_ip, range_start, range_end, tftp_root, hosts
 ):
+    clean_iface = validate_iface(iface)
+    clean_gw = validate_ipv4(gateway_ip)
+    clean_start = validate_ipv4(range_start)
+    clean_end = validate_ipv4(range_end)
+    clean_tftp = validate_dir_path(tftp_root)
     lines = [
-        f"interface={iface}",
+        f"interface={clean_iface}",
         "bind-interfaces",
-        f"dhcp-range={range_start},{range_end},12h",
-        f"dhcp-option=3,{gateway_ip}",
-        f"dhcp-option=6,{gateway_ip}",
+        f"dhcp-range={clean_start},{clean_end},12h",
+        f"dhcp-option=3,{clean_gw}",
+        f"dhcp-option=6,{clean_gw}",
         "enable-tftp",
-        f"tftp-root={tftp_root}",
+        f"tftp-root={clean_tftp}",
     ]
     for h in hosts:
         mac = _validate_mac(h["mac"])
-        ip = h["ip"].split("/")[0]
-        name = h["name"]
+        ip = validate_ipv4(validate_ipv4_cidr(h["ip"]).split("/")[0])
+        name = validate_host_name(h["name"])
         lines.append(f"dhcp-host={mac},{ip},{name},12h")
     return "\n".join(lines) + "\n"
 
@@ -322,9 +416,9 @@ def render_dnsmasq_conf(
 def render_ser2net_yaml(hosts):
     lines = ["%YAML 1.1", "---"]
     for idx, h in enumerate(hosts):
-        port = int(h.get("ser2net_port", 7001 + idx))
-        dev = h["serial"]
-        name = h["name"]
+        port = validate_tcp_port(h.get("ser2net_port", 7001 + idx))
+        dev = validate_serial_dev(h["serial"])
+        name = validate_host_name(h["name"])
         lines.extend(
             [
                 f"connection: &{name}",

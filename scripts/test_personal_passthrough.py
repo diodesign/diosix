@@ -64,7 +64,6 @@ def main():
     print("  Diosix Personal Edition PCIe Passthrough E2E Verification    ")
     print("===============================================================")
 
-    os.system("pkill -9 -x qemu-system-riscv64 >/dev/null 2>&1 || true")
     if (
         os.system(
             "./scripts/create_storage_disk.sh "
@@ -82,7 +81,6 @@ def main():
     qemu_cmd = [
         "qemu-system-riscv64",
         "-nographic",
-        "-s",
         "-machine",
         "virt",
         "-cpu",

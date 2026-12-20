@@ -113,12 +113,63 @@ stage_diskless() {
         "${STATE_DIR}/apk/v3.24/main/riscv64"
     chmod 700 "${STATE_DIR}/keys" 2>/dev/null || true
 
-    boot_srv=$(sed -n 's/.*diosix\.boot_server=\([^ ]*\).*/\1/p' \
-        /proc/cmdline 2>/dev/null | head -n 1 | sed 's:/*$::')
+    boot_srv=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+        sed -n 's/^diosix\.boot_server=//p' | head -n 1 | sed 's:/*$::')
     [ -z "$boot_srv" ] && {
         echo "Staged empty RAM storage (diskless, no boot_server)."
         return 0
     }
+
+    allow_insecure=0
+    if tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+       grep -Eq '^diosix\.allow_insecure_boot_server=1$'; then
+        allow_insecure=1
+    fi
+
+    sums_spec=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+        sed -n 's/^diosix\.sums_digest=//p' | head -n 1)
+    sum_bin=""
+    sums_hex_lc=""
+    if [ -z "$sums_spec" ]; then
+        if [ "$allow_insecure" -ne 1 ]; then
+            echo "Error: diosix.sums_digest is required for diskless" \
+                 "network staging (pass diosix.sums_digest=sha256:<hex>" \
+                 "or diosix.allow_insecure_boot_server=1 for dev)." >&2
+            return 1
+        fi
+        echo "Warning: Staging unpinned SHA256SUMS" \
+             "(diosix.allow_insecure_boot_server=1)." >&2
+    else
+        case "$sums_spec" in
+            *:*) ;;
+            *)
+                echo "Error: Malformed diosix.sums_digest (missing ':')" >&2
+                return 1
+                ;;
+        esac
+        sums_alg="${sums_spec%%:*}"
+        sums_hex="${sums_spec#*:}"
+        case "$sums_alg" in
+            sha256)
+                sum_bin="sha256sum"
+                exp_len=64
+                ;;
+            sha384)
+                sum_bin="sha384sum"
+                exp_len=96
+                ;;
+            *)
+                echo "Error: Unsupported sums_digest alg: $sums_alg" >&2
+                return 1
+                ;;
+        esac
+        if [ "${#sums_hex}" -ne "$exp_len" ] || \
+           printf '%s' "$sums_hex" | grep -Eq '[^0-9a-fA-F]'; then
+            echo "Error: Malformed diosix.sums_digest hex digest" >&2
+            return 1
+        fi
+        sums_hex_lc=$(printf '%s' "$sums_hex" | tr 'A-F' 'a-f')
+    fi
 
     sha_file="${RUN_DIR}/boot.sha256"
     fetched=0
@@ -135,21 +186,8 @@ stage_diskless() {
         return 1
     fi
 
-    sums_spec=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
-        sed -n 's/^diosix\.sums_digest=//p' | head -n 1)
-    if [ -n "$sums_spec" ]; then
-        sums_alg="${sums_spec%%:*}"
-        sums_hex="${sums_spec#*:}"
-        case "$sums_alg" in
-            sha256) sum_bin="sha256sum" ;;
-            sha384) sum_bin="sha384sum" ;;
-            *)
-                rm -f "$sha_file"
-                echo "Error: Unsupported sums_digest alg: $sums_alg" >&2
-                return 1
-                ;;
-        esac
-        if ! printf '%s  %s\n' "$sums_hex" "$sha_file" | \
+    if [ -n "$sum_bin" ]; then
+        if ! printf '%s  %s\n' "$sums_hex_lc" "$sha_file" | \
              "$sum_bin" -c - >/dev/null 2>&1; then
             rm -f "$sha_file"
             echo "Error: Digest mismatch on ${boot_srv}/SHA256SUMS" >&2
@@ -199,10 +237,20 @@ if grep -Eq '(^|[[:space:]])diosix\.mode=live($|[[:space:]])' \
                 case "$base" in
                     images|iso)
                         for img in "$item"/*; do
-                            [ -e "$img" ] || continue
-                            ln -sf "$img" \
-                                "${STATE_DIR}/${base}/$(basename "$img")" \
-                                2>/dev/null || true
+                            [ -f "$img" ] || continue
+                            [ -L "$img" ] && continue
+                            dst="${STATE_DIR}/${base}/$(basename "$img")"
+                            # Wave C (DSX-017): bind-mount regular image files
+                            # instead of symlinking so O_NOFOLLOW verification
+                            # works cleanly in live mode; fall back to copy.
+                            : > "$dst" 2>/dev/null || continue
+                            chmod 0644 "$dst" 2>/dev/null || true
+                            if mount -o bind "$img" "$dst" 2>/dev/null; then
+                                mount -o remount,ro,bind "$dst" \
+                                    2>/dev/null || true
+                            else
+                                cp -p "$img" "$dst" 2>/dev/null || true
+                            fi
                         done
                         ;;
                     lost+found) ;;

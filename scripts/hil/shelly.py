@@ -53,8 +53,26 @@ def _parse_digest_challenge(hdr):
     return fields
 
 
+_HOST_RE = re.compile(r"^[a-zA-Z0-9._:\[\]-]{1,253}$")
+_MAX_RESP_BYTES = 65536
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect to {newurl}",
+            headers,
+            fp,
+        )
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 class ShellyPlug:
-    """Controls a stock Shelly smart plug over HTTPS or local HTTP."""
+    """Controls a stock Shelly smart plug over HTTPS (default) or opt-in HTTP."""
 
     def __init__(
         self,
@@ -64,7 +82,7 @@ class ShellyPlug:
         username="admin",
         password="",
         timeout=10.0,
-        use_tls=False,
+        use_tls=True,
     ):
         clean_host = host.strip()
         tls = bool(use_tls)
@@ -73,10 +91,22 @@ class ShellyPlug:
             tls = True
         elif clean_host.startswith("http://"):
             clean_host = clean_host[len("http://") :]
-        self.host = clean_host.rstrip("/")
+            tls = False
+        clean_host = clean_host.rstrip("/")
+        if not _HOST_RE.fullmatch(clean_host):
+            raise ValueError(f"invalid Shelly host: {host!r}")
+        self.host = clean_host
         self.switch_id = int(switch_id)
         self.use_tls = tls
+        if not self.use_tls and self.host not in ("127.0.0.1", "localhost", "::1"):
+            print(
+                f"Warning: Shelly plug {self.host} using cleartext HTTP "
+                "(enable plug_https=true or TLS).",
+                file=sys.stderr,
+            )
         self.port = int(port if port is not None else (443 if tls else 80))
+        if self.port < 1 or self.port > 65535:
+            raise ValueError(f"invalid Shelly port: {self.port}")
         self.username = username
         self.password = password or os.environ.get(
             "DIOSIX_HIL_PLUG_PASSWORD", ""
@@ -98,8 +128,11 @@ class ShellyPlug:
             url, data=data, method=method, headers=headers
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
+            with _OPENER.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(_MAX_RESP_BYTES + 1)
+                if len(raw) > _MAX_RESP_BYTES:
+                    raise ValueError("Shelly response exceeded size cap")
+                return resp.status, json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 401 and self.password:
                 ch = e.headers.get("WWW-Authenticate", "")
@@ -118,12 +151,13 @@ class ShellyPlug:
                     req2 = urllib.request.Request(
                         url, data=data, method=method, headers=headers
                     )
-                    with urllib.request.urlopen(
-                        req2, timeout=self.timeout
-                    ) as resp2:
-                        return resp2.status, json.loads(
-                            resp2.read().decode("utf-8")
-                        )
+                    with _OPENER.open(req2, timeout=self.timeout) as resp2:
+                        raw2 = resp2.read(_MAX_RESP_BYTES + 1)
+                        if len(raw2) > _MAX_RESP_BYTES:
+                            raise ValueError(
+                                "Shelly response exceeded size cap"
+                            )
+                        return resp2.status, json.loads(raw2.decode("utf-8"))
             raise
 
     def device_info(self):
@@ -185,11 +219,17 @@ def main():
     parser = argparse.ArgumentParser(description="Control a stock Shelly plug")
     parser.add_argument("--host", required=True, help="Shelly plug IP/host")
     parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--https", action="store_true")
+    parser.add_argument(
+        "--insecure-http",
+        action="store_true",
+        help="Allow cleartext HTTP instead of default HTTPS",
+    )
     parser.add_argument("--switch-id", type=int, default=0)
     parser.add_argument("--user", default="admin")
     parser.add_argument(
-        "--password", default=os.environ.get("DIOSIX_HIL_PLUG_PASSWORD", "")
+        "--password-file",
+        default="",
+        help="Read Shelly password from a 0600 file (or set DIOSIX_HIL_PLUG_PASSWORD)",
     )
     parser.add_argument(
         "--action",
@@ -199,13 +239,18 @@ def main():
     parser.add_argument("--off-sec", type=float, default=2.0)
     args = parser.parse_args()
 
+    password = os.environ.get("DIOSIX_HIL_PLUG_PASSWORD", "")
+    if args.password_file:
+        with open(args.password_file, "r", encoding="utf-8") as pf:
+            password = pf.read().strip()
+
     plug = ShellyPlug(
         args.host,
         switch_id=args.switch_id,
         port=args.port,
         username=args.user,
-        password=args.password,
-        use_tls=args.https,
+        password=password,
+        use_tls=not args.insecure_http,
     )
     if args.action == "info":
         res = plug.device_info()

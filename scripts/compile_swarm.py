@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,53 @@ def copy_clean_bundle_tree(swarm_dir, dst_bundle_dir):
                 shutil.copy2(fp, dst_bundle_dir / rel_dir / fn)
 
 
-def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path):
+def _ensure_private_dir(path):
+    """Create and validate a non-symlink 0o700 directory for private keys."""
+    raw_path = Path(os.path.abspath(str(path)))
+    if raw_path.is_symlink():
+        raise RuntimeError(f"Refusing symlink key directory: {raw_path}")
+    if not raw_path.exists():
+        old_umask = os.umask(0o077)
+        try:
+            raw_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        finally:
+            os.umask(old_umask)
+    st = os.lstat(str(raw_path))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(
+            f"Key directory is not a regular directory: {raw_path}"
+        )
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(str(raw_path), flags)
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise RuntimeError(
+                f"Key directory is not a regular directory: {raw_path}"
+            )
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return raw_path
+
+
+def _fchmod_nofollow(path, mode):
+    """Apply permissions via O_NOFOLLOW + fchmod so symlinks are never followed."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Refusing non-regular key file: {path}")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path, passphrase=""):
     lines = []
     sources = []
     default_pub = swarm_dir / "keys" / "root_authorized_keys"
@@ -109,27 +156,43 @@ def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path):
         sources.append(p)
 
     if gen_key_path is not None:
-        gen_key_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(gen_key_path.parent)
         pub_out = Path(f"{gen_key_path}.pub")
-        if not gen_key_path.is_file() or not pub_out.is_file():
-            for f in (gen_key_path, pub_out):
-                if f.exists():
-                    f.unlink()
-            swarm_image.run_cmd(
-                [
-                    "ssh-keygen",
-                    "-q",
-                    "-t",
-                    "ecdsa",
-                    "-b",
-                    "384",
-                    "-N",
-                    "",
-                    "-f",
-                    str(gen_key_path),
-                ]
+        if gen_key_path.is_symlink() or pub_out.is_symlink():
+            raise RuntimeError(f"Refusing symlink SSH key path: {gen_key_path}")
+        if gen_key_path.exists() and not pub_out.exists():
+            raise RuntimeError(
+                f"Refusing to overwrite existing private SSH key without "
+                f".pub companion: {gen_key_path}"
             )
-        os.chmod(gen_key_path, 0o600)
+        if not gen_key_path.is_file():
+            if pub_out.exists():
+                pub_out.unlink()
+            if not passphrase:
+                print(
+                    "! Warning (DSX-122): generating passphrase-less operator "
+                    "SSH key (set DIOSIX_SSH_KEY_PASSPHRASE to encrypt).",
+                    file=sys.stderr,
+                )
+            old_umask = os.umask(0o077)
+            try:
+                swarm_image.run_cmd(
+                    [
+                        "ssh-keygen",
+                        "-q",
+                        "-t",
+                        "ecdsa",
+                        "-b",
+                        "384",
+                        "-N",
+                        passphrase,
+                        "-f",
+                        str(gen_key_path),
+                    ]
+                )
+            finally:
+                os.umask(old_umask)
+        _fchmod_nofollow(gen_key_path, 0o600)
         sources.append(pub_out)
 
     for src in sources:
@@ -150,28 +213,40 @@ def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path):
     return lines
 
 
-def ensure_signing_key(ctl_bin, swarm_name, out_dir, signing_key_arg):
+def ensure_signing_key(ctl_bin, swarm_name, key_dir, signing_key_arg):
     if signing_key_arg:
         priv = Path(signing_key_arg)
-        if not priv.is_file():
+        if priv.is_symlink() or not priv.is_file():
             raise RuntimeError(f"Signing private key not found: {priv}")
         return priv, False
-    priv = out_dir / f"{swarm_name}-principal.key"
-    pub = out_dir / f"{swarm_name}-principal.pub"
-    if not priv.is_file() or not pub.is_file():
-        swarm_image.run_cmd(
-            [
-                str(ctl_bin),
-                "charter",
-                "keygen",
-                "--priv",
-                str(priv),
-                "--pub",
-                str(pub),
-                "--json",
-            ]
+    _ensure_private_dir(key_dir)
+    priv = key_dir / f"{swarm_name}-principal.key"
+    pub = key_dir / f"{swarm_name}-principal.pub"
+    if priv.is_symlink() or pub.is_symlink():
+        raise RuntimeError(f"Refusing symlink Principal key path: {priv}")
+    if priv.exists() and not pub.exists():
+        raise RuntimeError(
+            f"Refusing to overwrite existing Principal private key without "
+            f".pub companion: {priv}"
         )
-    os.chmod(priv, 0o600)
+    if not priv.is_file():
+        old_umask = os.umask(0o077)
+        try:
+            swarm_image.run_cmd(
+                [
+                    str(ctl_bin),
+                    "charter",
+                    "keygen",
+                    "--priv",
+                    str(priv),
+                    "--pub",
+                    str(pub),
+                    "--json",
+                ]
+            )
+        finally:
+            os.umask(old_umask)
+    _fchmod_nofollow(priv, 0o600)
     return priv, True
 
 
@@ -292,6 +367,10 @@ def run_compiler(args):
             f"Invalid [swarm].name '{swarm_name}' (lowercase a-z, 0-9, -)."
         )
     hostname = str(sw_sec.get("hostname") or swarm_name).strip()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}", hostname):
+        raise RuntimeError(
+            f"Invalid [swarm].hostname '{hostname}' (DSX-103)."
+        )
     expose_ports = parse_expose_ports(sw_sec.get("expose_ports", ""))
 
     hv_bin = (REPO_ROOT / args.hypervisor).resolve()
@@ -302,24 +381,45 @@ def run_compiler(args):
     if not node_elf.is_file():
         raise RuntimeError(f"Missing diosix-node.elf: {node_elf}")
 
+    # DSX-040: Never call .resolve() before symlink refusal on --out, its
+    # parent dir, --key-dir, or <out_dir>/keys; inspect the literal path first.
     out_img = (
-        Path(args.out).resolve()
+        Path(os.path.abspath(args.out))
         if args.out
-        else (REPO_ROOT / "zig-out" / f"{swarm_name}-riscv64.img").resolve()
+        else Path(
+            os.path.abspath(
+                str(REPO_ROOT / "zig-out" / f"{swarm_name}-riscv64.img")
+            )
+        )
     )
+    if out_img.is_symlink():
+        raise RuntimeError(f"Refusing symlink output image path: {out_img}")
     out_dir = out_img.parent
+    if out_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlink output directory: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    # DSX-040: Store private Principal & operator SSH keys in a dedicated
+    # 0o700 key directory separate from the distributable image directory.
+    key_dir = (
+        Path(os.path.abspath(args.key_dir))
+        if args.key_dir
+        else Path(os.path.abspath(str(out_dir / "keys")))
+    )
+    _ensure_private_dir(key_dir)
 
     objcopy_bin = swarm_image.check_host_tools()
     validate_sh_scripts(swarm_dir)
     ensure_host_ctl(ctl_bin)
 
     priv_key, generated_sig = ensure_signing_key(
-        ctl_bin, swarm_name, out_dir, args.signing_key
+        ctl_bin, swarm_name, key_dir, args.signing_key
     )
-    op_key = out_dir / f"{swarm_name}-operator-key"
+    op_key = key_dir / f"{swarm_name}-operator-key"
     gen_ssh = op_key if args.generate_ssh_key else None
-    pubkeys = collect_ssh_pubkeys(swarm_dir, args.ssh_pubkey, gen_ssh)
+    ssh_passphrase = os.environ.get("DIOSIX_SSH_KEY_PASSPHRASE", "")
+    pubkeys = collect_ssh_pubkeys(
+        swarm_dir, args.ssh_pubkey, gen_ssh, passphrase=ssh_passphrase
+    )
 
     with tempfile.TemporaryDirectory(
         prefix="diosix-swarm-", dir=str(out_dir)
@@ -376,7 +476,12 @@ def run_compiler(args):
             llm_dst = staging / "keys" / "llm.secret"
             llm_dst.write_text(norm_sec, encoding="utf-8")
             os.chmod(llm_dst, 0o600)
-            print("! Embedded normalized LLM credentials at keys/llm.secret")
+            print(
+                "! Warning (DSX-040): Embedded plaintext LLM credentials at "
+                "keys/llm.secret. Image will be mode 0600 — DO NOT distribute "
+                "or share credentialed images!",
+                file=sys.stderr,
+            )
 
         swarm_image.stage_images_and_apks(REPO_ROOT, staging, node_elf)
         esp_mb = 240
@@ -388,11 +493,18 @@ def run_compiler(args):
             tmp_dir, staging, req_data_mb
         )
         total_mb = swarm_image.assemble_gpt_image(
-            esp_img, data_img, out_img, esp_mb, data_mb
+            esp_img,
+            data_img,
+            out_img,
+            esp_mb,
+            data_mb,
+            sensitive=bool(args.embed_llm_key),
         )
 
     run_sh = out_dir / f"run-{swarm_name}.sh"
-    runner_key = op_key if op_key.is_file() else (out_dir / ".diosix-ssh")
+    if run_sh.is_symlink():
+        raise RuntimeError(f"Refusing symlink runner script path: {run_sh}")
+    runner_key = op_key if op_key.is_file() else (key_dir / ".diosix-ssh")
     swarm_image.write_run_script(
         run_sh,
         swarm_name,
@@ -428,7 +540,13 @@ def main():
     ap.add_argument(
         "--generate-ssh-key",
         action="store_true",
-        help="Generate operator SSH keypair beside output image",
+        help="Generate operator SSH keypair inside private --key-dir (0700)",
+    )
+    ap.add_argument(
+        "--key-dir",
+        default="",
+        help="Private 0700 directory for generated Principal & SSH keys "
+        "(default: <out_dir>/keys)",
     )
     ap.add_argument("--signing-key", default="", help="ML-DSA-87 seed file")
     ap.add_argument("--embed-llm-key", default="", help="Opt-in .diosixrc")

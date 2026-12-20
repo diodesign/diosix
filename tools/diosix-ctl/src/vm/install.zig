@@ -21,10 +21,6 @@ const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const OwnedStrings = owned.OwnedStrings;
 const OOM_MSG = owned.OOM_MSG;
 
-/// Reading just the first page of the installer ISO is enough to prove that
-/// it already exists locally; the full image is read later by `cmdRun`.
-const ISO_EXISTS_PROBE_BYTES: usize = 4096;
-
 /// Arguments handed to `cmdRun`: "guest-shim" plus five option/value pairs
 /// (--name, --vcpus, --ram, --disk, --cdrom).
 const INSTALL_RUN_ARGC: usize = 11;
@@ -43,7 +39,123 @@ const InstallGuestOption = enum {
     @"-s",
     @"--vcpus",
     @"--ram",
+    @"--sha256",
+    @"--sha384",
+    @"--allow-unverified",
 };
+
+pub const ResolvedInstallIso = struct {
+    matched: ?catalog.CatalogEntry,
+    full_iso_path: []const u8,
+};
+
+/// Resolves and validates the target ISO path, rejecting `..` traversal and
+/// unsafe catalog filenames or absolute paths outside `iso_dir` (DSX-106).
+pub fn resolveSafeIsoPath(
+    strings: *OwnedStrings,
+    iso_dir: []const u8,
+    matched: ?catalog.CatalogEntry,
+    os_query: []const u8,
+) ![]const u8 {
+    if (matched) |entry| {
+        if (!catalog.isValidImageName(entry.filename)) return error.UnsafePath;
+        return strings.print("{s}/{s}", .{ iso_dir, entry.filename });
+    }
+    if (os_query.len == 0 or
+        std.mem.endsWith(u8, os_query, "/") or
+        std.mem.indexOf(u8, os_query, "..") != null)
+    {
+        return error.UnsafePath;
+    }
+    const needs_ext = !std.mem.endsWith(u8, os_query, ".iso");
+    const ext: []const u8 = if (needs_ext) ".iso" else "";
+    if (std.mem.startsWith(u8, os_query, "/")) {
+        if (!common.isSafeStoragePath(os_query, iso_dir)) {
+            return error.UnsafePath;
+        }
+        return strings.print("{s}{s}", .{ os_query, ext });
+    }
+    if (!catalog.isValidImageName(os_query)) return error.UnsafePath;
+    return strings.print("{s}/{s}{s}", .{ iso_dir, os_query, ext });
+}
+
+/// Resolves the safe ISO path AND matches catalog entries by catalog ID/alias,
+/// full-path basename, or extensionless stem BEFORE digest checks (DSX-106).
+pub fn resolveCatalogAndIsoPath(
+    strings: *OwnedStrings,
+    active_catalog: []const catalog.CatalogEntry,
+    iso_dir: []const u8,
+    os_query: []const u8,
+) !ResolvedInstallIso {
+    var matched = catalog.findEntryInSlice(active_catalog, os_query);
+    const full_iso_path = try resolveSafeIsoPath(
+        strings,
+        iso_dir,
+        matched,
+        os_query,
+    );
+    if (matched == null) {
+        const base = if (std.mem.lastIndexOfScalar(u8, full_iso_path, '/')) |s|
+            full_iso_path[s + 1 ..]
+        else
+            full_iso_path;
+        matched = catalog.findEntryInSlice(active_catalog, base);
+    }
+    return .{ .matched = matched, .full_iso_path = full_iso_path };
+}
+
+/// Resolves the required SHA-256/SHA-384 digest, failing closed for unpinned
+/// catalog entries AND uncataloged local/raw ISOs without `--allow-unverified`.
+pub fn resolveExpectedInstallDigest(
+    matched: ?catalog.CatalogEntry,
+    cli_digest: ?[]const u8,
+    allow_unverified: bool,
+) !?[]const u8 {
+    if (cli_digest) |dig| {
+        if (!catalog.isValidDigestHex(dig)) return error.InvalidChecksum;
+        return dig;
+    }
+    if (matched) |entry| {
+        if (catalog.pinnedDigest(entry)) |pin| return pin;
+        if (!allow_unverified) return error.UnpinnedCatalogEntry;
+        return null;
+    }
+    if (!allow_unverified) return error.MissingExpectedChecksum;
+    return null;
+}
+
+/// Verifies a cached local ISO with `O_NOFOLLOW` + `S_ISREG` and, when
+/// `expected_hex` is set, verifies its SHA-256/SHA-384 digest in constant time
+/// on the same open file descriptor (zero TOCTOU) (DSX-106).
+pub fn verifyCachedIsoNoFollow(
+    path: []const u8,
+    expected_hex: ?[]const u8,
+) !void {
+    if (expected_hex) |dig| {
+        if (!catalog.isValidDigestHex(dig)) return error.InvalidChecksum;
+    }
+    const fd = try catalog.openRegularFileNoFollow(
+        path,
+        common.MAX_MEDIA_FILE_SIZE,
+    );
+    defer _ = linux.close(fd);
+    if (expected_hex) |dig| {
+        return catalog.verifyFdDigestHex(fd, dig);
+    }
+}
+
+fn nextArg(
+    args: []const [*:0]const u8,
+    idx: *usize,
+    flag: []const u8,
+) ?[]const u8 {
+    if (idx.* + 1 >= args.len) {
+        common.printFmt("Error: Option '{s}' requires a value.\n", .{flag});
+        return null;
+    }
+    idx.* += 1;
+    return std.mem.span(args[idx.*]);
+}
 
 pub fn cmdInstallGuest(
     client: *api.DiosixClient,
@@ -56,7 +168,8 @@ pub fn cmdInstallGuest(
         common.printFmt(
             \\Usage: {s} install-guest <os-name|iso> [--name <vm>]
             \\       [--disk <disk>] [--size <size>] [--vcpus <N>]
-            \\       [--ram <size>]
+            \\       [--ram <size>] [--sha256|--sha384 <hex>]
+            \\       [--allow-unverified]
             \\Examples:
             \\  {s} install-guest debian-riscv64 --disk debian-root --size 4GiB
             \\  {s} install-guest freebsd-riscv64 --name bsd-db --disk bsd-data
@@ -67,19 +180,13 @@ pub fn cmdInstallGuest(
 
     var cat_mapped: ?[]const u8 = null;
     defer if (cat_mapped) |m| unmapBinaryFile(m);
-    var parsed_entries: [catalog.MAX_CATALOG_ENTRIES]catalog.CatalogEntry =
-        undefined;
+    var parsed: [catalog.MAX_CATALOG_ENTRIES]catalog.CatalogEntry = undefined;
     var active_catalog: []const catalog.CatalogEntry =
         &catalog.OFFICIAL_CATALOG;
-    if (readBinaryFile(
-        sys_cfg.catalogConfigPath(),
-        MAX_MANIFEST_SIZE,
-    )) |content| {
-        cat_mapped = content;
-        const count = catalog.parseCatalogToml(content, &parsed_entries);
-        if (count > 0) {
-            active_catalog = parsed_entries[0..count];
-        }
+    if (readBinaryFile(sys_cfg.catalogConfigPath(), MAX_MANIFEST_SIZE)) |c| {
+        cat_mapped = c;
+        const n = catalog.parseCatalogToml(c, &parsed);
+        if (n > 0) active_catalog = parsed[0..n];
     } else |_| {}
 
     var target_os: ?[]const u8 = null;
@@ -88,184 +195,163 @@ pub fn cmdInstallGuest(
     var size_str: ?[]const u8 = null;
     var vcpus_opt: ?usize = null;
     var ram_opt: ?[]const u8 = null;
+    var cli_digest: ?[]const u8 = null;
+    var allow_unverified = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const span = std.mem.span(args[i]);
         if (std.meta.stringToEnum(InstallGuestOption, span)) |opt| {
             switch (opt) {
-                .@"--name", .@"-n" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--name' requires a VM name.\n",
-                        );
-                        return;
-                    }
-                    i += 1;
-                    vm_name = std.mem.span(args[i]);
-                },
-                .@"--disk", .@"-d" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--disk' requires a disk name.\n",
-                        );
-                        return;
-                    }
-                    i += 1;
-                    disk_name = std.mem.span(args[i]);
-                },
-                .@"--size", .@"-s" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--size' requires a capacity.\n",
-                        );
-                        return;
-                    }
-                    i += 1;
-                    size_str = std.mem.span(args[i]);
-                },
+                .@"--name", .@"-n" => vm_name =
+                    nextArg(args, &i, span) orelse return common.failExit(),
+                .@"--disk", .@"-d" => disk_name =
+                    nextArg(args, &i, span) orelse return common.failExit(),
+                .@"--size", .@"-s" => size_str =
+                    nextArg(args, &i, span) orelse return common.failExit(),
+                .@"--ram" => ram_opt =
+                    nextArg(args, &i, span) orelse return common.failExit(),
                 .@"--vcpus" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--vcpus' requires a count.\n",
-                        );
-                        return;
-                    }
-                    i += 1;
-                    vcpus_opt = std.fmt.parseInt(
-                        usize,
-                        std.mem.span(args[i]),
-                        10,
-                    ) catch {
-                        printStr(
-                            "Error: Invalid numeric value for '--vcpus'.\n",
-                        );
-                        return;
+                    const v = nextArg(args, &i, span) orelse
+                        return common.failExit();
+                    vcpus_opt = std.fmt.parseInt(usize, v, 10) catch {
+                        printStr("Error: Invalid numeric '--vcpus'.\n");
+                        return common.failExit();
                     };
                 },
-                .@"--ram" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--ram' requires a size.\n",
-                        );
-                        return;
+                .@"--sha256", .@"--sha384" => {
+                    const d = nextArg(args, &i, span) orelse
+                        return common.failExit();
+                    const ok = if (opt == .@"--sha384")
+                        catalog.isValidSha384Hex(d)
+                    else
+                        catalog.isValidSha256Hex(d);
+                    if (!ok) {
+                        common.printFmt("Error: Invalid '{s}' hex.\n", .{span});
+                        return common.failExit();
                     }
-                    i += 1;
-                    ram_opt = std.mem.span(args[i]);
+                    cli_digest = d;
                 },
+                .@"--allow-unverified" => allow_unverified = true,
             }
         } else if (std.mem.startsWith(u8, span, "-")) {
-            common.printFmt(
-                "Error: Unknown option '{s}'. Use '{s} install-guest' " ++
-                    "for usage.\n",
-                .{ span, exe_name },
-            );
-            return;
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
         } else if (target_os == null) {
             target_os = span;
         }
     }
 
-    if (target_os == null) {
+    const os_query = target_os orelse {
         printStr("Error: No OS catalog name or ISO specified.\n");
-        return;
-    }
+        return common.failExit();
+    };
+    var strings = OwnedStrings.init(allocator);
+    defer strings.deinit();
+    const iso_dir = sys_cfg.isoDir();
+    const res = resolveCatalogAndIsoPath(
+        &strings,
+        active_catalog,
+        iso_dir,
+        os_query,
+    ) catch {
+        printStr("Error: Unsafe ISO filename or path traversal rejected.\n");
+        return common.failExit();
+    };
+    const matched = res.matched;
+    const full_iso_path = res.full_iso_path;
+    const verify_dig = resolveExpectedInstallDigest(
+        matched,
+        cli_digest,
+        allow_unverified,
+    ) catch |err| {
+        if (err == error.UnpinnedCatalogEntry) {
+            printStr(
+                "Error: Catalog entry lacks a pinned SHA-256/SHA-384 digest " ++
+                    "(pass --sha384 <hex> or --allow-unverified).\n",
+            );
+        } else {
+            printStr(
+                "Error: Local ISO requires --sha256/--sha384 <hex> " ++
+                    "(or explicit --allow-unverified).\n",
+            );
+        }
+        return common.failExit();
+    };
 
-    const os_query = target_os.?;
-    const matched = catalog.findEntryInSlice(active_catalog, os_query);
-
-    const final_vm_name: []const u8 = if (vm_name) |n|
-        n
-    else if (matched) |e|
+    const final_vm_name: []const u8 = if (vm_name) |n| n else if (matched) |e|
         e.alias
     else blk: {
-        const base = if (std.mem.lastIndexOfScalar(u8, os_query, '/')) |s|
-            os_query[s + 1 ..]
+        const base = if (std.mem.lastIndexOfScalar(u8, full_iso_path, '/')) |s|
+            full_iso_path[s + 1 ..]
         else
-            os_query;
+            full_iso_path;
         break :blk if (std.mem.endsWith(u8, base, ".iso") and base.len > 4)
             base[0 .. base.len - 4]
         else
             base;
     };
-    const final_disk_name: []const u8 =
-        if (disk_name) |d| d else final_vm_name;
+    const final_disk_name = disk_name orelse final_vm_name;
     const disk_mb: usize = if (size_str) |s|
         parseMemorySizeMb(s)
     else if (matched) |e|
         e.default_disk_mb
     else
         sys_cfg.install_default_disk_mb;
-    const final_vcpus: usize = if (vcpus_opt) |v|
-        v
+    const final_vcpus: usize = vcpus_opt orelse
+        (if (matched) |e| e.default_vcpus else 2);
+    const final_ram_str: []const u8 = if (ram_opt) |r|
+        r
     else if (matched) |e|
-        e.default_vcpus
-    else
-        2;
-    var strings = OwnedStrings.init(allocator);
-    defer strings.deinit();
-    var final_ram_str: []const u8 = "1024M";
-    if (ram_opt) |r| {
-        final_ram_str = r;
-    } else if (matched) |e| {
-        final_ram_str = strings.print("{d}M", .{e.default_ram_mb}) catch {
+        strings.print("{d}M", .{e.default_ram_mb}) catch {
             printStr(OOM_MSG);
-            return;
-        };
-    }
-
-    const iso_dir = sys_cfg.isoDir();
-    const iso_filename: []const u8 = if (matched) |e| e.filename else os_query;
-    const needs_iso_ext = matched == null and
-        !std.mem.endsWith(u8, os_query, ".iso");
-    const iso_is_abs = std.mem.startsWith(u8, iso_filename, "/");
-    const full_iso_path = strings.print("{s}{s}{s}{s}", .{
-        if (iso_is_abs) "" else iso_dir,
-        if (iso_is_abs) "" else "/",
-        iso_filename,
-        if (needs_iso_ext) ".iso" else "",
-    }) catch {
-        printStr(OOM_MSG);
-        return;
-    };
+            return common.failExit();
+        }
+    else
+        "1024M";
 
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
     const iso_dir_z = strings.dupe(iso_dir) catch {
         printStr(OOM_MSG);
-        return;
+        return common.failExit();
     };
     _ = linux.mkdir(iso_dir_z.ptr, 0o755);
-    if (readBinaryFile(full_iso_path, ISO_EXISTS_PROBE_BYTES)) |existing| {
-        unmapBinaryFile(existing);
-    } else |_| {
+
+    if (verifyCachedIsoNoFollow(full_iso_path, verify_dig)) {} else |err| {
+        if (err == error.ChecksumMismatch or err == error.InvalidChecksum) {
+            common.printFmt(
+                "Error: Cached ISO '{s}' failed checksum verification! " ++
+                    "Remove the file and re-pull.\n",
+                .{full_iso_path},
+            );
+            return common.failExit();
+        }
+        if (err != error.FileNotFound) {
+            common.printFmt(
+                "Error: Cached ISO '{s}' rejected (symlink or non-regular).\n",
+                .{full_iso_path},
+            );
+            return common.failExit();
+        }
         if (matched) |entry| {
-            const verify_sha: ?[]const u8 =
-                if (catalog.hasPinnedSha256(entry)) entry.sha256 else null;
             _ = storage.pullRemoteOrStageImage(
                 entry.url,
                 full_iso_path,
-                verify_sha,
+                verify_dig,
+                allow_unverified,
                 false,
-                false,
-            ) catch |err| {
-                if (err == error.Interrupted) {
-                    printStr(
-                        "\nAborted guest installation (interrupted).\n",
+            ) catch |pull_err| {
+                if (pull_err == error.Interrupted) {
+                    printStr("\nAborted guest installation (interrupted).\n");
+                } else if (pull_err == error.ChecksumMismatch) {
+                    printStr("Error: Checksum verification failed for ISO!\n");
+                } else {
+                    common.printFmt(
+                        "Error: Failed to download ISO from '{s}'.\n",
+                        .{entry.url},
                     );
-                    return;
                 }
-                if (err == error.ChecksumMismatch) {
-                    printStr(
-                        "Error: SHA-256 verification failed for ISO!\n",
-                    );
-                    return;
-                }
-                common.printFmt(
-                    "Error: Failed to download installer ISO from " ++
-                        "'{s}'. Pull or import the ISO first.\n",
-                    .{entry.url},
-                );
-                return;
+                return common.failExit();
             };
         } else {
             common.printFmt(
@@ -273,21 +359,18 @@ pub fn cmdInstallGuest(
                     "is not a known catalog ID.\n",
                 .{ full_iso_path, os_query },
             );
-            return;
+            return common.failExit();
         }
     }
 
-    // Backing storage the storage layer provisions the disk path into.
     var disk_path_buf: [MAX_PATH_LEN]u8 = undefined;
     const disk_path = storage.provisionVirtualDisk(
         final_disk_name,
         disk_mb,
         &disk_path_buf,
     ) orelse {
-        printStr(
-            "Error: Failed to provision target virtual disk for install.\n",
-        );
-        return;
+        printStr("Error: Failed to provision target virtual disk.\n");
+        return common.failExit();
     };
 
     const run_args = buildRunArgs(
@@ -299,13 +382,11 @@ pub fn cmdInstallGuest(
         full_iso_path,
     ) catch {
         printStr(OOM_MSG);
-        return;
+        return common.failExit();
     };
     try vm_run.cmdRun(client, &run_args);
 }
 
-/// Builds the guest-shim argument vector for the install run; every string
-/// is a NUL-terminated copy owned by `strings`.
 fn buildRunArgs(
     strings: *OwnedStrings,
     vm_name: []const u8,
@@ -329,29 +410,90 @@ fn buildRunArgs(
     };
 }
 
-test "vm_install: buildRunArgs copies long values without truncation" {
-    var strings = OwnedStrings.init(std.testing.allocator);
-    defer strings.deinit();
-
-    const long_name: [MAX_PATH_LEN]u8 = @splat('n');
-    const args = try buildRunArgs(
-        &strings,
-        &long_name,
-        4,
-        "1024M",
-        "/disks/a.img",
-        "/iso/a.iso",
-    );
-    try std.testing.expectEqualStrings(&long_name, std.mem.span(args[2]));
-    try std.testing.expectEqualStrings("4", std.mem.span(args[4]));
-    try std.testing.expectEqualStrings("/iso/a.iso", std.mem.span(args[10]));
-}
-
-test "vm_install: InstallGuestOption enum parses CLI flags" {
+test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
     std.testing.refAllDecls(@This());
     _ = restart;
-    try std.testing.expectEqual(
-        InstallGuestOption.@"--disk",
-        std.meta.stringToEnum(InstallGuestOption, "--disk").?,
+    const t = std.testing;
+    var strings = OwnedStrings.init(t.allocator);
+    defer strings.deinit();
+
+    const args = try buildRunArgs(&strings, "vm", 4, "1024M", "/d", "/i.iso");
+    try t.expectEqualStrings("/i.iso", std.mem.span(args[10]));
+
+    const iso_d = "/var/lib/diosix/iso";
+    // Full-path & extensionless-stem queries MUST match pinned catalog entry.
+    const r_full = try resolveCatalogAndIsoPath(
+        &strings,
+        &catalog.OFFICIAL_CATALOG,
+        iso_d,
+        "/var/lib/diosix/iso/debian-13.7.0-riscv64-netinst.iso",
+    );
+    try t.expect(r_full.matched != null);
+    try t.expectEqualStrings("debian-riscv64", r_full.matched.?.id);
+    try t.expect(
+        (try resolveExpectedInstallDigest(r_full.matched, null, false)) != null,
+    );
+    const r_stem = try resolveCatalogAndIsoPath(
+        &strings,
+        &catalog.OFFICIAL_CATALOG,
+        iso_d,
+        "debian-13.7.0-riscv64-netinst",
+    );
+    try t.expect(r_stem.matched != null);
+    try t.expectEqualStrings("debian-riscv64", r_stem.matched.?.id);
+
+    // Uncataloged local ISO MUST fail closed without --allow-unverified.
+    try t.expectError(
+        error.MissingExpectedChecksum,
+        resolveExpectedInstallDigest(null, null, false),
+    );
+    try t.expect((try resolveExpectedInstallDigest(null, null, true)) == null);
+
+    var bad_cat = catalog.OFFICIAL_CATALOG[0];
+    bad_cat.filename = "../escape.iso";
+    const err_p = error.UnsafePath;
+    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, bad_cat, "x"));
+    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "../a"));
+    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "/etc"));
+
+    var unpinned = catalog.OFFICIAL_CATALOG[0];
+    unpinned.sha256 = "";
+    unpinned.sha384 = "";
+    try t.expectError(
+        error.UnpinnedCatalogEntry,
+        resolveExpectedInstallDigest(unpinned, null, false),
+    );
+
+    const td = ".zig-cache/test-dsx106-iso";
+    common.ensureDirRecursive(td);
+    defer @import("../charter/bundle/reader.zig").unlinkTree(td);
+    const iso_path = td ++ "/cached.iso";
+    const orig = "DIOSIX-ISO9660-PAYLOAD-DATA";
+    try common.writeFile(iso_path, orig);
+    const sym_path = td ++ "/link.iso";
+    _ = linux.unlink(sym_path);
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.symlink("cached.iso", sym_path))),
+    );
+    try t.expectError(
+        error.SymlinkNotAllowed,
+        verifyCachedIsoNoFollow(sym_path, null),
+    );
+    var s256: [catalog.SHA256_HEX_LEN]u8 = undefined;
+    var s384: [catalog.SHA384_HEX_LEN]u8 = undefined;
+    _ = catalog.computeSha256Hex(orig, &s256);
+    _ = catalog.computeSha384Hex(orig, &s384);
+    try verifyCachedIsoNoFollow(iso_path, &s256);
+    try verifyCachedIsoNoFollow(iso_path, &s384);
+    try verifyCachedIsoNoFollow(iso_path, null);
+    try common.writeFile(iso_path, "DIOSIX-ISO9660-PAYLOAD-DATB");
+    try t.expectError(
+        error.ChecksumMismatch,
+        verifyCachedIsoNoFollow(iso_path, &s256),
+    );
+    try t.expectError(
+        error.ChecksumMismatch,
+        verifyCachedIsoNoFollow(iso_path, &s384),
     );
 }

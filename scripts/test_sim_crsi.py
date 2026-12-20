@@ -110,7 +110,7 @@ def main():
             "--pcpu 10 --no-stake"
         )
         assert vm.run("Spawn Leaf", sp).returncode == 0
-        vm.wait_child_ssh("alert-leaf")
+        vm.wait_child_ctrl("alert-leaf")
         assert (
             vm.run_child(
                 "Post Untrusted Alert",

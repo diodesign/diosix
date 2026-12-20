@@ -11,6 +11,7 @@ const loader = @import("../loader.zig");
 const net = @import("../net.zig");
 const pkg_policy = @import("../pkg/policy.zig");
 const run_policy = @import("run/policy.zig");
+const run_verify = @import("run/verify.zig");
 const ssh = @import("../ssh.zig");
 const clone = @import("clone.zig");
 const vm_stage = @import("stage.zig");
@@ -42,7 +43,7 @@ const saveGuestRegistry = common.saveGuestRegistry;
 fn abortChildRun(client: *api.DiosixClient, child_cid: usize) void {
     _ = client.terminate(child_cid, 1) catch {};
     run_policy.purgeChildLifecycleState(std.heap.page_allocator, child_cid);
-    if (!@import("builtin").is_test) std.process.exit(1);
+    common.failExit();
 }
 
 fn imageStem(ep: []const u8) []const u8 {
@@ -68,24 +69,28 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             \\       [--budget-usd <USD>] [--max-thinking <tier>]
             \\       [--agent-mode <off|root|sudoer|non-sudoer>]
             \\       [--manifest <path>] [--domain <domain>] [--trusted]
+            \\       [--kernel-sha384 <hex>] [--initrd-sha384 <hex>]
             \\       [--arch <arch>]
             \\
         , .{exe_name});
         return;
     }
 
+    var vboot = run_verify.extractVerifiedBootFlags(allocator, args) catch |e| {
+        run_verify.reportFlagError(e);
+        return common.failExit();
+    };
+    defer vboot.deinit(allocator);
+
     const sys_cfg = loadRuntimeSystemConfig();
     var opts = run_opts.parseRunArgs(
-        args,
+        vboot.filtered_args.items,
         sys_cfg.default_vcpus,
         sys_cfg.defaultRam(),
         sys_cfg.defaultArch(),
         exe_name,
     ) orelse return;
-    if (!run_policy.validateRunPolicyOpts(opts)) {
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
-    }
+    if (!run_policy.validateRunPolicyOpts(opts)) return common.failExit();
 
     var domain_strings = OwnedStrings.init(allocator);
     defer domain_strings.deinit();
@@ -271,10 +276,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const arch_enum = loader.checkGuestArch(
         active_kernel_data,
         req_arch,
-    ) orelse {
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
-    };
+    ) orelse return common.failExit();
     const ram_mb = parseMemorySizeMb(opts.ram_str);
     const ram_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch {
         return printStr("Error: Requested '--ram' size overflows.\n");
@@ -300,10 +302,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         ram_mb,
         opts.pcpu_pct,
         ram_quota_mb,
-    ) orelse {
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
-    };
+    ) orelse return common.failExit();
     const final_ram_str = allocator.print("{d} MB", .{ram_mb}) catch {
         printStr(OOM_MSG);
         return;
@@ -330,10 +329,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         allocator,
         client,
         opts.packages_str,
-    ) catch {
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
-    };
+    ) catch return common.failExit();
     const child_cid = client.run(
         0,
         &[_]u8{},
@@ -342,8 +338,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         run_flags,
     ) catch |err| {
         printApiError("Create child VM", err);
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return common.failExit();
     };
     run_policy.purgeChildLifecycleState(allocator, child_cid);
 
@@ -432,6 +427,8 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             .is_shim_boot = is_shim_boot,
             .ip_autoconfig = ip_autoconfig,
             .keep_fdt_prefixes = opts.keep_fdt_prefixes[0..opts.keep_fdt_count],
+            .kernel_sha384 = vboot.kernel_sha384,
+            .initrd_sha384 = vboot.initrd_sha384,
             .start_vcpus = (opts.init_from_snap == null),
         },
         base_gpa,
@@ -490,6 +487,7 @@ test "vm_run: RunOption enum and run_policy compile cleanly" {
     std.testing.refAllDecls(@This());
     _ = run_opts;
     _ = run_policy;
+    _ = run_verify;
     try std.testing.expectEqual(
         run_opts.RunOption.@"--domain",
         std.meta.stringToEnum(run_opts.RunOption, "--domain").?,

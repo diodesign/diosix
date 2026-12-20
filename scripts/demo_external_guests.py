@@ -226,8 +226,8 @@ def extract_guest_ip(list_out, vm_name):
 def setup_alpine_repos(child, gprompt):
     repo_cmd = (
         "grep -q dl-cdn.alpinelinux.org /etc/apk/repositories || "
-        "printf 'http://dl-cdn.alpinelinux.org/alpine/v3.24/main\\n"
-        "http://dl-cdn.alpinelinux.org/alpine/v3.24/community\\n' "
+        "printf 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main\\n"
+        "https://dl-cdn.alpinelinux.org/alpine/v3.24/community\\n' "
         ">> /etc/apk/repositories"
     )
     run_cmd(child, gprompt, repo_cmd, timeout=20)
@@ -403,12 +403,6 @@ def main():
     iso_filename = ensure_verified_iso(layout["iso_cache_dir"])
     iso_guest_path = f"/var/lib/diosix/iso/{iso_filename}"
 
-    subprocess.run(
-        ["pkill", "-9", "-x", layout["qemu_bin"]],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
     subprocess.run(
         [
             "bash",

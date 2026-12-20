@@ -403,7 +403,7 @@ test "boot CPU initialization, bootargs forwarding, and resource scaling" {
     try testing.expectEqualStrings("diosix.mode=dev diosix.ui=gui", s1);
     const raw2 = "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui";
     const s2 = sanitizeBootargs(&buf, raw2);
-    try testing.expectEqualStrings("diosix.mode=live [2J diosix.ui=t", s2);
+    try testing.expectEqualStrings("diosix.mode=live diosix.ui=tui", s2);
 
     const mib: usize = 1024 * 1024;
     const gib: usize = 1024 * mib;

@@ -100,20 +100,35 @@ def run_suite(kernel, storage_img, api_key):
         p = login_host(h, "kvmaster")
 
         if api_key:
-            set_cmd = (
-                "dsx agent set-key --provider openrouter "
-                f"--key '{api_key}' --json"
+            cred_payload = (
+                'provider = "openrouter"\n'
+                f'api_key = "{api_key.replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}"\n'
             )
             exp_prov = "openrouter"
         else:
             ep = f"http://10.0.2.2:{mock.port}/v1/chat/completions"
-            set_cmd = (
-                "dsx agent set-key --provider local "
-                f"--key 'sk-root-only-test' --endpoint '{ep}' --json"
+            cred_payload = (
+                'provider = "local"\n'
+                'api_key = "sk-root-only-test"\n'
+                f'endpoint = "{ep}"\n'
             )
             exp_prov = "local"
 
-        run_cmd(h, p, set_cmd, r'"status":"saved"')
+        # DSX-122: Pipe credentials via --stdin with stdout echo suppressed so
+        # API keys never appear in ps argv or CI/terminal logs.
+        saved_log = h.logfile_read
+        h.logfile_read = None
+        try:
+            h.sendline("stty -echo; dsx agent set-key --stdin --json <<'__DSX_CRED__'")
+            for ln in cred_payload.splitlines():
+                h.sendline(ln)
+            h.sendline("__DSX_CRED__")
+            h.expect(r'"status":"saved"', timeout=30)
+            h.expect(p, timeout=30)
+            h.sendline("stty echo")
+            h.expect(p, timeout=15)
+        finally:
+            h.logfile_read = saved_log
         run_cmd(
             h,
             p,
@@ -367,9 +382,10 @@ def main():
     parser.add_argument("--kernel", default=DEFAULT_VDIOSIX)
     parser.add_argument("--storage", default=DEFAULT_STORAGE)
     parser.add_argument(
-        "--api-key",
-        default=os.environ.get("OPENROUTER_API_KEY", ""),
-        help="Optional live OpenRouter key (uses local mock server if empty)",
+        "--api-key-file",
+        default="",
+        help="Optional 0600 file containing OpenRouter API key "
+        "(or set OPENROUTER_API_KEY env var; uses local mock server if empty)",
     )
     parser.add_argument(
         "--self-test",
@@ -377,10 +393,14 @@ def main():
         help="Run automated 6-scenario E2E suite",
     )
     args = parser.parse_args()
-    if not args.self_test and not args.api_key:
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if args.api_key_file:
+        with open(args.api_key_file, "r", encoding="utf-8") as kf:
+            api_key = kf.read().strip()
+    if not args.self_test and not api_key:
         parser.print_help()
         return 0
-    return run_suite(args.kernel, args.storage, args.api_key)
+    return run_suite(args.kernel, args.storage, api_key)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ jobs:
       ${{ (github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name != github.repository) &&
       'ubuntu-latest' || 'self-hosted' }}
+    env:
+      DOCKER_IMG: diosix-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_VOL: diosix-ubuntu-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Reclaim disk space on ephemeral GitHub-hosted runners
         if: runner.environment == 'github-hosted'
@@ -35,57 +38,68 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           clean: true
+          persist-credentials: false
 
       - name: Build Docker container
         run: >-
           docker build -f dockerfiles/ubuntu-26.04.Dockerfile
-          -t diosix-ubuntu .
+          -t "$DOCKER_IMG" .
+
+      - name: Verify container hygiene (no .git or secret material)
+        run: |
+          docker run --rm "$DOCKER_IMG" sh -ec '
+            test "$(id -u)" -ne 0
+            test ! -e /diosix/.git
+            test ! -e /diosix/.diosixrc
+            test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+          '
 
       - name: Check formatting and run unit and feature-graph tests
         run: |
-          docker run --rm diosix-ubuntu sh -ec '
+          docker run --rm "$DOCKER_IMG" sh -ec '
             zig fmt --check build.zig build hypervisor tools scripts
             ./scripts/build.sh test --summary all
           '
 
       - name: Build hypervisor, root VM, and live disk image
         run: |
+          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
-            -v diosix-ubuntu-zig-out:/diosix/zig-out \
-            diosix-ubuntu sh -ec '
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" sh -ec '
               ./scripts/build.sh
               ./scripts/make_live_image.sh
-              python3 -B -c "
-import re, shutil, subprocess
-od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
-out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
-lines = out.splitlines()
-bad = []
-for i, l in enumerate(lines):
-    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
-    if m and abs(int(m.group(1), 0)) >= 16384:
-        bad.append(abs(int(m.group(1), 0)))
-    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
-    if m2 and i >= 2:
-        r = m2.group(1)
-        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
-        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
-        if ml and ma:
-            v = int(ml.group(1), 0)
-            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
-            sz = abs(hi + int(ma.group(1), 0))
-            if 16384 <= sz < 0x100000:
-                bad.append(sz)
-assert not bad, f\"Oversized M-mode stack frames: {bad}\"
-print(\"M-mode stack frame check OK (< 16384 bytes).\")
-"
+              python3 -B -c "if True:
+                import re, shutil, subprocess
+                od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
+                out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
+                lines = out.splitlines()
+                bad = []
+                for i, l in enumerate(lines):
+                    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
+                    if m and abs(int(m.group(1), 0)) >= 16384:
+                        bad.append(abs(int(m.group(1), 0)))
+                    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
+                    if m2 and i >= 2:
+                        r = m2.group(1)
+                        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
+                        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
+                        if ml and ma:
+                            v = int(ml.group(1), 0)
+                            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
+                            sz = abs(hi + int(ma.group(1), 0))
+                            if 16384 <= sz < 0x100000:
+                                bad.append(sz)
+                assert not bad, f\"Oversized M-mode stack frames: {bad}\"
+                print(\"M-mode stack frame check OK (< 16384 bytes).\")
+              "
             '
 
       - name: Run full-stack QEMU integration and security tests
         run: |
           docker run --rm \
-            -v diosix-ubuntu-zig-out:/diosix/zig-out \
-            diosix-ubuntu sh -ec '
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" sh -ec '
               python3 -B scripts/run_swarm.py --self-test
               python3 -B scripts/test_manifest_integration.py
               python3 -B scripts/test_pqc.py
@@ -94,9 +108,11 @@ print(\"M-mode stack frame check OK (< 16384 bytes).\")
               python3 -B scripts/test_tripwires_wave3.py
             '
 
-      - name: Clean up Docker image
+      - name: Clean up Docker image and run-scoped volume
         if: always()
-        run: docker rmi diosix-ubuntu || true
+        run: |
+          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker rmi "$DOCKER_IMG" || true
 
   fedora-build:
     name: Fedora 44 build and test
@@ -106,6 +122,9 @@ print(\"M-mode stack frame check OK (< 16384 bytes).\")
       ${{ (github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name != github.repository) &&
       'ubuntu-latest' || 'self-hosted' }}
+    env:
+      DOCKER_IMG: diosix-fedora-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_VOL: diosix-fedora-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Reclaim disk space on ephemeral GitHub-hosted runners
         if: runner.environment == 'github-hosted'
@@ -115,57 +134,68 @@ print(\"M-mode stack frame check OK (< 16384 bytes).\")
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           clean: true
+          persist-credentials: false
 
       - name: Build Docker container
         run: >-
           docker build -f dockerfiles/fedora-44.Dockerfile
-          -t diosix-fedora .
+          -t "$DOCKER_IMG" .
+
+      - name: Verify container hygiene (no .git or secret material)
+        run: |
+          docker run --rm "$DOCKER_IMG" sh -ec '
+            test "$(id -u)" -ne 0
+            test ! -e /diosix/.git
+            test ! -e /diosix/.diosixrc
+            test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+          '
 
       - name: Check formatting and run unit and feature-graph tests
         run: |
-          docker run --rm diosix-fedora sh -ec '
+          docker run --rm "$DOCKER_IMG" sh -ec '
             zig fmt --check build.zig build hypervisor tools scripts
             ./scripts/build.sh test --summary all
           '
 
       - name: Build hypervisor, root VM, and live disk image
         run: |
+          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
-            -v diosix-fedora-zig-out:/diosix/zig-out \
-            diosix-fedora sh -ec '
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" sh -ec '
               ./scripts/build.sh
               ./scripts/make_live_image.sh
-              python3 -B -c "
-import re, shutil, subprocess
-od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
-out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
-lines = out.splitlines()
-bad = []
-for i, l in enumerate(lines):
-    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
-    if m and abs(int(m.group(1), 0)) >= 16384:
-        bad.append(abs(int(m.group(1), 0)))
-    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
-    if m2 and i >= 2:
-        r = m2.group(1)
-        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
-        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
-        if ml and ma:
-            v = int(ml.group(1), 0)
-            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
-            sz = abs(hi + int(ma.group(1), 0))
-            if 16384 <= sz < 0x100000:
-                bad.append(sz)
-assert not bad, f\"Oversized M-mode stack frames: {bad}\"
-print(\"M-mode stack frame check OK (< 16384 bytes).\")
-"
+              python3 -B -c "if True:
+                import re, shutil, subprocess
+                od = shutil.which(\"riscv64-linux-gnu-objdump\") or shutil.which(\"llvm-objdump\")
+                out = subprocess.check_output([od, \"-d\", \"-j\", \".text\", \"zig-out/guest-riscv64/bin/vmdiosix\"], text=True)
+                lines = out.splitlines()
+                bad = []
+                for i, l in enumerate(lines):
+                    m = re.search(r\"addi\\s+sp,\\s*sp,\\s*(-0x[0-9a-f]+|-[0-9]+)\", l)
+                    if m and abs(int(m.group(1), 0)) >= 16384:
+                        bad.append(abs(int(m.group(1), 0)))
+                    m2 = re.search(r\"\\badd\\s+sp,\\s*sp,\\s*(a[0-7]|t[0-6]|s[0-9]+)\\b\", l)
+                    if m2 and i >= 2:
+                        r = m2.group(1)
+                        ml = re.search(rf\"\\blui\\s+{r},\\s*(0x[0-9a-f]+|[0-9]+)\", lines[i - 2])
+                        ma = re.search(rf\"\\baddi\\s+{r},\\s*{r},\\s*(-?0x[0-9a-f]+|-?[0-9]+)\", lines[i - 1])
+                        if ml and ma:
+                            v = int(ml.group(1), 0)
+                            hi = ((v - 0x100000) if v >= 0x80000 else v) << 12
+                            sz = abs(hi + int(ma.group(1), 0))
+                            if 16384 <= sz < 0x100000:
+                                bad.append(sz)
+                assert not bad, f\"Oversized M-mode stack frames: {bad}\"
+                print(\"M-mode stack frame check OK (< 16384 bytes).\")
+              "
             '
 
       - name: Run full-stack QEMU integration and security tests
         run: |
           docker run --rm \
-            -v diosix-fedora-zig-out:/diosix/zig-out \
-            diosix-fedora sh -ec '
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            "$DOCKER_IMG" sh -ec '
               python3 -B scripts/run_swarm.py --self-test
               python3 -B scripts/test_manifest_integration.py
               python3 -B scripts/test_pqc.py
@@ -174,6 +204,8 @@ print(\"M-mode stack frame check OK (< 16384 bytes).\")
               python3 -B scripts/test_tripwires_wave3.py
             '
 
-      - name: Clean up Docker image
+      - name: Clean up Docker image and run-scoped volume
         if: always()
-        run: docker rmi diosix-fedora || true
+        run: |
+          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker rmi "$DOCKER_IMG" || true

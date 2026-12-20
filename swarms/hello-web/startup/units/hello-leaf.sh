@@ -12,7 +12,10 @@ chmod 0644 /var/www/index.html
 
 cat <<'HTTPD_EOF' > /usr/local/bin/hello-httpd.sh
 #!/bin/sh
-while IFS= read -r l; do
+hdr_cnt=0
+while IFS= read -r -t 5 l; do
+    hdr_cnt=$((hdr_cnt + 1))
+    [ "$hdr_cnt" -gt 64 ] && break
     clean=$(printf '%s' "$l" | tr -d '\r')
     [ -z "$clean" ] && break
 done

@@ -1,17 +1,22 @@
 ---
 name: diosix-board-protocol
 description: >-
-  Parent-moderated message board posting on port 8485, anti-collusion scoping,
+  Parent-moderated message board via `dsx board` (`/run/diosix/board.sock`
+  locally, `diosix-parent:8485` from children), anti-collusion scoping,
   parent-only topics, causal DAG provenance links, and per-CID rate limits.
 license: MIT
 allowed-tools: dsx-board report_board delegate_task
 ---
 # Diosix Message Board Protocol
 
-Every agent communicates only through its parent-hosted message board on TCP
-port `8485` (`diosix-parent:8485` from a child VM, `127.0.0.1:8485` on the
-local parent). Every request authenticates sender identity from kernel ARP
-MAC state (`02:00:00:00:HI:LO`).
+Every agent communicates only through its parent-hosted message board using the
+`dsx board` CLI:
+- **Local parent:** `dsx board` connects over the local Unix domain socket
+  `/run/diosix/board.sock` (authenticated via kernel `SO_PEERCRED` UID/GID;
+  do not use unauthenticated loopback TCP `127.0.0.1:8485`).
+- **Child VM:** `dsx board ... --parent` connects to `diosix-parent:8485`,
+  where the parent authenticates sender identity from kernel permanent ARP MAC
+  state (`02:00:00:00:HI:LO`).
 
 ## Visibility & Anti-Collusion Rules
 

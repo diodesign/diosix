@@ -64,10 +64,11 @@ if [ -f "${TARGET_DIR}/etc/ssl/certs/ca-certificates.crt" ]; then
 fi
 
 # Stage Buildroot musl utilities into /usr/local/{sbin,bin}.
+# Note (Wave C): Dropbear is strictly Root-only and unpinned `dbclient` is
+# omitted from the image (no inner-VM SSH support).
 if copy_tool "dropbear" "$STAGE/usr/local/sbin"; then
     ln -sf "dropbear" "$STAGE/usr/local/sbin/dropbearkey"
     ln -sf "../sbin/dropbear" "$STAGE/usr/local/bin/dropbearkey"
-    ln -sf "../sbin/dropbear" "$STAGE/usr/local/bin/dbclient"
     ln -sf "../sbin/dropbear" "$STAGE/usr/local/bin/dropbearconvert"
 fi
 copy_tool "scp" "$STAGE/usr/local/bin" || true
@@ -152,11 +153,24 @@ printf "/lib\n/usr/lib\n/usr/local/lib\n" \
 cat <<'EOF' > "$TARGET_DIR/etc/fstab"
 proc		/proc		proc	defaults	0	0
 devpts		/dev/pts	devpts	defaults,gid=5,mode=620,ptmxmode=0666	0	0
-tmpfs		/dev/shm	tmpfs	mode=1777	0	0
-tmpfs		/tmp		tmpfs	mode=1777	0	0
+tmpfs		/dev/shm	tmpfs	mode=1777,noexec,nosuid,nodev	0	0
+tmpfs		/tmp		tmpfs	mode=1777,noexec,nosuid,nodev	0	0
 tmpfs		/run		tmpfs	mode=0755,nosuid,nodev	0	0
 sysfs		/sys		sysfs	defaults	0	0
 EOF
+
+# DSX-102: Gate hvc0 console getty strictly behind diosix.mode=dev so
+# production/live/swarm images never spawn an interactive serial login prompt.
+cat <<'EOF' > "$TARGET_DIR/usr/local/sbin/diosix-console-getty"
+#!/bin/sh
+if grep -qE '(^|[[:space:]])diosix\.mode=dev([[:space:]]|$)' /proc/cmdline 2>/dev/null; then
+    exec /sbin/getty -L hvc0 0 vt100
+fi
+while :; do
+    sleep 86400
+done
+EOF
+chmod 0755 "$TARGET_DIR/usr/local/sbin/diosix-console-getty"
 
 cat <<'EOF' > "$TARGET_DIR/etc/inittab"
 ::sysinit:/bin/mount -t proc proc /proc
@@ -170,7 +184,7 @@ null::sysinit:/bin/ln -sf /proc/self/fd/2 /dev/stderr
 ::sysinit:/bin/hostname -F /etc/hostname
 ::sysinit:/etc/init.d/rcS
 
-hvc0::respawn:/sbin/getty -L hvc0 0 vt100
+hvc0::respawn:/usr/local/sbin/diosix-console-getty
 
 ::shutdown:/etc/init.d/rcK
 ::shutdown:/bin/umount -a -r
@@ -203,11 +217,12 @@ EOF
 chmod 0755 "$TARGET_DIR/etc/init.d/rcK"
 
 echo "diosix-node" > "$TARGET_DIR/etc/hostname"
-printf "root::0:0:99999:7:::\nagent:!:0:0:99999:7:::\n" \
+# DSX-102: Lock root account password ('!'): SSH passkey/pubkey auth only.
+printf "root:!:0:0:99999:7:::\nagent:!:0:0:99999:7:::\n" \
     > "$TARGET_DIR/etc/shadow"
 chmod 0600 "$TARGET_DIR/etc/shadow"
-printf "console\nhvc0\nttyS0\ntty1\n" > "$TARGET_DIR/etc/securetty"
-chmod 0644 "$TARGET_DIR/etc/securetty"
+: > "$TARGET_DIR/etc/securetty"
+chmod 0600 "$TARGET_DIR/etc/securetty"
 
 # Apply Diosix common, optional edition, and cross-compiled dynamic overlays.
 cp -a "${OVERLAY_COMMON}/." "$TARGET_DIR/"

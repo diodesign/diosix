@@ -7,6 +7,7 @@
 set -eo pipefail
 
 CLI_MODE=0
+# DSX-103: Default RC_MODE=off (never silently push .diosixrc secrets).
 RC_MODE="${DIOSIX_RC_MODE:-}"
 if [ -z "$RC_MODE" ]; then
     if [ "${DIOSIX_NO_RC:-0}" = "1" ]; then
@@ -16,14 +17,22 @@ if [ -z "$RC_MODE" ]; then
     elif [ "${DIOSIX_LOAD_RC:-0}" = "1" ]; then
         RC_MODE="search"
     else
-        RC_MODE="local"
+        RC_MODE="off"
     fi
 fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
+HOST_KEY_PIN="${DIOSIX_KNOWN_HOSTS:-}"
 SERIAL_LOG="${DIOSIX_SERIAL_LOG:-zig-out/serial.log}"
 SSH_PORT="${DIOSIX_SSH_PORT:-2222}"
 SSH_KEY="${DIOSIX_SSH_KEY:-.zig-cache/ssh/id_launcher}"
 BOOT_TIMEOUT="${DIOSIX_BOOT_TIMEOUT:-120}"
+
+is_valid_port() {
+    case "$1" in
+        ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
 
 require_arg() {
     if [ "$2" -lt 2 ]; then
@@ -74,7 +83,8 @@ while [ $# -gt 0 ]; do
         --no-rc) RC_MODE="off"; shift ;;
         --load-rc) RC_MODE="search"; shift ;;
         --defer-rc) RC_MODE="defer"; shift ;;
-        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; shift 2 ;;
+        --rc-file) require_arg "$1" $#; RC_FILE_ARG="$2"; RC_MODE="local"; shift 2 ;;
+        --known-hosts) require_arg "$1" $#; HOST_KEY_PIN="$2"; shift 2 ;;
         --serial-log) require_arg "$1" $#; SERIAL_LOG="$2"; shift 2 ;;
         --ssh-port) require_arg "$1" $#; SSH_PORT="$2"; shift 2 ;;
         --ssh-key) require_arg "$1" $#; SSH_KEY="$2"; shift 2 ;;
@@ -143,6 +153,10 @@ if [ "$SSH_PORT" = "0" ]; then
         'import socket; s=socket.socket();
 s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 fi
+if ! is_valid_port "$SSH_PORT"; then
+    echo "Error: Invalid --ssh-port '${SSH_PORT}' (expected 1-65535)." >&2
+    exit 1
+fi
 
 SSH_DIR="$(dirname "$SSH_KEY")"
 mkdir -p "$SSH_DIR" "$(dirname "$SERIAL_LOG")"
@@ -184,6 +198,24 @@ while [ "$i" -lt "${#RAW_ARGS[@]}" ]; do
             updated=$(printf '%s' "$next_val" | \
                 sed -E "s|${hf_pat}|${hf_new}|g")
             FINAL_ARGS+=("-netdev" "$updated")
+            i=$((i + 2))
+            ;;
+        -s)
+            # DSX-065: Never expose wildcard 0.0.0.0:1234 GDB stub.
+            FINAL_ARGS+=("-gdb" "tcp:127.0.0.1:1234")
+            i=$((i + 1))
+            ;;
+        -gdb)
+            next_val="${RAW_ARGS[$((i + 1))]:-}"
+            case "$next_val" in
+                tcp::*|tcp:0.0.0.0:*)
+                    gp="${next_val##*:}"
+                    FINAL_ARGS+=("-gdb" "tcp:127.0.0.1:${gp}")
+                    ;;
+                *)
+                    FINAL_ARGS+=("-gdb" "$next_val")
+                    ;;
+            esac
             i=$((i + 2))
             ;;
         *)
@@ -279,19 +311,38 @@ echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
 echo "Booting Diosix and waiting for SSH..."
 
-KNOWN_HOSTS="${SSH_DIR}/known_hosts"
-touch "$KNOWN_HOSTS"
-chmod 600 "$KNOWN_HOSTS"
-ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
-    >/dev/null 2>&1 || true
+if [ -n "$HOST_KEY_PIN" ]; then
+    KNOWN_HOSTS="$HOST_KEY_PIN"
+    if [ ! -s "$KNOWN_HOSTS" ]; then
+        echo "Error: Pinned known_hosts file missing or empty: $KNOWN_HOSTS" >&2
+        exit 1
+    fi
+    PROBE_STRICT="yes"
+else
+    KNOWN_HOSTS="${SSH_DIR}/known_hosts"
+    touch "$KNOWN_HOSTS"
+    chmod 600 "$KNOWN_HOSTS"
+    ssh-keygen -R "[127.0.0.1]:${SSH_PORT}" -f "$KNOWN_HOSTS" \
+        >/dev/null 2>&1 || true
+    PROBE_STRICT="accept-new"
+fi
 
 "${FINAL_ARGS[@]}" </dev/null >/dev/null 2>"$QEMU_ERR" &
 QEMU_PID=$!
 
+PROBE_OPTS=(
+    -i "$SSH_KEY"
+    -p "$SSH_PORT"
+    -o StrictHostKeyChecking="$PROBE_STRICT"
+    -o UserKnownHostsFile="$KNOWN_HOSTS"
+    -o KexAlgorithms=mlkem768x25519-sha256
+    -o LogLevel=ERROR
+    -o ConnectTimeout=2
+)
 SSH_OPTS=(
     -i "$SSH_KEY"
     -p "$SSH_PORT"
-    -o StrictHostKeyChecking=accept-new
+    -o StrictHostKeyChecking=yes
     -o UserKnownHostsFile="$KNOWN_HOSTS"
     -o KexAlgorithms=mlkem768x25519-sha256
     -o LogLevel=ERROR
@@ -311,7 +362,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             "QEMU exited prematurely (rc=${QEMU_RC}) before SSH became ready."
         exit 1
     fi
-    if ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 true \
+    if ssh -o BatchMode=yes "${PROBE_OPTS[@]}" root@127.0.0.1 true \
        >/dev/null 2>&1; then
         READY=1
         break
@@ -326,17 +377,20 @@ if [ "$READY" -ne 1 ]; then
 fi
 
 if RC_FILE=$(find_diosixrc); then
-    ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
-        "umask 077 && mkdir -p /run/diosix && cat > /run/diosix/host.diosixrc" \
-        < "$RC_FILE" || \
-        echo "Warning: Failed to stage credentials from ${RC_FILE}" >&2
     if [ "$RC_MODE" = "defer" ]; then
+        ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
+            "umask 077 && mkdir -p /run/diosix && cat > /run/diosix/host.diosixrc" \
+            < "$RC_FILE" || \
+            echo "Warning: Failed to stage credentials from ${RC_FILE}" >&2
         echo "Credentials staged: ${RC_FILE} -> /run/diosix/host.diosixrc"
         echo "Run 'dsx agent set-key' inside the guest when ready."
     else
+        # DSX-103: Pipe credentials via --stdin so plaintext .diosixrc is never
+        # left behind in /run/diosix/host.diosixrc on guest tmpfs.
         echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
         ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \
-            "dsx agent set-key --key-file /run/diosix/host.diosixrc" || \
+            "dsx agent set-key --stdin >/dev/null && rm -f /run/diosix/host.diosixrc" \
+            < "$RC_FILE" || \
             echo "Warning: Failed to apply credentials from ${RC_FILE}" >&2
     fi
 fi

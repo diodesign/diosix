@@ -1,13 +1,11 @@
-# Ubuntu 26.04 LTS build and test environment for Diosix.
-FROM ubuntu:26.04
+# Ubuntu 26.04 LTS build and test environment for Diosix (DSX-064 / DSX-105).
+ARG BASE_IMAGE=ubuntu:26.04@sha256:065aa8626841f16057b78b027b464cd59c4fac36c204c72dcbf48d66f5fa8a96
+FROM ${BASE_IMAGE}
 
-# Avoid interactive prompts during apt package installation and allow Buildroot
-# to configure host packages as root inside the container.
 ENV DEBIAN_FRONTEND=noninteractive
-ENV FORCE_UNSAFE_CONFIGURE=1
 
 # Install compilers, Linux kernel and Buildroot host packages, disk-image
-# utilities, QEMU (>= 10.0), and integration test dependencies.
+# utilities, QEMU (>= 10.0), fakeroot, and integration test dependencies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bc \
     bison \
@@ -18,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     dosfstools \
     e2fsprogs \
+    fakeroot \
     fdisk \
     file \
     findutils \
@@ -43,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && qemu-system-riscv64 --version \
     && python3 -c "import pexpect" \
-    && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen pkill; \
+    && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen fakeroot; \
        do command -v "$cmd" >/dev/null; done
 
 # Install pinned Zig 0.17.0 with SHA-256 verification.
@@ -76,9 +75,15 @@ RUN case "$(uname -m)" in \
     && rm zig.tar.xz \
     && zig version
 
-# Set up project workspace.
+# Create dedicated non-root builder user (DSX-105: never build as root).
+RUN groupadd --gid 1001 builder \
+    && useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash builder \
+    && mkdir -p /diosix /diosix/zig-out /diosix/.zig-cache \
+    && chown -R builder:builder /diosix
+
 WORKDIR /diosix
-COPY . .
+COPY --chown=builder:builder . .
+USER builder
 
 # Default command builds the default QEMU target system.
 CMD ["./scripts/build.sh"]

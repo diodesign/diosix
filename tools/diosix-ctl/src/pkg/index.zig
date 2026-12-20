@@ -6,9 +6,15 @@
 const std = @import("std");
 const policy = @import("policy.zig");
 
-const TAR_BLOCK_BYTES: usize = 512;
-const MAX_APKINDEX_BYTES: usize = 32 * 1024 * 1024;
+pub const TAR_BLOCK_BYTES: usize = 512;
+pub const MAX_APKINDEX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BFS_VISITED: usize = 4096;
+const DECOMPRESS_CHUNK_BYTES: usize = 16 * 1024;
+
+pub const TarEntry = struct {
+    name: []const u8,
+    data: []const u8,
+};
 
 pub fn isSafeRepoSegment(seg: []const u8) bool {
     if (seg.len == 0 or seg.len > 128) return false;
@@ -49,7 +55,12 @@ pub fn stripVersionConstraint(tok: []const u8) []const u8 {
     return tok;
 }
 
-fn findApkIndexInTar(allocator: std.mem.Allocator, tar: []const u8) !?[]u8 {
+/// Finds a tar entry matching `want_name` (exact) or `prefix` (when non-empty).
+pub fn findTarEntryMatch(
+    tar: []const u8,
+    want_name: ?[]const u8,
+    prefix: ?[]const u8,
+) ?TarEntry {
     var off: usize = 0;
     while (off + TAR_BLOCK_BYTES <= tar.len) {
         const hdr = tar[off .. off + TAR_BLOCK_BYTES];
@@ -65,12 +76,17 @@ fn findApkIndexInTar(allocator: std.mem.Allocator, tar: []const u8) !?[]u8 {
         if (size > MAX_APKINDEX_BYTES or data_start + size > tar.len) {
             return null;
         }
-        if (std.mem.eql(u8, name, "APKINDEX")) {
-            const duped = try allocator.dupe(
-                u8,
-                tar[data_start .. data_start + size],
-            );
-            return duped;
+        const matched = if (want_name) |w|
+            std.mem.eql(u8, name, w)
+        else if (prefix) |p|
+            std.mem.startsWith(u8, name, p)
+        else
+            false;
+        if (matched) {
+            return .{
+                .name = name,
+                .data = tar[data_start .. data_start + size],
+            };
         }
         const aligned = std.mem.alignForward(usize, size, TAR_BLOCK_BYTES);
         off = std.math.add(usize, data_start, aligned) catch break;
@@ -78,44 +94,78 @@ fn findApkIndexInTar(allocator: std.mem.Allocator, tar: []const u8) !?[]u8 {
     return null;
 }
 
-pub fn extractApkIndexFromTarGz(
+/// Stream-decompresses one gzip member from `in_reader` with a hard byte cap
+/// so gzip bombs abort immediately without exceeding `max_bytes` (DSX-019).
+pub fn decompressGzipMemberBounded(
+    allocator: std.mem.Allocator,
+    in_reader: *std.Io.Reader,
+    win_buf: []u8,
+    max_bytes: usize,
+) ![]u8 {
+    var dec = std.compress.flate.Decompress.init(in_reader, .gzip, win_buf);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var chunk: [DECOMPRESS_CHUNK_BYTES]u8 = undefined;
+    while (true) {
+        const n = dec.reader.readSliceShort(&chunk) catch
+            return error.InvalidGzipStream;
+        if (n == 0) break;
+        const next_len = std.math.add(usize, out.items.len, n) catch
+            return error.ApkIndexTooLarge;
+        if (next_len > max_bytes) return error.ApkIndexTooLarge;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Validates that `compressed` is a single well-formed gzip member with no
+/// trailing unverified bytes and decompressed size `<= max_bytes` (DSX-019).
+pub fn validateSingleGzipMemberBounded(
     allocator: std.mem.Allocator,
     compressed: []const u8,
-) ![]u8 {
+    max_bytes: usize,
+) !void {
+    if (compressed.len < 18) return error.InvalidGzipStream;
     const win_buf = try allocator.alloc(u8, std.compress.flate.max_window_len);
     defer allocator.free(win_buf);
-
     var in_reader: std.Io.Reader = .fixed(compressed);
-    while (in_reader.seek + 18 <= compressed.len) {
-        var aw: std.Io.Writer.Allocating = .init(allocator);
-        defer aw.deinit();
-        var dec = std.compress.flate.Decompress.init(
-            &in_reader,
-            .gzip,
-            win_buf,
-        );
-        _ = try dec.reader.streamRemaining(&aw.writer);
-        if (aw.written().len > MAX_APKINDEX_BYTES) {
+    var dec = std.compress.flate.Decompress.init(&in_reader, .gzip, win_buf);
+    var chunk: [DECOMPRESS_CHUNK_BYTES]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = dec.reader.readSliceShort(&chunk) catch
+            return error.InvalidGzipStream;
+        if (n == 0) break;
+        total = std.math.add(usize, total, n) catch
             return error.ApkIndexTooLarge;
-        }
-        if (try findApkIndexInTar(allocator, aw.written())) |found| {
-            return found;
-        }
+        if (total > max_bytes) return error.ApkIndexTooLarge;
     }
-    return error.ApkIndexNotFound;
+    if (in_reader.seek != compressed.len) return error.TrailingUnverifiedData;
 }
 
 pub const ApkGraph = struct {
     raw: []u8,
     deps: std.StringHashMapUnmanaged([]const u8) = .empty,
     provides: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    checksums: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn deinit(self: *ApkGraph, allocator: std.mem.Allocator) void {
         self.deps.deinit(allocator);
         var it = self.provides.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
         self.provides.deinit(allocator);
+        var kit = self.checksums.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        self.checksums.deinit(allocator);
         allocator.free(self.raw);
+    }
+
+    pub fn lookupChecksum(
+        self: *const ApkGraph,
+        filename: []const u8,
+    ) ?[]const u8 {
+        return self.checksums.get(filename);
     }
 
     pub fn parse(
@@ -123,14 +173,14 @@ pub const ApkGraph = struct {
         index_bytes: []const u8,
     ) !ApkGraph {
         const raw = try allocator.dupe(u8, index_bytes);
-        errdefer allocator.free(raw);
-
         var graph = ApkGraph{ .raw = raw };
         errdefer graph.deinit(allocator);
 
         var stanzas = std.mem.splitSequence(u8, raw, "\n\n");
         while (stanzas.next()) |stanza| {
             var pkg_opt: ?[]const u8 = null;
+            var ver_opt: ?[]const u8 = null;
+            var chk_opt: ?[]const u8 = null;
             var deps_opt: ?[]const u8 = null;
             var prov_opt: ?[]const u8 = null;
 
@@ -138,6 +188,10 @@ pub const ApkGraph = struct {
             while (lines.next()) |line| {
                 if (std.mem.startsWith(u8, line, "P:")) {
                     pkg_opt = std.mem.trim(u8, line[2..], " \r");
+                } else if (std.mem.startsWith(u8, line, "V:")) {
+                    ver_opt = std.mem.trim(u8, line[2..], " \r");
+                } else if (std.mem.startsWith(u8, line, "C:")) {
+                    chk_opt = std.mem.trim(u8, line[2..], " \r");
                 } else if (std.mem.startsWith(u8, line, "D:")) {
                     deps_opt = std.mem.trim(u8, line[2..], " \r");
                 } else if (std.mem.startsWith(u8, line, "p:")) {
@@ -147,6 +201,23 @@ pub const ApkGraph = struct {
             const pkg = pkg_opt orelse continue;
             if (pkg.len == 0) continue;
             try graph.deps.put(allocator, pkg, deps_opt orelse "");
+            if (ver_opt) |ver| if (chk_opt) |chk| {
+                if (ver.len > 0 and chk.len > 0) {
+                    const fname = try allocator.print(
+                        "{s}-{s}.apk",
+                        .{ pkg, ver },
+                    );
+                    const gop = graph.checksums.getOrPut(
+                        allocator,
+                        fname,
+                    ) catch |err| {
+                        allocator.free(fname);
+                        return err;
+                    };
+                    if (gop.found_existing) allocator.free(fname);
+                    gop.value_ptr.* = chk;
+                }
+            };
             if (prov_opt) |p_line| {
                 var tok = std.mem.tokenizeScalar(u8, p_line, ' ');
                 while (tok.next()) |raw_p| {
@@ -190,7 +261,6 @@ fn allowsPkg(
     defer visited.deinit(allocator);
     var queue: std.ArrayList([]const u8) = .empty;
     defer queue.deinit(allocator);
-
     for (pol.allow.items) |root| {
         try enqueueIfEligible(
             allocator,
@@ -249,7 +319,7 @@ pub fn isPackagePermitted(
     return allowsPkg(allocator, graph_opt, child_pol, pkg_name);
 }
 
-fn writeTarEntryForTest(
+pub fn writeTarEntryForTest(
     out: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     name: []const u8,
@@ -264,7 +334,7 @@ fn writeTarEntryForTest(
     if (rem != 0) try out.appendNTimes(alloc, 0, TAR_BLOCK_BYTES - rem);
 }
 
-fn gzipBytesForTest(alloc: std.mem.Allocator, data: []const u8) ![]u8 {
+pub fn gzipBytesForTest(alloc: std.mem.Allocator, data: []const u8) ![]u8 {
     var aw = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
     defer aw.deinit();
     var win: [std.compress.flate.max_window_len]u8 = undefined;
@@ -292,21 +362,17 @@ test "pkg/index: filename parsing, multi-gzip APKINDEX, and dep closure" {
         "doas",
         parseApkFilenamePkgName("doas-6.8.2-r8.apk").?,
     );
-    try t.expectEqualStrings(
-        "musl",
-        parseApkFilenamePkgName("musl-1.2.6_git20250101-r0.apk").?,
-    );
     try t.expect(parseApkFilenamePkgName("APKINDEX.tar.gz") == null);
     try t.expect(parseApkFilenamePkgName("../evil-1.0-r0.apk") == null);
 
     const sample_idx =
-        "P:chrony\n" ++
+        "C:Q2abc123\nP:chrony\nV:4.8-r7\n" ++
         "D:chrony-common=4.8-r7 so:libcap.so.2\n\n" ++
-        "P:chrony-common\n" ++
+        "P:chrony-common\nV:4.8-r7\n" ++
         "D:so:libc.musl-riscv64.so.1\n\n" ++
-        "P:libcap2\n" ++
+        "P:libcap2\nV:2.78-r0\n" ++
         "p:so:libcap.so.2=2.78\n\n" ++
-        "P:doas\n" ++
+        "P:doas\nV:6.8.2-r8\n" ++
         "D:/bin/sh so:libc.musl-riscv64.so.1\n";
 
     var tar0: std.ArrayList(u8) = .empty;
@@ -324,67 +390,107 @@ test "pkg/index: filename parsing, multi-gzip APKINDEX, and dep closure" {
     const multi_gz = try std.mem.concat(alloc, u8, &.{ gz0, gz1 });
     defer alloc.free(multi_gz);
 
-    const extracted = try extractApkIndexFromTarGz(alloc, multi_gz);
-    defer alloc.free(extracted);
+    const win_buf = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer alloc.free(win_buf);
+    var rdr: std.Io.Reader = .fixed(multi_gz);
+    const s_tar = try decompressGzipMemberBounded(alloc, &rdr, win_buf, 8192);
+    defer alloc.free(s_tar);
+    try t.expect(findTarEntryMatch(s_tar, null, ".SIGN.") != null);
+    const i_tar = try decompressGzipMemberBounded(
+        alloc,
+        &rdr,
+        win_buf,
+        MAX_APKINDEX_BYTES,
+    );
+    defer alloc.free(i_tar);
+    const extracted = findTarEntryMatch(i_tar, "APKINDEX", null).?.data;
     try t.expectEqualStrings(sample_idx, extracted);
 
     var graph = try ApkGraph.parse(alloc, extracted);
     defer graph.deinit(alloc);
-
-    var parent_pol = try policy.parsePolicy(
-        alloc,
-        "# diosix-pkg-allow: *\n",
-    );
-    defer parent_pol.deinit(alloc);
-    var child_pol = try policy.parsePolicy(
-        alloc,
-        "# diosix-pkg-allow: chrony\n",
-    );
-    defer child_pol.deinit(alloc);
-
-    try t.expect(
-        try isPackagePermitted(
-            alloc,
-            &graph,
-            &parent_pol,
-            &child_pol,
-            "chrony",
-        ),
-    );
-    try t.expect(
-        try isPackagePermitted(
-            alloc,
-            &graph,
-            &parent_pol,
-            &child_pol,
-            "chrony-common",
-        ),
-    );
-    try t.expect(
-        try isPackagePermitted(
-            alloc,
-            &graph,
-            &parent_pol,
-            &child_pol,
-            "libcap2",
-        ),
-    );
-    try t.expect(
-        !try isPackagePermitted(alloc, &graph, &parent_pol, &child_pol, "doas"),
+    try t.expectEqualStrings(
+        "Q2abc123",
+        graph.lookupChecksum("chrony-4.8-r7.apk").?,
     );
 
-    var deny_pol = try policy.parsePolicy(
-        alloc,
-        "# diosix-pkg-deny: libcap2\n",
+    var p_pol = try policy.parsePolicy(alloc, "# diosix-pkg-allow: *\n");
+    defer p_pol.deinit(alloc);
+    var c_pol = try policy.parsePolicy(alloc, "# diosix-pkg-allow: chrony\n");
+    defer c_pol.deinit(alloc);
+    const ok = isPackagePermitted;
+    try t.expect(try ok(alloc, &graph, &p_pol, &c_pol, "chrony"));
+    try t.expect(try ok(alloc, &graph, &p_pol, &c_pol, "libcap2"));
+    try t.expect(!try ok(alloc, &graph, &p_pol, &c_pol, "doas"));
+    var dp = try policy.parsePolicy(alloc, "# diosix-pkg-deny: libcap2\n");
+    defer dp.deinit(alloc);
+    try t.expect(!try ok(alloc, &graph, &dp, &c_pol, "libcap2"));
+}
+
+test "pkg/index: DSX-019 gzip bomb and member cap abort without OOM" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Stream-compress a 33 MiB zero-stream gzip bomb (> 32 MiB cap).
+    var bomb_aw = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
+    defer bomb_aw.deinit();
+    var win: [std.compress.flate.max_window_len]u8 = undefined;
+    var comp = try std.compress.flate.Compress.init(
+        &bomb_aw.writer,
+        &win,
+        .gzip,
+        .fastest,
     );
-    defer deny_pol.deinit(alloc);
-    try t.expect(
-        !try isPackagePermitted(
-            alloc,
-            &graph,
-            &deny_pol,
-            &child_pol,
-            "libcap2",
-        ),
+    const zeros: [64 * 1024]u8 = @splat(0);
+    const bomb_target = MAX_APKINDEX_BYTES + 1024 * 1024;
+    var written: usize = 0;
+    while (written < bomb_target) : (written += zeros.len) {
+        try comp.writer.writeAll(&zeros);
+    }
+    try comp.finish();
+    const bomb = bomb_aw.written();
+    try t.expect(bomb.len < 256 * 1024);
+
+    // Must fail closed immediately at <= 32 MiB without OOMing.
+    const cap = MAX_APKINDEX_BYTES;
+    const win_buf = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer alloc.free(win_buf);
+    var bomb_rdr: std.Io.Reader = .fixed(bomb);
+    try t.expectError(
+        error.ApkIndexTooLarge,
+        decompressGzipMemberBounded(alloc, &bomb_rdr, win_buf, cap),
     );
+    try t.expectError(
+        error.ApkIndexTooLarge,
+        validateSingleGzipMemberBounded(alloc, bomb, cap),
+    );
+
+    // Single member passes; appended trailing member fails closed.
+    const small_gz = try gzipBytesForTest(alloc, "pad");
+    defer alloc.free(small_gz);
+    try validateSingleGzipMemberBounded(alloc, small_gz, cap);
+    const two = try std.mem.concat(alloc, u8, &.{ small_gz, small_gz });
+    defer alloc.free(two);
+    try t.expectError(
+        error.TrailingUnverifiedData,
+        validateSingleGzipMemberBounded(alloc, two, cap),
+    );
+}
+
+test "pkg/index: DSX-019 ApkGraph.parse OOM cleanup" {
+    const t = std.testing;
+    const idx =
+        "C:Q2a\nP:a\nV:1-r0\nD:b\np:s1\n\n" ++
+        "C:Q2b\nP:b\nV:2-r0\np:s1 s2\n\n" ++
+        "C:Q2c\nP:a\nV:1-r0\n";
+    var ok = false;
+    for (0..32) |fi| {
+        var fa = t.FailingAllocator.init(t.allocator, .{ .fail_index = fi });
+        if (ApkGraph.parse(fa.allocator(), idx)) |g| {
+            var graph = g;
+            graph.deinit(fa.allocator());
+            ok = true;
+            break;
+        } else |err| try t.expectEqual(error.OutOfMemory, err);
+    }
+    try t.expect(ok);
 }

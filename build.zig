@@ -163,7 +163,7 @@ pub fn build(b: *std.Build) !void {
         65535,
     ));
     const qemu_gdb_port: u16 = @intCast(std.math.clamp(
-        optU32(b, "qemu-gdb-port", "QEMU host GDB TCP port (0 off)", 1234),
+        optU32(b, "qemu-gdb-port", "QEMU host GDB TCP port (0 off)", 0),
         0,
         65535,
     ));

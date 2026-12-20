@@ -12,6 +12,7 @@ const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 
 pub const SHA256_HEX_LEN: usize = 64;
+pub const SHA384_HEX_LEN: usize = 96;
 pub const MAX_URL_LEN: usize = 1024;
 pub const MAX_IMAGE_NAME_LEN: usize = 128;
 
@@ -29,6 +30,7 @@ pub const CatalogEntry = struct {
     filename: []const u8,
     url: []const u8,
     sha256: []const u8,
+    sha384: []const u8 = "",
 };
 
 pub const DEFAULT_CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;
@@ -111,7 +113,7 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .default_ram_mb = 1024,
         .default_disk_mb = 4096,
         .filename = "debian-13.7.0-riscv64-netinst.iso",
-        .url = "https://cdimage.debian.org/debian-cd/current/riscv64/" ++
+        .url = "https://cdimage.debian.org/debian-cd/13.7.0/riscv64/" ++
             "iso-cd/debian-13.7.0-riscv64-netinst.iso",
         .sha256 = "162b1236c64a902052493d8b3ab41e2b" ++
             "36c52975d967eedac4a2e2b2c0158c35",
@@ -166,29 +168,17 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .sha256 = "3bfa301468f6ec8087cf35cdf8760390" ++
             "a5eb7c2f83faceee8d97328adb4e025d",
     },
-    .{
-        .id = "netbsd-riscv64",
-        .alias = "netbsd",
-        .title = "NetBSD 10 RISC-V 64-bit UEFI bootloader",
-        .tier = "leaf",
-        .os_family = "netbsd",
-        .format = "iso9660",
-        .arch = "riscv64",
-        .default_vcpus = 2,
-        .default_ram_mb = 1024,
-        .default_disk_mb = 4096,
-        .filename = "NetBSD-10-bootriscv64.efi",
-        .url = "https://nycdn.netbsd.org/pub/NetBSD-daily/HEAD/latest/" ++
-            "riscv-riscv64/installation/misc/bootriscv64.efi",
-        .sha256 = "ff6e1ee13b7594c8b8feeef2121c45f1" ++
-            "697373942d96b6c926ca4cfdff610f39",
-    },
 };
 
 const trimAscii = common.trimAscii;
 const stripQuotes = common.unquoteToml;
 
-/// Parses `/etc/diosix/catalog.toml` into `out_entries`.
+fn isAcceptableCatalogEntry(c: CatalogEntry) bool {
+    return c.id.len > 0 and c.filename.len > 0 and isValidUrl(c.url);
+}
+
+/// Parses `/etc/diosix/catalog.toml` into `out_entries`, rejecting entries
+/// with non-HTTPS/unsafe URLs or mutable rolling paths (DSX-018, DSX-106).
 pub fn parseCatalogToml(
     content: []const u8,
     out_entries: []CatalogEntry,
@@ -203,9 +193,7 @@ pub fn parseCatalogToml(
 
         if (std.mem.eql(u8, line, "[[image]]")) {
             if (cur) |c| {
-                if (c.id.len > 0 and c.filename.len > 0 and
-                    c.url.len > 0 and count < out_entries.len)
-                {
+                if (isAcceptableCatalogEntry(c) and count < out_entries.len) {
                     out_entries[count] = c;
                     count += 1;
                 }
@@ -248,6 +236,7 @@ pub fn parseCatalogToml(
             filename,
             url,
             sha256,
+            sha384,
         };
         if (std.meta.stringToEnum(ImageKey, key)) |k| switch (k) {
             .id => cur.?.id = val,
@@ -271,13 +260,12 @@ pub fn parseCatalogToml(
             .filename => cur.?.filename = val,
             .url => cur.?.url = val,
             .sha256 => cur.?.sha256 = val,
+            .sha384 => cur.?.sha384 = val,
         };
     }
 
     if (cur) |c| {
-        if (c.id.len > 0 and c.filename.len > 0 and
-            c.url.len > 0 and count < out_entries.len)
-        {
+        if (isAcceptableCatalogEntry(c) and count < out_entries.len) {
             out_entries[count] = c;
             count += 1;
         }
@@ -375,16 +363,9 @@ pub fn isValidImageName(name: []const u8) bool {
     return true;
 }
 
-/// Validates that a remote URL uses an explicit `https://`, `http://`, or
-/// `file://` scheme and contains no whitespace, control characters, or shell
-/// metacharacters.
-pub fn isValidUrl(url: []const u8) bool {
+/// Checks that `url` contains no control chars, whitespace, or shell meta.
+pub fn hasSafeUrlChars(url: []const u8) bool {
     if (url.len < 8 or url.len > MAX_URL_LEN) return false;
-    const valid_scheme = std.mem.startsWith(u8, url, "https://") or
-        std.mem.startsWith(u8, url, "http://") or
-        std.mem.startsWith(u8, url, "file://");
-    if (!valid_scheme) return false;
-
     for (url) |ch| {
         if (ch <= 0x20 or ch >= 0x7f) return false;
         switch (ch) {
@@ -395,38 +376,77 @@ pub fn isValidUrl(url: []const u8) bool {
     return true;
 }
 
-/// Validates that a string is a 64-character hexadecimal SHA-256 digest.
-pub fn isValidSha256Hex(hex: []const u8) bool {
-    if (hex.len != SHA256_HEX_LEN) return false;
-    for (hex) |ch| {
-        if (!std.ascii.isHex(ch)) return false;
-    }
-    return true;
+/// Validates an HTTPS-only remote URL (rejects plaintext `http://`).
+pub fn isValidHttpsUrl(url: []const u8) bool {
+    if (!hasSafeUrlChars(url)) return false;
+    return std.mem.startsWith(u8, url, "https://") and url.len > 8;
 }
 
-/// Returns true if the catalog entry has a valid, non-zero 64-character hex
-/// SHA-256 digest pinned.
-pub fn hasPinnedSha256(entry: CatalogEntry) bool {
-    if (!isValidSha256Hex(entry.sha256)) return false;
-    for (entry.sha256) |ch| {
-        if (ch != '0') return true;
+/// Validates a safe local `file:///` URL with no `..` path traversal.
+pub fn isValidFileUrl(url: []const u8) bool {
+    if (!hasSafeUrlChars(url)) return false;
+    if (!std.mem.startsWith(u8, url, "file:///") or url.len <= 8) return false;
+    return std.mem.indexOf(u8, url, "..") == null;
+}
+
+/// Validates that a catalog URL uses `https://` or safe `file:///` and is
+/// immutable (rejects plaintext `http://` and mutable `/HEAD/latest/` or
+/// `/current/` rolling URLs) (DSX-018, DSX-106).
+pub fn isValidUrl(url: []const u8) bool {
+    return (isValidHttpsUrl(url) or isValidFileUrl(url)) and
+        isImmutableCatalogUrl(url);
+}
+
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
+            return true;
+        }
     }
     return false;
 }
 
+/// Returns false for mutable rolling URLs (`/HEAD/latest/` or `/current/`).
+pub fn isImmutableCatalogUrl(url: []const u8) bool {
+    if (containsIgnoreCaseAscii(url, "/head/latest/")) return false;
+    if (containsIgnoreCaseAscii(url, "/current/")) return false;
+    return true;
+}
+
 const format = @import("catalog/format.zig");
 
+pub const isValidSha256Hex = format.isValidSha256Hex;
+pub const isValidSha384Hex = format.isValidSha384Hex;
+pub const isValidDigestHex = format.isValidDigestHex;
 pub const computeSha256Hex = format.computeSha256Hex;
+pub const computeSha384Hex = format.computeSha384Hex;
+pub const verifySha256Hex = format.verifySha256Hex;
+pub const verifySha384Hex = format.verifySha384Hex;
+pub const verifyDigestHex = format.verifyDigestHex;
+pub const openRegularFileNoFollow = format.openRegularFileNoFollow;
+pub const verifyFdDigestHex = format.verifyFdDigestHex;
 pub const writeCatalogTable = format.writeCatalogTable;
 pub const writeCatalogJson = format.writeCatalogJson;
 
-/// Verifies `data` against an expected 64-character hexadecimal SHA-256 digest.
-pub fn verifySha256Hex(data: []const u8, expected_hex: []const u8) bool {
-    if (!isValidSha256Hex(expected_hex)) return false;
-    // A SHA-256 digest is always exactly 64 lowercase hex characters.
-    var computed: [SHA256_HEX_LEN]u8 = undefined;
-    _ = computeSha256Hex(data, &computed);
-    return std.ascii.eqlIgnoreCase(&computed, expected_hex);
+/// Returns true if the catalog entry has a valid, non-zero 64-character hex
+/// SHA-256 digest pinned.
+pub fn hasPinnedSha256(entry: CatalogEntry) bool {
+    return format.hasNonZeroSha256(entry.sha256);
+}
+
+/// Returns true if the catalog entry has a valid, non-zero 96-character hex
+/// SHA-384 digest pinned.
+pub fn hasPinnedSha384(entry: CatalogEntry) bool {
+    return format.hasNonZeroSha384(entry.sha384);
+}
+
+/// Returns the preferred pinned digest (`sha384` if present, else `sha256`).
+pub fn pinnedDigest(entry: CatalogEntry) ?[]const u8 {
+    if (hasPinnedSha384(entry)) return entry.sha384;
+    if (hasPinnedSha256(entry)) return entry.sha256;
+    return null;
 }
 
 /// Extracts a safe basename from a URL or path, validating it with
@@ -440,13 +460,35 @@ pub fn extractSafeFilename(url_or_path: []const u8) ?[]const u8 {
     return base;
 }
 
-test "catalog: findEntryInSlice and filename/URL validation" {
+test "catalog: findEntryInSlice, immutable URL enforcement & TOML parsing" {
     std.testing.refAllDecls(@This());
     _ = format;
     _ = @import("tests/catalog.zig");
-    try std.testing.expect(
-        findEntryInSlice(&OFFICIAL_CATALOG, "steward") != null,
-    );
-    try std.testing.expect(isValidImageName("debian-12.iso"));
-    try std.testing.expect(!isValidImageName("../bad.iso"));
+    const t = std.testing;
+    try t.expect(findEntryInSlice(&OFFICIAL_CATALOG, "steward") != null);
+    try t.expect(isValidImageName("debian-12.iso"));
+    try t.expect(!isValidImageName("../bad.iso"));
+
+    // DSX-106: mutable rolling URLs must be rejected at runtime.
+    try t.expect(!isValidUrl(
+        "https://nycdn.netbsd.org/pub/NetBSD-daily/HEAD/latest/live.img",
+    ));
+    try t.expect(!isValidUrl(
+        "https://cdimage.debian.org/debian-cd/current/riscv64/debian.iso",
+    ));
+    try t.expect(isValidUrl(
+        "https://cdimage.debian.org/debian-cd/13.7.0/riscv64/debian.iso",
+    ));
+
+    const toml =
+        "[[image]]\nid = \"bad-head\"\nfilename = \"a.iso\"\n" ++
+        "url = \"https://ex.org/HEAD/latest/a.iso\"\n" ++
+        "[[image]]\nid = \"bad-cur\"\nfilename = \"b.iso\"\n" ++
+        "url = \"https://ex.org/current/b.iso\"\n" ++
+        "[[image]]\nid = \"good-ver\"\nfilename = \"c.iso\"\n" ++
+        "url = \"https://ex.org/13.7.0/c.iso\"\n";
+    var out: [4]CatalogEntry = undefined;
+    const n = parseCatalogToml(toml, &out);
+    try t.expectEqual(@as(usize, 1), n);
+    try t.expectEqualStrings("good-ver", out[0].id);
 }

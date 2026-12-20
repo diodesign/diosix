@@ -1,11 +1,9 @@
-# Fedora 44 build and test environment for Diosix.
-FROM fedora:44
-
-# Allow Buildroot to configure host packages as root inside the container.
-ENV FORCE_UNSAFE_CONFIGURE=1
+# Fedora 44 build and test environment for Diosix (DSX-064 / DSX-105).
+ARG BASE_IMAGE=registry.fedoraproject.org/fedora:44@sha256:116539b3da049c991be3234558f527e52ec590d76e9a2335b46f6b0303b9b935
+FROM ${BASE_IMAGE}
 
 # Install compilers, Linux kernel and Buildroot host packages, disk-image
-# utilities, QEMU (>= 10.0), and integration test dependencies.
+# utilities, QEMU (>= 10.0), fakeroot, and integration test dependencies.
 RUN dnf update -y && dnf install -y \
     @development-tools \
     bc \
@@ -17,6 +15,7 @@ RUN dnf update -y && dnf install -y \
     dosfstools \
     e2fsprogs \
     elfutils-libelf-devel \
+    fakeroot \
     file \
     findutils \
     flex \
@@ -39,6 +38,7 @@ RUN dnf update -y && dnf install -y \
     python3-pexpect \
     qemu-system-riscv \
     rsync \
+    shadow-utils \
     uboot-tools \
     unzip \
     util-linux \
@@ -48,7 +48,7 @@ RUN dnf update -y && dnf install -y \
     && dnf clean all \
     && qemu-system-riscv64 --version \
     && python3 -c "import pexpect" \
-    && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen pkill; \
+    && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen fakeroot; \
        do command -v "$cmd" >/dev/null; done
 
 # Install pinned Zig 0.17.0 with SHA-256 verification.
@@ -81,9 +81,15 @@ RUN case "$(uname -m)" in \
     && rm zig.tar.xz \
     && zig version
 
-# Set up project workspace.
+# Create dedicated non-root builder user (DSX-105: never build as root).
+RUN groupadd --gid 1001 builder \
+    && useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash builder \
+    && mkdir -p /diosix /diosix/zig-out /diosix/.zig-cache \
+    && chown -R builder:builder /diosix
+
 WORKDIR /diosix
-COPY . .
+COPY --chown=builder:builder . .
+USER builder
 
 # Default command builds the default QEMU target system.
 CMD ["./scripts/build.sh"]

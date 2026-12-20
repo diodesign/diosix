@@ -4,14 +4,15 @@
 # OS installers available to `dsx image catalog`, `dsx image pull <id>`, and
 # `dsx install-guest <id>`.
 #
-# Every catalog entry pins a trusted 64-character hexadecimal `sha256` digest
-# shipped inside the Root VM root of trust. `dsx image pull` and
-# `dsx install-guest` verify downloaded artifacts against this locally pinned
-# digest and fail closed on any mismatch.
+# Every catalog entry pins a trusted hexadecimal `sha256` (or `sha384`) digest
+# shipped inside the Root VM root of trust. `dsx image pull`, `dsx image verify`,
+# and `dsx install-guest` verify both downloaded artifacts and pre-existing
+# local cached ISOs against this pinned digest and fail closed on any mismatch.
 #
 # Administrators and operator agents may edit this file to point `url` and
-# `sha256` fields at upstream OS distribution mirrors, local LAN HTTPS/HTTP
-# servers, or `file://` paths without recompiling `dsx`.
+# `sha256`/`sha384` fields at versioned HTTPS mirrors or `file:///` paths
+# without recompiling `dsx`. Plaintext `http://` URLs and unpinned rolling
+# entries (such as mutable `HEAD/latest` daily snapshots) are rejected.
 #
 # Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 # SPDX-License-Identifier: MIT
@@ -88,7 +89,7 @@ default_vcpus = 2
 default_ram_mb = 1024
 default_disk_mb = 4096
 filename = "debian-13.7.0-riscv64-netinst.iso"
-url = "https://cdimage.debian.org/debian-cd/current/riscv64/iso-cd/debian-13.7.0-riscv64-netinst.iso"
+url = "https://cdimage.debian.org/debian-cd/13.7.0/riscv64/iso-cd/debian-13.7.0-riscv64-netinst.iso"
 sha256 = "162b1236c64a902052493d8b3ab41e2b36c52975d967eedac4a2e2b2c0158c35"
 
 [[image]]
@@ -136,17 +137,7 @@ filename = "install79-riscv64.iso"
 url = "https://cdn.openbsd.org/pub/OpenBSD/7.9/riscv64/install79.img"
 sha256 = "3bfa301468f6ec8087cf35cdf8760390a5eb7c2f83faceee8d97328adb4e025d"
 
-[[image]]
-id = "netbsd-riscv64"
-alias = "netbsd"
-title = "NetBSD 10 RISC-V 64-bit UEFI bootloader"
-tier = "leaf"
-os_family = "netbsd"
-format = "iso9660"
-arch = "riscv64"
-default_vcpus = 2
-default_ram_mb = 1024
-default_disk_mb = 4096
-filename = "NetBSD-10-bootriscv64.efi"
-url = "https://nycdn.netbsd.org/pub/NetBSD-daily/HEAD/latest/riscv-riscv64/installation/misc/bootriscv64.efi"
-sha256 = "ff6e1ee13b7594c8b8feeef2121c45f1697373942d96b6c926ca4cfdff610f39"
+# Note: Rolling daily snapshots (such as NetBSD-daily/HEAD/latest) are excluded
+# from the pinned catalog because upstream bytes rotate without versioned URLs.
+# To install a custom image, supply an explicit HTTPS URL with `--sha384` or
+# `--sha256` to `dsx image pull`.

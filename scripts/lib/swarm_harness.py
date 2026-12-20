@@ -1,7 +1,9 @@
 """Shared QEMU multi-host Ethernet hub and SSH-first test harness helpers."""
 
 import os
+import re
 import selectors
+import shlex
 import shutil
 import socket
 import struct
@@ -12,6 +14,50 @@ import pexpect
 DEFAULT_VDIOSIX = "zig-out/guest-riscv64/bin/vmdiosix"
 DEFAULT_STORAGE = "zig-out/storage.img"
 DEFAULT_SSH_KEY = ".zig-cache/ssh/id_launcher"
+DEFAULT_HIL_KNOWN_HOSTS = ".zig-cache/ssh/hil_known_hosts"
+
+
+def _ensure_known_hosts_file(path):
+    if os.path.islink(path):
+        raise RuntimeError(f"Refusing symlink known_hosts path: {path}")
+    d = os.path.dirname(path)
+    if d:
+        if os.path.islink(d):
+            raise RuntimeError(f"Refusing symlink known_hosts directory: {d}")
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o700)
+    flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return path
+
+
+def _known_hosts_has_host(kh_path, ip, port):
+    """Return True if `kh_path` already pins a key for `ip` (or `[ip]:port`)."""
+    if not os.path.isfile(kh_path) or os.path.getsize(kh_path) == 0:
+        return False
+    target = ip if int(port) == 22 else f"[{ip}]:{int(port)}"
+    if shutil.which("ssh-keygen"):
+        res = subprocess.run(
+            ["ssh-keygen", "-F", target, "-f", kh_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    with open(kh_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            hosts_field = line.split()[0].split(",")
+            if target in hosts_field:
+                return True
+    return False
 
 
 def pick_free_port():
@@ -150,6 +196,16 @@ def spawn_qemu_ssh(
     )
     err_file.close()
 
+    kh_path = _ensure_known_hosts_file(
+        os.path.join(
+            os.path.dirname(priv_key) or ".zig-cache/ssh",
+            f"qemu_known_hosts_{ssh_port}",
+        )
+    )
+    with open(kh_path, "w", encoding="utf-8"):
+        pass
+    os.chmod(kh_path, 0o600)
+
     ssh_probe = [
         "ssh",
         "-i",
@@ -159,9 +215,9 @@ def spawn_qemu_ssh(
         "-o",
         "BatchMode=yes",
         "-o",
-        "StrictHostKeyChecking=no",
+        "StrictHostKeyChecking=accept-new",
         "-o",
-        "UserKnownHostsFile=/dev/null",
+        f"UserKnownHostsFile={kh_path}",
         "-o",
         "KexAlgorithms=mlkem768x25519-sha256",
         "-o",
@@ -195,9 +251,9 @@ def spawn_qemu_ssh(
                     "-p",
                     str(ssh_port),
                     "-o",
-                    "StrictHostKeyChecking=no",
+                    "StrictHostKeyChecking=yes",
                     "-o",
-                    "UserKnownHostsFile=/dev/null",
+                    f"UserKnownHostsFile={kh_path}",
                     "-o",
                     "KexAlgorithms=mlkem768x25519-sha256",
                     "-o",
@@ -229,7 +285,30 @@ def spawn_qemu_ssh(
         raise
 
 
-def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
+def ssh_connect_session(
+    ip,
+    port=22,
+    key_path=DEFAULT_SSH_KEY,
+    timeout=120,
+    known_hosts=DEFAULT_HIL_KNOWN_HOSTS,
+    allow_enroll=False,
+):
+    kh_path = _ensure_known_hosts_file(known_hosts)
+    host_pinned = _known_hosts_has_host(kh_path, ip, port)
+    # DSX-104: Enforce strict SSH host-key verification on physical LAN
+    # targets. Never downgrade to accept-new when allow_enroll is False; when
+    # allow_enroll is True, only enroll hosts missing from known_hosts so
+    # multi-host labs enroll host #2+ without regressing already-pinned hosts.
+    if not allow_enroll:
+        if not host_pinned:
+            raise RuntimeError(
+                f"DSX-104: No pinned SSH host key for {ip}:{port} in "
+                f"{kh_path}. Pre-populate known_hosts or pass "
+                "--enroll-host-keys for initial lab enrollment."
+            )
+        strict_mode = "yes"
+    else:
+        strict_mode = "yes" if host_pinned else "accept-new"
     ssh_probe = [
         "ssh",
         "-i",
@@ -239,9 +318,9 @@ def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
         "-o",
         "BatchMode=yes",
         "-o",
-        "StrictHostKeyChecking=no",
+        f"StrictHostKeyChecking={strict_mode}",
         "-o",
-        "UserKnownHostsFile=/dev/null",
+        f"UserKnownHostsFile={kh_path}",
         "-o",
         "KexAlgorithms=mlkem768x25519-sha256",
         "-o",
@@ -271,9 +350,9 @@ def ssh_connect_session(ip, port=22, key_path=DEFAULT_SSH_KEY, timeout=120):
                     "-p",
                     str(port),
                     "-o",
-                    "StrictHostKeyChecking=no",
+                    "StrictHostKeyChecking=yes",
                     "-o",
-                    "UserKnownHostsFile=/dev/null",
+                    f"UserKnownHostsFile={kh_path}",
                     "-o",
                     "KexAlgorithms=mlkem768x25519-sha256",
                     "-o",
@@ -451,11 +530,13 @@ def spawn_host(idx, num_hosts, switch_port, kernel, disk_fmt, disk_path):
 
 
 def login_host(child, name):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        raise ValueError(f"invalid prompt name: {name!r}")
     child.expect(r"#\s*", timeout=45)
     child.sendline("bind 'set enable-bracketed-paste off' 2>/dev/null || true")
     child.expect(r"#\s*", timeout=10)
-    child.sendline(f"export PS1='{name}''# '")
-    prompt = rf"{name}#\s*"
+    child.sendline(f"export PS1={shlex.quote(name + '# ')}")
+    prompt = rf"{re.escape(name)}#\s*"
     child.expect(prompt, timeout=10)
     return prompt
 

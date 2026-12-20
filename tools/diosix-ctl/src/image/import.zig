@@ -11,6 +11,11 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const disk = @import("../storage/disk.zig");
+const verify_mod = @import("verify.zig");
+
+pub const VerifyResult = verify_mod.VerifyResult;
+pub const verifyImageFile = verify_mod.verifyImageFile;
+pub const cmdImageVerify = verify_mod.cmdImageVerify;
 
 const ImportFlag = enum { @"--name", @"-n" };
 
@@ -247,7 +252,7 @@ pub fn cmdImageImport(
     const sys_cfg = common.loadRuntimeSystemConfig();
     if (args.len < 2) {
         common.printStr("Usage: dsx image import <file> [--name <name>]\n");
-        return;
+        return common.failExit();
     }
     const src_file = std.mem.span(args[1]);
     var custom_name: ?[]const u8 = null;
@@ -259,7 +264,7 @@ pub fn cmdImageImport(
                 common.printStr(
                     "Error: Option '--name' requires a filename.\n",
                 );
-                return;
+                return common.failExit();
             }
             idx += 1;
             custom_name = std.mem.span(args[idx]);
@@ -269,7 +274,7 @@ pub fn cmdImageImport(
                     "Usage: {s} image import <file> [--name <name>]\n",
                 .{ span, exe_name },
             );
-            return;
+            return common.failExit();
         }
     }
 
@@ -298,7 +303,7 @@ pub fn cmdImageImport(
             "Error: Invalid destination image filename " ++
                 "(must not contain path separators or '..').\n",
         );
-        return;
+        return common.failExit();
     }
 
     const allocator = std.heap.page_allocator;
@@ -309,7 +314,7 @@ pub fn cmdImageImport(
     defer allocator.free(dest_path);
     if (dest_path.len >= common.MAX_PATH_LEN) {
         disk.reportPathTooLong();
-        return;
+        return common.failExit();
     }
 
     if (common.readBinaryFile(
@@ -319,11 +324,11 @@ pub fn cmdImageImport(
         defer common.unmapBinaryFile(content);
         _ = common.writeFile(dest_path, content) catch {
             common.printStr("Error: Failed to write image to repository.\n");
-            return;
+            return common.failExit();
         };
     } else |_| {
         common.printStr("Error: Could not read source image file.\n");
-        return;
+        return common.failExit();
     }
 
     common.printFmt(
@@ -332,84 +337,9 @@ pub fn cmdImageImport(
     );
 }
 
-pub fn cmdImageVerify(
-    images_dir: []const u8,
-    iso_dir: []const u8,
-    args: []const [*:0]const u8,
-    active_catalog: []const catalog.CatalogEntry,
-    json_flag: bool,
-) !void {
-    if (args.len < 2) {
-        common.printStr(
-            "Usage: dsx image verify <name> [--sha256 <hex>] [--json]\n",
-        );
-        return;
-    }
-    const img_name = std.mem.span(args[1]);
-    if (!common.isSafeIdentifier(img_name) or
-        !catalog.isValidImageName(img_name))
-    {
-        common.printStr("Error: Invalid image name.\n");
-        return;
-    }
-    var expected_sha: ?[]const u8 = null;
-    var i: usize = 2;
-    while (i < args.len) : (i += 1) {
-        const span = std.mem.span(args[i]);
-        if (std.mem.eql(u8, span, "--sha256") and i + 1 < args.len) {
-            i += 1;
-            expected_sha = std.mem.span(args[i]);
-        }
-    }
-    if (expected_sha == null) {
-        if (catalog.findEntryInSlice(active_catalog, img_name)) |entry| {
-            if (catalog.hasPinnedSha256(entry)) expected_sha = entry.sha256;
-        }
-    }
-
-    const allocator = std.heap.page_allocator;
-    const is_iso = std.mem.endsWith(u8, img_name, ".iso");
-    const base_dir = if (is_iso) iso_dir else images_dir;
-    const path = try allocator.print("{s}/{s}", .{ base_dir, img_name });
-    defer allocator.free(path);
-    const content = common.readBinaryFile(
-        path,
-        common.MAX_ELF_FILE_SIZE * 4,
-    ) catch {
-        common.printFmt("Error: Image '{s}' not found.\n", .{img_name});
-        return;
-    };
-    defer common.unmapBinaryFile(content);
-
-    var sha_hex: [catalog.SHA256_HEX_LEN]u8 = @splat('0');
-    _ = catalog.computeSha256Hex(content, &sha_hex);
-    const verified = if (expected_sha) |sha|
-        catalog.verifySha256Hex(content, sha)
-    else
-        true;
-
-    if (json_flag) {
-        const safe_name = try common.escapeJsonAlloc(allocator, img_name);
-        defer allocator.free(safe_name);
-        common.printFmt(
-            "{{\"image\":\"{s}\",\"sha256\":\"{s}\",\"verified\":{s}}}\n",
-            .{ safe_name, &sha_hex, if (verified) "true" else "false" },
-        );
-    } else if (verified) {
-        common.printFmt(
-            "✓ Image '{s}' SHA-256: {s}\n",
-            .{ img_name, &sha_hex },
-        );
-    } else {
-        common.printFmt(
-            "Error: Image '{s}' SHA-256 mismatch ({s}).\n",
-            .{ img_name, &sha_hex },
-        );
-    }
-}
-
 test "image/import: option enum & DSX-017 nofollow image verification" {
     std.testing.refAllDecls(@This());
+    _ = verify_mod;
     const t = std.testing;
     try t.expectEqual(
         ImportFlag.@"--name",

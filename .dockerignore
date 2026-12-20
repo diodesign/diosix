@@ -1,6 +1,32 @@
-# Ignore local build caches and output artifacts in container builds.
+# Ignore VCS metadata, CI credentials, and local secrets (DSX-064).
+.git
+.git/
+.github/
+.env
+.env*
+.diosixrc
+.diosix.env
+*.key
+*.pem
+*.secret
+*_mldsa*
+*-principal.key
+*-operator-key*
+*known_hosts*
+lab.toml
+scripts/hil/lab.toml
+tools/overlay-common/etc/diosix/keys/*
+!tools/overlay-common/etc/diosix/keys/.gitkeep
+
+# Ignore local build caches, outputs, disk images, and temp directories.
 .zig-cache/
 zig-out/
+dist/
+tmp/
+*.img
+*.iso
+*.elf
+*.bin
 
 # Ignore local debug logs and custom agent files.
 *.log
