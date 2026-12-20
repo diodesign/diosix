@@ -4,6 +4,48 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const common = @import("../common.zig");
+const sysconfig = @import("../sysconfig.zig");
+const auth_hw = @import("../auth/hardware.zig");
+
+const Sha512 = std.crypto.hash.sha2.Sha512;
+
+pub const ENTROPY_SEED_BYTES: usize = 64;
+pub const MAX_CREDIT_BITS: i32 = ENTROPY_SEED_BYTES * 8;
+pub const MIN_SEED_BYTES: usize = 16;
+
+// Linux uapi/linux/random.h ioctl numbers (identical on riscv64 & x86_64).
+pub const RNDADDENTROPY: u32 = 0x4008_5203;
+pub const RNDRESEEDCRNG: u32 = 0x0000_5207;
+
+pub const CLONE_ID_PREFIX = "# diosix-clone-id:";
+pub const CLONE_SEED_PREFIX = "# diosix-clone-seed:";
+const DEV_HWRNG_PATH: [*:0]const u8 = "/dev/hwrng";
+const DTB_RNG_SEED_PATH = "/sys/firmware/devicetree/base/chosen/rng-seed";
+const RESEED_DOMAIN_SEP = "diosix-entropy-reseed-v1";
+
+/// Matches Linux `struct rand_pool_info` (`entropy_count, buf_size, buf[]`).
+pub const RandPoolInfo = extern struct {
+    entropy_count: i32,
+    buf_size: i32,
+    buf: [ENTROPY_SEED_BYTES]u8,
+};
+
+pub const EntropyInputs = struct {
+    parent_seed: []const u8 = &.{},
+    hwrng: []const u8 = &.{},
+    tpm: []const u8 = &.{},
+    dtb_seed: []const u8 = &.{},
+    clone_id: []const u8 = &.{},
+    salt: []const u8 = &.{},
+};
+
+pub const ConditionedEntropy = struct {
+    pool: RandPoolInfo,
+    independent_sources: usize,
+};
 
 pub const SHIM_DEFAULT_MODULES =
     "loop,squashfs,sd-mod,isofs,virtio_mmio,virtio_blk,virtio_net";
@@ -11,6 +53,217 @@ pub const DEFAULT_ELF_CONSOLE = "console=tty0 console=hvc0 earlycon=sbi";
 pub const ELF_BOOTARGS_TAIL =
     "lpj=50000 rcupdate.rcu_cpu_stall_suppress=1 " ++
     "unaligned_scalar_speed=fast ipv6.disable=1";
+pub const MAX_HOSTNAME_LEN: usize = 63;
+pub const MAX_CLONE_ID_LEN: usize = 64;
+
+/// Strict RFC 1123 single-label hostname validator: `[a-zA-Z0-9-]{1,63}`,
+/// with no leading/trailing hyphen and zero shell metacharacters.
+pub fn isValidRfc1123Hostname(name: []const u8) bool {
+    if (name.len == 0 or name.len > MAX_HOSTNAME_LEN) return false;
+    if (name[0] == '-' or name[name.len - 1] == '-') return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
+}
+
+/// Strict dotted-quad IPv4 validator: four decimal octets `0..255` with no
+/// leading zeros (except `"0"`), trailing garbage, or shell characters.
+pub fn isValidIpv4(ip: []const u8) bool {
+    if (ip.len < 7 or ip.len > 15) return false;
+    var parts: usize = 0;
+    var iter = std.mem.splitScalar(u8, ip, '.');
+    while (iter.next()) |oct| {
+        parts += 1;
+        if (parts > 4 or oct.len == 0 or oct.len > 3) return false;
+        if (oct.len > 1 and oct[0] == '0') return false;
+        var val: u16 = 0;
+        for (oct) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return false;
+    }
+    return parts == 4;
+}
+
+/// Strict hex clone-id validator: `[0-9a-fA-F]{1,64}`.
+pub fn isValidCloneId(id: []const u8) bool {
+    if (id.len == 0 or id.len > MAX_CLONE_ID_LEN) return false;
+    for (id) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+pub fn extractManifestHeader(
+    manifest_raw: []const u8,
+    prefix: []const u8,
+) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, manifest_raw, '\n');
+    while (lines.next()) |line| {
+        const clean = std.mem.trimEnd(u8, line, "\r");
+        if (std.mem.startsWith(u8, clean, prefix)) {
+            const val = common.trimAscii(clean[prefix.len..]);
+            if (val.len == 0) return null;
+            for (val) |c| {
+                if (c < 0x20 or c >= 0x7f) return null;
+            }
+            return val;
+        }
+    }
+    return null;
+}
+
+pub fn decodeHexSeed(hex: []const u8, out: []u8) ?usize {
+    if (hex.len < MIN_SEED_BYTES * 2 or (hex.len % 2) != 0) return null;
+    const byte_len: usize = @min(hex.len / 2, out.len);
+    for (0..byte_len) |i| {
+        const hi = std.fmt.charToDigit(hex[i * 2], 16) catch return null;
+        const lo = std.fmt.charToDigit(hex[i * 2 + 1], 16) catch return null;
+        out[i] = (hi << 4) | lo;
+    }
+    if (std.mem.allEqual(u8, out[0..byte_len], out[0])) {
+        std.crypto.secureZero(u8, out[0..byte_len]);
+        return null;
+    }
+    return byte_len;
+}
+
+fn addEntropySource(
+    hasher: *Sha512,
+    tag: []const u8,
+    bytes: []const u8,
+    credited_bits: *usize,
+    sources: *usize,
+) void {
+    if (bytes.len < MIN_SEED_BYTES) return;
+    if (std.mem.allEqual(u8, bytes, bytes[0])) return;
+    hasher.update(tag);
+    hasher.update(bytes);
+    credited_bits.* +|= bytes.len * 8;
+    sources.* += 1;
+}
+
+pub fn buildRandPoolInfo(
+    conditioned: [ENTROPY_SEED_BYTES]u8,
+    credited_bits: usize,
+) RandPoolInfo {
+    const capped: usize = @min(credited_bits, @as(usize, MAX_CREDIT_BITS));
+    return .{
+        .entropy_count = @intCast(capped),
+        .buf_size = ENTROPY_SEED_BYTES,
+        .buf = conditioned,
+    };
+}
+
+/// Conditions independent entropy sources via SHA-512 into a 64-byte payload.
+/// Non-independent inputs (`clone_id`, `salt`) never increase credited bits.
+pub fn mixEntropySources(in: EntropyInputs) ConditionedEntropy {
+    var hasher = Sha512.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&hasher));
+    hasher.update(RESEED_DOMAIN_SEP);
+
+    var credited_bits: usize = 0;
+    var sources: usize = 0;
+    addEntropySource(&hasher, "p:", in.parent_seed, &credited_bits, &sources);
+    addEntropySource(&hasher, "h:", in.hwrng, &credited_bits, &sources);
+    addEntropySource(&hasher, "t:", in.tpm, &credited_bits, &sources);
+    addEntropySource(&hasher, "d:", in.dtb_seed, &credited_bits, &sources);
+    if (in.clone_id.len > 0) {
+        hasher.update("cid:");
+        hasher.update(in.clone_id);
+    }
+    if (in.salt.len > 0) {
+        hasher.update("salt:");
+        hasher.update(in.salt);
+    }
+
+    var digest: [ENTROPY_SEED_BYTES]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &digest);
+    hasher.final(&digest);
+    return .{
+        .pool = buildRandPoolInfo(digest, credited_bits),
+        .independent_sources = sources,
+    };
+}
+
+pub fn readHardwareEntropySources(
+    hwrng_out: *[ENTROPY_SEED_BYTES]u8,
+    tpm_out: *[32]u8,
+    dtb_out: *[128]u8,
+) struct { hwrng: usize, tpm: usize, dtb: usize } {
+    if (builtin.is_test) return .{ .hwrng = 0, .tpm = 0, .dtb = 0 };
+    var hw_len: usize = 0;
+    const hfd_rc: isize = @bitCast(linux.open(
+        DEV_HWRNG_PATH,
+        .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true },
+        0,
+    ));
+    if (hfd_rc >= 0) {
+        const hfd: i32 = @intCast(hfd_rc);
+        defer _ = linux.close(hfd);
+        const r_rc: isize = @bitCast(
+            linux.read(hfd, hwrng_out.ptr, hwrng_out.len),
+        );
+        if (r_rc > 0) hw_len = @intCast(r_rc);
+    }
+
+    var tpm_len: usize = 0;
+    const cmd = auth_hw.buildTpm2GetRandomCmd(tpm_out.len);
+    for ([_][*:0]const u8{
+        sysconfig.DEV_TPMRM0_PATH,
+        sysconfig.DEV_TPM0_PATH,
+    }) |dev| {
+        const fd_rc: isize = @bitCast(linux.open(
+            dev,
+            .{ .ACCMODE = .RDWR, .CLOEXEC = true },
+            0,
+        ));
+        if (fd_rc < 0) continue;
+        const fd: i32 = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+        if (@as(isize, @bitCast(linux.write(fd, &cmd, cmd.len))) !=
+            @as(isize, cmd.len)) continue;
+        var resp: [auth_hw.TPM_RESP_BUF_LEN]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &resp);
+        const r_rc: isize = @bitCast(linux.read(fd, &resp, resp.len));
+        if (r_rc < @as(isize, auth_hw.TPM_RESP_MIN_LEN)) continue;
+        if (auth_hw.parseTpm2GetRandomResp(resp[0..@intCast(r_rc)])) |rnd| {
+            if (rnd.len == tpm_out.len and auth_hw.isUsableTpmRandom(rnd)) {
+                @memcpy(tpm_out, rnd);
+                tpm_len = tpm_out.len;
+                break;
+            }
+        }
+    }
+
+    var dtb_len: usize = 0;
+    if (common.readBinaryFile(DTB_RNG_SEED_PATH, dtb_out.len)) |raw| {
+        defer common.zeroAndUnmapBinaryFile(raw);
+        dtb_len = @min(raw.len, dtb_out.len);
+        @memcpy(dtb_out[0..dtb_len], raw[0..dtb_len]);
+    } else |_| {}
+    return .{ .hwrng = hw_len, .tpm = tpm_len, .dtb = dtb_len };
+}
+
+/// Credits `pool` into the Linux CSPRNG via `RNDADDENTROPY` + `RNDRESEEDCRNG`.
+pub fn applyKernelEntropyReseed(pool: *RandPoolInfo) !void {
+    const fd_rc: isize = @bitCast(linux.open(
+        sysconfig.DEV_URANDOM_PATH,
+        .{ .ACCMODE = .RDWR, .CLOEXEC = true },
+        0,
+    ));
+    if (fd_rc < 0) return error.CannotOpenRandomDevice;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    if (@as(isize, @bitCast(
+        linux.ioctl(fd, RNDADDENTROPY, @intFromPtr(pool)),
+    )) < 0) return error.RndAddEntropyFailed;
+    if (@as(isize, @bitCast(linux.ioctl(fd, RNDRESEEDCRNG, 0))) < 0) {
+        return error.RndReseedCrngFailed;
+    }
+}
 
 pub const BootargsOptions = struct {
     vcpus: usize = 1,
@@ -161,4 +414,37 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     try testing.expect(
         std.mem.indexOf(u8, shim_args, "ipv6.disable=1") != null,
     );
+
+    // Strict RFC 1123 hostname, IPv4, and clone-id validation.
+    try testing.expect(isValidRfc1123Hostname("clone-vm"));
+    try testing.expect(isValidRfc1123Hostname("a"));
+    try testing.expect(isValidRfc1123Hostname("Node-01"));
+    const max63: [63]u8 = @splat('a');
+    const over64: [64]u8 = @splat('a');
+    try testing.expect(isValidRfc1123Hostname(&max63));
+    try testing.expect(!isValidRfc1123Hostname(&over64));
+    try testing.expect(!isValidRfc1123Hostname(""));
+    try testing.expect(!isValidRfc1123Hostname("-flag"));
+    try testing.expect(!isValidRfc1123Hostname("--version"));
+    try testing.expect(!isValidRfc1123Hostname("trailing-"));
+    try testing.expect(!isValidRfc1123Hostname("bad;id"));
+    try testing.expect(!isValidRfc1123Hostname("$(reboot)"));
+    try testing.expect(!isValidRfc1123Hostname("host.domain"));
+    try testing.expect(!isValidRfc1123Hostname("host_name"));
+    try testing.expect(!isValidRfc1123Hostname("host name"));
+
+    try testing.expect(isValidIpv4("10.0.3.2"));
+    try testing.expect(isValidIpv4("0.0.0.0"));
+    try testing.expect(isValidIpv4("255.255.255.255"));
+    try testing.expect(!isValidIpv4(""));
+    try testing.expect(!isValidIpv4("10.0.3"));
+    try testing.expect(!isValidIpv4("10.0.3.256"));
+    try testing.expect(!isValidIpv4("010.0.3.2"));
+    try testing.expect(!isValidIpv4("10.0.3.2.1"));
+    try testing.expect(!isValidIpv4("10..3.2"));
+    try testing.expect(!isValidIpv4("10.0.3.2;id"));
+
+    try testing.expect(isValidCloneId("deadbeef01020304"));
+    try testing.expect(!isValidCloneId(""));
+    try testing.expect(!isValidCloneId("dead;reboot"));
 }

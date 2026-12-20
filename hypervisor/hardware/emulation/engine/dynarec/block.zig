@@ -21,6 +21,9 @@ pub const VCPU_OFF_S11: i12 = @as(i12, HOST_REG_S11) * @sizeOf(u64);
 pub const VCPU_OFF_PC: i12 = @offsetOf(vcpu_mod.VCpu, "pc");
 pub const OFF_TLB_PTR: i12 = @offsetOf(vcpu_mod.VCpu, "tlb_entries_ptr");
 pub const VCPU_OFF_TLB_PTR: i12 = OFF_TLB_PTR;
+pub const VCPU_OFF_EXIT_ADDR: i12 = @offsetOf(vcpu_mod.VCpu, "exit_addr");
+pub const VCPU_OFF_TIME_OFFSET: i12 = @offsetOf(vcpu_mod.VCpu, "time_offset");
+pub const VCPU_OFF_RES_GEN_PTR: i12 = @offsetOf(vcpu_mod.VCpu, "res_gen_ptr");
 
 pub const TLB_OFF_VADDR: i12 =
     @offsetOf(softtlb_mod.SoftTlbEntry, "guest_vaddr_page");
@@ -30,10 +33,25 @@ pub const TLB_OFF_HPA: i12 =
     @offsetOf(softtlb_mod.SoftTlbEntry, "host_paddr_page");
 
 pub const AUIPC_MIN_OFFSET: isize = -0x8000_0000;
-pub const AUIPC_MAX_OFFSET: isize = 0x7fff_ffff;
+pub const AUIPC_MAX_OFFSET: isize = 0x7fff_f7ff;
 pub const WORD_BITS: u6 = 32;
 pub const ALIGN64_MASK: usize = @alignOf(u64) - 1;
 pub const ALIGN32_MASK: usize = @alignOf(u32) - 1;
+
+/// Encodes translation-affecting and FP/Vec enable state bits from `mstatus`
+/// (`SUM`, `MXR`, `MPRV`, `FS != 0`, `VS != 0`) and `fcsr` (`frm <= 4`) into
+/// a compact cache key.
+pub inline fn computeStateKey(mstatus: u32, fcsr: u32) u8 {
+    const riscv = @import("interface").riscv;
+    var key: u8 = 0;
+    if ((mstatus & @as(u32, @truncate(riscv.MSTATUS.SUM))) != 0) key |= 1 << 0;
+    if ((mstatus & @as(u32, @truncate(riscv.MSTATUS.MXR))) != 0) key |= 1 << 1;
+    if ((mstatus & @as(u32, @truncate(riscv.MSTATUS.MPRV))) != 0) key |= 1 << 2;
+    if ((mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) != 0) key |= 1 << 3;
+    if ((mstatus & vcpu_mod.MSTATUS_VS_MASK_U32) != 0) key |= 1 << 4;
+    if (vcpu_mod.isFcsrFrmValid(fcsr)) key |= 1 << 5;
+    return key;
+}
 
 pub const ExitBranch = struct {
     patch_offset: usize,
@@ -45,6 +63,7 @@ pub const TranslationBlock = struct {
     guest_pc: u32,
     satp: u32 = 0,
     priv: u8 = 0,
+    state_key: u8 = 0,
     is_global: bool = false,
     guest_size: u32,
     host_code: []u8,
@@ -78,7 +97,8 @@ pub const TranslationBlock = struct {
             const rel_offset = @as(isize, @bitCast(target_host_addr)) -
                 @as(isize, @bitCast(src_host_addr));
 
-            // AUIPC + JALR has +/-2GB reach: [-0x8000_0000, 0x7fff_ffff].
+            // AUIPC + JALR signed 32-bit splitImm32 reach:
+            // [-0x8000_0000, 0x7fff_f7ff] (0x7fff_f800..0x7fff_ffff wraps).
             if (rel_offset < AUIPC_MIN_OFFSET or
                 rel_offset > AUIPC_MAX_OFFSET) return;
 

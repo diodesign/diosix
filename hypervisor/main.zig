@@ -157,11 +157,17 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
             const now = riscv.readTime();
             status.maybeEmit(now);
             var timeslice_target: u64 = now +% riscv.TIMESLICE_TICKS;
-            if (vc.timer_scheduled and
-                vc.timer_target > now and
-                vc.timer_target < timeslice_target)
-            {
-                timeslice_target = vc.timer_target;
+            if (vc.timer_scheduled) {
+                const host_target = if (vc.exec_path == .emulated) blk: {
+                    const off = if (vc.exec_path.emulated.vcpu) |v|
+                        @atomicLoad(u64, &v.time_offset, .acquire)
+                    else
+                        vc.guest.emu_time_offset.load(.acquire);
+                    break :blk vc.timer_target +| off;
+                } else vc.timer_target;
+                if (host_target > now and host_target < timeslice_target) {
+                    timeslice_target = host_target;
+                }
             }
             if (vc.exec_path == .native) {
                 if (!config.legacy_cpu and riscv.riscv_supports_sstc) {

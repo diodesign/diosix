@@ -37,12 +37,24 @@ inline fn emit(tb: *TranslationBlock, off: *usize, insn: u32) void {
 }
 
 inline fn canUseFastRegion(
+    tlb: *const softtlb_mod.SoftTlb,
     region: softtlb_mod.SoftTlb.DirectMappingRegion,
     priv: u8,
     is_write: bool,
+    access_bytes: u32,
 ) bool {
     if ((@as(u64, region.hpa_start) >> WORD_BITS) != 0) return false;
     if (region.vaddr_end <= region.vaddr_start) return false;
+    const span: usize = region.vaddr_end - region.vaddr_start;
+    if (span < access_bytes) return false;
+    // DSX-009: Verify the entire region span stays inside guest RAM bounds.
+    if (tlb.guest_hpa_base == 0 or region.hpa_start < tlb.guest_hpa_base) {
+        return false;
+    }
+    const hpa_off = region.hpa_start - tlb.guest_hpa_base;
+    const hpa_end_off = std.math.add(usize, hpa_off, span) catch return false;
+    if (hpa_end_off > tlb.guest_ram_size) return false;
+
     const req_flag: u8 = if (is_write) PTE.W else PTE.R;
     if ((region.flags & req_flag) == 0) return false;
     if (priv == riscv.PRIV_USER and (region.flags & PTE.U) == 0) return false;
@@ -61,9 +73,17 @@ pub fn emitLoad(
 ) void {
     const imm = @as(i12, @truncate(offset));
     const tlb_addr = @intFromPtr(&eng.tlb.entries[0]);
+    const access_bytes = emit_tlb.memOpBytes(op);
     if (eng.tlb.getDirectMappingRegion(pc)) |region| {
-        if (canUseFastRegion(region, eng.vcpu.privilege_mode, false)) {
+        if (canUseFastRegion(
+            eng.tlb,
+            region,
+            eng.vcpu.privilege_mode,
+            false,
+            access_bytes,
+        )) {
             tb.is_fast_path = true;
+            tb.is_global = false;
             emitFastLoadWithFallback(
                 tlb_addr,
                 tb,
@@ -95,9 +115,17 @@ pub fn emitStore(
 ) void {
     const imm = @as(i12, @truncate(offset));
     const tlb_addr = @intFromPtr(&eng.tlb.entries[0]);
+    const access_bytes = emit_tlb.memOpBytes(op);
     if (eng.tlb.getDirectMappingRegion(pc)) |region| {
-        if (canUseFastRegion(region, eng.vcpu.privilege_mode, true)) {
+        if (canUseFastRegion(
+            eng.tlb,
+            region,
+            eng.vcpu.privilege_mode,
+            true,
+            access_bytes,
+        )) {
             tb.is_fast_path = true;
+            tb.is_global = false;
             emitFastStoreWithFallback(
                 tlb_addr,
                 tb,
@@ -139,6 +167,11 @@ pub fn emitAmo(
     );
 }
 
+const FastRangePatches = struct {
+    align_bne_pos: ?usize = null,
+    bgeu_patch_pos: usize,
+};
+
 fn emitFastRangeCheckAndHpa(
     tb: *TranslationBlock,
     off: *usize,
@@ -148,8 +181,18 @@ fn emitFastRangeCheckAndHpa(
     vaddr_start: u32,
     vaddr_end: u32,
     hpa_start: usize,
-) usize {
+) FastRangePatches {
     emit_tlb.emitEffectiveGva(tb, off, T0, rs1, imm);
+
+    // DSX-082: Route misaligned accesses to the slow path so strict RV64
+    // hardware without misaligned load/store support never traps in M-mode.
+    const access_bytes = emit_tlb.memOpBytes(op);
+    var align_bne_pos: ?usize = null;
+    if (access_bytes > 1) {
+        emit(tb, off, rv64.andi(T1, T0, @intCast(access_bytes - 1)));
+        align_bne_pos = off.*;
+        emit(tb, off, INSN_PLACEHOLDER);
+    }
 
     const vstart = rv64.splitImm32(vaddr_start);
     emit(tb, off, rv64.lui(T1, vstart.upper));
@@ -157,7 +200,6 @@ fn emitFastRangeCheckAndHpa(
     emit(tb, off, rv64.subw(T1, T0, T1));
 
     const span = vaddr_end -% vaddr_start;
-    const access_bytes = emit_tlb.memOpBytes(op);
     const bound = if (span >= access_bytes) span - access_bytes else 0;
     const size_sp = rv64.splitImm32(bound);
     emit(tb, off, rv64.lui(T0, size_sp.upper));
@@ -177,7 +219,10 @@ fn emitFastRangeCheckAndHpa(
     emit(tb, off, rv64.slli(T0, T0, WORD_BITS));
     emit(tb, off, rv64.srli(T0, T0, WORD_BITS));
     emit(tb, off, rv64.add(T0, T0, T1));
-    return bgeu_patch_pos;
+    return .{
+        .align_bne_pos = align_bne_pos,
+        .bgeu_patch_pos = bgeu_patch_pos,
+    };
 }
 
 pub fn emitFastLoadWithFallback(
@@ -203,7 +248,7 @@ pub fn emitFastLoadWithFallback(
     emit(tb, off, rv64.sd(S11, T0, OFF_T0));
     emit(tb, off, rv64.sd(S11, T1, OFF_T1));
 
-    const bgeu_patch_pos = emitFastRangeCheckAndHpa(
+    const patches = emitFastRangeCheckAndHpa(
         tb,
         off,
         op,
@@ -231,10 +276,20 @@ pub fn emitFastLoadWithFallback(
     emit(tb, off, INSN_PLACEHOLDER);
 
     const slow_path_target = off.*;
-    const bgeu_rel = @as(i32, @intCast(slow_path_target - bgeu_patch_pos));
+    if (patches.align_bne_pos) |align_pos| {
+        const align_rel = @as(i32, @intCast(slow_path_target - align_pos));
+        std.mem.writeInt(
+            u32,
+            tb.host_code[align_pos..][0..4],
+            rv64.bne(T1, 0, @as(i13, @truncate(align_rel))),
+            .little,
+        );
+    }
+    const bgeu_rel =
+        @as(i32, @intCast(slow_path_target - patches.bgeu_patch_pos));
     std.mem.writeInt(
         u32,
-        tb.host_code[bgeu_patch_pos..][0..4],
+        tb.host_code[patches.bgeu_patch_pos..][0..4],
         rv64.bgeu(T1, T0, @as(i13, @truncate(bgeu_rel))),
         .little,
     );
@@ -281,7 +336,7 @@ pub fn emitFastStoreWithFallback(
     emit(tb, off, rv64.sd(S11, T0, OFF_T0));
     emit(tb, off, rv64.sd(S11, T1, OFF_T1));
 
-    const bgeu_patch_pos = emitFastRangeCheckAndHpa(
+    const patches = emitFastRangeCheckAndHpa(
         tb,
         off,
         op,
@@ -293,6 +348,7 @@ pub fn emitFastStoreWithFallback(
     );
 
     emit_tlb.emitStoreToT0(tb, off, op, rs2, true);
+    emit_tlb.emitInvalidateReservationGen(tb, off);
     emit(tb, off, rv64.ld(T1, S11, OFF_T1));
     emit(tb, off, rv64.ld(T0, S11, OFF_T0));
 
@@ -300,10 +356,20 @@ pub fn emitFastStoreWithFallback(
     emit(tb, off, INSN_PLACEHOLDER);
 
     const slow_path_target = off.*;
-    const bgeu_rel = @as(i32, @intCast(slow_path_target - bgeu_patch_pos));
+    if (patches.align_bne_pos) |align_pos| {
+        const align_rel = @as(i32, @intCast(slow_path_target - align_pos));
+        std.mem.writeInt(
+            u32,
+            tb.host_code[align_pos..][0..4],
+            rv64.bne(T1, 0, @as(i13, @truncate(align_rel))),
+            .little,
+        );
+    }
+    const bgeu_rel =
+        @as(i32, @intCast(slow_path_target - patches.bgeu_patch_pos));
     std.mem.writeInt(
         u32,
-        tb.host_code[bgeu_patch_pos..][0..4],
+        tb.host_code[patches.bgeu_patch_pos..][0..4],
         rv64.bgeu(T1, T0, @as(i13, @truncate(bgeu_rel))),
         .little,
     );

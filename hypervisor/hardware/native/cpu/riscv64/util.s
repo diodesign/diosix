@@ -27,8 +27,24 @@ hw_run_vcore:
   ld t0, MS_MEPC_OFFSET(a1)
   csrw mepc, t0
   ld t0, MS_MSTATUS_OFFSET(a1)
-  li t1, (MSTATUS_VS_DIRTY | MSTATUS_FS_DIRTY | MSTATUS_TW)
+  # DSX-032: Gate MSTATUS.FS and MSTATUS.VS strictly on audited host support
+  # so unsupported VLEN > MAX_VLEN_BYTES or missing FP units never leak state.
+  li t1, ~(MSTATUS_VS_MASK | MSTATUS_FS_MASK)
+  and t0, t0, t1
+  li t1, MSTATUS_TW
   or t0, t0, t1
+  la t1, riscv_guest_fs_supported
+  lbu t1, 0(t1)
+  beqz t1, hw_run_vcore_no_fs
+  li t1, MSTATUS_FS_DIRTY
+  or t0, t0, t1
+hw_run_vcore_no_fs:
+  la t1, riscv_guest_vs_supported
+  lbu t1, 0(t1)
+  beqz t1, hw_run_vcore_no_vs
+  li t1, MSTATUS_VS_DIRTY
+  or t0, t0, t1
+hw_run_vcore_no_vs:
   csrw mstatus, t0
 
   # Set H-extension CSRs if H-paging is enabled (hgatp != 0).
@@ -44,8 +60,20 @@ hw_run_vcore:
   ld t0, MS_HIDELEG_OFFSET(a1)
   csrw hideleg, t0
 
-  # Set VS-mode CSRs from a2.
+  # Set VS-mode CSRs from a2 (mask unsupported FS/VS from vsstatus).
   ld t0, GS_VSSTATUS_OFFSET(a2)
+  la t1, riscv_guest_fs_supported
+  lbu t1, 0(t1)
+  bnez t1, 10f
+  li t1, ~MSTATUS_FS_MASK
+  and t0, t0, t1
+10:
+  la t1, riscv_guest_vs_supported
+  lbu t1, 0(t1)
+  bnez t1, 11f
+  li t1, ~MSTATUS_VS_MASK
+  and t0, t0, t1
+11:
   csrw vsstatus, t0
   ld t0, GS_VSIE_OFFSET(a2)
   csrw vsie, t0
@@ -91,8 +119,20 @@ hw_run_vcore:
   j hw_run_vcore_load_gprs
 
 hw_run_vcore_no_h:
-  # Set physical S-mode CSRs from a2 (PMP fallback mode).
+  # Set physical S-mode CSRs from a2 (PMP fallback mode, mask FS/VS).
   ld t0, GS_VSSTATUS_OFFSET(a2)
+  la t1, riscv_guest_fs_supported
+  lbu t1, 0(t1)
+  bnez t1, 12f
+  li t1, ~MSTATUS_FS_MASK
+  and t0, t0, t1
+12:
+  la t1, riscv_guest_vs_supported
+  lbu t1, 0(t1)
+  bnez t1, 13f
+  li t1, ~MSTATUS_VS_MASK
+  and t0, t0, t1
+13:
   csrw sstatus, t0
   ld t0, GS_VSIE_OFFSET(a2)
   csrw sie, t0

@@ -155,7 +155,10 @@ fn flushEmulatedVcoreTlb(
     target_vc: *vcore.VirtualCore,
 ) void {
     if (target_vc == self_vc) {
-        if (target_vc.exec_path.emulated.engine) |eng| eng.tlb.flush();
+        if (target_vc.exec_path.emulated.engine) |eng| {
+            eng.tlb.flush();
+            eng.cache.flush();
+        }
     } else if (target_vc.exec_path == .emulated) {
         if (target_vc.exec_path.emulated.vcpu) |v| v.setNeedsTlbFlush();
         if (target_vc.getRunningCpu()) |target_cpu| {

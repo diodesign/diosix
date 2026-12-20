@@ -25,6 +25,7 @@ pub const PC_HISTORY_LEN: usize = 8;
 pub const PC_HISTORY_MASK: usize = PC_HISTORY_LEN - 1;
 pub const BACKWARD_JUMP_YIELD_THRESHOLD: u32 = 16384;
 pub const MIN_GUEST_INSN_BYTES: u32 = 2;
+pub const SLICE_CHECK_MASK: usize = 0xff;
 
 pub fn runBlock(regs: *[32]u64, host_code_ptr: usize) usize {
     if (comptime builtin.target.cpu.arch.isRISCV()) {
@@ -70,6 +71,10 @@ pub const Engine = struct {
         self.vcpu = vcpu;
         self.tlb = tlb;
         self.vcpu.tlb_entries_ptr = @intFromPtr(&tlb.entries[0]);
+        self.vcpu.exit_addr = cache_mod.getExitAddr();
+        if (self.vcpu.res_table_ptr == 0) {
+            self.vcpu.setReservationTable(tlb.getReservationTable());
+        }
         self.bus = bus;
         self.last_pc = 0;
         self.last_fault_pc = 0;
@@ -263,21 +268,34 @@ pub const Engine = struct {
         }
 
         var count: usize = 0;
+        var iters: usize = 0;
         while (count < budget) : ({
             count += 1;
+            iters += 1;
             self.total_insn_count +%= 1;
         }) {
+            if (self.vcpu.slice_deadline != 0 and
+                (iters & SLICE_CHECK_MASK) == 0 and
+                vcpu_mod.readHostTime() >= self.vcpu.slice_deadline)
+            {
+                return ExitReason.yield;
+            }
             if (self.vcpu.checkAndClearTlbFlush()) {
                 self.tlb.flush();
+                self.cache.flush();
             }
             if (self.vcpu.checkAndClearCacheFlush()) {
                 self.cache.flush();
             }
-            self.tlb.syncCpuState(
+            const prev_satp = self.tlb.satp;
+            const tlb_flushed = self.tlb.syncCpuState(
                 self.vcpu.satp,
                 self.vcpu.privilege_mode,
                 self.vcpu.mstatus,
             );
+            if (tlb_flushed and prev_satp != self.vcpu.satp) {
+                self.cache.flush();
+            }
 
             const pc_before = self.vcpu.pc;
             self.pc_history[self.history_idx & PC_HISTORY_MASK] = pc_before;
@@ -321,10 +339,15 @@ pub const Engine = struct {
             }
 
             // Tier 1 Dynarec: lookup or translate basic block.
+            const state_key = block_mod.computeStateKey(
+                self.vcpu.mstatus,
+                self.vcpu.fcsr,
+            );
             if (self.cache.lookup(
                 pc_before,
                 self.vcpu.satp,
                 self.vcpu.privilege_mode,
+                state_key,
             )) |tb| {
                 if (self.runCompiledBlock(tb, pc_before, &count)) |exit_res| {
                     return exit_res;
@@ -348,7 +371,7 @@ pub const Engine = struct {
             const decoded = decoder_rv32.decode(fetch_res.val);
             if (decoded.insn == .ecall) {
                 if (self.vcpu.privilege_mode == vcpu_mod.PRIV_SUPERVISOR) {
-                    self.vcpu.pc = pc_before + decoded.len;
+                    self.vcpu.pc = pc_before +% decoded.len;
                     return ExitReason.ecall;
                 }
                 const cause: u32 = if (self.vcpu.privilege_mode ==
@@ -369,11 +392,11 @@ pub const Engine = struct {
                     self.trap(ill, pc_before, 0);
                     continue;
                 }
-                self.vcpu.pc = pc_before + decoded.len;
+                self.vcpu.pc = pc_before +% decoded.len;
                 return ExitReason.wfi;
             }
             if (decoded.insn == .pause) {
-                self.vcpu.pc = pc_before + decoded.len;
+                self.vcpu.pc = pc_before +% decoded.len;
                 return ExitReason.yield;
             }
 
@@ -406,6 +429,7 @@ test "Dynarec RV32A atomic and inlined SoftTLB fast-path emission" {
     std.testing.refAllDecls(@This());
     _ = @import("tests/instruction.zig");
     _ = @import("tests/privilege.zig");
+    _ = @import("tests/security.zig");
     var vcpu = vcpu_mod.VCpu{ .id = 0, .pc = 0x8000_0000 };
     var tlb: softtlb_mod.SoftTlb = undefined;
     tlb.initOnPtr(0x8000_0000, 0x8000_0000, 4096);

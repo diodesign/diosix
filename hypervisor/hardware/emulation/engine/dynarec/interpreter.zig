@@ -12,6 +12,7 @@ const decoder_rv32 = @import("../decoders/rv32.zig");
 const vcpu_mod = @import("../../vcpu.zig");
 const sys = @import("interpreter/sys.zig");
 const mem = @import("interpreter/mem.zig");
+const fp = @import("interpreter/fp.zig");
 const riscv = @import("interface").riscv;
 
 const u32Gpr = sys.u32Gpr;
@@ -62,7 +63,7 @@ inline fn csrI(
 
 /// Single-step interpretation/dispatch step for guest virtual CPU.
 pub fn step(self: anytype) bool {
-    self.tlb.syncCpuState(
+    _ = self.tlb.syncCpuState(
         self.vcpu.satp,
         self.vcpu.privilege_mode,
         self.vcpu.mstatus,
@@ -85,7 +86,7 @@ pub fn executeDecoded(
     raw_insn: u32,
     pc_before: u32,
 ) bool {
-    const next_pc = pc_before + decoded.len;
+    const next_pc = pc_before +% decoded.len;
     const vcpu = self.vcpu;
 
     switch (decoded.insn) {
@@ -228,10 +229,7 @@ pub fn executeDecoded(
         .fld => |d| if (!execFpLoad(self, pc_before, d, true)) return true,
         .fsw => |d| if (!execFpStore(self, pc_before, d, false)) return true,
         .fsd => |d| if (!execFpStore(self, pc_before, d, true)) return true,
-        .fp_op => if ((vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
-            self.trap(sys.CAUSE_ILLEGAL_INSN, pc_before, 0);
-            return true;
-        },
+        .fp_op => |d| if (!fp.execFpOp(self, pc_before, d)) return true,
 
         .jal => |d| {
             if (d.rd != 0) vcpu.setGpr(d.rd, next_pc);
@@ -413,6 +411,7 @@ pub fn executeDecoded(
                 asm volatile ("sfence.vma");
             }
             self.tlb.flush();
+            self.cache.flush();
             vcpu.pc = next_pc;
             return true;
         },
@@ -453,6 +452,7 @@ test "interpreter u32Gpr, i32Gpr, and vector_op illegal instruction trap" {
     std.testing.refAllDecls(@This());
     _ = sys;
     _ = mem;
+    _ = fp;
 
     var vcpu = vcpu_mod.VCpu{
         .id = 0,
@@ -481,7 +481,9 @@ test "interpreter u32Gpr, i32Gpr, and vector_op illegal instruction trap" {
             self.vcpu.injectException(cause, fault_pc, stval);
         }
     };
+    var cache_pool: [64]u8 = @splat(0);
     var env = MockEnv{ .vcpu = &vcpu };
+    env.cache.initOnPtr(&cache_pool);
 
     try std.testing.expectEqual(@as(u32, 0xffff_fffe), u32Gpr(&env, 10));
     try std.testing.expectEqual(@as(i32, -2), i32Gpr(&env, 10));

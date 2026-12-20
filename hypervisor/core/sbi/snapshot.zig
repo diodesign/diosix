@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+const fp = @import("../../hardware/native/cpu/riscv64/xint/fp.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const pcore = @import("../pcore.zig");
 const vcore = @import("../vcore.zig");
@@ -34,8 +35,9 @@ fn sanitizeMstatus(saved_mstatus: u64) u64 {
     else
         riscv.MSTATUS.MPP_SUPERVISOR;
     const safe_trans = saved_mstatus & (riscv.MSTATUS.SUM | riscv.MSTATUS.MXR);
-    return mpp | safe_trans | riscv.MSTATUS.MPIE | riscv.MSTATUS.MPV |
-        riscv.MSTATUS.FS_DIRTY | riscv.MSTATUS.VS_DIRTY;
+    return fp.sanitizeGuestMstatus(
+        mpp | safe_trans | riscv.MSTATUS.MPIE | riscv.MSTATUS.MPV,
+    );
 }
 
 fn sanitizeHstatus(saved_hstatus: u64) u64 {
@@ -192,6 +194,9 @@ pub fn restoreChildArchState(
         0;
     const now = riscv.readTime();
     devices.restoreDevices(child, arch_st);
+    // DSX-011/DSX-031: Rekey per-VM DRBG on snapshot restore / live-clone so
+    // cloned VMs never share cryptographic output streams.
+    child.rng.rekey();
 
     const vs = child.vcores_lock.lock();
     defer child.vcores_lock.unlock(vs);
@@ -216,7 +221,7 @@ pub fn restoreChildArchState(
             .hideleg = vcore.HIDELEG_VS_INTERRUPTS,
         };
         cvc.guest_state = .{
-            .vsstatus = sv.vsstatus,
+            .vsstatus = fp.sanitizeGuestSstatus(sv.vsstatus),
             .vsie = sv.vsie,
             .vstvec = sv.vstvec,
             .vsscratch = sv.vsscratch,
@@ -243,6 +248,7 @@ pub fn restoreChildArchState(
         cvc.virtual_time = sv.virtual_time;
         @atomicStore(bool, &cvc.wfi_blocked, false, .seq_cst);
         @atomicStore(bool, &cvc.pending_ipi, false, .seq_cst);
+        cvc.pending_vseip.store(false, .release);
         const st: vcore.VirtualCoreState =
             if (sv.is_runnable != 0 and sv.mepc != 0) .ready else .stopped;
         cvc.setState(st);

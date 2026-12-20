@@ -395,6 +395,8 @@ fn resetForRunLocked(
     self.console_rx.clear();
     self.timer.reset();
     self.pic.reset();
+    self.reservations.reset();
+    self.rng.rekey();
     const vs = self.vcores_lock.lock();
     defer self.vcores_lock.unlock(vs);
     var is_primary = true;

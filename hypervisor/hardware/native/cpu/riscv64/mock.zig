@@ -108,6 +108,9 @@ pub fn initMockHardware() void {
     guest_csr.mock_sstatus = 0;
     guest_csr.mock_senvcfg = 0;
     riscv.riscv_supports_senvcfg = false;
+    riscv.riscv_host_vlenb = 16;
+    riscv.riscv_guest_vs_supported = true;
+    riscv.riscv_guest_fs_supported = true;
     mock_hw_fp_state = .{};
     mock_hw_vec_state = .{};
     @memset(&test_heap, 0);

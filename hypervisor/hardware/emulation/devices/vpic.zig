@@ -116,11 +116,10 @@ pub const VirtualPlic = struct {
         return 0;
     }
 
-    pub fn hasDeliverableIrqInContext(
-        self: *VirtualPlic,
-        ctx_idx: usize,
+    fn hasDeliverableIrqInNode(
+        self: *const VirtualPlic,
+        c: *const PlicContext,
     ) bool {
-        const c = self.getContextConst(ctx_idx) orelse return false;
         const thresh = @atomicLoad(u32, &c.threshold, .acquire);
         for (0..PENDING_WORDS) |w| {
             const pend = @atomicLoad(u32, &self.pending[w], .acquire);
@@ -138,6 +137,30 @@ pub const VirtualPlic = struct {
         return false;
     }
 
+    pub fn hasDeliverableIrqInContext(
+        self: *VirtualPlic,
+        ctx_idx: usize,
+    ) bool {
+        if (ctx_idx < STATIC_CONTEXTS) {
+            return self.hasDeliverableIrqInNode(&self.static_contexts[ctx_idx]);
+        }
+        if (ctx_idx >= MAX_SYSTEM_CONTEXTS) return false;
+        while (self.lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.lock.store(false, .release);
+
+        const bucket = ctx_idx % DYNAMIC_HASH_BUCKETS;
+        var curr = self.dynamic_buckets[bucket];
+        while (curr) |node| {
+            if (node.context_id == ctx_idx) {
+                return self.hasDeliverableIrqInNode(node);
+            }
+            curr = node.next;
+        }
+        return false;
+    }
+
     pub fn hasDeliverableIrqForHart(
         self: *VirtualPlic,
         hart_id: usize,
@@ -149,7 +172,21 @@ pub const VirtualPlic = struct {
 
     pub fn hasDeliverableIrq(self: *VirtualPlic) bool {
         for (0..STATIC_CONTEXTS) |ctx_idx| {
-            if (self.hasDeliverableIrqInContext(ctx_idx)) return true;
+            if (self.hasDeliverableIrqInNode(&self.static_contexts[ctx_idx])) {
+                return true;
+            }
+        }
+        while (self.lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.lock.store(false, .release);
+
+        for (self.dynamic_buckets) |head| {
+            var curr = head;
+            while (curr) |node| {
+                if (self.hasDeliverableIrqInNode(node)) return true;
+                curr = node.next;
+            }
         }
         return false;
     }
@@ -443,5 +480,21 @@ test "PLIC interrupt priority, enable, pending, claim and complete" {
 
     plic.write(ctx64_claim_addr, 10);
     try testing.expectEqual(@as(u32, 0), plic.getClaimedIrq(64));
+
+    // DSX-083: hasDeliverableIrq must scan dynamic contexts >= 32 as well.
+    var dyn_plic = VirtualPlic{};
+    dyn_plic.write(12 * BYTES_PER_WORD, 5);
+    dyn_plic.write(PLIC_ENABLE_BASE + (64 * PLIC_ENABLE_CTX_STRIDE), 1 << 12);
+    dyn_plic.write(
+        PLIC_CONTEXT_BASE + (64 * PLIC_CONTEXT_STRIDE) + PLIC_REG_THRESHOLD,
+        4,
+    );
+    dyn_plic.setPending(12);
+    try testing.expect(dyn_plic.hasDeliverableIrq());
+    dyn_plic.write(
+        PLIC_CONTEXT_BASE + (64 * PLIC_CONTEXT_STRIDE) + PLIC_REG_THRESHOLD,
+        5,
+    );
+    try testing.expect(!dyn_plic.hasDeliverableIrq());
     testing.refAllDecls(@This());
 }

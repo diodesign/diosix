@@ -16,7 +16,6 @@ const glue = @import("emulation.zig");
 pub const VirtualCoreID = usize;
 pub const NO_CPU: usize = std.math.maxInt(usize);
 pub const MAX_DEINIT_SPINS: usize = 100_000;
-pub var time_offset: u64 = 0;
 pub var test_hfence_vvma_count: usize = 0;
 pub var test_fence_i_count: usize = 0;
 
@@ -83,7 +82,8 @@ pub const VirtualCore = struct {
             entry: usize,
             dtb: usize,
             exit_count: u64 = 0,
-            preempt_pending: bool = false,
+            preempt_pending: std.atomic.Value(bool) =
+                std.atomic.Value(bool).init(false),
         },
     } = undefined,
 
@@ -93,6 +93,7 @@ pub const VirtualCore = struct {
     running_cpu_id: usize = NO_CPU,
     wfi_blocked: bool = false,
     pending_ipi: bool = false,
+    pending_vseip: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pending_vfence: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pending_fence_i: std.atomic.Value(bool) =
         std.atomic.Value(bool).init(false),
@@ -136,10 +137,14 @@ pub const VirtualCore = struct {
                 0)
         else
             0;
+        const fs_bits: u64 = if (riscv.riscv_guest_fs_supported)
+            riscv.MSTATUS.FS_DIRTY
+        else
+            0;
         self.machine = .{
             .mepc = entry,
             .mstatus = riscv.MSTATUS.MPP_SUPERVISOR | riscv.MSTATUS.MPIE |
-                riscv.MSTATUS.MPV | riscv.MSTATUS.FS_DIRTY,
+                riscv.MSTATUS.MPV | fs_bits,
             .hstatus = riscv.HSTATUS.SPV | riscv.HSTATUS.SPVP,
             .hgatp = hgatp_val,
             .hedeleg = HEDELEG_GUEST_DELEGATE,
@@ -147,8 +152,7 @@ pub const VirtualCore = struct {
             .hvip = 0,
         };
         self.guest_state = std.mem.zeroes(riscv.GuestState);
-        self.guest_state.vsstatus =
-            riscv.SSTATUS.SPIE | riscv.MSTATUS.FS_DIRTY;
+        self.guest_state.vsstatus = riscv.SSTATUS.SPIE | fs_bits;
         self.guest_state.vstimecmp = riscv.TIMER_INFINITY;
         self.guest_state.vsenvcfg =
             riscv.ENVCFG.STCE | riscv.ENVCFG.CACHE_OPS_ALL;
@@ -254,6 +258,7 @@ pub const VirtualCore = struct {
     pub fn reset(self: *VirtualCore, entry: usize, dtb: usize) void {
         @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
         @atomicStore(bool, &self.wfi_blocked, false, .seq_cst);
+        self.pending_vseip.store(false, .release);
         self.pending_vfence.store(false, .release);
         self.pending_fence_i.store(false, .release);
         @atomicStore(bool, &self.is_queued, false, .release);
@@ -263,16 +268,20 @@ pub const VirtualCore = struct {
         self.setBlockedCpu(null);
         @atomicStore(u64, &self.active_ticks, 0, .monotonic);
         @atomicStore(u64, &self.last_dispatched_time, 0, .monotonic);
+        self.timer_scheduled = false;
+        self.timer_target = 0;
+        @atomicStore(bool, &self.pending_ipi, false, .release);
         self.context = @splat(0);
 
         if (self.exec_path == .native) {
             self.configureNativeState(entry, dtb);
         } else {
+            glue.deinit(self);
             const e = &self.exec_path.emulated;
             e.entry = entry;
             e.dtb = dtb;
-            if (e.engine) |eng| eng.tlb.flush();
-            e.preempt_pending = false;
+            e.exit_count = 0;
+            e.preempt_pending.store(false, .release);
             self.configureEmulatedCpuContext();
         }
     }
@@ -280,6 +289,7 @@ pub const VirtualCore = struct {
     pub fn deinit(self: *VirtualCore) void {
         @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
         _ = @atomicRmw(bool, &self.wfi_blocked, .Xchg, false, .seq_cst);
+        self.pending_vseip.store(false, .release);
 
         if (!builtin.is_test) {
             if (self.getBlockedCpu()) |home_cpu| {
@@ -353,7 +363,10 @@ pub const VirtualCore = struct {
         const need_fi = self.pending_fence_i.swap(false, .acq_rel);
         if (!need_vvma and !need_fi) return;
         if (self.exec_path == .emulated) {
-            if (self.exec_path.emulated.engine) |eng| eng.tlb.flush();
+            if (self.exec_path.emulated.engine) |eng| {
+                eng.tlb.flush();
+                eng.cache.flush();
+            }
             return;
         }
         if (need_vvma) {

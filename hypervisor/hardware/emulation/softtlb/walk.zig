@@ -66,6 +66,40 @@ pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
     return null;
 }
 
+/// Compute the strictly in-bounds clamped virtual end and host start for a
+/// direct-mapped guest RAM span starting at `vstart` / `gpa_start`.
+fn computeClampedRegionEnd(
+    self: *const SoftTlb,
+    vstart: u32,
+    gpa_start: usize,
+    max_span: usize,
+) ?struct { vend: u32, hstart: usize } {
+    if (self.guest_hpa_base == 0 or gpa_start < self.guest_gpa_base) {
+        return null;
+    }
+    const gpa_off = gpa_start - self.guest_gpa_base;
+    if (gpa_off >= self.guest_ram_size) return null;
+    const rem_ram = self.guest_ram_size - gpa_off;
+    const hstart = std.math.add(usize, self.guest_hpa_base, gpa_off) catch
+        return null;
+    const ram_hpa_end = std.math.add(
+        usize,
+        self.guest_hpa_base,
+        self.guest_ram_size,
+    ) catch return null;
+    // Prevent 32-bit wrap of `vend` (strictly enforce `vend > vstart`).
+    const max_u32_span: usize =
+        @as(usize, std.math.maxInt(u32)) - @as(usize, vstart);
+    const clamped: usize = @min(@min(max_span, rem_ram), max_u32_span);
+    if (clamped == 0) return null;
+    const hpa_end = std.math.add(usize, hstart, clamped) catch return null;
+    if (hpa_end > ram_hpa_end) return null;
+    return .{
+        .vend = vstart + @as(u32, @intCast(clamped)),
+        .hstart = hstart,
+    };
+}
+
 /// Query the dynamic direct-mapped host physical region for a virtual address.
 pub fn getDirectMappingRegion(
     self: *SoftTlb,
@@ -73,20 +107,23 @@ pub fn getDirectMappingRegion(
 ) ?DirectMappingRegion {
     const satp_mode = (self.satp >> SV32_SATP_MODE_SHIFT) & 1;
     if (satp_mode == 0 or self.privilege_mode == riscv.PRIV_MACHINE) {
-        if (self.guest_hpa_base > 0 and vaddr >= self.guest_gpa_base and
-            (vaddr - self.guest_gpa_base) < self.guest_ram_size)
-        {
-            const vstart = @as(u32, @truncate(self.guest_gpa_base));
-            const vend = vstart +% @as(u32, @truncate(self.guest_ram_size));
+        if (self.guest_gpa_base > std.math.maxInt(u32)) return null;
+        const vstart: u32 = @intCast(self.guest_gpa_base);
+        const bounds = computeClampedRegionEnd(
+            self,
+            vstart,
+            self.guest_gpa_base,
+            self.guest_ram_size,
+        ) orelse return null;
+        if (vaddr >= vstart and vaddr < bounds.vend) {
             const vstart_sext = @as(i64, @as(i32, @bitCast(vstart)));
             var flags: u8 = PTE.VRWX;
             if (self.privilege_mode == riscv.PRIV_USER) flags |= PTE.U;
             return .{
                 .vaddr_start = vstart,
-                .vaddr_end = vend,
-                .hpa_start = self.guest_hpa_base,
-                .delta = @as(i64, @intCast(self.guest_hpa_base)) -
-                    vstart_sext,
+                .vaddr_end = bounds.vend,
+                .hpa_start = bounds.hstart,
+                .delta = @as(i64, @intCast(bounds.hstart)) - vstart_sext,
                 .flags = flags,
             };
         }
@@ -100,6 +137,17 @@ pub fn getDirectMappingRegion(
         vaddr < region.vaddr_end and
         self.checkPrivilegeFlags(region.flags, false, false))
     {
+        if (self.guest_hpa_base == 0 or
+            region.hpa_start < self.guest_hpa_base)
+        {
+            return null;
+        }
+        const span: usize = region.vaddr_end - region.vaddr_start;
+        const hpa_off = region.hpa_start - self.guest_hpa_base;
+        const hpa_end_off = std.math.add(usize, hpa_off, span) catch
+            return null;
+        if (hpa_end_off > self.guest_ram_size) return null;
+
         const vstart_sext =
             @as(i64, @as(i32, @bitCast(region.vaddr_start)));
         return .{
@@ -231,14 +279,18 @@ pub fn translateFull(
 
     if (superpage_ppn1) |ppn1| {
         const vstart = vaddr & ~SV32_SUPERPAGE_MASK;
-        const vend = vstart +% SV32_SUPERPAGE_SIZE;
-        if (self.translateGpaToHpa(ppn1)) |hstart| {
+        if (computeClampedRegionEnd(
+            self,
+            vstart,
+            ppn1,
+            SV32_SUPERPAGE_SIZE,
+        )) |bounds| {
             const reg_slot =
                 (vstart >> SV32_VPN1_SHIFT) & (MAX_CONTIGUOUS_REGIONS - 1);
             self.contiguous_regions[reg_slot] = .{
                 .vaddr_start = vstart,
-                .vaddr_end = vend,
-                .hpa_start = hstart,
+                .vaddr_end = bounds.vend,
+                .hpa_start = bounds.hstart,
                 .flags = pte_flags,
                 .valid = true,
             };
@@ -270,5 +322,65 @@ test "SoftTlb walk fallbackIdentity MMIO and RAM mapping" {
     try testing.expectEqual(
         @as(?usize, 0xe000_1000),
         fallbackIdentity(&tlb, 0xc000_1000),
+    );
+}
+
+test "DSX-009: 4 MiB Sv32 superpage clamps ContiguousRegion to guest RAM" {
+    const testing = std.testing;
+    const mib: usize = 1024 * 1024;
+    const pg_align = comptime std.mem.Alignment.fromByteUnits(4096);
+    const ram_2m = try testing.allocator.alignedAlloc(u8, pg_align, 2 * mib);
+    defer testing.allocator.free(ram_2m);
+    @memset(ram_2m, 0);
+
+    var uart = @import("../devices/vuart.zig").VirtualUart{};
+    var timer = @import("../devices/vtimer.zig").VirtualTimer{};
+    var pic = @import("../devices/vpic.zig").VirtualPlic{};
+    var bus = bus_mod.Bus{ .uart = &uart, .timer = &timer, .pic = &pic };
+
+    var tlb = SoftTlb.init(0x8000_0000, @intFromPtr(ram_2m.ptr), 2 * mib);
+    tlb.satp = (1 << SV32_SATP_MODE_SHIFT) | 0x80000;
+    tlb.privilege_mode = riscv.PRIV_SUPERVISOR;
+
+    // Map 4 MiB superpage at vaddr 0xc000_0000 -> GPA 0x8000_0000 (2 MiB RAM).
+    const root_pt: [*]u32 = @ptrCast(@alignCast(ram_2m.ptr));
+    const vpn1: usize = 0xc000_0000 >> SV32_VPN1_SHIFT;
+    root_pt[vpn1] = (0x80000 << SV32_PPN_SHIFT) | PTE.V | PTE.R | PTE.W | PTE.X;
+
+    // In-bounds translation succeeds, clamping region end strictly to +2 MiB.
+    try testing.expect(
+        tlb.translateFull(0xc000_1000, true, false, &bus) != null,
+    );
+    const reg = tlb.getDirectMappingRegion(0xc000_1000).?;
+    try testing.expectEqual(@as(u32, 0xc000_0000), reg.vaddr_start);
+    try testing.expectEqual(@as(u32, 0xc020_0000), reg.vaddr_end);
+
+    // Offset at or past 2 MiB MUST return null (fault, never OOB host RAM).
+    try testing.expect(tlb.getDirectMappingRegion(0xc020_0000) == null);
+    try testing.expect(tlb.translateFast(0xc020_0000, true, false) == null);
+    try testing.expect(
+        tlb.translateFull(0xc020_0000, true, false, &bus) == null,
+    );
+
+    // 6 MiB guest RAM with superpage at 0x8040_0000 (upper 2 MiB boundary).
+    const ram_6m = try testing.allocator.alignedAlloc(u8, pg_align, 6 * mib);
+    defer testing.allocator.free(ram_6m);
+    @memset(ram_6m, 0);
+    var tlb6 = SoftTlb.init(0x8000_0000, @intFromPtr(ram_6m.ptr), 6 * mib);
+    tlb6.satp = (1 << SV32_SATP_MODE_SHIFT) | 0x80000;
+    tlb6.privilege_mode = riscv.PRIV_SUPERVISOR;
+    const root_pt6: [*]u32 = @ptrCast(@alignCast(ram_6m.ptr));
+    const vpn1_hi: usize = 0xc040_0000 >> SV32_VPN1_SHIFT;
+    root_pt6[vpn1_hi] =
+        (0x80400 << SV32_PPN_SHIFT) | PTE.V | PTE.R | PTE.W | PTE.X;
+
+    try testing.expect(
+        tlb6.translateFull(0xc040_1000, true, false, &bus) != null,
+    );
+    const reg6 = tlb6.getDirectMappingRegion(0xc040_1000).?;
+    try testing.expectEqual(@as(u32, 0xc040_0000), reg6.vaddr_start);
+    try testing.expectEqual(@as(u32, 0xc060_0000), reg6.vaddr_end);
+    try testing.expect(
+        tlb6.translateFull(0xc060_0000, true, false, &bus) == null,
     );
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const riscv = @import("interface").riscv;
 const bus_mod = @import("devices/bus.zig");
+const reservation = @import("reservation.zig");
 const ops = @import("softtlb/ops.zig");
 const walk = @import("softtlb/walk.zig");
 
@@ -86,6 +87,10 @@ pub const SoftTlb = struct {
     guest_gpa_base: usize = 0x80000000,
     guest_hpa_base: usize = 0xe0000000,
     guest_ram_size: usize = 0x20000000,
+    /// Per-VM reservation table pointer (defaults to `local_reservations` for
+    /// standalone unit tests; set to `&guest.reservations` for real VMs).
+    reservations: ?*reservation.ReservationTable = null,
+    local_reservations: reservation.ReservationTable = .{},
     last_null_vaddr: u32 = 0,
     last_null_pte_flags: u8 = 0,
     last_null_req_flag: u8 = 0,
@@ -127,6 +132,21 @@ pub const SoftTlb = struct {
         self.guest_gpa_base = gpa;
         self.guest_hpa_base = hpa;
         self.guest_ram_size = sz;
+        self.reservations = null;
+        self.local_reservations.reset();
+    }
+
+    pub fn setReservationTable(
+        self: *SoftTlb,
+        table: *reservation.ReservationTable,
+    ) void {
+        self.reservations = table;
+    }
+
+    pub inline fn getReservationTable(
+        self: *SoftTlb,
+    ) *reservation.ReservationTable {
+        return self.reservations orelse &self.local_reservations;
     }
 
     pub fn flush(self: *SoftTlb) void {
@@ -140,13 +160,13 @@ pub const SoftTlb = struct {
 
     /// Synchronize SoftTLB address-space, privilege, and mstatus state with
     /// the virtual CPU, flushing cached translations when translation-affecting
-    /// state changes.
+    /// state changes. Returns true if a translation flush occurred.
     pub fn syncCpuState(
         self: *SoftTlb,
         satp: u32,
         priv: u8,
         mstatus: u32,
-    ) void {
+    ) bool {
         const mask: u32 = riscv.MSTATUS.TRANSLATION_AFFECTING_MASK;
         if (self.satp != satp or
             self.privilege_mode != priv or
@@ -156,8 +176,10 @@ pub const SoftTlb = struct {
             self.privilege_mode = priv;
             self.mstatus = mstatus;
             self.flush();
+            return true;
         } else {
             self.mstatus = mstatus;
+            return false;
         }
     }
 

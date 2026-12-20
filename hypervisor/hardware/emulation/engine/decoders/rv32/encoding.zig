@@ -65,6 +65,139 @@ pub const CsrIType = struct { rd: u5, uimm: u5, csr: u12 };
 pub const LrType = struct { rd: u5, rs1: u5, aq: u1, rl: u1 };
 pub const AmoType = struct { rd: u5, rs1: u5, rs2: u5, aq: u1, rl: u1 };
 
+/// Register-file class of a validated RV32F/RV32D computational instruction.
+pub const FpRegClass = enum(u2) {
+    /// All register operands are FP registers (`f0..f31`).
+    fp_only,
+    /// Destination `rd` is an integer GPR (`x0..x31`); sources are FP.
+    int_rd,
+    /// Source `rs1` is an integer GPR (`x0..x31`); destination is FP.
+    int_rs1,
+};
+
+pub const FpOpType = struct {
+    raw: u32,
+    reg_class: FpRegClass,
+    rd: u5,
+    rs1: u5,
+    is_double: bool,
+};
+
+pub const FP_RM_SHIFT: u5 = 12;
+pub const FP_RM_MASK: u32 = 0x7;
+pub const FP_RM_DYN: u3 = 7;
+
+pub inline fn isValidFpRm(rm: u3) bool {
+    return rm <= 4 or rm == FP_RM_DYN;
+}
+
+/// Strictly validates RV32F and RV32D OP-FP and FMA encodings, rejecting
+/// RV64-only ops (`FMV.X.D`, `FMV.D.X`, `FCVT.L.*`, `FCVT.*.L`), reserved
+/// formats/rounding modes, and undefined `funct7`/`rs2` combinations.
+pub fn decodeRv32FpOp(code: u32, orig_code: u32) Instruction {
+    const opcode = code & 0x7f;
+    const rd: u5 = @truncate((code >> 7) & 0x1f);
+    const funct3: u3 = @truncate((code >> 12) & 0x7);
+    const rs1: u5 = @truncate((code >> 15) & 0x1f);
+    const rs2: u5 = @truncate((code >> 20) & 0x1f);
+    const funct7: u7 = @truncate((code >> 25) & 0x7f);
+    const fmt: u2 = @truncate(funct7 & 0x3);
+    if (fmt != 0 and fmt != 1) return .{ .unknown = orig_code };
+    const is_double = (fmt == 1);
+
+    switch (opcode) {
+        OPC_MADD, OPC_MSUB, OPC_NMSUB, OPC_NMADD => {
+            if (!isValidFpRm(funct3)) return .{ .unknown = orig_code };
+            return .{ .fp_op = .{
+                .raw = code,
+                .reg_class = .fp_only,
+                .rd = rd,
+                .rs1 = rs1,
+                .is_double = is_double,
+            } };
+        },
+        OPC_OP_FP => {
+            const op5: u5 = @truncate(funct7 >> 2);
+            const cls: FpRegClass = switch (op5) {
+                0x00, 0x01, 0x02, 0x03 => blk: {
+                    if (!isValidFpRm(funct3)) return .{ .unknown = orig_code };
+                    break :blk .fp_only;
+                },
+                0x0b => blk: {
+                    if (rs2 != 0 or !isValidFpRm(funct3)) {
+                        return .{ .unknown = orig_code };
+                    }
+                    break :blk .fp_only;
+                },
+                0x04 => blk: {
+                    if (funct3 > 2) return .{ .unknown = orig_code };
+                    break :blk .fp_only;
+                },
+                0x05 => blk: {
+                    if (funct3 > 1) return .{ .unknown = orig_code };
+                    break :blk .fp_only;
+                },
+                0x08 => {
+                    const valid_pair = (fmt == 0 and rs2 == 1) or
+                        (fmt == 1 and rs2 == 0);
+                    if (!valid_pair or !isValidFpRm(funct3)) {
+                        return .{ .unknown = orig_code };
+                    }
+                    return .{ .fp_op = .{
+                        .raw = code,
+                        .reg_class = .fp_only,
+                        .rd = rd,
+                        .rs1 = rs1,
+                        .is_double = true,
+                    } };
+                },
+                0x14 => blk: {
+                    if (funct3 > 2) return .{ .unknown = orig_code };
+                    break :blk .int_rd;
+                },
+                0x18 => blk: {
+                    // RV32 only: .W (rs2=0) and .WU (rs2=1); reject .L/.LU.
+                    if (rs2 > 1 or !isValidFpRm(funct3)) {
+                        return .{ .unknown = orig_code };
+                    }
+                    break :blk .int_rd;
+                },
+                0x1c => blk: {
+                    // FMV.X.W (fmt=0, f3=0), FCLASS.S/D (f3=1); reject FMV.X.D.
+                    if (rs2 != 0) return .{ .unknown = orig_code };
+                    const ok = (fmt == 0 and (funct3 == 0 or funct3 == 1)) or
+                        (fmt == 1 and funct3 == 1);
+                    if (!ok) return .{ .unknown = orig_code };
+                    break :blk .int_rd;
+                },
+                0x1a => blk: {
+                    // RV32 only: .W (rs2=0) and .WU (rs2=1); reject .L/.LU.
+                    if (rs2 > 1 or !isValidFpRm(funct3)) {
+                        return .{ .unknown = orig_code };
+                    }
+                    break :blk .int_rs1;
+                },
+                0x1e => blk: {
+                    // FMV.W.X only (fmt=0, rs2=0, f3=0); reject FMV.D.X.
+                    if (fmt != 0 or rs2 != 0 or funct3 != 0) {
+                        return .{ .unknown = orig_code };
+                    }
+                    break :blk .int_rs1;
+                },
+                else => return .{ .unknown = orig_code },
+            };
+            return .{ .fp_op = .{
+                .raw = code,
+                .reg_class = cls,
+                .rd = rd,
+                .rs1 = rs1,
+                .is_double = is_double,
+            } };
+        },
+        else => return .{ .unknown = orig_code },
+    }
+}
+
 /// Parsed RV32 instruction representation.
 pub const Instruction = union(enum) {
     // R-Type instructions.
@@ -163,7 +296,7 @@ pub const Instruction = union(enum) {
     fld: LoadType,
     fsw: StoreType,
     fsd: StoreType,
-    fp_op: struct { raw: u32 },
+    fp_op: FpOpType,
 
     // Vector instructions.
     vsetvli: struct { rd: u5, rs1: u5, vtype: u12 },

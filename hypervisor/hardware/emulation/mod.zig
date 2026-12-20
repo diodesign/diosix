@@ -7,6 +7,7 @@ const std = @import("std");
 
 pub const vcpu = @import("vcpu.zig");
 pub const VCpu = vcpu.VCpu;
+pub const ReservationTable = @import("reservation.zig").ReservationTable;
 pub const PRIV_USER = vcpu.PRIV_USER;
 pub const PRIV_SUPERVISOR = vcpu.PRIV_SUPERVISOR;
 pub const PRIV_MACHINE = vcpu.PRIV_MACHINE;
@@ -57,14 +58,17 @@ test {
     _ = @import("engine/dynarec/cache.zig");
     _ = @import("engine/dynarec/emit/alu.zig");
     _ = @import("engine/dynarec/emit/branch.zig");
+    _ = @import("engine/dynarec/emit/fp.zig");
     _ = @import("engine/dynarec/emit/tlb.zig");
     _ = @import("engine/dynarec/emit/mem.zig");
     _ = @import("engine/dynarec/translator.zig");
+    _ = @import("engine/dynarec/interpreter/fp.zig");
     _ = @import("engine/dynarec/interpreter/sys.zig");
     _ = @import("engine/dynarec/interpreter/mem.zig");
     _ = @import("engine/dynarec/interpreter.zig");
     _ = @import("engine/dynarec/engine.zig");
     _ = @import("engine/dynarec/tests/instruction.zig");
     _ = @import("engine/dynarec/tests/privilege.zig");
+    _ = @import("engine/dynarec/tests/security.zig");
     std.testing.refAllDecls(@This());
 }

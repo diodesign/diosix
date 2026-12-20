@@ -12,6 +12,7 @@ const rv64 = @import("../../emitters/rv64.zig");
 const cache_mod = @import("../cache.zig");
 const block_mod = @import("../block.zig");
 const branch_mod = @import("branch.zig");
+const vcpu_mod = @import("../../../vcpu.zig");
 const riscv = @import("interface").riscv;
 
 const TranslationBlock = block_mod.TranslationBlock;
@@ -311,40 +312,80 @@ pub fn emitMulhsu(
     finishMulHigh(tb, off, rd);
 }
 
-pub const CounterCsrMapping = struct { host_csr: u12, is_high: bool };
+pub const CounterCsrMapping = struct {
+    counter_bit: u32,
+    is_high: bool,
+};
 
 pub inline fn mapPerformanceCounterCsr(csr: u12) ?CounterCsrMapping {
     const C = riscv.CSR;
+    const M = riscv.MCOUNTEREN;
     return switch (csr) {
-        C.CYCLE => .{ .host_csr = C.CYCLE, .is_high = false },
-        C.TIME => .{ .host_csr = C.TIME, .is_high = false },
-        C.INSTRET => .{ .host_csr = C.INSTRET, .is_high = false },
-        C.CYCLEH => .{ .host_csr = C.CYCLE, .is_high = true },
-        C.TIMEH => .{ .host_csr = C.TIME, .is_high = true },
-        C.INSTRETH => .{ .host_csr = C.INSTRET, .is_high = true },
+        C.CYCLE => .{ .counter_bit = @truncate(M.CY), .is_high = false },
+        C.TIME => .{ .counter_bit = @truncate(M.TM), .is_high = false },
+        C.INSTRET => .{ .counter_bit = @truncate(M.IR), .is_high = false },
+        C.CYCLEH => .{ .counter_bit = @truncate(M.CY), .is_high = true },
+        C.TIMEH => .{ .counter_bit = @truncate(M.TM), .is_high = true },
+        C.INSTRETH => .{ .counter_bit = @truncate(M.IR), .is_high = true },
         else => null,
     };
 }
 
-pub inline fn emitCsrRead(
+/// Checks `mcounteren` (S/U-mode) and `scounteren` (U-mode) for RV32 counter
+/// CSRs (`CYCLE`/`TIME`/`INSTRET` and high halves).
+pub inline fn isCounterCsrAllowed(vcpu: *const vcpu_mod.VCpu, csr: u12) bool {
+    const m = mapPerformanceCounterCsr(csr) orelse return true;
+    if (vcpu.privilege_mode < vcpu_mod.PRIV_MACHINE and
+        (vcpu.mcounteren & m.counter_bit) == 0)
+    {
+        return false;
+    }
+    if (vcpu.privilege_mode == vcpu_mod.PRIV_USER and
+        (vcpu.scounteren & m.counter_bit) == 0)
+    {
+        return false;
+    }
+    return true;
+}
+
+/// DSX-080: Emit virtualized counter read (`rdtime -| vcpu.time_offset`)
+/// rather than raw physical host `CYCLE`/`INSTRET` CSRs, preventing fine-
+/// grained host cycle side channels and honoring per-VM time offsets.
+pub fn emitVirtualizedCounterRead(
     tb: *TranslationBlock,
     off: *usize,
     rd: u5,
-    host_csr: u12,
     is_high: bool,
 ) void {
     if (rd == 0) return;
+    emit(tb, off, rv64.sd(S11, T0, OFF_T0));
+    emit(tb, off, rv64.sd(S11, T1, OFF_T1));
+
+    // Read coarsened host TIME CSR (never raw CYCLE/INSTRET) and subtract
+    // per-VM offset saturating at 0.
+    emit(tb, off, rv64.csrrs(T0, riscv.CSR.TIME, 0));
+    emit(tb, off, rv64.ld(T1, S11, block_mod.VCPU_OFF_TIME_OFFSET));
+    emit(tb, off, rv64.bltu(T0, T1, 12)); // If now < offset, jump to zero.
+    emit(tb, off, rv64.sub(T0, T0, T1));
+    emit(tb, off, rv64.jal(0, 8)); // Skip zero fallback.
+    emit(tb, off, rv64.addi(T0, 0, 0));
+
+    if (is_high) emit(tb, off, rv64.srli(T0, T0, WORD_BITS));
+    emit(tb, off, rv64.addiw(T0, T0, 0));
+
     if (rd == S11) {
-        emit(tb, off, rv64.sd(S11, T0, OFF_T0));
-        emit(tb, off, rv64.csrrs(T0, host_csr, 0));
-        if (is_high) emit(tb, off, rv64.srli(T0, T0, WORD_BITS));
-        emit(tb, off, rv64.addiw(T0, T0, 0));
         emit(tb, off, rv64.sd(S11, T0, OFF_S11));
+        emit(tb, off, rv64.ld(T1, S11, OFF_T1));
+        emit(tb, off, rv64.ld(T0, S11, OFF_T0));
+    } else if (rd == T0) {
+        emit(tb, off, rv64.ld(T1, S11, OFF_T1));
+    } else if (rd == T1) {
+        emit(tb, off, rv64.addiw(T1, T0, 0));
         emit(tb, off, rv64.ld(T0, S11, OFF_T0));
     } else {
-        emit(tb, off, rv64.csrrs(rd, host_csr, 0));
-        if (is_high) emit(tb, off, rv64.srli(rd, rd, WORD_BITS));
-        emit(tb, off, rv64.addiw(rd, rd, 0));
+        emit(tb, off, rv64.addiw(rd, T0, 0));
+        emit(tb, off, rv64.ld(T1, S11, OFF_T1));
+        emit(tb, off, rv64.ld(T0, S11, OFF_T0));
     }
 }
 

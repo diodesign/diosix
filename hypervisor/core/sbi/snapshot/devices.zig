@@ -218,6 +218,8 @@ pub fn restoreDevices(
         restoreVirtioCommon(&child.net_dev, in.net.common);
         restoreVirtQueue(&child.net_dev.queues[0], in.net.queues[0]);
         restoreVirtQueue(&child.net_dev.queues[1], in.net.queues[1]);
+        child.net_dev.syncRxReadyFlagLocked();
+        _ = child.net_dev.reset_gen.fetchAdd(1, .acq_rel);
     }
     {
         const bp = lockBoolIrq(&child.blk.req_lock);
@@ -228,6 +230,7 @@ pub fn restoreDevices(
         child.blk.backing_gpa = in.blk.backing_gpa;
         child.blk.capacity_bytes = in.blk.capacity_bytes;
         child.blk.read_only = (in.blk.read_only != 0);
+        child.blk.backing_locked = true;
     }
     {
         const tp = lockBoolIrq(&child.vsock.tx_lock);
@@ -238,6 +241,7 @@ pub fn restoreDevices(
         restoreVirtQueue(&child.vsock.queues[0], in.vsock.queues[0]);
         restoreVirtQueue(&child.vsock.queues[1], in.vsock.queues[1]);
         restoreVirtQueue(&child.vsock.queues[2], in.vsock.queues[2]);
+        _ = child.vsock.reset_gen.fetchAdd(1, .acq_rel);
     }
 
     @atomicStore(u8, &child.uart.ier, in.uart.ier, .release);

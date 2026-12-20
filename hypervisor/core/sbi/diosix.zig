@@ -16,6 +16,7 @@ const charter = @import("charter.zig");
 const containment = @import("containment.zig");
 const lifecycle = @import("diosix/lifecycle.zig");
 const snapshot_sbi = @import("snapshot.zig");
+const entropy = @import("entropy.zig");
 const ipc = @import("ipc.zig");
 const console = @import("console.zig");
 const info = @import("info.zig");
@@ -127,6 +128,7 @@ pub fn handleDiosix(
         },
         D.CONTAINMENT => containment.handleContainment(vc, ctx, g, a0, a1),
         D.SNAPSHOT => snapshot_sbi.handleSnapshot(vc, ctx, g, a0),
+        D.GET_ENTROPY => entropy.handleGetEntropy(vc, ctx, g, a0, a1),
         else => {
             guest.tripwire_mod.recordUntrustedSbiViolation(
                 g,
@@ -142,6 +144,7 @@ test "SBI Diosix hypervisor extension get info and drop trust" {
     _ = containment;
     _ = lifecycle;
     _ = snapshot_sbi;
+    _ = entropy;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;

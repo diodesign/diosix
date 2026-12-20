@@ -43,8 +43,21 @@ pub const CAUSE_CODE_MASK_RV32: u32 = 0x7fff_ffff;
 pub const FCSR_FFLAGS_MASK: u32 = 0x1f;
 pub const FCSR_FRM_SHIFT: u5 = 5;
 pub const FCSR_FRM_MASK: u32 = 0x7;
+pub const FCSR_FRM_MAX_VALID: u32 = 4;
 pub const FCSR_FRM_FIELD_MASK: u32 = FCSR_FRM_MASK << FCSR_FRM_SHIFT;
 pub const FCSR_MASK: u32 = 0xff;
+
+/// Returns true iff `fcsr.frm` holds a valid RISC-V rounding mode (`0..4`).
+pub inline fn isFcsrFrmValid(fcsr: u32) bool {
+    return ((fcsr >> FCSR_FRM_SHIFT) & FCSR_FRM_MASK) <= FCSR_FRM_MAX_VALID;
+}
+
+/// Returns a host-safe `fcsr` image whose `frm` is never a reserved value
+/// (`5..7`), preventing native host FP exceptions in M-mode JIT blocks.
+pub inline fn hostSafeFcsr(fcsr: u32) u32 {
+    const masked = fcsr & FCSR_MASK;
+    return if (isFcsrFrmValid(masked)) masked else (masked & FCSR_FFLAGS_MASK);
+}
 pub const SIP_WRITABLE_MASK: u32 = @truncate(riscv.MIP.SSIP);
 pub const MIP_STIP_U32: u32 = @truncate(riscv.MIP.STIP);
 pub const TVEC_MODE_MASK: u32 = 0x3;
@@ -54,7 +67,7 @@ pub const TIMER_INFINITY: u64 = std.math.maxInt(u64);
 pub const HIGH_WORD_SHIFT: u6 = bus_mod.HIGH_WORD_SHIFT;
 
 fn computeEffectiveMip(self: *const VCpu) u32 {
-    const now = VCpu.readGuestTime();
+    const now = self.readGuestTime();
     var m = @atomicLoad(u32, &self.mip, .seq_cst);
     if (self.vstimecmp != TIMER_INFINITY and now >= self.vstimecmp) {
         m |= MIP_STIP_U32;
@@ -84,6 +97,7 @@ pub fn readCsr(self: *VCpu, csr: u12) u32 {
         riscv.CSR.MCAUSE => self.mcause,
         riscv.CSR.MTVAL => self.mtval,
         riscv.CSR.MIP => computeEffectiveMip(self),
+        riscv.CSR.MCOUNTEREN => self.mcounteren,
 
         riscv.CSR.SSTATUS => maskFpIfDisabled(
             self,
@@ -91,6 +105,7 @@ pub fn readCsr(self: *VCpu, csr: u12) u32 {
         ),
         riscv.CSR.SIE => self.mie & self.mideleg,
         riscv.CSR.STVEC => self.stvec,
+        riscv.CSR.SCOUNTEREN => self.scounteren,
         riscv.CSR.SSCRATCH => self.sscratch,
         riscv.CSR.SEPC => self.sepc,
         riscv.CSR.SCAUSE => self.scause,
@@ -108,11 +123,11 @@ pub fn readCsr(self: *VCpu, csr: u12) u32 {
         riscv.CSR.CYCLE,
         riscv.CSR.TIME,
         riscv.CSR.INSTRET,
-        => @truncate(VCpu.readGuestTime()),
+        => @truncate(self.readGuestTime()),
         riscv.CSR.CYCLEH,
         riscv.CSR.TIMEH,
         riscv.CSR.INSTRETH,
-        => @truncate(VCpu.readGuestTime() >> HIGH_WORD_SHIFT),
+        => @truncate(self.readGuestTime() >> HIGH_WORD_SHIFT),
 
         riscv.CSR.MVENDORID,
         riscv.CSR.MARCHID,
@@ -152,8 +167,9 @@ pub fn writeCsr(self: *VCpu, csr: u12, val: u32) void {
             self.sie = val & self.mideleg;
         },
         riscv.CSR.MTVEC => self.mtvec = val,
+        riscv.CSR.MCOUNTEREN => self.mcounteren = val,
         riscv.CSR.MSCRATCH => self.mscratch = val,
-        riscv.CSR.MEPC => self.mepc = val,
+        riscv.CSR.MEPC => self.mepc = val & ~@as(u32, 1),
         riscv.CSR.MCAUSE => self.mcause = val,
         riscv.CSR.MTVAL => self.mtval = val,
         riscv.CSR.MIP => @atomicStore(u32, &self.mip, val, .seq_cst),
@@ -167,8 +183,9 @@ pub fn writeCsr(self: *VCpu, csr: u12, val: u32) void {
             self.sie = self.mie & self.mideleg;
         },
         riscv.CSR.STVEC => self.stvec = val,
+        riscv.CSR.SCOUNTEREN => self.scounteren = val,
         riscv.CSR.SSCRATCH => self.sscratch = val,
-        riscv.CSR.SEPC => self.sepc = val,
+        riscv.CSR.SEPC => self.sepc = val & ~@as(u32, 1),
         riscv.CSR.SCAUSE => self.scause = val,
         riscv.CSR.STVAL => self.stval = val,
         riscv.CSR.SIP => {
@@ -199,7 +216,7 @@ pub fn injectException(
     fault_pc: u32,
     stval: u32,
 ) void {
-    VCpu.clearReservation(@intCast(self.id));
+    self.clearOwnReservation();
     self.load_res_addr = 0;
     const is_interrupt = (cause & CAUSE_INTERRUPT_RV32) != 0;
     const code = cause & CAUSE_CODE_MASK_RV32;

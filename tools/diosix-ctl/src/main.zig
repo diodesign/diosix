@@ -26,6 +26,7 @@ pub const swarm = @import("swarm.zig");
 pub const personal = @import("personal.zig");
 pub const tripwire = @import("tripwire.zig");
 pub const dns = @import("dns.zig");
+pub const vm_clone = @import("vm/clone.zig");
 const main_tests = @import("tests/main.zig");
 
 pub const CID_PARENT = common.CID_PARENT;
@@ -89,6 +90,7 @@ pub const Command = enum {
     tripwire,
     dns,
     quota,
+    @"reseed-entropy",
     @"drop-trust",
     poweroff,
     shutdown,
@@ -208,6 +210,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 try vm.cmdQuota(&client, target_cid, argv);
             },
+            .@"reseed-entropy" => try vm_clone.cmdReseedEntropy(
+                &client,
+                argv[2..],
+            ),
             .@"drop-trust" => try vm.cmdDropTrust(&client),
             .poweroff, .shutdown => try host.cmdPoweroff(&client),
             .reboot => try host.cmdReboot(&client),

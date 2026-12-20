@@ -72,10 +72,12 @@
 
 # mstatus and misa bits.
 .equ MISA_S_SHIFT,           18
+.equ MSTATUS_VS_MASK,        (3 << 9)   # Vector extension state mask
 .equ MSTATUS_VS_DIRTY,       (3 << 9)   # Vector extension dirty state
 .equ MSTATUS_MPP_SHIFT,      11         # Previous privilege mode shift
 .equ MSTATUS_MPP_MASK_BITS,  3          # Previous privilege mode mask
 .equ MSTATUS_MPP_MACHINE,    3          # Machine mode value in MPP
+.equ MSTATUS_FS_MASK,        (3 << 13)  # Floating-point extension state mask
 .equ MSTATUS_FS_DIRTY,       (3 << 13)  # Floating-point extension dirty state
 .equ MSTATUS_TW,             (1 << 21)  # Timeout Wait (trap WFI in VS-mode)
 

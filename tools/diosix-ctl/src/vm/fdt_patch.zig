@@ -10,6 +10,7 @@ const std = @import("std");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
 const bootargs = @import("bootargs.zig");
+const fdt_guest = @import("fdt_guest.zig");
 
 pub const FDT_MAGIC_BE: u32 = 0xd00dfeed;
 pub const FDT_OFF_DT_STRUCT: usize = 8;
@@ -157,8 +158,9 @@ pub fn expandChildDtbCpuNodes(
     dtb: []const u8,
     vcpus: usize,
 ) ?[]u8 {
-    if (vcpus <= 1 or dtb.len < FDT_MIN_HEADER_SIZE) return null;
+    if (dtb.len < FDT_MIN_HEADER_SIZE) return null;
     if (readBeU32(dtb, 0) != FDT_MAGIC_BE) return null;
+    if (vcpus <= 1) return fdt_guest.ensureChosenRngSeed(allocator, dtb);
     const off_struct = readBeU32(dtb, FDT_OFF_DT_STRUCT);
     const off_strings = readBeU32(dtb, FDT_OFF_DT_STRINGS);
     if (off_struct >= dtb.len or off_strings >= dtb.len) return null;
@@ -218,11 +220,11 @@ pub fn expandChildDtbCpuNodes(
         }
     }
 
-    const target_vcpus = @min(vcpus, 4096);
+    const target_vcpus: usize = @min(vcpus, 4096);
     if (target_vcpus <= existing_cpus or cpu0_end <= cpu0_body_start or
         cpus_end_off == 0 or off_strings < cpus_end_off)
     {
-        return null;
+        return fdt_guest.ensureChosenRngSeed(allocator, dtb);
     }
 
     const body_tpl = dtb[cpu0_body_start..cpu0_end];
@@ -269,6 +271,10 @@ pub fn expandChildDtbCpuNodes(
     writeBeU32(out, FDT_OFF_DT_STRINGS, off_strings + add_len);
     if (out.len >= 40) {
         writeBeU32(out, 36, readBeU32(dtb, 36) + add_len);
+    }
+    if (fdt_guest.ensureChosenRngSeed(allocator, out)) |seeded| {
+        allocator.free(out);
+        return seeded;
     }
     return out;
 }
@@ -448,21 +454,16 @@ pub fn patchChildDtbWithExclusions(
 
 test "vm/fdt_patch: patchChildDtb handles malformed FDT headers safely" {
     std.testing.refAllDecls(@This());
-    _ = @import("fdt_guest.zig");
+    _ = fdt_guest;
     const malformed_dtb_len: usize = 64;
     var bad_dtb: [malformed_dtb_len]u8 = @splat(0);
     patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
 
-    std.mem.writeInt(u32, bad_dtb[0..4], FDT_MAGIC_BE, .big);
-    std.mem.writeInt(u32, bad_dtb[8..12], 32, .big);
-    std.mem.writeInt(u32, bad_dtb[12..16], 48, .big);
-    std.mem.writeInt(
-        u32,
-        bad_dtb[32..36],
-        @backingInt(FdtToken.prop),
-        .big,
-    );
-    std.mem.writeInt(u32, bad_dtb[36..40], 0xffff_ffff, .big);
+    writeBeU32(&bad_dtb, 0, FDT_MAGIC_BE);
+    writeBeU32(&bad_dtb, 8, 32);
+    writeBeU32(&bad_dtb, 12, 48);
+    writeBeU32(&bad_dtb, 32, @backingInt(FdtToken.prop));
+    writeBeU32(&bad_dtb, 36, 0xffff_ffff);
     patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
 
     // Minimal valid FDT with `pci@30000000` node to test `keep_prefixes`.

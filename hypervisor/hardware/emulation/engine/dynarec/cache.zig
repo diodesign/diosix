@@ -30,6 +30,7 @@ pub fn getExitAddr() usize {
 pub const Cache = struct {
     code_buffer: []u8,
     code_offset: usize = 0,
+    max_written_offset: usize = 0,
     blocks: [MAX_BLOCKS]TranslationBlock = undefined,
     block_count: usize = 0,
     hash_table: [HASH_SIZE]?*TranslationBlock =
@@ -39,6 +40,7 @@ pub const Cache = struct {
     pub fn initOnPtr(self: *Cache, buffer: []u8) void {
         self.code_buffer = buffer;
         self.code_offset = 0;
+        self.max_written_offset = 0;
         self.block_count = 0;
         self.layout_epoch = 1;
         @memset(std.mem.sliceAsBytes(self.hash_table[0..]), 0);
@@ -46,6 +48,9 @@ pub const Cache = struct {
     }
 
     pub fn flush(self: *Cache) void {
+        if (self.code_offset > self.max_written_offset) {
+            self.max_written_offset = self.code_offset;
+        }
         self.code_offset = 0;
         self.block_count = 0;
         self.layout_epoch +%= 1;
@@ -68,15 +73,19 @@ pub const Cache = struct {
         guest_pc: u32,
         satp: u32,
         priv: u8,
+        state_key: u8,
     ) ?*TranslationBlock {
         var slot = hash(guest_pc);
         var tries: usize = 0;
         while (tries < MAX_HASH_PROBES) : (tries += 1) {
             if (self.hash_table[slot]) |tb| {
+                const satp_ok = (tb.is_global and !tb.is_fast_path) or
+                    tb.satp == satp;
                 if (tb.layout_epoch == self.layout_epoch and
                     tb.guest_pc == guest_pc and
                     tb.priv == priv and
-                    (tb.is_global or tb.satp == satp))
+                    tb.state_key == state_key and
+                    satp_ok)
                 {
                     return tb;
                 }
@@ -109,6 +118,9 @@ pub const Cache = struct {
         if (end_offset > self.code_buffer.len) {
             return error.CodeBufferFull;
         }
+        if (end_offset > self.max_written_offset) {
+            self.max_written_offset = end_offset;
+        }
 
         const tb = &self.blocks[self.block_count];
         self.block_count += 1;
@@ -138,7 +150,13 @@ pub const Cache = struct {
             CODE_BLOCK_ALIGNMENT,
         );
         tb.host_code = tb.host_code[0..aligned];
-        self.code_offset += aligned;
+        const tb_off =
+            @intFromPtr(tb.host_code.ptr) - @intFromPtr(self.code_buffer.ptr);
+        const block_end = tb_off + aligned;
+        self.code_offset = block_end;
+        if (block_end > self.max_written_offset) {
+            self.max_written_offset = block_end;
+        }
 
         var slot = hash(tb.guest_pc);
         var tries: usize = 0;
@@ -146,7 +164,9 @@ pub const Cache = struct {
             if (self.hash_table[slot]) |existing| {
                 if (existing.guest_pc == tb.guest_pc and
                     existing.priv == tb.priv and
-                    (existing.is_global or existing.satp == tb.satp))
+                    existing.state_key == tb.state_key and
+                    ((existing.is_global and !existing.is_fast_path) or
+                        existing.satp == tb.satp))
                 {
                     self.hash_table[slot] = tb;
                     break;
@@ -182,6 +202,7 @@ pub const Cache = struct {
                     b1.target_guest_pc,
                     new_tb.satp,
                     new_tb.priv,
+                    new_tb.state_key,
                 )) |target| {
                     new_tb.patchBranch(0, target);
                 }
@@ -193,6 +214,7 @@ pub const Cache = struct {
                     b2.target_guest_pc,
                     new_tb.satp,
                     new_tb.priv,
+                    new_tb.state_key,
                 )) |target| {
                     new_tb.patchBranch(1, target);
                 }
@@ -203,11 +225,14 @@ pub const Cache = struct {
         // forward to new_tb.
         for (self.blocks[0..self.block_count]) |*tb| {
             if (tb == new_tb) continue;
+            const satp_ok = (new_tb.is_global and !new_tb.is_fast_path) or
+                tb.satp == new_tb.satp;
             if (tb.exit_branch1) |b1| {
                 if (b1.target_guest_pc == new_tb.guest_pc and
                     new_tb.guest_pc > tb.guest_pc and
                     tb.priv == new_tb.priv and
-                    (new_tb.is_global or tb.satp == new_tb.satp))
+                    tb.state_key == new_tb.state_key and
+                    satp_ok)
                 {
                     tb.patchBranch(0, new_tb);
                 }
@@ -216,7 +241,8 @@ pub const Cache = struct {
                 if (b2.target_guest_pc == new_tb.guest_pc and
                     new_tb.guest_pc > tb.guest_pc and
                     tb.priv == new_tb.priv and
-                    (new_tb.is_global or tb.satp == new_tb.satp))
+                    tb.state_key == new_tb.state_key and
+                    satp_ok)
                 {
                     tb.patchBranch(1, new_tb);
                 }
@@ -238,21 +264,25 @@ test "Cache allocate, commit, lookup, and flush" {
 
     try std.testing.expectEqual(
         @as(?*TranslationBlock, tb),
-        cache.lookup(0x8000_0000, 0x8008_0001, 1),
+        cache.lookup(0x8000_0000, 0x8008_0001, 1, 0),
     );
     try std.testing.expectEqual(
         @as(?*TranslationBlock, null),
-        cache.lookup(0x8000_0000, 0x8008_0001, 0),
+        cache.lookup(0x8000_0000, 0x8008_0001, 0, 0),
     );
     try std.testing.expectEqual(
         @as(?*TranslationBlock, null),
-        cache.lookup(0x8000_0000, 0x8009_0001, 1),
+        cache.lookup(0x8000_0000, 0x8008_0001, 1, 1),
+    );
+    try std.testing.expectEqual(
+        @as(?*TranslationBlock, null),
+        cache.lookup(0x8000_0000, 0x8009_0001, 1, 0),
     );
 
     cache.flush();
     try std.testing.expectEqual(
         @as(?*TranslationBlock, null),
-        cache.lookup(0x8000_0000, 0x8008_0001, 1),
+        cache.lookup(0x8000_0000, 0x8008_0001, 1, 0),
     );
     std.testing.refAllDecls(@This());
 }

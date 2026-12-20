@@ -55,10 +55,20 @@ pub fn initCpuFeatures() void {
     }
 
     if (riscv.riscv_supports_smstateen) {
-        const stateen_base = riscv.STATEEN.BASE_FEATURES;
-        riscv.writeMstateen0(stateen_base | riscv.STATEEN.SE0);
+        var guest_stateen = riscv.STATEEN.BASE_FEATURES;
+        if (!riscv.riscv_guest_vs_supported) {
+            guest_stateen &= ~@as(usize, riscv.STATEEN.V);
+        }
+        if (!riscv.riscv_guest_fs_supported) {
+            guest_stateen &= ~@as(usize, riscv.STATEEN.FCSR);
+        }
         if (riscv.hasHExtension()) {
-            riscv.writeHstateen0(stateen_base);
+            riscv.writeMstateen0(
+                riscv.STATEEN.BASE_FEATURES | riscv.STATEEN.SE0,
+            );
+            riscv.writeHstateen0(guest_stateen);
+        } else {
+            riscv.writeMstateen0(guest_stateen | riscv.STATEEN.SE0);
         }
     }
 
@@ -321,10 +331,8 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
         if (vc.exec_path == .native) {
             syncGuestStateToHardware(vc);
         } else if (vc.exec_path == .emulated) {
-            vc.getNativeMachine().mstatus |=
-                riscv.MSTATUS.VS_DIRTY |
-                riscv.MSTATUS.FS_DIRTY |
-                riscv.MSTATUS.TW;
+            vc.getNativeMachine().mstatus =
+                state.fp.sanitizeGuestMstatus(vc.getNativeMachine().mstatus);
             riscv.writeMstatus(vc.getNativeMachine().mstatus);
             riscv.writeMepc(vc.getNativeMachine().mepc);
             state.restoreFpAndVectorState(vc);

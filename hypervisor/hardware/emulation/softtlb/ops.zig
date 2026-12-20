@@ -18,6 +18,8 @@ pub const ALIGN16_MASK: usize = @alignOf(u16) - 1;
 pub const ALIGN32_MASK: usize = @alignOf(u32) - 1;
 pub const BITS_PER_BYTE: u5 = 8;
 
+const TRAP_INST_MISALIGNED: u32 =
+    @backingInt(riscv.Cause.instruction_alignment);
 const TRAP_LOAD_MISALIGNED: u32 = @backingInt(riscv.Cause.load_alignment);
 const TRAP_STORE_MISALIGNED: u32 = @backingInt(riscv.Cause.store_alignment);
 const TRAP_INST_PAGE_FAULT: u32 =
@@ -115,23 +117,35 @@ pub fn readU16(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
 }
 
 pub fn fetchU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
+    // DSX-082: RV32C IALIGN=16 forbids odd instruction addresses and prevents
+    // 1-byte out-of-bounds host RAM reads at the end of a page/RAM window.
+    if ((vaddr & ALIGN16_MASK) != 0) {
+        return .{ .trap = TRAP_INST_MISALIGNED };
+    }
     if (crossesPageBoundary(vaddr, @sizeOf(u32))) {
         const paddr1 = self.translateFast(vaddr, false, true) orelse
             (self.translateFull(vaddr, false, true, bus) orelse {
                 return .{ .trap = TRAP_INST_PAGE_FAULT };
             });
+        const p1_ptr: *align(2) const u16 = @ptrFromInt(paddr1);
+        const lo: u32 = if (readMmioIfPresent(paddr1, 2, bus)) |v|
+            @truncate(v)
+        else
+            @atomicLoad(u16, p1_ptr, .acquire);
+        // 16-bit compressed instruction (bits [1:0] != 0b11): do not fetch
+        // the next parcel across the page boundary (handles 0xffff_fffe).
+        if ((lo & riscv.Instr.INSN_32BIT_MASK) != riscv.Instr.INSN_32BIT_MASK) {
+            return .{ .val = lo };
+        }
         const paddr2 = self.translateFast(vaddr +% 2, false, true) orelse
             (self.translateFull(vaddr +% 2, false, true, bus) orelse {
                 return .{ .trap = TRAP_INST_PAGE_FAULT };
             });
-        const lo: u32 = if (readMmioIfPresent(paddr1, 2, bus)) |v|
-            @truncate(v)
-        else
-            @as(*align(1) const volatile u16, @ptrFromInt(paddr1)).*;
+        const p2_ptr: *align(2) const u16 = @ptrFromInt(paddr2);
         const hi: u32 = if (readMmioIfPresent(paddr2, 2, bus)) |v|
             @truncate(v)
         else
-            @as(*align(1) const volatile u16, @ptrFromInt(paddr2)).*;
+            @atomicLoad(u16, p2_ptr, .acquire);
         return .{ .val = lo | (hi << 16) };
     }
     const paddr = self.translateFast(vaddr, false, true) orelse
@@ -193,6 +207,7 @@ inline fn translateWriteAddr(
 }
 
 inline fn writeTranslatedByte(
+    self: *SoftTlb,
     paddr: usize,
     val: u8,
     bus: *bus_mod.Bus,
@@ -200,13 +215,13 @@ inline fn writeTranslatedByte(
     if (writeMmioIfPresent(paddr, val, 1, bus)) return;
     const ptr = @as(*align(1) u8, @ptrFromInt(paddr));
     @atomicStore(u8, ptr, val, .release);
-    vcpu_mod.VCpu.invalidateReservations(paddr);
+    self.getReservationTable().invalidate(paddr);
 }
 
 pub fn writeU8(self: *SoftTlb, vaddr: u32, val: u8, bus: *bus_mod.Bus) ?u32 {
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
         return TRAP_STORE_PAGE_FAULT;
-    writeTranslatedByte(paddr, val, bus);
+    writeTranslatedByte(self, paddr, val, bus);
     return null;
 }
 
@@ -216,8 +231,8 @@ pub fn writeU16(self: *SoftTlb, vaddr: u32, val: u16, bus: *bus_mod.Bus) ?u32 {
             return TRAP_STORE_PAGE_FAULT;
         const paddr1 = translateWriteAddr(self, vaddr +% 1, bus) orelse
             return TRAP_STORE_PAGE_FAULT;
-        writeTranslatedByte(paddr0, @truncate(val), bus);
-        writeTranslatedByte(paddr1, @truncate(val >> BITS_PER_BYTE), bus);
+        writeTranslatedByte(self, paddr0, @truncate(val), bus);
+        writeTranslatedByte(self, paddr1, @truncate(val >> BITS_PER_BYTE), bus);
         return null;
     }
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
@@ -226,14 +241,14 @@ pub fn writeU16(self: *SoftTlb, vaddr: u32, val: u16, bus: *bus_mod.Bus) ?u32 {
     if ((paddr & ALIGN16_MASK) == 0) {
         const ptr = @as(*align(2) u16, @ptrFromInt(paddr));
         @atomicStore(u16, ptr, val, .release);
-        vcpu_mod.VCpu.invalidateReservations(paddr);
+        self.getReservationTable().invalidate(paddr);
         return null;
     }
     const ptr_lo = @as(*align(1) u8, @ptrFromInt(paddr));
     const ptr_hi = @as(*align(1) u8, @ptrFromInt(paddr +% 1));
     @atomicStore(u8, ptr_lo, @truncate(val), .release);
     @atomicStore(u8, ptr_hi, @truncate(val >> BITS_PER_BYTE), .release);
-    vcpu_mod.VCpu.invalidateReservations(paddr);
+    self.getReservationTable().invalidate(paddr);
     return null;
 }
 
@@ -248,7 +263,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
         i = 0;
         while (i < 4) : (i += 1) {
             const shift: u5 = @truncate(i * BITS_PER_BYTE);
-            writeTranslatedByte(paddrs[i], @truncate(val >> shift), bus);
+            writeTranslatedByte(self, paddrs[i], @truncate(val >> shift), bus);
         }
         return null;
     }
@@ -258,7 +273,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
     if ((paddr & ALIGN32_MASK) == 0) {
         const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
         @atomicStore(u32, ptr, val, .release);
-        vcpu_mod.VCpu.invalidateReservations(paddr);
+        self.getReservationTable().invalidate(paddr);
         return null;
     }
     var i: usize = 0;
@@ -267,7 +282,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
         const shift: u5 = @truncate(i * BITS_PER_BYTE);
         @atomicStore(u8, byte_ptr, @truncate(val >> shift), .release);
     }
-    vcpu_mod.VCpu.invalidateReservations(paddr);
+    self.getReservationTable().invalidate(paddr);
     return null;
 }
 
@@ -319,7 +334,7 @@ pub fn amoU32(
         .minu => @atomicRmw(u32, ptr, .Min, val, .seq_cst),
         .maxu => @atomicRmw(u32, ptr, .Max, val, .seq_cst),
     };
-    vcpu_mod.VCpu.invalidateReservations(paddr);
+    self.getReservationTable().invalidate(paddr);
     return .{ .val = old_val };
 }
 
@@ -339,7 +354,7 @@ pub fn lrU32(
     if (readMmioIfPresent(paddr, 4, bus)) |v| {
         return .{ .val = v, .paddr = paddr };
     }
-    vcpu_mod.VCpu.setReservation(hart_id, paddr);
+    self.getReservationTable().setReservation(hart_id, paddr);
     const ptr = @as(*align(4) const u32, @ptrFromInt(paddr));
     const val = @atomicLoad(u32, ptr, .seq_cst);
     return .{ .val = val, .paddr = paddr };
@@ -362,12 +377,12 @@ pub fn scU32(
     if (writeMmioIfPresent(paddr, val, 4, bus)) {
         return .{ .success = true };
     }
-    if (!vcpu_mod.VCpu.checkAndClearReservation(hart_id, paddr)) {
+    if (!self.getReservationTable().checkAndClearReservation(hart_id, paddr)) {
         return .{ .success = false };
     }
     const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
     @atomicStore(u32, ptr, val, .seq_cst);
-    vcpu_mod.VCpu.invalidateReservations(paddr);
+    self.getReservationTable().invalidate(paddr);
     return .{ .success = true };
 }
 
@@ -401,4 +416,20 @@ test "SoftTlb boundary access at 0xffffffff does not panic" {
     // 4. writeU32 at 0xfffffffe.
     const w32 = tlb.writeU32(0xfffffffe, 0x12345678, &bus);
     try testing.expect(w32 != null);
+
+    // 5. DSX-082: odd PC at end of RAM traps with instruction_alignment
+    // without touching host memory past RAM end.
+    var one_page: [4096]u8 align(4096) = @splat(0);
+    var tlb_page = SoftTlb.init(0x8000_0000, @intFromPtr(&one_page), 4096);
+    const odd_fetch = tlb_page.fetchU32(0x8000_0fff, &bus);
+    try testing.expectEqual(@as(?u32, TRAP_INST_MISALIGNED), odd_fetch.trap);
+    const odd_mid = tlb_page.fetchU32(0x8000_0ffd, &bus);
+    try testing.expectEqual(@as(?u32, TRAP_INST_MISALIGNED), odd_mid.trap);
+
+    // 6. DSX-033: 16-bit compressed instruction at 0x8000_0ffe succeeds
+    // without faulting on unmapped next page 0x8000_1000.
+    std.mem.writeInt(u16, one_page[0xffe..0x1000], 0x0001, .little); // c.nop.
+    const rvc_end = tlb_page.fetchU32(0x8000_0ffe, &bus);
+    try testing.expectEqual(@as(?u32, null), rvc_end.trap);
+    try testing.expectEqual(@as(u32, 0x0001), rvc_end.val);
 }

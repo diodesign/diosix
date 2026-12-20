@@ -30,7 +30,8 @@ pub const HartTimerNode = struct {
 
 pub const VirtualTimer = struct {
     mtime: u64 = 0,
-    /// Column 1: Static fast-path for harts 0..31 (wait-free, O(1)).
+    time_offset: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Column 1: Static fast-path for harts 0..31.
     static_mtimecmp: [STATIC_HARTS]u64 = @splat(TIMER_INFINITY),
     /// Column 2: Dynamic hash buckets for harts >= 32 (keyed by hart % 32).
     dynamic_buckets: [DYNAMIC_HASH_BUCKETS]?*HartTimerNode = @splat(null),
@@ -43,25 +44,15 @@ pub const VirtualTimer = struct {
     pool_count: usize = 0,
     lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    pub fn getMtimecmp(self: *VirtualTimer, hart: usize) u64 {
-        if (hart < STATIC_HARTS) {
-            return self.static_mtimecmp[hart];
-        }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
-
-        const bucket = hart % DYNAMIC_HASH_BUCKETS;
-        var curr = self.dynamic_buckets[bucket];
-        while (curr) |node| {
-            if (node.hart == hart) return node.mtimecmp;
-            curr = node.next;
-        }
-        return TIMER_INFINITY;
+    pub fn setTimeOffset(self: *VirtualTimer, offset: u64) void {
+        self.time_offset.store(offset, .release);
     }
 
-    pub fn getMtimecmpConst(self: *const VirtualTimer, hart: usize) u64 {
+    pub fn readGuestTime(self: *const VirtualTimer) u64 {
+        return vcpu_mod.readHostTime() -| self.time_offset.load(.acquire);
+    }
+
+    fn getMtimecmpLocked(self: *const VirtualTimer, hart: usize) u64 {
         if (hart < STATIC_HARTS) {
             return self.static_mtimecmp[hart];
         }
@@ -74,16 +65,11 @@ pub const VirtualTimer = struct {
         return TIMER_INFINITY;
     }
 
-    pub fn setMtimecmp(self: *VirtualTimer, hart: usize, val: u64) void {
+    fn setMtimecmpLocked(self: *VirtualTimer, hart: usize, val: u64) void {
         if (hart < STATIC_HARTS) {
             self.static_mtimecmp[hart] = val;
             return;
         }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
-
         const bucket = hart % DYNAMIC_HASH_BUCKETS;
         var curr = self.dynamic_buckets[bucket];
         while (curr) |node| {
@@ -105,9 +91,25 @@ pub const VirtualTimer = struct {
         }
     }
 
+    pub fn getMtimecmp(self: *VirtualTimer, hart: usize) u64 {
+        while (self.lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.lock.store(false, .release);
+        return self.getMtimecmpLocked(hart);
+    }
+
+    pub fn setMtimecmp(self: *VirtualTimer, hart: usize, val: u64) void {
+        while (self.lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.lock.store(false, .release);
+        self.setMtimecmpLocked(hart, val);
+    }
+
     pub fn read(self: *VirtualTimer, offset: u32) u32 {
         if ((offset % 4) != 0) return 0;
-        const time = vcpu_mod.VCpu.readGuestTime();
+        const time = self.readGuestTime();
         if (offset >= CLINT_MTIMECMP_BASE and offset < CLINT_MTIME_LOW) {
             const hart = (offset - CLINT_MTIMECMP_BASE) / BYTES_PER_MTIMECMP;
             const is_high = (offset & @sizeOf(u32)) != 0;
@@ -129,25 +131,30 @@ pub const VirtualTimer = struct {
         if (offset >= CLINT_MTIMECMP_BASE and offset < CLINT_MTIME_LOW) {
             const hart = (offset - CLINT_MTIMECMP_BASE) / BYTES_PER_MTIMECMP;
             const is_high = (offset & @sizeOf(u32)) != 0;
-            const cur = self.getMtimecmp(hart);
+            while (self.lock.swap(true, .acquire)) {
+                std.atomic.spinLoopHint();
+            }
+            defer self.lock.store(false, .release);
+
+            const cur = self.getMtimecmpLocked(hart);
             const new_val = if (is_high)
                 (cur & LOW_WORD_MASK) | (@as(u64, val) << HIGH_WORD_SHIFT)
             else
                 (cur & HIGH_WORD_MASK) | val;
-            self.setMtimecmp(hart, new_val);
+            self.setMtimecmpLocked(hart, new_val);
         }
     }
 
     pub fn getEarliestDeadline(self: *VirtualTimer) u64 {
-        var min: u64 = TIMER_INFINITY;
-        for (self.static_mtimecmp) |deadline| {
-            if (deadline < min) min = deadline;
-        }
         while (self.lock.swap(true, .acquire)) {
             std.atomic.spinLoopHint();
         }
         defer self.lock.store(false, .release);
 
+        var min: u64 = TIMER_INFINITY;
+        for (self.static_mtimecmp) |deadline| {
+            if (deadline < min) min = deadline;
+        }
         for (self.dynamic_buckets) |head| {
             var curr = head;
             while (curr) |node| {
@@ -165,6 +172,7 @@ pub const VirtualTimer = struct {
         defer self.lock.store(false, .release);
 
         self.mtime = 0;
+        self.time_offset.store(0, .release);
         self.static_mtimecmp = @splat(TIMER_INFINITY);
         self.dynamic_buckets = @splat(null);
         self.dynamic_pool = @splat(.{
@@ -238,5 +246,15 @@ test "CLINT virtual timer mtimecmp read write and earliest deadline" {
         @as(u32, 0x12345678),
         timer.read(CLINT_MTIMECMP_BASE),
     );
+
+    // DSX-026 & DSX-083: per-VM time_offset isolation.
+    const saved_t = vcpu_mod.test_host_time;
+    defer vcpu_mod.test_host_time = saved_t;
+    vcpu_mod.test_host_time = 5000;
+    timer.setTimeOffset(1000);
+    var timer2 = VirtualTimer{};
+    timer2.setTimeOffset(4500);
+    try testing.expectEqual(@as(u32, 4000), timer.read(CLINT_MTIME_LOW));
+    try testing.expectEqual(@as(u32, 500), timer2.read(CLINT_MTIME_LOW));
     testing.refAllDecls(@This());
 }

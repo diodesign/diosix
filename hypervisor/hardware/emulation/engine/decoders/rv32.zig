@@ -19,6 +19,11 @@ pub const CsrRType = encoding.CsrRType;
 pub const CsrIType = encoding.CsrIType;
 pub const LrType = encoding.LrType;
 pub const AmoType = encoding.AmoType;
+pub const FpRegClass = encoding.FpRegClass;
+pub const FpOpType = encoding.FpOpType;
+pub const FP_RM_SHIFT = encoding.FP_RM_SHIFT;
+pub const FP_RM_MASK = encoding.FP_RM_MASK;
+pub const FP_RM_DYN = encoding.FP_RM_DYN;
 pub const Instruction = encoding.Instruction;
 pub const DecodedInsn = encoding.DecodedInsn;
 
@@ -159,7 +164,7 @@ pub fn decode(raw_code: u32) DecodedInsn {
         encoding.OPC_MSUB,
         encoding.OPC_NMSUB,
         encoding.OPC_NMADD,
-        => .{ .fp_op = .{ .raw = code } },
+        => encoding.decodeRv32FpOp(code, orig_code),
 
         encoding.OPC_BRANCH => switch (funct3) {
             0x0 => .{ .beq = .{ .rs1 = rs1, .rs2 = rs2, .offset = b_imm } },

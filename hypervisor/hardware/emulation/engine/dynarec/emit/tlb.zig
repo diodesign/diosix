@@ -234,6 +234,19 @@ pub fn emitStoreToT0(
     }
 }
 
+/// DSX-081: Atomically increments the per-VM reservation write generation
+/// (`vcpu.res_gen_ptr`, if non-null) so any active LR/SC reservation in the
+/// same guest fails its subsequent SC after a JIT store or AMO. Clobbers T0/T1.
+pub fn emitInvalidateReservationGen(
+    tb: *TranslationBlock,
+    off: *usize,
+) void {
+    emit(tb, off, rv64.ld(T0, S11, block_mod.VCPU_OFF_RES_GEN_PTR));
+    emit(tb, off, rv64.beq(T0, 0, 12)); // Skip 2 insns when res_gen_ptr == 0.
+    emit(tb, off, rv64.addi(T1, 0, 1));
+    emit(tb, off, rv64.amoadd_w(0, T0, T1, 0, 1));
+}
+
 fn emitSlowExitTail(
     tb: *TranslationBlock,
     off: *usize,
@@ -367,6 +380,7 @@ pub fn emitSoftTlbStoreBody(
 
     emitSoftTlbHitHpa(tb, off, rs1, imm);
     emitStoreToT0(tb, off, op, rs2, true);
+    emitInvalidateReservationGen(tb, off);
     emit(tb, off, rv64.ld(T1, S11, OFF_T1));
     emit(tb, off, rv64.ld(T0, S11, OFF_T0));
     emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, true);
@@ -413,7 +427,18 @@ pub fn emitSoftTlbAtomic(
     else
         rd;
     emit(tb, off, rv64.encodeA(funct5, aq, rl, dest_reg, T0, src_reg));
-    restoreAfterLoadOrAtomic(tb, off, rd, false);
+    // DSX-081: Store result for pinned rd before clobbering T0/T1 to bump
+    // per-VM reservation generation, then restore T0/T1 cleanly.
+    if (rd == T0) {
+        emit(tb, off, rv64.sd(S11, T1, OFF_T0));
+    } else if (rd == T1) {
+        emit(tb, off, rv64.sd(S11, T1, OFF_T1));
+    } else if (rd == S11) {
+        emit(tb, off, rv64.sd(S11, T1, OFF_S11));
+    }
+    emitInvalidateReservationGen(tb, off);
+    emit(tb, off, rv64.ld(T1, S11, OFF_T1));
+    emit(tb, off, rv64.ld(T0, S11, OFF_T0));
     emitSlowExitTail(tb, off, current_pc, patches, beqz_patch_pos, true);
 }
 

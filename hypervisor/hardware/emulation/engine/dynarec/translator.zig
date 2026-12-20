@@ -13,6 +13,7 @@ const decoder_rv32 = @import("../decoders/rv32.zig");
 const rv64 = @import("../emitters/rv64.zig");
 const block_mod = @import("block.zig");
 const emit_alu = @import("emit/alu.zig");
+const emit_fp = @import("emit/fp.zig");
 const emit_mem = @import("emit/mem.zig");
 
 const TranslationBlock = block_mod.TranslationBlock;
@@ -45,13 +46,23 @@ pub fn translateBlock(
     start_pc: u32,
 ) !*TranslationBlock {
     const priv = self.vcpu.privilege_mode;
-    if (self.cache.lookup(start_pc, self.vcpu.satp, priv)) |existing| {
+    const state_key = block_mod.computeStateKey(
+        self.vcpu.mstatus,
+        self.vcpu.fcsr,
+    );
+    if (self.cache.lookup(
+        start_pc,
+        self.vcpu.satp,
+        priv,
+        state_key,
+    )) |existing| {
         return existing;
     }
 
     const max_host_bytes: usize =
         MAX_BLOCK_INSNS * HOST_BYTES_PER_GUEST_INSN + HOST_EPILOGUE_PAD_BYTES;
-    const is_global = (priv != riscv.PRIV_USER);
+    // DSX-034: Never mark Sv32-enabled blocks global across satp roots.
+    const is_global = (priv != riscv.PRIV_USER) and (self.vcpu.satp == 0);
     const tb = try self.cache.allocateBlock(
         start_pc,
         self.vcpu.satp,
@@ -59,8 +70,10 @@ pub fn translateBlock(
         max_host_bytes,
     );
     tb.priv = priv;
+    tb.state_key = state_key;
 
     var pc = start_pc;
+    var guest_bytes: u32 = 0;
     var host_offset: usize = 0;
     const off = &host_offset;
     var has_explicit_exit: bool = false;
@@ -75,12 +88,12 @@ pub fn translateBlock(
     // Restore guest t0 from VCPU_OFF_T0(s11) at block start.
     emit(tb, off, rv64.ld(T0, S11, OFF_T0));
 
-    while ((pc - start_pc) < (MAX_BLOCK_INSNS * 4)) {
+    while (guest_bytes < (MAX_BLOCK_INSNS * 4)) {
         if (host_offset + HOST_LOOP_GUARD_BYTES >= tb.host_code.len) break;
 
         const fetch_res = self.tlb.fetchU32(pc, self.bus);
         if (fetch_res.trap != null) {
-            if (pc == start_pc) {
+            if (guest_bytes == 0) {
                 self.cache.cancelBlock();
                 return error.GuestFetchFault;
             }
@@ -88,6 +101,7 @@ pub fn translateBlock(
         }
 
         const decoded = decoder_rv32.decode(fetch_res.val);
+        var step_bytes: u32 = decoded.len;
 
         switch (decoded.insn) {
             .add => |d| rType(tb, off, rv64.addw, d.rd, d.rs1, d.rs2),
@@ -119,11 +133,12 @@ pub fn translateBlock(
                 @truncate(d.imm),
             ),
             .slli => |d| {
-                const next_pc = pc + decoded.len;
+                const next_pc = pc +% decoded.len;
                 var fused = false;
                 if (d.rd != 0 and
+                    next_pc > pc and
                     (d.shamt == 1 or d.shamt == 2 or d.shamt == 3) and
-                    (next_pc - start_pc) < (MAX_BLOCK_INSNS * 4))
+                    (guest_bytes + decoded.len) < (MAX_BLOCK_INSNS * 4))
                 {
                     const nf = self.tlb.fetchU32(next_pc, self.bus);
                     if (nf.trap == null) {
@@ -138,7 +153,7 @@ pub fn translateBlock(
                                 nd.insn.add.rs1;
                             shiftI(tb, off, rv64.slliw, d.rd, d.rs1, d.shamt);
                             rType(tb, off, rv64.addw, d.rd, d.rd, other);
-                            pc += nd.len;
+                            step_bytes += nd.len;
                             fused = true;
                         }
                     }
@@ -173,9 +188,11 @@ pub fn translateBlock(
 
             .lui => |d| {
                 if (d.rd != 0) {
-                    const next_pc = pc + decoded.len;
+                    const next_pc = pc +% decoded.len;
                     var fused = false;
-                    if ((next_pc - start_pc) < (MAX_BLOCK_INSNS * 4)) {
+                    if (next_pc > pc and
+                        (guest_bytes + decoded.len) < (MAX_BLOCK_INSNS * 4))
+                    {
                         const nf = self.tlb.fetchU32(next_pc, self.bus);
                         if (nf.trap == null) {
                             const nd = decoder_rv32.decode(nf.val);
@@ -190,7 +207,7 @@ pub fn translateBlock(
                                     @bitCast(@as(i32, nd.insn.addi.imm)),
                                 );
                                 emit_alu.emitLoadImm32(tb, off, d.rd, hi +% lo);
-                                pc += nd.len;
+                                step_bytes += nd.len;
                                 fused = true;
                             }
                         }
@@ -229,14 +246,22 @@ pub fn translateBlock(
                 emitLoad(self, tb, off, pc, Op.LBU, d.rd, d.rs1, d.offset);
             },
             .flw => |d| {
-                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+                const misa_f: u32 = @truncate(riscv.IsaExtension.f);
+                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+                    (self.vcpu.misa & misa_f) == 0 or
+                    !vcpu_mod.hostSupportsFpF())
+                {
                     break;
                 }
                 self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitLoad(self, tb, off, pc, Op.FLW, d.rd, d.rs1, d.offset);
             },
             .fld => |d| {
-                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+                const misa_d: u32 = @truncate(riscv.IsaExtension.d);
+                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+                    (self.vcpu.misa & misa_d) == 0 or
+                    !vcpu_mod.hostSupportsFpD())
+                {
                     break;
                 }
                 self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
@@ -253,14 +278,22 @@ pub fn translateBlock(
                 emitStore(self, tb, off, pc, Op.SB, d.rs1, d.rs2, d.offset);
             },
             .fsw => |d| {
-                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+                const misa_f: u32 = @truncate(riscv.IsaExtension.f);
+                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+                    (self.vcpu.misa & misa_f) == 0 or
+                    !vcpu_mod.hostSupportsFpF())
+                {
                     break;
                 }
                 self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitStore(self, tb, off, pc, Op.FSW, d.rs1, d.rs2, d.offset);
             },
             .fsd => |d| {
-                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+                const misa_d: u32 = @truncate(riscv.IsaExtension.d);
+                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+                    (self.vcpu.misa & misa_d) == 0 or
+                    !vcpu_mod.hostSupportsFpD())
+                {
                     break;
                 }
                 self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
@@ -268,11 +301,28 @@ pub fn translateBlock(
             },
 
             .fp_op => |d| {
-                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+                const req_ext: u32 = if (d.is_double)
+                    @truncate(riscv.IsaExtension.d)
+                else
+                    @truncate(riscv.IsaExtension.f);
+                const host_ok = if (d.is_double)
+                    vcpu_mod.hostSupportsFpD()
+                else
+                    vcpu_mod.hostSupportsFpF();
+                const rm: u3 = @truncate(
+                    (d.raw >> decoder_rv32.FP_RM_SHIFT) &
+                        decoder_rv32.FP_RM_MASK,
+                );
+                const bad_dyn_frm = (rm == decoder_rv32.FP_RM_DYN) and
+                    !vcpu_mod.isFcsrFrmValid(self.vcpu.fcsr);
+                if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+                    (self.vcpu.misa & req_ext) == 0 or
+                    !host_ok or bad_dyn_frm)
+                {
                     break;
                 }
                 self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
-                emit(tb, off, d.raw);
+                emit_fp.emitFpOp(tb, off, d);
             },
 
             .lr_w, .sc_w => break,
@@ -289,28 +339,40 @@ pub fn translateBlock(
             .fence => emit(tb, off, rv64.FENCE_IORW),
             .fence_i, .pause, .sfence_vma => break,
 
-            .csrrs => |d| {
+            // DSX-080: Only pure reads (rs1/uimm == 0, never CSRRW) of counter
+            // CSRs permitted by mcounteren/scounteren use the virtualized path.
+            .csrrs, .csrrc => |d| if (d.rs1 == 0 and
+                emit_alu.isCounterCsrAllowed(self.vcpu, d.csr))
+            {
                 if (emit_alu.mapPerformanceCounterCsr(d.csr)) |c| {
-                    emit_alu.emitCsrRead(tb, off, d.rd, c.host_csr, c.is_high);
-                } else break;
-            },
-            .csrrw, .csrrc => |d| if (d.rs1 == 0) {
-                if (emit_alu.mapPerformanceCounterCsr(d.csr)) |c| {
-                    emit_alu.emitCsrRead(tb, off, d.rd, c.host_csr, c.is_high);
+                    emit_alu.emitVirtualizedCounterRead(
+                        tb,
+                        off,
+                        d.rd,
+                        c.is_high,
+                    );
                 } else break;
             } else break,
-            .csrrsi, .csrrci => |d| if (d.uimm == 0) {
+            .csrrsi, .csrrci => |d| if (d.uimm == 0 and
+                emit_alu.isCounterCsrAllowed(self.vcpu, d.csr))
+            {
                 if (emit_alu.mapPerformanceCounterCsr(d.csr)) |c| {
-                    emit_alu.emitCsrRead(tb, off, d.rd, c.host_csr, c.is_high);
+                    emit_alu.emitVirtualizedCounterRead(
+                        tb,
+                        off,
+                        d.rd,
+                        c.is_high,
+                    );
                 } else break;
             } else break,
 
             .jal => |d| {
                 const target = pc +% @as(u32, @bitCast(d.offset));
-                emit_alu.emitLoadImm32(tb, off, d.rd, pc + decoded.len);
+                emit_alu.emitLoadImm32(tb, off, d.rd, pc +% decoded.len);
                 tb.exit_branch1 = emit_alu.emitExit(tb, off, target);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .jalr => |d| {
@@ -324,44 +386,51 @@ pub fn translateBlock(
                     d.offset,
                 );
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
 
             .beq => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.beq);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .bne => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.bne);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .blt => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.blt);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .bge => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.bge);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .bltu => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.bltu);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
             .bgeu => |d| {
                 emit_alu.emitBranchExit(tb, off, pc, decoded.len, d, rv64.bgeu);
                 has_explicit_exit = true;
-                pc += decoded.len;
+                guest_bytes += step_bytes;
+                pc +%= step_bytes;
                 break;
             },
 
@@ -369,10 +438,14 @@ pub fn translateBlock(
             else => break,
         }
 
-        pc += decoded.len;
+        const next_pc = pc +% step_bytes;
+        guest_bytes += step_bytes;
+        const wrapped = next_pc < pc;
+        pc = next_pc;
+        if (wrapped) break;
     }
 
-    if (pc == start_pc or host_offset <= 4) {
+    if (guest_bytes == 0 or host_offset <= 4) {
         self.cache.cancelBlock();
         return error.CannotTranslate;
     }
@@ -381,7 +454,7 @@ pub fn translateBlock(
         tb.exit_branch1 = emit_alu.emitExit(tb, off, pc);
     }
 
-    tb.guest_size = pc - start_pc;
+    tb.guest_size = guest_bytes;
     tb.host_len = host_offset;
     self.cache.commitBlock(tb, host_offset);
     self.cache.chainBlock(tb);

@@ -69,6 +69,7 @@ pub const VirtioBlk = struct {
     backing_gpa: u64 = 0,
     capacity_bytes: u64 = 0,
     read_only: bool = false,
+    backing_locked: bool = false,
     req_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(base_gpa: u64, mem: ?MemoryAccessor) VirtioBlk {
@@ -84,12 +85,26 @@ pub const VirtioBlk = struct {
         capacity_bytes: u64,
         read_only: bool,
     ) void {
+        while (self.req_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.req_lock.store(false, .release);
         self.backing_gpa = backing_gpa;
         self.capacity_bytes = capacity_bytes & ~(SECTOR_SIZE - 1);
         self.read_only = read_only;
+        self.backing_locked = true;
     }
 
-    fn ensureBackingStore(self: *VirtioBlk) void {
+    /// Hypervisor-only pre-boot probe for a parent-staged `DOSXSHIM` header.
+    /// Locks out any subsequent runtime probing so a running guest cannot
+    /// forge `DOSXSHIM` headers in its own RAM to reconfigure backing.
+    pub fn probeBackingFromBootRam(self: *VirtioBlk, ram_size: u64) void {
+        while (self.req_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.req_lock.store(false, .release);
+        if (self.backing_locked) return;
+        defer self.backing_locked = true;
         if (self.backing_gpa != 0 and self.capacity_bytes != 0) return;
         const mem = self.mem orelse return;
         if (self.base_gpa == 0) return;
@@ -108,24 +123,39 @@ pub const VirtioBlk = struct {
         const payload_len = std.mem.readInt(u64, hdr[16..24], .little);
         if (payload_off == 0 or payload_len < SECTOR_SIZE) return;
 
+        const cap_aligned = payload_len & ~(SECTOR_SIZE - 1);
+        const end_off = std.math.add(
+            u64,
+            payload_off,
+            cap_aligned,
+        ) catch return;
+        if (ram_size > 0 and end_off > ram_size) return;
+
         const backing = std.math.add(
             u64,
             self.base_gpa,
             payload_off,
         ) catch return;
-        const cap_aligned = payload_len & ~(SECTOR_SIZE - 1);
         _ = std.math.add(u64, backing, cap_aligned) catch return;
         self.backing_gpa = backing;
         self.capacity_bytes = cap_aligned;
     }
 
     pub fn capacitySectors(self: *VirtioBlk) u64 {
-        self.ensureBackingStore();
+        while (self.req_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.req_lock.store(false, .release);
         return self.capacity_bytes >> SECTOR_SHIFT;
     }
 
     pub fn readReg(self: *VirtioBlk, offset: u32) u32 {
-        const sectors = self.capacitySectors();
+        while (self.req_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.req_lock.store(false, .release);
+
+        const sectors = self.capacity_bytes >> SECTOR_SHIFT;
         if (offset == bus.VIRTIO_MMIO_REG_DEVICE_ID) {
             return if (sectors > 0)
                 VIRTIO_ID_BLK
@@ -166,7 +196,27 @@ pub const VirtioBlk = struct {
     }
 
     pub fn writeReg(self: *VirtioBlk, offset: u32, val: u32) void {
-        if (bus.writeVirtioQueueAndFeatureReg(
+        if (offset == bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY) {
+            if (val == QUEUE_INDEX_REQ) self.processQueue();
+            return;
+        }
+        if (offset == bus.VIRTIO_MMIO_REG_INTERRUPT_ACK) {
+            _ = @atomicRmw(
+                u32,
+                &self.interrupt_status,
+                .And,
+                ~val,
+                .seq_cst,
+            );
+            return;
+        }
+
+        while (self.req_lock.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.req_lock.store(false, .release);
+
+        if (bus.writeVirtioQueueAndFeatureRegLocked(
             self,
             NUM_QUEUES,
             QUEUE_SIZE_MAX,
@@ -174,31 +224,12 @@ pub const VirtioBlk = struct {
             val,
         )) return;
 
-        switch (offset) {
-            bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY => {
-                if (val == QUEUE_INDEX_REQ) self.processQueue();
-            },
-            bus.VIRTIO_MMIO_REG_INTERRUPT_ACK => {
-                _ = @atomicRmw(
-                    u32,
-                    &self.interrupt_status,
-                    .And,
-                    ~val,
-                    .seq_cst,
-                );
-            },
-            bus.VIRTIO_MMIO_REG_STATUS => {
-                self.status = val;
-                if (val == 0) {
-                    while (self.req_lock.swap(true, .acquire)) {
-                        std.atomic.spinLoopHint();
-                    }
-                    defer self.req_lock.store(false, .release);
-                    for (&self.queues) |*q| q.* = .{};
-                    @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
-                }
-            },
-            else => {},
+        if (offset == bus.VIRTIO_MMIO_REG_STATUS) {
+            self.status = val;
+            if (val == 0) {
+                for (&self.queues) |*q| q.* = .{};
+                @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
+            }
         }
     }
 
@@ -208,7 +239,6 @@ pub const VirtioBlk = struct {
         }
         defer self.req_lock.store(false, .release);
 
-        self.ensureBackingStore();
         io.processQueueLocked(self);
     }
 };
@@ -303,5 +333,69 @@ test "VirtIO-blk sector read, write, read-only guard, and DOSXSHIM discovery" {
     try testing.expectEqualStrings(
         "DIOSIX-SECTOR-1",
         backing_buf[0x10200 .. 0x10200 + 15],
+    );
+
+    // DSX-083: runtime guest-written DOSXSHIM header is ignored by readReg and
+    // processQueue; only hypervisor-invoked probeBackingFromBootRam discovers
+    // valid in-bounds boot-staged headers once.
+    const shim_off: usize = @intCast(SHIM_HEADER_OFFSET);
+    std.mem.writeInt(
+        u64,
+        backing_buf[shim_off .. shim_off + 8],
+        SHIM_HEADER_MAGIC,
+        .little,
+    );
+    std.mem.writeInt(
+        u64,
+        backing_buf[shim_off + 8 .. shim_off + 16],
+        0x20000,
+        .little,
+    );
+    std.mem.writeInt(
+        u64,
+        backing_buf[shim_off + 16 .. shim_off + 24],
+        4096,
+        .little,
+    );
+    var unprobed = VirtioBlk.init(0x1000, mem);
+    // Write forged header at base 0x1000 + SHIM_HEADER_OFFSET:
+    const forged_off = 0x1000 + shim_off;
+    std.mem.writeInt(
+        u64,
+        backing_buf[forged_off .. forged_off + 8],
+        SHIM_HEADER_MAGIC,
+        .little,
+    );
+    std.mem.writeInt(
+        u64,
+        backing_buf[forged_off + 8 .. forged_off + 16],
+        0x20000,
+        .little,
+    );
+    std.mem.writeInt(
+        u64,
+        backing_buf[forged_off + 16 .. forged_off + 24],
+        4096,
+        .little,
+    );
+    // Runtime MMIO read MUST NOT discover forged DOSXSHIM:
+    try testing.expectEqual(
+        bus.VIRTIO_MMIO_DEVICE_NONE,
+        unprobed.readReg(bus.VIRTIO_MMIO_REG_DEVICE_ID),
+    );
+    try testing.expectEqual(@as(u64, 0), unprobed.capacitySectors());
+    // OOB ram_size rejects header and locks backing_locked = true:
+    unprobed.probeBackingFromBootRam(0x10000);
+    try testing.expectEqual(@as(u64, 0), unprobed.capacitySectors());
+    // Subsequent probe is refused once locked:
+    unprobed.probeBackingFromBootRam(MOCK_RAM_BYTES);
+    try testing.expectEqual(@as(u64, 0), unprobed.capacitySectors());
+    // Fresh device probed by hypervisor before boot discovers valid header:
+    var valid_blk = VirtioBlk.init(0x1000, mem);
+    valid_blk.probeBackingFromBootRam(MOCK_RAM_BYTES);
+    try testing.expectEqual(@as(u64, 8), valid_blk.capacitySectors());
+    try testing.expectEqual(
+        VIRTIO_ID_BLK,
+        valid_blk.readReg(bus.VIRTIO_MMIO_REG_DEVICE_ID),
     );
 }

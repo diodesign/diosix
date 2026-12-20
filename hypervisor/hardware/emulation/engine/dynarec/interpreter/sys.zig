@@ -9,6 +9,7 @@
 const std = @import("std");
 const decoder_rv32 = @import("../../decoders/rv32.zig");
 const vcpu_mod = @import("../../../vcpu.zig");
+const emit_alu = @import("../emit/alu.zig");
 const mem = @import("mem.zig");
 const riscv = @import("interface").riscv;
 
@@ -56,6 +57,9 @@ pub inline fn isCsrAccessPermitted(
     if (!checkCsrAccess(self.vcpu.privilege_mode, csr, will_write)) {
         return false;
     }
+    if (!emit_alu.isCounterCsrAllowed(self.vcpu, csr)) {
+        return false;
+    }
     // RISC-V Privileged Spec: S-mode access to SATP raises illegal
     // instruction when mstatus.TVM = 1.
     if (csr == riscv.CSR.SATP and
@@ -67,16 +71,28 @@ pub inline fn isCsrAccessPermitted(
     return true;
 }
 
-pub inline fn handleCsrPostWrite(self: anytype, csr: u12) void {
+pub inline fn handleCsrPostWrite(
+    self: anytype,
+    csr: u12,
+    prev_fcsr: u32,
+) void {
     if (csr == riscv.CSR.SATP or
         csr == riscv.CSR.SSTATUS or
-        csr == riscv.CSR.MSTATUS)
+        csr == riscv.CSR.MSTATUS or
+        csr == riscv.CSR.SCOUNTEREN or
+        csr == riscv.CSR.MCOUNTEREN)
     {
-        self.tlb.syncCpuState(
+        _ = self.tlb.syncCpuState(
             self.vcpu.satp,
             self.vcpu.privilege_mode,
             self.vcpu.mstatus,
         );
+        self.cache.flush();
+    } else if ((csr == riscv.CSR.FRM or csr == riscv.CSR.FCSR) and
+        vcpu_mod.isFcsrFrmValid(prev_fcsr) !=
+            vcpu_mod.isFcsrFrmValid(self.vcpu.fcsr))
+    {
+        self.cache.flush();
     }
 }
 
@@ -105,6 +121,7 @@ pub fn execCsr(
         self.trap(CAUSE_ILLEGAL_INSN, pc_before, 0);
         return false;
     }
+    const prev_fcsr = self.vcpu.fcsr;
     const old = self.vcpu.readCsr(csr);
     if (will_write) {
         const new_val: u32 = switch (op) {
@@ -113,7 +130,7 @@ pub fn execCsr(
             .clear => old & ~src_val,
         };
         self.vcpu.writeCsr(csr, new_val);
-        handleCsrPostWrite(self, csr);
+        handleCsrPostWrite(self, csr, prev_fcsr);
     }
     if (rd != 0) self.vcpu.setGpr(rd, old);
     return true;
@@ -123,7 +140,7 @@ fn syncPrivChange(self: anytype, new_priv: u2) void {
     if (self.vcpu.privilege_mode != new_priv) {
         self.tlb.privilege_mode = self.vcpu.privilege_mode;
     }
-    self.tlb.syncCpuState(self.vcpu.satp, new_priv, self.vcpu.mstatus);
+    _ = self.tlb.syncCpuState(self.vcpu.satp, new_priv, self.vcpu.mstatus);
     self.vcpu.privilege_mode = new_priv;
 }
 
@@ -145,7 +162,7 @@ pub fn execSret(self: anytype, pc_before: u32) void {
     self.vcpu.mstatus = mstatus;
 
     syncPrivChange(self, @truncate(spp));
-    self.vcpu.pc = self.vcpu.sepc;
+    self.vcpu.pc = self.vcpu.sepc & ~@as(u32, 1);
 }
 
 pub fn execMret(self: anytype, pc_before: u32) void {
@@ -164,7 +181,7 @@ pub fn execMret(self: anytype, pc_before: u32) void {
     self.vcpu.mstatus = mstatus;
 
     syncPrivChange(self, @truncate(mpp));
-    self.vcpu.pc = self.vcpu.mepc;
+    self.vcpu.pc = self.vcpu.mepc & ~@as(u32, 1);
 }
 
 pub fn execFpLoad(
@@ -173,7 +190,13 @@ pub fn execFpLoad(
     d: decoder_rv32.LoadType,
     is_double: bool,
 ) bool {
-    if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+    const req_ext: u32 = if (is_double)
+        @truncate(riscv.IsaExtension.d)
+    else
+        @truncate(riscv.IsaExtension.f);
+    if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+        (self.vcpu.misa & req_ext) == 0)
+    {
         self.trap(CAUSE_ILLEGAL_INSN, pc_before, 0);
         return false;
     }
@@ -204,7 +227,13 @@ pub fn execFpStore(
     d: decoder_rv32.StoreType,
     is_double: bool,
 ) bool {
-    if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0) {
+    const req_ext: u32 = if (is_double)
+        @truncate(riscv.IsaExtension.d)
+    else
+        @truncate(riscv.IsaExtension.f);
+    if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) == 0 or
+        (self.vcpu.misa & req_ext) == 0)
+    {
         self.trap(CAUSE_ILLEGAL_INSN, pc_before, 0);
         return false;
     }

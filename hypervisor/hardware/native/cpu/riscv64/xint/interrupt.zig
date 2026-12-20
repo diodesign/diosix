@@ -86,7 +86,7 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     if (pcpu.active_vcore) |opaque_vc| {
         const active_vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
         if (active_vc.exec_path == .emulated) {
-            active_vc.exec_path.emulated.preempt_pending = true;
+            active_vc.exec_path.emulated.preempt_pending.store(true, .release);
         }
         const elapsed = riscv.readTime() -% active_vc.last_dispatched_time;
         const rqc = @atomicLoad(usize, &pcpu.run_queue_count, .acquire);
@@ -102,11 +102,43 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     }
 }
 
+/// Evaluates an emulated vCore's scheduled guest-time timer against host `now`
+/// using `vcpu.time_offset` (or `guest.emu_time_offset`). Sets `STIP`
+/// atomically on expiration; otherwise updates `next_timer` with host ticks.
+pub fn checkEmulatedTimer(
+    vc: *vcore.VirtualCore,
+    now: u64,
+    next_timer: *u64,
+) bool {
+    if (!vc.timer_scheduled) return false;
+    const offset: u64 = if (vc.exec_path.emulated.vcpu) |v|
+        @atomicLoad(u64, &v.time_offset, .acquire)
+    else
+        vc.guest.emu_time_offset.load(.acquire);
+    const guest_now = now -| offset;
+    if (now >= offset and guest_now >= vc.timer_target) {
+        if (vc.exec_path.emulated.vcpu) |v| {
+            v.setMipBit(riscv.MIP.STIP_BIT);
+        }
+        vc.timer_scheduled = false;
+        return true;
+    }
+    const host_target = vc.timer_target +| offset;
+    if (host_target < next_timer.*) {
+        next_timer.* = host_target;
+    }
+    return false;
+}
+
 fn updateActiveVCoreTimer(vc: *vcore.VirtualCore, next_timer: *u64) void {
     const now = riscv.readTime();
+    if (vc.exec_path == .emulated) {
+        _ = checkEmulatedTimer(vc, now, next_timer);
+        return;
+    }
     if (vc.timer_scheduled) {
         if (now >= vc.timer_target) {
-            if (vc.exec_path == .native and !riscv.riscv_supports_sstc) {
+            if (!riscv.riscv_supports_sstc) {
                 vc.getNativeMachine().hvip |= riscv.HVIP.VSTIP;
             }
             vc.timer_scheduled = false;
@@ -115,14 +147,12 @@ fn updateActiveVCoreTimer(vc: *vcore.VirtualCore, next_timer: *u64) void {
         }
     }
 
-    if (vc.exec_path == .native) {
-        const gs = vc.getNativeGuestState();
-        if (!riscv.riscv_supports_sstc and isGuestTimerArmed(gs)) {
-            if (now >= gs.vstimecmp) {
-                vc.getNativeMachine().hvip |= riscv.HVIP.VSTIP;
-            } else if (gs.vstimecmp < next_timer.*) {
-                next_timer.* = gs.vstimecmp;
-            }
+    const gs = vc.getNativeGuestState();
+    if (!riscv.riscv_supports_sstc and isGuestTimerArmed(gs)) {
+        if (now >= gs.vstimecmp) {
+            vc.getNativeMachine().hvip |= riscv.HVIP.VSTIP;
+        } else if (gs.vstimecmp < next_timer.*) {
+            next_timer.* = gs.vstimecmp;
         }
     }
 }
@@ -161,16 +191,12 @@ pub fn wakeExpiredBlockedVCores(
 
         const now = riscv.readTime();
         var wake = false;
-        if (vc.timer_scheduled) {
+        if (vc.exec_path == .emulated) {
+            if (checkEmulatedTimer(vc, now, next_timer)) wake = true;
+        } else if (vc.timer_scheduled) {
             if (now >= vc.timer_target) {
-                if (vc.exec_path == .native and
-                    (config.legacy_cpu or !riscv.riscv_supports_sstc))
-                {
+                if (config.legacy_cpu or !riscv.riscv_supports_sstc) {
                     vc.getNativeMachine().hvip |= riscv.HVIP.VSTIP;
-                } else if (vc.exec_path == .emulated) {
-                    if (vc.exec_path.emulated.vcpu) |v| {
-                        v.mip |= riscv.MIP.STIP;
-                    }
                 }
                 vc.timer_scheduled = false;
                 wake = true;
@@ -261,7 +287,7 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
         }
         var got_guest_ipi = false;
         if (active_vc.exec_path == .emulated) {
-            active_vc.exec_path.emulated.preempt_pending = true;
+            active_vc.exec_path.emulated.preempt_pending.store(true, .release);
         } else {
             if (@atomicRmw(
                 bool,
@@ -378,5 +404,86 @@ test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     try testing.expectEqual(non_h_gen, pcore.getTlbAckGen(pcpu).load(.acquire));
     try testing.expect(
         riscv.guest_csr.test_sfence_vma_count.load(.acquire) > sf_before,
+    );
+}
+
+test "DSX-026: wakeExpiredBlockedVCores uses guest time & atomic STIP" {
+    const testing = std.testing;
+    const physmem = @import("../../../../../core/physmem.zig");
+    const guest_mod = @import("../../../../../core/guest.zig");
+    const emu_core = @import("../../../../../core/emulation.zig");
+    const state_mod = @import("state.zig");
+
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    scheduler.init();
+    scheduler.initCpu();
+    const saved_emu_t = @import("emulation").vcpu.test_host_time;
+    defer {
+        @import("emulation").vcpu.test_host_time = saved_emu_t;
+        pcore.this().active_vcore = null;
+        riscv.initMockHardware();
+        pcore.resetForTest();
+    }
+
+    var phys_test = try physmem.initForTest(testing.allocator, 256);
+    defer phys_test.deinit();
+
+    const g = try guest_mod.createGuest(
+        testing.allocator,
+        false,
+        false,
+        null,
+        0x8000_0000,
+        0x8000_0000,
+        0x10_000,
+        .riscv32,
+    );
+    defer g.deinit();
+
+    @import("emulation").vcpu.test_host_time = 10_000;
+    const vc = try g.addVcore(0, 0x8000_0000, 0x8000_1000, .normal, null);
+    try emu_core.init(vc);
+    defer emu_core.deinit(vc);
+
+    const v = vc.exec_path.emulated.vcpu.?;
+    try testing.expectEqual(@as(u64, 10_000), v.time_offset);
+
+    // Guest arms timer at guest tick 500 (= host tick 10_500).
+    vc.timer_target = 500;
+    vc.timer_scheduled = true;
+    const pcpu = pcore.this();
+    pcore.registerStaticCore(0, 0, pcpu);
+    vc.setState(.blocked);
+    vc.blocked_node.contents = vc;
+    pcpu.blocked_queue.pushStart(&vc.blocked_node);
+    vc.setBlockedCpu(pcpu.cpu_core_id);
+    @atomicStore(bool, &vc.wfi_blocked, true, .seq_cst);
+
+    // Host tick 10_200 > 500 (raw), but guest tick is 200 < 500: must NOT wake.
+    riscv.test_time = 10_200;
+    var next_t: u64 = riscv.TIMER_INFINITY;
+    try testing.expect(!wakeExpiredBlockedVCores(pcpu, &next_t));
+    try testing.expectEqual(@as(u64, 10_500), next_t);
+    try testing.expect(vc.timer_scheduled);
+    try testing.expectEqual(
+        @as(u32, 0),
+        @atomicLoad(u32, &v.mip, .seq_cst) &
+            @as(u32, @truncate(riscv.MIP.STIP)),
+    );
+
+    var idle_next: u64 = riscv.TIMER_INFINITY;
+    try testing.expect(!state_mod.checkIdleVCoreWake(vc, 10_200, &idle_next));
+    try testing.expectEqual(@as(u64, 10_500), idle_next);
+
+    // At host tick 10_500 (guest tick 500): expires, wakes, sets STIP.
+    riscv.test_time = 10_500;
+    next_t = riscv.TIMER_INFINITY;
+    try testing.expect(wakeExpiredBlockedVCores(pcpu, &next_t));
+    try testing.expect(!vc.timer_scheduled);
+    try testing.expectEqual(vcore.VirtualCoreState.ready, vc.getState());
+    try testing.expect(
+        (@atomicLoad(u32, &v.mip, .seq_cst) &
+            @as(u32, @truncate(riscv.MIP.STIP))) != 0,
     );
 }

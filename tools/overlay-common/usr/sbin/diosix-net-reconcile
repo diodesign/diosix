@@ -11,6 +11,63 @@ RUN_DIR="/run/diosix"
 KEY_DIR="${STATE_DIR}/keys"
 MGT_KEY="${KEY_DIR}/id_management"
 DSX_BIN="/usr/sbin/dsx"
+IPTABLES_CONF="/etc/iptables.conf"
+DROPBEAR_DIR="/etc/dropbear"
+ROOT_SSH_DIR="/root/.ssh"
+MACHINE_ID_FILE="/etc/machine-id"
+DBUS_MACHINE_ID_FILE="/var/lib/dbus/machine-id"
+SSL_PRIVATE_DIR="/etc/ssl/private"
+CACHE_DIR="/var/cache/diosix"
+
+diosix_validate_hostname() {
+    h="$1"
+    [ -n "$h" ] || return 1
+    [ "${#h}" -le 63 ] || return 1
+    case "$h" in
+        -*|*-|*[!A-Za-z0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+
+diosix_validate_ipv4() {
+    ip="$1"
+    case "$ip" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    old_ifs="$IFS"
+    IFS=.
+    set -f
+    set -- $ip
+    set +f
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$@"; do
+        case "$oct" in
+            ''|*[!0-9]*|0[0-9]*) return 1 ;;
+        esac
+        [ "${#oct}" -le 3 ] || return 1
+        [ "$oct" -le 255 ] || return 1
+    done
+    return 0
+}
+
+diosix_validate_net_mode() {
+    case "$1" in
+        none|local|wan|router) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+diosix_quarantine_nics() {
+    for nif in /sys/class/net/*; do
+        [ -d "$nif" ] || continue
+        nname=$(basename "$nif")
+        [ "$nname" = "lo" ] && continue
+        ip addr flush dev "$nname" 2>/dev/null || true
+        ip route flush dev "$nname" 2>/dev/null || true
+        ip link set dev "$nname" down 2>/dev/null || true
+    done
+}
 
 diosix_cmdline_has() {
     want="$1"
@@ -60,41 +117,95 @@ diosix_is_swarm_mode() {
 }
 
 diosix_reseed_entropy() {
-    tag="${1:-rekey}"
-    {
-        cat /proc/sys/kernel/random/uuid /proc/uptime /proc/interrupts \
-            2>/dev/null
-        printf '%s\n' "$tag"
-    } > /dev/urandom 2>/dev/null || true
+    if [ -x "$DSX_BIN" ]; then
+        "$DSX_BIN" reseed-entropy
+        return $?
+    fi
+    echo "Error: ${DSX_BIN} unavailable for kernel CSPRNG reseed." >&2
+    return 1
 }
 
 diosix_purge_clone_state() {
-    rm -f /etc/dropbear/dropbear_ecdsa_host_key \
-        /etc/dropbear/dropbear_ecdsa_host_key.pub \
-        /etc/dropbear/dropbear_ed25519_host_key \
-        /etc/dropbear/dropbear_ed25519_host_key.pub \
-        "${KEY_DIR}/dropbear_ecdsa_host_key" \
-        "${KEY_DIR}/dropbear_ecdsa_host_key.pub" \
-        "${KEY_DIR}/dropbear_ed25519_host_key" \
-        "${KEY_DIR}/dropbear_ed25519_host_key.pub" \
-        "$MGT_KEY" "${MGT_KEY}.pub" \
-        "${ETC_DIR}/keys/id_management" "${ETC_DIR}/keys/id_management.pub" \
-        "${KEY_DIR}/swarm_mldsa87" "${KEY_DIR}/swarm_mldsa87.pub" \
-        "${KEY_DIR}/swarm_mlkem1024" "${KEY_DIR}/swarm_mlkem1024.pub" \
-        "${KEY_DIR}/tripwire.secret" "${KEY_DIR}/tripwire-webhook.secret" \
-        "${KEY_DIR}/llm.secret" \
-        "${ETC_DIR}/keys/principal_mldsa87" \
-        "${ETC_DIR}/keys/principal_mldsa87.pub" \
+    # Passkeys, hardware token handles, and auth challenge state.
+    rm -f "${KEY_DIR}/passkey_mldsa87" "${KEY_DIR}/passkey_mldsa87.pub" \
+        "${KEY_DIR}/authorized_passkeys" "${KEY_DIR}/dev_authorized_keys" \
+        "${KEY_DIR}"/fido2_ed25519_sk* \
         "${ETC_DIR}/keys/passkey_mldsa87" \
         "${ETC_DIR}/keys/passkey_mldsa87.pub" \
-        "${ETC_DIR}/keys/llm.secret" \
+        "${RUN_DIR}/auth_challenge.state" \
+        2>/dev/null || true
+
+    # Dropbear, management, Principal, and SSH host/client keys.
+    rm -f "${DROPBEAR_DIR}"/dropbear_*_host_key* \
+        "${KEY_DIR}"/dropbear_*_host_key* \
+        "$MGT_KEY" "${MGT_KEY}.pub" \
+        "${ETC_DIR}/keys/id_management" "${ETC_DIR}/keys/id_management.pub" \
+        "${ETC_DIR}/management_ed25519.pub" \
+        "${ETC_DIR}/keys/principal_mldsa87" \
+        "${ETC_DIR}/keys/principal_mldsa87.pub" \
+        "${KEY_DIR}/principal_mldsa87" "${KEY_DIR}/principal_mldsa87.pub" \
         "${ETC_DIR}/.parent_recovery.env" \
-        /root/.ssh/id_ecdsa_parent_maint /root/.ssh/id_ecdsa_parent_maint.pub \
+        "${ROOT_SSH_DIR}/id_ecdsa_parent_maint" \
+        "${ROOT_SSH_DIR}/id_ecdsa_parent_maint.pub" \
+        "${ROOT_SSH_DIR}"/id_* \
+        "${ROOT_SSH_DIR}/authorized_keys" \
+        "${ROOT_SSH_DIR}/known_hosts" "${ROOT_SSH_DIR}/known_hosts.lock" \
+        2>/dev/null || true
+
+    # Agent, CRSI, board, and startup state.
+    rm -rf "${STATE_DIR}/agent" "${RUN_DIR}/agent/state" 2>/dev/null || true
+    rm -f "${RUN_DIR}/agent/containment-holds.txt" \
+        "${RUN_DIR}/agent/containment-holds.lock" \
+        "${RUN_DIR}/agent/mode" \
+        "${STATE_DIR}/agent-voted.txt" \
+        "${RUN_DIR}/startup-ran" "${RUN_DIR}/verified-startup.sh" \
+        "${RUN_DIR}/host.diosixrc" \
+        "${RUN_DIR}/board.jsonl" "${RUN_DIR}/board.lock" \
+        2>/dev/null || true
+
+    # LLM secrets, gateway ledgers, and caches.
+    rm -f "${KEY_DIR}/llm.secret" "${ETC_DIR}/keys/llm.secret" \
+        "${STATE_DIR}/gateway-ledger.json" \
+        "${RUN_DIR}/gateway-ledger.json" "${RUN_DIR}/gateway-ledger.lock" \
+        2>/dev/null || true
+    rm -rf "${CACHE_DIR}/llm" 2>/dev/null || true
+
+    # Swarm node identity, enrollment signatures, peers, epochs & replay state.
+    rm -f "${KEY_DIR}/swarm_mldsa87" "${KEY_DIR}/swarm_mldsa87.pub" \
+        "${KEY_DIR}/swarm_mlkem1024" "${KEY_DIR}/swarm_mlkem1024.pub" \
+        "${ETC_DIR}/keys/swarm_mldsa87" "${ETC_DIR}/keys/swarm_mldsa87.pub" \
+        "${ETC_DIR}/keys/swarm_mlkem1024" \
+        "${ETC_DIR}/keys/swarm_mlkem1024.pub" \
+        "${ETC_DIR}/swarm-enroll.sig" "${STATE_DIR}/swarm-enroll.sig" \
+        "${RUN_DIR}/swarm-peers.json" "${RUN_DIR}/swarm-epochs.txt" \
+        "${RUN_DIR}/swarm-replay.cache" "${RUN_DIR}/swarm-bootstrapped" \
+        "${RUN_DIR}/swarm.lock" \
+        2>/dev/null || true
+
+    # Tripwire keys, FIM baselines, canaries, SIEM cursors, and telemetry.
+    rm -f "${KEY_DIR}/tripwire.secret" "${KEY_DIR}/tripwire-webhook.secret" \
+        "${ETC_DIR}/keys/tripwire.secret" \
+        "${ETC_DIR}/keys/tripwire-webhook.secret" \
         "${STATE_DIR}/tripwire/guest-canaries.meta" \
         "${STATE_DIR}/tripwire/fim.sha384" \
+        "${STATE_DIR}/tripwire/siem.cursor" \
+        "${STATE_DIR}/tripwire/events.jsonl" \
         "${RUN_DIR}/tripwire/fim-alerted.flag" \
         "${RUN_DIR}/fim-self-alert.flag" \
-        "${STATE_DIR}/agent-voted.txt" \
+        "${RUN_DIR}/tripwire-heartbeats.tab" \
+        "${RUN_DIR}/tripwire-flow.tab" \
+        "${RUN_DIR}/tripwire-decoys.tab" \
+        "${RUN_DIR}/dns-stats.tab" \
+        2>/dev/null || true
+    rm -rf "${RUN_DIR}/tripwire/canaries" 2>/dev/null || true
+
+    # Machine ID and TLS private keys / certificates.
+    rm -f "$MACHINE_ID_FILE" "$DBUS_MACHINE_ID_FILE" \
+        "${KEY_DIR}"/*.key "${KEY_DIR}"/*.pem "${KEY_DIR}"/tls* \
+        "${ETC_DIR}/keys"/*.key "${ETC_DIR}/keys"/*.pem \
+        "${ETC_DIR}/keys"/tls* \
+        2>/dev/null || true
+    rm -rf "${ETC_DIR}/tls" "${STATE_DIR}/tls" "${SSL_PRIVATE_DIR}"/* \
         2>/dev/null || true
 }
 
@@ -126,12 +237,20 @@ diosix_apply_guest_firewall() {
     up_if="$5"
 
     diosix_apply_sysctls
-    if [ -f /etc/iptables.conf ] && \
+    if [ "$mode" != "none" ]; then
+        if [ ! -r "$IPTABLES_CONF" ] || \
+           ! command -v iptables-restore >/dev/null 2>&1 || \
+           ! command -v iptables >/dev/null 2>&1; then
+            echo "Error: missing firewall config or iptables tools." >&2
+            return 1
+        fi
+    fi
+    if [ -r "$IPTABLES_CONF" ] && \
        command -v iptables-restore >/dev/null 2>&1; then
-        iptables-restore < /etc/iptables.conf || return 1
+        iptables-restore < "$IPTABLES_CONF" || return 1
     fi
     command -v iptables >/dev/null 2>&1 || return 0
-    [ -f /etc/iptables.conf ] || return 0
+    [ -r "$IPTABLES_CONF" ] || return 0
 
     if [ "$hp" -eq 1 ] && [ "$up_if" = "diosix0" ] && \
        [ "$mode" != "none" ] && [ -n "$net_gw" ]; then

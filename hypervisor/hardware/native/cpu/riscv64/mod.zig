@@ -193,6 +193,9 @@ pub var test_time: u64 = 0;
 pub export var riscv_supports_sstc: bool = false;
 pub export var riscv_supports_smstateen: bool = false;
 pub export var riscv_supports_senvcfg: bool = false;
+pub export var riscv_host_vlenb: usize = 0;
+pub export var riscv_guest_vs_supported: bool = false;
+pub export var riscv_guest_fs_supported: bool = false;
 
 pub const VSENVCFG_GUEST_SAFE_MASK: u64 = ENVCFG.FIOM | ENVCFG.CACHE_OPS_ALL;
 const ENVCFG_CBIE_RESERVED: u64 = @as(u64, 0b10) << ENVCFG.CBIE_SHIFT;
@@ -382,6 +385,8 @@ pub fn auditCpuFeatures() !void {
         }
         pcpu.probing_active = false;
     }
+
+    @import("xint/fp.zig").probeHostFpAndVector();
 
     const has_h = hasHExtension();
 

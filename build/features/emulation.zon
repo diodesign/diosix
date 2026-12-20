@@ -30,6 +30,7 @@
         .status = .active,
         .files = .{
             "hypervisor/core/emulation.zig",
+            "hypervisor/core/emulation/tests.zig",
             "hypervisor/hardware/emulation/mod.zig",
             "hypervisor/hardware/emulation/vcpu.zig",
             "hypervisor/hardware/emulation/vcpu/csr.zig",
@@ -68,11 +69,14 @@
             "hypervisor/hardware/emulation/engine/dynarec/translator.zig",
             "hypervisor/hardware/emulation/engine/dynarec/emit/alu.zig",
             "hypervisor/hardware/emulation/engine/dynarec/emit/branch.zig",
+            "hypervisor/hardware/emulation/engine/dynarec/emit/fp.zig",
             "hypervisor/hardware/emulation/engine/dynarec/emit/mem.zig",
             "hypervisor/hardware/emulation/engine/dynarec/emit/tlb.zig",
             "hypervisor/hardware/emulation/engine/dynarec/interpreter.zig",
+            "hypervisor/hardware/emulation/engine/dynarec/interpreter/fp.zig",
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/mem.zig",
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/sys.zig",
+            "hypervisor/hardware/emulation/engine/dynarec/tests/security.zig",
         },
         .summary =
         \\32-bit to 64-bit RISC-V basic-block JIT translator, Sv32 software
@@ -96,6 +100,7 @@
             "hypervisor/hardware/emulation/devices/vblk.zig",
             "hypervisor/hardware/emulation/devices/vblk/io.zig",
             "hypervisor/hardware/emulation/devices/vnet.zig",
+            "hypervisor/hardware/emulation/devices/vnet/tests.zig",
             "hypervisor/hardware/emulation/devices/vsock.zig",
             "hypervisor/hardware/emulation/devices/vsock/queues.zig",
             "hypervisor/hardware/emulation/devices/vsock/router.zig",

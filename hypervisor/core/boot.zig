@@ -17,6 +17,7 @@ const loader = @import("loader.zig");
 const pcore = @import("pcore.zig");
 const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
 const sbi = @import("sbi.zig");
+const entropy = @import("sbi/entropy.zig");
 const sbi_iface = @import("interface").sbi;
 const elf_spec = @import("interface").elf;
 const emulation = @import("emulation.zig");
@@ -139,6 +140,7 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     }
 
     try riscv.auditCpuFeatures();
+    entropy.initFromHostBoot(device_tree);
     drivers.init();
 
     if (!builtin.is_test) {

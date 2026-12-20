@@ -18,6 +18,7 @@ pub fn processTx(self: *VirtioVsock) void {
     }
     defer if (tx_locked) self.tx_lock.store(false, .release);
 
+    const gen_start = self.reset_gen.load(.acquire);
     const mem = self.mem orelse return;
     const tx_q = &self.queues[vsock_mod.QUEUE_INDEX_TX];
     if (!tx_q.ready or tx_q.num == 0 or
@@ -36,8 +37,9 @@ pub fn processTx(self: *VirtioVsock) void {
 
     var processed_count: u16 = 0;
     while (tx_q.last_avail_idx != avail_idx and
-        processed_count < tx_q.num) : (processed_count += 1)
+        processed_count < tx_q.num)
     {
+        bus.memoryBarrier();
         const ring_slot = tx_q.last_avail_idx % tx_q.num;
         var desc_head_idx: u16 = 0;
         const ring_entry_offset = bus.VIRTQ_RING_ELEMS_OFFSET +%
@@ -103,6 +105,7 @@ pub fn processTx(self: *VirtioVsock) void {
         }
 
         bus.pushVirtqUsed(mem, tx_q, desc_head_idx, 0);
+        processed_count += 1;
         if (have_pkt) {
             const payload_slice = payload_buf[0..payload_len_out];
             if (self.route_fn != null or self.router != null) {
@@ -117,16 +120,23 @@ pub fn processTx(self: *VirtioVsock) void {
                     std.atomic.spinLoopHint();
                 }
                 tx_locked = true;
-                if (!tx_q.ready or tx_q.num == 0 or
+                if (self.reset_gen.load(.acquire) != gen_start or
+                    !tx_q.ready or tx_q.num == 0 or
                     tx_q.driver_gpa == 0 or tx_q.device_gpa == 0)
                 {
                     break;
                 }
+                if (!mem.read(
+                    tx_q.driver_gpa +% bus.VIRTQ_RING_IDX_OFFSET,
+                    std.mem.asBytes(&avail_idx),
+                )) break;
             }
         }
     }
 
-    _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+    if (self.reset_gen.load(.acquire) == gen_start and processed_count > 0) {
+        _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+    }
 }
 
 pub fn deliverRxPacket(
@@ -350,4 +360,124 @@ test "VirtIO-vsock inter-VM packet routing and queue bounds" {
         @as(u16, 0),
         vsock.queues[vsock_mod.QUEUE_INDEX_TX].last_used_idx,
     );
+}
+
+test "DSX-083: VirtIO-vsock aborts TX loop cleanly on concurrent reset" {
+    const testing = std.testing;
+    const MockCtx = struct {
+        buf: [65536]u8 = @splat(0),
+        tx_calls: usize = 0,
+        reenable_after_reset: bool = false,
+
+        fn read(ctx: *anyopaque, gpa: u64, dst: []u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const end = std.math.add(u64, gpa, dst.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(dst, s.buf[@intCast(gpa)..@intCast(end)]);
+            return true;
+        }
+
+        fn write(ctx: *anyopaque, gpa: u64, src: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const end = std.math.add(u64, gpa, src.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(s.buf[@intCast(gpa)..@intCast(end)], src);
+            return true;
+        }
+
+        fn routeAndReset(
+            dev: *VirtioVsock,
+            _: *const VirtioVsockHdr,
+            _: []const u8,
+        ) bool {
+            const s: *@This() = @ptrCast(@alignCast(dev.mem.?.ctx));
+            s.tx_calls += 1;
+            dev.writeReg(bus.VIRTIO_MMIO_REG_STATUS, 0);
+            if (s.reenable_after_reset) {
+                // Re-enable TX ring at fresh empty GPA 0x9000..0xb000.
+                dev.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_SEL, 1);
+                dev.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DESC_LOW, 0x9000);
+                dev.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW, 0xa000);
+                dev.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW, 0xb000);
+                dev.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_READY, 1);
+            }
+            return true;
+        }
+    };
+
+    var ctx = MockCtx{};
+    const mem = MemoryAccessor{
+        .ctx = &ctx,
+        .readFn = MockCtx.read,
+        .writeFn = MockCtx.write,
+    };
+    var vsock = VirtioVsock{
+        .guest_cid = 4,
+        .mem = mem,
+        .router = null,
+        .route_fn = MockCtx.routeAndReset,
+    };
+
+    // Configure TX queue with 2 pending packets.
+    const setupTx = struct {
+        fn run(v: *VirtioVsock, m: MemoryAccessor) void {
+            v.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_SEL, 1);
+            v.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DESC_LOW, 0x1000);
+            v.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW, 0x2000);
+            v.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW, 0x3000);
+            v.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_READY, 1);
+            const pkt_hdr = VirtioVsockHdr{
+                .src_cid = 4,
+                .dst_cid = 1,
+                .src_port = 1000,
+                .dst_port = 2000,
+                .len = 0,
+                .type = vsock_mod.VIRTIO_VSOCK_TYPE_STREAM,
+                .op = vsock_mod.VIRTIO_VSOCK_OP_RW,
+                .flags = 0,
+                .buf_alloc = 65536,
+                .fwd_cnt = 0,
+            };
+            _ = m.write(0x4000, std.mem.asBytes(&pkt_hdr));
+            const tx_d = VirtqDesc{
+                .addr = 0x4000,
+                .len = @sizeOf(VirtioVsockHdr),
+                .flags = 0,
+                .next = 0,
+            };
+            _ = m.write(0x1000, std.mem.asBytes(&tx_d));
+            const h0: u16 = 0;
+            const avail_two: u16 = 2;
+            _ = m.write(0x2004, std.mem.asBytes(&h0));
+            _ = m.write(0x2006, std.mem.asBytes(&h0));
+            _ = m.write(0x2002, std.mem.asBytes(&avail_two));
+        }
+    }.run;
+
+    // 1. Plain STATUS=0 reset mid-TX stops packet 2 & keeps IRQ clear.
+    setupTx(&vsock, mem);
+    const gen0 = vsock.reset_gen.load(.acquire);
+    vsock.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY, 1);
+    try testing.expectEqual(@as(usize, 1), ctx.tx_calls);
+    try testing.expect(vsock.reset_gen.load(.acquire) != gen0);
+    try testing.expectEqual(@as(u16, 0), vsock.queues[1].last_avail_idx);
+    try testing.expectEqual(@as(u32, 0), vsock.interrupt_status);
+
+    // 2. STATUS=0 + immediate queue re-enable mid-TX must still abort via
+    // reset_gen and never consume stale avail_idx=2 on the fresh empty ring.
+    ctx.tx_calls = 0;
+    ctx.reenable_after_reset = true;
+    setupTx(&vsock, mem);
+    const gen1 = vsock.reset_gen.load(.acquire);
+    vsock.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY, 1);
+    try testing.expectEqual(@as(usize, 1), ctx.tx_calls);
+    try testing.expect(vsock.reset_gen.load(.acquire) != gen1);
+    try testing.expect(vsock.queues[1].ready);
+    try testing.expectEqual(@as(u16, 0), vsock.queues[1].last_avail_idx);
+    try testing.expectEqual(@as(u16, 0), vsock.queues[1].last_used_idx);
+    try testing.expectEqual(@as(u32, 0), vsock.interrupt_status);
+
+    // 3. Empty ring notify must not assert spurious interrupt_status.
+    vsock.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY, 1);
+    try testing.expectEqual(@as(u32, 0), vsock.interrupt_status);
 }

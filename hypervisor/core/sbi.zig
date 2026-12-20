@@ -219,6 +219,8 @@ fn handleTimer(
     context: *riscv.ThreadContext,
     stime: u64,
 ) void {
+    const now = riscv.readTime();
+    const max_deadline = now +| riscv.TIMESLICE_TICKS;
     if (vc.exec_path == .emulated) {
         vc.timer_target = stime;
         vc.timer_scheduled = (stime != 0 and stime != riscv.TIMER_INFINITY);
@@ -226,7 +228,11 @@ fn handleTimer(
             v.vstimecmp = stime;
             v.clearMipBit(MIP_STIP_BIT);
         }
-        if (vc.timer_scheduled) riscv.setTimer(stime +% vcore.time_offset);
+        if (vc.timer_scheduled) {
+            const offset = vc.guest.emu_time_offset.load(.acquire);
+            const host_target = stime +| offset;
+            riscv.setTimer(@min(host_target, max_deadline));
+        }
     } else {
         vc.getNativeGuestState().vstimecmp = stime;
         vc.timer_target = stime;
@@ -238,7 +244,9 @@ fn handleTimer(
         } else if (riscv.hasHExtension()) {
             riscv.writeHvip(vc.getNativeMachine().hvip);
         }
-        if (stime != 0 and stime != riscv.TIMER_INFINITY) riscv.setTimer(stime);
+        if (stime != 0 and stime != riscv.TIMER_INFINITY) {
+            riscv.setTimer(@min(stime, max_deadline));
+        }
     }
     setResult(vc, context, SBI_SUCCESS, 0);
 }

@@ -11,6 +11,7 @@ const passthrough = @import("../../../../../core/passthrough.zig");
 const pcore = @import("../../../../../core/pcore.zig");
 const vcore = @import("../../../../../core/vcore.zig");
 const scheduler = @import("../../../../../core/scheduler.zig");
+const entropy = @import("../../../../../core/sbi/entropy.zig");
 
 /// Outcome of attempting to emulate a trapped instruction from a guest.
 pub const EmulationOutcome = enum {
@@ -92,16 +93,27 @@ pub fn isEmulatedCsr(csr: usize) bool {
     };
 }
 
-const SEED_OPST_ES16: usize = 0x80000000;
-const SEED_ENTROPY_MASK: usize = 0xffff;
+pub const SEED_OPST_ES16: usize = entropy.SEED_CSR_ES16;
+pub const SEED_OPST_DEAD: usize = entropy.SEED_CSR_DEAD;
+pub const SEED_ENTROPY_MASK: usize = entropy.SEED_ENTROPY_MASK;
+
+/// Zkr specification requires a write side-effect on CSR.SEED (0x015):
+/// CSRRW/CSRRWI always write; CSRRS/CSRRC/CSRRSI/CSRRCI require rs1/uimm != 0.
+pub fn isValidZkrSeedAccess(funct3: usize, rs1: usize) bool {
+    return switch (funct3) {
+        riscv.Instr.FUNCT3_CSRRW, riscv.Instr.FUNCT3_CSRRWI => true,
+        riscv.Instr.FUNCT3_CSRRS,
+        riscv.Instr.FUNCT3_CSRRC,
+        riscv.Instr.FUNCT3_CSRRSI,
+        riscv.Instr.FUNCT3_CSRRCI,
+        => rs1 != 0,
+        else => false,
+    };
+}
 
 fn readEmulatedCsr(vc: *vcore.VirtualCore, csr: usize) usize {
     if (csr == riscv.CSR.SEED) {
-        // RISC-V Entropy Source Extension (Zkr): return ES16 status
-        // (0x80000000) combined with 16 bits of hardware timer entropy.
-        const time_now = riscv.readTime();
-        const entropy = (time_now ^ (time_now >> 16)) & SEED_ENTROPY_MASK;
-        return SEED_OPST_ES16 | entropy;
+        return entropy.readSeedCsrForGuest(vc.guest);
     }
     if (isSiselectCsr(csr)) return vc.getNativeSiselect().*;
     if (isEnvcfgCsr(csr)) return vc.getNativeGuestState().vsenvcfg;
@@ -209,6 +221,7 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     const ext_pending = raw_ext and vc.guest.has_host_passthrough;
     if (raw_ext) {
         if (vc.guest.has_host_passthrough) {
+            vc.pending_vseip.store(true, .release);
             vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
             const mask = ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
             riscv.writeMie(riscv.MIE.ALL_PHYSICAL & mask);
@@ -218,6 +231,7 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
             riscv.writeMie(interrupt.basePhysicalMie(false));
         }
     } else if (vc.guest.has_host_passthrough) {
+        vc.pending_vseip.store(false, .release);
         vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
         riscv.writeMie(riscv.MIE.ALL_PHYSICAL);
     }
@@ -229,10 +243,12 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     const virt_mask: usize = riscv.HVIP.VSSIP | riscv.HVIP.VSEIP |
         (if (timer_armed) riscv.HVIP.VSTIP else 0);
     const has_ipi = @atomicLoad(bool, &vc.pending_ipi, .acquire);
+    const has_vseip = vc.pending_vseip.load(.acquire);
     const ipi_bit: usize = if (has_ipi) riscv.HVIP.VSSIP else 0;
+    const vseip_bit: usize = if (has_vseip) riscv.HVIP.VSEIP else 0;
     const pending_virt =
-        (((vc.getNativeMachine().hvip | ipi_bit) & virt_mask) != 0) or
-        ext_pending;
+        (((vc.getNativeMachine().hvip | ipi_bit | vseip_bit) & virt_mask) !=
+            0) or ext_pending;
 
     if (pending_virt or timer_expired) {
         if (timer_expired and !riscv.riscv_supports_sstc) {
@@ -306,6 +322,10 @@ pub fn emulateInstruction(
         isEmulatedCsr(csr))
     {
         if (privilege_mode == .user) return .not_handled;
+        if (csr == riscv.CSR.SEED) {
+            const rs1 = (instr >> riscv.Instr.RS1_SHIFT) & riscv.Instr.RS1_MASK;
+            if (!isValidZkrSeedAccess(funct3, rs1)) return .not_handled;
+        }
         emulateCsrAccess(vc, instr, context);
         return .handled;
     }
@@ -396,103 +416,7 @@ pub fn emulateInstruction(
     return .not_handled;
 }
 
-test "csr_emu: isEmulatedCsr and emulateInstruction" {
+test "csr_emu: declarations and submodule tests" {
     std.testing.refAllDecls(@This());
-    try std.testing.expect(isEmulatedCsr(riscv.CSR.SEED));
-    try std.testing.expect(isEmulatedCsr(riscv.CSR.SISELECT));
-    try std.testing.expect(isEmulatedCsr(riscv.CSR.VSISELECT));
-    try std.testing.expect(isEmulatedCsr(riscv.CSR.SENVCFG));
-    try std.testing.expect(isEmulatedCsr(riscv.CSR.STIMECMP));
-    try std.testing.expect(!isEmulatedCsr(riscv.CSR.MSTATUS));
-
-    riscv.initMockHardware();
-    const physmem = @import("../../../../../core/physmem.zig");
-    var phys_test = try physmem.initForTest(std.testing.allocator, 2048);
-    defer phys_test.deinit();
-    const guest_mod = @import("../../../../../core/guest.zig");
-    const g = try guest_mod.createGuest(
-        std.testing.allocator,
-        false,
-        false,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer g.deinit();
-    var vc = vcore.VirtualCore.init(0, g, 0x80000000, 0x80001000, .normal);
-    var ctx = std.mem.zeroes(riscv.ThreadContext);
-    ctx[11] = 0x70; // a1 = 0x70
-
-    // CSRRW a0 (x10), vsiselect (0x250), a1 (x11)
-    const csrrw_vsiselect: usize =
-        (riscv.CSR.VSISELECT << riscv.Instr.CSR_SHIFT) |
-        (11 << riscv.Instr.RS1_SHIFT) |
-        (riscv.Instr.FUNCT3_CSRRW << riscv.Instr.FUNCT3_SHIFT) |
-        (10 << riscv.Instr.RD_SHIFT) |
-        riscv.Instr.OPCODE_SYSTEM;
-
-    // Guest U-mode must not be allowed to access privileged CSRs or WFI.
-    try std.testing.expectEqual(
-        EmulationOutcome.not_handled,
-        emulateInstruction(&vc, csrrw_vsiselect, &ctx, .user),
-    );
-    try std.testing.expectEqual(
-        EmulationOutcome.not_handled,
-        emulateInstruction(&vc, riscv.Instr.WFI, &ctx, .user),
-    );
-
-    const outcome = emulateInstruction(&vc, csrrw_vsiselect, &ctx, .supervisor);
-    try std.testing.expectEqual(EmulationOutcome.handled, outcome);
-    try std.testing.expectEqual(@as(usize, 0x70), vc.getNativeSiselect().*);
-    try std.testing.expectEqual(
-        @as(u64, 0x80000004),
-        vc.getNativeMachine().mepc,
-    );
-
-    // Invalid funct3 == 4 or funct3 == 0 on emulated CSRs must not be handled.
-    const bad_f3_4: usize =
-        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
-        (11 << riscv.Instr.RS1_SHIFT) |
-        (4 << riscv.Instr.FUNCT3_SHIFT) |
-        (10 << riscv.Instr.RD_SHIFT) |
-        riscv.Instr.OPCODE_SYSTEM;
-    try std.testing.expectEqual(
-        EmulationOutcome.not_handled,
-        emulateInstruction(&vc, bad_f3_4, &ctx, .supervisor),
-    );
-    const bad_f3_0: usize =
-        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
-        riscv.Instr.OPCODE_SYSTEM;
-    try std.testing.expectEqual(
-        EmulationOutcome.not_handled,
-        emulateInstruction(&vc, bad_f3_0, &ctx, .supervisor),
-    );
-
-    // vsenvcfg writes must be masked to guest-safe bits and clear CBIE=0b10.
-    ctx[11] = 0xffff_ffff_ffff_ffff;
-    const csrrw_senvcfg: usize =
-        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
-        (11 << riscv.Instr.RS1_SHIFT) |
-        (riscv.Instr.FUNCT3_CSRRW << riscv.Instr.FUNCT3_SHIFT) |
-        (10 << riscv.Instr.RD_SHIFT) |
-        riscv.Instr.OPCODE_SYSTEM;
-    try std.testing.expectEqual(
-        EmulationOutcome.handled,
-        emulateInstruction(&vc, csrrw_senvcfg, &ctx, .supervisor),
-    );
-    try std.testing.expectEqual(
-        riscv.VSENVCFG_GUEST_SAFE_MASK,
-        vc.getNativeGuestState().vsenvcfg,
-    );
-    ctx[11] = (@as(u64, 0b10) << riscv.ENVCFG.CBIE_SHIFT) | riscv.ENVCFG.FIOM;
-    try std.testing.expectEqual(
-        EmulationOutcome.handled,
-        emulateInstruction(&vc, csrrw_senvcfg, &ctx, .supervisor),
-    );
-    try std.testing.expectEqual(
-        @as(u64, riscv.ENVCFG.FIOM),
-        vc.getNativeGuestState().vsenvcfg,
-    );
+    _ = @import("csr/tests.zig");
 }

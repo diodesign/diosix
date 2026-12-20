@@ -10,6 +10,13 @@ const reservation = @import("reservation.zig");
 const csr_mod = @import("vcpu/csr.zig");
 
 pub inline fn readHostTime() u64 {
+    if (comptime builtin.is_test) {
+        const t = test_host_time;
+        if (test_host_time_auto_inc != 0) {
+            test_host_time +%= test_host_time_auto_inc;
+        }
+        return t;
+    }
     var host_time: u64 = 0;
     if (comptime builtin.target.cpu.arch.isRISCV()) {
         asm volatile ("rdtime %[host_time]"
@@ -19,9 +26,37 @@ pub inline fn readHostTime() u64 {
     return host_time;
 }
 
-fn genFpTransferAsm(comptime op: []const u8) []const u8 {
+pub var test_host_time: u64 = 0;
+pub var test_host_time_auto_inc: u64 = 0;
+pub var test_host_misa: usize =
+    riscv.IsaExtension.MXL_64 | riscv.IsaExtension.gc;
+
+pub inline fn hostMisa() usize {
+    if (comptime builtin.is_test) return test_host_misa;
+    if (comptime builtin.target.cpu.arch.isRISCV()) {
+        return asm volatile ("csrr %[ret], misa"
+            : [ret] "=r" (-> usize),
+        );
+    }
+    return 0;
+}
+
+pub inline fn hostSupportsFpD() bool {
+    return (hostMisa() & riscv.IsaExtension.d) != 0;
+}
+
+pub inline fn hostSupportsFpF() bool {
+    return (hostMisa() & (riscv.IsaExtension.f | riscv.IsaExtension.d)) != 0;
+}
+
+fn genFpTransferAsm(
+    comptime arch_opts: []const u8,
+    comptime op: []const u8,
+) []const u8 {
     comptime {
-        var out: []const u8 = ".option push\n.option arch, +f, +d\n";
+        @setEvalBranchQuota(100_000);
+        var out: []const u8 =
+            ".option push\n.option arch, " ++ arch_opts ++ "\n";
         for (0..FPREG_COUNT) |i| {
             out = out ++ std.fmt.comptimePrint(
                 "{s} f{d}, {d}(a0)\n",
@@ -35,12 +70,22 @@ fn genFpTransferAsm(comptime op: []const u8) []const u8 {
 pub fn loadVcpuFpToHost(vcpu: *const VCpu) void {
     if (comptime !builtin.is_test and builtin.target.cpu.arch.isRISCV()) {
         const fpregs = &vcpu.fpregs;
-        const fcsr_val: usize = vcpu.fcsr;
-        asm volatile (genFpTransferAsm("fld") ++ "fscsr a1\n.option pop"
-            :
-            : [fpregs] "{a0}" (fpregs),
-              [fcsr] "{a1}" (fcsr_val),
-            : .{ .memory = true });
+        const fcsr_val: usize = hostSafeFcsr(vcpu.fcsr);
+        if (hostSupportsFpD()) {
+            asm volatile (genFpTransferAsm("+f, +d", "fld") ++
+                    "fscsr a1\n.option pop"
+                :
+                : [fpregs] "{a0}" (fpregs),
+                  [fcsr] "{a1}" (fcsr_val),
+                : .{ .memory = true });
+        } else if (hostSupportsFpF()) {
+            asm volatile (genFpTransferAsm("+f", "flw") ++
+                    "fscsr a1\n.option pop"
+                :
+                : [fpregs] "{a0}" (fpregs),
+                  [fcsr] "{a1}" (fcsr_val),
+                : .{ .memory = true });
+        }
     }
 }
 
@@ -48,11 +93,23 @@ pub fn saveHostFpToVcpu(vcpu: *VCpu) void {
     if (comptime !builtin.is_test and builtin.target.cpu.arch.isRISCV()) {
         const fpregs = &vcpu.fpregs;
         var fcsr_val: usize = 0;
-        asm volatile (genFpTransferAsm("fsd") ++ "frcsr a1\n.option pop"
-            : [fcsr] "={a1}" (fcsr_val),
-            : [fpregs] "{a0}" (fpregs),
-            : .{ .memory = true });
-        vcpu.fcsr = @truncate(fcsr_val & FCSR_MASK);
+        if (hostSupportsFpD()) {
+            asm volatile (genFpTransferAsm("+f, +d", "fsd") ++
+                    "frcsr a1\n.option pop"
+                : [fcsr] "={a1}" (fcsr_val),
+                : [fpregs] "{a0}" (fpregs),
+                : .{ .memory = true });
+            const fflags: u32 = @truncate(fcsr_val & FCSR_FFLAGS_MASK);
+            vcpu.fcsr = (vcpu.fcsr & FCSR_FRM_FIELD_MASK) | fflags;
+        } else if (hostSupportsFpF()) {
+            asm volatile (genFpTransferAsm("+f", "fsw") ++
+                    "frcsr a1\n.option pop"
+                : [fcsr] "={a1}" (fcsr_val),
+                : [fpregs] "{a0}" (fpregs),
+                : .{ .memory = true });
+            const fflags: u32 = @truncate(fcsr_val & FCSR_FFLAGS_MASK);
+            vcpu.fcsr = (vcpu.fcsr & FCSR_FRM_FIELD_MASK) | fflags;
+        }
     }
 }
 
@@ -86,8 +143,11 @@ pub const CAUSE_CODE_MASK_RV32 = csr_mod.CAUSE_CODE_MASK_RV32;
 pub const FCSR_FFLAGS_MASK = csr_mod.FCSR_FFLAGS_MASK;
 pub const FCSR_FRM_SHIFT = csr_mod.FCSR_FRM_SHIFT;
 pub const FCSR_FRM_MASK = csr_mod.FCSR_FRM_MASK;
+pub const FCSR_FRM_MAX_VALID = csr_mod.FCSR_FRM_MAX_VALID;
 pub const FCSR_FRM_FIELD_MASK = csr_mod.FCSR_FRM_FIELD_MASK;
 pub const FCSR_MASK = csr_mod.FCSR_MASK;
+pub const isFcsrFrmValid = csr_mod.isFcsrFrmValid;
+pub const hostSafeFcsr = csr_mod.hostSafeFcsr;
 pub const SIP_WRITABLE_MASK = csr_mod.SIP_WRITABLE_MASK;
 pub const MIP_STIP_U32 = csr_mod.MIP_STIP_U32;
 pub const TVEC_MODE_MASK = csr_mod.TVEC_MODE_MASK;
@@ -109,6 +169,11 @@ pub const VCpu = extern struct {
     host_sp: u64 = 0, // offset 280..288.
     scratch_t1: u64 = 0, // offset 288..296.
     scratch_t2: u64 = 0, // offset 296..304.
+    exit_addr: u64 = 0, // offset 304..312.
+    time_offset: u64 = 0, // offset 312..320 (per-VM emulated clock offset).
+    res_gen_ptr: u64 = 0, // offset 320..328 (&reservations.jit_write_gen).
+    slice_deadline: u64 = 0, // offset 328..336 (wall-clock preemption limit).
+    res_table_ptr: u64 = 0, // offset 336..344 (&Guest.reservations).
     privilege_mode: u8 = PRIV_MACHINE,
     _pad1: u8 = 0,
     _pad2: u16 = 0,
@@ -136,9 +201,11 @@ pub const VCpu = extern struct {
     mcause: u32 = 0,
     mtval: u32 = 0,
     mip: u32 = 0,
+    mcounteren: u32 = @truncate(riscv.MCOUNTEREN.DEFAULT_COUNTERS),
 
     // Supervisor-mode CSRs.
     stvec: u32 = 0,
+    scounteren: u32 = @truncate(riscv.MCOUNTEREN.DEFAULT_COUNTERS),
     sscratch: u32 = 0,
     sepc: u32 = 0,
     scause: u32 = 0,
@@ -157,11 +224,23 @@ pub const VCpu = extern struct {
     pub const STATIC_RESERVATION_HARTS = reservation.STATIC_RESERVATION_HARTS;
     pub const DynamicReservationNode = reservation.DynamicReservationNode;
     pub const ReservationRow = reservation.ReservationRow;
-    pub const setReservation = reservation.setReservation;
-    pub const checkAndClearReservation = reservation.checkAndClearReservation;
-    pub const clearReservation = reservation.clearReservation;
-    pub const invalidateReservations = reservation.invalidateReservations;
-    pub const resetReservations = reservation.resetReservations;
+    pub const ReservationTable = reservation.ReservationTable;
+
+    pub fn setReservationTable(
+        self: *VCpu,
+        table: *ReservationTable,
+    ) void {
+        self.res_table_ptr = @intFromPtr(table);
+        self.res_gen_ptr = table.jitWriteGenPtr();
+    }
+
+    pub fn clearOwnReservation(self: *const VCpu) void {
+        if (self.res_table_ptr != 0) {
+            const tbl: *ReservationTable =
+                @ptrFromInt(@as(usize, @intCast(self.res_table_ptr)));
+            tbl.clearReservation(@intCast(self.id));
+        }
+    }
 
     pub fn setNeedsTlbFlush(self: *VCpu) void {
         @atomicStore(bool, &self.needs_tlb_flush_flag, true, .release);
@@ -219,13 +298,11 @@ pub const VCpu = extern struct {
         std.debug.assert(@offsetOf(VCpu, "tlb_entries_ptr") == 272);
         std.debug.assert(@offsetOf(VCpu, "host_sp") == 280);
         std.debug.assert(@offsetOf(VCpu, "scratch_t1") == 288);
+        std.debug.assert(@offsetOf(VCpu, "exit_addr") == 304);
+        std.debug.assert(@offsetOf(VCpu, "time_offset") == 312);
+        std.debug.assert(@offsetOf(VCpu, "res_gen_ptr") == 320);
         std.debug.assert(SSTATUS_WRITABLE_MASK == 0x800de762);
     }
-
-    pub var time_offset = std.atomic.Value(u64).init(0);
-    pub var max_guest_time = std.atomic.Value(u64).init(0);
-    pub var guest_insn_time =
-        std.atomic.Value(u64).init(INITIAL_GUEST_INSN_TIME);
 
     pub fn setMipBit(self: *VCpu, bit: u5) void {
         _ = @atomicRmw(u32, &self.mip, .Or, @as(u32, 1) << bit, .seq_cst);
@@ -237,17 +314,17 @@ pub const VCpu = extern struct {
 
     pub fn getMip(self: *const VCpu) u32 {
         var m = @atomicLoad(u32, &self.mip, .seq_cst);
-        const now = readGuestTime();
+        const now = self.readGuestTime();
         if (self.vstimecmp != TIMER_INFINITY and now >= self.vstimecmp) {
             m |= MIP_STIP_U32;
         }
         return m;
     }
 
-    pub fn readGuestTime() u64 {
+    pub fn readGuestTime(self: *const VCpu) u64 {
         const now = readHostTime();
-        const offset = time_offset.load(.monotonic);
-        return if (now >= offset) now - offset else 0;
+        const offset = @atomicLoad(u64, &self.time_offset, .acquire);
+        return now -| offset;
     }
 
     pub const readCsr = csr_mod.readCsr;

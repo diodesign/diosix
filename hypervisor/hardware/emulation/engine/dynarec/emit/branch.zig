@@ -29,15 +29,32 @@ inline fn emit(tb: *TranslationBlock, off: *usize, insn: u32) void {
     rv64.emit(tb.host_code, off, insn);
 }
 
-pub fn emitJumpToDispatcher(tb: *TranslationBlock, off: *usize) usize {
-    const exit_addr = cache_mod.getExitAddr();
+pub fn emitJumpToAddr(
+    tb: *TranslationBlock,
+    off: *usize,
+    exit_addr: usize,
+) usize {
     const patch_off = off.*;
     const src = @intFromPtr(tb.host_code.ptr) + patch_off;
-    const rel = @as(isize, @bitCast(exit_addr)) - @as(isize, @bitCast(src));
-    const sp = rv64.splitImm32(@truncate(@as(usize, @bitCast(rel))));
-    emit(tb, off, rv64.auipc(T0, sp.upper));
-    emit(tb, off, rv64.jalr(0, T0, sp.lower));
+    const rel: i128 = @as(i128, exit_addr) - @as(i128, src);
+    // DSX-078: Guard AUIPC+JALR to signed 32-bit reach (+/- 2 GiB); fall back
+    // to a 64-bit indirect load from `vcpu.exit_addr` via `s11` if distant.
+    if (rel >= block_mod.AUIPC_MIN_OFFSET and
+        rel <= block_mod.AUIPC_MAX_OFFSET)
+    {
+        const rel_i32: i32 = @intCast(rel);
+        const sp = rv64.splitImm32(@bitCast(rel_i32));
+        emit(tb, off, rv64.auipc(T0, sp.upper));
+        emit(tb, off, rv64.jalr(0, T0, sp.lower));
+    } else {
+        emit(tb, off, rv64.ld(T0, S11, block_mod.VCPU_OFF_EXIT_ADDR));
+        emit(tb, off, rv64.jalr(0, T0, 0));
+    }
     return patch_off;
+}
+
+pub fn emitJumpToDispatcher(tb: *TranslationBlock, off: *usize) usize {
+    return emitJumpToAddr(tb, off, cache_mod.getExitAddr());
 }
 
 pub fn emitExit(
@@ -70,7 +87,7 @@ pub inline fn emitBranch(
     comptime branch_fn: fn (u5, u5, i13) u32,
 ) struct { exit1: block_mod.ExitBranch, exit2: block_mod.ExitBranch } {
     const target = current_pc +% @as(u32, @bitCast(offset));
-    const fallthrough = current_pc + decoded_len;
+    const fallthrough = current_pc +% decoded_len;
 
     var r1: u5 = rs1;
     var r2: u5 = rs2;
@@ -151,7 +168,7 @@ pub fn emitJalrExit(
     emit(tb, off, rv64.andi(T1, T1, JALR_CLEAR_LSB_MASK));
     emit(tb, off, rv64.sw(S11, T1, OFF_PC));
 
-    const sp = rv64.splitImm32(current_pc + decoded_len);
+    const sp = rv64.splitImm32(current_pc +% decoded_len);
     if (rd == T0 or rd == T1 or rd == S11) {
         emit(tb, off, rv64.lui(T1, sp.upper));
         emit(tb, off, rv64.addiw(T1, T1, sp.lower));
@@ -192,5 +209,56 @@ test "emitExit and emitBranchExit emit valid RV64 control-flow sequences" {
     try std.testing.expect(off > 0);
     try std.testing.expect(tb.exit_branch1 != null);
     try std.testing.expect(tb.exit_branch2 != null);
+
+    // DSX-078: Out-of-range (> 2 GiB) dispatcher jump emits indirect ld+jalr.
+    const far_off = off;
+    const tb_base = @intFromPtr(tb.host_code.ptr) + far_off;
+    const far_addr = tb_base +% 0x0000_0001_0000_0000; // +4 GiB > 2 GiB.
+    _ = emitJumpToAddr(tb, &off, far_addr);
+    try std.testing.expectEqual(@as(usize, 8), off - far_off);
+    const insn0 = std.mem.readInt(u32, tb.host_code[far_off..][0..4], .little);
+    const insn1 =
+        std.mem.readInt(u32, tb.host_code[far_off + 4 ..][0..4], .little);
+    try std.testing.expectEqual(
+        rv64.ld(T0, S11, block_mod.VCPU_OFF_EXIT_ADDR),
+        insn0,
+    );
+    try std.testing.expectEqual(rv64.jalr(0, T0, 0), insn1);
+
+    // DSX-078: Exact +2 GiB splitImm32 boundary:
+    // rel = 0x7fff_f7ff emits direct AUIPC+JALR with positive upper = 0x7ffff,
+    // rel = 0x7fff_f800 must fall back to indirect ld+jalr (avoiding -4 GiB).
+    const max_ok_off = off;
+    const max_ok_base = @intFromPtr(tb.host_code.ptr) + max_ok_off;
+    _ = emitJumpToAddr(tb, &off, max_ok_base + 0x7fff_f7ff);
+    const max_ok0 =
+        std.mem.readInt(u32, tb.host_code[max_ok_off..][0..4], .little);
+    const max_ok1 =
+        std.mem.readInt(u32, tb.host_code[max_ok_off + 4 ..][0..4], .little);
+    try std.testing.expectEqual(rv64.auipc(T0, 0x7ffff), max_ok0);
+    try std.testing.expectEqual(rv64.jalr(0, T0, 0x7ff), max_ok1);
+
+    const wrap_off = off;
+    const wrap_base = @intFromPtr(tb.host_code.ptr) + wrap_off;
+    _ = emitJumpToAddr(tb, &off, wrap_base + 0x7fff_f800);
+    const wrap0 =
+        std.mem.readInt(u32, tb.host_code[wrap_off..][0..4], .little);
+    const wrap1 =
+        std.mem.readInt(u32, tb.host_code[wrap_off + 4 ..][0..4], .little);
+    try std.testing.expectEqual(
+        rv64.ld(T0, S11, block_mod.VCPU_OFF_EXIT_ADDR),
+        wrap0,
+    );
+    try std.testing.expectEqual(rv64.jalr(0, T0, 0), wrap1);
+
+    // In-range (+0x1000) emits AUIPC + JALR.
+    const near_off = off;
+    const near_base = @intFromPtr(tb.host_code.ptr) + near_off;
+    _ = emitJumpToAddr(tb, &off, near_base + 0x1000);
+    const near0 = std.mem.readInt(u32, tb.host_code[near_off..][0..4], .little);
+    try std.testing.expectEqual(
+        @as(u32, @backingInt(rv64.Opcode.auipc)),
+        near0 & 0x7f,
+    );
     std.testing.refAllDecls(@This());
 }

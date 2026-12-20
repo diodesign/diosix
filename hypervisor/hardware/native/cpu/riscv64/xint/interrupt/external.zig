@@ -67,6 +67,7 @@ pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
 
     if (active_vc) |vc| {
         if (active_has_pt) {
+            vc.pending_vseip.store(false, .release);
             vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
             if (riscv.hasHExtension()) {
                 riscv.writeHvip(vc.getNativeMachine().hvip);
@@ -75,7 +76,10 @@ pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
     }
     if (pt_root) |g| {
         if (g.findVcore(pcpu.hardware_hart_id)) |vc| {
-            vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
+            vc.pending_vseip.store(false, .release);
+            if (active_vc == vc) {
+                vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
+            }
         }
     }
     riscv.writeMie(basePhysicalMie(active_has_pt));
@@ -116,7 +120,9 @@ pub fn deliverRootExternalIrq(pcpu: *riscv.CpuContext) bool {
     }
 
     if (target_vcore) |tvc| {
-        tvc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+        // DSX-083: Publish VSEIP atomically; only touch `hvip` on the owning
+        // hart so concurrent saveGuestStateFromHardware never loses bits.
+        tvc.pending_vseip.store(true, .release);
         if (tvc.tryWake()) {
             tvc.setBlockedCpu(null);
             scheduler.queue(tvc);
@@ -125,11 +131,12 @@ pub fn deliverRootExternalIrq(pcpu: *riscv.CpuContext) bool {
 
         if (active_vc) |avc| {
             if (avc == tvc) {
+                tvc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
                 if (riscv.hasHExtension()) {
                     riscv.writeHvip(riscv.readHvip() | riscv.HVIP.VSEIP);
                 }
             } else if (avc.exec_path == .emulated) {
-                avc.exec_path.emulated.preempt_pending = true;
+                avc.exec_path.emulated.preempt_pending.store(true, .release);
             }
         }
 
@@ -173,7 +180,7 @@ pub fn programHardwareTimerAndMie(
     var ext_irq_pending = false;
     if (pt_root) |root_g| {
         if (root_g.findVcore(pcore.this().hardware_hart_id)) |target_vc| {
-            if ((target_vc.getNativeMachine().hvip & riscv.HVIP.VSEIP) != 0) {
+            if (target_vc.pending_vseip.load(.acquire)) {
                 ext_irq_pending = true;
             }
         }
@@ -280,4 +287,64 @@ test "external: promoted standby preserves VSEIP and masks orphaned SEIE" {
     try testing.expect(!deliverRootExternalIrq(pcore.this()));
     try testing.expectEqual(@as(usize, 0), vc0.getNativeMachine().hvip);
     try testing.expectEqual(expected_mie, riscv.readMie());
+}
+
+test "DSX-083: cross-hart external IRQ uses atomic pending_vseip" {
+    const testing = std.testing;
+    const state = @import("../state.zig");
+    riscv.initMockHardware();
+
+    var phys_test = try physmem.initForTest(testing.allocator, 2048);
+    defer phys_test.deinit();
+
+    const root = try guest_mod.createGuest(
+        testing.allocator,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer root.deinit();
+    const vc0 = try root.addVcore(0, 0x8020_0000, 0x8100_0000, .normal, null);
+    guest_mod.storeGlobalRootVm(root);
+    defer guest_mod.storeGlobalRootVm(null);
+
+    // Simulate vc0 running on remote hart 1 while hart 0 delivers external IRQ.
+    vc0.setRunningCpu(1);
+    vc0.getNativeMachine().hvip = riscv.HVIP.VSSIP;
+    pcore.this().active_vcore = null;
+    pcore.this().hardware_hart_id = 0;
+    pcore.dispatch.resetTestIpiCounters();
+
+    _ = deliverRootExternalIrq(pcore.this());
+    // Remote vc0's machine.hvip must NOT be mutated directly off-hart; instead
+    // pending_vseip is set atomically and an IPI is sent to CPU 1.
+    try testing.expect(vc0.pending_vseip.load(.acquire));
+    try testing.expectEqual(
+        @as(u64, riscv.HVIP.VSSIP),
+        vc0.getNativeMachine().hvip,
+    );
+    try testing.expect(pcore.dispatch.test_ipi_sent_count > 0);
+
+    // When owning hart runs syncGuestStateToHardware, VSEIP merges cleanly
+    // without losing VSSIP.
+    state.syncGuestStateToHardware(vc0);
+    try testing.expectEqual(
+        @as(u64, riscv.HVIP.VSSIP | riscv.HVIP.VSEIP),
+        vc0.getNativeMachine().hvip,
+    );
+
+    // Clearing claimed IRQ drops pending_vseip; syncGuestStateToHardware clears
+    // VSEIP while keeping VSSIP intact.
+    riscv.writeMip(0);
+    try testing.expect(clearClaimedExternalIrq(pcore.this()));
+    try testing.expect(!vc0.pending_vseip.load(.acquire));
+    state.syncGuestStateToHardware(vc0);
+    try testing.expectEqual(
+        @as(u64, riscv.HVIP.VSSIP),
+        vc0.getNativeMachine().hvip,
+    );
 }

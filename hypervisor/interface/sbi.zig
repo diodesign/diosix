@@ -10,7 +10,6 @@ pub const passthrough = @import("sbi/passthrough.zig");
 pub const snapshot = @import("sbi/snapshot.zig");
 
 pub const SPEC_VERSION: usize = 0x02000000; // Specification v2.0.
-
 pub const IMPL_ID: usize = 5; // Diosix official implementation ID.
 pub const IMPL_VERSION: usize = 1;
 
@@ -94,8 +93,9 @@ pub const DIOSIX = struct {
     pub const DELEGATE_CHILD_IRQ = 34;
     pub const CONTAINMENT = containment.DIOSIX_FUNC_CONTAINMENT;
     pub const SNAPSHOT = snapshot.DIOSIX_FUNC_SNAPSHOT;
+    pub const GET_ENTROPY = 37;
 };
-
+pub const MAX_ENTROPY_BYTES: usize = 256;
 pub const CID_PARENT: u64 = 0;
 pub const CID_SELF: u64 = 1;
 pub const CID_FIRST_CHILD: u64 = 2;
@@ -120,7 +120,6 @@ pub const TargetArch = enum(u8) {
     aarch64 = 2,
     x86_64 = 3,
 };
-
 pub const HypervisorFeature = struct {
     pub const HARDWARE_VIRT: u64 = 1 << 0;
     pub const STAGE2_PAGING: u64 = 1 << 1;
@@ -494,6 +493,7 @@ test "SBI interface structures and extension IDs" {
     try testing.expectEqual(@as(usize, 30), DIOSIX.GPU_MAP_SCANOUT);
     try testing.expectEqual(@as(usize, 33), DIOSIX.MAP_CHILD_MMIO);
     try testing.expectEqual(@as(usize, 34), DIOSIX.DELEGATE_CHILD_IRQ);
+    try testing.expectEqual(@as(usize, 37), DIOSIX.GET_ENTROPY);
     try testing.expectEqual(@as(u64, 1 << 7), RunFlags.DMA_TRUSTED);
     try testing.expectEqual(@as(u64, 1 << 5), HypervisorFeature.RELEASE_STABLE);
     try testing.expectEqual(@as(u64, 1 << 6), HypervisorFeature.CHARTER_SEALED);

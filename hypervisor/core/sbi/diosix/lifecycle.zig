@@ -39,6 +39,7 @@ fn launchPreparedChild(
         child.confidential_locking.store(true, .seq_cst);
         ipc.revokeParentForeignMaps(parent, child);
     }
+    child.blk.probeBackingFromBootRam(child.space.range_size);
     if (child.is_steward) {
         guest.golden_mod.captureStewardGolden(child, entry, dtb, false) catch {
             if (rev) child.confidential_locking.store(false, .release);

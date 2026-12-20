@@ -235,17 +235,9 @@ fn isValidVirtqRings(q: anytype) bool {
     return true;
 }
 
-fn queueLockFor(dev: anytype, sel: u32) ?*std.atomic.Value(bool) {
-    const T = @TypeOf(dev.*);
-    if (@hasField(T, "rx_lock") and sel == 0) return &dev.rx_lock;
-    if (@hasField(T, "tx_lock") and sel == 1) return &dev.tx_lock;
-    if (@hasField(T, "req_lock") and sel == 0) return &dev.req_lock;
-    return null;
-}
-
 /// Shared handler for standard VirtIO MMIO feature and split-virtqueue
-/// configuration registers. Returns true if the register offset was handled.
-pub fn writeVirtioQueueAndFeatureReg(
+/// configuration registers. Caller must hold the device's queue spinlock(s).
+pub fn writeVirtioQueueAndFeatureRegLocked(
     dev: anytype,
     comptime num_queues: usize,
     comptime queue_size_max: u16,
@@ -274,12 +266,6 @@ pub fn writeVirtioQueueAndFeatureReg(
         => {
             const sel = dev.queue_sel;
             if (sel < num_queues) {
-                const qlock = queueLockFor(dev, sel);
-                if (qlock) |lk| {
-                    while (lk.swap(true, .acquire)) std.atomic.spinLoopHint();
-                }
-                defer if (qlock) |lk| lk.store(false, .release);
-
                 const q = &dev.queues[sel];
                 switch (offset) {
                     VIRTIO_MMIO_REG_QUEUE_READY => {

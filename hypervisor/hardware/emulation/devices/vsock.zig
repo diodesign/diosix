@@ -65,6 +65,7 @@ pub const VirtioVsock = struct {
     router_next: ?*VirtioVsock = null,
     rx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     tx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    reset_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Initialize a `VirtioVsock` instance by value.
     /// Note: Call `router.register(&vsock)` on the pinned destination struct
@@ -79,6 +80,11 @@ pub const VirtioVsock = struct {
     pub const REG_VSOCK_CID_LEGACY: u32 = 0x0fc;
 
     pub fn readReg(self: *VirtioVsock, offset: u32) u32 {
+        while (self.tx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.tx_lock.store(false, .release);
+        while (self.rx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.rx_lock.store(false, .release);
+
         const irq = @atomicLoad(u32, &self.interrupt_status, .seq_cst);
         if (bus.readVirtioCommon(
             self,
@@ -101,7 +107,27 @@ pub const VirtioVsock = struct {
     }
 
     pub fn writeReg(self: *VirtioVsock, offset: u32, val: u32) void {
-        if (bus.writeVirtioQueueAndFeatureReg(
+        if (offset == bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY) {
+            if (val == QUEUE_INDEX_TX) self.processTx();
+            return;
+        }
+        if (offset == bus.VIRTIO_MMIO_REG_INTERRUPT_ACK) {
+            _ = @atomicRmw(
+                u32,
+                &self.interrupt_status,
+                .And,
+                ~val,
+                .seq_cst,
+            );
+            return;
+        }
+
+        while (self.tx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.tx_lock.store(false, .release);
+        while (self.rx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.rx_lock.store(false, .release);
+
+        if (bus.writeVirtioQueueAndFeatureRegLocked(
             self,
             NUM_QUEUES,
             QUEUE_SIZE_MAX,
@@ -109,35 +135,13 @@ pub const VirtioVsock = struct {
             val,
         )) return;
 
-        switch (offset) {
-            bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY => {
-                if (val == QUEUE_INDEX_TX) self.processTx();
-            },
-            bus.VIRTIO_MMIO_REG_INTERRUPT_ACK => {
-                _ = @atomicRmw(
-                    u32,
-                    &self.interrupt_status,
-                    .And,
-                    ~val,
-                    .seq_cst,
-                );
-            },
-            bus.VIRTIO_MMIO_REG_STATUS => {
-                self.status = val;
-                if (val == 0) {
-                    while (self.tx_lock.swap(true, .acquire)) {
-                        std.atomic.spinLoopHint();
-                    }
-                    defer self.tx_lock.store(false, .release);
-                    while (self.rx_lock.swap(true, .acquire)) {
-                        std.atomic.spinLoopHint();
-                    }
-                    defer self.rx_lock.store(false, .release);
-                    for (&self.queues) |*q| q.* = .{};
-                    @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
-                }
-            },
-            else => {},
+        if (offset == bus.VIRTIO_MMIO_REG_STATUS) {
+            self.status = val;
+            if (val == 0) {
+                for (&self.queues) |*q| q.* = .{};
+                _ = self.reset_gen.fetchAdd(1, .acq_rel);
+                @atomicStore(u32, &self.interrupt_status, 0, .seq_cst);
+            }
         }
     }
 

@@ -19,6 +19,7 @@ const scheduler = @import("scheduler.zig");
 const pcore = @import("pcore.zig");
 const sbi = @import("interface").sbi;
 const emulation = @import("emulation");
+const entropy_mod = @import("sbi/entropy.zig");
 
 pub const queues_mod = @import("guest/queues.zig");
 pub const quota_mod = @import("guest/quota.zig");
@@ -157,6 +158,9 @@ pub const Guest = struct {
     uart: emulation.VirtualUart = .{},
     timer: emulation.VirtualTimer = .{},
     pic: emulation.VirtualPlic = .{},
+    rng: entropy_mod.GuestRng = .{},
+    reservations: emulation.ReservationTable = .{},
+    emu_time_offset: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     allocator: std.mem.Allocator,
     counted_active: bool = true,
 

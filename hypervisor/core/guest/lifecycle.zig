@@ -250,6 +250,8 @@ pub fn destroyStorage(self: *Guest) void {
 
     passthrough.releaseAllForGuest(self);
     self.golden_image.deinit();
+    self.reservations.reset();
+    self.rng.scrub();
     self.space.deinit();
 
     const vmid = @atomicRmw(u16, &self.vmid, .Xchg, 0, .acq_rel);

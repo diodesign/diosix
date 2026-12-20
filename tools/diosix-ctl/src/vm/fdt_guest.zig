@@ -4,10 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const common = @import("../common.zig");
 const fdt_patch = @import("fdt_patch.zig");
 pub const bootargs_mod = @import("bootargs.zig");
 
 pub const formatDnsSuffixFromResolv = bootargs_mod.formatDnsSuffixFromResolv;
+
+pub const RNG_SEED_BYTES: usize = 64;
 
 pub const FDT_MAGIC_BE = fdt_patch.FDT_MAGIC_BE;
 pub const FDT_ALIGN = fdt_patch.FDT_ALIGN;
@@ -94,21 +97,22 @@ fn appendPropU64(
     try buf.appendSlice(allocator, &raw);
 }
 
-fn appendPropString(
+fn appendPropRaw(
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     name_off: u32,
-    str: []const u8,
+    data: []const u8,
+    append_nul: bool,
 ) !void {
-    const str_with_nul = str.len + 1;
-    const aligned_len = std.mem.alignForward(usize, str_with_nul, FDT_ALIGN);
+    const raw_len = data.len + @as(usize, if (append_nul) 1 else 0);
+    const aligned_len = std.mem.alignForward(usize, raw_len, FDT_ALIGN);
     var hdr: [12]u8 = undefined;
     writeBeU32(&hdr, 0, @backingInt(FdtToken.prop));
-    writeBeU32(&hdr, 4, @intCast(str_with_nul));
+    writeBeU32(&hdr, 4, @intCast(raw_len));
     writeBeU32(&hdr, 8, name_off);
     try buf.appendSlice(allocator, &hdr);
-    try buf.appendSlice(allocator, str);
-    var pad: usize = str.len;
+    try buf.appendSlice(allocator, data);
+    var pad: usize = data.len;
     while (pad < aligned_len) : (pad += 1) {
         try buf.append(allocator, 0);
     }
@@ -126,12 +130,30 @@ fn appendRsvEntry(
     try buf.appendSlice(allocator, &raw);
 }
 
-/// Injects custom `bootargs`, `linux,initrd-start`, `linux,initrd-end`, and
-/// `mem_rsvmap` entries into `dtb`, returning a newly allocated DTB slice.
+/// Injects a fresh 64-byte CSPRNG `/chosen/rng-seed` into `dtb`, preserving
+/// existing `bootargs`, `initrd`, and `mem_rsvmap` entries.
+pub fn ensureChosenRngSeed(
+    allocator: std.mem.Allocator,
+    dtb: []const u8,
+) ?[]u8 {
+    return injectChosenInternal(allocator, dtb, .{}, false);
+}
+
+/// Injects custom `bootargs`, fresh 64-byte `rng-seed`, `linux,initrd-start`,
+/// `linux,initrd-end`, and `mem_rsvmap` entries into `dtb`.
 pub fn injectChosenProperties(
     allocator: std.mem.Allocator,
     dtb: []const u8,
     cfg: ChosenConfig,
+) ?[]u8 {
+    return injectChosenInternal(allocator, dtb, cfg, true);
+}
+
+fn injectChosenInternal(
+    allocator: std.mem.Allocator,
+    dtb: []const u8,
+    cfg: ChosenConfig,
+    replace_boot_props: bool,
 ) ?[]u8 {
     if (dtb.len < FDT_HEADER_SIZE) return null;
     if (readBeU32(dtb, HDR_MAGIC) != FDT_MAGIC_BE) return null;
@@ -202,10 +224,12 @@ pub fn injectChosenProperties(
                         dtb[off_strings + noff ..],
                         0,
                     );
-                    if (std.mem.eql(u8, pname, "bootargs") or
-                        std.mem.eql(u8, pname, "linux,initrd-start") or
-                        std.mem.eql(u8, pname, "linux,initrd-end"))
-                    {
+                    const is_rng = std.mem.eql(u8, pname, "rng-seed");
+                    const is_boot = replace_boot_props and
+                        (std.mem.eql(u8, pname, "bootargs") or
+                            std.mem.eql(u8, pname, "linux,initrd-start") or
+                            std.mem.eql(u8, pname, "linux,initrd-end"));
+                    if (is_rng or is_boot) {
                         var nop_cur = prop_tag_off;
                         while (nop_cur + FDT_ALIGN <= next_cur) : (nop_cur +=
                             FDT_ALIGN)
@@ -227,13 +251,20 @@ pub fn injectChosenProperties(
     }
 
     const rel_insert = chosen_rel_insert orelse return null;
-    const bootargs = bootargs_mod.formatBootargs(allocator, .{
-        .vcpus = cfg.vcpus,
-        .is_shim_boot = cfg.is_shim_boot,
-        .custom_cmdline = cfg.custom_cmdline,
-        .ip_autoconfig = cfg.ip_autoconfig,
-    }) catch return null;
-    defer allocator.free(bootargs);
+    var rng_seed: [RNG_SEED_BYTES]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &rng_seed);
+    common.generateEntropyBytes(&rng_seed) catch return null;
+
+    var bootargs_opt: ?[]u8 = null;
+    defer if (bootargs_opt) |b| allocator.free(b);
+    if (replace_boot_props) {
+        bootargs_opt = bootargs_mod.formatBootargs(allocator, .{
+            .vcpus = cfg.vcpus,
+            .is_shim_boot = cfg.is_shim_boot,
+            .custom_cmdline = cfg.custom_cmdline,
+            .ip_autoconfig = cfg.ip_autoconfig,
+        }) catch return null;
+    }
 
     var rsvmap = std.ArrayList(u8).empty;
     defer rsvmap.deinit(allocator);
@@ -267,15 +298,27 @@ pub fn injectChosenProperties(
     var inject = std.ArrayList(u8).empty;
     defer inject.deinit(allocator);
 
-    const bootargs_noff = findOrAppendString(
+    const rng_noff = findOrAppendString(
         allocator,
         &strings,
-        "bootargs",
+        "rng-seed",
     ) catch return null;
-    appendPropString(allocator, &inject, bootargs_noff, bootargs) catch
+    appendPropRaw(allocator, &inject, rng_noff, &rng_seed, false) catch
         return null;
 
-    if (cfg.initrd_end > cfg.initrd_start and cfg.initrd_start != 0) {
+    if (bootargs_opt) |bootargs| {
+        const bootargs_noff = findOrAppendString(
+            allocator,
+            &strings,
+            "bootargs",
+        ) catch return null;
+        appendPropRaw(allocator, &inject, bootargs_noff, bootargs, true) catch
+            return null;
+    }
+
+    if (replace_boot_props and cfg.initrd_end > cfg.initrd_start and
+        cfg.initrd_start != 0)
+    {
         const start_noff = findOrAppendString(
             allocator,
             &strings,
@@ -384,7 +427,72 @@ test "vm/fdt_guest: injectChosenProperties and FDT mem_rsvmap serialization" {
     try testing.expectEqual(@as(u64, 0xe010_0000), readBeU64(out, 48));
     try testing.expectEqual(@as(u64, 0xfc40_0000), readBeU64(out, 64));
     try testing.expectEqual(@as(u64, 0), readBeU64(out, 80));
-    try testing.expect(
-        std.mem.indexOf(u8, out, "linux,initrd-start") != null,
-    );
+    try testing.expect(std.mem.indexOf(u8, out, "linux,initrd-start") != null);
+    const seed1 = findChosenProp(out, "rng-seed") orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(RNG_SEED_BYTES, seed1.len);
+    try testing.expect(!std.mem.allEqual(u8, seed1, 0));
+
+    // Re-injecting replaces the old seed with fresh independent bytes.
+    const out2 = ensureChosenRngSeed(alloc, out).?;
+    defer alloc.free(out2);
+    const seed2 = findChosenProp(out2, "rng-seed") orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(RNG_SEED_BYTES, seed2.len);
+    try testing.expect(!std.mem.eql(u8, seed1, seed2));
+    try testing.expect(std.mem.indexOf(u8, out2, seed1) == null);
+    try testing.expect(std.mem.indexOf(u8, out2, "linux,initrd-start") != null);
+
+    // expandChildDtbCpuNodes also injects rng-seed for single-vCPU guests.
+    const expanded = fdt_patch.expandChildDtbCpuNodes(alloc, &dtb, 1).?;
+    defer alloc.free(expanded);
+    const seed3 = findChosenProp(expanded, "rng-seed") orelse
+        return error.TestExpectedEqual;
+    try testing.expectEqual(RNG_SEED_BYTES, seed3.len);
+    try testing.expect(!std.mem.allEqual(u8, seed3, 0));
+}
+
+fn findChosenProp(dtb: []const u8, want: []const u8) ?[]const u8 {
+    if (dtb.len < FDT_HEADER_SIZE) return null;
+    const off_s: usize = readBeU32(dtb, HDR_OFF_DT_STRUCT);
+    const sz_s: usize = readBeU32(dtb, HDR_SIZE_DT_STRUCT);
+    const off_str: usize = readBeU32(dtb, HDR_OFF_DT_STRINGS);
+    if (off_s + sz_s > dtb.len or off_str > dtb.len) return null;
+    var cur = off_s;
+    var depth: usize = 0;
+    var in_chosen = false;
+    while (cur + FDT_ALIGN <= off_s + sz_s) {
+        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(dtb, cur)));
+        cur += FDT_ALIGN;
+        switch (tag) {
+            .begin_node => {
+                const ns = cur;
+                while (cur < dtb.len and dtb[cur] != 0) : (cur += 1) {}
+                depth += 1;
+                if (depth == 2 and std.mem.eql(u8, dtb[ns..cur], "chosen")) {
+                    in_chosen = true;
+                }
+                cur = std.mem.alignForward(usize, cur + 1, FDT_ALIGN);
+            },
+            .end_node => {
+                if (in_chosen and depth == 2) in_chosen = false;
+                depth -|= 1;
+            },
+            .prop => {
+                const plen: usize = readBeU32(dtb, cur);
+                const noff: usize = readBeU32(dtb, cur + 4);
+                cur += FDT_PROP_HEADER_SIZE;
+                if (in_chosen and off_str + noff < dtb.len) {
+                    const pn = std.mem.sliceTo(dtb[off_str + noff ..], 0);
+                    if (std.mem.eql(u8, pn, want)) {
+                        return dtb[cur .. cur + plen];
+                    }
+                }
+                cur = std.mem.alignForward(usize, cur + plen, FDT_ALIGN);
+            },
+            .nop => {},
+            else => break,
+        }
+    }
+    return null;
 }

@@ -48,19 +48,26 @@ test "Dynarec global vs ASID-specific block retention across context switches" {
         0xc004_f61e,
         0x8000_1111,
         vcpu_mod.PRIV_SUPERVISOR,
+        0,
     );
     try std.testing.expect(hit_kernel_1 != null);
     try std.testing.expectEqual(@as(u32, 0xc004_f61e), hit_kernel_1.?.guest_pc);
 
     // Kernel block must NOT match in U-mode even though is_global is true.
     try std.testing.expect(
-        cache_inst.lookup(0xc004_f61e, 0x8000_1111, vcpu_mod.PRIV_USER) == null,
+        cache_inst.lookup(
+            0xc004_f61e,
+            0x8000_1111,
+            vcpu_mod.PRIV_USER,
+            0,
+        ) == null,
     );
 
     const hit_user_1 = cache_inst.lookup(
         0x0001_0000,
         0x8000_1111,
         vcpu_mod.PRIV_USER,
+        0,
     );
     try std.testing.expect(hit_user_1 != null);
     try std.testing.expectEqual(@as(u32, 0x0001_0000), hit_user_1.?.guest_pc);
@@ -71,6 +78,7 @@ test "Dynarec global vs ASID-specific block retention across context switches" {
         0xc004_f61e,
         0x8000_2222,
         vcpu_mod.PRIV_SUPERVISOR,
+        0,
     );
     try std.testing.expect(hit_kernel_2 != null);
     try std.testing.expectEqual(@as(u32, 0xc004_f61e), hit_kernel_2.?.guest_pc);
@@ -79,6 +87,7 @@ test "Dynarec global vs ASID-specific block retention across context switches" {
         0x0001_0000,
         0x8000_2222,
         vcpu_mod.PRIV_USER,
+        0,
     );
     try std.testing.expect(hit_user_2 == null);
 }
@@ -291,37 +300,73 @@ test "RV32 floating-point (F/D) decoding, decompression and emission" {
 
     const fadd_s = decoder_rv32.decode(0x0020f053);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0x0020f053 } },
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0x0020f053,
+            .reg_class = .fp_only,
+            .rd = 0,
+            .rs1 = 1,
+            .is_double = false,
+        } },
         fadd_s.insn,
     );
 
     const fmul_d = decoder_rv32.decode(0x1220f053);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0x1220f053 } },
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0x1220f053,
+            .reg_class = .fp_only,
+            .rd = 0,
+            .rs1 = 1,
+            .is_double = true,
+        } },
         fmul_d.insn,
     );
 
-    const fmadd_s = decoder_rv32.decode(0x1a20f043);
+    const fmadd_d = decoder_rv32.decode(0x1a20f043);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0x1a20f043 } },
-        fmadd_s.insn,
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0x1a20f043,
+            .reg_class = .fp_only,
+            .rd = 0,
+            .rs1 = 1,
+            .is_double = true,
+        } },
+        fmadd_d.insn,
     );
 
     const fsqrt_s = decoder_rv32.decode(0x5800f053);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0x5800f053 } },
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0x5800f053,
+            .reg_class = .fp_only,
+            .rd = 0,
+            .rs1 = 1,
+            .is_double = false,
+        } },
         fsqrt_s.insn,
     );
 
     const feq_s = decoder_rv32.decode(0xa0102553);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0xa0102553 } },
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0xa0102553,
+            .reg_class = .int_rd,
+            .rd = 10,
+            .rs1 = 0,
+            .is_double = false,
+        } },
         feq_s.insn,
     );
 
     const fcvt_w_s = decoder_rv32.decode(0xc0000553);
     try std.testing.expectEqual(
-        decoder_rv32.Instruction{ .fp_op = .{ .raw = 0xc0000553 } },
+        decoder_rv32.Instruction{ .fp_op = .{
+            .raw = 0xc0000553,
+            .reg_class = .int_rd,
+            .rd = 10,
+            .rs1 = 0,
+            .is_double = false,
+        } },
         fcvt_w_s.insn,
     );
 }

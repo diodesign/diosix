@@ -7,6 +7,9 @@ const std = @import("std");
 const dt = @import("../dt.zig");
 const guest = @import("../guest.zig");
 const debug = @import("../debug.zig");
+const entropy = @import("../sbi/entropy.zig");
+const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+const fp = @import("../../hardware/native/cpu/riscv64/xint/fp.zig");
 const sbi = @import("interface").sbi;
 
 pub const MAX_DT_ITER_DEPTH: usize = 10;
@@ -55,6 +58,150 @@ fn findSerialNodePath(
         return buf[0..path.len];
     }
     return null;
+}
+
+fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
+    if (s.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
+}
+
+fn matchIsaToken(ext: []const u8, name: []const u8) bool {
+    if (!startsWithIgnoreCase(ext, name)) return false;
+    if (ext.len == name.len) return true;
+    return std.ascii.isDigit(ext[name.len]);
+}
+
+/// Returns true if a RISC-V ISA extension token must be stripped when host
+/// vector (`strip_v`), double-precision FP (`strip_d`), or single-precision
+/// FP (`strip_f`) state is unavailable to guests (DSX-032).
+fn shouldDropIsaExt(
+    ext: []const u8,
+    strip_v: bool,
+    strip_d: bool,
+    strip_f: bool,
+) bool {
+    if (strip_v) {
+        if (matchIsaToken(ext, "v") or startsWithIgnoreCase(ext, "zv")) {
+            return true;
+        }
+    }
+    if (strip_d) {
+        for ([_][]const u8{ "d", "zcd", "zve64d" }) |tok| {
+            if (matchIsaToken(ext, tok)) return true;
+        }
+    }
+    if (strip_f) {
+        for ([_][]const u8{
+            "f",
+            "zcf",
+            "zfa",
+            "zfh",
+            "zfhmin",
+            "zfbfmin",
+            "zvfh",
+            "zvfhmin",
+            "zve32f",
+            "zve64f",
+        }) |tok| {
+            if (matchIsaToken(ext, tok)) return true;
+        }
+    }
+    return false;
+}
+
+fn stripUnsupportedIsaForRv64(
+    allocator: std.mem.Allocator,
+    device_tree: *dt.DeviceTree,
+    cpu_path: []const u8,
+) !void {
+    const strip_v = !fp.hostSupportsGuestVector();
+    const strip_d = !fp.hostSupportsGuestFpD();
+    const strip_f = !fp.hostSupportsGuestFp();
+    if (!strip_v and !strip_d and !strip_f) return;
+
+    if (device_tree.getProperty(cpu_path, "riscv,isa")) |prop| {
+        if (prop.asText()) |isa| {
+            const out = try allocator.alloc(u8, isa.len);
+            defer allocator.free(out);
+            var n: usize = 0;
+            const split = std.mem.indexOfScalar(u8, isa, '_') orelse isa.len;
+            const prefix_end: usize = @min(split, 4); // Preserve "rv64".
+            @memcpy(out[0..prefix_end], isa[0..prefix_end]);
+            n = prefix_end;
+            var skipping_ver = false;
+            var saw_ver_digit = false;
+            for (isa[prefix_end..split]) |ch| {
+                const lc = std.ascii.toLower(ch);
+                if (skipping_ver) {
+                    if (std.ascii.isDigit(ch)) {
+                        saw_ver_digit = true;
+                        continue;
+                    }
+                    if (saw_ver_digit and lc == 'p') continue;
+                    skipping_ver = false;
+                    saw_ver_digit = false;
+                }
+                if ((strip_v and lc == 'v') or
+                    (strip_d and lc == 'd') or
+                    (strip_f and lc == 'f'))
+                {
+                    skipping_ver = true;
+                    saw_ver_digit = false;
+                    continue;
+                }
+                out[n] = ch;
+                n += 1;
+            }
+            if (split < isa.len) {
+                var tok_it = std.mem.splitScalar(u8, isa[split + 1 ..], '_');
+                while (tok_it.next()) |ext| {
+                    if (ext.len == 0) continue;
+                    if (shouldDropIsaExt(ext, strip_v, strip_d, strip_f)) {
+                        continue;
+                    }
+                    out[n] = '_';
+                    n += 1;
+                    @memcpy(out[n .. n + ext.len], ext);
+                    n += ext.len;
+                }
+            }
+            if (n != isa.len or !std.mem.eql(u8, out[0..n], isa)) {
+                try device_tree.editProperty(
+                    cpu_path,
+                    "riscv,isa",
+                    try dt.DeviceTreeProperty.fromText(allocator, out[0..n]),
+                );
+            }
+        } else |_| {}
+    } else |_| {}
+
+    if (device_tree.getProperty(cpu_path, "riscv,isa-extensions")) |prop| {
+        if (prop.data) |raw| {
+            var filtered = std.ArrayList(u8).empty;
+            defer filtered.deinit(allocator);
+            var changed = false;
+            var it = std.mem.splitScalar(u8, raw, 0);
+            while (it.next()) |ext| {
+                if (ext.len == 0) continue;
+                if (shouldDropIsaExt(ext, strip_v, strip_d, strip_f)) {
+                    changed = true;
+                    continue;
+                }
+                try filtered.appendSlice(allocator, ext);
+                try filtered.append(allocator, 0);
+            }
+            if (changed) {
+                try device_tree.editProperty(
+                    cpu_path,
+                    "riscv,isa-extensions",
+                    try dt.DeviceTreeProperty.fromBytes(
+                        allocator,
+                        filtered.items,
+                    ),
+                );
+            }
+        }
+    } else |_| {}
 }
 
 /// Modifies the parsed host device tree in place for a RISC-V Root VM and
@@ -132,6 +279,21 @@ pub fn buildRiscvGuestDtb(
             .{@errorName(err)},
         );
     };
+
+    // DSX-011/DSX-031: Inject fresh 64-byte cryptographic /chosen/rng-seed
+    // when genuine host hardware entropy is available; never fabricate from
+    // predictable timers or pass raw host seed material through.
+    var rng_seed_buf: [entropy.DTB_RNG_SEED_LEN]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &rng_seed_buf);
+    if (entropy.fillDtbRngSeed(0, &rng_seed_buf)) {
+        try device_tree.editProperty(
+            "/chosen",
+            "rng-seed",
+            try dt.DeviceTreeProperty.fromBytes(cpu_allocator, &rng_seed_buf),
+        );
+    } else {
+        _ = device_tree.deleteProperty("/chosen", "rng-seed");
+    }
 
     // Clear host-specific reserved memory nodes and entries.
     device_tree.reserved_count = 0;
@@ -220,6 +382,8 @@ pub fn buildRiscvGuestDtb(
                     minimal_exts.items,
                 ),
             );
+        } else if (guest_arch == .riscv64) {
+            try stripUnsupportedIsaForRv64(cpu_allocator, device_tree, path);
         }
 
         if (enabled_cpu_index < cpu_count) {
@@ -294,60 +458,7 @@ pub fn buildRiscvGuestDtb(
     return device_tree.toBlob();
 }
 
-test "buildRiscvGuestDtb rewrites memory, bootargs, and CPU nodes" {
+test "guest/dtb declarations and submodule tests" {
     std.testing.refAllDecls(@This());
-    const allocator = std.testing.allocator;
-    const P = dt.DeviceTreeProperty;
-    const tree = try dt.DeviceTree.init(allocator);
-    defer tree.deinit();
-
-    try tree.editProperty("/", "#address-cells", try P.fromU32(allocator, 2));
-    try tree.editProperty("/", "#size-cells", try P.fromU32(allocator, 2));
-    try tree.editProperty(
-        "/cpus/cpu@0",
-        "reg",
-        try P.fromU32(allocator, 0),
-    );
-    try tree.editProperty(
-        "/chosen",
-        "stdout-path",
-        try P.fromText(allocator, "/soc/serial@10000000:115200n8"),
-    );
-    try tree.editProperty(
-        "/soc/serial@10000000",
-        "compatible",
-        try P.fromText(allocator, "ns16550a"),
-    );
-    var hart_ids: [4]usize = @splat(99);
-    const blob = try buildRiscvGuestDtb(
-        allocator,
-        tree,
-        .riscv64,
-        0x8000_0000,
-        0x1000_0000,
-        1,
-        "diosix.mode=live",
-        &hart_ids,
-    );
-    defer allocator.free(blob);
-
-    try std.testing.expectEqual(@as(usize, 0), hart_ids[0]);
-    const bootargs = try (try tree.getProperty("/chosen", "bootargs")).asText();
-    try std.testing.expect(
-        std.mem.indexOf(u8, bootargs, "diosix.mode=live") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, bootargs, "console=hvc0") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, bootargs, "ipv6.disable=1") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, bootargs, "earlycon") == null,
-    );
-    try std.testing.expectError(
-        error.NotFound,
-        tree.getProperty("/chosen", "stdout-path"),
-    );
-    try std.testing.expect(!tree.nodeExists("/soc/serial@10000000"));
+    _ = @import("dtb/tests.zig");
 }

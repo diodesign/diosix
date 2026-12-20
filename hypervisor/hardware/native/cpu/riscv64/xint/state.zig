@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const riscv = @import("../mod.zig");
-const fp = @import("fp.zig");
+pub const fp = @import("fp.zig");
 const interrupt = @import("interrupt.zig");
 const mmio = @import("mmio.zig");
 const passthrough = @import("../../../../../core/passthrough.zig");
@@ -150,12 +150,13 @@ pub fn checkIdleVCoreWake(
     min_timer: *u64,
 ) bool {
     if (@atomicLoad(bool, &vc.pending_ipi, .acquire)) return true;
+    if (vc.pending_vseip.load(.acquire)) return true;
 
     if (vc.exec_path == .native) {
         if (vc.guest.has_host_passthrough) {
             const blocked_mip = riscv.readMip();
             if ((blocked_mip & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0) {
-                vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+                vc.pending_vseip.store(true, .release);
                 return true;
             }
         } else if (mmio.hasPendingDeviceIrqForHart(vc.guest, vc.id)) {
@@ -193,18 +194,7 @@ pub fn checkIdleVCoreWake(
     }
 
     if (vc.exec_path == .emulated) {
-        if (vc.timer_scheduled) {
-            if (now_time >= vc.timer_target) {
-                vc.timer_scheduled = false;
-                if (vc.exec_path.emulated.vcpu) |v| {
-                    v.mip |= riscv.MIP.STIP;
-                }
-                return true;
-            } else if (vc.timer_target < min_timer.*) {
-                min_timer.* = vc.timer_target;
-            }
-        }
-        return false;
+        return interrupt.checkEmulatedTimer(vc, now_time, min_timer);
     }
 
     return false;
@@ -219,11 +209,17 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
     if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
         ms.hvip |= riscv.HVIP.VSSIP;
     }
+    if (vc.guest.has_host_passthrough) {
+        if (vc.pending_vseip.load(.acquire)) {
+            ms.hvip |= riscv.HVIP.VSEIP;
+        } else {
+            ms.hvip &= ~@as(usize, riscv.HVIP.VSEIP);
+        }
+    }
     mmio.syncVirtualIrqs(vc, vc.guest);
 
-    ms.mstatus |= riscv.MSTATUS.VS_DIRTY |
-        riscv.MSTATUS.FS_DIRTY |
-        riscv.MSTATUS.TW;
+    ms.mstatus = fp.sanitizeGuestMstatus(ms.mstatus);
+    gs.vsstatus = fp.sanitizeGuestSstatus(gs.vsstatus);
     riscv.writeMepc(ms.mepc);
     riscv.writeMstatus(ms.mstatus);
     restoreFpAndVectorState(vc);
