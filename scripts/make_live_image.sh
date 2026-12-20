@@ -186,10 +186,9 @@ Directory structure:
   /var/lib/diosix/disks/     - Persistent guest VM storage disks
 EOF
 
-truncate -s "${DATA_SIZE_MB}M" "$DATA_IMG"
-mke2fs -F -q -t ext4 -d "$STAGING_DIR" -L "DIOSIX_DATA" \
-    "$DATA_IMG" "${DATA_SIZE_MB}M"
-log_ok "Storage partition created (guest images, system manifest, README)."
+build_root_owned_ext4 "$STAGING_DIR" "$DATA_IMG" \
+    "${DATA_SIZE_MB}M" "DIOSIX_DATA"
+log_ok "Storage partition created (root-owned 0:0, guest images, README)."
 
 # 4. Assemble Hybrid GPT Disk Image.
 log_step "[3/4] Assembling GPT Disk Image (${IMAGE_SIZE_MB}MB)..."

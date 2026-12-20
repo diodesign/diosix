@@ -153,11 +153,19 @@ fn cmdStatus(
         tally.rejected_stake_pages,
     });
     for (peers_parsed.value) |p| {
+        // DSX-121: sanitize peer-controlled strings before TTY output.
+        const ep_s = common.sanitizeForTtyAlloc(allocator, p.endpoint) catch
+            continue;
+        defer allocator.free(ep_s);
+        const pk_raw = p.node_pubkey[0..@min(p.node_pubkey.len, 12)];
+        const pk_s = common.sanitizeForTtyAlloc(allocator, pk_raw) catch
+            continue;
+        defer allocator.free(pk_s);
         common.printFmt(
             "  peer {s} ({s}) charter v{d} stake {d}/{d}\n",
             .{
-                p.endpoint,
-                p.node_pubkey[0..@min(p.node_pubkey.len, 12)],
+                ep_s,
+                pk_s,
                 p.charter_version,
                 p.approved_stake_pages,
                 p.eligible_stake_pages,
@@ -326,19 +334,27 @@ fn cmdPropose(
             sig_valid = charter_crypto.verifyCharterSignature(parsed, null);
         }
     }
-    if (sig_valid) {
-        charter_ops.savePendingCharterFile(content);
-        const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
-        charter_ops.postProposalToBoard(
-            allocator,
-            lo,
-            sysconfig.DEFAULT_BOARD_PORT,
-            content,
-            parsed,
-        ) catch {};
-    }
-
     const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
+    // DSX-121: gate local dissemination AND fleet broadcast strictly on a
+    // valid Principal signature and constitutional invariant check.
+    if (!sig_valid or !chk.allowed) {
+        const rsn = if (!sig_valid)
+            "Invalid or missing ML-DSA-87 Principal signature"
+        else
+            chk.reason;
+        common.printFmt("Error: Refusing to broadcast proposal: {s}\n", .{rsn});
+        return failExit();
+    }
+    charter_ops.savePendingCharterFile(content);
+    const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
+    charter_ops.postProposalToBoard(
+        allocator,
+        lo,
+        sysconfig.DEFAULT_BOARD_PORT,
+        content,
+        parsed,
+    ) catch {};
+
     const peers_parsed = protocol.loadPeersAlloc(allocator) catch return;
     defer peers_parsed.deinit();
     var sent: usize = 0;

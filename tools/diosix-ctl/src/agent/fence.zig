@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const manifest = @import("../manifest.zig");
+const net_http = @import("../net/http.zig");
 const pkg = @import("../pkg.zig");
 const sysconfig = @import("../sysconfig.zig");
 const quota = @import("admin/quota.zig");
@@ -18,6 +20,7 @@ pub const LAST_WIPE_TS_PATH = sysconfig.AGENT_STATE_DIR ++ "/last-wipe-ts.txt";
 pub const HoldRecord = store.HoldRecord;
 pub const modeName = store.modeName;
 pub const parseModeStr = store.parseModeStr;
+pub const queryHoldStatusAtPath = store.queryHoldStatusAtPath;
 pub const queryHoldAtPath = store.queryHoldAtPath;
 pub const recordHoldAtPath = store.recordHoldAtPath;
 pub const recordHoldTransitionAtPath = store.recordHoldTransitionAtPath;
@@ -88,17 +91,49 @@ pub fn checkCallerPermitted(
     return true;
 }
 
+pub fn parseContainmentQueryJson(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) ?api.ContainmentMode {
+    const Resp = struct { mode: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Resp, allocator, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
+    defer parsed.deinit();
+    return parseModeStr(parsed.value.mode);
+}
+
+fn queryKernelModeViaProxy(allocator: std.mem.Allocator) ?api.ContainmentMode {
+    if (builtin.is_test) return null;
+    if (!common.fileExistsPath(sysconfig.LLM_PROXY_SOCK_PATH)) return null;
+    var resp = net_http.peer.httpUnixClientRequestWithTimeout(
+        allocator,
+        sysconfig.LLM_PROXY_SOCK_PATH,
+        "GET",
+        "/v1/containment",
+        null,
+        "",
+        4096,
+        2,
+    ) catch return .jail;
+    defer resp.deinit(allocator);
+    if (resp.status != 200) return .jail;
+    return parseContainmentQueryJson(allocator, resp.body) orelse .jail;
+}
+
 /// Resolves this VM's effective containment mode from M-mode and hold ledger.
 pub fn resolveSelfMode(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
 ) api.ContainmentMode {
-    const k_mode: ?api.ContainmentMode = if (client.queryContainment(
-        common.CID_SELF,
-    )) |info|
-        info.effectiveMode()
-    else |_|
-        null;
+    const k_mode: ?api.ContainmentMode = if (client.dev_fd != null)
+        if (client.queryContainment(common.CID_SELF)) |info|
+            info.effectiveMode()
+        else |_|
+            .jail
+    else
+        queryKernelModeViaProxy(allocator);
     return resolveSelfModeWithState(
         allocator,
         sysconfig.CONTAINMENT_HOLDS_PATH,
@@ -240,12 +275,15 @@ pub fn cmdRelease(
         return quota.failExit();
     };
 
-    const existing = queryHoldAtPath(
+    const existing = queryHoldStatusAtPath(
         allocator,
         sysconfig.CONTAINMENT_HOLDS_PATH,
         sysconfig.CONTAINMENT_LOCK_PATH,
         target_cid,
-    );
+    ) catch |e| {
+        common.printApiError("Read quarantine fence record", e);
+        return quota.failExit();
+    };
     if (existing) |rec| {
         if (rec.fence_seq > 0) {
             const ack = ack_seq_opt orelse {
@@ -341,10 +379,19 @@ pub fn cmdRelease(
 test "agent/fence: CLI declaration and mode string helpers" {
     _ = store;
     std.testing.refAllDecls(@This());
-    try std.testing.expectEqualStrings("jail", modeName(.jail));
-    try std.testing.expectEqual(
+    const t = std.testing;
+    try t.expectEqualStrings("jail", modeName(.jail));
+    try t.expectEqual(
         api.ContainmentMode.restricted,
         parseModeStr("restricted").?,
     );
-    try std.testing.expect(parseModeStr("bogus") == null);
+    try t.expect(parseModeStr("bogus") == null);
+    try t.expectEqual(
+        api.ContainmentMode.restricted,
+        parseContainmentQueryJson(
+            t.allocator,
+            "{\"cid\":1,\"mode\":\"restricted\"}",
+        ).?,
+    );
+    try t.expect(parseContainmentQueryJson(t.allocator, "{bad") == null);
 }

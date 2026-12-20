@@ -22,7 +22,7 @@ const OpKind = enum {
     sync_http,
     read_file,
     run_cmd,
-    ssh_child,
+    child_ctrl,
     report_board,
     read_skill,
     read_skill_ref,
@@ -174,7 +174,7 @@ pub const ExecutionGatingInterlock = struct {
                 self.mutated_unverified = true;
                 self.ever_clean_exec = true;
             },
-            .read_file, .run_cmd, .ssh_child, .report_board => {
+            .read_file, .run_cmd, .child_ctrl, .report_board => {
                 self.mutated_unverified = false;
                 self.ever_clean_exec = true;
             },
@@ -220,7 +220,7 @@ pub const ExecutionGatingInterlock = struct {
                 a,
                 "[ExecutionGatingInterlock] Mutating actions ran without " ++
                     "a verification step. Run read_file, run_cmd, or " ++
-                    "ssh_child to verify before done=true. Checklist: {s}",
+                    "child_ctrl to verify before done=true. Checklist: {s}",
                 .{ov.checklistOrDefault()},
             ) catch null;
         }
@@ -306,7 +306,7 @@ test "autonomy/interlock: P5 error gate, mutation verify gate & caps" {
     ).?;
     defer t.allocator.free(r2);
     try t.expect(std.mem.indexOf(u8, r2, "verification step") != null);
-    il2.recordAction("ssh_child", true);
+    il2.recordAction("child_ctrl", true);
     try t.expect(il2.checkCompletionGateAlloc(
         t.allocator,
         &ov,

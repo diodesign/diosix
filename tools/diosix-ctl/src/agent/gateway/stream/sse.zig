@@ -12,7 +12,8 @@ const net_http = @import("../../../net/http.zig");
 const upstream = @import("../upstream.zig");
 
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
-const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_SSE_ANSWER_BYTES: usize = 256 * 1024;
 pub const SSE_HDR_PREFIX =
     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ++
     "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -169,6 +170,9 @@ fn consumeSseLine(
     if (ev.out_tokens) |v| acc.out_tokens = v;
     if (ev.actual_cost_micros) |v| acc.actual_cost_micros = v;
     if (ev.delta.len > 0) {
+        if (acc.answer.items.len +| ev.delta.len > MAX_SSE_ANSWER_BYTES) {
+            return error.ResponseTooLarge;
+        }
         try acc.answer.appendSlice(allocator, ev.delta);
         try sendSseDeltaFrame(allocator, cfd, hdr_sent, ev.delta);
     }
@@ -217,7 +221,11 @@ pub fn consumeSseFd(
         if (rr == E_INTR) continue;
         if (rr < 0) return error.UpstreamLlmFailed;
         if (rr == 0) break;
-        try line_buf.appendSlice(allocator, chunk[0..@intCast(rr)]);
+        const n: usize = @intCast(rr);
+        if (line_buf.items.len +| n > MAX_SSE_LINE_BYTES) {
+            return error.ResponseTooLarge;
+        }
+        try line_buf.appendSlice(allocator, chunk[0..n]);
     }
     if (!done and line_buf.items.len > 0) {
         _ = try consumeSseLine(allocator, line_buf.items, cfd, hdr_sent, acc);
@@ -272,6 +280,9 @@ fn finishNonSseJsonResponse(
         }
     }
     acc.saw_event = true;
+    if (acc.answer.items.len +| ans.len > MAX_SSE_ANSWER_BYTES) {
+        return error.ResponseTooLarge;
+    }
     try acc.answer.appendSlice(allocator, ans);
     try sendSseDeltaFrame(allocator, cfd, hdr_sent, ans);
 }
@@ -424,4 +435,34 @@ test "agent/gateway/stream/sse: parses SSE deltas, usage, and DONE" {
         "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n",
         "text/event-stream",
     ));
+
+    // DSX-053: cap total accumulated SSE answer bytes at 256 KiB.
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(@as(isize, 0), @as(
+        isize,
+        @bitCast(linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &pair,
+        )),
+    ));
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    var acc = StreamAcc{};
+    defer acc.deinit(t.allocator);
+    try acc.answer.appendNTimes(t.allocator, 'a', MAX_SSE_ANSWER_BYTES);
+    var hdr_sent = true;
+    try t.expectError(
+        error.ResponseTooLarge,
+        consumeSseLine(
+            t.allocator,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}",
+            pair[0],
+            &hdr_sent,
+            &acc,
+        ),
+    );
 }

@@ -20,7 +20,7 @@ default_unit_budget_usd = "1.50"
 provider = "auto"
 default_thinking = "low"
 poll_interval_sec = 2
-user_mode = "sudoer"
+user_mode = "non-sudoer"
 
 [[stewards]]
 id = "web-steward"
@@ -31,4 +31,4 @@ min_ram_mb = 192
 max_ram_mb = 384
 vcpus = 1
 allow_wan_egress = false
-agent_mode = "sudoer"
+agent_mode = "non-sudoer"

@@ -2,10 +2,11 @@
 name: diosix-workload-provisioning
 description: >-
   Multi-turn Observe-Act-Verify execution, attenuated :8080 APK and /v1/mission
-  sync, shell-free run_cmd and ssh_child validators, write_file, and sync_http.
+  sync, Charter-signed startup units, shell-free run_cmd, write_file, and
+  sync_http.
 license: MIT
 allowed-tools: >-
-  dsx-pkg dsx-ssh read_file write_file install_pkg run_cmd ssh_child sync_http
+  dsx-pkg read_file write_file install_pkg run_cmd sync_http
 ---
 # Workload Provisioning & Action Execution
 
@@ -24,10 +25,10 @@ or rejection rules for any JSON action.
   next turn.
 - **Action & Verify Turns (Act/Verify):** Emit up to 8 grounded actions
   (`spawn_vm`, `hold_vm`, `install_pkg`, `read_file`, `write_file`, `run_cmd`,
-  `ssh_child`, `sync_http`, `stop_vm`, `grant_quota`, `delegate_task`,
-  `report_board`). Leave `"done": false` when you need another turn to inspect
-  action output, or omit / set `"done": true` once verified; failed live-LLM
-  actions automatically continue up to 6 turns for recovery.
+  `sync_http`, `stop_vm`, `grant_quota`, `delegate_task`, `report_board`).
+  Leave `"done": false` when you need another turn to inspect action output, or
+  omit / set `"done": true` once verified; failed live-LLM actions
+  automatically continue up to 6 turns for recovery.
 - **Interactive Chat (`dsx agent chat`):** Emit `TOOL_CALL: {...}` lines for
   read-only `dsx_inspect` / `read_file` checks (automatic) or mutating actions
   (operator confirms `[y/N]` unless `--yes` is passed).
@@ -55,15 +56,11 @@ or rejection rules for any JSON action.
    `/usr/sbin/diosix-ctl`, `/sbin/ip`, `/usr/sbin/iptables`, `/sbin/apk`,
    `/usr/bin/wget`). Shell binaries (`sh`, `ash`, `dash`, `bash`, `zsh`) are
    always rejected.
-4. **`ssh_child`:** Blocked for protected VMs (`confidential`, `steward`,
-   `standby_root`, `trusted`). Prefer `argv` array (validated identically to
-   `run_cmd`, shell-escaped automatically). If using `cmd`, it MUST NOT mention
-   denied paths (`/dev/diosix`, `/etc/diosix`, `/var/lib/diosix/`, `.ssh`,
-   `authorized_keys`, `id_management`, `/etc/shadow`, `/etc/passwd`) or denied
-   binaries (`ssh`, `dbclient`, `dsx`, `doas`, `sudo`, `su`, `eval`, `export`),
-   backticks, unquoted `\r`, or arbitrary `$` variables (only `$PATH`, `$D`,
-   `$F`, `$!`, and `$(cat $F)` with safe `PATH=...`, `D=/var/lib/diosix-kv` or
-   `/tmp/...`, `F=$D/...` assignments are allowed).
+4. **Child Provisioning (Zero Inner-VM SSH):** Inner VMs disable Dropbear SSH
+   completely; `ssh_child` is removed. Provision child workloads declaratively
+   via Principal-signed `startup/units/<unit>.sh` verified on boot by `dsx
+   swarm guest-init`, and coordinate runtime state via `delegate_task` or
+   `sync_http`.
 5. **`sync_http`:** Requires `port >= 1024`, safe `key` (`[A-Za-z0-9_.-]`), and
    live unprotected `from_vm`/`to_vm` entries in `/run/diosix/guests.toml`.
 

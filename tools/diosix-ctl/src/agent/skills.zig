@@ -15,6 +15,8 @@ pub const MAX_SKILLS_LOADED: usize = 64;
 
 pub const direntName = loader.direntName;
 pub const openDirNoFollow = loader.openDirNoFollow;
+pub const openPathDirComponentsNoFollow = loader.openPathDirComponentsNoFollow;
+pub const openAbsoluteDirNoFollow = loader.openAbsoluteDirNoFollow;
 pub const readRegularFileNoFollow = loader.readRegularFileNoFollow;
 pub const listSkillsFromDirs = loader.listSkillsFromDirs;
 pub const listSkills = loader.listSkills;

@@ -106,13 +106,13 @@ if [ "$AUTO" -eq 1 ] && [ -z "$MODE" ]; then
         MODE="$M_MODE"
     elif grep -Eq '(^|[[:space:]])diosix\.agent=1($|[[:space:]])' \
          /proc/cmdline 2>/dev/null || [ "$TOML_EN" = "true" ]; then
-        MODE="${TOML_MODE:-sudoer}"
+        MODE="${TOML_MODE:-non-sudoer}"
     else
         MODE="off"
     fi
 fi
 
-[ -z "$MODE" ] && MODE="${TOML_MODE:-sudoer}"
+[ -z "$MODE" ] && MODE="${TOML_MODE:-non-sudoer}"
 [ "$MODE" = "off" ] && exit 0
 
 case "$MODE" in
@@ -122,9 +122,5 @@ case "$MODE" in
         exit 1
         ;;
 esac
-
-if [ "$MODE" = "sudoer" ] && [ ! -x /usr/bin/doas ]; then
-    apk add --no-cache doas >/dev/null 2>&1 || true
-fi
 
 exec "$DSX_BIN" agent start --mode "$MODE" --interval "$INTERVAL" >/dev/null

@@ -14,6 +14,9 @@ const net_http = @import("../../net/http.zig");
 const quota = @import("quota.zig");
 const sysconfig = @import("../../sysconfig.zig");
 pub const key_input = @import("key_input.zig");
+pub const validate = @import("models/validate.zig");
+
+pub const validateEndpointUrl = validate.validateEndpointUrl;
 
 const KeyOption = enum {
     @"--provider",
@@ -24,6 +27,7 @@ const KeyOption = enum {
     @"--stdin",
     @"--endpoint",
     @"-e",
+    @"--allow-local-endpoint",
     @"--model",
     @"--thinking",
     @"--no-probe",
@@ -138,10 +142,10 @@ pub fn cmdSetKey(
         return quota.failExit();
     }
     var prov_opt: ?cfg_mod.AgentProvider = null;
-    var key_val: []const u8 = "";
     var key_file_opt: ?[]const u8 = null;
     var use_stdin = false;
     var no_probe = false;
+    var allow_local_endpoint = false;
     var endpoint_opt: ?[]const u8 = null;
     var model_opt: ?[]const u8 = null;
     var thinking_opt: ?cfg_mod.ThinkingLevel = null;
@@ -156,10 +160,18 @@ pub fn cmdSetKey(
                     return quota.failExit();
                 prov_opt = std.meta.stringToEnum(cfg_mod.AgentProvider, v);
             },
-            .@"--key", .@"-k" => key_val = quota.takeArg(args, &i) orelse "",
+            .@"--key", .@"-k" => {
+                common.printStr(
+                    "Error: Passing API keys via --key/-k is forbidden " ++
+                        "(exposes secrets in /proc/<pid>/cmdline). Use " ++
+                        "--stdin, --key-file <0600-path>, or hidden TTY.\n",
+                );
+                return quota.failExit();
+            },
             .@"--key-file", .@"-f" => key_file_opt = quota.takeArg(args, &i),
             .@"--stdin" => use_stdin = true,
             .@"--no-probe" => no_probe = true,
+            .@"--allow-local-endpoint" => allow_local_endpoint = true,
             .@"--endpoint", .@"-e" => endpoint_opt = quota.takeArg(args, &i),
             .@"--model" => model_opt = quota.takeArg(args, &i),
             .@"--thinking" => {
@@ -193,9 +205,7 @@ pub fn cmdSetKey(
             allocator.free(raw);
         }
         file_creds = cfg_mod.parseCredentialsText(raw);
-    } else if (key_val.len == 0 and prov_opt != .policy and
-        prov_opt != .local)
-    {
+    } else if (prov_opt != .policy and prov_opt != .local) {
         var resolved = key_input.resolveAutoCredInputAlloc(allocator) catch |e|
             {
                 common.printApiError("Resolve credential input", e);
@@ -206,7 +216,7 @@ pub fn cmdSetKey(
         resolved.deinit(allocator);
     }
 
-    const eff_key = if (key_val.len > 0) key_val else file_creds.apiKey();
+    const eff_key = file_creds.apiKey();
     const eff_ep = endpoint_opt orelse
         if (file_creds.endpoint().len > 0) file_creds.endpoint() else null;
     const eff_mdl = model_opt orelse
@@ -222,9 +232,9 @@ pub fn cmdSetKey(
         (if (eff_key.len > 0) cfg_mod.AgentProvider.openrouter else {
             common.printStr(
                 "Usage: dsx agent set-key [--provider <openrouter|" ++
-                    "opencode|local|policy>] [--key-file <path> | --stdin " ++
-                    "| --key <secret>] [--endpoint <url>] [--model <id>] " ++
-                    "[--thinking <tier>] [--no-probe]\n",
+                    "opencode|local|policy>] [--key-file <0600-path> | " ++
+                    "--stdin] [--endpoint <url>] [--allow-local-endpoint] " ++
+                    "[--model <id>] [--thinking <tier>] [--no-probe]\n",
             );
             return quota.failExit();
         });
@@ -232,6 +242,12 @@ pub fn cmdSetKey(
     if (prov == .parent or prov == .auto) {
         common.printStr("Error: Invalid upstream secret provider.\n");
         return quota.failExit();
+    }
+    if (eff_ep) |ep| {
+        validateEndpointUrl(prov, ep, allow_local_endpoint) catch |e| {
+            common.printApiError("Validate upstream endpoint URL", e);
+            return quota.failExit();
+        };
     }
     unlinkModelsCache();
     creds.writeSecretFullCredentialsToPath(
@@ -406,6 +422,14 @@ pub fn cmdModels(
             );
             return quota.failExit();
         }
+        validateEndpointUrl(
+            base.resolved_provider,
+            base.endpoint(),
+            base.resolved_provider == .local,
+        ) catch |e| {
+            common.printApiError("Validate upstream endpoint URL", e);
+            return quota.failExit();
+        };
         const sum = probeLiveCatalogAlloc(allocator, client, &base) catch |e| {
             common.printApiError("Probe upstream BYOM catalog", e);
             return quota.failExit();
@@ -439,6 +463,7 @@ pub fn printTuiModelsSummary(
 
 test "agent/admin/models: option enums compile cleanly" {
     _ = key_input;
+    _ = validate;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
         KeyOption.@"--no-probe",

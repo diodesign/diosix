@@ -6,12 +6,11 @@
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
+const board_client = @import("../../board/client.zig");
 const charter_mod = @import("../../charter.zig");
 const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
 const console = @import("../../console.zig");
-const net_http = @import("../../net/http.zig");
-const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const admin = @import("../admin.zig");
 const cfg_mod = @import("../config.zig");
@@ -63,7 +62,6 @@ pub fn isExitCommand(trimmed: []const u8) bool {
 }
 
 fn handleBoardSlash(allocator: std.mem.Allocator, arg: []const u8) void {
-    const lo = ssh.parseIpv4("127.0.0.1") orelse return;
     if (arg.len > 0 and !common.isValidVmIdentifier(arg)) {
         common.printStr("Invalid board topic.\n");
         return;
@@ -73,17 +71,15 @@ fn handleBoardSlash(allocator: std.mem.Allocator, arg: []const u8) void {
     else
         (allocator.dupe(u8, "/v1/messages") catch return);
     defer allocator.free(url);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.requestLocal(
         allocator,
-        lo,
-        sysconfig.DEFAULT_BOARD_PORT,
         "GET",
         url,
         null,
         "",
         32 * 1024,
     ) catch {
-        common.printStr("Message board (:8485) unavailable.\n");
+        common.printStr("Message board unavailable.\n");
         return;
     };
     defer resp.deinit(allocator);
@@ -276,17 +272,13 @@ pub fn tryHandleSlashCommand(
         },
         .@"/set-key" => {
             if (arg.len > 0) {
-                const az = allocator.dupeSentinel(u8, arg, 0) catch return true;
-                defer {
-                    std.crypto.secureZero(u8, az);
-                    allocator.free(az);
-                }
-                const cargs = [_][*:0]const u8{ "set-key", "--key", az.ptr };
-                admin.cmdSetKey(allocator, client, &cargs, false);
-            } else {
-                const cargs = [_][*:0]const u8{"set-key"};
-                admin.cmdSetKey(allocator, client, &cargs, false);
+                common.printStr(
+                    "Note: inline /set-key arguments are ignored; " ++
+                        "enter credentials via the hidden prompt.\n",
+                );
             }
+            const cargs = [_][*:0]const u8{"set-key"};
+            admin.cmdSetKey(allocator, client, &cargs, false);
         },
         .@"/clear-key" => admin.cmdClearKey(client, false),
         .@"/clear" => {

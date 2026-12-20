@@ -57,7 +57,19 @@ fn handleGetStatus(
         return writeJsonErr(cfd, 500, "Internal Server Error", "load_failed");
     };
     defer st.deinit(allocator);
-    const body = allocator.print(
+    // DSX-056: child callers see only their visible message count (no global
+    // count or global head_hash covert signaling channel).
+    const body = if (caller_cid >= common.CID_FIRST_CHILD) blk: {
+        const vis_cnt = store.visibility.countVisibleEntries(
+            st.entries.items,
+            caller_cid,
+        );
+        break :blk allocator.print(
+            "{{\"ok\":true,\"caller_cid\":{d},\"message_count\":{d}," ++
+                "\"chain_valid\":{}}}\n",
+            .{ caller_cid, vis_cnt, st.chain_valid },
+        ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    } else allocator.print(
         "{{\"ok\":true,\"caller_cid\":{d},\"message_count\":{d}," ++
             "\"chain_valid\":{},\"head_hash\":\"{s}\"}}\n",
         .{ caller_cid, st.entries.items.len, st.chain_valid, st.head_hash },
@@ -224,7 +236,7 @@ fn handlePostMessage(
         "{{\"seq\":{d},\"ts\":{d},\"author_cid\":{d}," ++
             "\"target_cid\":{d},\"topic\":\"{s}\",\"hash\":\"{s}\"}}\n",
         .{
-            rcpt.seq,
+            rcpt.caller_seq,
             rcpt.ts,
             rcpt.author_cid,
             rcpt.target_cid,
@@ -287,11 +299,16 @@ pub fn handleBoardClient(
 
 pub fn runServer(port: u16, daemon: bool) !void {
     if (net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH) != null) return;
-    const listener = try net_http.DownstreamListener.open(port);
+    const listener = try net_http.DownstreamListener.openWithUnix(
+        port,
+        sysconfig.BOARD_SOCK_PATH,
+        0o660,
+        net_http.peer.unix.AGENT_GID,
+        true,
+    );
     if (daemon) {
-        const is_child = net_http.daemonizeDualServer(
-            listener.lo_fd,
-            listener.br_fd,
+        const is_child = net_http.peer.daemonizeListener(
+            &listener,
             sysconfig.BOARD_PID_PATH,
             sysconfig.BOARD_LOG_PATH,
         ) catch |err| {
@@ -316,9 +333,43 @@ pub fn runServer(port: u16, daemon: bool) !void {
     }
 }
 
-test "board/server: query parser extracts topic and since cleanly" {
+fn sendTestReqAlloc(
+    allocator: std.mem.Allocator,
+    cid: ?usize,
+    raw_req: []const u8,
+    pp: []const u8,
+    sp: []const u8,
+) ![]u8 {
+    var pair: [2]i32 = undefined;
+    const rc: isize = @bitCast(linux.socketpair(
+        linux.AF.UNIX,
+        linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+        0,
+        &pair,
+    ));
+    if (rc != 0) return error.SocketFailed;
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    try net_http.writeAllFd(pair[1], raw_req);
+    handleBoardClient(allocator, pair[0], cid, pp, sp);
+    _ = linux.shutdown(pair[0], linux.SHUT.WR);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [512]u8 = undefined;
+    while (true) {
+        const n: isize = @bitCast(linux.read(pair[1], &buf, buf.len));
+        if (n <= 0) break;
+        try out.appendSlice(allocator, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "board/server: DSX-056 status/seq isolation and DSX-044 CID_SELF deny" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
+    const a = t.allocator;
     try t.expectEqualStrings(
         "ops",
         extractQueryParam("topic=ops&since=7", "topic").?,
@@ -328,4 +379,50 @@ test "board/server: query parser extracts topic and since cleanly" {
         extractQueryParam("topic=ops&since=7", "since").?,
     );
     try t.expect(extractQueryParam("topic=ops", "since") == null);
+
+    store.policy.resetRateLimiterForTest();
+    const pp = ".zig-cache/test-bsrv-pol.toml";
+    const sp = ".zig-cache/test-bsrv-store.jsonl";
+    const lp = ".zig-cache/test-bsrv-store.jsonl.lock";
+    _ = linux.unlink(pp);
+    _ = linux.unlink(sp);
+    _ = linux.unlink(lp);
+    defer {
+        _ = linux.unlink(pp);
+        _ = linux.unlink(sp);
+        _ = linux.unlink(lp);
+    }
+
+    // DSX-044: CID_SELF (UID 1000) blocked from posting parent-only topics.
+    const self_task =
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n" ++
+        "Content-Length: 42\r\n\r\n" ++
+        "{\"topic\":\"task\",\"target_cid\":0,\"body\":\"x\"}";
+    const r_deny = try sendTestReqAlloc(a, common.CID_SELF, self_task, pp, sp);
+    defer a.free(r_deny);
+    try t.expect(std.mem.indexOf(u8, r_deny, "403 Forbidden") != null);
+
+    // DSX-056: CID 2 status before & after hidden CID 3 post is identical and
+    // omits head_hash; CID 2's first POST receives caller_seq 1, not 2.
+    const get_st = "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const st_before = try sendTestReqAlloc(a, 2, get_st, pp, sp);
+    defer a.free(st_before);
+    try t.expect(std.mem.indexOf(u8, st_before, "\"message_count\":0") != null);
+    try t.expect(std.mem.indexOf(u8, st_before, "head_hash") == null);
+
+    const post_ops =
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n" ++
+        "Content-Length: 41\r\n\r\n" ++
+        "{\"topic\":\"ops\",\"target_cid\":0,\"body\":\"a\"}";
+    const r3 = try sendTestReqAlloc(a, 3, post_ops, pp, sp);
+    defer a.free(r3);
+    try t.expect(std.mem.indexOf(u8, r3, "201 Created") != null);
+
+    const st_after = try sendTestReqAlloc(a, 2, get_st, pp, sp);
+    defer a.free(st_after);
+    try t.expectEqualStrings(st_before, st_after);
+
+    const r2 = try sendTestReqAlloc(a, 2, post_ops, pp, sp);
+    defer a.free(r2);
+    try t.expect(std.mem.indexOf(u8, r2, "\"seq\":1,") != null);
 }

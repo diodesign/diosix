@@ -147,6 +147,35 @@ pub fn cmdHostInfo(client: *api.DiosixClient, json_mode: bool) !void {
     printStr(out);
 }
 
+/// Validates host installation target disk and config paths uniformly across
+/// CLI flags and `--config` TOML files (DSX-121): rejects `/tmp/` targets and
+/// `..` / control-char traversal in `personal_image` and `llm_key_file`.
+pub fn validateHostInstallPlan(plan: *const installer.InstallPlan) !void {
+    if (!installer.isValidBlockDevicePath(plan.target_disk) or
+        std.mem.startsWith(u8, plan.target_disk, sysconfig.TMP_SLASH_PREFIX))
+    {
+        return error.InvalidTargetDisk;
+    }
+    if (!installer.isValidHostname(plan.hostname)) return error.InvalidHostname;
+    if (!installer.isValidEdition(plan.edition)) return error.InvalidEdition;
+    if (plan.personal_image.len > 0) {
+        if (!common.isSafeTomlBasicStr(plan.personal_image) or
+            std.mem.indexOf(u8, plan.personal_image, "..") != null or
+            std.mem.indexOfAny(u8, plan.personal_image, "\r\n") != null)
+        {
+            return error.InvalidPersonalImage;
+        }
+    }
+    if (plan.llm_key_file.len > 0) {
+        if (!common.isSafeTomlBasicStr(plan.llm_key_file) or
+            std.mem.indexOf(u8, plan.llm_key_file, "..") != null or
+            std.mem.indexOfAny(u8, plan.llm_key_file, "\r\n") != null)
+        {
+            return error.InvalidLlmKeyFile;
+        }
+    }
+}
+
 pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
     const allocator = std.heap.page_allocator;
@@ -320,14 +349,6 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     } else |_| {}
 
     if (disk_opt) |d| {
-        if (!installer.isValidBlockDevicePath(d)) {
-            printStr(
-                "Error: Invalid target disk path (must be /dev/<disk>, " ++
-                    "/tmp/<img>, or /var/lib/diosix/<img>).\n",
-            );
-            common.failExit();
-            return;
-        }
         plan.target_disk = d;
     } else if (!loaded_config_file or
         std.mem.eql(u8, plan.target_disk, sysconfig.DEFAULT_TARGET_DISK))
@@ -343,51 +364,35 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
         }
     }
 
-    if (hostname_opt) |hn| {
-        if (!installer.isValidHostname(hn)) {
-            printStr(
-                "Error: Invalid hostname (must be 1..64 RFC-1123 " ++
-                    "alphanumeric/hyphen characters).\n",
-            );
-            common.failExit();
-            return;
-        }
-        plan.hostname = hn;
-    }
-    if (edition_opt) |ed| {
-        if (!installer.isValidEdition(ed)) {
-            printStr(
-                "Error: Invalid edition (must be 'core', 'swarm', or " ++
-                    "'personal').\n",
-            );
-            common.failExit();
-            return;
-        }
-        plan.edition = ed;
-    }
-    if (personal_img_opt) |img| {
-        if (!common.isSafeTomlBasicStr(img) or
-            std.mem.indexOf(u8, img, "..") != null or
-            std.mem.indexOfAny(u8, img, "\r\n") != null)
-        {
-            printStr("Error: Invalid '--personal-image' path.\n");
-            common.failExit();
-            return;
-        }
-        plan.personal_image = img;
-    }
-    if (llm_key_file_opt) |kf| {
-        if (!common.isSafeTomlBasicStr(kf) or
-            std.mem.indexOf(u8, kf, "..") != null)
-        {
-            printStr("Error: Invalid '--llm-key-file' path.\n");
-            common.failExit();
-            return;
-        }
-        plan.llm_key_file = kf;
-    }
+    if (hostname_opt) |hn| plan.hostname = hn;
+    if (edition_opt) |ed| plan.edition = ed;
+    if (personal_img_opt) |img| plan.personal_image = img;
+    if (llm_key_file_opt) |kf| plan.llm_key_file = kf;
     if (personal_dma_trusted) plan.personal_dma_trusted = true;
     if (personal_auto_start) plan.personal_auto_start = true;
+
+    validateHostInstallPlan(&plan) catch |err| {
+        switch (err) {
+            error.InvalidTargetDisk => printStr(
+                "Error: Invalid target disk path (must be /dev/<disk> or " ++
+                    "/var/lib/diosix/<img>; /tmp/ is forbidden).\n",
+            ),
+            error.InvalidHostname => printStr(
+                "Error: Invalid hostname (must be 1..64 RFC-1123 chars).\n",
+            ),
+            error.InvalidEdition => printStr(
+                "Error: Invalid edition (must be core|swarm|personal).\n",
+            ),
+            error.InvalidPersonalImage => printStr(
+                "Error: Invalid 'personal_image' path.\n",
+            ),
+            error.InvalidLlmKeyFile => printStr(
+                "Error: Invalid 'llm_key_file' path.\n",
+            ),
+        }
+        common.failExit();
+        return;
+    };
 
     if (!plan.dry_run) {
         const rec_toml = try installer.allocInstallReceiptToml(allocator, plan);
@@ -408,8 +413,26 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     if (out.len > 0) printStr(out);
 }
 
-test "host: submodules are wired in" {
+test "host: submodules and DSX-121 install plan validation" {
     std.testing.refAllDecls(@This());
     _ = host_info;
     _ = host_pqc;
+    const t = std.testing;
+    var ok_plan = installer.InstallPlan{
+        .target_disk = "/dev/nvme0n1",
+        .personal_image = "/var/lib/diosix/images/desktop.img",
+    };
+    try validateHostInstallPlan(&ok_plan);
+    var tmp_plan = ok_plan;
+    tmp_plan.target_disk = "/tmp/fake.img";
+    try t.expectError(
+        error.InvalidTargetDisk,
+        validateHostInstallPlan(&tmp_plan),
+    );
+    var trav_plan = ok_plan;
+    trav_plan.personal_image = "/var/lib/diosix/images/../../etc/shadow";
+    try t.expectError(
+        error.InvalidPersonalImage,
+        validateHostInstallPlan(&trav_plan),
+    );
 }

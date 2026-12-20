@@ -76,6 +76,14 @@ pub fn recordTrustedTrace(
     store.appendTraceAndBackfill(a, .{}, &tr) catch {};
 }
 
+fn sanitizeLogToken(dst: []u8, src: []const u8) []const u8 {
+    const n: usize = @min(src.len, dst.len);
+    for (src[0..n], 0..) |c, i| {
+        dst[i] = if (c >= 0x20 and c < 0x7f) c else '_';
+    }
+    return dst[0..n];
+}
+
 pub fn logSimEvent(
     res: *const evolve.EvolveResult,
     m: []const u8,
@@ -83,16 +91,21 @@ pub fn logSimEvent(
 ) void {
     var pb: [common.MAX_PATH_LEN]u8 = undefined;
     const lp = common.toPathZ(sysconfig.AGENT_LOG_PATH, &pb) orelse return;
+    // DSX-063: O_NOFOLLOW prevents root symlink-following log writes.
     const fl: linux.O = .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     const fd_s: isize = @bitCast(linux.open(lp.ptr, fl, 0o640));
     if (fd_s < 0) return;
     const fd: i32 = @intCast(fd_s);
     defer _ = linux.close(fd);
+    var p_s: [16]u8 = undefined;
+    var m_s: [64]u8 = undefined;
+    var d_s: [64]u8 = undefined;
     var buf: [320]u8 = undefined;
     const msg = std.fmt.bufPrint(
         &buf,
@@ -100,10 +113,10 @@ pub fn logSimEvent(
         .{
             res.round,
             res.accepted,
-            res.problemId(),
+            sanitizeLogToken(&p_s, res.problemId()),
             @tagName(res.op),
-            m,
-            d,
+            sanitizeLogToken(&m_s, m),
+            sanitizeLogToken(&d_s, d),
         },
     ) catch return;
     _ = linux.write(fd, msg.ptr, msg.len);
@@ -322,6 +335,7 @@ fn runEvolveCmd(
         .candidates = pa.candidates,
         .thinking = pa.thinking,
         .dry_run = pa.dry_run,
+        .allow_text_guidelines = true,
     }) catch |e| {
         common.printApiError("Evolve harness via SIM", e);
         if (!@import("builtin").is_test) std.process.exit(1);

@@ -6,12 +6,12 @@
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
+const board_client = @import("../../board/client.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const ledger = @import("../ledger.zig");
 const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
-const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const appliance_quota = @import("../../swarm/appliance/quota.zig");
 
@@ -233,16 +233,13 @@ pub fn fetchUnreadChildAlertsAlloc(
     allocator: std.mem.Allocator,
     since_seq: u64,
 ) !std.json.Parsed([]const BoardEntryJson) {
-    const lo = ssh.parseIpv4("127.0.0.1") orelse return error.InvalidAddress;
     const req_path = try allocator.print(
         "/v1/messages?topic=alert&since={d}",
         .{since_seq},
     );
     defer allocator.free(req_path);
-    const resp = try net_http.httpClientRequest(
+    const resp = try board_client.requestLocal(
         allocator,
-        lo,
-        sysconfig.DEFAULT_BOARD_PORT,
         "GET",
         req_path,
         null,
@@ -287,7 +284,7 @@ pub fn postTaskReceipt(
         .{b_esc},
     ) catch return;
     defer allocator.free(req);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.requestByIp(
         allocator,
         board_ip,
         sysconfig.DEFAULT_BOARD_PORT,

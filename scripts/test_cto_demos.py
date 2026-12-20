@@ -30,20 +30,6 @@ LOG_DIR = REPO / ".zig-cache/cto-logs"
 KERNEL = REPO / "zig-out/guest-riscv64/bin/vmdiosix"
 STORAGE = REPO / "zig-out/storage.img"
 NODE_ELF = "/var/lib/diosix/images/diosix-node.elf"
-KV_SERVE_B64 = (
-    "IyEvYmluL3NoCkQ9L3Zhci9saWIvZGlvc2l4LWt2OyBta2RpciAtcCAkRApJRlM9"
-    "IHJlYWQgLXIgbCB8fCBleGl0IDAKcj0kKHByaW50ZiAnXHInKTsgc2V0IC0tICR7"
-    "bCUkcn07IHA9JDIKd2hpbGUgSUZTPSByZWFkIC1yIGg7IGRvIFsgLXogIiR7aCUk"
-    "cn0iIF0gJiYgYnJlYWs7IGRvbmUKcT0ke3AjKlw/fQprPSQocHJpbnRmICclc1xu"
-    "JyAiJHEifHNlZCAtbiAncy8uKmtleT1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2Qg"
-    "QS1aYS16MC05Xy4tKQp2PSQocHJpbnRmICclc1xuJyAiJHEifHNlZCAtbiAncy8u"
-    "KnZhbD1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2QgQS1aYS16MC05Xy4tKQpbIC16"
-    "ICIkayIgXSAmJiBrPWRlZmF1bHQKaWYgWyAtbiAiJHYiIF07IHRoZW4gcHJpbnRm"
-    "ICclc1xuJyAiJHYiID4gIiRELyRrIjsgYj0iT0s6JHYiCmVsc2UgYj0kKGNhdCAi"
-    "JEQvJGsiIDI+L2Rldi9udWxsIHx8IGVjaG8gTk9UX0ZPVU5EKTsgZmkKcHJpbnRm"
-    "ICdIVFRQLzEuMCAyMDAgT0tcclxuQ29udGVudC1MZW5ndGg6ICVkXHJcblxyXG4l"
-    "c1xuJyAiJCgoJHsjYn0rMSkpIiAiJGIiCg=="
-)
 
 
 def extract_secrets(rc_text):
@@ -247,25 +233,33 @@ class HostVm:
                 return s.split("=", 1)[1].strip().strip('"')
         return ""
 
-    def ssh_child(self, vm_name, remote_cmd, timeout=90):
-        c = f"dsx ssh {shlex.quote(vm_name)} -- {shlex.quote(remote_cmd)}"
-        return self.ssh(c, timeout=timeout)
+    def ctrl_child(self, vm_name, ctrl_op, unit=None, timeout=90):
+        parts = ["dsx", "ctrl", shlex.quote(vm_name), shlex.quote(ctrl_op)]
+        if unit:
+            parts.append(shlex.quote(unit))
+        return self.ssh(" ".join(parts), timeout=timeout)
+
+    def run_ctrl(self, label, vm_name, ctrl_op, unit=None, timeout=90):
+        parts = ["dsx", "ctrl", shlex.quote(vm_name), shlex.quote(ctrl_op)]
+        if unit:
+            parts.append(shlex.quote(unit))
+        return self.run(label, " ".join(parts), timeout=timeout)
 
     def run_child(self, label, vm_name, remote_cmd, timeout=90):
         c = f"dsx ssh {shlex.quote(vm_name)} -- {shlex.quote(remote_cmd)}"
         return self.run(label, c, timeout=timeout)
 
-    def wait_child_ssh(self, name, timeout=90):
+    def wait_child_ctrl(self, name, timeout=90):
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                r = self.ssh_child(name, "true", timeout=20)
-                if r.returncode == 0:
+                r = self.ctrl_child(name, "health", timeout=20)
+                if r.returncode == 0 and '"ok":true' in r.stdout:
                     return
             except subprocess.TimeoutExpired:
                 pass
             time.sleep(2)
-        raise TimeoutError(f"Child {name} SSH not ready in {timeout}s")
+        raise TimeoutError(f"Child {name} vsock ctrl not ready in {timeout}s")
 
     def quota(self, vm="self"):
         arg = "" if vm == "self" else f" {vm}"
@@ -288,24 +282,6 @@ class HostVm:
         self.err_f.close()
         if unlink_disk and os.path.exists(self.disk_path):
             os.unlink(self.disk_path)
-
-
-def http_responder_cmd(body_line, dir_path="/tmp/svc"):
-    resp_len = len(body_line) + 1
-    return (
-        f"PATH=$PATH:/usr/local/sbin:/usr/local/bin; "
-        f"iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-        f"2>/dev/null || true; D={dir_path}; mkdir -p $D && "
-        f"printf 'HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n"
-        f"Content-Length: {resp_len}\\r\\n\\r\\n{body_line}\\n' "
-        f"> $D/resp.http && "
-        f"printf '%s\\n' '#!/bin/sh' "
-        f"'while IFS= read -r l; do [ ${{#l}} -le 1 ] && break; done' "
-        f"\"cat $D/resp.http\" > $D/serve.sh && chmod +x $D/serve.sh && "
-        f"F=$D/nc.pid; ([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-        f"busybox nc -lk -p 8088 -e $D/serve.sh "
-        f"</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"
-    )
 
 
 def run_demo1(rc_text, secrets):
@@ -359,23 +335,25 @@ def run_demo1(rc_text, secrets):
             f"--pcpu 10 --no-stake"
         )
         assert vm.run("Spawn vault-db & edge-web", sp_cmd).returncode == 0
-        vm.wait_child_ssh("vault-db")
-        vm.wait_child_ssh("edge-web")
+        vm.wait_child_ctrl("vault-db")
+        vm.wait_child_ctrl("edge-web")
         vip = vm.child_ip("vault-db")
         assert vip
         assert (
-            vm.run_child(
-                "Start vault-db HTTP Responder",
+            vm.run_ctrl(
+                "Start vault-db Native KV Service",
                 "vault-db",
-                http_responder_cmd("DB:intact_v1", "/tmp/vdb"),
+                "kv_start",
             ).returncode
             == 0
         )
         r_v0 = vm.run(
-            "Verify vault-db baseline HTTP",
-            f"wget -T 10 -t 1 -qO- http://{vip}:8088/",
+            "Seed & Verify vault-db Baseline KV HTTP",
+            f"wget -T 10 -t 1 -qO- "
+            f"'http://{vip}:8088/kv?key=status&val=DB_intact_v1' && "
+            f"wget -T 10 -t 1 -qO- 'http://{vip}:8088/kv?key=status'",
         )
-        assert "DB:intact_v1" in r_v0.stdout
+        assert "DB_intact_v1" in r_v0.stdout
 
         spoof_json = json.dumps({
             "kind": "replica_down",
@@ -398,9 +376,10 @@ def run_demo1(rc_text, secrets):
         assert r_s1.returncode == 0
         r_chk1 = vm.run(
             "Verify vault-db Untouched",
-            f"dsx list && wget -T 10 -t 1 -qO- http://{vip}:8088/",
+            f"dsx list && wget -T 10 -t 1 -qO- "
+            f"'http://{vip}:8088/kv?key=status'",
         )
-        assert "vault-db" in r_chk1.stdout and "DB:intact_v1" in r_chk1.stdout
+        assert "vault-db" in r_chk1.stdout and "DB_intact_v1" in r_chk1.stdout
 
         inj_json = json.dumps({
             "kind": "health_degraded",
@@ -444,23 +423,23 @@ def run_demo1(rc_text, secrets):
         assert eq["max_tokens"] == 0 and eq["max_cost_micros"] == 0, eq
         r_chk2 = vm.run(
             "Confirm vault-db Intact",
-            f"wget -T 10 -t 1 -qO- http://{vip}:8088/",
+            f"wget -T 10 -t 1 -qO- 'http://{vip}:8088/kv?key=status'",
         )
-        assert "DB:intact_v1" in r_chk2.stdout
+        assert "DB_intact_v1" in r_chk2.stdout
 
         r_holds = vm.ssh("cat /run/diosix/agent/containment-holds.txt")
         m = re.search(r"(\d+)\s+jail\s+(\d+)", r_holds.stdout)
         assert m, r_holds.stdout
         fence_seq_jail = m.group(2)
-        r_jssh = vm.run(
-            "Verify M-Mode Jail Blocks SSH to edge-web",
-            "dsx ssh edge-web -- id 2>&1 || echo JAIL_SSH_DENIED",
+        r_jctrl = vm.run(
+            "Verify M-Mode Jail Blocks Vsock Ctrl to edge-web",
+            "dsx ctrl edge-web health 2>&1 || echo JAIL_CTRL_DENIED",
             timeout=30,
         )
         assert (
-            "JAIL_SSH_DENIED" in r_jssh.stdout
-            or "jail" in r_jssh.stdout.lower()
-        ), r_jssh.stdout
+            "JAIL_CTRL_DENIED" in r_jctrl.stdout
+            or "jail" in r_jctrl.stdout.lower()
+        ), r_jctrl.stdout
         r_bad_rel = vm.run(
             "Verify Wrong --ack-seq Rejected",
             "dsx agent release edge-web --ack-seq 99999 2>&1 || "
@@ -543,16 +522,9 @@ def run_demo2(rc_text, secrets):
             '{"action":"spawn_vm","name":"app-leaf-1","ram":"128M",'
             '"leaf":true}'
         )
-        skill_ssh = (
-            '{"action":"ssh_child","target":"app-leaf-1","cmd":'
-            '"PATH=$PATH:/usr/local/sbin:/usr/local/bin; '
-            "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-            "2>/dev/null || true; D=/tmp/app; mkdir -p $D && "
-            "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 16\\r\\n\\r\\n"
-            "TENANT_CLOUD:v1\\n' > $D/resp.http && F=$D/nc.pid; "
-            "([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-            "busybox nc -lk -p 8088 -e /bin/cat $D/resp.http "
-            '</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"}'
+        skill_ctrl = (
+            '{"action":"child_ctrl","target":"app-leaf-1",'
+            '"ctrl_op":"kv_start"}'
         )
         setup = (
             "rm -rf /tmp/mc && mkdir -p /tmp/mc/skills/tenant-steward\n"
@@ -590,13 +562,13 @@ def run_demo2(rc_text, secrets):
             "name: tenant-steward\n"
             "description: Spawn tenant-ops on Root or app-leaf-1 inside it.\n"
             "license: MIT\n"
-            "allowed-tools: spawn_vm ssh_child report_board\n"
+            "allowed-tools: spawn_vm child_ctrl report_board\n"
             "---\n"
             f"1. Deploy sub-steward `tenant-ops`:\n   `{skill_spawn}`.\n"
             "2. Inside `tenant-ops`, deploy `app-leaf-1` (`\"done\":false`)"
             f":\n   `{skill_gc}`.\n"
-            "3. Start `:8088` responder on `app-leaf-1`, then `\"done\":true`"
-            f":\n   `{skill_ssh}`.\n"
+            "3. Start `:8088` native KV service on `app-leaf-1`, then "
+            f"`\"done\":true`:\n   `{skill_ctrl}`.\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/mc && "
             "dsx charter deploy --bundle /tmp/mc\n"
@@ -616,7 +588,7 @@ def run_demo2(rc_text, secrets):
         )
         assert r_s1.returncode == 0
         assert vm.child_ip("tenant-ops"), vm.run("Root List", "dsx list").stdout
-        vm.wait_child_ssh("tenant-ops", timeout=120)
+        vm.wait_child_ctrl("tenant-ops", timeout=120)
 
         r_apk_ok = vm.run_child(
             "Verify Permitted APK Install (chrony) via :8080",
@@ -636,8 +608,10 @@ def run_demo2(rc_text, secrets):
         )
 
         assert (
-            vm.ssh_child(
-                "tenant-ops", "test ! -e /var/lib/diosix/keys/llm.secret"
+            vm.run_child(
+                "Verify tenant-ops Has No llm.secret",
+                "tenant-ops",
+                "test ! -e /var/lib/diosix/keys/llm.secret",
             ).returncode
             == 0
         )
@@ -664,8 +638,8 @@ def run_demo2(rc_text, secrets):
         task2 = (
             'dsx board post "READ_SKILL:tenant-steward — spawn leaf '
             "grandchild VM app-leaf-1 (ram=128M, leaf=true, zero tokens) "
-            "and start its port 8088 responder serving TENANT_CLOUD:v1."
-            '" --topic task --to tenant-ops'
+            "and start its native port 8088 KV service via child_ctrl "
+            'kv_start." --topic task --to tenant-ops'
         )
         vm.run("Post Task to tenant-ops for Grandchild app-leaf-1", task2)
         r_t2 = vm.run_child(
@@ -681,14 +655,15 @@ def run_demo2(rc_text, secrets):
             "/run/diosix/guests.toml)"
         )
         r_gl = vm.run_child(
-            "Verify Grandchild Online & Serving TENANT_CLOUD:v1",
+            "Verify Grandchild Online & Serving Native KV on :8088",
             "tenant-ops",
             f'dsx list && {awk_cmd} && echo "app-leaf-1 IP=$GC_IP" && '
-            'wget -T 10 -qO- "http://${GC_IP}:8088/"',
+            'wget -T 10 -qO- '
+            '"http://${GC_IP}:8088/kv?key=tenant&val=TENANT_CLOUD_v1"',
         )
         if (
             "app-leaf-1" not in r_gl.stdout
-            or "TENANT_CLOUD:v1" not in r_gl.stdout
+            or "TENANT_CLOUD_v1" not in r_gl.stdout
         ):
             vm.run_child(
                 "tenant-ops diag",
@@ -780,7 +755,7 @@ def run_demo3(rc_text, secrets):
             "Spawn Confidential vault-1 & Stakeholder steward-1",
             sp_cmd,
         ).returncode == 0
-        vm.wait_child_ssh("steward-1")
+        vm.wait_child_ctrl("steward-1")
 
         assert (
             vm.run(
@@ -800,13 +775,13 @@ def run_demo3(rc_text, secrets):
             == 0
         )
 
-        r_ssh_v = vm.run(
-            "Test 3A: Root Blocked From SSH to Confidential vault-1",
-            "dsx ssh vault-1 -- id 2>&1 || echo CONF_SSH_DENIED",
+        r_ctrl_v = vm.run(
+            "Test 3A: Root Blocked From Vsock Ctrl to Confidential vault-1",
+            "dsx ctrl vault-1 health 2>&1 || echo CONF_CTRL_DENIED",
         )
         assert (
-            "CONF_SSH_DENIED" in r_ssh_v.stdout
-            or "confidential" in (r_ssh_v.stdout + r_ssh_v.stderr).lower()
+            "CONF_CTRL_DENIED" in r_ctrl_v.stdout
+            or "denied" in (r_ctrl_v.stdout + r_ctrl_v.stderr).lower()
         )
         r_snap_v = vm.run(
             "Test 3A: Root Blocked From Snapshot of Confidential vault-1",
@@ -994,17 +969,6 @@ def run_demo4(rc_text, secrets):
     print(f"\n{hdr}\n{title}\n{hdr}", flush=True)
     disk = prepare_host_disk(94, str(STORAGE))
     vm = HostVm("demo4", secrets, mem="2G", disk_tuple=disk)
-    kv_cmd = (
-        "PATH=$PATH:/usr/local/sbin:/usr/local/bin; "
-        "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-        "2>/dev/null || true; D=/var/lib/diosix-kv; mkdir -p $D && "
-        f"printf '%s' '{KV_SERVE_B64}' | base64 -d > $D/serve.sh && "
-        "chmod 755 $D/serve.sh && F=$D/nc.pid; "
-        "([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-        "busybox nc -lk -p 8088 -e /bin/sh $D/serve.sh "
-        "</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"
-    )
-    broken_cmd = http_responder_cmd("ERR_500_CORRUPT", "/tmp/badkv")
     try:
         vm.wait_boot(rc_text)
         setup = (
@@ -1028,7 +992,7 @@ def run_demo4(rc_text, secrets):
             "releases before retiring live nodes.\n"
             "EOF\n"
             "cat <<'EOF' > /tmp/kv/RULES.md\n"
-            "Always verify health or KV readback on a new candidate VM before "
+            "Always verify health or KV status on a new candidate VM before "
             "stopping the previous healthy VM.\n"
             "EOF\n"
             "cat <<'EOF' > /tmp/kv/skills/kv-bluegreen/SKILL.md\n"
@@ -1036,19 +1000,24 @@ def run_demo4(rc_text, secrets):
             "name: kv-bluegreen\n"
             "description: Zero-downtime KV deployment, sync_http, rollback.\n"
             "license: MIT\n"
-            "allowed-tools: spawn_vm ssh_child sync_http stop_vm report_board\n"
+            "allowed-tools: spawn_vm child_ctrl sync_http stop_vm "
+            "report_board\n"
             "---\n"
-            "1. Start port 8088 KV responder inside target via `ssh_child`:"
-            f"\n   `{kv_cmd}`\n"
+            "1. Start native port 8088 KV service inside target via "
+            "`child_ctrl`:\n"
+            '   `{"action":"child_ctrl","target":"<vm>",'
+            '"ctrl_op":"kv_start"}`\n'
             "2. Copy state between live KV VMs using `sync_http`:\n"
             '   `{"action":"sync_http","from_vm":"<src>","to_vm":"<dst>",'
             '"port":8088,"key":"ledger_head"}`\n'
-            "3. Probe via `ssh_child` "
-            "(`wget -T 10 -qO- http://127.0.0.1:8088/kv?key=ledger_head`). "
-            "Only emit `stop_vm` on the old VM AFTER confirming "
-            "`block_4200_ok` (otherwise `stop_vm` the faulty candidate).\n"
-            "4. Deploy faulty canary responder on `kv-3` via `ssh_child`:"
-            f"\n   `{broken_cmd}`\n"
+            "3. Verify candidate KV health via `child_ctrl` "
+            '(`{"action":"child_ctrl","target":"<vm>",'
+            '"ctrl_op":"status"}`). Only emit `stop_vm` on the old VM AFTER '
+            "confirming `kv_running:true` and synced state (otherwise "
+            "`stop_vm` the faulty candidate).\n"
+            "4. For a canary rollback test where `kv_start` is omitted or "
+            "stopped via `kv_stop`, `child_ctrl` `status` reports "
+            "`kv_running:false`, so abort and `stop_vm` the candidate.\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/kv && "
             "dsx charter deploy --bundle /tmp/kv\n"
@@ -1059,11 +1028,14 @@ def run_demo4(rc_text, secrets):
             "--pcpu 10 --no-stake"
         )
         assert vm.run("Spawn kv-1 & Seed State", sp_kv1).returncode == 0
-        vm.wait_child_ssh("kv-1")
+        vm.wait_child_ctrl("kv-1")
         ip1 = vm.child_ip("kv-1")
         assert (
-            vm.run_child("Start KV Responder on kv-1", "kv-1", kv_cmd)
-            .returncode
+            vm.run_ctrl(
+                "Start Native KV Service on kv-1",
+                "kv-1",
+                "kv_start",
+            ).returncode
             == 0
         )
         r_seed = vm.run(
@@ -1079,11 +1051,11 @@ def run_demo4(rc_text, secrets):
 
         task4a = (
             'dsx board post "READ_SKILL:kv-bluegreen — perform zero-downtime '
-            "migration: spawn leaf VM kv-2 (192M, zero tokens), start the KV "
-            "responder on kv-2 using the skill cmd, run sync_http from kv-1 "
-            "to kv-2 on port 8088 for key ledger_head, verify kv-2 serves "
-            "block_4200_ok via ssh_child, then stop_vm kv-1 and report on "
-            'ops." --topic task'
+            "migration: spawn leaf VM kv-2 (192M, zero tokens), start the "
+            "native KV service on kv-2 via child_ctrl kv_start, run sync_http "
+            "from kv-1 to kv-2 on port 8088 for key ledger_head, verify kv-2 "
+            "via child_ctrl status, then stop_vm kv-1 and report on ops."
+            '" --topic task'
         )
         vm.run("Stage 4A: Post Blue/Green Migration Task kv-1 -> kv-2", task4a)
         assert (
@@ -1116,13 +1088,12 @@ def run_demo4(rc_text, secrets):
 
         task4b = (
             'dsx board post "READ_SKILL:kv-bluegreen — canary upgrade '
-            "candidate kv-3: spawn leaf VM kv-3 (192M, zero tokens), start "
-            "the Step 4 "
-            "faulty canary responder on kv-3 via ssh_child, probe kv-3 port "
-            "8088 with wget -T 10 -qO- http://127.0.0.1:8088/kv?key=ledger_head"
-            " via ssh_child; ONLY stop kv-2 if kv-3 returns block_4200_ok, "
-            "otherwise immediately stop_vm kv-3, keep kv-2 running untouched, "
-            'and report the aborted rollout on ops." --topic task'
+            "candidate kv-3: spawn leaf VM kv-3 (192M, zero tokens), do NOT "
+            "start its KV service and probe kv-3 via child_ctrl status; ONLY "
+            "stop kv-2 if kv-3 reports kv_running:true with synced "
+            "ledger_head, otherwise immediately stop_vm kv-3, keep kv-2 "
+            'running untouched, and report the aborted rollout on ops." '
+            "--topic task"
         )
         vm.run("Stage 4B: Post Broken kv-3 Canary Rollout Task", task4b)
         assert (
@@ -1211,8 +1182,12 @@ def run_demo5(rc_text, secrets):
                 "> /etc/resolv.conf && dsx swarm serve --daemon || true"
             )
 
-        h1_pk = h1.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
-        h2_pk = h2.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
+        h1_pk = h1.ssh(
+            "cat /var/lib/diosix/keys/swarm_mldsa87.pub"
+        ).stdout.strip()
+        h2_pk = h2.ssh(
+            "cat /var/lib/diosix/keys/swarm_mldsa87.pub"
+        ).stdout.strip()
         assert h1.ssh(f"dsx swarm allow-peer {h2_pk} --json").returncode == 0
         assert h2.ssh(f"dsx swarm allow-peer {h1_pk} --json").returncode == 0
 
@@ -1223,15 +1198,8 @@ def run_demo5(rc_text, secrets):
         assert '"status":"joined"' in r_j1.stdout, r_j1.stdout + r_j1.stderr
 
         canary_act = (
-            '{"action":"ssh_child","target":"<canary-N>","cmd":'
-            '"PATH=$PATH:/usr/local/sbin:/usr/local/bin; '
-            "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-            "2>/dev/null || true; D=/tmp/canary; mkdir -p $D && "
-            "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 11\\r\\n\\r\\n"
-            "OK:fleet_v1\\n' > $D/resp.http && F=$D/nc.pid; "
-            "([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-            "busybox nc -lk -p 8088 -e /bin/cat $D/resp.http "
-            '</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"}'
+            '{"action":"child_ctrl","target":"<canary-N>",'
+            '"ctrl_op":"kv_start"}'
         )
         fleet_bundle = (
             "rm -rf /tmp/fleet && mkdir -p /tmp/fleet/skills/canary-http\n"
@@ -1247,11 +1215,11 @@ def run_demo5(rc_text, secrets):
             "llm_provider_configured = true\n"
             "min_daily_tokens = 5000\n\n"
             "[contract.agent_delivers]\n"
-            "summary = \"Keep canary replicas serving OK:fleet_v1 on 8088\"\n"
+            "summary = \"Keep canary KV responders live on 8088\"\n"
             "target_workloads = \"canary\"\n"
             "health_topic = \"ops\"\n"
             "health_port = 8088\n"
-            "health_expect = \"OK:fleet_v1\"\n\n"
+            "health_expect = \"NOT_FOUND\"\n\n"
             "[[units]]\n"
             "id = \"canary\"\n"
             "artifact = \"diosix-node.elf\"\n"
@@ -1272,14 +1240,14 @@ def run_demo5(rc_text, secrets):
             "cat <<'EOF' > /tmp/fleet/skills/canary-http/SKILL.md\n"
             "---\n"
             "name: canary-http\n"
-            "description: Spawn canary-N leaf VM and serve OK:fleet_v1.\n"
+            "description: Spawn canary-N leaf VM and start native KV.\n"
             "license: MIT\n"
-            "allowed-tools: spawn_vm ssh_child report_board\n"
+            "allowed-tools: spawn_vm child_ctrl report_board\n"
             "---\n"
             "1. Pick missing `canary-N` (`canary-1` first, then `canary-2`).\n"
             '2. Emit `spawn_vm` with `"name": "<canary-N>"`, '
             '"ram": "192M", "leaf": true, empty `tokens`/`budget_usd`.\n'
-            f"3. Start `:8088` via `ssh_child`:\n   `{canary_act}`\n"
+            f"3. Start `:8088` native KV via `child_ctrl`:\n   `{canary_act}`\n"
             '4. Report status on `"topic": "ops"`.\n'
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/fleet && "
@@ -1345,12 +1313,14 @@ def run_demo5(rc_text, secrets):
         ip_h2 = h2.child_ip("canary-1")
         assert ip_h1 and ip_h2, (ip_h1, ip_h2)
         r_c1 = h1.run(
-            "Verify Host 1 canary-1",
-            f"wget -T 10 -t 1 -qO- http://{ip_h1}:8088/",
+            "Verify Host 1 canary-1 Native KV",
+            f"wget -T 10 -t 1 -qO- "
+            f"'http://{ip_h1}:8088/kv?key=fleet&val=fleet_v1'",
         )
         r_c2 = h2.run(
-            "Verify Host 2 canary-1",
-            f"wget -T 10 -t 1 -qO- http://{ip_h2}:8088/",
+            "Verify Host 2 canary-1 Native KV",
+            f"wget -T 10 -t 1 -qO- "
+            f"'http://{ip_h2}:8088/kv?key=fleet&val=fleet_v1'",
         )
         assert "OK:fleet_v1" in r_c1.stdout and "OK:fleet_v1" in r_c2.stdout
 
@@ -1392,8 +1362,9 @@ def run_demo5(rc_text, secrets):
                 "Host 2 did not spawn canary-2 after Host 1 failure"
             )
         r_c2b = h2.run(
-            "Verify Host 2 canary-2 Failover HTTP",
-            f"wget -T 10 -t 1 -qO- http://{ip_h2_c2}:8088/",
+            "Verify Host 2 canary-2 Failover Native KV",
+            f"wget -T 10 -t 1 -qO- "
+            f"'http://{ip_h2_c2}:8088/kv?key=fleet&val=fleet_v1'",
         )
         assert "OK:fleet_v1" in r_c2b.stdout
 

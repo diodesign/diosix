@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const api = @import("../api.zig");
 const skills = @import("../agent/skills.zig");
 const charter_mod = @import("../charter.zig");
@@ -20,48 +21,8 @@ pub const RoleKind = profile.RoleKind;
 pub const WorkloadProfile = profile.WorkloadProfile;
 pub const syncFromParentMission = sync.syncFromParentMission;
 
-pub const MissionRoute = union(enum) {
-    manifest,
-    instructions,
-    rules,
-    charter_toml,
-    startup,
-    skill_md: []const u8,
-    skill_ref: struct { name: []const u8, rel: []const u8 },
-};
-
-const StaticRouteKey = enum {
-    @"manifest.json",
-    @"instructions.md",
-    @"rules.md",
-    @"charter.toml",
-    @"startup.sh",
-};
-
-pub fn parseMissionRoute(url_path: []const u8) ?MissionRoute {
-    const pfx = "/v1/mission/";
-    if (!std.mem.startsWith(u8, url_path, pfx)) return null;
-    const rel = url_path[pfx.len..];
-    if (std.meta.stringToEnum(StaticRouteKey, rel)) |sk| {
-        return switch (sk) {
-            .@"manifest.json" => .manifest,
-            .@"instructions.md" => .instructions,
-            .@"rules.md" => .rules,
-            .@"charter.toml" => .charter_toml,
-            .@"startup.sh" => .startup,
-        };
-    }
-    const sk_pfx = "skills/";
-    if (!std.mem.startsWith(u8, rel, sk_pfx)) return null;
-    const after_sk = rel[sk_pfx.len..];
-    const slash = std.mem.indexOfScalar(u8, after_sk, '/') orelse return null;
-    const sk_name = after_sk[0..slash];
-    const sub = after_sk[slash + 1 ..];
-    if (!skills.isValidSkillName(sk_name)) return null;
-    if (std.mem.eql(u8, sub, "SKILL.md")) return .{ .skill_md = sk_name };
-    if (!skills.isSafeSubpath(sub)) return null;
-    return .{ .skill_ref = .{ .name = sk_name, .rel = sub } };
-}
+pub const MissionRoute = profile.MissionRoute;
+pub const parseMissionRoute = profile.parseMissionRoute;
 
 fn sendMissionText(
     cfd: i32,
@@ -142,8 +103,8 @@ fn handleManifestJson(
     sk_arr.append(allocator, ']') catch return;
 
     var rb: [common.MAX_PATH_LEN]u8 = undefined;
-    const has_inst = profile.bundleRelExists(prof.promptRel()) or
-        profile.bundleRelExists("INSTRUCTIONS.md");
+    const has_inst = prof.prompt_len > 0 and
+        profile.bundleRelExists(prof.promptRel());
     const has_rules = if (common.toPathZ(
         sysconfig.MISSION_RULES_PATH,
         &rb,
@@ -158,6 +119,9 @@ fn handleManifestJson(
     const a_esc = common.escapeJsonAlloc(allocator, prof.allowed_csv) catch
         return;
     defer allocator.free(a_esc);
+    const p_esc = common.escapeJsonAlloc(allocator, prof.promptRel()) catch
+        return;
+    defer allocator.free(p_esc);
     const s_esc = common.escapeJsonAlloc(allocator, prof.startupRel()) catch
         return;
     defer allocator.free(s_esc);
@@ -165,7 +129,8 @@ fn handleManifestJson(
     const body = allocator.print(
         "{{\"charter_id\":\"{s}\",\"version\":{d},\"unit\":\"{s}\"," ++
             "\"role\":\"{s}\",\"allowed_skills\":\"{s}\"," ++
-            "\"has_instructions\":{},\"has_rules\":{},\"has_startup\":{}," ++
+            "\"has_instructions\":{},\"prompt_path\":\"{s}\"," ++
+            "\"has_rules\":{},\"has_startup\":{}," ++
             "\"startup_path\":\"{s}\",\"skills\":{s}}}\n",
         .{
             id_esc,
@@ -174,6 +139,7 @@ fn handleManifestJson(
             @tagName(prof.role),
             a_esc,
             has_inst,
+            p_esc,
             has_rules,
             has_startup,
             s_esc,
@@ -182,6 +148,34 @@ fn handleManifestJson(
     ) catch return;
     defer allocator.free(body);
     sendMissionText(cfd, 200, "OK", "application/json", body, is_head);
+}
+
+fn serveInstructionsForProfile(
+    allocator: std.mem.Allocator,
+    cfd: i32,
+    prof: *const WorkloadProfile,
+    is_head: bool,
+) void {
+    // DSX-055: never fall back to Steward's own INSTRUCTIONS.md when a
+    // depth-2 unit prompt is absent — return 404.
+    if (prof.prompt_len == 0 or !profile.bundleRelExists(prof.promptRel())) {
+        return sendMissionText(
+            cfd,
+            404,
+            "Not Found",
+            "text/plain",
+            "Unit prompt absent\n",
+            is_head,
+        );
+    }
+    sendBundleFileOr404(
+        allocator,
+        cfd,
+        prof.promptRel(),
+        "text/markdown",
+        "Unit prompt absent\n",
+        is_head,
+    );
 }
 
 pub fn handleMissionRequest(
@@ -243,17 +237,41 @@ pub fn handleMissionRequest(
             &prof,
             is_head,
         ),
-        .instructions => {
-            const p = if (profile.bundleRelExists(prof.promptRel()))
-                prof.promptRel()
-            else
-                "INSTRUCTIONS.md";
+        .instructions => return serveInstructionsForProfile(
+            allocator,
+            cfd,
+            &prof,
+            is_head,
+        ),
+        .bundle_file => |rel| {
+            if (prof.role != .steward and prof.role != .root) {
+                return sendMissionText(
+                    cfd,
+                    403,
+                    "Forbidden",
+                    "text/plain",
+                    "Bundle propagation restricted to Stewards\n",
+                    is_head,
+                );
+            }
+            if (!profile.isStewardPropagableRel(rel) or
+                !profile.bundleHasSignedEntry(active, rel))
+            {
+                return sendMissionText(
+                    cfd,
+                    404,
+                    "Not Found",
+                    "text/plain",
+                    "Bundle file absent\n",
+                    is_head,
+                );
+            }
             return sendBundleFileOr404(
                 allocator,
                 cfd,
-                p,
-                "text/markdown",
-                "INSTRUCTIONS.md absent\n",
+                rel,
+                "text/plain",
+                "Bundle file absent\n",
                 is_head,
             );
         },
@@ -415,4 +433,37 @@ test "pkg/mission: route parser, traversal rejection & submodules" {
     try t.expect(
         parseMissionRoute("/v1/mission/skills/db-ops/secrets/k.txt") == null,
     );
+    const br = parseMissionRoute("/v1/mission/bundle/prompts/units/web.md").?;
+    try t.expectEqualStrings("prompts/units/web.md", br.bundle_file);
+    try t.expect(
+        parseMissionRoute("/v1/mission/bundle/INSTRUCTIONS.md") == null,
+    );
+    try t.expect(
+        parseMissionRoute("/v1/mission/bundle/../etc/passwd") == null,
+    );
+    // DSX-055: absent unit prompt returns HTTP 404 instead of Steward prompt.
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(@as(isize, 0), @as(
+        isize,
+        @bitCast(linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &pair,
+        )),
+    ));
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    var empty_p = WorkloadProfile{
+        .role = .unit,
+        .allowed_csv = try t.allocator.dupe(u8, ""),
+    };
+    defer empty_p.deinit(t.allocator);
+    serveInstructionsForProfile(t.allocator, pair[0], &empty_p, false);
+    var rb: [128]u8 = undefined;
+    const rn: isize = @bitCast(linux.read(pair[1], &rb, rb.len));
+    try t.expect(rn > 0);
+    try t.expect(std.mem.startsWith(u8, rb[0..@intCast(rn)], "HTTP/1.1 404 "));
 }

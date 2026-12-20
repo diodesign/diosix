@@ -7,11 +7,14 @@ const std = @import("std");
 const linux = std.os.linux;
 const sysconfig = @import("../../sysconfig.zig");
 const common = @import("../../common.zig");
-const skills = @import("../skills.zig");
+const actions_fs = @import("actions/fs.zig");
 
 pub const MAX_CAPTURE_BYTES: usize = 16384;
 pub const MAX_OFFLOAD_INLINE_BYTES: usize = 2048;
-pub const MAX_READ_FILE_BYTES: usize = 8192;
+pub const MAX_READ_FILE_BYTES: usize = actions_fs.MAX_READ_FILE_BYTES;
+pub const isSafeAgentReadPath = actions_fs.isSafeAgentReadPath;
+pub const readConfinedUnderDirResult = actions_fs.readConfinedUnderDirResult;
+pub const readConfinedFileResult = actions_fs.readConfinedFileResult;
 const MAX_MASKED_HEAD_BYTES: usize = 256;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
@@ -222,83 +225,6 @@ pub fn spawnCapturedSubprocess(
     return res;
 }
 
-pub fn isSafeAgentReadPath(path: []const u8) bool {
-    if (path.len < 2 or path.len >= 256 or path[0] != '/') return false;
-    for (path) |c| if (c == 0) return false;
-    for ([_][]const u8{ "//", "/./", "/../" }) |seq| {
-        if (std.mem.indexOf(u8, path, seq) != null) return false;
-    }
-    if (std.mem.endsWith(u8, path, "/..") or
-        std.mem.endsWith(u8, path, "/.")) return false;
-
-    const denied = "/keys/|.secret|/secrets|authorized_passkeys|" ++
-        "dev_authorized_keys|authorized_keys|id_management|" ++
-        "/root/.ssh|/etc/shadow";
-    var d_it = std.mem.splitScalar(u8, denied, '|');
-    while (d_it.next()) |tok| {
-        if (path.len < tok.len) continue;
-        for (0..path.len - tok.len + 1) |i| {
-            if (std.ascii.eqlIgnoreCase(path[i..][0..tok.len], tok)) {
-                return false;
-            }
-        }
-    }
-    const allowed = sysconfig.AGENT_WORK_DIR ++ "/|" ++
-        sysconfig.MISSION_BUNDLE_DIR ++ "/|" ++
-        sysconfig.BUILTIN_SKILLS_DIR ++ "/|/run/diosix/agent/state/";
-    var a_it = std.mem.splitScalar(u8, allowed, '|');
-    while (a_it.next()) |p| {
-        if (std.mem.startsWith(u8, path, p) and path.len > p.len) return true;
-    }
-    const lp = "/var/log/diosix";
-    if (std.mem.startsWith(u8, path, lp) and path.len > lp.len) {
-        const c = path[lp.len];
-        if (c == '-' or c == '.' or c == '/') return true;
-    }
-    return std.mem.eql(u8, path, sysconfig.CHARTER_AUDIT_LOG_PATH) or
-        std.mem.eql(u8, path, sysconfig.WHISPER_SPOOL_PATH) or
-        std.mem.eql(u8, path, "/etc/diosix/agent.toml");
-}
-
-pub fn readConfinedFileResult(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) ActionResult {
-    if (!isSafeAgentReadPath(path)) {
-        return makeResult(allocator, false, 1, "", "read_file path blocked");
-    }
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse
-        return makeResult(allocator, false, 1, "", "invalid file path");
-    const dir_s = if (slash == 0) "/" else path[0..slash];
-    const base = path[slash + 1 ..];
-    if (base.len == 0) return makeResult(allocator, false, 1, "", "empty name");
-    var dir_buf: [256]u8 = undefined;
-    const dir_z = common.toPathZ(dir_s, &dir_buf) orelse
-        return makeResult(allocator, false, 1, "", "path too long");
-    const o_f: linux.O = .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-    };
-    const dfd_s: isize = @bitCast(linux.open(dir_z.ptr, o_f, 0));
-    if (dfd_s < 0) return makeResult(allocator, false, 2, "", "open failed");
-    const dfd: linux.fd_t = @intCast(dfd_s);
-    defer _ = linux.close(dfd);
-
-    const rf = skills.readRegularFileNoFollow;
-    const data = rf(allocator, dfd, base, MAX_READ_FILE_BYTES) catch |err| {
-        return makeResult(
-            allocator,
-            false,
-            1,
-            "",
-            if (err == error.FileTooBig) "exceeds 8KiB" else "read error",
-        );
-    };
-    return .{ .ok = true, .exit_code = 0, .stdout = data };
-}
-
 pub const ObsEntry = struct {
     turn: usize,
     tool: []u8,
@@ -487,7 +413,7 @@ test "autonomy/capture: subprocess capture, path safety & ObsLog masking" {
     var r2 = makeResult(t.allocator, false, 1, "", "fresh-error-detail");
     defer r2.deinit(t.allocator);
     obs.record(1, "run_cmd", "list", &r1);
-    obs.record(2, "ssh_child", "kv-1", &r2);
+    obs.record(2, "child_ctrl", "kv-1", &r2);
     const rendered = try obs.formatContextAlloc();
     defer t.allocator.free(rendered);
     try t.expect(std.mem.indexOf(u8, rendered, "[masked") != null);

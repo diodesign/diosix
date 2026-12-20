@@ -197,26 +197,125 @@ def stage_images_and_apks(repo_root, staging_dir, node_elf):
     )
 
 
+def _find_debugfs():
+    found = shutil.which("debugfs")
+    if found:
+        return found
+    for cand in ("/usr/sbin/debugfs", "/sbin/debugfs"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def verify_ext4_root_ownership(img_path):
+    """Verify every inode inside a DIOSIX_DATA ext4 image is owned 0:0."""
+    dbg = _find_debugfs()
+    if not dbg:
+        return
+    queue = ["/"]
+    visited = set()
+    bad = []
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        res = subprocess.run(
+            [dbg, "-R", f"ls -l {cur}", str(img_path)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"debugfs failed inspecting '{cur}' in {img_path}"
+            )
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            try:
+                int(parts[0])
+                mode_oct = parts[1]
+                uid = int(parts[3])
+                gid = int(parts[4])
+            except ValueError:
+                continue
+            name = parts[-1]
+            if uid != 0 or gid != 0:
+                entry = name if cur == "/" else f"{cur}/{name}"
+                bad.append(f"{entry} ({uid}:{gid})")
+            if name in (".", "..", "lost+found"):
+                continue
+            # Directory mode in debugfs starts with '4' (e.g., 40755).
+            if mode_oct.startswith("4"):
+                nxt = f"/{name}" if cur == "/" else f"{cur}/{name}"
+                queue.append(nxt)
+    if bad:
+        sample = ", ".join(bad[:8])
+        raise RuntimeError(
+            f"DIOSIX_DATA non-root inode ownership detected (DSX-020): "
+            f"{sample}"
+        )
+
+
+def _unshare_root_works():
+    if not shutil.which("unshare"):
+        return False
+    res = subprocess.run(
+        ["unshare", "-r", "true"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
 def build_data_image(tmp_dir, staging_dir, req_data_mb):
     need_mb = dir_size_mb(staging_dir) + 96
     data_mb = max(req_data_mb, need_mb)
     data_img = tmp_dir / "data.img"
     run_cmd(["truncate", "-s", f"{data_mb}M", str(data_img)])
-    run_cmd(
-        [
-            "mke2fs",
-            "-F",
-            "-q",
-            "-t",
-            "ext4",
-            "-d",
-            str(staging_dir),
-            "-L",
-            "DIOSIX_DATA",
-            str(data_img),
-            f"{data_mb}M",
-        ]
-    )
+
+    mke2fs_argv = [
+        "mke2fs",
+        "-F",
+        "-q",
+        "-t",
+        "ext4",
+        "-E",
+        "root_owner=0:0",
+        "-d",
+        str(staging_dir),
+        "-L",
+        "DIOSIX_DATA",
+        str(data_img),
+        f"{data_mb}M",
+    ]
+    if os.geteuid() == 0:
+        run_cmd(["chown", "-R", "-h", "0:0", str(staging_dir)])
+        run_cmd(mke2fs_argv)
+    elif shutil.which("fakeroot"):
+        run_cmd(
+            [
+                "fakeroot",
+                "--",
+                "sh",
+                "-c",
+                'chown -R -h 0:0 "$1" && shift && exec "$@"',
+                "_",
+                str(staging_dir),
+                *mke2fs_argv,
+            ]
+        )
+    elif _unshare_root_works():
+        run_cmd(["unshare", "-r", "--", *mke2fs_argv])
+    else:
+        raise RuntimeError(
+            "Cannot create root-owned (0:0) DIOSIX_DATA ext4 image without "
+            "root privileges, fakeroot, or unshare -r (DSX-020)."
+        )
+
+    verify_ext4_root_ownership(data_img)
     return data_img, data_mb
 
 

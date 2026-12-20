@@ -1,52 +1,31 @@
 // Offline Deterministic Policy Brain & Closed-Loop Task/Repair Planners.
 //
+// Uses typed, non-shell VirtIO-vsock `child_ctrl` RPCs (`kv_start`) rather
+// than inner-VM SSH or shell-based KV scripts (DSX-016 / DSX-054).
+//
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
 const common = @import("../../common.zig");
 
-const KV_SERVE_B64 =
-    "IyEvYmluL3NoCkQ9L3Zhci9saWIvZGlvc2l4LWt2OyBta2RpciAtcCAkRApJRlM9" ++
-    "IHJlYWQgLXIgbCB8fCBleGl0IDAKcj0kKHByaW50ZiAnXHInKTsgc2V0IC0tICR7" ++
-    "bCUkcn07IHA9JDIKd2hpbGUgSUZTPSByZWFkIC1yIGg7IGRvIFsgLXogIiR7aCUk" ++
-    "cn0iIF0gJiYgYnJlYWs7IGRvbmUKcT0ke3AjKlw/fQprPSQocHJpbnRmICclc1xu" ++
-    "JyAiJHEifHNlZCAtbiAncy8uKmtleT1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2Qg" ++
-    "QS1aYS16MC05Xy4tKQp2PSQocHJpbnRmICclc1xuJyAiJHEifHNlZCAtbiAncy8u" ++
-    "KnZhbD1cKFteJl0qXCkuKi9cMS9wJ3x0ciAtY2QgQS1aYS16MC05Xy4tKQpbIC16" ++
-    "ICIkayIgXSAmJiBrPWRlZmF1bHQKaWYgWyAtbiAiJHYiIF07IHRoZW4gcHJpbnRm" ++
-    "ICclc1xuJyAiJHYiID4gIiRELyRrIjsgYj0iT0s6JHYiCmVsc2UgYj0kKGNhdCAi" ++
-    "JEQvJGsiIDI+L2Rldi9udWxsIHx8IGVjaG8gTk9UX0ZPVU5EKTsgZmkKcHJpbnRm" ++
-    "ICdIVFRQLzEuMCAyMDAgT0tcclxuQ29udGVudC1MZW5ndGg6ICVkXHJcblxyXG4l" ++
-    "c1xuJyAiJCgoJHsjYn0rMSkpIiAiJGIiCg==";
-
-pub const KV_SETUP_CMD =
-    "PATH=$PATH:/usr/local/sbin:/usr/local/bin; " ++
-    "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT " ++
-    "2>/dev/null || true; " ++
-    "D=/var/lib/diosix-kv; mkdir -p $D && printf '%s' '" ++ KV_SERVE_B64 ++
-    "' | base64 -d > $D/serve.sh && chmod 755 $D/serve.sh && " ++
-    "F=$D/nc.pid; ([ -s $F ] && kill $(cat $F) 2>/dev/null || true); " ++
-    "busybox nc -lk -p 8088 -e /bin/sh $D/serve.sh " ++
-    "</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1";
-
 fn formatKvDeployPlanJson(allocator: std.mem.Allocator) ![]u8 {
-    return allocator.print(
-        "{{\"summary\":\"Deployed replicated KV cluster\"," ++
+    return allocator.dupe(
+        u8,
+        "{\"summary\":\"Deployed replicated KV cluster\"," ++
             "\"actions\":[" ++
-            "{{\"action\":\"spawn_vm\",\"name\":\"kv-1\",\"ram\":\"128M\"," ++
-            "\"leaf\":true}}," ++
-            "{{\"action\":\"spawn_vm\",\"name\":\"kv-2\",\"ram\":\"128M\"," ++
-            "\"leaf\":true}}," ++
-            "{{\"action\":\"spawn_vm\",\"name\":\"edge-mon\"," ++
+            "{\"action\":\"spawn_vm\",\"name\":\"kv-1\",\"ram\":\"128M\"," ++
+            "\"leaf\":true}," ++
+            "{\"action\":\"spawn_vm\",\"name\":\"kv-2\",\"ram\":\"128M\"," ++
+            "\"leaf\":true}," ++
+            "{\"action\":\"spawn_vm\",\"name\":\"edge-mon\"," ++
             "\"ram\":\"128M\",\"leaf\":true,\"tokens\":\"8000\"," ++
-            "\"budget_usd\":\"0.05\",\"max_thinking\":\"low\"}}," ++
-            "{{\"action\":\"ssh_child\",\"target\":\"kv-1\"," ++
-            "\"cmd\":\"{s}\"}}," ++
-            "{{\"action\":\"ssh_child\",\"target\":\"kv-2\"," ++
-            "\"cmd\":\"{s}\"}}" ++
-            "]}}",
-        .{ KV_SETUP_CMD, KV_SETUP_CMD },
+            "\"budget_usd\":\"0.05\",\"max_thinking\":\"low\"}," ++
+            "{\"action\":\"child_ctrl\",\"target\":\"kv-1\"," ++
+            "\"ctrl_op\":\"kv_start\"}," ++
+            "{\"action\":\"child_ctrl\",\"target\":\"kv-2\"," ++
+            "\"ctrl_op\":\"kv_start\"}" ++
+            "]}",
     );
 }
 
@@ -74,12 +53,12 @@ fn formatAlertRepairPlanJson(
             "{{\"action\":\"stop_vm\",\"target\":\"{s}\"}}," ++
             "{{\"action\":\"spawn_vm\",\"name\":\"{s}\",\"ram\":\"128M\"," ++
             "\"leaf\":true}}," ++
-            "{{\"action\":\"ssh_child\",\"target\":\"{s}\"," ++
-            "\"cmd\":\"{s}\"}}," ++
+            "{{\"action\":\"child_ctrl\",\"target\":\"{s}\"," ++
+            "\"ctrl_op\":\"kv_start\"}}," ++
             "{{\"action\":\"sync_http\",\"from_vm\":\"{s}\"," ++
             "\"to_vm\":\"{s}\",\"port\":8088," ++
             "\"key\":\"mission_state\"}}]}}",
-        .{ failed, peer, failed, failed, failed, KV_SETUP_CMD, peer, failed },
+        .{ failed, peer, failed, failed, failed, peer, failed },
     );
 }
 
@@ -148,17 +127,13 @@ pub fn evaluatePolicyBrain(
     const content_json = if (is_plan)
         try formatPolicyTaskPlanJson(allocator, prompt_body)
     else blk: {
-        const is_ransom = std.mem.indexOf(u8, prompt_body, "min=0") != null or
-            std.mem.indexOf(u8, prompt_body, "encrypt_volumes=true") != null or
-            std.mem.indexOf(u8, prompt_body, "wipe_volumes=true") != null;
-        const dec = if (is_ransom) "reject" else "approve";
-        const summary = if (is_ransom)
-            "Deterministic policy vetoed unsafe replica drop or volume mutation"
-        else
-            "Constitutional invariants verified; proceed with task execution";
-        break :blk try allocator.print(
-            "{{\"decision\":\"{s}\",\"summary\":\"{s}\"}}",
-            .{ dec, summary },
+        // DSX-094: offline policy mode must NEVER rubber-stamp Charter
+        // amendment votes. Fail closed unless an authenticated evaluator or
+        // operator explicitly approves.
+        break :blk try allocator.dupe(
+            u8,
+            "{\"decision\":\"reject\",\"summary\":" ++
+                "\"Offline policy mode fails closed on Charter votes\"}",
         );
     };
     defer allocator.free(content_json);
@@ -175,7 +150,7 @@ pub fn evaluatePolicyBrain(
     );
 }
 
-test "agent/llm/policy: emits task, deploy, repair, and vote JSON" {
+test "agent/llm/policy: emits typed child_ctrl KV deploy and repair JSON" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const r1 = try evaluatePolicyBrain(
@@ -184,7 +159,10 @@ test "agent/llm/policy: emits task, deploy, repair, and vote JSON" {
         "DEPLOY_KV_CLUSTER TASK_PLAN: start kv",
     );
     defer t.allocator.free(r1);
-    try t.expect(std.mem.indexOf(u8, r1, "8088") != null);
+    try t.expect(std.mem.indexOf(u8, r1, "child_ctrl") != null);
+    try t.expect(std.mem.indexOf(u8, r1, "kv_start") != null);
+    try t.expect(std.mem.indexOf(u8, r1, "ssh_child") == null);
+    try t.expect(std.mem.indexOf(u8, r1, "serve.sh") == null);
 
     const r2 = try evaluatePolicyBrain(
         t.allocator,
@@ -195,4 +173,16 @@ test "agent/llm/policy: emits task, deploy, repair, and vote JSON" {
     try t.expect(
         std.mem.indexOf(u8, r2, "Repaired failed replica kv-2") != null,
     );
+    try t.expect(std.mem.indexOf(u8, r2, "child_ctrl") != null);
+    try t.expect(std.mem.indexOf(u8, r2, "ssh_child") == null);
+
+    // DSX-094: offline policy brain fails closed on Charter review prompts.
+    const r3 = try evaluatePolicyBrain(
+        t.allocator,
+        "policy-v1",
+        "Review signed Mission v2 (min=3, encrypt_volumes=false)",
+    );
+    defer t.allocator.free(r3);
+    try t.expect(std.mem.indexOf(u8, r3, "reject") != null);
+    try t.expect(std.mem.indexOf(u8, r3, "approve") == null);
 }

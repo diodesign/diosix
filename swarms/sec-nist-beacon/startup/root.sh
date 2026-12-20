@@ -310,7 +310,7 @@ check_once() {
     running=false
     [ "$cid" -gt 0 ] && running=true
 
-    msgs=$(wget -T 2 -qO- http://127.0.0.1:8485/v1/messages 2>/dev/null || true)
+    msgs=$("$DSX_BIN" board list --local --json 2>/dev/null || true)
     lines=$(printf '%s' "$msgs" | sed 's/},{/}\n{/g')
     disc_lines=$(printf '%s\n' "$lines" | awk -v c="$cid" '
         c > 0 && match($0, /"author_cid":[0-9]+/) {
@@ -387,7 +387,7 @@ chmod 0755 /usr/local/bin/beacon-arbiter
 /usr/local/bin/beacon-arbiter check >/dev/null || true
 
 if [ -f /etc/diosix/agent.toml ]; then
-    BINS="/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,/usr/bin/wget,"
+    BINS="/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,"
     BINS="${BINS}/usr/local/bin/beacon-lockdown,/usr/local/bin/beacon-arbiter"
     sed -i "s|^allowed_exec_bins = .*|allowed_exec_bins = \"${BINS}\"|" \
         /etc/diosix/agent.toml

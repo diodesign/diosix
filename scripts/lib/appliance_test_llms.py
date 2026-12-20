@@ -10,33 +10,11 @@ import json
 import re
 import sys
 import threading
-import time
 
 sys.dont_write_bytecode = True
 
 HOST_GW = "10.0.2.2"
 NIST_PULSE = "a" * 128
-
-HELLO_LEAF_CMD = (
-    "PATH=$PATH:/usr/local/sbin:/usr/local/bin; "
-    "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-    "2>/dev/null || true; D=/tmp/hello; mkdir -p $D && "
-    "printf 'HTTP/1.0 200 OK\\r\\nConnection: close\\r\\n"
-    "Content-Type: text/html\\r\\nContent-Length: 21\\r\\n\\r\\n"
-    "<h1>hello world</h1>\\n' > $D/resp.http && "
-    "printf '%s\\n' '#!/bin/sh' "
-    "'while IFS= read -r l; do [ ${#l} -le 1 ] && break; done' "
-    '"cat $D/resp.http" > $D/serve.sh && chmod +x $D/serve.sh && '
-    "F=$D/nc.pid; ([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-    "busybox nc -lk -p 8088 -e $D/serve.sh "
-    "</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"
-)
-
-TODO_LEAF_CMD = (
-    "D=/tmp/td; mkdir -p $D && "
-    "wget -qO $D/setup.sh http://10.0.4.1:8099/setup.sh && "
-    "chmod 755 $D/setup.sh && /bin/sh $D/setup.sh"
-)
 
 
 def jresp(summary, done, actions=None):
@@ -203,28 +181,20 @@ def hello_llm(st, sys_m, usr_m):
                     }
                 ],
             )
-        if "ssh_child(hello-leaf) ok exit=0" in ctx:
-            return jresp(
-                "Verify hello-leaf HTTP and report.",
-                True,
-                [
-                    {
-                        "action": "run_cmd",
-                        "argv": ["/usr/local/bin/hello-monitor"],
-                    },
-                    {
-                        "action": "report_board",
-                        "topic": "ops",
-                        "body": "HELLO_TREE_READY",
-                    },
-                ],
-            )
-        time.sleep(2.5)
         return jresp(
-            "Start hello httpd in leaf.",
-            False,
-            [{"action": "ssh_child", "target": "hello-leaf",
-              "cmd": HELLO_LEAF_CMD}],
+            "Verify hello-leaf HTTP and report.",
+            True,
+            [
+                {
+                    "action": "run_cmd",
+                    "argv": ["/usr/local/bin/hello-monitor"],
+                },
+                {
+                    "action": "report_board",
+                    "topic": "ops",
+                    "body": "HELLO_TREE_READY",
+                },
+            ],
         )
     return jresp("ok", True)
 
@@ -249,7 +219,7 @@ def todo_llm(st, sys_m, usr_m):
 
     if "todo-steward" in sys_m:
         if "RESTART_HTTPD" in usr_m:
-            if "ssh_child(todo-leaf) ok exit=0" in ctx:
+            if "child_ctrl(todo-leaf) ok exit=0" in ctx:
                 return jresp(
                     "Confirmed todo-httpd restarted.",
                     True,
@@ -262,13 +232,14 @@ def todo_llm(st, sys_m, usr_m):
                     ],
                 )
             return jresp(
-                "Restart todo-httpd inside todo-leaf.",
+                "Reload todo-leaf unit via vsock child_ctrl.",
                 False,
                 [
                     {
-                        "action": "ssh_child",
+                        "action": "child_ctrl",
                         "target": "todo-leaf",
-                        "cmd": "/usr/local/bin/restart-todo-httpd.sh",
+                        "ctrl_op": "reload_unit",
+                        "unit": "todo-leaf",
                     }
                 ],
             )
@@ -286,28 +257,20 @@ def todo_llm(st, sys_m, usr_m):
                     }
                 ],
             )
-        if "ssh_child(todo-leaf) ok exit=0" in ctx:
-            return jresp(
-                "Verify ext4 todo API and report.",
-                True,
-                [
-                    {
-                        "action": "run_cmd",
-                        "argv": ["/usr/local/bin/todo-monitor"],
-                    },
-                    {
-                        "action": "report_board",
-                        "topic": "ops",
-                        "body": "TODO_TREE_READY",
-                    },
-                ],
-            )
-        time.sleep(2.5)
         return jresp(
-            "Install ext4 todo server on leaf.",
-            False,
-            [{"action": "ssh_child", "target": "todo-leaf",
-              "cmd": TODO_LEAF_CMD}],
+            "Verify ext4 todo API and report.",
+            True,
+            [
+                {
+                    "action": "run_cmd",
+                    "argv": ["/usr/local/bin/todo-monitor"],
+                },
+                {
+                    "action": "report_board",
+                    "topic": "ops",
+                    "body": "TODO_TREE_READY",
+                },
+            ],
         )
     return jresp("ok", True)
 

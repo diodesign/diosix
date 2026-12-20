@@ -115,8 +115,13 @@ pub fn reserveInferenceAt(
             ml.state.tpm_limit,
             res_tok,
         );
-        ml.state.self_reserved_tokens +|= res_tok;
-        ml.state.self_reserved_cost_micros +|= res_cost;
+        const rid = try ml.addInflight(
+            allocator,
+            common.CID_PARENT,
+            res_tok,
+            res_cost,
+            now_sec +| store.STALE_RESERVE_SEC,
+        );
         ml.state.last_reserve_sec = now_sec;
         try store.writeManagedLedger(allocator, &ml, custom_path);
         return .{
@@ -126,6 +131,7 @@ pub fn reserveInferenceAt(
             .reserved_cost_micros = res_cost,
             .window_min = ml.state.window_min,
             .global_window_min = ml.state.window_min,
+            .reserve_id = rid,
         };
     }
 
@@ -147,8 +153,17 @@ pub fn reserveInferenceAt(
     const child_cost_over = !zero_cost_prov and
         (c.used_cost_micros +| c.reserved_cost_micros +| res_cost >
             c.max_cost_micros);
+    // DSX-099: also enforce node self_max_* ceilings on active child reserves.
+    const tot = ml.sumAllSpend();
+    const child_tok_only = has_parent and
+        ml.state.self_max_tokens > 0 and
+        ml.state.self_max_cost_micros == 0;
+    const node_cost_over = !zero_cost_prov and !child_tok_only and
+        (ml.state.self_max_cost_micros == 0 or
+            tot.cost +| res_cost > ml.state.self_max_cost_micros);
     if (c.used_tokens +| c.reserved_tokens +| res_tok > c.max_tokens or
-        child_cost_over)
+        child_cost_over or ml.state.self_max_tokens == 0 or
+        tot.tok +| res_tok > ml.state.self_max_tokens or node_cost_over)
     {
         return error.QuotaExceeded;
     }
@@ -170,9 +185,14 @@ pub fn reserveInferenceAt(
         ml.state.tpm_limit,
         res_tok,
     );
-    c.reserved_tokens +|= res_tok;
-    c.reserved_cost_micros +|= res_cost;
     c.last_reserve_sec = now_sec;
+    const rid = try ml.addInflight(
+        allocator,
+        caller_cid,
+        res_tok,
+        res_cost,
+        now_sec +| store.STALE_RESERVE_SEC,
+    );
     try store.writeManagedLedger(allocator, &ml, custom_path);
     return .{
         .caller_cid = caller_cid,
@@ -181,6 +201,7 @@ pub fn reserveInferenceAt(
         .reserved_cost_micros = res_cost,
         .window_min = c.window_min,
         .global_window_min = ml.state.window_min,
+        .reserve_id = rid,
     };
 }
 
@@ -209,8 +230,12 @@ pub fn settleInferenceWithCost(
         ));
 
     if (res.caller_cid == common.CID_PARENT) {
-        ml.state.self_reserved_tokens -|= res.reserved_tokens;
-        ml.state.self_reserved_cost_micros -|= res.reserved_cost_micros;
+        if (res.reserve_id != 0) {
+            _ = ml.releaseInflight(common.CID_PARENT, res.reserve_id);
+        } else {
+            ml.state.self_reserved_tokens -|= res.reserved_tokens;
+            ml.state.self_reserved_cost_micros -|= res.reserved_cost_micros;
+        }
         ml.state.self_used_tokens +|= actual_tok;
         ml.state.self_used_cost_micros +|= actual_cost;
         if (ml.state.window_min == res.global_window_min and
@@ -234,10 +259,14 @@ pub fn settleInferenceWithCost(
         };
     }
 
+    if (res.reserve_id != 0) {
+        _ = ml.releaseInflight(res.caller_cid, res.reserve_id);
+    } else if (ml.findChildMut(res.caller_cid)) |c0| {
+        c0.reserved_tokens -|= res.reserved_tokens;
+        c0.reserved_cost_micros -|= res.reserved_cost_micros;
+    }
     const c = ml.findChildMut(res.caller_cid) orelse
         return error.ChildNotFound;
-    c.reserved_tokens -|= res.reserved_tokens;
-    c.reserved_cost_micros -|= res.reserved_cost_micros;
     c.used_tokens +|= actual_tok;
     c.used_cost_micros +|= actual_cost;
     if (c.window_min == res.window_min and res.reserved_tokens > actual_tok) {
@@ -289,7 +318,9 @@ pub fn abortInference(
     defer lk.release();
     var ml = store.readManagedLedger(allocator, custom_path) catch return;
     defer ml.deinit(allocator);
-    if (res.caller_cid == common.CID_PARENT) {
+    if (res.reserve_id != 0) {
+        _ = ml.releaseInflight(res.caller_cid, res.reserve_id);
+    } else if (res.caller_cid == common.CID_PARENT) {
         ml.state.self_reserved_tokens -|= res.reserved_tokens;
         ml.state.self_reserved_cost_micros -|= res.reserved_cost_micros;
     } else if (ml.findChildMut(res.caller_cid)) |c| {
@@ -304,6 +335,7 @@ pub const grantChildQuota = grant.grantChildQuota;
 test "agent/ledger: conservation, zero default, reserve and settle" {
     _ = grant;
     _ = store;
+    _ = @import("ledger/tests.zig");
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;

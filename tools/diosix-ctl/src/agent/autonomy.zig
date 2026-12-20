@@ -6,6 +6,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../api.zig");
+const board_client = @import("../board/client.zig");
 const cfg_mod = @import("config.zig");
 const capture = @import("autonomy/capture.zig");
 const common = @import("../common.zig");
@@ -349,7 +350,7 @@ pub fn isExecutableBoardTask(
     author_cid: usize,
     target_cid: usize,
 ) bool {
-    if (author_cid >= common.CID_FIRST_CHILD) return false;
+    if (author_cid != common.CID_PARENT) return false;
     if (has_parent) return target_cid >= common.CID_FIRST_CHILD;
     return target_cid < common.CID_FIRST_CHILD;
 }
@@ -365,9 +366,10 @@ pub fn processBoardTasks(
     else
         (ssh.parseIpv4("127.0.0.1") orelse return);
 
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.request(
         allocator,
-        board_ip,
+        client,
+        has_p,
         sysconfig.DEFAULT_BOARD_PORT,
         "GET",
         "/v1/messages?topic=task",
@@ -447,6 +449,7 @@ test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     try t.expect(hasCompletedSeq(12, seq_p));
     try t.expect(!hasCompletedSeq(1, seq_p));
     try t.expect(!isExecutableBoardTask(false, 2, 0));
+    try t.expect(!isExecutableBoardTask(false, common.CID_SELF, 0));
     try t.expect(!isExecutableBoardTask(true, 2, 0));
     try t.expect(!isExecutableBoardTask(true, 0, 0));
     try t.expect(!isExecutableBoardTask(false, 0, 2));

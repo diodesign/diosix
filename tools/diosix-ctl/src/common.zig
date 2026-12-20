@@ -72,7 +72,7 @@ pub const MAX_MANIFEST_SIZE: usize = 1024 * 1024;
 
 pub const PAGE_SIZE_KB: usize = 4;
 pub const KB_PER_MB: usize = 1024;
-const DEV_MEM_PAGE_SIZE: usize = 4096;
+pub const DEV_MEM_PAGE_SIZE: usize = 4096;
 pub const DEFAULT_FILE_MODE: usize = flock.DEFAULT_FILE_MODE;
 pub const PRIVATE_FILE_MODE: usize = flock.PRIVATE_FILE_MODE;
 pub const CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;

@@ -25,7 +25,7 @@ pub fn direntName(entry_bytes: []const u8) []const u8 {
 pub fn openDirNoFollow(parent_fd: i32, path: []const u8) !i32 {
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const pz = common.toPathZ(path, &z_buf) orelse return error.PathTooLong;
-    const rc: isize = @bitCast(linux.openat(
+    const rc = linux.openat(
         parent_fd,
         pz.ptr,
         .{
@@ -35,27 +35,79 @@ pub fn openDirNoFollow(parent_fd: i32, path: []const u8) !i32 {
             .CLOEXEC = true,
         },
         0,
-    ));
-    if (rc < 0) return error.FileNotFound;
-    return @intCast(rc);
+    );
+    const signed: isize = @bitCast(rc);
+    if (signed < 0) {
+        return switch (linux.errno(rc)) {
+            .LOOP, .NOTDIR => error.SymlinkBlocked,
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.FileNotFound,
+        };
+    }
+    return @intCast(signed);
 }
 
-pub fn readRegularFileNoFollow(
+/// Walks every directory segment of `rel_dir` one component at a time with
+/// `O_DIRECTORY | O_NOFOLLOW` so no intermediate symlink can be traversed.
+pub fn openPathDirComponentsNoFollow(
+    start_fd: i32,
+    rel_dir: []const u8,
+) !i32 {
+    var cur_fd = try openDirNoFollow(start_fd, ".");
+    errdefer _ = linux.close(cur_fd);
+
+    var it = std.mem.splitScalar(u8, rel_dir, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.InvalidPath;
+        }
+        const next_fd = try openDirNoFollow(cur_fd, seg);
+        _ = linux.close(cur_fd);
+        cur_fd = next_fd;
+    }
+    return cur_fd;
+}
+
+/// Walks an absolute directory path from `/` component-by-component with
+/// `O_DIRECTORY | O_NOFOLLOW` (DSX-061 / DSX-096).
+pub fn openAbsoluteDirNoFollow(abs_dir: []const u8) !i32 {
+    if (abs_dir.len == 0 or abs_dir[0] != '/') return error.InvalidPath;
+    const root_fd = try openDirNoFollow(linux.AT.FDCWD, "/");
+    defer _ = linux.close(root_fd);
+    if (abs_dir.len == 1) return openDirNoFollow(linux.AT.FDCWD, "/");
+    return openPathDirComponentsNoFollow(root_fd, abs_dir[1..]);
+}
+
+pub fn readRegularFileNoFollowStrict(
     allocator: std.mem.Allocator,
     dir_fd: i32,
     rel_name: []const u8,
     max_bytes: usize,
 ) ![]u8 {
+    if (dir_fd != linux.AT.FDCWD and
+        std.mem.indexOfScalar(u8, rel_name, '/') != null)
+    {
+        return error.InvalidPath;
+    }
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const rz = common.toPathZ(rel_name, &z_buf) orelse
         return error.PathTooLong;
-    const fd_s: isize = @bitCast(linux.openat(
+    const fd_rc = linux.openat(
         dir_fd,
         rz.ptr,
         .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
         0,
-    ));
-    if (fd_s < 0) return error.FileNotFound;
+    );
+    const fd_s: isize = @bitCast(fd_rc);
+    if (fd_s < 0) {
+        return switch (linux.errno(fd_rc)) {
+            .NOENT => error.FileNotFound,
+            .LOOP => error.SymlinkBlocked,
+            .ACCES, .PERM => error.AccessDenied,
+            else => error.ReadFailed,
+        };
+    }
     const fd: i32 = @intCast(fd_s);
     defer _ = linux.close(fd);
 
@@ -94,6 +146,23 @@ pub fn readRegularFileNoFollow(
         try out.appendSlice(allocator, chunk[0..n]);
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub fn readRegularFileNoFollow(
+    allocator: std.mem.Allocator,
+    dir_fd: i32,
+    rel_name: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    return readRegularFileNoFollowStrict(
+        allocator,
+        dir_fd,
+        rel_name,
+        max_bytes,
+    ) catch |err| switch (err) {
+        error.SymlinkBlocked => error.FileNotFound,
+        else => err,
+    };
 }
 
 fn scanSkillsRoot(
@@ -261,17 +330,19 @@ pub fn readSkillRefFromDirs(
     const sfd = try findSkillDirFd(builtin_dir, mission_dir, name);
     defer _ = linux.close(sfd);
 
-    const slash = std.mem.indexOfScalar(u8, rel_subpath, '/') orelse
+    const last_slash = std.mem.lastIndexOfScalar(u8, rel_subpath, '/') orelse
         return error.InvalidPath;
-    const sub_dir = rel_subpath[0..slash];
-    const rest = rel_subpath[slash + 1 ..];
-    const sub_fd = try openDirNoFollow(sfd, sub_dir);
+    const dir_part = rel_subpath[0..last_slash];
+    const leaf = rel_subpath[last_slash + 1 ..];
+    if (leaf.len == 0) return error.InvalidPath;
+
+    const sub_fd = try openPathDirComponentsNoFollow(sfd, dir_part);
     defer _ = linux.close(sub_fd);
 
-    const bytes = try readRegularFileNoFollow(
+    const bytes = try readRegularFileNoFollowStrict(
         allocator,
         sub_fd,
-        rest,
+        leaf,
         MAX_SKILL_REF_BYTES,
     );
     errdefer allocator.free(bytes);
@@ -289,15 +360,10 @@ test "skills/loader: openat O_NOFOLLOW rejects symlinks" {
     const alloc = t.allocator;
 
     const root_dir = ".zig-cache/test-skills-nofollow";
-    common.ensureDirRecursive(root_dir ++ "/builtin/demo-skill/references");
-    defer _ = linux.rmdir(root_dir ++ "/builtin/demo-skill/references");
-    defer _ = linux.unlink(root_dir ++ "/builtin/demo-skill/SKILL.md");
-    defer _ = linux.unlink(
-        root_dir ++ "/builtin/demo-skill/references/link.md",
+    common.ensureDirRecursive(
+        root_dir ++ "/builtin/demo-skill/references/nested",
     );
-    defer _ = linux.rmdir(root_dir ++ "/builtin/demo-skill");
-    defer _ = linux.rmdir(root_dir ++ "/builtin");
-    defer _ = linux.rmdir(root_dir);
+    defer @import("../../charter/bundle/reader.zig").unlinkTree(root_dir);
 
     const demo_md =
         \\---
@@ -310,9 +376,17 @@ test "skills/loader: openat O_NOFOLLOW rejects symlinks" {
         root_dir ++ "/builtin/demo-skill/SKILL.md",
         demo_md,
     );
+    try common.writeFile(
+        root_dir ++ "/builtin/demo-skill/references/nested/ok.md",
+        "safe nested ref\n",
+    );
     _ = linux.symlink(
         "/etc/passwd",
         root_dir ++ "/builtin/demo-skill/references/link.md",
+    );
+    _ = linux.symlink(
+        "/etc",
+        root_dir ++ "/builtin/demo-skill/references/sub",
     );
     const list = try listSkillsFromDirs(
         alloc,
@@ -322,8 +396,9 @@ test "skills/loader: openat O_NOFOLLOW rejects symlinks" {
     );
     defer freeSkills(alloc, list);
     try t.expectEqual(@as(usize, 1), list.len);
+    // Leaf symlink blocked.
     try t.expectError(
-        error.FileNotFound,
+        error.SymlinkBlocked,
         readSkillRefFromDirs(
             alloc,
             root_dir ++ "/builtin",
@@ -333,4 +408,27 @@ test "skills/loader: openat O_NOFOLLOW rejects symlinks" {
             "*",
         ),
     );
+    // DSX-061: intermediate directory symlink traversal blocked.
+    try t.expectError(
+        error.SymlinkBlocked,
+        readSkillRefFromDirs(
+            alloc,
+            root_dir ++ "/builtin",
+            root_dir ++ "/missing",
+            "demo-skill",
+            "references/sub/passwd",
+            "*",
+        ),
+    );
+    // Legitimate nested non-symlink reference still works.
+    const ok_ref = try readSkillRefFromDirs(
+        alloc,
+        root_dir ++ "/builtin",
+        root_dir ++ "/missing",
+        "demo-skill",
+        "references/nested/ok.md",
+        "*",
+    );
+    defer alloc.free(ok_ref);
+    try t.expectEqualStrings("safe nested ref\n", ok_ref);
 }

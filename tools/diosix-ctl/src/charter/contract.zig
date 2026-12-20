@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../api.zig");
 const cfg_mod = @import("../agent/config.zig");
 const ledger = @import("../agent/ledger.zig");
+const board_store = @import("../board/store.zig");
 const charter_mod = @import("../charter.zig");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
@@ -166,7 +167,10 @@ pub fn applyAgentKey(
             );
         },
         .health_topic => {
-            setFixedBuf(&ac.health_topic_buf, &ac.health_topic_len, val);
+            // DSX-120: validate health_topic as a safe board topic.
+            if (board_store.isValidTopic(val)) {
+                setFixedBuf(&ac.health_topic_buf, &ac.health_topic_len, val);
+            }
         },
         .report_interval_sec => {
             const iv = std.fmt.parseInt(u64, val, 10) catch 300;
@@ -456,4 +460,11 @@ test "charter/contract: principal audit detects missing LLM key and budget" {
     });
     try t.expect(ok.fulfilled);
     try t.expectEqualStrings("ok", ok.reasonCode());
+
+    // DSX-120: invalid health_topic with quotes/injection is rejected.
+    var ac = AgentDeliveryContract{};
+    applyAgentKey(&ac, "health_topic", "bad\"topic\\x");
+    try t.expectEqualStrings("ops", ac.healthTopic());
+    applyAgentKey(&ac, "health_topic", "mesh.health");
+    try t.expectEqualStrings("mesh.health", ac.healthTopic());
 }

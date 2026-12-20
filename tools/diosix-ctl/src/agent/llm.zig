@@ -10,10 +10,13 @@ const cfg_mod = @import("config.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const ssh = @import("../ssh.zig");
-const sysconfig = @import("../sysconfig.zig");
+pub const https = @import("llm/https.zig");
 pub const policy = @import("llm/policy.zig");
 
 pub const evaluatePolicyBrain = policy.evaluatePolicyBrain;
+pub const randomHexSuffix = https.randomHexSuffix;
+pub const buildWgetConfigAlloc = https.buildWgetConfigAlloc;
+pub const httpsPostJsonViaTool = https.httpsPostJsonViaTool;
 
 const AgentConfig = cfg_mod.AgentConfig;
 const MAX_HTTP_LLM_BYTES: usize = 256 * 1024;
@@ -166,85 +169,6 @@ pub fn httpPostJson(
     return allocator.dupe(u8, body);
 }
 
-pub fn httpsPostJsonViaTool(
-    allocator: std.mem.Allocator,
-    url: []const u8,
-    bearer_key: []const u8,
-    req_json: []const u8,
-) ![]u8 {
-    if (hasHttpCtlChars(url) or hasHttpCtlChars(bearer_key)) {
-        return error.InvalidHttpHeader;
-    }
-    net_http.ensureDirRecursive(sysconfig.CHARTER_SECRETS_DIR);
-    var pid = linux.getpid();
-    const cfg_p = try allocator.print(
-        "{s}/llm-{d}.cfg",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(cfg_p);
-    const req_p = try allocator.print(
-        "{s}/llm-{d}.req",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(req_p);
-    const resp_p = try allocator.print(
-        "{s}/llm-{d}.resp",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(resp_p);
-    _ = &pid;
-
-    var cfg_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var req_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var resp_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var url_z: [512]u8 = undefined;
-    const cfg_zs = common.toPathZ(cfg_p, &cfg_z) orelse
-        return error.PathTooLong;
-    const req_zs = common.toPathZ(req_p, &req_z) orelse
-        return error.PathTooLong;
-    const resp_zs = common.toPathZ(resp_p, &resp_z) orelse
-        return error.PathTooLong;
-    const url_zs = common.toPathZ(url, &url_z) orelse return error.InvalidUrl;
-
-    defer {
-        _ = linux.unlink(cfg_zs.ptr);
-        _ = linux.unlink(req_zs.ptr);
-        _ = linux.unlink(resp_zs.ptr);
-    }
-
-    const cfg_body = if (bearer_key.len > 0)
-        try allocator.print(
-            "header = Content-Type: application/json\n" ++
-                "header = Authorization: Bearer {s}\n",
-            .{bearer_key},
-        )
-    else
-        try allocator.dupe(u8, "header = Content-Type: application/json\n");
-    defer {
-        std.crypto.secureZero(u8, cfg_body);
-        allocator.free(cfg_body);
-    }
-    try common.writePrivateFile(cfg_p, cfg_body);
-    try common.writePrivateFile(req_p, req_json);
-
-    const wget_bin = sysconfig.resolveBin(
-        sysconfig.WGET_LOCAL_BIN,
-        sysconfig.WGET_BIN,
-    );
-    const w_cfg = try allocator.printSentinel("--config={s}", .{cfg_p}, 0);
-    defer allocator.free(w_cfg);
-    const w_post = try allocator.printSentinel("--post-file={s}", .{req_p}, 0);
-    defer allocator.free(w_post);
-    const wget_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr, "-q",       "-T", "90",        "-t",       "1",
-        w_cfg.ptr,    w_post.ptr, "-O", resp_zs.ptr, url_zs.ptr, null,
-    };
-    if (common.runSubprocess(wget_argv) != 0) return error.UpstreamLlmFailed;
-    const out_raw = try common.readBinaryFile(resp_p, MAX_HTTP_LLM_BYTES);
-    defer common.unmapBinaryFile(out_raw);
-    return allocator.dupe(u8, out_raw);
-}
-
 pub const ChatTurnMsg = struct {
     role: []const u8 = "",
     content: []const u8 = "",
@@ -347,6 +271,7 @@ pub fn extractAssistantContentAlloc(
 }
 
 test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
+    _ = https;
     _ = policy;
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -399,6 +324,24 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
             "{}",
         ),
     );
+    // DSX-096: refuse Bearer token over http:// and disable redirects.
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        httpsPostJsonViaTool(
+            t.allocator,
+            "http://example.org/v1",
+            "sk-1",
+            "{}",
+        ),
+    );
+    const wcfg = try buildWgetConfigAlloc(
+        t.allocator,
+        "Content-Type: application/json",
+        "sk-1",
+    );
+    defer t.allocator.free(wcfg);
+    try t.expect(std.mem.indexOf(u8, wcfg, "max_redirect = 0") != null);
+    try t.expect(std.mem.indexOf(u8, wcfg, "check_certificate = on") != null);
 
     const with_r = try buildChatMessagesWithFallbackAlloc(
         t.allocator,

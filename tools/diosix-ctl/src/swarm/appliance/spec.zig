@@ -31,7 +31,7 @@ pub const StewardSpec = struct {
     max_ram_mb: u32 = 512,
     vcpus: u16 = 1,
     allow_wan_egress: bool = false,
-    agent_mode: agent_cfg.AgentUserMode = .sudoer,
+    agent_mode: agent_cfg.AgentUserMode = .@"non-sudoer",
 
     pub fn id(self: *const StewardSpec) []const u8 {
         return self.id_buf[0..self.id_len];
@@ -98,7 +98,7 @@ pub const ApplianceLlmPolicy = struct {
     daily_tokens: u64 = 0,
     daily_budget_micros: u64 = 0,
     poll_interval_sec: u32 = 5,
-    user_mode: agent_cfg.AgentUserMode = .sudoer,
+    user_mode: agent_cfg.AgentUserMode = .@"non-sudoer",
 
     pub fn endpoint(self: *const ApplianceLlmPolicy) []const u8 {
         return self.endpoint_buf[0..self.endpoint_len];
@@ -227,7 +227,9 @@ pub fn validateApplianceBundle(
     parsed_charter: *const charter.ParsedCharter,
     swarm_cfg: *const SwarmApplianceConfig,
 ) !void {
-    if (swarm_cfg.steward_count > 0) {
+    // DSX-107: enforce Steward quorum count whenever min_stewards > 0 (do not
+    // skip validation when steward_count == 0).
+    if (parsed_charter.min_stewards > 0 or swarm_cfg.steward_count > 0) {
         if (swarm_cfg.steward_count < parsed_charter.min_stewards or
             swarm_cfg.steward_count != parsed_charter.quorum_total)
         {
@@ -312,5 +314,10 @@ test "swarm/appliance/spec: parses swarm.toml and validates invariants" {
     try t.expectEqualStrings("ha-mesh", cfg.hostname());
     try t.expectEqual(@as(usize, 1), cfg.steward_count);
     try t.expectEqual(@as(u16, 2), cfg.stewards[0].vcpus);
+    try t.expectEqual(agent_cfg.AgentUserMode.@"non-sudoer", cfg.llm.user_mode);
+    try t.expectEqual(
+        agent_cfg.AgentUserMode.@"non-sudoer",
+        cfg.stewards[0].agent_mode,
+    );
     try t.expect(cfg.findSteward("ops-steward") != null);
 }

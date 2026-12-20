@@ -1,23 +1,23 @@
-// Guest SSH Connectivity, Port Probing, and CLI Dispatch.
+// Root-VM SSH Utilities & Strict Inner-VM SSH Removal Gate.
+//
+// Inner-VM SSH has been completely removed (DSX-016 / DSX-047). Operators
+// control inner VMs through typed non-shell VirtIO-vsock RPCs (`dsx ctrl`)
+// or serial console (`dsx console`).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const linux = std.os.linux;
 const api = @import("api.zig");
-const manifest = @import("manifest.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const ssh_quote = @import("ssh/quote.zig");
 const ssh_sync = @import("ssh/sync.zig");
 
 pub const parseIpv4 = ssh_sync.parseIpv4;
-pub const isSshPortOpen = ssh_sync.isSshPortOpen;
 pub const isDropbearBinary = ssh_sync.isDropbearBinary;
 pub const runSshCommand = ssh_sync.runSshCommand;
 pub const execSsh = ssh_sync.execSsh;
-pub const hasKnownHostEntry = ssh_quote.hasKnownHostEntry;
 pub const quotePosixShellArg = ssh_quote.quotePosixShellArg;
 pub const joinArgs = ssh_quote.joinArgs;
 
@@ -25,7 +25,7 @@ const MAX_SSH_TOKEN_LEN: usize = 64;
 const MAX_KNOWN_HOSTS_BYTES: usize = 64 * 1024;
 
 /// Removes any cached host key entry for `ip_addr` from
-/// `/root/.ssh/known_hosts` when a child VM at `ip_addr` is reprovisioned.
+/// `/root/.ssh/known_hosts` when a VM IP is reclaimed.
 pub fn pruneKnownHost(ip_addr: []const u8) void {
     if (@import("builtin").is_test or !isValidSshIp(ip_addr)) return;
     var lk = common.FileLock.acquireExclusive(
@@ -56,8 +56,7 @@ pub fn pruneKnownHost(ip_addr: []const u8) void {
     ) catch {};
 }
 
-/// Validates an SSH username to prevent option injection or shell metacharacter
-/// attacks (`[A-Za-z0-9._-]`, non-empty, not starting with `-`).
+/// Validates an SSH username (`[A-Za-z0-9._-]`, non-empty, no leading `-`).
 pub fn isValidSshUsername(name: []const u8) bool {
     if (name.len == 0 or name.len > MAX_SSH_TOKEN_LEN or name[0] == '-') {
         return false;
@@ -70,22 +69,45 @@ pub fn isValidSshUsername(name: []const u8) bool {
     return true;
 }
 
-/// Validates an SSH host IP literal (`[0-9a-fA-F.:]` or `"localhost"`,
-/// non-empty, not starting with `-`).
+fn isValidIpv6Literal(ip: []const u8) bool {
+    if (ip.len < 2 or ip.len > 39) return false;
+    if (std.mem.indexOfScalar(u8, ip, ':') == null) return false;
+    var saw_double_colon = false;
+    var groups: usize = 0;
+    var i: usize = 0;
+    while (i < ip.len) {
+        if (ip[i] == ':') {
+            if (i + 1 < ip.len and ip[i + 1] == ':') {
+                if (saw_double_colon) return false;
+                saw_double_colon = true;
+                i += 2;
+                continue;
+            }
+            if (i == 0 or i + 1 == ip.len) return false;
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < ip.len and ip[i] != ':') : (i += 1) {
+            if (!std.ascii.isHex(ip[i])) return false;
+        }
+        const glen = i - start;
+        if (glen == 0 or glen > 4) return false;
+        groups += 1;
+    }
+    return if (saw_double_colon) groups <= 7 else groups == 8;
+}
+
+/// Strictly validates an IPv4 address, RFC 4291 IPv6 literal, or `"localhost"`.
 pub fn isValidSshIp(ip: []const u8) bool {
     if (ip.len == 0 or ip.len > MAX_SSH_TOKEN_LEN or ip[0] == '-') {
         return false;
     }
     if (std.mem.eql(u8, ip, "localhost")) return true;
-    for (ip) |c| {
-        const ok = std.ascii.isHex(c) or c == '.' or c == ':';
-        if (!ok) return false;
-    }
-    return true;
+    if (parseIpv4(ip) != null) return true;
+    return isValidIpv6Literal(ip);
 }
 
-/// Holds the configured private key path; `MAX_PATH_LEN` is the Linux
-/// PATH_MAX, so any path the kernel accepts fits.
 var private_key_buf: [common.MAX_PATH_LEN]u8 = undefined;
 
 pub fn findPrivateKey() ?[]const u8 {
@@ -107,13 +129,13 @@ pub fn findPrivateKey() ?[]const u8 {
 
 pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
-    const sys_cfg = common.loadRuntimeSystemConfig();
     if (args.len == 0) {
         common.printFmt(
-            \\Usage: {s} ssh [user@]<name|cid> [-- [command...]]
-            \\       {s} ssh [--user <username>] <name|cid> [-- [command...]]
-            \\
-        , .{ exe_name, exe_name });
+            "Error: Inner-VM SSH has been removed. Use '{s} ctrl' " ++
+                "(typed vsock RPC) or '{s} console <name|cid>'.\n",
+            .{ exe_name, exe_name },
+        );
+        common.failExit();
         return;
     }
 
@@ -136,6 +158,7 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                         common.printStr(
                             "Error: Option '--user' requires a username.\n",
                         );
+                        common.failExit();
                         return;
                     }
                     i += 1;
@@ -157,21 +180,15 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             remote_cmd = try joinArgs(allocator, args[i..]);
             break;
         } else if (std.mem.startsWith(u8, span, "-")) {
-            common.printFmt(
-                "Error: Unknown option '{s}'. " ++
-                    "Usage: {s} ssh [user@]<name|cid> [-- [cmd...]]\n",
-                .{ span, exe_name },
-            );
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            common.failExit();
             return;
         }
     }
 
     if (target_arg.len == 0) {
-        common.printFmt(
-            "Error: No target VM specified. " ++
-                "Usage: {s} ssh [user@]<name|cid>\n",
-            .{exe_name},
-        );
+        common.printStr("Error: No target specified.\n");
+        common.failExit();
         return;
     }
 
@@ -182,185 +199,52 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
     if (!isValidSshUsername(username)) {
         common.printStr("Error: Invalid SSH username.\n");
+        common.failExit();
         return;
     }
 
-    var resolved_cid: usize = common.parseCid(target_str) catch 0;
-    var resolved_name: []const u8 = target_str;
-    var resolved_ip: []const u8 = "";
-
+    const resolved_cid: usize = common.parseCid(target_str) catch 0;
     const SelfAlias = enum { root, self };
     const is_self = std.meta.stringToEnum(SelfAlias, target_str) != null or
         resolved_cid == 1;
-    if (is_self) {
-        resolved_cid = 1;
-        resolved_name = "root";
-        resolved_ip = "127.0.0.1";
-    }
-
-    if (common.readBinaryFile(
-        common.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    )) |content| {
-        defer common.unmapBinaryFile(content);
-        var iter = common.GuestRegistryIter.init(content);
-        while (iter.next()) |e| {
-            if (common.matchTarget(target_str, resolved_cid, e.cid, e.name)) {
-                resolved_cid = e.cid;
-                resolved_name = try allocator.dupe(u8, e.name);
-                resolved_ip = try allocator.dupe(u8, e.ip);
-                break;
-            }
-        }
-    } else |_| {}
-
-    if (resolved_ip.len == 0) {
-        if (common.readBinaryFile(
-            sys_cfg.systemManifestPath(),
-            common.MAX_MANIFEST_SIZE,
-        )) |content| {
-            defer common.unmapBinaryFile(content);
-            if (manifest.parseSystemManifest(allocator, content)) |sys_m_val| {
-                var sys_m = sys_m_val;
-                defer sys_m.deinit();
-                if (sys_m.domains.get(target_str)) |dom| {
-                    if (dom.ip.len > 0) {
-                        resolved_ip = try allocator.dupe(u8, dom.ip);
-                    }
-                    if (dom.name.len > 0) {
-                        resolved_name = try allocator.dupe(u8, dom.name);
-                    }
-                }
-            } else |_| {}
-        } else |_| {}
-    }
-
-    if (resolved_cid == 0 and resolved_ip.len > 0) {
-        if (common.readBinaryFile(
-            common.GUEST_REGISTRY_PATH,
-            common.MAX_MANIFEST_SIZE,
-        )) |reg_c| {
-            defer common.unmapBinaryFile(reg_c);
-            var iter = common.GuestRegistryIter.init(reg_c);
-            while (iter.next()) |e| {
-                if (std.mem.eql(u8, e.ip, resolved_ip)) {
-                    resolved_cid = e.cid;
-                    resolved_name = try allocator.dupe(u8, e.name);
-                    break;
-                }
-            }
-        } else |_| {}
-        if (resolved_cid == 0 and
-            std.mem.startsWith(u8, resolved_ip, sys_cfg.subnetPrefix()))
-        {
-            const suf = resolved_ip[sys_cfg.subnetPrefix().len..];
-            const cand = std.fmt.parseInt(usize, suf, 10) catch 0;
-            if (cand >= common.CID_FIRST_CHILD) resolved_cid = cand;
-        }
-    }
-
-    if (resolved_ip.len == 0) {
-        if (resolved_cid >= common.CID_FIRST_CHILD) {
-            resolved_ip = try allocator.print(
-                "{s}{d}",
-                .{ sys_cfg.subnetPrefix(), resolved_cid },
-            );
-        } else if (is_self) {
-            resolved_ip = "127.0.0.1";
-        } else {
-            common.printFmt(
-                "Error: Guest '{s}' not found. " ++
-                    "Use '{s} list' to view running guests.\n",
-                .{ target_str, exe_name },
-            );
-            common.failExit();
-            return;
-        }
-    }
-
-    if (!isValidSshIp(resolved_ip)) {
-        common.printStr("Error: Invalid guest IP address for SSH.\n");
-        common.failExit();
-        return;
-    }
-    const kh_status = ssh_quote.lookupKnownHostStatus(resolved_ip);
-    if (kh_status == .read_error) {
-        common.printStr(
-            "Error: /root/.ssh/known_hosts unreadable or exceeds limit; " ++
-                "refusing SSH.\n",
-        );
-        common.failExit();
-        return;
-    }
-    if (!is_self and
-        ssh_quote.isChildRoutedViaRouter(
-            allocator,
+    if (!is_self) {
+        _ = ssh_quote.enforceChildSshAccess(
             client,
             resolved_cid,
-            resolved_ip,
-            parseIpv4,
-        ) and
-        kh_status != .pinned)
-    {
-        common.printStr(
-            "Error: Refusing unpinned SSH to router-chained VM without " ++
-                "known_hosts entry.\n",
+            target_str,
+            target_str,
         );
-        common.failExit();
-        return;
-    }
-    if (!is_self and resolved_cid == 0 and
-        !std.mem.eql(u8, resolved_ip, "127.0.0.1") and
-        !std.mem.eql(u8, resolved_ip, "localhost") and
-        kh_status != .pinned)
-    {
-        common.printStr(
-            "Error: Refusing unpinned SSH to unverified non-registry host.\n",
-        );
-        common.failExit();
-        return;
-    }
-
-    if (!is_self and !ssh_quote.enforceChildSshAccess(
-        client,
-        resolved_cid,
-        resolved_name,
-        target_str,
-    )) {
         common.failExit();
         return;
     }
 
     const key_file = findPrivateKey();
-    if (remote_cmd) |rc| {
-        common.printFmt(
-            "Connecting to guest '{s}' ({s}) as '{s}': {s}\n",
-            .{ resolved_name, resolved_ip, username, rc },
-        );
-    } else {
-        common.printFmt(
-            "Connecting to guest '{s}' ({s}) as '{s}' via SSH...\n",
-            .{ resolved_name, resolved_ip, username },
-        );
-    }
-
-    execSsh(key_file, username, resolved_ip, remote_cmd) catch {
+    execSsh(key_file, username, "127.0.0.1", remote_cmd) catch {
         common.failExit();
         return;
     };
 }
 
-test "ssh: parseIpv4, isValidSshUsername, and isValidSshIp validate inputs" {
+test "ssh: strict IPv4/IPv6 validation rejects deadbeef and option injection" {
     std.testing.refAllDecls(@This());
     _ = ssh_quote;
     _ = ssh_sync;
-    try std.testing.expect(parseIpv4("127.0.0.1") != null);
-    try std.testing.expect(parseIpv4("10.0.3.2") != null);
-    try std.testing.expect(parseIpv4("256.0.0.1") == null);
-    try std.testing.expect(isValidSshUsername("root"));
-    try std.testing.expect(!isValidSshUsername("-oProxyCommand=evil"));
-    try std.testing.expect(isValidSshIp("10.0.3.2"));
-    try std.testing.expect(!isValidSshIp("-oProxyCommand=evil"));
-    try std.testing.expect(!isDropbearBinary("/usr/bin/openssh-ssh"));
-    try std.testing.expect(isDropbearBinary("/usr/local/bin/dbclient"));
+    const t = std.testing;
+    try t.expect(parseIpv4("127.0.0.1") != null);
+    try t.expect(parseIpv4("10.0.3.2") != null);
+    try t.expect(parseIpv4("256.0.0.1") == null);
+    try t.expect(isValidSshUsername("root"));
+    try t.expect(!isValidSshUsername("-oProxyCommand=evil"));
+    try t.expect(isValidSshIp("10.0.3.2"));
+    try t.expect(isValidSshIp("127.0.0.1"));
+    try t.expect(isValidSshIp("localhost"));
+    try t.expect(isValidSshIp("::1"));
+    try t.expect(isValidSshIp("fe80::1"));
+    // DSX-047: non-IP hex strings and malformed addresses must be rejected.
+    try t.expect(!isValidSshIp("deadbeef"));
+    try t.expect(!isValidSshIp("10.0.3.999"));
+    try t.expect(!isValidSshIp(":::"));
+    try t.expect(!isValidSshIp("-oProxyCommand=evil"));
+    try t.expect(!isDropbearBinary("/usr/bin/openssh-ssh"));
+    try t.expect(isDropbearBinary("/usr/local/bin/dbclient"));
 }

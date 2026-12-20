@@ -163,12 +163,14 @@ diosix_purge_clone_state() {
         "${RUN_DIR}/board.jsonl" "${RUN_DIR}/board.lock" \
         2>/dev/null || true
 
-    # LLM secrets, gateway ledgers, and caches.
+    # LLM secrets, gateway ledgers, KV data, and caches.
     rm -f "${KEY_DIR}/llm.secret" "${ETC_DIR}/keys/llm.secret" \
         "${STATE_DIR}/gateway-ledger.json" \
         "${RUN_DIR}/gateway-ledger.json" "${RUN_DIR}/gateway-ledger.lock" \
+        "${RUN_DIR}/kv.token" \
         2>/dev/null || true
-    rm -rf "${CACHE_DIR}/llm" 2>/dev/null || true
+    rm -rf "${CACHE_DIR}/llm" "${STATE_DIR}/cache" "/var/lib/diosix-kv" \
+        2>/dev/null || true
 
     # Swarm node identity, enrollment signatures, peers, epochs & replay state.
     rm -f "${KEY_DIR}/swarm_mldsa87" "${KEY_DIR}/swarm_mldsa87.pub" \
@@ -226,7 +228,9 @@ diosix_apply_sysctls() {
         net.ipv4.conf.all.accept_redirects=0 \
         net.ipv4.conf.all.send_redirects=0 \
         net.ipv6.conf.all.disable_ipv6=1 \
-        net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+        net.ipv6.conf.default.disable_ipv6=1 \
+        fs.protected_symlinks=1 \
+        fs.protected_regular=2 >/dev/null 2>&1 || true
 }
 
 diosix_apply_guest_firewall() {
@@ -252,10 +256,21 @@ diosix_apply_guest_firewall() {
     command -v iptables >/dev/null 2>&1 || return 0
     [ -r "$IPTABLES_CONF" ] || return 0
 
-    if [ "$hp" -eq 1 ] && [ "$up_if" = "diosix0" ] && \
-       [ "$mode" != "none" ] && [ -n "$net_gw" ]; then
-        iptables -I INPUT 1 -i diosix0 -s "$net_gw" -p tcp --dport 22 \
-            -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
+    # Root VM ONLY (HAS_PARENT=0): allow owner SSH (:22) and Swarm mesh (:8486)
+    # on external interfaces (never on diosix0). Inner VMs (HAS_PARENT=1) NEVER
+    # expose :22 or :8486 on any interface.
+    if [ "$hp" -eq 0 ]; then
+        iptables -A INPUT ! -i diosix0 -p tcp --dport 22 \
+            -m conntrack --ctstate NEW -j ACCEPT || return 1
+        ed_cur="core"
+        [ -r "${STATE_DIR}/state/edition" ] && \
+            ed_cur=$(head -n 1 "${STATE_DIR}/state/edition" | tr -cd 'a-z')
+        [ -z "$ed_cur" ] && [ -r "${ETC_DIR}/edition" ] && \
+            ed_cur=$(head -n 1 "${ETC_DIR}/edition" | tr -cd 'a-z')
+        if diosix_is_swarm_mode "${ed_cur:-core}"; then
+            iptables -A INPUT ! -i diosix0 -p tcp --dport 8486 \
+                -m conntrack --ctstate NEW -j ACCEPT || return 1
+        fi
     fi
     if [ "$hp" -eq 1 ] && [ "$mode" = "router" ]; then
         iptables -C INPUT -i diosix0 -p udp --dport 53 -j ACCEPT \
@@ -287,8 +302,8 @@ diosix_apply_guest_firewall() {
     fi
     if [ "$hp" -eq 1 ] && diosix_cmdline_has "diosix.decoy=1"; then
         for dp in 2222 6379 8088; do
-            iptables -I INPUT 1 -p tcp --dport "$dp" -j ACCEPT \
-                2>/dev/null || true
+            iptables -I INPUT 1 -i diosix0 -p tcp --dport "$dp" \
+                -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
         done
     fi
 
@@ -361,6 +376,8 @@ diosix_stop_dsx_daemons() {
         /usr/sbin/diosix-agent-start --stop >/dev/null 2>&1 || true
     pids="${RUN_DIR}/board.pid ${RUN_DIR}/pkg-proxy.pid ${RUN_DIR}/dns.pid"
     pids="${pids} ${RUN_DIR}/decoy.pid ${RUN_DIR}/llm-proxy.pid"
+    pids="${pids} ${RUN_DIR}/vsock-ctrl.pid ${RUN_DIR}/kv.pid"
+    pids="${pids} ${RUN_DIR}/kv-service.pid"
     pids="${pids} ${RUN_DIR}/agent/agent.pid ${RUN_DIR}/swarm.pid"
     [ "$keep_cw" -eq 0 ] && pids="${pids} ${RUN_DIR}/diosix-clone-watch.pid"
     for pidf in $pids; do
@@ -381,7 +398,9 @@ diosix_start_dsx_daemons() {
     force_swarm="${3:-0}"
     [ -x "$DSX_BIN" ] || return 0
 
+    mkdir -p "$RUN_DIR"
     if [ "$hp" -eq 1 ]; then
+        "$DSX_BIN" ctrl serve --daemon >/dev/null 2>&1 || true
         if diosix_is_swarm_mode "$ed"; then
             "$DSX_BIN" swarm guest-init >> /var/log/diosix-startup.log 2>&1 || \
                 true
@@ -462,10 +481,13 @@ diosix_ensure_mgt_key() {
 
 diosix_build_auth_keys() {
     hp="$1"
-    mraw="${2:-}"
+    auth_keys="/root/.ssh/authorized_keys"
+    if [ "$hp" -ne 0 ]; then
+        rm -f "$auth_keys" 2>/dev/null || true
+        return 0
+    fi
     passkeys="${KEY_DIR}/authorized_passkeys"
     dev_keys="${KEY_DIR}/dev_authorized_keys"
-    auth_keys="/root/.ssh/authorized_keys"
 
     old_um=$(umask)
     umask 077
@@ -475,44 +497,36 @@ diosix_build_auth_keys() {
     chmod 600 "$passkeys" 2>/dev/null || true
     [ -s "$passkeys" ] && cat "$passkeys" >> "$auth_keys" 2>/dev/null || true
 
-    if [ "$hp" -eq 0 ]; then
-        [ -s "${MGT_KEY}.pub" ] && \
-            cat "${MGT_KEY}.pub" >> "$auth_keys" 2>/dev/null || true
-        bmode=$(diosix_boot_mode)
-        allow_cmd=0
-        case "$bmode" in
-            dev|live) allow_cmd=1 ;;
-            diskless) diosix_cmdline_has "diosix.dev_keys=1" && allow_cmd=1 ;;
+    [ -s "${MGT_KEY}.pub" ] && \
+        cat "${MGT_KEY}.pub" >> "$auth_keys" 2>/dev/null || true
+    bmode=$(diosix_boot_mode)
+    allow_cmd=0
+    case "$bmode" in
+        dev|live) allow_cmd=1 ;;
+        diskless) diosix_cmdline_has "diosix.dev_keys=1" && allow_cmd=1 ;;
+    esac
+    if [ "$allow_cmd" -eq 1 ]; then
+        cmd_spec=$(diosix_cmdline_val "diosix.ssh_pubkey" 2>/dev/null) || \
+            cmd_spec=""
+        cmd_type="${cmd_spec%%:*}"
+        cmd_key="${cmd_spec#*:}"
+        case "$cmd_type" in
+            ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|\
+            ssh-mldsa87@diosix.org) ;;
+            *) cmd_type=""; cmd_key="" ;;
         esac
-        if [ "$allow_cmd" -eq 1 ]; then
-            cmd_spec=$(diosix_cmdline_val "diosix.ssh_pubkey" 2>/dev/null) || \
-                cmd_spec=""
-            cmd_type="${cmd_spec%%:*}"
-            cmd_key="${cmd_spec#*:}"
-            case "$cmd_type" in
-                ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|\
-                ssh-mldsa87@diosix.org) ;;
-                *) cmd_type=""; cmd_key="" ;;
-            esac
-            case "$cmd_key" in
-                *[!A-Za-z0-9+/=]*) cmd_key="" ;;
-            esac
-            if [ -n "$cmd_type" ] && [ "${#cmd_key}" -ge 32 ]; then
-                printf '%s %s host-runner\n' "$cmd_type" "$cmd_key" \
-                    >> "$auth_keys" 2>/dev/null || true
-            fi
+        case "$cmd_key" in
+            *[!A-Za-z0-9+/=]*) cmd_key="" ;;
+        esac
+        if [ -n "$cmd_type" ] && [ "${#cmd_key}" -ge 32 ]; then
+            printf '%s %s host-runner\n' "$cmd_type" "$cmd_key" \
+                >> "$auth_keys" 2>/dev/null || true
         fi
-        if [ "$bmode" = "dev" ] || { [ "$bmode" != "persistent" ] && \
-           diosix_cmdline_has "diosix.dev_keys=1"; }; then
-            [ -s "$dev_keys" ] && \
-                cat "$dev_keys" >> "$auth_keys" 2>/dev/null || true
-        fi
-    else
-        if [ -z "$mraw" ] && [ -x "$DSX_BIN" ]; then
-            mraw=$("$DSX_BIN" manifest show --cid 1 --hv 2>/dev/null) || mraw=""
-        fi
-        printf '%s\n' "$mraw" | sed -n 's/^# diosix-authorized-key: //p' | \
-            grep -E '^(ssh-|sk-|ecdsa-)' >> "$auth_keys" 2>/dev/null || true
+    fi
+    if [ "$bmode" = "dev" ] || { [ "$bmode" != "persistent" ] && \
+       diosix_cmdline_has "diosix.dev_keys=1"; }; then
+        [ -s "$dev_keys" ] && \
+            cat "$dev_keys" >> "$auth_keys" 2>/dev/null || true
     fi
     sort -u "$auth_keys" -o "$auth_keys" 2>/dev/null || true
     chmod 600 "$auth_keys" 2>/dev/null || true

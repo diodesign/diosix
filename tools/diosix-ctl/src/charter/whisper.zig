@@ -8,9 +8,9 @@ const api = @import("../api.zig");
 const common = @import("../common.zig");
 
 const WhisperOp = enum { send, recv };
+// DSX-119: `--from` removed so callers cannot spoof sender_cid on CLI.
 const WhisperSendOption = enum {
     @"--to",
-    @"--from",
     @"--type",
     @"--payload",
 };
@@ -182,7 +182,7 @@ pub fn cmdCharterWhisper(
         .send => {
             var client = api.DiosixClient.init();
             defer client.deinit();
-            var sender_cid: usize = resolveDefaultSenderCid(
+            const sender_cid: usize = resolveDefaultSenderCid(
                 allocator,
                 &client,
             );
@@ -193,6 +193,13 @@ pub fn cmdCharterWhisper(
             var i: usize = arg_start + 1;
             while (i < args.len) : (i += 1) {
                 const span = std.mem.span(args[i]);
+                if (std.mem.eql(u8, span, "--from")) {
+                    common.printStr(
+                        "Error: '--from' is not supported; sender CID is " ++
+                            "authenticated by M-mode.\n",
+                    );
+                    return common.failExit();
+                }
                 if (std.meta.stringToEnum(WhisperSendOption, span)) |opt| {
                     if (i + 1 < args.len) {
                         i += 1;
@@ -200,9 +207,6 @@ pub fn cmdCharterWhisper(
                         switch (opt) {
                             .@"--to" => {
                                 target_cid = common.parseCid(val) catch 3;
-                            },
-                            .@"--from" => {
-                                sender_cid = common.parseCid(val) catch 2;
                             },
                             .@"--type" => {
                                 msg_type =
@@ -390,5 +394,9 @@ test "charter/whisper: parseSelfManifestCid extracts [vm] cid only" {
     try std.testing.expectEqual(@as(usize, 3), parseSelfManifestCid(sample).?);
     try std.testing.expect(
         parseSelfManifestCid("[vm]\nname = \"root\"\n") == null,
+    );
+    // DSX-119: `--from` spoofing flag is absent from WhisperSendOption.
+    try std.testing.expect(
+        std.meta.stringToEnum(WhisperSendOption, "--from") == null,
     );
 }

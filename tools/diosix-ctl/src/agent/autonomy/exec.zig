@@ -1,5 +1,9 @@
 // Shell-Free Argv Execution & Registered-Child HTTP KV Sync Primitive.
 //
+// Inner-VM SSH (`isSafeChildSshCmd`) has been removed (DSX-016).
+// `validateArgvExec` enforces strict binary allowlisting plus read-only
+// argument policy for `dsx` invocations (DSX-096).
+//
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
@@ -17,13 +21,98 @@ const prompt_mod = @import("prompt.zig");
 const MAX_ARGV_ITEMS: usize = 24;
 const MAX_KV_VAL_BYTES: usize = 4096;
 
-pub fn isShellBinaryPath(prog: []const u8) bool {
+pub fn isForbiddenExecBinaryPath(prog: []const u8) bool {
     const base = if (std.mem.lastIndexOfScalar(u8, prog, '/')) |s|
         prog[s + 1 ..]
     else
         prog;
-    const ShellName = enum { sh, ash, dash, bash, zsh };
-    return std.meta.stringToEnum(ShellName, base) != null;
+    const ForbiddenBin = enum {
+        sh,
+        ash,
+        dash,
+        bash,
+        zsh,
+        busybox,
+        wget,
+        curl,
+        apk,
+        doas,
+        sudo,
+        su,
+        nc,
+        netcat,
+        ssh,
+        dbclient,
+        scp,
+        python,
+        python3,
+        perl,
+        awk,
+        env,
+        ip,
+        iptables,
+    };
+    return std.meta.stringToEnum(ForbiddenBin, base) != null;
+}
+
+fn isDsxBinaryPath(prog: []const u8) bool {
+    const DsxPath = enum {
+        @"/usr/sbin/dsx",
+        @"/usr/bin/dsx",
+        @"/usr/sbin/diosix-ctl",
+    };
+    return std.meta.stringToEnum(DsxPath, prog) != null;
+}
+
+fn hasOnlySafeReadFlags(args: []const []const u8) bool {
+    for (args) |tok| {
+        if (std.mem.eql(u8, tok, "--json") or std.mem.eql(u8, tok, "-j")) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Strictly restricts `run_cmd` `dsx` invocations to non-mutating inspection
+/// subcommands so prompt-injected agents cannot invoke `dsx run/stop/set-key`.
+pub fn isAllowedReadOnlyDsxRunArgv(argv: []const []const u8) bool {
+    if (argv.len < 2 or !isDsxBinaryPath(argv[0])) return false;
+    if (prompt_mod.isReadOnlyElevatedDsxArgv(argv)) return true;
+    const Top = enum { list, ps, ls, info, agent, board, host, manifest };
+    const top = std.meta.stringToEnum(Top, argv[1]) orelse return false;
+    return switch (top) {
+        .list, .ps, .ls => hasOnlySafeReadFlags(argv[2..]),
+        .info => blk: {
+            if (argv.len == 2) break :blk true;
+            if (argv.len == 3) {
+                break :blk hasOnlySafeReadFlags(argv[2..]) or
+                    common.isValidVmIdentifier(argv[2]);
+            }
+            if (argv.len == 4) {
+                break :blk common.isValidVmIdentifier(argv[2]) and
+                    hasOnlySafeReadFlags(argv[3..]);
+            }
+            break :blk false;
+        },
+        .agent => blk: {
+            if (argv.len < 3) break :blk false;
+            const Sub = enum { status, models, quota, skills };
+            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
+            break :blk hasOnlySafeReadFlags(argv[3..]);
+        },
+        .board => blk: {
+            if (argv.len < 3) break :blk false;
+            const Sub = enum { list, ls, status };
+            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
+            break :blk hasOnlySafeReadFlags(argv[3..]);
+        },
+        .host => argv.len >= 3 and std.mem.eql(u8, argv[2], "info") and
+            hasOnlySafeReadFlags(argv[3..]),
+        .manifest => argv.len == 4 and
+            std.mem.eql(u8, argv[2], "show") and
+            std.mem.eql(u8, argv[3], "--hv"),
+    };
 }
 
 pub fn validateArgvExec(
@@ -33,13 +122,16 @@ pub fn validateArgvExec(
     if (argv.len == 0 or argv.len >= MAX_ARGV_ITEMS) return false;
     const prog = argv[0];
     if (prog.len == 0 or prog[0] != '/') return false;
-    if (isShellBinaryPath(prog)) return false;
+    if (isForbiddenExecBinaryPath(prog)) return false;
     if (!cfg.isExecBinAllowed(prog)) return false;
     for (argv) |tok| {
         if (tok.len > 1536) return false;
         for (tok) |c| {
             if (c == 0) return false;
         }
+    }
+    if (isDsxBinaryPath(prog)) {
+        return isAllowedReadOnlyDsxRunArgv(argv);
     }
     return true;
 }
@@ -115,10 +207,9 @@ fn resolveSyncTargetIp(reg_text: []const u8, vm_name: []const u8) ?u32 {
 }
 
 fn isSafeKvToken(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
+    if (s.len == 0 or s.len > 64) return false;
     for (s) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or
-            c == '_' or c == '.' or c == '-';
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
         if (!ok) return false;
     }
     return true;
@@ -193,198 +284,16 @@ pub fn runSyncHttp(
     return put_resp.status < 400;
 }
 
-fn isWordChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
-}
-
-fn containsCommandWord(haystack: []const u8, word: []const u8) bool {
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, pos, word)) |idx| {
-        const left_ok = idx == 0 or !isWordChar(haystack[idx - 1]);
-        const end = idx + word.len;
-        const right_ok = end == haystack.len or !isWordChar(haystack[end]);
-        if (left_ok and right_ok) return true;
-        pos = idx + 1;
-    }
-    return false;
-}
-
-fn isSafeAssignmentRhsChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or
-        c == '_' or c == '.' or c == '-' or c == '/';
-}
-
-fn isValidShellAssign(lhs: []const u8, rhs: []const u8) bool {
-    if (std.mem.eql(u8, lhs, "PATH")) {
-        if (!std.mem.startsWith(u8, rhs, "$PATH:")) return false;
-        const tail = rhs["$PATH:".len..];
-        if (tail.len == 0 or std.mem.indexOf(u8, tail, "..") != null) {
-            return false;
-        }
-        for (tail) |c| {
-            if (!isSafeAssignmentRhsChar(c) and c != ':') return false;
-        }
-        return true;
-    }
-    if (std.mem.eql(u8, lhs, "D")) {
-        if (std.mem.eql(u8, rhs, "/var/lib/diosix-kv")) return true;
-        if (!std.mem.startsWith(u8, rhs, "/tmp/") or
-            rhs.len <= "/tmp/".len or
-            std.mem.indexOf(u8, rhs, "..") != null)
-        {
-            return false;
-        }
-        for (rhs) |c| {
-            if (!isSafeAssignmentRhsChar(c)) return false;
-        }
-        return true;
-    }
-    if (std.mem.eql(u8, lhs, "F")) {
-        if (!std.mem.startsWith(u8, rhs, "$D/") or rhs.len <= "$D/".len) {
-            return false;
-        }
-        for (rhs["$D/".len..]) |c| {
-            if (!std.ascii.isAlphanumeric(c) and
-                c != '_' and c != '.' and c != '-')
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
-fn isSafeDollarExpr(cmd: []const u8, idx: usize) ?usize {
-    const rest = cmd[idx..];
-    if (std.mem.startsWith(u8, rest, "$(cat $F)")) return "$(cat $F)".len;
-    if (std.mem.startsWith(u8, rest, "$PATH")) {
-        const next_idx = idx + "$PATH".len;
-        if (next_idx == cmd.len) return "$PATH".len;
-        const n = cmd[next_idx];
-        if (n == ':' or n == ';' or n == ' ' or n == '&' or
-            n == '|' or n == ')' or n == '\n')
-        {
-            return "$PATH".len;
-        }
-        return null;
-    }
-    if (std.mem.startsWith(u8, rest, "$D")) {
-        const next_idx = idx + 2;
-        if (next_idx == cmd.len) return 2;
-        const n = cmd[next_idx];
-        if (n == '/' or n == ';' or n == ' ' or n == '&' or
-            n == '|' or n == ')' or n == '\n')
-        {
-            return 2;
-        }
-        return null;
-    }
-    if (std.mem.startsWith(u8, rest, "$F") or
-        std.mem.startsWith(u8, rest, "$!"))
-    {
-        const next_idx = idx + 2;
-        if (next_idx == cmd.len) return 2;
-        const n = cmd[next_idx];
-        if (n == ';' or n == ' ' or n == '&' or n == '|' or
-            n == ')' or n == '\n')
-        {
-            return 2;
-        }
-        return null;
-    }
-    return null;
-}
-
-fn isDelimByte(c: u8) bool {
-    return c == ' ' or c == '\t' or c == ';' or c == '&' or
-        c == '|' or c == '(' or c == '\n';
-}
-
-fn isTokenEndByte(c: u8) bool {
-    return isDelimByte(c) or c == ')' or c == '\'' or c == '"';
-}
-
-fn validateShellTokensAndVars(cmd: []const u8) bool {
-    var seen_f = false;
-    var in_sq = false;
-    var i: usize = 0;
-    while (i < cmd.len) {
-        const c = cmd[i];
-        if (c == '\'') {
-            in_sq = !in_sq;
-            i += 1;
-            continue;
-        }
-        if (in_sq) {
-            i += 1;
-            continue;
-        }
-        if (c == '\r') return false;
-        if (c == '$') {
-            if (std.mem.startsWith(u8, cmd[i..], "$(cat $F)") or
-                std.mem.startsWith(u8, cmd[i..], "$F"))
-            {
-                if (!seen_f) return false;
-            }
-            const step = isSafeDollarExpr(cmd, i) orelse return false;
-            i += step;
-            continue;
-        }
-        if ((i == 0 or isDelimByte(cmd[i - 1])) and
-            (std.ascii.isAlphabetic(c) or c == '_'))
-        {
-            var j = i + 1;
-            while (j < cmd.len and
-                (std.ascii.isAlphanumeric(cmd[j]) or cmd[j] == '_')) : (j += 1)
-            {}
-            if (j < cmd.len and cmd[j] == '=') {
-                var k = j + 1;
-                while (k < cmd.len and !isTokenEndByte(cmd[k])) : (k += 1) {}
-                const lhs = cmd[i..j];
-                const rhs = cmd[j + 1 .. k];
-                if (!isValidShellAssign(lhs, rhs)) return false;
-                if (std.mem.eql(u8, lhs, "F")) seen_f = true;
-            }
-        }
-        i += 1;
-    }
-    return !in_sq;
-}
-
-/// Validates autonomous child SSH command payloads against pivot/tamper gates.
-pub fn isSafeChildSshCmd(cmd: []const u8) bool {
-    if (cmd.len == 0 or cmd.len > 1536) return false;
-    for (cmd) |c| {
-        if (c == 0 or c == '`') return false;
-    }
-    const denied_paths = [_][]const u8{
-        "/dev/diosix", "/etc/diosix",     "/var/lib/diosix/",
-        ".ssh",        "authorized_keys", "id_management",
-        "dropbear",    "known_hosts",     "/etc/shadow",
-        "/etc/passwd",
-    };
-    for (denied_paths) |pat| {
-        if (std.mem.indexOf(u8, cmd, pat) != null) return false;
-    }
-    const denied_bins = [_][]const u8{
-        "ssh",        "dbclient", "scp",  "sftp", "rsync",   "dsx",
-        "diosix-ctl", "doas",     "sudo", "su",   "setpriv", "eval",
-        "export",
-    };
-    for (denied_bins) |bin| {
-        if (containsCommandWord(cmd, bin)) return false;
-    }
-    return validateShellTokensAndVars(cmd);
-}
-
 pub fn isProtectedGuestEntry(e: registry.GuestRegistryEntry) bool {
     return e.confidential or e.steward or e.standby_root or
         std.mem.eql(u8, e.trust, "trusted");
 }
 
 /// Returns true only when `tgt` is a live, unprotected workload VM.
-pub fn isSshTargetPermitted(reg_text: []const u8, tgt: []const u8) bool {
+pub fn isChildControlTargetPermitted(
+    reg_text: []const u8,
+    tgt: []const u8,
+) bool {
     var iter = registry.GuestRegistryIter.init(reg_text);
     while (iter.next()) |e| {
         if (std.mem.eql(u8, e.name, tgt)) {
@@ -405,15 +314,34 @@ pub fn isStopTargetPermitted(reg_text: []const u8, tgt: []const u8) ?bool {
     return null;
 }
 
-test "agent/autonomy/exec: rejects shells and validates allowlisted argv" {
+test "agent/autonomy/exec: rejects shells, wget, apk, and mutating dsx argv" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     var cfg = cfg_mod.AgentConfig.initDefaults();
     defer cfg.deinit();
 
     try t.expect(validateArgvExec(&.{ "/usr/sbin/dsx", "list" }, &cfg));
+    try t.expect(validateArgvExec(
+        &.{ "/usr/sbin/dsx", "tripwire", "check", "--json" },
+        &cfg,
+    ));
+    // DSX-096: reject shells, wget, apk, iptables, and mutating dsx commands.
     try t.expect(!validateArgvExec(&.{ "/bin/sh", "-c", "id" }, &cfg));
     try t.expect(!validateArgvExec(&.{ "/bin/ash", "-c", "id" }, &cfg));
+    try t.expect(!validateArgvExec(&.{ "/usr/bin/wget", "https://x" }, &cfg));
+    try t.expect(!validateArgvExec(&.{ "/sbin/apk", "add", "curl" }, &cfg));
+    try t.expect(!validateArgvExec(&.{ "/sbin/ip", "route" }, &cfg));
+    try t.expect(
+        !validateArgvExec(&.{ "/usr/sbin/dsx", "run", "a.elf" }, &cfg),
+    );
+    try t.expect(!validateArgvExec(
+        &.{ "/usr/sbin/dsx", "agent", "start", "--mode", "root" },
+        &cfg,
+    ));
+    try t.expect(!validateArgvExec(
+        &.{ "/usr/sbin/dsx", "tripwire", "fim", "--init" },
+        &cfg,
+    ));
     try t.expect(!validateArgvExec(&.{ "dsx", "list" }, &cfg));
     try t.expect(!validateArgvExec(&.{"/usr/bin/python3"}, &cfg));
 
@@ -422,22 +350,8 @@ test "agent/autonomy/exec: rejects shells and validates allowlisted argv" {
         "online_v1",
         sanitizeKvValue("online_v1\r\n;&/", &sbuf),
     );
-
-    const policy = @import("../llm/policy.zig");
-    try t.expect(isSafeChildSshCmd(policy.KV_SETUP_CMD));
-    try t.expect(
-        !isSafeChildSshCmd("K=authorized_keys; echo key >> ~/.ssh/$K"),
-    );
-    try t.expect(!isSafeChildSshCmd("echo $(id)"));
-    try t.expect(!isSafeChildSshCmd("echo ${HOME}"));
-    try t.expect(!isSafeChildSshCmd("doas sh -c id"));
-    try t.expect(
-        !isSafeChildSshCmd("cat /var/lib/diosix/keys/id_management"),
-    );
-    try t.expect(isSafeChildSshCmd(
-        "D=/tmp/c; printf 'HTTP/1.0 200 OK\r\n\r\nOK\n' > $D/r.http",
-    ));
-    try t.expect(!isSafeChildSshCmd("mkdir -p /tmp/a\rid"));
+    try t.expect(!isSafeKvToken("serve.sh"));
+    try t.expect(isSafeKvToken("mission_state"));
 
     const stop_reg =
         \\[[guest]]
@@ -474,7 +388,7 @@ test "agent/autonomy/exec: rejects shells and validates allowlisted argv" {
             @as(?bool, false),
             isStopTargetPermitted(stop_reg, nm),
         );
-        try t.expect(!isSshTargetPermitted(stop_reg, nm));
+        try t.expect(!isChildControlTargetPermitted(stop_reg, nm));
     }
 
     const ro = prompt_mod.isReadOnlyElevatedDsxArgv;

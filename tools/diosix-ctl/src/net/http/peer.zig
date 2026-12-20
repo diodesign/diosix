@@ -10,9 +10,24 @@ const common = @import("../../common.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const unix = @import("peer/unix.zig");
+
+pub const Ucred = unix.Ucred;
+pub const LocalCallerRole = unix.LocalCallerRole;
+pub const classifyLocalUid = unix.classifyLocalUid;
+pub const queryUnixPeerCred = unix.queryUnixPeerCred;
+pub const resolveUnixPeerCid = unix.resolveUnixPeerCid;
+pub const openUnixListener = unix.openUnixListener;
+pub const connectUnixSocket = unix.connectUnixSocket;
+pub const httpUnixClientRequestWithTimeout =
+    unix.httpUnixClientRequestWithTimeout;
+pub const AcceptedClient = unix.AcceptedClient;
+pub const DownstreamListener = unix.DownstreamListener;
+pub const daemonizeListener = unix.daemonizeListener;
 
 const LISTEN_BACKLOG: u32 = 32;
 const PROC_READ_MAX: usize = 64 * 1024;
+const ATF_COM_PERM: u32 = 0x06;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 const E_ACCES: isize = -@as(isize, @backingInt(linux.E.ACCES));
 const E_ADDRINUSE: isize = -@as(isize, @backingInt(linux.E.ADDRINUSE));
@@ -56,8 +71,9 @@ pub fn parseArpChildCid(arp_text: []const u8, peer_ip: []const u8) ?usize {
         const dev = tok.next() orelse continue;
         if (!std.mem.eql(u8, ip, peer_ip) or !std.mem.eql(u8, dev, "diosix0"))
             continue;
-        if (!std.mem.startsWith(u8, flags, "0x") or
-            std.mem.eql(u8, flags, "0x0")) continue;
+        if (!std.mem.startsWith(u8, flags, "0x")) continue;
+        const fval = std.fmt.parseInt(u32, flags[2..], 16) catch continue;
+        if ((fval & ATF_COM_PERM) != ATF_COM_PERM) continue;
         if (mac.len != 17 or mac[14] != ':') continue;
         if (!std.ascii.eqlIgnoreCase(mac[0..12], "02:00:00:00:")) continue;
         const hi = std.fmt.parseInt(u8, mac[12..14], 16) catch continue;
@@ -138,11 +154,11 @@ pub fn hasGatewayRouteOnDev(
 }
 
 pub fn resolvePeerChildCid(peer_addr_be: u32) ?usize {
-    if (peer_addr_be == (ssh.parseIpv4("127.0.0.1") orelse 0)) return 0;
-    if (common.readBinaryFile("/proc/net/route", PROC_READ_MAX)) |rt| {
-        defer common.unmapBinaryFile(rt);
-        if (hasGatewayRouteOnDev(rt, peer_addr_be, "diosix0")) return null;
-    } else |_| {}
+    if (peer_addr_be == (ssh.parseIpv4("127.0.0.1") orelse 0)) return null;
+    const rt = common.readBinaryFile("/proc/net/route", PROC_READ_MAX) catch
+        return null;
+    defer common.unmapBinaryFile(rt);
+    if (hasGatewayRouteOnDev(rt, peer_addr_be, "diosix0")) return null;
     var ip_buf: [16]u8 = undefined;
     const ip_str = formatIpv4(peer_addr_be, &ip_buf);
     const arp_raw = common.readBinaryFile(
@@ -155,22 +171,16 @@ pub fn resolvePeerChildCid(peer_addr_be: u32) ?usize {
     return cid;
 }
 
-/// Returns true if a TCP peer came from the downstream `diosix0` child bridge
-/// (matching any ARP entry on `diosix0` or the local `diosix0` subnet prefix).
+/// Returns true only if `peer_addr_be` has a live ARP entry on `diosix0`.
 pub fn isPeerFromDiosixBridge(peer_addr_be: u32) bool {
     var ip_buf: [16]u8 = undefined;
     const ip_str = formatIpv4(peer_addr_be, &ip_buf);
-    if (common.readBinaryFile(sysconfig.PROC_NET_ARP_PATH, PROC_READ_MAX)) |a| {
-        defer common.unmapBinaryFile(a);
-        if (isArpPeerOnDev(a, ip_str, "diosix0")) return true;
-    } else |_| {}
-    if (common.fileExistsPath("/sys/class/net/diosix0")) {
-        const sys_cfg = common.loadRuntimeSystemConfig();
-        if (std.mem.startsWith(u8, ip_str, sys_cfg.subnetPrefix())) {
-            return true;
-        }
-    }
-    return false;
+    const arp = common.readBinaryFile(
+        sysconfig.PROC_NET_ARP_PATH,
+        PROC_READ_MAX,
+    ) catch return false;
+    defer common.unmapBinaryFile(arp);
+    return isArpPeerOnDev(arp, ip_str, "diosix0");
 }
 
 pub fn parseHostsIpv4(hosts_text: []const u8, hostname: []const u8) ?u32 {
@@ -342,70 +352,6 @@ pub fn bindAndListenTcp(port: u16) !i32 {
     return bindTcpOnAddr(port, 0, null);
 }
 
-pub const AcceptedClient = struct {
-    cfd: i32,
-    caller_cid: ?usize,
-};
-
-pub const DownstreamListener = struct {
-    lo_fd: i32,
-    br_fd: i32 = -1,
-
-    pub fn open(port: u16) !DownstreamListener {
-        const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
-        const lo_fd = try bindTcpOnAddr(port, lo_ip, "lo");
-        errdefer _ = linux.close(lo_fd);
-        var br_fd: i32 = -1;
-        if (queryIfaceIpv4("diosix0")) |br_ip| {
-            if (br_ip != lo_ip) {
-                br_fd = bindTcpOnAddr(port, br_ip, "diosix0") catch -1;
-            }
-        }
-        return .{ .lo_fd = lo_fd, .br_fd = br_fd };
-    }
-
-    pub fn close(self: *const DownstreamListener) void {
-        _ = linux.close(self.lo_fd);
-        if (self.br_fd >= 0) _ = linux.close(self.br_fd);
-    }
-
-    pub fn accept(
-        self: *const DownstreamListener,
-        timeout_sec: i64,
-    ) ?AcceptedClient {
-        var fds: [2]linux.pollfd = .{
-            .{ .fd = self.lo_fd, .events = linux.POLL.IN, .revents = 0 },
-            .{ .fd = self.br_fd, .events = linux.POLL.IN, .revents = 0 },
-        };
-        const nfds: usize = if (self.br_fd >= 0) 2 else 1;
-        const prc: isize = @bitCast(linux.poll(&fds, nfds, -1));
-        if (prc <= 0) return null;
-        for (0..nfds) |idx| {
-            if ((fds[idx].revents & linux.POLL.IN) == 0) continue;
-            var peer: linux.sockaddr.in = undefined;
-            var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-            const acc_s: isize = @bitCast(
-                linux.accept4(
-                    fds[idx].fd,
-                    @ptrCast(&peer),
-                    &plen,
-                    linux.SOCK.CLOEXEC,
-                ),
-            );
-            if (acc_s < 0) continue;
-            const cfd: i32 = @intCast(acc_s);
-            setSocketTimeouts(cfd, timeout_sec);
-            const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
-            const cid = if (idx == 0)
-                (if (peer.addr == lo_ip) @as(?usize, 0) else null)
-            else
-                resolvePeerChildCid(peer.addr);
-            return .{ .cfd = cfd, .caller_cid = cid };
-        }
-        return null;
-    }
-};
-
 pub fn isPidFileRunning(pid_path: []const u8) ?i32 {
     const raw = common.readBinaryFile(pid_path, 128) catch return null;
     defer common.unmapBinaryFile(raw);
@@ -464,6 +410,7 @@ pub fn daemonizeServer(
 }
 
 test "net/http/peer: ARP bridge check, CID lookup, and hosts parser" {
+    _ = unix;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const arp =
@@ -471,15 +418,22 @@ test "net/http/peer: ARP bridge check, CID lookup, and hosts parser" {
         \\10.0.2.2 0x1 0x2 52:54:00:12:35:02 * eth0
         \\10.0.3.2 0x1 0x6 02:00:00:00:00:02 * diosix0
         \\10.0.3.3 0x1 0x0 02:00:00:00:00:03 * diosix0
+        \\10.0.3.99 0x1 0x2 02:00:00:00:01:02 * diosix0
         \\10.0.3.250 0x1 0x2 06:00:00:00:00:03 * diosix0
     ;
     try t.expectEqual(@as(?usize, 2), parseArpChildCid(arp, "10.0.3.2"));
     try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.3.3"));
+    try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.3.99"));
     try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.3.250"));
     try t.expect(isArpPeerOnDev(arp, "10.0.3.250", "diosix0"));
     try t.expect(!isArpPeerOnDev(arp, "10.0.2.2", "diosix0"));
     try t.expectEqual(ssh.parseIpv4("127.0.0.1"), queryIfaceIpv4("lo"));
     try t.expectEqual(@as(?u32, null), queryIfaceIpv4("nonexistent99"));
+    // DSX-044: loopback TCP must NEVER map to caller_cid = 0.
+    try t.expectEqual(
+        @as(?usize, null),
+        resolvePeerChildCid(ssh.parseIpv4("127.0.0.1").?),
+    );
     const ip3 = ssh.parseIpv4("10.0.3.3").?;
     const ip2 = ssh.parseIpv4("10.0.3.2").?;
     const rt = "Iface\tDestination\tGateway\ndiosix0\t0303000A\t0203000A\n";

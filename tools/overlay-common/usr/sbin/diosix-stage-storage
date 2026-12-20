@@ -14,6 +14,61 @@ CAND_DEVS="/dev/vda3 /dev/vda2 /dev/vda /dev/sda3 /dev/sda2 /dev/sda \
 
 mkdir -p "$STATE_DIR" "$RUN_DIR" /etc/diosix
 
+harden_staged_storage() {
+    # Enforce 0:0 ownership (symlink-safe, never -L) and strict modes on
+    # DIOSIX_DATA subtrees so UID 1000 agent processes can never own or
+    # overwrite keys, bundles, images, or manifests (DSX-020).
+    chown -h 0:0 "$STATE_DIR" 2>/dev/null || true
+    chmod 0755 "$STATE_DIR" 2>/dev/null || true
+
+    if [ ! -e "${STATE_DIR}/cache" ] && [ ! -L "${STATE_DIR}/cache" ]; then
+        mkdir -p "${STATE_DIR}/cache" 2>/dev/null || true
+    fi
+
+    for sub in keys images iso manifests charter apk state disks etc cache; do
+        sub_dir="${STATE_DIR}/${sub}"
+        if [ -d "$sub_dir" ] && [ ! -L "$sub_dir" ]; then
+            chown -R -h 0:0 "$sub_dir" 2>/dev/null || true
+        fi
+    done
+
+    if [ -d "${STATE_DIR}/cache" ] && [ ! -L "${STATE_DIR}/cache" ]; then
+        chmod 0755 "${STATE_DIR}/cache" 2>/dev/null || true
+    fi
+
+    if [ -d "${STATE_DIR}/keys" ] && [ ! -L "${STATE_DIR}/keys" ]; then
+        chmod 0700 "${STATE_DIR}/keys" 2>/dev/null || true
+        find "${STATE_DIR}/keys" -type d -exec chmod 0700 {} + \
+            2>/dev/null || true
+        find "${STATE_DIR}/keys" -type f -exec chmod 0600 {} + \
+            2>/dev/null || true
+    fi
+
+    if [ -d "${STATE_DIR}/charter" ] && [ ! -L "${STATE_DIR}/charter" ]; then
+        find "${STATE_DIR}/charter" -type d -exec chmod go-w {} + \
+            2>/dev/null || true
+        find "${STATE_DIR}/charter" -type f -exec chmod go-w {} + \
+            2>/dev/null || true
+        if [ -d "${STATE_DIR}/charter/bundle/startup" ] && \
+           [ ! -L "${STATE_DIR}/charter/bundle/startup" ]; then
+            find "${STATE_DIR}/charter/bundle/startup" -type d \
+                -exec chmod 0700 {} + 2>/dev/null || true
+            find "${STATE_DIR}/charter/bundle/startup" -type f \
+                -exec chmod 0700 {} + 2>/dev/null || true
+        fi
+    fi
+
+    for sub in images iso manifests apk state disks etc cache; do
+        sub_dir="${STATE_DIR}/${sub}"
+        if [ -d "$sub_dir" ] && [ ! -L "$sub_dir" ]; then
+            find "$sub_dir" -type d -exec chmod go-w {} + \
+                2>/dev/null || true
+            find "$sub_dir" -type f -exec chmod go-w {} + \
+                2>/dev/null || true
+        fi
+    done
+}
+
 fetch_verified_file() {
     url="$1"
     rel_name="$2"
@@ -116,6 +171,7 @@ stage_diskless() {
             "${STATE_DIR}/keys/dev_authorized_keys" \
             0600 "$sha_file" 0 || true
     fi
+    harden_staged_storage
     echo "Staged SHA-256-verified diskless RAM storage from ${boot_srv}."
 }
 
@@ -153,8 +209,7 @@ if grep -Eq '(^|[[:space:]])diosix\.mode=live($|[[:space:]])' \
                     *) cp -a "$item" "$STATE_DIR"/ 2>/dev/null || true ;;
                 esac
             done
-            chmod 700 "${STATE_DIR}/keys" 2>/dev/null || true
-            chmod 600 "${STATE_DIR}/keys/"* 2>/dev/null || true
+            harden_staged_storage
             echo "Mounted read-only live storage from $dev."
             break
         fi
@@ -169,8 +224,7 @@ elif grep -Eq '(^|[[:space:]])diosix\.mode=(ephemeral|install)($|[[:space:]])' \
         if [ -b "$dev" ] && mount -t ext4 -o ro "$dev" "$LIVE_MNT" \
            2>/dev/null; then
             cp -a "$LIVE_MNT"/* "$STATE_DIR"/ 2>/dev/null || true
-            chmod 700 "${STATE_DIR}/keys" 2>/dev/null || true
-            chmod 600 "${STATE_DIR}/keys/"* 2>/dev/null || true
+            harden_staged_storage
             umount "$LIVE_MNT" 2>/dev/null || true
             echo "Staged ephemeral live storage from $dev into RAM."
             break
@@ -181,6 +235,7 @@ else
     for dev in $CAND_DEVS; do
         if [ -b "$dev" ] && \
            mount -t ext4 -o rw "$dev" "$STATE_DIR" 2>/dev/null; then
+            harden_staged_storage
             echo "Mounted persistent storage $dev on $STATE_DIR."
             break
         fi

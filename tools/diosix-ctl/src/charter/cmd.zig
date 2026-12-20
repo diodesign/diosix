@@ -251,6 +251,7 @@ pub fn cmdCharter(
         .sign => sign.cmdCharterSign(args, arg_start, file_path, json_mode),
         .verify => sign.cmdCharterVerify(args, arg_start, file_path, json_mode),
         .disseminate => ops.cmdCharterDisseminate(
+            client,
             args,
             arg_start,
             file_path,
@@ -263,7 +264,7 @@ pub fn cmdCharter(
             file_path,
             json_mode,
         ),
-        .propose => cmdCharterPropose(args, arg_start, file_path, json_mode),
+        .propose => cmdCharterPropose(args, arg_start, read_path, json_mode),
         .ratify => {
             var target_cid: usize = 1;
             var aux_cid: usize = 0;

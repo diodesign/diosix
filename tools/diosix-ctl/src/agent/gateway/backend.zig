@@ -11,7 +11,7 @@ pub const diversity = @import("diversity.zig");
 const ledger = @import("../ledger.zig");
 const llm = @import("../llm.zig");
 const net_http = @import("../../net/http.zig");
-const ssh = @import("../../ssh.zig");
+const sysconfig = @import("../../sysconfig.zig");
 pub const upstream = @import("upstream.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
@@ -340,11 +340,9 @@ pub fn queryLocalGatewayWithHistory(
     );
     defer allocator.free(req_j);
 
-    const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
-    if (net_http.httpClientRequestWithTimeout(
+    if (net_http.peer.httpUnixClientRequestWithTimeout(
         allocator,
-        lo_ip,
-        cfg.proxy_port,
+        sysconfig.LLM_PROXY_SOCK_PATH,
         "POST",
         "/v1/infer",
         "application/json",

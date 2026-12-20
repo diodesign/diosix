@@ -24,7 +24,22 @@ const VoteOption = enum {
     @"-j",
 };
 
+pub fn verifyDisseminableCharter(
+    client: *api.DiosixClient,
+    parsed: *const charter.ParsedCharter,
+) !void {
+    // DSX-121: require valid ML-DSA-87 Principal signature and constitutional
+    // invariant approval before persisting or broadcasting proposals.
+    if (!parsed.hasPrincipalPubkey()) return error.UnsignedCharter;
+    if (!crypto.verifyCharterSignature(parsed, null)) {
+        return error.InvalidCharterSignature;
+    }
+    const chk = ops.evaluateProposalAgainstState(client, parsed);
+    if (!chk.allowed) return error.ConstitutionalViolation;
+}
+
 pub fn cmdCharterDisseminate(
+    client: *api.DiosixClient,
     args: []const [*:0]const u8,
     arg_start: usize,
     default_file: []const u8,
@@ -69,6 +84,11 @@ pub fn cmdCharterDisseminate(
     defer alloc.destroy(parsed);
     charter.parseCharterTomlInto(content, parsed) catch {
         common.printStr("Error: Invalid Charter TOML.\n");
+        ops.failExit();
+        return;
+    };
+    verifyDisseminableCharter(client, parsed) catch |e| {
+        common.printApiError("Verify Charter proposal before disseminate", e);
         ops.failExit();
         return;
     };
@@ -217,10 +237,20 @@ pub fn cmdCharterVote(
     }
 }
 
-test "charter/ops/cmd: VoteOption enum parses CLI flags" {
+test "charter/ops/cmd: VoteOption enum & DSX-121 disseminate signature gate" {
     std.testing.refAllDecls(@This());
-    try std.testing.expectEqual(
+    const t = std.testing;
+    try t.expectEqual(
         VoteOption.@"--approve",
         std.meta.stringToEnum(VoteOption, "--approve").?,
+    );
+    var cl = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    const unsigned = try charter.parseCharterToml(
+        "[charter]\nid = \"t\"\nversion = 1\n" ++
+            "quorum = { required = 2, total = 3 }\n",
+    );
+    try t.expectError(
+        error.UnsignedCharter,
+        verifyDisseminableCharter(&cl, &unsigned),
     );
 }

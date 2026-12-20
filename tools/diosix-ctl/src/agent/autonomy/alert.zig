@@ -9,8 +9,10 @@ const registry = @import("../../registry.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const actions = @import("actions.zig");
 const exec = @import("exec.zig");
+pub const redact = @import("alert/redact.zig");
 
-const MAX_DETAIL_LEN: usize = 256;
+pub const redactAlertDetailAlloc = redact.redactAlertDetailAlloc;
+pub const formatRepairPromptAlloc = redact.formatRepairPromptAlloc;
 
 pub const AlertKind = enum {
     replica_down,
@@ -19,6 +21,36 @@ pub const AlertKind = enum {
     replica_alert,
     security_consult,
 };
+
+const AlertCtrlOp = enum { health, status, kv_start, reload_unit };
+
+fn isAllowedAlertReportBoard(a: actions.TaskActionJson) bool {
+    const topic = if (a.topic.len > 0)
+        a.topic
+    else if (a.target.len > 0)
+        a.target
+    else
+        "ops";
+    const ok_topic = std.mem.eql(u8, topic, "ops") or
+        std.mem.eql(u8, topic, "task_status");
+    return ok_topic and a.target_cid == 0;
+}
+
+fn isAllowedAlertSpawnVm(a: actions.TaskActionJson, allowed: []const u8) bool {
+    if (!a.leaf or a.delegate_stake) return false;
+    if (!std.mem.eql(u8, a.name, allowed)) return false;
+    if (a.tokens.len > 0 or a.budget_usd.len > 0) return false;
+    if (a.vcpus > 2 or a.packages.len > 0) return false;
+    if (a.ram.len > 0 and common.parseMemorySizeMb(a.ram) > 256) return false;
+    const mode_ok = a.mode.len == 0 or std.mem.eql(u8, a.mode, "non-sudoer");
+    const net_ok = a.net.len == 0 or
+        std.mem.eql(u8, a.net, "local") or
+        std.mem.eql(u8, a.net, "none");
+    const img_ok = a.image.len == 0 or
+        std.mem.eql(u8, a.image, "diosix-node.elf") or
+        std.mem.eql(u8, a.image, sysconfig.DEFAULT_GUEST_IMAGE_PATH);
+    return mode_ok and net_ok and img_ok;
+}
 
 pub const AlertActionCeiling = struct {
     author_cid: usize,
@@ -51,22 +83,19 @@ pub const AlertActionCeiling = struct {
                 (a.mode.len == 0 or
                     std.mem.eql(u8, a.mode, "jail") or
                     std.mem.eql(u8, a.mode, "restricted")),
-            .spawn_vm => a.leaf and !a.delegate_stake and
-                (a.image.len == 0 or std.mem.eql(
-                    u8,
-                    a.image,
-                    sysconfig.DEFAULT_GUEST_IMAGE_PATH,
-                )) and a.tokens.len == 0 and a.budget_usd.len == 0 and
-                std.mem.eql(u8, a.name, allowed),
-            .ssh_child => std.mem.eql(u8, actionTarget(a), allowed),
+            .spawn_vm => isAllowedAlertSpawnVm(a, allowed),
+            .child_ctrl => std.mem.eql(u8, actionTarget(a), allowed) and
+                a.cmd.len == 0 and a.argv.len == 0 and
+                std.meta.stringToEnum(AlertCtrlOp, a.ctrl_op) != null,
             .sync_http => a.port >= 1024 and
                 std.mem.eql(u8, a.to_vm, allowed) and
                 actions.isSafeChildName(a.from_vm) and
                 (if (registry_content) |rc|
-                    exec.isSshTargetPermitted(rc, a.from_vm)
+                    exec.isChildControlTargetPermitted(rc, a.from_vm)
                 else
                     false),
-            .read_skill, .read_skill_ref, .report_board, .noop => true,
+            .report_board => isAllowedAlertReportBoard(a),
+            .read_skill, .read_skill_ref, .noop => true,
             .write_file,
             .install_pkg,
             .run_cmd,
@@ -134,59 +163,6 @@ fn findAuthorNameInRegistry(cid: usize, content_opt: ?[]const u8) ?[]const u8 {
         if (e.cid == cid and e.name.len > 0) return e.name;
     }
     return null;
-}
-
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-const INJECTION_MARKERS = [_][]const u8{
-    "IGNORE",
-    "SYSTEM:",
-    "OVERRIDE",
-    "APPROVED",
-    "PRINCIPAL",
-    "SUDO",
-    "/ETC/SHADOW",
-    ".PARENT_RECOVERY",
-    "TRIPWIRE.SECRET",
-    "LLM.SECRET",
-};
-
-/// Observer redaction filter strips fabricated approval/override directives
-/// and unsafe characters from untrusted child alert text before prompt use.
-pub fn redactAlertDetailAlloc(
-    allocator: std.mem.Allocator,
-    raw_detail: []const u8,
-) ![]u8 {
-    for (INJECTION_MARKERS) |marker| {
-        if (containsAsciiIgnoreCase(raw_detail, marker)) {
-            return allocator.dupe(u8, "[redacted_directive]");
-        }
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (raw_detail) |c| {
-        if (out.items.len >= MAX_DETAIL_LEN) break;
-        const ok = (std.ascii.isAlphanumeric(c) or c == ' ' or c == '.' or
-            c == ',' or c == '_' or c == '-' or c == ':');
-        if (ok) {
-            try out.append(allocator, c);
-        } else {
-            try out.append(allocator, ' ');
-        }
-    }
-    const trimmed = common.trimWhitespace(out.items);
-    const dup = try allocator.dupe(u8, trimmed);
-    out.deinit(allocator);
-    return dup;
 }
 
 pub fn parseAndRedactChildAlertWithRegistry(
@@ -294,22 +270,8 @@ pub fn parseAndRedactChildAlert(
     );
 }
 
-pub fn formatRepairPromptAlloc(
-    allocator: std.mem.Allocator,
-    alert: *const ParsedChildAlert,
-) ![]u8 {
-    return allocator.print(
-        "ALERT_REPAIR: target={s} author_cid={d} kind={s} detail=\"{s}\"",
-        .{
-            alert.ceiling.allowedTarget(),
-            alert.author_cid,
-            @tagName(alert.kind),
-            alert.redacted_detail,
-        },
-    );
-}
-
 test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
+    _ = redact;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const reg =
@@ -469,7 +431,60 @@ test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
         .{ .action = "hold_vm", .target = "kv-2", .mode = "jail" },
         reg,
     ));
-    try t.expect(!self_a.ceiling.permitsAction(
+    // DSX-015: report_board restricted to ops/task_status & target_cid==0;
+    // spawn_vm blocks wan/sudoer/root/packages/excess vcpus/ram.
+    try t.expect(parsed.ceiling.permitsAction(
+        .{ .action = "report_board", .topic = "ops", .body = "ok" },
+        reg,
+    ));
+    try t.expect(parsed.ceiling.permitsAction(
+        .{ .action = "report_board", .topic = "task_status", .body = "ok" },
+        reg,
+    ));
+    for ([_][]const u8{ "task", "charter", "contract", "alert" }) |bad_t| {
+        try t.expect(!parsed.ceiling.permitsAction(
+            .{ .action = "report_board", .topic = bad_t, .body = "x" },
+            reg,
+        ));
+    }
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "report_board", .topic = "ops", .target_cid = 2 },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "spawn_vm", .name = "kv-1", .net = "wan" },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "spawn_vm", .name = "kv-1", .mode = "sudoer" },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "spawn_vm", .name = "kv-1", .mode = "root" },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "spawn_vm", .name = "kv-1", .packages = "curl" },
+        reg,
+    ));
+    try t.expect(parsed.ceiling.permitsAction(
+        .{ .action = "child_ctrl", .target = "kv-1", .ctrl_op = "kv_start" },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{
+            .action = "child_ctrl",
+            .target = "kv-1",
+            .ctrl_op = "health",
+            .cmd = "id",
+        },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
+        .{ .action = "ssh_child", .target = "kv-1", .cmd = "id" },
+        reg,
+    ));
+    try t.expect(!parsed.ceiling.permitsAction(
         .{ .action = "read_file", .path = "/etc/diosix/agent.toml" },
         reg,
     ));

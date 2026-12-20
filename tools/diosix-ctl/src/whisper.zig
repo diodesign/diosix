@@ -32,10 +32,11 @@ pub const ProposalCheckResult = struct {
     allowed: bool,
     requires_quorum: bool,
     reason: []const u8,
+    timelock_sec: u32 = 0,
 };
 
 /// Deterministically evaluate a proposed operational or governance action
-/// against the sealed Constitutional Charter's `[invariants]`.
+/// against the sealed Constitutional Charter's `[invariants]` (DSX-098).
 pub fn verifyProposalAgainstInvariants(
     charter: *const ParsedCharter,
     action: ProposalAction,
@@ -61,7 +62,14 @@ pub fn verifyProposalAgainstInvariants(
             };
         },
         .terminate_steward => {
-            if (total_active_count <= charter.min_stewards) {
+            if (affected_count == 0 or affected_count > total_active_count) {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Invalid steward termination count",
+                };
+            }
+            if ((total_active_count -| affected_count) < charter.min_stewards) {
                 return .{
                     .allowed = false,
                     .requires_quorum = true,
@@ -84,17 +92,45 @@ pub fn verifyProposalAgainstInvariants(
             };
         },
         .terminate_units => {
-            if (total_active_count > 0) {
-                const pct = (@as(u64, affected_count) * 100) /
-                    @as(u64, total_active_count);
-                if (pct > charter.max_simultaneous_unit_termination_pct) {
-                    return .{
-                        .allowed = false,
-                        .requires_quorum = true,
-                        .reason = "Violates [invariants] " ++
-                            "max_simultaneous_unit_termination_pct ceiling",
-                    };
+            if (total_active_count == 0 or
+                affected_count == 0 or
+                affected_count > total_active_count)
+            {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Invalid active/affected unit counts",
+                };
+            }
+            const remaining = total_active_count -| affected_count;
+            if (charter.forbid_zero_replicas and remaining == 0) {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Violates [invariants] forbid_zero_replicas",
+                };
+            }
+            if (target_unit_id.len > 0) {
+                if (charter.findUnit(target_unit_id)) |u| {
+                    if (remaining < u.min_instances) {
+                        return .{
+                            .allowed = false,
+                            .requires_quorum = true,
+                            .reason = "Violates unit min_instances floor",
+                        };
+                    }
                 }
+            }
+            const lhs: u64 = @as(u64, affected_count) * 100;
+            const rhs: u64 = @as(u64, total_active_count) *
+                @as(u64, charter.max_simultaneous_unit_termination_pct);
+            if (lhs > rhs) {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Violates [invariants] " ++
+                        "max_simultaneous_unit_termination_pct ceiling",
+                };
             }
             return .{
                 .allowed = true,
@@ -110,24 +146,30 @@ pub fn verifyProposalAgainstInvariants(
                     .requires_quorum = true,
                     .reason = "Violates [invariants] " ++
                         "require_quorum_for_volume_deletion",
+                    .timelock_sec = charter.volume_deletion_timelock_sec,
                 };
             }
             return .{
                 .allowed = true,
                 .requires_quorum = charter.require_quorum_for_volume_deletion,
                 .reason = "Volume deletion permitted under Charter policy",
+                .timelock_sec = charter.volume_deletion_timelock_sec,
             };
         },
         .export_volume => {
-            if (charter.findUnit(target_unit_id)) |u| {
-                if (u.forbid_volume_export) {
-                    return .{
-                        .allowed = false,
-                        .requires_quorum = true,
-                        .reason = "Violates [invariants.isolation] " ++
-                            "forbid_volume_export = true",
-                    };
-                }
+            // DSX-098: fail closed on empty or unknown unit IDs.
+            const u = charter.findUnit(target_unit_id) orelse return .{
+                .allowed = false,
+                .requires_quorum = true,
+                .reason = "Unknown unit ID denied by fail-closed isolation",
+            };
+            if (u.forbid_volume_export) {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Violates [invariants.isolation] " ++
+                        "forbid_volume_export = true",
+                };
             }
             return .{
                 .allowed = true,
@@ -136,15 +178,19 @@ pub fn verifyProposalAgainstInvariants(
             };
         },
         .enable_wan_egress => {
-            if (charter.findUnit(target_unit_id)) |u| {
-                if (!u.allow_wan_egress) {
-                    return .{
-                        .allowed = false,
-                        .requires_quorum = true,
-                        .reason = "Violates [invariants.isolation] " ++
-                            "allow_wan_egress = false",
-                    };
-                }
+            // DSX-098: fail closed on empty or unknown unit IDs.
+            const u = charter.findUnit(target_unit_id) orelse return .{
+                .allowed = false,
+                .requires_quorum = true,
+                .reason = "Unknown unit ID denied by fail-closed isolation",
+            };
+            if (!u.allow_wan_egress) {
+                return .{
+                    .allowed = false,
+                    .requires_quorum = true,
+                    .reason = "Violates [invariants.isolation] " ++
+                        "allow_wan_egress = false",
+                };
             }
             return .{
                 .allowed = true,
@@ -170,6 +216,8 @@ test "verifyProposalAgainstInvariants enforces Constitutional invariants" {
         \\min_stewards = 3
         \\max_simultaneous_unit_termination_pct = 33
         \\require_quorum_for_volume_deletion = true
+        \\volume_deletion_timelock_sec = 7200
+        \\forbid_zero_replicas = true
         \\
         \\[invariants.isolation."unit-alpha"]
         \\confidential_memory = true
@@ -200,40 +248,67 @@ test "verifyProposalAgainstInvariants enforces Constitutional invariants" {
     );
     try testing.expect(r2.allowed);
 
-    // 3. Reject terminating a Steward when active count == min_stewards (3).
-    const r3 = verifyProposalAgainstInvariants(
+    // 3. Reject terminating Stewards dropping below min_stewards (2 of 4 < 3).
+    try testing.expect(!verifyProposalAgainstInvariants(
         &charter,
         .terminate_steward,
         "",
         1,
         3,
         true,
-    );
-    try testing.expect(!r3.allowed);
+    ).allowed);
+    try testing.expect(!verifyProposalAgainstInvariants(
+        &charter,
+        .terminate_steward,
+        "",
+        2,
+        4,
+        true,
+    ).allowed);
+    try testing.expect(verifyProposalAgainstInvariants(
+        &charter,
+        .terminate_steward,
+        "",
+        1,
+        4,
+        true,
+    ).allowed);
 
-    // 4. Reject volume export when forbid_volume_export == true.
-    const r4 = verifyProposalAgainstInvariants(
+    // 4. Reject volume export & WAN egress for protected AND unknown units.
+    try testing.expect(!verifyProposalAgainstInvariants(
         &charter,
         .export_volume,
         "unit-alpha",
         1,
         1,
         true,
-    );
-    try testing.expect(!r4.allowed);
-
-    // 5. Reject WAN egress when allow_wan_egress == false.
-    const r5 = verifyProposalAgainstInvariants(
+    ).allowed);
+    try testing.expect(!verifyProposalAgainstInvariants(
+        &charter,
+        .export_volume,
+        "unknown-unit",
+        1,
+        1,
+        true,
+    ).allowed);
+    try testing.expect(!verifyProposalAgainstInvariants(
         &charter,
         .enable_wan_egress,
         "unit-alpha",
         1,
         1,
         true,
-    );
-    try testing.expect(!r5.allowed);
+    ).allowed);
+    try testing.expect(!verifyProposalAgainstInvariants(
+        &charter,
+        .enable_wan_egress,
+        "",
+        1,
+        1,
+        true,
+    ).allowed);
 
-    // 6. Reject volume deletion without M-of-N Steward quorum.
+    // 5. Reject volume deletion without quorum and surface timelock_sec.
     const r6 = verifyProposalAgainstInvariants(
         &charter,
         .delete_volume,
@@ -243,6 +318,7 @@ test "verifyProposalAgainstInvariants enforces Constitutional invariants" {
         false,
     );
     try testing.expect(!r6.allowed);
+    try testing.expectEqual(@as(u32, 7200), r6.timelock_sec);
     const r7 = verifyProposalAgainstInvariants(
         &charter,
         .delete_volume,
@@ -252,4 +328,26 @@ test "verifyProposalAgainstInvariants enforces Constitutional invariants" {
         true,
     );
     try testing.expect(r7.allowed);
+    try testing.expectEqual(@as(u32, 7200), r7.timelock_sec);
+
+    // 6. Enforce forbid_zero_replicas and exact 0% ceiling (no truncation).
+    var zero_ch = charter;
+    zero_ch.max_simultaneous_unit_termination_pct = 100;
+    try testing.expect(!verifyProposalAgainstInvariants(
+        &zero_ch,
+        .terminate_units,
+        "unit-alpha",
+        1,
+        1,
+        true,
+    ).allowed);
+    zero_ch.max_simultaneous_unit_termination_pct = 0;
+    try testing.expect(!verifyProposalAgainstInvariants(
+        &zero_ch,
+        .terminate_units,
+        "unit-alpha",
+        1,
+        200,
+        true,
+    ).allowed);
 }

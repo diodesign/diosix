@@ -10,6 +10,7 @@ const net_http = @import("../net/http.zig");
 const pkg = @import("../pkg.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
+const board_client = @import("client.zig");
 const store = @import("store.zig");
 
 const MAX_BOARD_HTTP_BYTES: usize = 4 * 1024 * 1024;
@@ -64,10 +65,10 @@ pub fn cmdStatus(
     }
 
     const use_parent = parent_override orelse net_http.isHasParent(client);
-    const ip_be = resolveEndpointIp(client, use_parent);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.request(
         allocator,
-        ip_be,
+        client,
+        use_parent,
         port,
         "GET",
         "/v1/status",

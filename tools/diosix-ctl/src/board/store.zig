@@ -29,6 +29,7 @@ pub const formatVisibleJson = visibility.formatVisibleJson;
 
 pub const PostReceipt = struct {
     seq: u64,
+    caller_seq: u64,
     ts: i64,
     author_cid: usize,
     target_cid: usize,
@@ -246,7 +247,7 @@ pub fn appendPostWithInputs(
     }
     const topic = if (raw_topic.len == 0) "general" else raw_topic;
     if (!isValidTopic(topic)) return error.InvalidTopic;
-    if (author_cid >= common.CID_FIRST_CHILD and
+    if (author_cid != common.CID_PARENT and
         policy.isParentOnlyTopic(topic))
     {
         return error.ParentOnlyTopic;
@@ -284,24 +285,16 @@ pub fn appendPostWithInputs(
         st.entries.items[st.entries.items.len - 1].seq + 1
     else
         1;
-    for (inputs) |inp| {
-        if (std.mem.startsWith(u8, inp, "#")) {
-            const ref_seq = std.fmt.parseInt(u64, inp[1..], 10) catch
-                return error.InvalidInputRef;
-            if (ref_seq == 0 or ref_seq >= next_seq) {
-                return error.InvalidInputRef;
-            }
-        } else {
-            var found = false;
-            for (st.entries.items) |prev| {
-                if (std.mem.startsWith(u8, &prev.hash, inp)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return error.InvalidInputRef;
-        }
-    }
+    try visibility.validateVisibleInputRefs(
+        st.entries.items,
+        author_cid,
+        next_seq,
+        inputs,
+    );
+    const caller_seq: u64 = if (author_cid >= common.CID_FIRST_CHILD)
+        visibility.countVisibleEntries(st.entries.items, author_cid) + 1
+    else
+        next_seq;
     var new_hash: [SHA256_HEX_LEN]u8 = undefined;
     try computeEntryHash(
         allocator,
@@ -350,6 +343,7 @@ pub fn appendPostWithInputs(
     }
     return .{
         .seq = next_seq,
+        .caller_seq = caller_seq,
         .ts = ts,
         .author_cid = author_cid,
         .target_cid = target_cid,
@@ -399,6 +393,24 @@ test "board/store: hash chain, lateral denial, and visibility isolation" {
         error.ParentOnlyTopic,
         appendPostWithInputs(a, pp, sp, 2, 0, "charter", "s", &.{}),
     );
+    // DSX-044: UID 1000 local agent (CID_SELF) cannot post parent-only topics.
+    try t.expectError(
+        error.ParentOnlyTopic,
+        appendPostWithInputs(a, pp, sp, common.CID_SELF, 0, "task", "s", &.{}),
+    );
+    try t.expectError(
+        error.ParentOnlyTopic,
+        appendPostWithInputs(
+            a,
+            pp,
+            sp,
+            common.CID_SELF,
+            0,
+            "contract",
+            "s",
+            &.{},
+        ),
+    );
     try t.expectError(
         error.InvalidBodyChars,
         appendPostWithInputs(a, pp, sp, 2, 0, "ops", "evil \x1b[2J", &.{}),
@@ -406,26 +418,42 @@ test "board/store: hash chain, lateral denial, and visibility isolation" {
     const pt = try appendPostWithInputs(a, pp, sp, 0, 2, "task", "ok", &.{});
     try t.expectEqual(@as(u64, 1), pt.seq);
 
+    // DSX-056: hidden CID 3 post cannot be probed by CID 2 via inputs hash
+    // prefix or #seq, and does not advance CID 2's per-child caller_seq.
+    const c3 = try appendPostWithInputs(a, pp, sp, 3, 0, "ops", "hid3", &.{});
+    try t.expectEqual(@as(u64, 1), c3.caller_seq);
+    const probe_h = [_][]const u8{c3.hash[0..12]};
+    try t.expectError(
+        error.InvalidInputRef,
+        appendPostWithInputs(a, pp, sp, 2, 0, "ops", "probe", &probe_h),
+    );
+    const probe_s = [_][]const u8{"#2"};
+    try t.expectError(
+        error.InvalidInputRef,
+        appendPostWithInputs(a, pp, sp, 2, 0, "ops", "probe", &probe_s),
+    );
+
     const r1 = try appendPostWithInputs(a, pp, sp, 2, 0, "ops", "ready", &.{});
-    try t.expectEqual(@as(u64, 2), r1.seq);
-    const in2 = [_][]const u8{"#2"};
+    try t.expectEqual(@as(u64, 3), r1.seq);
+    try t.expectEqual(@as(u64, 2), r1.caller_seq);
+    const in2 = [_][]const u8{"#3"};
     const r2 = try appendPostWithInputs(a, pp, sp, 0, 2, "c", "secret-2", &in2);
-    try t.expectEqual(@as(u64, 3), r2.seq);
+    try t.expectEqual(@as(u64, 4), r2.seq);
     const r3 = try appendPostWithInputs(a, pp, sp, 0, 0, "ops", "pcast", &.{});
-    try t.expectEqual(@as(u64, 4), r3.seq);
+    try t.expectEqual(@as(u64, 5), r3.seq);
 
     var h_a: [SHA256_HEX_LEN]u8 = undefined;
     var h_b: [SHA256_HEX_LEN]u8 = undefined;
     const g = &GENESIS_HASH;
-    try computeEntryHash(a, 9, 10, 0, 0, "o", g, "x,inputs=#2", &.{}, &h_a);
+    try computeEntryHash(a, 9, 10, 0, 0, "o", g, "x,inputs=#3", &.{}, &h_a);
     try computeEntryHash(a, 9, 10, 0, 0, "o", g, "x", &in2, &h_b);
     try t.expect(!std.mem.eql(u8, &h_a, &h_b));
 
     var st = try loadStore(a, sp);
     defer st.deinit(a);
     try t.expect(st.chain_valid);
-    try t.expectEqual(@as(usize, 4), st.entries.items.len);
-    try t.expectEqualStrings(&r1.hash, &st.entries.items[2].prev_hash);
+    try t.expectEqual(@as(usize, 5), st.entries.items.len);
+    try t.expectEqualStrings(&r1.hash, &st.entries.items[3].prev_hash);
 
     const vis2 = try formatVisibleJson(a, st.entries.items, 2, null, 0);
     defer a.free(vis2);

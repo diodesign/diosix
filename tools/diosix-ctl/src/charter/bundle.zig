@@ -9,13 +9,13 @@ const api = @import("../api.zig");
 const skills = @import("../agent/skills.zig");
 const charter_mod = @import("../charter.zig");
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
 const confined = @import("../storage/seed/confined.zig");
 const sysconfig = @import("../sysconfig.zig");
 const contract = @import("contract.zig");
 const crypto = @import("crypto.zig");
 const ops = @import("ops.zig");
 pub const reader = @import("bundle/reader.zig");
+pub const stage = @import("bundle/stage.zig");
 
 pub const MAX_BUNDLE_TOTAL_BYTES = reader.MAX_BUNDLE_TOTAL_BYTES;
 pub const MAX_BUNDLE_FILE_BYTES = reader.MAX_BUNDLE_FILE_BYTES;
@@ -147,118 +147,6 @@ pub fn signBundleDir(
     return parsed.*;
 }
 
-fn writeStagedBundleDir(
-    allocator: std.mem.Allocator,
-    bundle: *const LoadedBundle,
-) ![]u8 {
-    var rnd: [8]u8 = undefined;
-    try common.generateEntropyBytes(&rnd);
-    var rhex: [16]u8 = undefined;
-    _ = common.bytesToHex(&rnd, &rhex);
-
-    const tmp_dir = try std.fmt.allocPrint(
-        allocator,
-        "{s}.{s}",
-        .{ sysconfig.MISSION_BUNDLE_TMP_DIR, &rhex },
-    );
-    errdefer {
-        unlinkTree(tmp_dir);
-        allocator.free(tmp_dir);
-    }
-
-    net_http.ensureDirRecursive(tmp_dir);
-    const tmp_fd = confined.openRootDirFd(tmp_dir) orelse
-        return error.StageFailed;
-    defer _ = linux.close(tmp_fd);
-
-    if (!confined.writeFileRelConfined(
-        tmp_fd,
-        "charter.toml",
-        bundle.charter_bytes,
-        0o644,
-    )) return error.StageFailed;
-
-    for (bundle.files.items) |f| {
-        if (!confined.writeFileRelConfined(
-            tmp_fd,
-            f.rel_path,
-            f.bytes,
-            0o644,
-        )) {
-            return error.StageFailed;
-        }
-    }
-    _ = linux.fsync(tmp_fd);
-    return tmp_dir;
-}
-
-fn activateStagedBundleDir(
-    allocator: std.mem.Allocator,
-    tmp_dir: []const u8,
-) !void {
-    var cur_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    var tmp_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    var old_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const cur_z = common.toPathZ(
-        sysconfig.MISSION_BUNDLE_DIR,
-        &cur_z_buf,
-    ) orelse return error.StageFailed;
-    const tmp_z = common.toPathZ(tmp_dir, &tmp_z_buf) orelse
-        return error.StageFailed;
-
-    if (!common.fileExistsPath(cur_z.ptr)) {
-        const r_s: isize = @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr));
-        if (r_s < 0) return error.StageFailed;
-        return;
-    }
-
-    const ex_rc = linux.renameat2(
-        linux.AT.FDCWD,
-        tmp_z.ptr,
-        linux.AT.FDCWD,
-        cur_z.ptr,
-        .{ .EXCHANGE = true },
-    );
-    const ex_s: isize = @bitCast(ex_rc);
-    if (ex_s >= 0) {
-        unlinkTree(tmp_dir);
-        return;
-    }
-
-    var rnd: [8]u8 = undefined;
-    try common.generateEntropyBytes(&rnd);
-    var rhex: [16]u8 = undefined;
-    _ = common.bytesToHex(&rnd, &rhex);
-    const old_dir = try std.fmt.allocPrint(
-        allocator,
-        "{s}.{s}",
-        .{ sysconfig.MISSION_BUNDLE_OLD_DIR, &rhex },
-    );
-    defer allocator.free(old_dir);
-    const old_z = common.toPathZ(old_dir, &old_z_buf) orelse
-        return error.StageFailed;
-
-    unlinkTree(old_dir);
-    if (@as(isize, @bitCast(linux.rename(cur_z.ptr, old_z.ptr))) < 0) {
-        return error.StageFailed;
-    }
-    if (@as(isize, @bitCast(linux.rename(tmp_z.ptr, cur_z.ptr))) < 0) {
-        _ = linux.rename(old_z.ptr, cur_z.ptr);
-        return error.StageFailed;
-    }
-    unlinkTree(old_dir);
-}
-
-pub fn stageVerifiedBundle(bundle: *const LoadedBundle) !void {
-    const allocator = std.heap.page_allocator;
-    const tmp_dir = try writeStagedBundleDir(allocator, bundle);
-    defer {
-        unlinkTree(tmp_dir);
-        allocator.free(tmp_dir);
-    }
-    try activateStagedBundleDir(allocator, tmp_dir);
-}
-
 pub fn deployBundleDir(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -319,7 +207,16 @@ pub fn deployBundleDir(
         return;
     }
 
-    const tmp_dir = writeStagedBundleDir(allocator, &bundle) catch |err| {
+    // DSX-121: stage, activate with rollback backup, and persist active
+    // Charter BEFORE irreversible M-mode sealing so disk errors never leave
+    // M-mode sealed to a bundle that failed to activate on disk.
+    const prev_active = common.readBinaryFile(
+        sysconfig.ACTIVE_CHARTER_STATE_PATH,
+        common.MAX_MANIFEST_SIZE,
+    ) catch null;
+    defer if (prev_active) |pa| common.unmapBinaryFile(pa);
+
+    const tmp_dir = stage.writeStagedBundleDir(allocator, &bundle) catch |err| {
         common.printApiError("Stage verified mission bundle", err);
         ops.failExit();
         return;
@@ -328,25 +225,44 @@ pub fn deployBundleDir(
         unlinkTree(tmp_dir);
         allocator.free(tmp_dir);
     }
+    const had_prev = stage.activateStagedBundleDirWithBackup(
+        allocator,
+        tmp_dir,
+        true,
+    ) catch |err| {
+        common.printApiError("Activate staged mission bundle", err);
+        ops.failExit();
+        return;
+    };
+    ops.saveActiveCharterFileChecked(bundle.charter_bytes) catch |err| {
+        stage.rollbackActivatedBundleDir(allocator, tmp_dir, had_prev);
+        common.printApiError("Persist active Constitutional Charter", err);
+        ops.failExit();
+        return;
+    };
 
     const sealed_m = allocator.create(api.MissionArgs) catch {
+        stage.rollbackActivatedBundleDir(allocator, tmp_dir, had_prev);
+        if (prev_active) |pa| ops.saveActiveCharterFile(pa);
         common.printStr("Error: Out of memory sealing Mission.\n");
         ops.failExit();
         return;
     };
     defer allocator.destroy(sealed_m);
     ops.sealSignedMissionWithQuorum(client, parsed, sealed_m) catch |err| {
+        stage.rollbackActivatedBundleDir(allocator, tmp_dir, had_prev);
+        if (prev_active) |pa| {
+            ops.saveActiveCharterFile(pa);
+        } else {
+            var az: [common.MAX_PATH_LEN]u8 = undefined;
+            if (common.toPathZ(sysconfig.ACTIVE_CHARTER_STATE_PATH, &az)) |z| {
+                _ = linux.unlink(z.ptr);
+            }
+        }
         common.printApiError("Seal signed Mission Charter in M-mode", err);
         ops.failExit();
         return;
     };
-
-    activateStagedBundleDir(allocator, tmp_dir) catch |err| {
-        common.printApiError("Activate staged mission bundle", err);
-        ops.failExit();
-        return;
-    };
-    ops.saveActiveCharterFile(bundle.charter_bytes);
 
     if (json_mode) {
         const safe_id = common.escapeJsonAlloc(allocator, parsed.id()) catch
@@ -381,6 +297,7 @@ pub fn deployBundleDir(
 test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
     std.testing.refAllDecls(@This());
     _ = reader;
+    _ = stage;
     const t = std.testing;
     const alloc = t.allocator;
 

@@ -87,12 +87,14 @@ pub fn grantChildQuota(
         entry.max_thinking = @tagName(eff);
     }
     if (req.rpm_limit) |r| {
+        if (r == 0) return error.InvalidRateLimit;
         entry.rpm_limit = if (ml.state.rpm_limit > 0)
             @min(r, ml.state.rpm_limit)
         else
             r;
     }
     if (req.tpm_limit) |t| {
+        if (t == 0) return error.InvalidRateLimit;
         entry.tpm_limit = if (ml.state.tpm_limit > 0)
             @min(t, ml.state.tpm_limit)
         else
@@ -138,6 +140,25 @@ test "agent/ledger/grant: conservation and ceiling validation" {
         false,
         3,
         .{ .tokens = .{ .value = 600 } },
+        path,
+    ));
+    // DSX-099: reject 0 rpm or 0 tpm rate limits.
+    try t.expectError(error.InvalidRateLimit, grantChildQuota(
+        t.allocator,
+        null,
+        &cfg,
+        false,
+        2,
+        .{ .rpm_limit = 0 },
+        path,
+    ));
+    try t.expectError(error.InvalidRateLimit, grantChildQuota(
+        t.allocator,
+        null,
+        &cfg,
+        false,
+        2,
+        .{ .tpm_limit = 0 },
         path,
     ));
 }

@@ -287,7 +287,8 @@ pub fn interceptHttpRequestWithScope(
         return true;
     }
 
-    if (caller_cid < common.CID_FIRST_CHILD) return false;
+    if (caller_cid == common.CID_PARENT) return false;
+    const may_jail = caller_cid >= common.CID_FIRST_CHILD;
 
     if (is_imds or isImdsPathNormalized(allocator, req.path) or
         hasImdsHostHeader(req.headersSlice()))
@@ -300,7 +301,7 @@ pub fn interceptHttpRequestWithScope(
             .imds_probe,
             caller_cid,
             req.path,
-            true,
+            may_jail,
         );
         return true;
     }
@@ -314,7 +315,7 @@ pub fn interceptHttpRequestWithScope(
             .decoy_endpoint_hit,
             caller_cid,
             req.path,
-            true,
+            may_jail,
         );
         return true;
     }
@@ -407,34 +408,30 @@ pub fn acceptWithImdsTrap(
 ) ?ImdsAccept {
     var fds: [3]linux.pollfd = undefined;
     var nfds: usize = 0;
-    fds[nfds] = .{
-        .fd = listener.lo_fd,
-        .events = linux.POLL.IN,
-        .revents = 0,
-    };
-    nfds += 1;
-    if (listener.br_fd >= 0) {
-        fds[nfds] = .{
-            .fd = listener.br_fd,
-            .events = linux.POLL.IN,
-            .revents = 0,
-        };
+    for ([_]i32{ listener.uds_fd, listener.br_fd, imds_fd }) |fd| {
+        if (fd < 0) continue;
+        fds[nfds] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
         nfds += 1;
     }
-    if (imds_fd >= 0) {
-        fds[nfds] = .{
-            .fd = imds_fd,
-            .events = linux.POLL.IN,
-            .revents = 0,
-        };
-        nfds += 1;
-    }
+    if (nfds == 0) return null;
     const prc: isize = @bitCast(linux.poll(&fds, nfds, poll_ms));
     if (prc <= 0) return null;
 
-    const lo_ip = ssh.parseIpv4("127.0.0.1") orelse 0;
     for (fds[0..nfds]) |pfd| {
         if ((pfd.revents & linux.POLL.IN) == 0) continue;
+        if (pfd.fd == listener.uds_fd) {
+            const acc_s: isize = @bitCast(
+                linux.accept4(pfd.fd, null, null, linux.SOCK.CLOEXEC),
+            );
+            if (acc_s < 0) continue;
+            const cfd: i32 = @intCast(acc_s);
+            net_http.setSocketTimeouts(cfd, timeout_sec);
+            const cid = net_http.peer.resolveUnixPeerCid(
+                cfd,
+                listener.allow_local_agent,
+            );
+            return .{ .cfd = cfd, .caller_cid = cid, .is_imds = false };
+        }
         var peer: linux.sockaddr.in = undefined;
         var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
         const acc_s: isize = @bitCast(
@@ -448,10 +445,7 @@ pub fn acceptWithImdsTrap(
         if (acc_s < 0) continue;
         const cfd: i32 = @intCast(acc_s);
         net_http.setSocketTimeouts(cfd, timeout_sec);
-        const cid = if (pfd.fd == listener.lo_fd)
-            (if (peer.addr == lo_ip) @as(?usize, 0) else null)
-        else
-            net_http.resolvePeerChildCid(peer.addr);
+        const cid = net_http.resolvePeerChildCid(peer.addr);
         return .{ .cfd = cfd, .caller_cid = cid, .is_imds = pfd.fd == imds_fd };
     }
     return null;
@@ -469,4 +463,22 @@ test "tripwire/http_trap: detects IMDS, decoys & normalized routes" {
     try t.expect(isDecoyPathNormalized(t.allocator, "/v1//%61dmin/keys"));
     try t.expect(isDecoyPathNormalized(t.allocator, "/debug/env"));
     try t.expect(!isDecoyPathNormalized(t.allocator, "/v1/messages"));
+
+    // DSX-044: acceptWithImdsTrap accepts AF_UNIX SO_PEERCRED (no lo_fd).
+    const sp = ".zig-cache/test-http-trap.sock";
+    _ = linux.unlink(sp);
+    defer _ = linux.unlink(sp);
+    const l = try net_http.DownstreamListener.openWithUnix(
+        0,
+        sp,
+        0o600,
+        null,
+        true,
+    );
+    defer l.close();
+    const cfd = try net_http.peer.connectUnixSocket(sp, 2);
+    defer _ = linux.close(cfd);
+    const acc = acceptWithImdsTrap(&l, -1, 2, 500).?;
+    defer _ = linux.close(acc.cfd);
+    try t.expect(!acc.is_imds);
 }

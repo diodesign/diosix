@@ -52,9 +52,7 @@ pub const DEFAULT_PARENT_INFER_URL =
 pub const DEFAULT_LOCAL_LLM_URL =
     "http://10.0.2.2:11434/v1/chat/completions";
 pub const DEFAULT_ALLOWED_EXEC_BINS =
-    "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl," ++
-    "/usr/local/sbin/ip,/usr/local/sbin/iptables,/sbin/ip," ++
-    "/usr/sbin/iptables,/sbin/apk,/usr/bin/wget";
+    "/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl";
 
 pub const ModelReason = enum {
     default_tier,
@@ -109,7 +107,7 @@ fn initTierSpec(m: []const u8, in_u: u64, out_u: u64) TierSpec {
 
 pub const AgentConfig = struct {
     enabled: bool = false,
-    user_mode: AgentUserMode = .sudoer,
+    user_mode: AgentUserMode = .@"non-sudoer",
     poll_interval_sec: u32 = 5,
     provider: AgentProvider = .auto,
     resolved_provider: AgentProvider = .policy,
@@ -139,6 +137,8 @@ pub const AgentConfig = struct {
     has_openrouter_key: bool = false,
     has_opencode_key: bool = false,
     sim_auto_evolve: bool = false,
+    allow_auto_fallback: bool = false,
+    secret_file_loaded: bool = false,
 
     pub fn initDefaults() AgentConfig {
         return .{};

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const api = @import("../../api.zig");
+const models_validate = @import("../../agent/admin/models/validate.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const ledger = @import("../../agent/ledger.zig");
 const common = @import("../../common.zig");
@@ -54,18 +55,28 @@ const StewardKey = enum {
     agent_mode,
 };
 
+fn isBlockedExposePort(p: u16) bool {
+    if (p < 1024) return true;
+    // DSX-107: block QEMU GDB/SSH, tripwire decoys, internal staging, and
+    // Diosix control-plane ports (pkg, llm-proxy, dns, board, swarm).
+    return switch (p) {
+        1234, 2222, 6379, 8080, 8081, 8099, 8484, 8485, 8486 => true,
+        else => false,
+    };
+}
+
 fn isValidExposePortsCsv(val: []const u8) bool {
     const trimmed = common.trimWhitespace(val);
     if (trimmed.len == 0) return true;
+    var count: usize = 0;
     var it = std.mem.splitScalar(u8, trimmed, ',');
     while (it.next()) |raw| {
         const tok = common.trimWhitespace(raw);
         if (tok.len == 0) return false;
         const p = std.fmt.parseInt(u16, tok, 10) catch return false;
-        if (p < 1024) return false;
-        if (p == 8080 or p == 8081 or p == 8484 or p == 8485 or p == 8486) {
-            return false;
-        }
+        if (isBlockedExposePort(p)) return false;
+        count += 1;
+        if (count > 16) return false;
     }
     return true;
 }
@@ -299,6 +310,14 @@ pub fn parseSwarmTomlInto(
     }
 
     if (out.name_len == 0) return error.MissingSwarmName;
+    if (out.llm.endpoint_len > 0) {
+        // DSX-107: validate [llm].endpoint scheme and SSRF constraints.
+        models_validate.validateEndpointUrl(
+            out.llm.provider,
+            out.llm.endpoint(),
+            out.llm.provider == .local,
+        ) catch return error.InvalidSwarmConfigValue;
+    }
     if (out.quotas.steward_ram_pool_pct +|
         out.quotas.workload_ram_pool_pct > 95 or
         out.quotas.retained_root_pcpu_pct < 5 or
@@ -358,5 +377,38 @@ test "swarm/appliance/parser: rejects duplicate steward ids & bad quotas" {
     try t.expectError(
         error.InvalidExposePorts,
         parseSwarmTomlInto("[swarm]\nname=\"d\"\nexpose_ports=\"80\"\n", cfg),
+    );
+    // DSX-107: block privileged, GDB, decoy, and internal control ports.
+    const bad_ports = [_][]const u8{
+        "22", "53", "1234", "2222", "6379", "8081", "8485", "8486",
+    };
+    for (bad_ports) |bp| {
+        const doc = try std.fmt.allocPrint(
+            t.allocator,
+            "[swarm]\nname=\"d\"\nexpose_ports=\"{s}\"\n",
+            .{bp},
+        );
+        defer t.allocator.free(doc);
+        try t.expectError(
+            error.InvalidExposePorts,
+            parseSwarmTomlInto(doc, cfg),
+        );
+    }
+    // DSX-107: block plaintext cloud & IMDS SSRF endpoints in [llm].
+    try t.expectError(
+        error.InvalidSwarmConfigValue,
+        parseSwarmTomlInto(
+            "[swarm]\nname=\"d\"\n[llm]\nprovider=\"openrouter\"\n" ++
+                "endpoint=\"http://169.254.169.254/latest\"\n",
+            cfg,
+        ),
+    );
+    try t.expectError(
+        error.InvalidSwarmConfigValue,
+        parseSwarmTomlInto(
+            "[swarm]\nname=\"d\"\n[llm]\nprovider=\"local\"\n" ++
+                "endpoint=\"http://169.254.169.254/latest\"\n",
+            cfg,
+        ),
     );
 }

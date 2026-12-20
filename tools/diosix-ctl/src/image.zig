@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const api = @import("api.zig");
 const catalog = @import("catalog.zig");
 const common = @import("common.zig");
+const net_http = @import("net/http.zig");
 const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
 const image_pull = @import("image/pull.zig");
@@ -18,6 +19,7 @@ pub const fetchRemoteFile = image_pull.fetchRemoteFile;
 pub const pullRemoteOrStageImage = image_pull.pullRemoteOrStageImage;
 pub const cmdImageImport = image_import.cmdImageImport;
 pub const cmdImageVerify = image_import.cmdImageVerify;
+pub const mmapVerifiedNodeImage = image_import.mmapVerifiedNodeImage;
 
 const SYMLINK_PROBE_BYTES: usize = 1;
 
@@ -384,8 +386,107 @@ pub fn cmdImage(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
 }
 
+/// Streams `/v1/images/diosix-node.elf` from parent `:8080` into a root-owned
+/// `0644` file under `images_dir` with ELF magic & optional SHA-384 checks so
+/// depth-1 Stewards stage verified leaf images without rootless bypass (C3-2).
+pub fn fetchAndStageStewardNodeImage(
+    parent_ip: u32,
+    images_dir: []const u8,
+    expected_sha384_opt: ?[]const u8,
+) !void {
+    if (image_import.isAgentWritablePath(images_dir)) {
+        return error.UntrustedImagePath;
+    }
+    if (expected_sha384_opt) |exp| {
+        if (exp.len != 96) return error.InvalidExpectedDigest;
+    }
+    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const sfd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
+    if (sfd_s < 0) return error.SocketFailed;
+    const sfd: i32 = @intCast(sfd_s);
+    defer _ = linux.close(sfd);
+    net_http.setSocketTimeouts(sfd, 30);
+
+    var sa = linux.sockaddr.in{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, sysconfig.DEFAULT_PKG_PORT),
+        .addr = parent_ip,
+        .zero = @splat(0),
+    };
+    if (@as(isize, @bitCast(
+        linux.connect(sfd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)),
+    )) < 0) return error.ConnectFailed;
+
+    var ip_b: [16]u8 = undefined;
+    var req_b: [192]u8 = undefined;
+    const req = std.fmt.bufPrint(
+        &req_b,
+        "GET /v1/images/diosix-node.elf HTTP/1.1\r\nHost: {s}:{d}\r\n" ++
+            "Connection: close\r\n\r\n",
+        .{ net_http.formatIpv4(parent_ip, &ip_b), sysconfig.DEFAULT_PKG_PORT },
+    ) catch return error.WriteFailed;
+    try net_http.writeAllFd(sfd, req);
+
+    const e_intr: isize = -@as(isize, @backingInt(linux.E.INTR));
+    var hbuf: [4096]u8 = undefined;
+    var pending = try image_import.readHttp200InitialBody(sfd, &hbuf);
+
+    var tbuf: [64]u8 = undefined;
+    const tmp = try image_import.openStagedImageTemp(images_dir, &tbuf);
+    defer _ = linux.close(tmp.dfd);
+    defer _ = linux.close(tmp.wfd);
+    errdefer _ = linux.unlinkat(tmp.dfd, tmp.tmp_z.ptr, 0);
+
+    var hasher = std.crypto.hash.sha2.Sha384.init(.{});
+    var magic: [4]u8 = undefined;
+    var total: usize = 0;
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        var data: []const u8 = pending;
+        if (pending.len > 0) {
+            pending = "";
+        } else {
+            const rr: isize = @bitCast(
+                linux.recvfrom(sfd, &chunk, chunk.len, 0, null, null),
+            );
+            if (rr == e_intr) continue;
+            if (rr < 0) return error.ReadFailed;
+            if (rr == 0) break;
+            data = chunk[0..@intCast(rr)];
+        }
+        if (data.len > common.MAX_ELF_FILE_SIZE -| total) {
+            return error.InvalidImageSize;
+        }
+        if (total < 4) {
+            const need: usize = @min(4 - total, data.len);
+            @memcpy(magic[total .. total + need], data[0..need]);
+        }
+        hasher.update(data);
+        try net_http.writeAllFd(tmp.wfd, data);
+        total += data.len;
+    }
+    if (total < 4 or !std.mem.eql(u8, &magic, "\x7fELF")) {
+        return error.InvalidElfHeader;
+    }
+    if (expected_sha384_opt) |exp| {
+        var dig: [48]u8 = undefined;
+        hasher.final(&dig);
+        try image_import.verifySha384DigestHex(dig, exp);
+    }
+    try image_import.commitStagedImageTemp(tmp, "diosix-node.elf");
+}
+
 test "image: declarations and image_pull re-exports compile cleanly" {
     std.testing.refAllDecls(@This());
     _ = image_pull;
     _ = image_import;
+    const t = std.testing;
+    try t.expectError(
+        error.InvalidExpectedDigest,
+        fetchAndStageStewardNodeImage(0, sysconfig.DEFAULT_IMAGES_DIR, "short"),
+    );
+    try t.expectError(
+        error.UntrustedImagePath,
+        fetchAndStageStewardNodeImage(0, sysconfig.AGENT_WORK_DIR, null),
+    );
 }

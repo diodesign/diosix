@@ -7,179 +7,20 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const capture = @import("../../agent/autonomy/capture.zig");
+const board_client = @import("../../board/client.zig");
 const charter = @import("../../charter.zig");
 const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
-const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const OwnedStrings = @import("../../vm/owned.zig").OwnedStrings;
 const guest = @import("guest.zig");
 const quota = @import("quota.zig");
 const spec = @import("spec.zig");
+const agent_sync = @import("bootstrap/sync.zig");
 
-const AgentKeyEnum = enum {
-    enabled,
-    user_mode,
-    poll_interval_sec,
-    provider,
-    default_thinking,
-    endpoint,
-    model,
-    root_token_budget,
-    root_budget_usd,
-};
-
-fn writeAgentKeyVal(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    llm: *const spec.ApplianceLlmPolicy,
-    k: AgentKeyEnum,
-) !void {
-    switch (k) {
-        .enabled => try out.appendSlice(allocator, "enabled = true\n"),
-        .user_mode => try out.print(
-            allocator,
-            "user_mode = \"{s}\"\n",
-            .{@tagName(llm.user_mode)},
-        ),
-        .poll_interval_sec => try out.print(
-            allocator,
-            "poll_interval_sec = {d}\n",
-            .{llm.poll_interval_sec},
-        ),
-        .provider => try out.print(
-            allocator,
-            "provider = \"{s}\"\n",
-            .{@tagName(llm.provider)},
-        ),
-        .default_thinking => try out.print(
-            allocator,
-            "default_thinking = \"{s}\"\n",
-            .{@tagName(llm.default_thinking)},
-        ),
-        .endpoint => if (llm.endpoint_len > 0) {
-            try out.print(
-                allocator,
-                "endpoint = \"{s}\"\n",
-                .{llm.endpoint()},
-            );
-        },
-        .model => if (llm.model_len > 0) {
-            try out.print(allocator, "model = \"{s}\"\n", .{llm.model()});
-        },
-        .root_token_budget => if (llm.daily_tokens > 0) {
-            try out.print(
-                allocator,
-                "root_token_budget = {d}\n",
-                .{llm.daily_tokens},
-            );
-        },
-        .root_budget_usd => if (llm.daily_budget_micros > 0) {
-            var b: [24]u8 = undefined;
-            const c = @max(@as(u64, 10_000), llm.daily_budget_micros);
-            const u = std.fmt.bufPrint(&b, "{d}.{d:0>2}", .{
-                c / 1_000_000, (c % 1_000_000) / 10_000,
-            }) catch return;
-            try out.print(allocator, "root_budget_usd = \"{s}\"\n", .{u});
-        },
-    }
-}
-
-fn appendUnseenAgentKeys(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    llm: *const spec.ApplianceLlmPolicy,
-    seen: *[9]bool,
-) !void {
-    inline for (@typeInfo(AgentKeyEnum).@"enum".field_values) |v| {
-        if (!seen[v]) {
-            const k: AgentKeyEnum = @fromBackingInt(@intCast(v));
-            try writeAgentKeyVal(allocator, out, llm, k);
-            seen[v] = true;
-        }
-    }
-}
-
-/// Merges `[llm]` settings from `swarm.toml` into `agent.toml` `[agent]`.
-pub fn formatSyncedAgentTomlAlloc(
-    allocator: std.mem.Allocator,
-    existing: []const u8,
-    llm: *const spec.ApplianceLlmPolicy,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var seen: [9]bool = @splat(false);
-    var in_agent = false;
-    var has_agent = false;
-    var lines = std.mem.splitScalar(u8, existing, '\n');
-
-    while (lines.next()) |raw_l| {
-        const trim = common.trimWhitespace(raw_l);
-        if (trim.len > 1 and trim[0] == '[' and trim[trim.len - 1] == ']') {
-            if (in_agent) {
-                try appendUnseenAgentKeys(allocator, &out, llm, &seen);
-            }
-            const hdr = common.trimWhitespace(trim[1 .. trim.len - 1]);
-            in_agent = std.mem.eql(u8, hdr, "agent");
-            if (in_agent) has_agent = true;
-            try out.appendSlice(allocator, raw_l);
-            try out.append(allocator, '\n');
-            continue;
-        }
-        if (in_agent and trim.len > 0 and trim[0] != '#') {
-            if (std.mem.indexOfScalar(u8, trim, '=')) |eq| {
-                const key = common.trimWhitespace(trim[0..eq]);
-                if (std.meta.stringToEnum(AgentKeyEnum, key)) |ek| {
-                    const idx = @backingInt(ek);
-                    seen[idx] = true;
-                    const skip = (ek == .endpoint and llm.endpoint_len == 0) or
-                        (ek == .model and llm.model_len == 0) or
-                        (ek == .root_token_budget and llm.daily_tokens == 0) or
-                        (ek == .root_budget_usd and
-                            llm.daily_budget_micros == 0);
-                    if (!skip) {
-                        try writeAgentKeyVal(allocator, &out, llm, ek);
-                        continue;
-                    }
-                }
-            }
-        }
-        try out.appendSlice(allocator, raw_l);
-        try out.append(allocator, '\n');
-    }
-
-    if (!has_agent) try out.appendSlice(allocator, "[agent]\n");
-    if (in_agent or !has_agent) {
-        try appendUnseenAgentKeys(allocator, &out, llm, &seen);
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn syncAgentTomlOnDisk(
-    allocator: std.mem.Allocator,
-    llm: *const spec.ApplianceLlmPolicy,
-) !void {
-    const existing = common.readBinaryFile(
-        sysconfig.DEFAULT_AGENT_CONFIG_PATH,
-        common.MAX_MANIFEST_SIZE,
-    ) catch null;
-    defer if (existing) |e| common.unmapBinaryFile(e);
-    const updated = try formatSyncedAgentTomlAlloc(
-        allocator,
-        existing orelse "",
-        llm,
-    );
-    defer allocator.free(updated);
-    common.ensureParentDir(sysconfig.DEFAULT_AGENT_CONFIG_PATH);
-    try common.writeFileWithMode(
-        sysconfig.DEFAULT_AGENT_CONFIG_PATH,
-        updated,
-        0o644,
-    );
-}
+pub const formatSyncedAgentTomlAlloc = agent_sync.formatSyncedAgentTomlAlloc;
 
 fn isVmRunningInRegistry(client: *api.DiosixClient, name: []const u8) bool {
     const content = common.readBinaryFile(
@@ -324,11 +165,9 @@ pub fn seedApplianceRootMissionIfReady(
     ) catch return;
     defer allocator.free(payload);
 
-    const lo_ip = ssh.parseIpv4("127.0.0.1") orelse return;
-    const resp = net_http.httpClientRequest(
+    // DSX-044: post bootstrap kickoff task over authenticated BOARD_SOCK_PATH.
+    const resp = board_client.requestLocal(
         allocator,
-        lo_ip,
-        sysconfig.DEFAULT_BOARD_PORT,
         "POST",
         "/v1/messages",
         "application/json",
@@ -376,7 +215,7 @@ pub fn runRootBootstrap(
     try spec.validateApplianceBundle(&bundle, parsed, sw_cfg);
 
     charter_ops.saveActiveCharterFile(bundle.charter_bytes);
-    try syncAgentTomlOnDisk(allocator, &sw_cfg.llm);
+    try agent_sync.syncAgentTomlOnDisk(allocator, &sw_cfg.llm);
 
     const root_start_rel: ?[]const u8 = if (sw_cfg.root_startup_len > 0)
         sw_cfg.rootStartup()
@@ -468,33 +307,10 @@ pub fn cmdBootstrap(client: *api.DiosixClient, json_mode: bool) void {
     };
 }
 
-test "swarm/appliance/bootstrap: merges [llm] into agent.toml cleanly" {
+test "swarm/appliance/bootstrap: budget formatter & sync submodule" {
+    _ = agent_sync;
     std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const base =
-        \\[agent]
-        \\enabled = false
-        \\provider = "auto"
-        \\endpoint = ""
-        \\[tiers]
-        \\low_model = "google/gemini-4-hydrogen"
-    ;
-    var llm = spec.ApplianceLlmPolicy{
-        .provider = .local,
-        .default_thinking = .medium,
-        .poll_interval_sec = 7,
-    };
-    common.setFixedBuf(
-        &llm.endpoint_buf,
-        &llm.endpoint_len,
-        "http://10.0.2.2:18080/v1/chat/completions",
-    );
-    const merged = try formatSyncedAgentTomlAlloc(t.allocator, base, &llm);
-    defer t.allocator.free(merged);
-    try t.expect(std.mem.indexOf(u8, merged, "enabled = true") != null);
-    try t.expect(std.mem.indexOf(u8, merged, "provider = \"local\"") != null);
-    try t.expect(
-        std.mem.indexOf(u8, merged, "http://10.0.2.2:18080") != null,
-    );
-    try t.expect(std.mem.indexOf(u8, merged, "low_model") != null);
+    const usd = try formatBudgetUsdAlloc(std.testing.allocator, 1_250_000);
+    defer std.testing.allocator.free(usd);
+    try std.testing.expectEqualStrings("1.25", usd);
 }

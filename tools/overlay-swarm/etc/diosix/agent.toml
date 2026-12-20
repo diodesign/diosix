@@ -5,7 +5,7 @@
 
 [agent]
 enabled = false
-user_mode = "sudoer"
+user_mode = "non-sudoer"
 poll_interval_sec = 5
 provider = "auto"
 default_thinking = "low"

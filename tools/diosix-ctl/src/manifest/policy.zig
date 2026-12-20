@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const common = @import("../common.zig");
 const manifest_mod = @import("../manifest.zig");
 
 const ServiceOffer = manifest_mod.ServiceOffer;
@@ -294,6 +295,10 @@ pub fn pruneSystemManifest(
     return child;
 }
 
+fn requireSafeTomlStr(val: []const u8) !void {
+    if (!common.isSafeTomlBasicStr(val)) return error.InvalidManifestField;
+}
+
 fn appendOptField(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -301,16 +306,18 @@ fn appendOptField(
     val: []const u8,
 ) !void {
     if (val.len == 0) return;
+    try requireSafeTomlStr(val);
     const line = try allocator.print("{s} = \"{s}\"\n", .{ key, val });
     defer allocator.free(line);
     try out.appendSlice(allocator, line);
 }
 
-/// Serializes a child manifest into a standard TOML string.
+/// Serializes a child manifest into a standard TOML string (DSX-091).
 pub fn serializeChildManifest(
     allocator: std.mem.Allocator,
     child: *const ChildManifest,
 ) ![]u8 {
+    try requireSafeTomlStr(child.name);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
@@ -332,6 +339,11 @@ pub fn serializeChildManifest(
     if (child.required.items.len > 0) {
         try out.appendSlice(allocator, "[services.require]\n");
         for (child.required.items) |req| {
+            try requireSafeTomlStr(req.service);
+            try requireSafeTomlStr(req.as_alias);
+            try requireSafeTomlStr(req.target_domain);
+            try requireSafeTomlStr(req.channel);
+            try requireSafeTomlStr(req.mode);
             var line_buf = std.ArrayList(u8).empty;
             defer line_buf.deinit(allocator);
 
@@ -373,6 +385,9 @@ pub fn serializeChildManifest(
     if (child.provided.items.len > 0) {
         try out.appendSlice(allocator, "[services.provide]\n");
         for (child.provided.items) |prov| {
+            try requireSafeTomlStr(prov.service);
+            try requireSafeTomlStr(prov.channel);
+            try requireSafeTomlStr(prov.type_name);
             const prov_line = try allocator.print(
                 "\"{s}\" = {{ channel = \"{s}\", type = \"{s}\" }}\n",
                 .{ prov.service, prov.channel, prov.type_name },
@@ -430,9 +445,25 @@ pub fn resolveService(
     return null;
 }
 
-test "manifest/policy: matchPattern and child manifest roundtrip" {
+test "manifest/policy: matchPattern, roundtrip & DSX-091 TOML injection" {
     std.testing.refAllDecls(@This());
-    try std.testing.expect(matchPattern("*", "anything"));
-    try std.testing.expect(matchPattern("net.*", "net.http"));
-    try std.testing.expect(!matchPattern("net.*", "gui.wayland"));
+    const t = std.testing;
+    try t.expect(matchPattern("*", "anything"));
+    try t.expect(matchPattern("net.*", "net.http"));
+    try t.expect(!matchPattern("net.*", "gui.wayland"));
+
+    // DSX-091: newline/header injection in manifest fields is rejected.
+    var bad = ChildManifest.init(t.allocator, "ok\"\n# diosix-net-mode: wan");
+    defer bad.deinit();
+    try t.expectError(
+        error.InvalidManifestField,
+        serializeChildManifest(t.allocator, &bad),
+    );
+    var bad_ram = ChildManifest.init(t.allocator, "safe-vm");
+    defer bad_ram.deinit();
+    bad_ram.ram = "128M\n# diosix-pkg-allow: *";
+    try t.expectError(
+        error.InvalidManifestField,
+        serializeChildManifest(t.allocator, &bad_ram),
+    );
 }

@@ -24,6 +24,25 @@ const QuotaOption = enum {
     @"--descendants",
 };
 
+/// Validates `--pcpu` vs `--retained-pcpu` against `target_cid` so colliding
+/// or mismatched flags never silently drop quotas (DSX-121).
+pub fn resolvePcpuQuotaArg(
+    target_cid: usize,
+    pcpu_pct: usize,
+    retained_pcpu_pct: usize,
+) !usize {
+    if (pcpu_pct > 0 and retained_pcpu_pct > 0) {
+        return error.CollidingQuotaFlags;
+    }
+    if (retained_pcpu_pct > 0 and target_cid != common.CID_SELF) {
+        return error.RetainedPcpuSelfOnly;
+    }
+    if (pcpu_pct > 0 and target_cid == common.CID_SELF) {
+        return error.ChildPcpuFlagOnSelf;
+    }
+    return if (retained_pcpu_pct > 0) retained_pcpu_pct else pcpu_pct;
+}
+
 /// Queries or updates symmetric resource quotas for `target_cid`.
 pub fn cmdQuota(
     client: *api.DiosixClient,
@@ -266,8 +285,25 @@ pub fn cmdQuota(
         }
     }
 
-    const eff_pcpu_arg =
-        if (retained_pcpu_pct > 0) retained_pcpu_pct else pcpu_pct;
+    const eff_pcpu_arg = resolvePcpuQuotaArg(
+        target_cid,
+        pcpu_pct,
+        retained_pcpu_pct,
+    ) catch |err| {
+        switch (err) {
+            error.CollidingQuotaFlags => printStr(
+                "Error: Cannot combine '--pcpu' and '--retained-pcpu'.\n",
+            ),
+            error.RetainedPcpuSelfOnly => printStr(
+                "Error: '--retained-pcpu' applies only to 'self' (CID 1).\n",
+            ),
+            error.ChildPcpuFlagOnSelf => printStr(
+                "Error: Use '--retained-pcpu' instead of '--pcpu' for self.\n",
+            ),
+        }
+        common.failExit();
+        return;
+    };
     client.setQuotaWithPcpu(
         target_cid,
         ram_pages,
@@ -292,5 +328,26 @@ test "vm/quota: QuotaOption enum parses expected CLI flags" {
     try std.testing.expectEqual(
         QuotaOption.@"--retained-pcpu",
         std.meta.stringToEnum(QuotaOption, "--retained-pcpu").?,
+    );
+    // DSX-121: reject colliding or mismatched --pcpu / --retained-pcpu flags.
+    try std.testing.expectError(
+        error.CollidingQuotaFlags,
+        resolvePcpuQuotaArg(2, 40, 20),
+    );
+    try std.testing.expectError(
+        error.RetainedPcpuSelfOnly,
+        resolvePcpuQuotaArg(2, 0, 20),
+    );
+    try std.testing.expectError(
+        error.ChildPcpuFlagOnSelf,
+        resolvePcpuQuotaArg(common.CID_SELF, 40, 0),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 40),
+        try resolvePcpuQuotaArg(2, 40, 0),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 20),
+        try resolvePcpuQuotaArg(common.CID_SELF, 0, 20),
     );
 }

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const api = @import("../../api.zig");
+const board_client = @import("../../board/client.zig");
 const charter_mod = @import("../../charter.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
@@ -96,7 +97,7 @@ pub fn reconcileContractOnBoard(
     defer allocator.free(payload);
 
     const lo_ip = std.mem.nativeToBig(u32, 0x7f000001);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.requestByIp(
         allocator,
         lo_ip,
         board_port,
@@ -119,18 +120,57 @@ pub fn reconcileContractOnBoard(
     return true;
 }
 
+/// Reports whether `file_path` targets the node's active/default Charter
+/// (eligible for board contract breach reconciliation; DSX-120).
+pub fn isActiveContractPath(file_path: []const u8) bool {
+    return std.mem.eql(u8, file_path, sysconfig.DEFAULT_CHARTER_CONFIG_PATH) or
+        std.mem.eql(u8, file_path, sysconfig.ACTIVE_CHARTER_STATE_PATH);
+}
+
+pub fn formatContractJsonAlloc(
+    allocator: std.mem.Allocator,
+    audit: *const ContractAudit,
+    pc: *const contract.PrincipalContract,
+    ac: *const contract.AgentDeliveryContract,
+) ![]u8 {
+    const r_esc = try common.escapeJsonAlloc(allocator, audit.reasonCode());
+    defer allocator.free(r_esc);
+    const d_esc = try common.escapeJsonAlloc(allocator, audit.details());
+    defer allocator.free(d_esc);
+    const s_esc = try common.escapeJsonAlloc(allocator, ac.summary());
+    defer allocator.free(s_esc);
+    // DSX-120: JSON-escape health_topic before emission.
+    const h_esc = try common.escapeJsonAlloc(allocator, ac.healthTopic());
+    defer allocator.free(h_esc);
+    return allocator.print(
+        "{{\"fulfilled\":{s},\"reason\":\"{s}\",\"details\":\"{s}\"," ++
+            "\"principal_provides\":{{\"llm_provider_configured\":{}," ++
+            "\"min_daily_tokens\":{d}," ++
+            "\"min_daily_budget_usd_micros\":{d}}}," ++
+            "\"agent_delivers\":{{\"summary\":\"{s}\"," ++
+            "\"health_topic\":\"{s}\",\"report_interval_sec\":{d}}}}}\n",
+        .{
+            if (audit.fulfilled) "true" else "false",
+            r_esc,
+            d_esc,
+            pc.llm_provider_configured,
+            pc.min_daily_tokens,
+            pc.min_daily_budget_usd_micros,
+            s_esc,
+            h_esc,
+            ac.report_interval_sec,
+        },
+    );
+}
+
 pub fn cmdCharterContract(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     file_path: []const u8,
     json_mode: bool,
 ) void {
-    const is_default = std.mem.eql(
-        u8,
-        file_path,
-        sysconfig.DEFAULT_CHARTER_CONFIG_PATH,
-    );
-    const raw = if (is_default)
+    const is_active = isActiveContractPath(file_path);
+    const raw = if (is_active)
         common.readBinaryFile(
             sysconfig.ACTIVE_CHARTER_STATE_PATH,
             common.MAX_MANIFEST_SIZE,
@@ -159,7 +199,7 @@ pub fn cmdCharterContract(
         client,
         &parsed,
     );
-    if (is_default and !net_http.isHasParent(client)) {
+    if (is_active and !net_http.isHasParent(client)) {
         _ = reconcileContractOnBoard(
             allocator,
             &parsed,
@@ -171,36 +211,10 @@ pub fn cmdCharterContract(
     const ac = &parsed.agent_contract;
 
     if (json_mode) {
-        const r_esc = common.escapeJsonAlloc(
-            allocator,
-            audit.reasonCode(),
-        ) catch return;
-        defer allocator.free(r_esc);
-        const d_esc = common.escapeJsonAlloc(allocator, audit.details()) catch
+        const js = formatContractJsonAlloc(allocator, &audit, pc, ac) catch
             return;
-        defer allocator.free(d_esc);
-        const s_esc = common.escapeJsonAlloc(allocator, ac.summary()) catch
-            return;
-        defer allocator.free(s_esc);
-        common.printFmt(
-            "{{\"fulfilled\":{s},\"reason\":\"{s}\",\"details\":\"{s}\"," ++
-                "\"principal_provides\":{{\"llm_provider_configured\":{}," ++
-                "\"min_daily_tokens\":{d}," ++
-                "\"min_daily_budget_usd_micros\":{d}}}," ++
-                "\"agent_delivers\":{{\"summary\":\"{s}\"," ++
-                "\"health_topic\":\"{s}\",\"report_interval_sec\":{d}}}}}\n",
-            .{
-                if (audit.fulfilled) "true" else "false",
-                r_esc,
-                d_esc,
-                pc.llm_provider_configured,
-                pc.min_daily_tokens,
-                pc.min_daily_budget_usd_micros,
-                s_esc,
-                ac.healthTopic(),
-                ac.report_interval_sec,
-            },
-        );
+        defer allocator.free(js);
+        common.printStr(js);
     } else {
         common.printFmt(
             \\=== Bilateral Mission Contract ===
@@ -226,10 +240,25 @@ pub fn cmdCharterContract(
     }
 }
 
-test "charter/contract/board: persisted state parser defaults cleanly" {
+test "charter/contract/board: DSX-120 active path & JSON health_topic escape" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
     var buf: [96]u8 = undefined;
     const p = readPersistedReason(&buf, "/nonexistent-contract-state.toml");
-    try std.testing.expect(!p.has_state);
-    try std.testing.expect(p.fulfilled);
+    try t.expect(!p.has_state);
+    try t.expect(p.fulfilled);
+
+    try t.expect(isActiveContractPath(sysconfig.DEFAULT_CHARTER_CONFIG_PATH));
+    try t.expect(isActiveContractPath(sysconfig.ACTIVE_CHARTER_STATE_PATH));
+    try t.expect(!isActiveContractPath("/tmp/custom-charter.toml"));
+
+    var ac = contract.AgentDeliveryContract{};
+    common.setFixedBuf(&ac.health_topic_buf, &ac.health_topic_len, "t\"\\x");
+    const pc = contract.PrincipalContract{};
+    const aud = ContractAudit{};
+    const js = try formatContractJsonAlloc(t.allocator, &aud, &pc, &ac);
+    defer t.allocator.free(js);
+    try t.expect(
+        std.mem.indexOf(u8, js, "\"health_topic\":\"t\\\"\\\\x\"") != null,
+    );
 }

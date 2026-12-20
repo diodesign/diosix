@@ -10,12 +10,14 @@ const net_http = @import("net/http.zig");
 const pkg = @import("pkg.zig");
 const sysconfig = @import("sysconfig.zig");
 const board_admin = @import("board/admin.zig");
+const board_client = @import("board/client.zig");
 const board_provenance = @import("board/provenance.zig");
 const board_server = @import("board/server.zig");
 const board_store = @import("board/store.zig");
 const board_visibility = @import("board/visibility.zig");
 
 pub const admin = board_admin;
+pub const client_io = board_client;
 pub const store = board_store;
 pub const server = board_server;
 pub const provenance = board_provenance;
@@ -186,10 +188,10 @@ fn cmdPost(
     ) catch return;
     defer allocator.free(req_json);
 
-    const ip_be = board_admin.resolveEndpointIp(client, use_parent);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.request(
         allocator,
-        ip_be,
+        client,
+        use_parent,
         port,
         "POST",
         "/v1/messages",
@@ -293,10 +295,10 @@ fn cmdList(
         allocator.print("/v1/messages?since={d}", .{since_seq}) catch return;
     defer allocator.free(path);
 
-    const ip_be = board_admin.resolveEndpointIp(client, use_parent);
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.request(
         allocator,
-        ip_be,
+        client,
+        use_parent,
         port,
         "GET",
         path,
@@ -371,18 +373,20 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
     var daemon = false;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
-        switch (opt) {
-            .@"--daemon", .@"-d" => daemon = true,
-            .@"--port", .@"-p" => {
-                const ps = nextArgValue(args, &i, s) orelse return;
-                port = std.fmt.parseInt(u16, ps, 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
-            },
-            else => {},
+    if (sub == .serve) {
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const s = std.mem.span(args[i]);
+            const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
+            switch (opt) {
+                .@"--daemon", .@"-d" => daemon = true,
+                .@"--port", .@"-p" => {
+                    const ps = nextArgValue(args, &i, s) orelse return;
+                    port = std.fmt.parseInt(u16, ps, 10) catch
+                        sysconfig.DEFAULT_BOARD_PORT;
+                },
+                else => {},
+            }
         }
     }
 
@@ -452,6 +456,7 @@ fn cmdTraceSubcmd(
 test "board: missing flag argument rejected and submodules compile" {
     std.testing.refAllDecls(@This());
     _ = admin;
+    _ = client_io;
     _ = store;
     _ = server;
     _ = provenance;

@@ -18,8 +18,10 @@ pub const autonomy = @import("agent/autonomy.zig");
 pub const chat = @import("agent/chat.zig");
 pub const daemon_mod = @import("agent/daemon.zig");
 pub const fence = @import("agent/fence.zig");
+pub const kv_service = @import("agent/kv_service.zig");
 pub const sim = @import("agent/sim.zig");
 pub const skills = @import("agent/skills.zig");
+pub const vsock_ctrl = @import("agent/vsock_ctrl.zig");
 
 const AgentSubcmd = enum {
     status,
@@ -157,11 +159,13 @@ pub fn parseLifecycleOptions(
                 i + 1 < args.len)
             {
                 i += 1;
-                out.interval_sec = std.fmt.parseInt(
+                // DSX-121: clamp poll interval to [1, 3600] to prevent spin.
+                const raw_iv = std.fmt.parseInt(
                     u32,
                     std.mem.span(args[i]),
                     10,
                 ) catch 5;
+                out.interval_sec = std.math.clamp(raw_iv, 1, 3600);
             },
         }
     }
@@ -327,8 +331,10 @@ test "agent: subcommand enum and submodule declarations compile" {
     _ = autonomy;
     _ = chat;
     _ = fence;
+    _ = kv_service;
     _ = sim;
     _ = skills;
+    _ = vsock_ctrl;
     try std.testing.expectEqual(
         AgentSubcmd.grant,
         std.meta.stringToEnum(AgentSubcmd, "grant").?,
@@ -368,4 +374,16 @@ test "agent: subcommand enum and submodule declarations compile" {
         ok_opts.mode_opt.?,
     );
     try std.testing.expectEqual(@as(u32, 9), ok_opts.interval_sec);
+
+    // DSX-121: --interval 0 clamps to 1s and oversized clamps to 3600s.
+    const zero_iv = [_][*:0]const u8{ "start", "--interval", "0" };
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        (try parseLifecycleOptions(.start, &zero_iv)).interval_sec,
+    );
+    const big_iv = [_][*:0]const u8{ "start", "--interval", "99999" };
+    try std.testing.expectEqual(
+        @as(u32, 3600),
+        (try parseLifecycleOptions(.start, &big_iv)).interval_sec,
+    );
 }

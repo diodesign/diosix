@@ -143,16 +143,20 @@ pub fn fetchOpenRouterCatalogAlloc(
     {
         return httpGetJson(allocator, client, parsed, bearer_key);
     }
-    net_http.ensureDirRecursive(sysconfig.CHARTER_SECRETS_DIR);
+    if (!parsed.is_https and bearer_key.len > 0) {
+        return error.InsecureEndpointScheme;
+    }
+    common.ensurePrivateDir(sysconfig.CHARTER_SECRETS_DIR);
     const pid = linux.getpid();
+    const nonce = try llm.randomHexSuffix();
     const cfg_p = try allocator.print(
-        "{s}/byom-{d}.cfg",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
+        "{s}/byom-{d}-{s}.cfg",
+        .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
     );
     defer allocator.free(cfg_p);
     const resp_p = try allocator.print(
-        "{s}/byom-{d}.resp",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
+        "{s}/byom-{d}-{s}.resp",
+        .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
     );
     defer allocator.free(resp_p);
     var c_z: [common.MAX_PATH_LEN]u8 = undefined;
@@ -165,13 +169,11 @@ pub fn fetchOpenRouterCatalogAlloc(
         _ = linux.unlink(cz.ptr);
         _ = linux.unlink(rz.ptr);
     }
-    const hdr_auth = "header = Accept: application/json\n" ++
-        "header = Authorization: Bearer {s}\n";
-    const hdr_plain = "header = Accept: application/json\n";
-    const cfg_body = if (bearer_key.len > 0)
-        try allocator.print(hdr_auth, .{bearer_key})
-    else
-        try allocator.dupe(u8, hdr_plain);
+    const cfg_body = try llm.buildWgetConfigAlloc(
+        allocator,
+        "Accept: application/json",
+        bearer_key,
+    );
     defer {
         std.crypto.secureZero(u8, cfg_body);
         allocator.free(cfg_body);
@@ -183,10 +185,20 @@ pub fn fetchOpenRouterCatalogAlloc(
     );
     const w_cfg = try allocator.printSentinel("--config={s}", .{cfg_p}, 0);
     defer allocator.free(w_cfg);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wb.ptr,    "-q", "-T",   "15",   "-t", "1",
-        w_cfg.ptr, "-O", rz.ptr, uz.ptr, null,
-    };
+    const argv: [*:null]const ?[*:0]const u8 = if (parsed.is_https)
+        &[_:null]?[*:0]const u8{
+            wb.ptr,    "-q", "-T",               "15",
+            "-t",      "1",  "--max-redirect=0", "--https-only",
+            w_cfg.ptr, "-O", rz.ptr,             "--",
+            uz.ptr,    null,
+        }
+    else
+        &[_:null]?[*:0]const u8{
+            wb.ptr, "-q",   "-T",               "15",
+            "-t",   "1",    "--max-redirect=0", w_cfg.ptr,
+            "-O",   rz.ptr, "--",               uz.ptr,
+            null,
+        };
     if (common.runSubprocess(argv) != 0) return error.UpstreamLlmFailed;
     const max_b = cfg_mod.byom.MAX_CATALOG_BYTES;
     const raw = try common.readBinaryFile(resp_p, max_b);
@@ -221,4 +233,14 @@ test "agent/gateway/catalog: derives OpenRouter and local /v1/models URLs" {
     );
     defer t.allocator.free(url_loc2);
     try t.expectEqualStrings("http://127.0.0.1:8080/v1/models", url_loc2);
+    // DSX-096: refuse Bearer token over plaintext remote HTTP catalog fetch.
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        fetchOpenRouterCatalogAlloc(
+            t.allocator,
+            null,
+            "http://remote.example/v1/models",
+            "sk-secret",
+        ),
+    );
 }

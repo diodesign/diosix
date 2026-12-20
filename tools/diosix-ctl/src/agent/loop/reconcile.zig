@@ -332,7 +332,7 @@ pub fn reconcileCharterUnitsOnRoot(
             }
             if (hasUnitPromptDoc(u.id())) {
                 argv[argc] = "--agent-mode";
-                argv[argc + 1] = "sudoer";
+                argv[argc + 1] = "non-sudoer";
                 argc += 2;
             }
             if (u.confidential_memory) {

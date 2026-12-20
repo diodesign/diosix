@@ -91,6 +91,9 @@ pub fn parseCharterTomlInto(
     var iso_unit_len: usize = 0;
     var active_unit_idx: ?usize = null;
     var units_defined_mask: u32 = 0;
+    var unit_has_id = false;
+    var unit_loosened_mask: u8 = 0;
+    var iso_masks: [MAX_CHARTER_UNITS]u8 = @splat(0);
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
@@ -107,6 +110,8 @@ pub fn parseCharterTomlInto(
                 return error.TooManyCharterUnits;
             }
             active_unit_idx = charter.unit_count;
+            unit_has_id = false;
+            unit_loosened_mask = 0;
             charter.units[charter.unit_count] = .{};
             charter.unit_count += 1;
             continue;
@@ -134,7 +139,10 @@ pub fn parseCharterTomlInto(
                 section = .isolation_unit;
                 const uname = unquote(header["invariants.isolation.".len..]);
                 setFixedBuf(&iso_unit_buf, &iso_unit_len, uname);
-                _ = charter.findOrCreateUnit(iso_unit_buf[0..iso_unit_len]);
+                // DSX-100: fail closed instead of dropping > 16 units.
+                if (charter.findOrCreateUnit(
+                    iso_unit_buf[0..iso_unit_len],
+                ) == null) return error.TooManyCharterUnits;
             } else {
                 return error.UnknownCharterSection;
             }
@@ -160,14 +168,20 @@ pub fn parseCharterTomlInto(
             .invariants => fields.applyInvariantsKey(charter, key, val),
             .isolation_unit => {
                 const iso_name = iso_unit_buf[0..iso_unit_len];
-                if (charter.findOrCreateUnit(iso_name)) |u| {
-                    fields.applyIsolationKey(u, key, val);
-                }
+                const u = charter.findOrCreateUnit(iso_name) orelse
+                    return error.TooManyCharterUnits;
+                const base = @intFromPtr(&charter.units[0]);
+                const u_idx = (@intFromPtr(u) - base) /
+                    @sizeOf(charter_mod.WorkloadUnit);
+                fields.applyIsolationKeyTracked(u, &iso_masks[u_idx], key, val);
             },
             .unit => try fields.applyUnitKey(
                 charter,
                 &active_unit_idx,
                 &units_defined_mask,
+                &unit_has_id,
+                &iso_masks,
+                &unit_loosened_mask,
                 key,
                 val,
             ),
@@ -293,4 +307,50 @@ test "charter/toml: rejects duplicate sig, duplicate unit, and bad sections" {
         \\id = "web"
     ;
     try t.expectError(error.DuplicateUnitId, parseCharterToml(dup_unit));
+
+    // DSX-100: repeated id inside one [[units]] block rejected.
+    const repeat_id =
+        \\[charter]
+        \\quorum = { required = 2, total = 3 }
+        \\[invariants.isolation."u0"]
+        \\forbid_volume_export = true
+        \\[invariants.isolation."u1"]
+        \\forbid_volume_export = true
+        \\[[units]]
+        \\id = "u0"
+        \\id = "u1"
+    ;
+    try t.expectError(error.DuplicateUnitId, parseCharterToml(repeat_id));
+
+    // DSX-100: [[units]] cannot loosen stricter [invariants.isolation].
+    const loosen_iso =
+        \\[charter]
+        \\quorum = { required = 2, total = 3 }
+        \\[invariants.isolation."db"]
+        \\forbid_volume_export = true
+        \\allow_wan_egress = false
+        \\[[units]]
+        \\id = "db"
+        \\allow_wan_egress = true
+    ;
+    try t.expectError(error.IsolationDowngrade, parseCharterToml(loosen_iso));
+
+    // DSX-100: >16 [invariants.isolation] units fail closed.
+    var many = std.ArrayList(u8).empty;
+    defer many.deinit(t.allocator);
+    try many.appendSlice(
+        t.allocator,
+        "[charter]\nquorum = { required = 2, total = 3 }\n",
+    );
+    for (0..17) |idx| {
+        try many.print(
+            t.allocator,
+            "[invariants.isolation.\"u{d}\"]\nforbid_volume_export = true\n",
+            .{idx},
+        );
+    }
+    try t.expectError(
+        error.TooManyCharterUnits,
+        parseCharterToml(many.items),
+    );
 }

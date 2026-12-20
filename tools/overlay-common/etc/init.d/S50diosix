@@ -323,6 +323,29 @@ case "$1" in
         ln -sf "$guest_elf" "${STATE_DIR}/images/default.elf" \
         2>/dev/null || true
 
+    SSH_BIND_IP=""
+    if [ "$HAS_PARENT" -eq 0 ] && [ "$FW_OK" -eq 1 ]; then
+        cfg_mgmt=$(diosix_cmdline_val "diosix.mgmt_ip" 2>/dev/null) || \
+            cfg_mgmt=""
+        if [ -n "$cfg_mgmt" ]; then
+            SSH_BIND_IP="${cfg_mgmt%%/*}"
+        else
+            for nif in /sys/class/net/eth* /sys/class/net/en* \
+                /sys/class/net/usb* /sys/class/net/wlan*; do
+                [ -d "$nif" ] || continue
+                nname=$(basename "$nif")
+                [ "$nname" = "diosix0" ] || [ "$nname" = "lo" ] || \
+                    [ "$nname" = "sit0" ] && continue
+                ip4=$(ip -4 -o addr show dev "$nname" 2>/dev/null | \
+                    awk '{split($4, a, "/"); print a[1]; exit}')
+                if [ -n "$ip4" ]; then
+                    SSH_BIND_IP="$ip4"
+                    break
+                fi
+            done
+        fi
+    fi
+
     boot_srv=$(diosix_cmdline_val "diosix.boot_server" 2>/dev/null | \
         sed 's:/*$::') || boot_srv=""
     hosts_pfx="${DOWN_PREFIX:-10.0.3}"
@@ -334,13 +357,16 @@ case "$1" in
         echo "HAS_PARENT=${HAS_PARENT}"
         echo "PARENT_IP=${parent_ip}"
         echo "NET_MODE=${NET_MODE}"
+        [ -n "$SSH_BIND_IP" ] && echo "SSH_BIND_IP=${SSH_BIND_IP}"
         [ -n "$boot_srv" ] && echo "BOOT_SERVER=${boot_srv}"
     } > "${RUN_DIR}/node-env" 2>/dev/null || true
     chmod 0644 "${RUN_DIR}/node-env" 2>/dev/null || true
     chmod 700 "$KEY_DIR" "${ETC_DIR}/keys" 2>/dev/null || true
 
-    diosix_ensure_mgt_key
-    diosix_build_auth_keys "$HAS_PARENT" "$MRAW"
+    if [ "$HAS_PARENT" -eq 0 ]; then
+        diosix_ensure_mgt_key
+        diosix_build_auth_keys 0 "$MRAW"
+    fi
 
     mkdir -p "${STATE_DIR}/apk/v3.24/main/riscv64" \
         /var/cache/diosix/pkg/v3.24/main/riscv64 /etc/apk

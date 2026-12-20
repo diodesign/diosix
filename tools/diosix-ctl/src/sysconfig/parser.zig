@@ -10,6 +10,27 @@ const sysconfig = @import("../sysconfig.zig");
 const SystemConfig = sysconfig.SystemConfig;
 const setChecked = sysconfig.setChecked;
 
+/// Strictly validates a `/24` IPv4 subnet prefix (`A.B.C.`, three decimal
+/// octets `0..255` with a trailing dot) so shell/route injection is impossible.
+pub fn isValidSubnetPrefix(prefix: []const u8) bool {
+    if (prefix.len < 6 or prefix.len > 12) return false;
+    if (prefix[prefix.len - 1] != '.') return false;
+    var it = std.mem.splitScalar(u8, prefix[0 .. prefix.len - 1], '.');
+    var count: usize = 0;
+    while (it.next()) |oct| {
+        if (oct.len == 0 or oct.len > 3) return false;
+        if (oct.len > 1 and oct[0] == '0') return false;
+        var val: u32 = 0;
+        for (oct) |c| {
+            if (c < '0' or c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return false;
+        count += 1;
+    }
+    return count == 3;
+}
+
 /// Parses `/etc/diosix/diosix.toml` content into a `SystemConfig`, falling back
 /// to safe defaults for any omitted keys.
 pub fn parseSystemConfigToml(content: []const u8) SystemConfig {
@@ -81,11 +102,17 @@ pub fn parseSystemConfigToml(content: []const u8) SystemConfig {
                                 val,
                             );
                         },
-                        .subnet_prefix => if (val.len > 0) {
+                        .subnet_prefix => if (isValidSubnetPrefix(val)) {
                             setChecked(
                                 &cfg.subnet_prefix_buf,
                                 &cfg.subnet_prefix_len,
                                 val,
+                            );
+                        } else if (val.len > 0) {
+                            common.printFmt(
+                                "Warning: ignoring invalid subnet_prefix " ++
+                                    "'{s}'.\n",
+                                .{val},
                             );
                         },
                     }
@@ -208,4 +235,29 @@ test "sysconfig/parser: parses vm_defaults and paths" {
         "/etc/diosix/custom-charter.toml",
         cfg.charterConfigPath(),
     );
+
+    // DSX-047: subnet_prefix must strictly be A.B.C. (0..255) with no shell
+    // metacharacters or trailing host octets.
+    try testing.expect(isValidSubnetPrefix("10.0.3."));
+    try testing.expect(isValidSubnetPrefix("192.168.0."));
+    try testing.expect(isValidSubnetPrefix("0.0.0."));
+    for ([_][]const u8{
+        "10.0.3.';id;'",
+        "10.0.3.;id",
+        "10.0.3.$(id).",
+        "10.0.3",
+        "10.0.3.1",
+        "256.0.3.",
+        "10.00.3.",
+        "10.0.3. ",
+        "",
+    }) |bad_pfx| {
+        try testing.expect(!isValidSubnetPrefix(bad_pfx));
+    }
+    const injected =
+        \\[vm_defaults]
+        \\subnet_prefix = "10.0.3.';id;'"
+    ;
+    const safe_cfg = parseSystemConfigToml(injected);
+    try testing.expectEqualStrings("10.0.3.", safe_cfg.subnetPrefix());
 }

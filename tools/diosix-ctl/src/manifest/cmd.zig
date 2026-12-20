@@ -8,6 +8,7 @@ const api = @import("../api.zig");
 const manifest = @import("../manifest.zig");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
+const stage = @import("stage.zig");
 
 const CID_PARENT = common.CID_PARENT;
 const CID_SELF = common.CID_SELF;
@@ -171,13 +172,22 @@ pub fn cmdManifest(
             const fp = std.mem.span(args[2]);
             const content = readBinaryFile(fp, MAX_MANIFEST_SIZE) catch |err| {
                 printErr("Failed to read manifest file: ", err);
-                return;
+                return common.failExit();
             };
             defer unmapBinaryFile(content);
 
+            stage.validateStagedChildManifest(
+                allocator,
+                client,
+                content,
+            ) catch |err| {
+                printErr("Manifest validation failed: ", err);
+                return common.failExit();
+            };
+
             client.setManifest(target_cid, content) catch |err| {
                 printApiError("Set manifest", err);
-                return;
+                return common.failExit();
             };
             printFmt(
                 "✓ Manifest successfully staged in hypervisor for CID {d}\n",
@@ -437,6 +447,7 @@ pub fn cmdResolve(
 }
 
 test "manifest/cmd: subcommand and option enums match CLI flags" {
+    _ = stage;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
         ManifestSubcommand.prune,

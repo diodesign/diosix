@@ -24,25 +24,26 @@ pub const StorePaths = struct {
     lock_path: []const u8 = sysconfig.AGENT_STATE_LOCK_PATH,
 };
 
-pub fn acquireOptLock(lock_path: []const u8) ?common.FileLock {
-    return common.FileLock.acquireExclusive(lock_path) catch null;
-}
-
-pub fn releaseOptLock(lk_opt: *?common.FileLock) void {
-    if (lk_opt.*) |*lk| lk.release();
-    lk_opt.* = null;
+/// Fails closed on lock acquisition errors rather than proceeding unlocked
+/// (DSX-063).
+pub fn acquireLock(lock_path: []const u8) !common.FileLock {
+    return common.FileLock.acquireExclusive(lock_path);
 }
 
 pub fn writeAgentStateFile(path: []const u8, content: []const u8) !void {
     common.ensureParentDir(path);
     try common.writeFileWithMode(path, content, 0o640);
     if (!builtin.is_test and linux.geteuid() == 0) {
+        // DSX-063: keep harness_overlay.json root-owned (0:agent, 0640) inside
+        // root-owned AGENT_CACHE_DIR so UID 1000 cannot tamper or unlink it.
+        const is_overlay = std.mem.eql(u8, path, sysconfig.AGENT_HARNESS_PATH);
+        const owner_uid: linux.uid_t = if (is_overlay) 0 else AGENT_UID;
         var pz_buf: [common.MAX_PATH_LEN]u8 = undefined;
         if (common.toPathZ(path, &pz_buf)) |pz| {
             _ = linux.fchownat(
                 linux.AT.FDCWD,
                 pz.ptr,
-                AGENT_UID,
+                owner_uid,
                 AGENT_GID,
                 linux.AT.SYMLINK_NOFOLLOW,
             );
@@ -153,23 +154,7 @@ pub fn syncEnvironmentShift(
     return shifted;
 }
 
-pub fn resolveCanonicalId(
-    st: *const types.SimStore,
-    raw_id: []const u8,
-) []const u8 {
-    var cur = raw_id;
-    for (0..8) |_| {
-        var next_opt: ?[]const u8 = null;
-        for (st.aliases) |al| {
-            if (std.ascii.eqlIgnoreCase(al.from_id, cur)) {
-                next_opt = al.canonical_id;
-                break;
-            }
-        }
-        cur = next_opt orelse break;
-    }
-    return cur;
-}
+pub const resolveCanonicalId = types.guard.resolveCanonicalId;
 
 pub fn resolveOrCreateProblemIndex(
     aa: std.mem.Allocator,
@@ -218,12 +203,17 @@ pub fn applyCandidateToOverlay(
     cand: CandidateProposal,
     model: []const u8,
     domain: []const u8,
+    allow_text_guidelines: bool,
 ) !void {
-    if (cand.reject_after_error_no_exec) |v| ov.reject_after_error_no_exec = v;
-    if (cand.require_verify_after_mutation) |v| {
-        ov.require_verify_after_mutation = v;
+    if (cand.reject_after_error_no_exec) |v| {
+        if (v) ov.reject_after_error_no_exec = true;
     }
-    if (cand.max_rejections) |v| ov.max_rejections = v;
+    if (cand.require_verify_after_mutation) |v| {
+        if (v) ov.require_verify_after_mutation = true;
+    }
+    if (cand.max_rejections) |v| {
+        if (v >= 1) ov.max_rejections = v;
+    }
     if (cand.obs_inline_bytes) |v| ov.obs_inline_bytes = v;
     if (cand.masked_head_bytes) |v| ov.masked_head_bytes = v;
 
@@ -240,7 +230,9 @@ pub fn applyCandidateToOverlay(
         if (match_idx) |idx| {
             try types.removeSliceAt(PG, aa, &ov.guidelines, idx);
         }
-    } else if (op != .none) {
+    } else if (op != .none and allow_text_guidelines and
+        types.isValidProblemId(pid))
+    {
         const rule_s = common.trimWhitespace(cand.rule);
         if (match_idx) |idx| {
             const copy = try aa.dupe(PG, ov.guidelines);
@@ -356,8 +348,8 @@ pub fn appendTraceAndBackfill(
     paths: StorePaths,
     tr: *const types.EvolveTrace,
 ) !void {
-    var lk = acquireOptLock(paths.lock_path);
-    defer releaseOptLock(&lk);
+    var lk = try acquireLock(paths.lock_path);
+    defer lk.release();
 
     var tr_doc = try loadTracesDoc(a, paths);
     defer tr_doc.deinit();
@@ -388,8 +380,8 @@ pub fn resetPaths(
     paths: StorePaths,
     keep_memory: bool,
 ) !void {
-    var lk = acquireOptLock(paths.lock_path);
-    defer releaseOptLock(&lk);
+    var lk = try acquireLock(paths.lock_path);
+    defer lk.release();
     const def_ov = types.HarnessOverlay{};
     try saveOverlay(a, paths, &def_ov);
     if (!keep_memory) {
@@ -450,7 +442,7 @@ test "agent/sim/store: alias merge, shift, backfill & remove" {
         .op = "add",
         .rule = "Verify port.",
         .require_verify_after_mutation = true,
-    }, "m1", "canary@v1");
+    }, "m1", "canary@v1", true);
     try saveOverlay(t.allocator, p, &ov_d.val);
 
     try appendTraceAndBackfill(t.allocator, p, &.{
@@ -477,6 +469,7 @@ test "agent/sim/store: alias merge, shift, backfill & remove" {
         .{ .op = "remove" },
         "m2",
         "canary@v2",
+        true,
     );
     try t.expectEqual(@as(usize, 0), ov_d.val.guidelines.len);
 }

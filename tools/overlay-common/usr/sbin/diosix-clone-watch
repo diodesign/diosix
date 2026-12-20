@@ -123,6 +123,7 @@ promote_to_root() {
             -e 's/^NET_MODE=.*/NET_MODE=wan/' \
             "${RUN_DIR}/node-env" 2>/dev/null || true
     fi
+    /etc/init.d/S50dropbear start >/dev/null 2>&1 || true
     diosix_stop_dsx_daemons 1
     diosix_start_dsx_daemons 0 "$ed" 1
 }
@@ -224,10 +225,7 @@ rekey_clone() {
         return 1
     fi
 
-    diosix_ensure_mgt_key
-    diosix_build_auth_keys 1 "$mraw"
-    /etc/init.d/S50dropbear start >/dev/null 2>&1 || true
-
+    # Inner VMs (HAS_PARENT=1) never run Dropbear SSH or stage SSH keys.
     if [ -n "$up_if" ]; then
         ip neigh flush dev "$up_if" 2>/dev/null || true
         ip addr flush dev "$up_if" 2>/dev/null || true

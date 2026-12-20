@@ -8,6 +8,15 @@ const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
+pub const MAX_INFLIGHT_RESERVATIONS: usize = 64;
+
+pub const InflightReservation = struct {
+    cid: usize = 0,
+    id: u64 = 0,
+    tokens: u64 = 0,
+    cost_micros: u64 = 0,
+    expires_sec: i64 = 0,
+};
 
 pub const ChildQuotaEntry = struct {
     cid: usize = 0,
@@ -40,6 +49,8 @@ pub const LedgerState = struct {
     window_reqs: u32 = 0,
     window_tokens: u64 = 0,
     last_reserve_sec: i64 = 0,
+    next_reserve_id: u64 = 1,
+    inflight: []const InflightReservation = &.{},
     children: []const ChildQuotaEntry = &.{},
 };
 
@@ -50,6 +61,7 @@ pub const Reservation = struct {
     reserved_cost_micros: u64,
     window_min: i64,
     global_window_min: i64 = 0,
+    reserve_id: u64 = 0,
 };
 
 pub const UsageSummary = struct {
@@ -115,8 +127,9 @@ pub fn checkAndBumpWindow(
     res_tok: u64,
 ) !void {
     advanceMinuteWindow(now_sec, w_start, w_reqs, w_tok);
-    if (rpm > 0 and w_reqs.* >= rpm) return error.RateLimited;
-    if (tpm > 0 and w_tok.* +| res_tok > tpm) return error.RateLimited;
+    // DSX-099: 0 rate limits block (fail closed), never mean unlimited.
+    if (rpm == 0 or w_reqs.* >= rpm) return error.RateLimited;
+    if (tpm == 0 or w_tok.* +| res_tok > tpm) return error.RateLimited;
     w_reqs.* += 1;
     w_tok.* +|= res_tok;
 }
@@ -192,12 +205,26 @@ pub fn parseUsdToMicros(str: []const u8) !ParsedAmount {
     return .{ .is_delta = is_delta, .value = total };
 }
 
-test "agent/ledger/parse: token and micro-USD parsing" {
+test "agent/ledger/parse: token, USD parsing and zero rate-limit fail-closed" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
     const usd1 = try parseUsdToMicros("1.25");
-    try std.testing.expect(!usd1.is_delta);
-    try std.testing.expectEqual(@as(u64, 1_250_000), usd1.value);
+    try t.expect(!usd1.is_delta);
+    try t.expectEqual(@as(u64, 1_250_000), usd1.value);
     const tok1 = try parseTokenAmount("+500");
-    try std.testing.expect(tok1.is_delta);
-    try std.testing.expectEqual(@as(u64, 500), tok1.value);
+    try t.expect(tok1.is_delta);
+    try t.expectEqual(@as(u64, 500), tok1.value);
+
+    // DSX-099: 0 rpm or 0 tpm fails closed with RateLimited.
+    var ws: i64 = 0;
+    var wr: u32 = 0;
+    var wt: u64 = 0;
+    try t.expectError(
+        error.RateLimited,
+        checkAndBumpWindow(&ws, &wr, &wt, 100, 0, 1000, 10),
+    );
+    try t.expectError(
+        error.RateLimited,
+        checkAndBumpWindow(&ws, &wr, &wt, 100, 10, 0, 10),
+    );
 }

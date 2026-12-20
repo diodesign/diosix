@@ -324,13 +324,19 @@ pub fn cmdCharterPropose(
         return;
     };
     defer allocator.destroy(parsed);
-    parsed.* = .{};
-    if (readBinaryFile(file_path, MAX_MANIFEST_SIZE)) |content| {
-        defer unmapBinaryFile(content);
-        charter.parseCharterTomlInto(content, parsed) catch {
-            parsed.* = .{};
-        };
-    } else |_| {}
+    // DSX-098: fail closed on missing or invalid Charter files (never
+    // fall back to an empty Charter that approves isolation violations).
+    const content = readBinaryFile(file_path, MAX_MANIFEST_SIZE) catch |err| {
+        printApiError("Read Constitutional Charter", err);
+        ops.failExit();
+        return;
+    };
+    defer unmapBinaryFile(content);
+    charter.parseCharterTomlInto(content, parsed) catch {
+        printStr("Error: Invalid Constitutional Charter TOML.\n");
+        ops.failExit();
+        return;
+    };
 
     var unit_id: []const u8 = "";
     var affected_count: u32 = 1;
@@ -383,8 +389,14 @@ pub fn cmdCharterPropose(
         defer allocator.free(safe_rsn);
         printFmt(
             "{{\"action\":\"{s}\",\"allowed\":{s}," ++
-                "\"requires_quorum\":{s},\"reason\":\"{s}\"}}\n",
-            .{ safe_act, al_str, rq_str, safe_rsn },
+                "\"requires_quorum\":{s},\"timelock_sec\":{d}," ++
+                "\"reason\":\"{s}\"}}\n",
+            .{ safe_act, al_str, rq_str, res.timelock_sec, safe_rsn },
+        );
+    } else if (res.timelock_sec > 0) {
+        printFmt(
+            "{s} Proposal '{s}': {s} (timelock: {d}s)\n",
+            .{ mark, action_str, res.reason, res.timelock_sec },
         );
     } else {
         printFmt(

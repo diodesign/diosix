@@ -6,6 +6,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
+const board_client = @import("../../board/client.zig");
 const cfg_mod = @import("../config.zig");
 const charter = @import("../../charter.zig");
 const common = @import("../../common.zig");
@@ -189,11 +190,8 @@ fn hasConfiguredProvider(
 }
 
 fn hasUnreadOperatorTask(allocator: std.mem.Allocator) bool {
-    const lo = ssh.parseIpv4("127.0.0.1") orelse return false;
-    const resp = net_http.httpClientRequest(
+    const resp = board_client.requestLocal(
         allocator,
-        lo,
-        sysconfig.DEFAULT_BOARD_PORT,
         "GET",
         "/v1/messages?topic=task",
         null,

@@ -8,10 +8,12 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const common = @import("../../common.zig");
 const console = @import("../../console.zig");
-const sysconfig = @import("../../sysconfig.zig");
 const actions = @import("../autonomy/actions.zig");
 const capture = @import("../autonomy/capture.zig");
-const prompt_mod = @import("../autonomy/prompt.zig");
+pub const inspect = @import("tools/inspect.zig");
+
+pub const isSafeInspectArgv = inspect.isSafeInspectArgv;
+pub const runDsxInspect = inspect.runDsxInspect;
 
 const MAX_TOOLS_PER_TURN: usize = 4;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
@@ -27,7 +29,7 @@ pub const ChatToolKind = enum {
     sync_http,
     report_board,
     delegate_task,
-    ssh_child,
+    child_ctrl,
     grant_quota,
 };
 
@@ -42,8 +44,12 @@ pub const ChatToolCallJson = struct {
     name: []const u8 = "",
     image: []const u8 = "",
     ram: []const u8 = "192M",
+    mode: []const u8 = "",
+    net: []const u8 = "",
     target: []const u8 = "",
     cmd: []const u8 = "",
+    ctrl_op: []const u8 = "",
+    unit: []const u8 = "",
     argv: []const []const u8 = &.{},
     from_vm: []const u8 = "",
     to_vm: []const u8 = "",
@@ -60,102 +66,11 @@ pub const ChatToolCallJson = struct {
     delegate_stake: bool = false,
 };
 
-const TopInspectCmd = enum {
-    list,
-    ps,
-    ls,
-    info,
-    agent,
-    board,
-    charter,
-    steward,
-    disk,
-    storage,
-    image,
-    snapshot,
-    host,
-};
-
 pub fn isReadOnlyTool(kind: ChatToolKind) bool {
     return switch (kind) {
         .dsx_inspect, .read_file => true,
         else => false,
     };
-}
-
-fn isSafeArgToken(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    for (s) |c| {
-        if (c < 0x20 or c >= 0x7f) return false;
-    }
-    return true;
-}
-
-pub fn isSafeInspectArgv(argv: []const []const u8) bool {
-    if (argv.len == 0 or argv.len > 8) return false;
-    for (argv) |a| {
-        if (!isSafeArgToken(a)) return false;
-    }
-    const top = std.meta.stringToEnum(TopInspectCmd, argv[0]) orelse
-        return false;
-    return switch (top) {
-        .list, .ps, .ls, .info => true,
-        .agent => argv.len >= 2 and (std.mem.eql(u8, argv[1], "status") or
-            std.mem.eql(u8, argv[1], "models") or
-            std.mem.eql(u8, argv[1], "quota") or
-            std.mem.eql(u8, argv[1], "skills") or
-            std.mem.eql(u8, argv[1], "skill") or
-            (std.mem.eql(u8, argv[1], "sim") and (argv.len == 2 or
-                std.mem.eql(u8, argv[2], "status") or
-                std.mem.eql(u8, argv[2], "show") or
-                std.mem.eql(u8, argv[2], "--json") or
-                std.mem.eql(u8, argv[2], "-j")))),
-        .board => argv.len >= 2 and (std.mem.eql(u8, argv[1], "list") or
-            std.mem.eql(u8, argv[1], "ls")),
-        .charter => argv.len >= 2 and (std.mem.eql(u8, argv[1], "status") or
-            std.mem.eql(u8, argv[1], "verify") or
-            std.mem.eql(u8, argv[1], "show")),
-        .steward, .host => argv.len >= 2 and
-            (std.mem.eql(u8, argv[1], "status") or
-                std.mem.eql(u8, argv[1], "info")),
-        .disk, .storage, .image, .snapshot => argv.len >= 2 and
-            (std.mem.eql(u8, argv[1], "list") or
-                std.mem.eql(u8, argv[1], "ls") or
-                std.mem.eql(u8, argv[1], "info")),
-    };
-}
-
-pub fn runDsxInspect(
-    allocator: std.mem.Allocator,
-    argv: []const []const u8,
-) capture.ActionResult {
-    if (!isSafeInspectArgv(argv)) {
-        return capture.makeResult(
-            allocator,
-            false,
-            1,
-            "",
-            "dsx_inspect subcommand denied by read-only policy",
-        );
-    }
-    var owned: [8]?[:0]u8 = @splat(null);
-    defer for (owned) |o| if (o) |z| allocator.free(z);
-    var c_argv: [11:null]?[*:0]const u8 = @splat(null);
-    var argc: usize = 0;
-    if (prompt_mod.resolveDoasPrefix()) |dp| {
-        c_argv[argc] = dp;
-        argc += 1;
-    }
-    c_argv[argc] = sysconfig.resolveDsxBin().ptr;
-    argc += 1;
-    for (argv, 0..) |arg, idx| {
-        const z = allocator.dupeSentinel(u8, arg, 0) catch
-            return capture.makeResult(allocator, false, 1, "", "oom");
-        owned[idx] = z;
-        c_argv[argc] = z.ptr;
-        argc += 1;
-    }
-    return capture.spawnCapturedSubprocess(allocator, &c_argv, true);
 }
 
 fn toTaskAction(op: []const u8, c: ChatToolCallJson) actions.TaskActionJson {
@@ -168,8 +83,12 @@ fn toTaskAction(op: []const u8, c: ChatToolCallJson) actions.TaskActionJson {
         .name = c.name,
         .image = c.image,
         .ram = c.ram,
+        .mode = c.mode,
+        .net = c.net,
         .target = c.target,
         .cmd = c.cmd,
+        .ctrl_op = c.ctrl_op,
+        .unit = c.unit,
         .argv = c.argv,
         .from_vm = c.from_vm,
         .to_vm = c.to_vm,
@@ -185,6 +104,24 @@ fn toTaskAction(op: []const u8, c: ChatToolCallJson) actions.TaskActionJson {
         .leaf = c.leaf,
         .delegate_stake = c.delegate_stake,
     };
+}
+
+/// Formats the operator confirmation prompt showing the FULL TTY-sanitized
+/// tool JSON payload so no mutating argument is hidden (DSX-093).
+pub fn formatMutatingConfirmPromptAlloc(
+    allocator: std.mem.Allocator,
+    op: []const u8,
+    raw_tool_json: []const u8,
+) ![]u8 {
+    const safe_js = try common.sanitizeForTtyAlloc(allocator, raw_tool_json);
+    defer allocator.free(safe_js);
+    const safe_op = try common.sanitizeForTtyAlloc(allocator, op);
+    defer allocator.free(safe_op);
+    return allocator.print(
+        "\n[confirm mutating tool] {s}\n  args: {s}\n" ++
+            "Execute '{s}' with the exact arguments above? [y/N]: ",
+        .{ safe_op, safe_js, safe_op },
+    );
 }
 
 fn readConfirmYes(fd: linux.fd_t) bool {
@@ -320,13 +257,16 @@ pub fn executeToolDirectives(
                     );
                 }
                 if (!auto_yes) {
-                    var pbuf: [256]u8 = undefined;
-                    const msg = std.fmt.bufPrint(
-                        &pbuf,
-                        "Execute tool '{s}' on '{s}'? [y/N]: ",
-                        .{ op, tgt },
-                    ) catch "Execute mutating tool? [y/N]: ";
-                    console.writeAll(linux.STDOUT_FILENO, msg);
+                    const prompt_msg = formatMutatingConfirmPromptAlloc(
+                        allocator,
+                        op,
+                        js,
+                    ) catch null;
+                    defer if (prompt_msg) |pm| allocator.free(pm);
+                    console.writeAll(
+                        linux.STDOUT_FILENO,
+                        prompt_msg orelse "Execute mutating tool? [y/N]: ",
+                    );
                     if (!readConfirmYes(linux.STDIN_FILENO)) {
                         break :blk capture.makeResult(
                             allocator,
@@ -357,6 +297,7 @@ pub fn executeToolDirectives(
 }
 
 test "chat/tools: allowlists read-only dsx_inspect and parses TOOL_CALL" {
+    _ = inspect;
     const t = std.testing;
     try t.expect(isSafeInspectArgv(&.{"list"}));
     try t.expect(isSafeInspectArgv(&.{ "agent", "status" }));
@@ -369,6 +310,36 @@ test "chat/tools: allowlists read-only dsx_inspect and parses TOOL_CALL" {
     try t.expect(!isSafeInspectArgv(&.{ "agent", "sim", "reset" }));
     try t.expect(!isSafeInspectArgv(&.{ "host", "poweroff" }));
     try t.expect(!isSafeInspectArgv(&.{ "stop", "vm1" }));
+    // DSX-093: reject --file, --refresh, and unallowlisted trailing flags.
+    try t.expect(!isSafeInspectArgv(
+        &.{ "charter", "status", "--file", "/etc/shadow" },
+    ));
+    try t.expect(!isSafeInspectArgv(
+        &.{ "charter", "verify", "--file", "/tmp/c" },
+    ));
+    try t.expect(!isSafeInspectArgv(&.{ "agent", "models", "--refresh" }));
+    try t.expect(!isSafeInspectArgv(
+        &.{ "agent", "skill", "demo", "--file", "/x" },
+    ));
+    try t.expect(!isSafeInspectArgv(&.{ "list", "--all" }));
+    try t.expect(isSafeInspectArgv(&.{ "list", "--json" }));
+    try t.expect(isSafeInspectArgv(
+        &.{ "board", "list", "--topic", "ops", "--json" },
+    ));
+    try t.expect(isSafeInspectArgv(&.{ "agent", "quota", "kv-1", "--json" }));
+    try t.expect(std.meta.stringToEnum(ChatToolKind, "ssh_child") == null);
+
+    // DSX-093: confirm prompt shows full sanitized args & strips ANSI.
+    const c_prompt = try formatMutatingConfirmPromptAlloc(
+        t.allocator,
+        "spawn_vm",
+        "{\"tool\":\"spawn_vm\",\"name\":\"w1\",\"net\":\"wan\"," ++
+            "\"mode\":\"sudoer\",\"content\":\"\x1b[31mhi\"}",
+    );
+    defer t.allocator.free(c_prompt);
+    try t.expect(std.mem.indexOf(u8, c_prompt, "\"net\":\"wan\"") != null);
+    try t.expect(std.mem.indexOf(u8, c_prompt, "\"mode\":\"sudoer\"") != null);
+    try t.expect(std.mem.indexOfScalar(u8, c_prompt, 0x1b) == null);
 
     try t.expect(isReadOnlyTool(.dsx_inspect));
     try t.expect(isReadOnlyTool(.read_file));

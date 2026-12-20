@@ -182,13 +182,23 @@ pub fn cmdGrant(
                 },
                 .@"--rpm" => {
                     const v = takeArg(args, &i) orelse return failExit();
-                    req.rpm_limit = std.fmt.parseInt(u32, v, 10) catch
+                    const parsed = std.fmt.parseInt(u32, v, 10) catch
                         return failExit();
+                    if (parsed == 0) {
+                        common.printStr("Error: '--rpm' must be >= 1.\n");
+                        return failExit();
+                    }
+                    req.rpm_limit = parsed;
                 },
                 .@"--tpm" => {
                     const v = takeArg(args, &i) orelse return failExit();
-                    req.tpm_limit = std.fmt.parseInt(u32, v, 10) catch
+                    const parsed = std.fmt.parseInt(u32, v, 10) catch
                         return failExit();
+                    if (parsed == 0) {
+                        common.printStr("Error: '--tpm' must be >= 1.\n");
+                        return failExit();
+                    }
+                    req.tpm_limit = parsed;
                 },
                 .@"--json", .@"-j" => {},
             }
@@ -225,7 +235,12 @@ pub fn cmdGrant(
         return failExit();
     };
     updateManifestLlmDirectives(allocator, client, cid, entry) catch |e| {
-        if (e != error.PermissionDenied) {
+        if (e == error.PermissionDenied) {
+            common.printFmt(
+                "Note: CID {d} manifest is locked; quota enforced by proxy.\n",
+                .{cid},
+            );
+        } else {
             common.printApiError("Update child LLM manifest headers", e);
             return failExit();
         }

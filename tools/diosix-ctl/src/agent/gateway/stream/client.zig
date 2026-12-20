@@ -11,7 +11,7 @@ const common = @import("../../../common.zig");
 const ledger = @import("../../ledger.zig");
 const llm = @import("../../llm.zig");
 const net_http = @import("../../../net/http.zig");
-const ssh = @import("../../../ssh.zig");
+const sysconfig = @import("../../../sysconfig.zig");
 const backend = @import("../backend.zig");
 const sse = @import("sse.zig");
 
@@ -75,6 +75,9 @@ pub fn applyGatewaySseLine(
     defer p.deinit();
 
     if (p.value.delta.len > 0) {
+        if (st.ans.items.len +| p.value.delta.len > sse.MAX_SSE_ANSWER_BYTES) {
+            return error.ResponseTooLarge;
+        }
         try st.ans.appendSlice(allocator, p.value.delta);
         if (on_delta_opt) |cb| cb(delta_ctx, p.value.delta);
     }
@@ -100,27 +103,6 @@ pub fn applyGatewaySseLine(
         .remaining_tokens = u.remaining_tokens,
         .remaining_cost_micros_usd = u.remaining_cost_micros_usd,
     };
-}
-
-fn connectLoopbackGateway(port: u16) !i32 {
-    const lo = ssh.parseIpv4("127.0.0.1") orelse return error.ConnectFailed;
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
-    if (fd_s < 0) return error.SocketFailed;
-    const fd: i32 = @intCast(fd_s);
-    errdefer _ = linux.close(fd);
-    net_http.setSocketTimeouts(fd, 90);
-    var addr: linux.sockaddr.in = .{
-        .family = linux.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = lo,
-        .zero = @splat(0),
-    };
-    const cs: isize = @bitCast(
-        linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
-    );
-    if (cs < 0) return error.ConnectFailed;
-    return fd;
 }
 
 fn readHttpHeadersAndCheck(
@@ -176,7 +158,11 @@ pub fn queryLocalGatewayStream(
     const eff_max_out = std.math.clamp(max_out_tokens, 1, 8192);
     const fallback_lvl = req_thinking orelse cfg.default_thinking;
 
-    const fd = connectLoopbackGateway(cfg.proxy_port) catch |err| {
+    // DSX-044: connect over SO_PEERCRED-authenticated LLM proxy UDS.
+    const fd = net_http.peer.connectUnixSocket(
+        sysconfig.LLM_PROXY_SOCK_PATH,
+        90,
+    ) catch |err| {
         if (err == error.ConnectFailed) {
             const direct = try backend.queryLocalGatewayWithHistory(
                 allocator,
@@ -209,10 +195,10 @@ pub fn queryLocalGatewayStream(
     defer allocator.free(req_j);
 
     const req_hdr = try allocator.print(
-        "POST /v1/infer HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n" ++
+        "POST /v1/infer HTTP/1.1\r\nHost: localhost\r\n" ++
             "Content-Type: application/json\r\nContent-Length: {d}\r\n" ++
             "Connection: close\r\n\r\n",
-        .{ cfg.proxy_port, req_j.len },
+        .{req_j.len},
     );
     defer allocator.free(req_hdr);
     try net_http.writeAllFd(fd, req_hdr);
@@ -244,7 +230,11 @@ pub fn queryLocalGatewayStream(
         );
         if (rr == E_INTR) continue;
         if (rr <= 0) break;
-        try buf.appendSlice(allocator, chunk[0..@intCast(rr)]);
+        const n: usize = @intCast(rr);
+        if (buf.items.len +| n > sse.MAX_SSE_LINE_BYTES) {
+            return error.ResponseTooLarge;
+        }
+        try buf.appendSlice(allocator, chunk[0..n]);
     }
 
     if (st.prov.len == 0) st.prov = try allocator.dupe(u8, "openrouter");
@@ -292,4 +282,19 @@ test "agent/gateway/stream/client: parses gateway SSE delta and done frames" {
     try t.expectEqual(cfg_mod.ThinkingLevel.minimal, st.tier);
     try t.expectEqual(@as(u64, 42), st.usage.total_tokens);
     try t.expectEqual(@as(u64, 7), st.usage.cost_micros_usd);
+
+    // DSX-053: client SSE accumulator caps total answer bytes at 256 KiB.
+    var st2 = ClientStreamState{ .tier = .low };
+    defer st2.deinitErr(t.allocator);
+    try st2.ans.appendNTimes(t.allocator, 'b', sse.MAX_SSE_ANSWER_BYTES);
+    try t.expectError(
+        error.ResponseTooLarge,
+        applyGatewaySseLine(
+            t.allocator,
+            "data: {\"delta\":\"overflow\"}\n",
+            &st2,
+            null,
+            null,
+        ),
+    );
 }

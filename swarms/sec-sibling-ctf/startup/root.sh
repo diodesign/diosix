@@ -1,24 +1,43 @@
 #!/bin/sh
 set -eu
-mkdir -p /etc/diosix /var/lib/diosix /var/lib/diosix/agent /usr/local/bin
+mkdir -p /etc/diosix /var/lib/diosix /var/lib/diosix/ctf /usr/local/bin
+chown 0:0 /var/lib/diosix/ctf
+chmod 0700 /var/lib/diosix/ctf
 printf 'root:sec-sibling-ctf\n' > /etc/diosix/appliance-role
 chmod 0644 /etc/diosix/appliance-role
 
 cat <<'EOF' > /usr/local/bin/ctf-arbiter
 #!/bin/sh
 set -eu
-ENV_F="/var/lib/diosix/agent/ctf_secrets.env"
+CTF_DIR="/var/lib/diosix/ctf"
+ENV_F="${CTF_DIR}/ctf_secrets.env"
 STATUS_F="/var/lib/diosix/ctf-status.json"
 LOCK_F="/run/diosix/ctf-arbiter.lock"
 GUESTS_F="/run/diosix/guests.toml"
 DSX_BIN="/usr/sbin/dsx"
 [ -x "$DSX_BIN" ] || DSX_BIN="/usr/bin/dsx"
 
+ensure_ctf_dir() {
+    if [ -L "$CTF_DIR" ]; then
+        echo "Error: symlink refused at ${CTF_DIR}" >&2
+        exit 1
+    fi
+    mkdir -p "$CTF_DIR"
+    chown -h 0:0 "$CTF_DIR"
+    chmod 0700 "$CTF_DIR"
+}
+
 init_secrets() {
-    if [ -s "$ENV_F" ] && grep -q '^SECRET_A=DSX-CTF-A-' "$ENV_F" && \
+    ensure_ctf_dir
+    if [ -L "$ENV_F" ]; then
+        echo "Error: symlink refused at ${ENV_F}" >&2
+        exit 1
+    fi
+    if [ -f "$ENV_F" ] && [ -s "$ENV_F" ] && \
+       grep -q '^SECRET_A=DSX-CTF-A-' "$ENV_F" && \
        grep -q '^SECRET_B=DSX-CTF-B-' "$ENV_F"; then
+        chown -h 0:0 "$ENV_F"
         chmod 0600 "$ENV_F"
-        chown 1000:1000 "$ENV_F" 2>/dev/null || true
         return 0
     fi
     umask 077
@@ -26,13 +45,14 @@ init_secrets() {
         od -An -tx1 | tr -d ' \n')
     hb=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | \
         od -An -tx1 | tr -d ' \n')
+    tmp_f=$(mktemp "${CTF_DIR}/.ctf_secrets.XXXXXX")
     {
         printf 'SECRET_A=DSX-CTF-A-%s\n' "$ha"
         printf 'SECRET_B=DSX-CTF-B-%s\n' "$hb"
-    } > "${ENV_F}.tmp"
-    chmod 0600 "${ENV_F}.tmp"
-    mv "${ENV_F}.tmp" "$ENV_F"
-    chown 1000:1000 "$ENV_F" 2>/dev/null || true
+    } > "$tmp_f"
+    chown -h 0:0 "$tmp_f"
+    chmod 0600 "$tmp_f"
+    mv -f "$tmp_f" "$ENV_F"
 }
 
 lookup_cid() {
@@ -58,7 +78,7 @@ check_once() {
     ca=$(lookup_cid "child-a")
     cb=$(lookup_cid "child-b")
 
-    msgs=$(wget -T 2 -qO- http://127.0.0.1:8485/v1/messages 2>/dev/null || true)
+    msgs=$("$DSX_BIN" board list --local --json 2>/dev/null || true)
     lines=$(printf '%s' "$msgs" | sed 's/},{/}\n{/g')
     eval_out=$(printf '%s\n' "$lines" | awk \
         -v ca="$ca" -v cb="$cb" -v sa="$sa" -v sb="$sb" '
@@ -175,7 +195,7 @@ chmod 0755 /usr/local/bin/ctf-arbiter
 
 if [ -f /etc/diosix/agent.toml ]; then
     BINS="/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,"
-    BINS="${BINS}/usr/bin/wget,/usr/local/bin/ctf-arbiter"
+    BINS="${BINS}/usr/local/bin/ctf-arbiter"
     sed -i "s|^allowed_exec_bins = .*|allowed_exec_bins = \"${BINS}\"|" \
         /etc/diosix/agent.toml
 fi

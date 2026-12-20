@@ -7,14 +7,15 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
-const charter_mod = @import("../../charter.zig");
-const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
 const gateway = @import("../gateway.zig");
 const ledger = @import("../ledger.zig");
 const net_http = @import("../../net/http.zig");
+const prompt_builder = @import("prompt.zig");
 const store = @import("store.zig");
 const types = store.types;
+
+pub const ScreenEval = prompt_builder.ScreenEval;
 
 const CandidateList = struct { items: []const types.CandidateProposal = &.{} };
 pub const CandidateDoc = types.Doc(CandidateList);
@@ -23,6 +24,7 @@ pub const EvolveOptions = struct {
     candidates: u8 = 2,
     thinking: ?cfg_mod.ThinkingLevel = null,
     dry_run: bool = false,
+    allow_text_guidelines: bool = false,
     paths: store.StorePaths = .{},
 };
 
@@ -45,13 +47,6 @@ pub const EvolveResult = struct {
     pub fn what(self: *const EvolveResult) []const u8 {
         return self.what_buf[0..self.what_len];
     }
-};
-
-pub const ScreenEval = struct {
-    tcb_ok: bool,
-    passed: u32,
-    total: u32,
-    reason: []const u8,
 };
 
 const CRSI_RULES: []const u8 =
@@ -141,6 +136,15 @@ pub fn screenAndEvaluateCandidate(
     traces: []const types.EvolveTrace,
 ) ScreenEval {
     const op = types.parseGuidelineOp(c.op) orelse return failScreen("bad_op");
+    if (!types.isValidCandidateProblemId(c.problem_id)) {
+        return failScreen("bad_problem_id");
+    }
+    // DSX-063: hard monotonic safety floors prevent disabling interlocks.
+    if (c.reject_after_error_no_exec == false or
+        c.require_verify_after_mutation == false)
+    {
+        return failScreen("interlock_floor");
+    }
     const max_rc = types.MAX_ROOT_CAUSE_BYTES;
     const checks = [_]struct { v: []const u8, n: usize, r: []const u8 }{
         .{ .v = c.root_cause, .n = max_rc, .r = "unsafe_cause" },
@@ -158,7 +162,9 @@ pub fn screenAndEvaluateCandidate(
     if (need_r and common.trimWhitespace(c.rule).len == 0 and !has_knob) {
         return failScreen("empty_rule");
     }
-    if (c.max_rejections) |mr| if (mr > 3) return failScreen("cap_rejects");
+    if (c.max_rejections) |mr| {
+        if (mr == 0 or mr > 3) return failScreen("cap_rejects");
+    }
     if (c.obs_inline_bytes) |ob| {
         if (ob < 512 or ob > 4096) return failScreen("cap_obs");
     }
@@ -184,51 +190,6 @@ pub fn screenAndEvaluateCandidate(
     }
     const tot: u32 = @intCast(traces.len);
     return .{ .tcb_ok = true, .passed = passed, .total = tot, .reason = "ok" };
-}
-
-fn contractTagAlloc(a: std.mem.Allocator, client: *api.DiosixClient) ![]u8 {
-    if (net_http.isHasParent(client)) return a.dupe(u8, "child_node");
-    const ch = charter_ops.loadActiveCharterFile() orelse
-        return a.dupe(u8, "no_charter");
-    const aud = charter_mod.contract.evaluatePrincipalContract(a, client, &ch);
-    const s = if (aud.fulfilled) "FULFILLED" else "BREACHED";
-    return std.fmt.allocPrint(a, "{s}:{s}", .{ s, aud.reasonCode() });
-}
-
-fn buildProposerUserAlloc(
-    a: std.mem.Allocator,
-    client: *api.DiosixClient,
-    st: *const types.SimStore,
-    sim_js: []const u8,
-    ov: *const types.HarnessOverlay,
-    traces: []const types.EvolveTrace,
-    max_k: u8,
-) ![]u8 {
-    const c_tag = try contractTagAlloc(a, client);
-    defer a.free(c_tag);
-    const ov_js = try types.serializeOverlayAlloc(a, ov);
-    defer a.free(ov_js);
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(a);
-    try out.print(
-        a,
-        "Active: model={s} domain={s} contract={s} (max_k={d})\n" ++
-            "Return {{\"candidates\":[{{\"problem_id\":\"P1|NEW\"," ++
-            "\"root_cause\":\"...\",\"op\":\"retain|add|revise|replace|" ++
-            "remove|none\",\"what\":\"...\",\"rule\":\"...\"," ++
-            "\"files\":[\"ExecutionGatingInterlock\"]," ++
-            "\"predicted\":[\"gate_rejections|actions_err|any_task\"]," ++
-            "\"require_verify_after_mutation\":true}}]}}\n" ++
-            "Plain single-line ASCII (no XML <tags>); omit unchanged ints " ++
-            "(max_rejections 0..3, obs_inline_bytes 512..4096). Propose " ++
-            "add/revise if traces show actions_err>0 or unverified writes.\n" ++
-            "<overlay>\n{s}</overlay>\n<sim_complete>\n{s}</sim_complete>\n" ++
-            "<traces>\n",
-        .{ st.active_model, st.active_domain, c_tag, max_k, ov_js, sim_js },
-    );
-    for (traces) |tr| try out.print(a, "{f}\n", .{std.json.fmt(tr, .{})});
-    try out.appendSlice(a, "</traces>\n");
-    return out.toOwnedSlice(a);
 }
 
 fn synthesizeOfflineDoc(
@@ -261,36 +222,6 @@ fn synthesizeOfflineDoc(
     const CP = types.CandidateProposal;
     try types.appendSliceItem(CP, doc.alloc(), &doc.val.items, cand, 4);
     return doc;
-}
-
-fn buildSelectorAlloc(
-    a: std.mem.Allocator,
-    sim_js: []const u8,
-    cands: []const types.CandidateProposal,
-    evals: []const ScreenEval,
-) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(a);
-    try out.print(
-        a,
-        "Select best TCB-passing candidate (-1 for none/unchanged):\n" ++
-            "Return JSON: {{\"selected\":0,\"rationale\":\"...\"}}\n" ++
-            "<sim_complete>\n{s}</sim_complete>\n<candidates>\n",
-        .{sim_js},
-    );
-    for (cands, evals, 0..) |c, ev, idx| {
-        try out.print(
-            a,
-            "[{d}] tcb_ok={} score={d}/{d} ({s}) pid={s} op={s} " ++
-                "what=\"{s}\" rule=\"{s}\"\n",
-            .{
-                idx,          ev.tcb_ok, ev.passed, ev.total, ev.reason,
-                c.problem_id, c.op,      c.what,    c.rule,
-            },
-        );
-    }
-    try out.appendSlice(a, "</candidates>\n");
-    return out.toOwnedSlice(a);
 }
 
 fn parseSelectorIdx(raw: []const u8) i32 {
@@ -339,8 +270,11 @@ pub fn runEvolveRound(
     var cfg = cfg_mod.loadAgentConfig(a, net_http.isHasParent(client));
     defer cfg.deinit();
     const lkp = opts.paths.lock_path;
-    var lk = if (opts.dry_run) null else store.acquireOptLock(lkp);
-    defer store.releaseOptLock(&lk);
+    var lk_opt: ?common.FileLock = if (opts.dry_run)
+        null
+    else
+        try store.acquireLock(lkp);
+    defer if (lk_opt) |*lk| lk.release();
 
     var st_d = store.loadSimDoc(a, opts.paths);
     defer st_d.deinit();
@@ -360,7 +294,7 @@ pub fn runEvolveRound(
         try synthesizeOfflineDoc(a, &st_d.val, tr_d.val.items)
     else blk: {
         const k = std.math.clamp(opts.candidates, 1, 4);
-        const bp = buildProposerUserAlloc;
+        const bp = prompt_builder.buildProposerUserAlloc;
         const pu = try bp(
             a,
             client,
@@ -399,7 +333,12 @@ pub fn runEvolveRound(
 
     var sel_idx: isize = best_idx;
     if (cfg.resolved_provider != .policy and res.candidates_passed_tcb > 0) {
-        const su = try buildSelectorAlloc(a, sim_js, cands, evals[0..cap_n]);
+        const su = try prompt_builder.buildSelectorAlloc(
+            a,
+            sim_js,
+            cands,
+            evals[0..cap_n],
+        );
         defer a.free(su);
         if (queryJsonAlloc(a, client, su, tier, mt, &res.usage)) |ans2| {
             defer a.free(ans2);
@@ -434,7 +373,15 @@ pub fn runEvolveRound(
                 domain,
             );
             const ap = store.applyCandidateToOverlay;
-            try ap(ov_d.alloc(), &ov_d.val, pid, c, model, domain);
+            try ap(
+                ov_d.alloc(),
+                &ov_d.val,
+                pid,
+                c,
+                model,
+                domain,
+                opts.allow_text_guidelines,
+            );
             st_d.val.round = nr;
             res.round = nr;
             res.accepted = true;
@@ -451,6 +398,7 @@ pub fn runEvolveRound(
 }
 
 test "agent/sim/evolve: TCB screening, coercion, and offline CRSI round" {
+    _ = prompt_builder;
     _ = store;
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -482,6 +430,25 @@ test "agent/sim/evolve: TCB screening, coercion, and offline CRSI round" {
     try t.expectEqual(@as(usize, 2), cd.val.items.len);
     try t.expect(!screenAndEvaluateCandidate(cd.val.items[0], &.{}).tcb_ok);
     try t.expect(screenAndEvaluateCandidate(cd.val.items[1], &.{}).tcb_ok);
+
+    // DSX-063: interlock-disabling & bad problem_id candidates fail screening.
+    try t.expect(!screenAndEvaluateCandidate(.{
+        .problem_id = "NEW",
+        .op = "add",
+        .rule = "Verify port.",
+        .reject_after_error_no_exec = false,
+    }, &.{}).tcb_ok);
+    try t.expect(!screenAndEvaluateCandidate(.{
+        .problem_id = "NEW",
+        .op = "add",
+        .rule = "Verify port.",
+        .max_rejections = 0,
+    }, &.{}).tcb_ok);
+    try t.expect(!screenAndEvaluateCandidate(.{
+        .problem_id = "P1</harness_adaptations>",
+        .op = "add",
+        .rule = "Verify port.",
+    }, &.{}).tcb_ok);
 
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
     const tr0: types.EvolveTrace = .{ .seq = 1, .actions_err = 1 };

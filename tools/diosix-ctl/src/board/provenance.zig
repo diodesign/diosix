@@ -8,6 +8,7 @@ const api = @import("../api.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
+const board_client = @import("client.zig");
 const store = @import("store.zig");
 
 pub const MAX_INPUT_REFS: usize = 8;
@@ -309,13 +310,10 @@ pub fn cmdTrace(
     json_flag: bool,
 ) !void {
     const use_parent = parent_override orelse net_http.isHasParent(client);
-    const ip_be = if (use_parent)
-        net_http.resolveParentIpv4(client)
-    else
-        ((@import("../ssh.zig").parseIpv4("127.0.0.1")) orelse 0);
-    const resp = try net_http.httpClientRequest(
+    const resp = try board_client.request(
         allocator,
-        ip_be,
+        client,
+        use_parent,
         port,
         "GET",
         "/v1/messages",

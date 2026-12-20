@@ -50,49 +50,18 @@ pub fn formatQuotaViewJsonAlloc(
     );
 }
 
-pub fn writeJsonErr(
-    cfd: i32,
-    status: u16,
-    reason: []const u8,
-    msg: []const u8,
-) void {
-    var buf: [256]u8 = undefined;
-    const body = std.fmt.bufPrint(&buf, "{{\"error\":\"{s}\"}}\n", .{msg}) catch
-        "{\"error\":\"proxy_failed\"}\n";
-    net_http.writeHttpResponse(
-        cfd,
-        status,
-        reason,
-        "application/json",
-        body,
-    ) catch {};
+pub const writeJsonErr = upstream.writeJsonErr;
+pub const mapGatewayErr = upstream.mapGatewayErr;
+pub const CallerCeiling = upstream.CallerCeiling;
+pub const clampThinkingToCeiling = upstream.clampThinkingToCeiling;
+const logInferFail = upstream.logInferFail;
+
+fn writeTierDenied(cfd: i32) void {
+    writeJsonErr(cfd, 403, "Forbidden", "thinking_tier_denied");
 }
 
-pub fn mapGatewayErr(cfd: i32, err: anyerror, fallback_status: u16) void {
-    switch (err) {
-        error.QuotaExceeded => writeJsonErr(
-            cfd,
-            429,
-            "Too Many Requests",
-            "quota_exceeded",
-        ),
-        error.RateLimited => writeJsonErr(
-            cfd,
-            429,
-            "Too Many Requests",
-            "rate_limited",
-        ),
-        error.ThinkingTierDenied => writeJsonErr(
-            cfd,
-            403,
-            "Forbidden",
-            "thinking_tier_denied",
-        ),
-        else => if (fallback_status == 502)
-            writeJsonErr(cfd, 502, "Bad Gateway", "upstream_llm_error")
-        else
-            writeJsonErr(cfd, 500, "Internal Server Error", "gateway_error"),
-    }
+fn writeOom(cfd: i32) void {
+    writeJsonErr(cfd, 500, "Internal Server Error", "oom");
 }
 
 pub fn handleInferPost(
@@ -101,6 +70,7 @@ pub fn handleInferPost(
     cfd: i32,
     caller_cid: usize,
     req_body: []const u8,
+    ceiling_opt: ?CallerCeiling,
 ) void {
     const InferReq = struct {
         system: []const u8 = "",
@@ -144,7 +114,18 @@ pub fn handleInferPost(
         req_lvl = cfg_mod.parseThinkingLevel(r.thinking) orelse
             return writeJsonErr(cfd, 400, "Bad Request", "invalid_thinking");
     }
-    const max_out = std.math.clamp(r.max_output_tokens, 1, 8192);
+    if (ceiling_opt) |ceil| {
+        if (r.max_output_tokens > ceil.max_output_tokens) {
+            return writeTierDenied(cfd);
+        }
+        if (req_lvl) |lvl| {
+            if (@backingInt(lvl) > @backingInt(ceil.max_thinking)) {
+                return writeTierDenied(cfd);
+            }
+        }
+    }
+    const max_cap: u32 = if (ceiling_opt) |c| c.max_output_tokens else 8192;
+    const max_out = std.math.clamp(r.max_output_tokens, 1, max_cap);
     var msg_bytes: usize = 0;
     for (r.messages) |m| msg_bytes +|= m.role.len +| m.content.len;
     const est_in = backend.approxTokens(
@@ -171,6 +152,12 @@ pub fn handleInferPost(
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
+    if (ceiling_opt) |ceil| {
+        cfg.default_thinking = clampThinkingToCeiling(
+            cfg.default_thinking,
+            ceil.max_thinking,
+        );
+    }
 
     const res = ledger.reserveInference(
         allocator,
@@ -213,13 +200,7 @@ pub fn handleInferPost(
         max_out,
         r.format,
     ) catch |err| {
-        if (allocator.print(
-            "[gateway] infer failed caller={d} err={s}",
-            .{ caller_cid, @errorName(err) },
-        )) |lm| {
-            defer allocator.free(lm);
-            upstream.appendAgentLogLine(lm);
-        } else |_| {}
+        logInferFail(allocator, caller_cid, err);
         ledger.abortInference(allocator, res, null);
         return mapGatewayErr(cfd, err, 502);
     };
@@ -242,13 +223,13 @@ pub fn handleInferPost(
         return writeJsonErr(cfd, 500, "Internal Server Error", "settle_err");
 
     const ans_esc = common.escapeJsonAlloc(allocator, back.answer) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(ans_esc);
     const m_esc = common.escapeJsonAlloc(allocator, back.model_used) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(m_esc);
     const r_esc = common.escapeJsonAlloc(allocator, back.model_reason) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(r_esc);
     const body = allocator.print(
         "{{\"answer\":\"{s}\",\"thinking_used\":\"{s}\"," ++
@@ -270,7 +251,7 @@ pub fn handleInferPost(
             u.remaining_tokens,
             u.remaining_cost_micros_usd,
         },
-    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    ) catch return writeOom(cfd);
     defer allocator.free(body);
     net_http.writeHttpResponse(cfd, 200, "OK", "application/json", body) catch
         {};
@@ -322,6 +303,7 @@ pub fn handleLegacyChatPost(
     cfd: i32,
     caller_cid: usize,
     req_body: []const u8,
+    ceiling_opt: ?CallerCeiling,
 ) void {
     const ChatReq = struct {
         messages: []const ChatMsg = &.{},
@@ -355,7 +337,7 @@ pub fn handleLegacyChatPost(
         &sys_buf,
         &usr_buf,
         &total_bytes,
-    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    ) catch return writeOom(cfd);
 
     const sys_msg = sys_buf.items;
     const usr_msg = usr_buf.items;
@@ -370,7 +352,13 @@ pub fn handleLegacyChatPost(
     if (common.trimWhitespace(usr_msg).len == 0) {
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
-    const max_out = std.math.clamp(parsed.value.max_tokens, 1, 8192);
+    if (ceiling_opt) |ceil| {
+        if (parsed.value.max_tokens > ceil.max_output_tokens) {
+            return writeTierDenied(cfd);
+        }
+    }
+    const max_cap: u32 = if (ceiling_opt) |c| c.max_output_tokens else 8192;
+    const max_out = std.math.clamp(parsed.value.max_tokens, 1, max_cap);
     const est_in = backend.approxTokens(total_bytes);
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
@@ -404,13 +392,7 @@ pub fn handleLegacyChatPost(
         max_out,
         "text",
     ) catch |err| {
-        if (allocator.print(
-            "[gateway] infer failed caller={d} err={s}",
-            .{ caller_cid, @errorName(err) },
-        )) |lm| {
-            defer allocator.free(lm);
-            upstream.appendAgentLogLine(lm);
-        } else |_| {}
+        logInferFail(allocator, caller_cid, err);
         ledger.abortInference(allocator, res, null);
         return mapGatewayErr(cfd, err, 502);
     };
@@ -437,10 +419,10 @@ pub fn handleLegacyChatPost(
     );
 
     const esc = common.escapeJsonAlloc(allocator, back.answer) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(esc);
     const m_esc = common.escapeJsonAlloc(allocator, back.model_used) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(m_esc);
     const resp = allocator.print(
         "{{\"id\":\"diosix-gw-1\",\"object\":\"chat.completion\"," ++
@@ -456,7 +438,7 @@ pub fn handleLegacyChatPost(
             back.output_tokens,
             back.input_tokens +| back.output_tokens,
         },
-    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+    ) catch return writeOom(cfd);
     defer allocator.free(resp);
     net_http.writeHttpResponse(cfd, 200, "OK", "application/json", resp) catch
         {};
@@ -481,7 +463,7 @@ pub fn handleQuotaGet(
     ) catch
         return writeJsonErr(cfd, 500, "Internal Server Error", "quota_err");
     const body = formatQuotaViewJsonAlloc(allocator, q) catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+        return writeOom(cfd);
     defer allocator.free(body);
     net_http.writeHttpResponse(cfd, 200, "OK", "application/json", body) catch
         {};

@@ -108,11 +108,10 @@ Directory structure:
   /var/lib/diosix/disks/     - Persistent guest VM storage disks
 TXT
 
-# Build the ext4 filesystem directly from the staging directory in user space.
+# Build the ext4 filesystem with strict 0:0 root ownership on all inodes
+# so UID 1000 guest agents can never own DIOSIX_DATA secrets/images (DSX-020).
 if command -v mke2fs >/dev/null 2>&1; then
-    rm -f "$OUT_IMG"
-    mke2fs -F -q -t ext4 -d "$STAGING_DIR" -L "DIOSIX_DATA" \
-        "$OUT_IMG" "$DISK_SIZE"
+    build_root_owned_ext4 "$STAGING_DIR" "$OUT_IMG" "$DISK_SIZE" "DIOSIX_DATA"
     echo "Generated $OUT_IMG ($DISK_SIZE ext4 volume at /var/lib/diosix)."
 else
     echo "Warning: mke2fs not found on host. Storage image skipped."

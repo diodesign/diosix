@@ -1,4 +1,7 @@
-// SSH Quoting, Known-Hosts Pinning, and Router Chain Detection Helpers.
+// SSH Quoting, Known-Hosts Pinning, and Fail-Closed Child SSH Policy.
+//
+// Inner-VM SSH has been removed for isolation hardening (DSX-016 / DSX-047).
+// Only Root-VM owner/principal SSH utility helpers remain here.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -6,87 +9,29 @@
 const std = @import("std");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 const MAX_KNOWN_HOSTS_BYTES: usize = 64 * 1024;
-const PROC_ROUTE_READ_MAX: usize = 64 * 1024;
 
-pub const SshDenyReason = enum {
-    none,
-    confidential,
-    net_isolated,
-};
-
-pub fn checkRegistrySshDeny(
-    reg_content: []const u8,
-    target_str: []const u8,
-    resolved_cid: usize,
-) SshDenyReason {
-    var iter = common.GuestRegistryIter.init(reg_content);
-    while (iter.next()) |e| {
-        if (!common.matchTarget(target_str, resolved_cid, e.cid, e.name)) {
-            continue;
-        }
-        if (e.confidential or e.steward or e.standby_root) {
-            return .confidential;
-        }
-        if (std.mem.eql(u8, e.net_mode, "none")) return .net_isolated;
-        return .none;
-    }
-    return .none;
-}
-
-/// Checks local registry & M-mode containment before launching child SSH.
+/// Fail-closed gate: inner-VM SSH has been removed unconditionally.
 pub fn enforceChildSshAccess(
     client: *api.DiosixClient,
     resolved_cid: usize,
     resolved_name: []const u8,
     target_str: []const u8,
 ) bool {
-    if (common.readBinaryFile(
-        common.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    )) |reg_raw| {
-        defer common.unmapBinaryFile(reg_raw);
-        switch (checkRegistrySshDeny(reg_raw, target_str, resolved_cid)) {
-            .confidential => {
-                common.printFmt(
-                    "Error: Management SSH to confidential guest '{s}' " ++
-                        "is prohibited.\n",
-                    .{resolved_name},
-                );
-                return false;
-            },
-            .net_isolated => {
-                common.printFmt(
-                    "Error: Guest '{s}' is network-isolated (--net none); " ++
-                        "SSH unavailable.\n",
-                    .{resolved_name},
-                );
-                return false;
-            },
-            .none => {},
-        }
-    } else |_| {}
-
-    if (resolved_cid >= common.CID_FIRST_CHILD) {
-        if (client.queryContainment(resolved_cid)) |cinfo| {
-            if (cinfo.effectiveMode() == .jail) {
-                common.printFmt(
-                    "Error: Guest '{s}' (CID {d}) is in M-mode jail " ++
-                        "containment.\n",
-                    .{ resolved_name, resolved_cid },
-                );
-                return false;
-            }
-        } else |_| {}
-    }
-    return true;
+    _ = client;
+    _ = resolved_cid;
+    _ = target_str;
+    common.printFmt(
+        "Error: Inner-VM SSH to guest '{s}' has been removed. " ++
+            "Use 'dsx ctrl' (typed vsock RPC) or 'dsx console'.\n",
+        .{resolved_name},
+    );
+    return false;
 }
 
-/// POSIX single-quote escapes `arg` (`'` -> `'\''`) so multi-argument SSH
-/// invocations cannot inject shell operators on the remote host.
+/// POSIX single-quote escapes `arg` (`'` -> `'\''`).
 pub fn quotePosixShellArg(allocator: std.mem.Allocator, arg: []const u8) ![]u8 {
     var safe = arg.len > 0;
     for (arg) |c| {
@@ -130,8 +75,7 @@ pub fn joinArgs(
     return out.toOwnedSlice(allocator);
 }
 
-/// Matches a `known_hosts` line whose host field contains `host_ip` (plain or
-/// bracketed `[host_ip]:port`, across comma-separated host lists).
+/// Matches a `known_hosts` line whose host field contains `host_ip`.
 pub fn knownHostLineMatches(raw_line: []const u8, host_ip: []const u8) bool {
     if (host_ip.len == 0) return false;
     var line = common.trimWhitespace(raw_line);
@@ -184,49 +128,7 @@ pub fn lookupKnownHostStatus(host_ip: []const u8) KnownHostStatus {
     return if (hasKnownHostEntryInText(raw, host_ip)) .pinned else .absent;
 }
 
-/// Returns true when `/root/.ssh/known_hosts` already pins `host_ip`.
-pub fn hasKnownHostEntry(host_ip: []const u8) bool {
-    return lookupKnownHostStatus(host_ip) == .pinned;
-}
-
-/// Returns true if `cid` routes through a sibling child router VM (`>= 2`).
-pub fn isChildRoutedViaRouter(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    cid: usize,
-    ip_addr: []const u8,
-    parse_ipv4_fn: fn ([]const u8) ?u32,
-) bool {
-    if (cid >= common.CID_FIRST_CHILD) {
-        const m_buf = allocator.alloc(u8, common.MAX_MANIFEST_SIZE) catch null;
-        if (m_buf) |mb| {
-            defer allocator.free(mb);
-            if (client.getManifest(cid, mb)) |mlen| {
-                var lines = std.mem.splitScalar(u8, mb[0..mlen], '\n');
-                while (lines.next()) |raw_line| {
-                    const t = common.trimWhitespace(raw_line);
-                    const pfx = "# diosix-net-upstream-cid:";
-                    if (std.mem.startsWith(u8, t, pfx)) {
-                        const val = common.trimWhitespace(t[pfx.len..]);
-                        const up = std.fmt.parseInt(usize, val, 10) catch 0;
-                        if (up >= common.CID_FIRST_CHILD) return true;
-                    }
-                }
-            } else |_| {}
-        }
-    }
-    if (parse_ipv4_fn(ip_addr)) |ip_be| {
-        if (common.readBinaryFile("/proc/net/route", PROC_ROUTE_READ_MAX)) |r| {
-            defer common.unmapBinaryFile(r);
-            if (net_http.peer.hasGatewayRouteOnDev(r, ip_be, "diosix0")) {
-                return true;
-            }
-        } else |_| {}
-    }
-    return false;
-}
-
-test "ssh/quote: POSIX shell escaping and known_hosts lookup" {
+test "ssh/quote: POSIX shell escaping, known_hosts, and fail-closed deny" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const q1 = try quotePosixShellArg(t.allocator, "hello; rm -rf /");
@@ -237,59 +139,13 @@ test "ssh/quote: POSIX shell escaping and known_hosts lookup" {
     defer t.allocator.free(q2);
     try t.expectEqualStrings("'a'\\''b'", q2);
 
-    const kh = "10.0.3.2 ssh-ed25519 AAAATEST\n" ++
-        "worker,[10.0.3.3]:2222 ssh-ed25519 AAAATEST\n" ++
-        "[10.0.3.4]:2200 ssh-ed25519 AAAATEST\n";
-    try t.expect(hasKnownHostEntryInText(kh, "10.0.3.2"));
+    const kh = "127.0.0.1 ssh-ed25519 AAAATEST\n" ++
+        "worker,[10.0.3.3]:2222 ssh-ed25519 AAAATEST\n";
+    try t.expect(hasKnownHostEntryInText(kh, "127.0.0.1"));
     try t.expect(hasKnownHostEntryInText(kh, "10.0.3.3"));
-    try t.expect(hasKnownHostEntryInText(kh, "10.0.3.4"));
     try t.expect(!hasKnownHostEntryInText(kh, "10.0.3.20"));
 
-    const reg =
-        \\[[guest]]
-        \\cid = 2
-        \\name = "vault-1"
-        \\confidential = true
-        \\net_mode = "none"
-        \\[[guest]]
-        \\cid = 3
-        \\name = "airgap"
-        \\confidential = false
-        \\net_mode = "none"
-        \\[[guest]]
-        \\cid = 4
-        \\name = "web"
-        \\confidential = false
-        \\net_mode = "local"
-        \\[[guest]]
-        \\cid = 5
-        \\name = "steward-1"
-        \\steward = true
-        \\net_mode = "local"
-        \\[[guest]]
-        \\cid = 6
-        \\name = "standby-1"
-        \\standby_root = true
-        \\net_mode = "local"
-    ;
-    try t.expectEqual(
-        SshDenyReason.confidential,
-        checkRegistrySshDeny(reg, "vault-1", 2),
-    );
-    try t.expectEqual(
-        SshDenyReason.net_isolated,
-        checkRegistrySshDeny(reg, "airgap", 3),
-    );
-    try t.expectEqual(
-        SshDenyReason.none,
-        checkRegistrySshDeny(reg, "web", 4),
-    );
-    try t.expectEqual(
-        SshDenyReason.confidential,
-        checkRegistrySshDeny(reg, "steward-1", 5),
-    );
-    try t.expectEqual(
-        SshDenyReason.confidential,
-        checkRegistrySshDeny(reg, "standby-1", 6),
-    );
+    // DSX-047: child SSH is unconditionally denied.
+    var cl = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(!enforceChildSshAccess(&cl, 4, "web", "web"));
 }

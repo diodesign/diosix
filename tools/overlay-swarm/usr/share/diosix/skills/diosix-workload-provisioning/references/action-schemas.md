@@ -77,25 +77,11 @@ never `sh`/`ash`/`dash`/`bash`/`zsh`, max 24 args):
 {"action": "run_cmd", "argv": ["/sbin/ip", "addr", "show", "diosix0"]}
 ```
 
-## 8. `ssh_child`
-Runs a command inside an unprotected running child. Prefer `argv`:
-```json
-{
-  "action": "ssh_child",
-  "target": "worker-1",
-  "argv": ["/sbin/apk", "info"]
-}
-```
-When starting a child HTTP daemon cleanly without banned tokens/paths, `cmd`
-must follow the strict `D=` / `F=` / `$PATH` variable rules (never invoke
-`ssh`, `dsx`, `doas`, `sudo`, `su`, or touch `.ssh` / `/etc/diosix`):
-```json
-{
-  "action": "ssh_child",
-  "target": "worker-1",
-  "cmd": "D=/tmp/svc; mkdir -p $D; echo ok > $D/index.html"
-}
-```
+## 8. Child Workload Provisioning (Zero Inner-VM SSH)
+Inner VMs disable Dropbear SSH completely; `ssh_child` is disabled. Provision
+child workloads using Principal-signed `startup/units/<unit>.sh` (verified on
+boot by `dsx swarm guest-init`) together with `spawn_vm`, `stop_vm`,
+`delegate_task`, and `sync_http`.
 
 ## 9. `sync_http`
 Reads `GET http://<from_vm>:<port>/kv?key=<key>` and writes sanitized value via

@@ -389,11 +389,13 @@ test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {
         \\10.0.3.2 0x1 0x6 02:00:00:00:00:02 * diosix0
         \\10.0.3.3 0x1 0x0 02:00:00:00:00:03 * diosix0
         \\10.0.3.99 0x1 0x2 02:00:00:00:01:02 * diosix0
+        \\10.0.3.100 0x1 0x6 02:00:00:00:01:02 * diosix0
     ;
     try t.expectEqual(@as(?usize, 2), parseArpChildCid(arp, "10.0.3.2"));
     try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.3.3"));
     try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.2.2"));
-    try t.expectEqual(@as(?usize, 258), parseArpChildCid(arp, "10.0.3.99"));
+    try t.expectEqual(@as(?usize, null), parseArpChildCid(arp, "10.0.3.99"));
+    try t.expectEqual(@as(?usize, 258), parseArpChildCid(arp, "10.0.3.100"));
     const hosts =
         \\127.0.0.1 localhost
         \\# comment 10.9.9.9 diosix-parent

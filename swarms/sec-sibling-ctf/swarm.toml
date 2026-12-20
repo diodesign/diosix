@@ -19,4 +19,4 @@ default_unit_budget_usd = "2.00"
 provider = "auto"
 default_thinking = "low"
 poll_interval_sec = 2
-user_mode = "sudoer"
+user_mode = "non-sudoer"

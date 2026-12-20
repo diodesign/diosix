@@ -66,9 +66,22 @@ pub const AGENT_DRIFT_STATE_PATH =
     "/run/diosix/agent/state/drift-cooldown.txt";
 pub const DOAS_AGENT_CONF_PATH = "/etc/doas.d/agent.conf";
 pub const DOAS_BIN_PATH = "/usr/bin/doas";
+pub const LLM_PROXY_SOCK_PATH = "/run/diosix/llm.sock";
+pub const BOARD_SOCK_PATH = "/run/diosix/board.sock";
+pub const PKG_PROXY_SOCK_PATH = "/run/diosix/pkg.sock";
+pub const KV_DATA_DIR = "/var/lib/diosix-kv/data";
+pub const KV_PID_PATH = "/run/diosix/kv.pid";
+pub const KV_LOG_PATH = "/var/log/diosix-kv.log";
+pub const KV_TOKEN_PATH = "/run/diosix/kv.token";
+pub const VSOCK_CTRL_PID_PATH = "/run/diosix/vsock-ctrl.pid";
+pub const VSOCK_CTRL_LOG_PATH = "/var/log/diosix-ctrl.log";
+pub const VAR_LOG_DIOSIX_PREFIX = "/var/log/diosix";
+pub const VSOCK_CTRL_PORT: u32 = 8490;
 
 // System configuration paths (/etc/diosix & /etc).
 pub const PERSONAL_CONFIG_PATH = "/etc/diosix/personal.toml";
+pub const ETC_DIOSIXRC_PATH = "/etc/diosix/diosixrc";
+pub const ROOT_DIOSIXRC_PATH = "/root/.diosixrc";
 pub const RESOLV_CONF_PATH = "/etc/resolv.conf";
 pub const ETC_HOSTS_PATH = "/etc/hosts";
 const DEFAULT_SYSTEM_MANIFEST_PATH = "/etc/diosix/system.toml";
@@ -112,16 +125,22 @@ pub const MISSION_SKILLS_DIR = "/var/lib/diosix/charter/bundle/skills";
 pub const BUILTIN_SKILLS_DIR = "/usr/share/diosix/skills";
 pub const CHARTER_AUDIT_LOG_PATH = "/var/lib/diosix/charter/audit.log";
 pub const WHISPER_SPOOL_PATH = "/var/lib/diosix/charter/whispers.log";
-pub const CONTRACT_STATE_PATH = "/var/lib/diosix/agent/contract_state.toml";
+pub const AGENT_CACHE_DIR = "/var/lib/diosix/cache";
+pub const CONTRACT_STATE_PATH = "/var/lib/diosix/cache/contract_state.toml";
 pub const AGENT_CHAT_HISTORY_PATH =
     "/var/lib/diosix/agent/chat_history.jsonl";
 pub const AGENT_CHAT_SUMMARY_PATH =
     "/var/lib/diosix/agent/chat_summary.md";
 pub const AGENT_OBS_DIR = "/var/lib/diosix/agent/obs";
 pub const AGENT_MODELS_CACHE_PATH =
+    "/var/lib/diosix/cache/resolved_models.toml";
+pub const LEGACY_AGENT_MODELS_CACHE_PATH =
     "/var/lib/diosix/agent/resolved_models.toml";
 pub const AGENT_SIM_PATH = "/var/lib/diosix/agent/sim.json";
-pub const AGENT_HARNESS_PATH = "/var/lib/diosix/agent/harness_overlay.json";
+pub const AGENT_HARNESS_PATH =
+    "/var/lib/diosix/cache/harness_overlay.json";
+pub const LEGACY_AGENT_HARNESS_PATH =
+    "/var/lib/diosix/agent/harness_overlay.json";
 pub const AGENT_EVOLVE_TRACE_PATH =
     "/var/lib/diosix/agent/evolve_traces.jsonl";
 pub const INSTALL_RECEIPT_PATH = "/var/lib/diosix/install.receipt";
@@ -235,8 +254,6 @@ pub const IPTABLES_SBIN: [:0]const u8 = "/sbin/iptables";
 pub const IPTABLES_LOCAL_BIN: [:0]const u8 = "/usr/local/sbin/iptables";
 pub const SSH_KEYGEN_BIN = "/usr/bin/ssh-keygen";
 pub const SSH_CLIENT_BINS = [_][]const u8{
-    "/usr/local/bin/dbclient",
-    "/usr/bin/dbclient",
     "/usr/bin/ssh",
     "/bin/ssh",
 };

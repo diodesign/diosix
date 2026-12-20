@@ -8,13 +8,34 @@
 # Exit immediately if a command exits with a non-zero status.
 set -eo pipefail
 
-# Gather metadata.
+# Gather deterministic, scrubbed build metadata (DSX-125).
+# Never embed developer username or hostname unless explicitly opted in.
 GIT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo "unknown")
 GIT_REVISION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 ZIG_VERSION=$(zig version 2>/dev/null || echo "unknown")
-BUILD_USER=$(whoami 2>/dev/null || echo "unknown")
-BUILD_HOSTNAME=$(hostname 2>/dev/null || echo "unknown")
-BUILD_DATE=$(date 2>/dev/null || echo "unknown")
+if [ "${DIOSIX_INCLUDE_BUILD_HOST:-0}" = "1" ]; then
+    HOST_USER=$(whoami 2>/dev/null || echo "diosix")
+    HOST_NAME=$(hostname 2>/dev/null || echo "reproducible")
+    BUILD_USER="${DIOSIX_BUILD_USER:-$HOST_USER}"
+    BUILD_HOSTNAME="${DIOSIX_BUILD_HOSTNAME:-$HOST_NAME}"
+else
+    BUILD_USER="${DIOSIX_BUILD_USER:-diosix}"
+    BUILD_HOSTNAME="${DIOSIX_BUILD_HOSTNAME:-reproducible}"
+fi
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+    BUILD_DATE=$(
+        date -u -d "@${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null \
+        || date -u -r "${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null \
+        || echo "1970-01-01T00:00:00Z"
+    )
+elif [ -n "${DIOSIX_BUILD_DATE:-}" ]; then
+    BUILD_DATE="$DIOSIX_BUILD_DATE"
+else
+    BUILD_DATE=$(
+        TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ \
+            2>/dev/null || echo "1970-01-01T00:00:00Z"
+    )
+fi
 
 # Load M-mode hypervisor build-time configuration defaults if present,
 # allowing namespaced DIOSIX_* environment overrides.

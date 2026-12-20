@@ -13,151 +13,14 @@ const gateway = @import("../gateway.zig");
 const ledger = @import("../ledger.zig");
 const llm = @import("../llm.zig");
 const net_http = @import("../../net/http.zig");
-const sysconfig = @import("../../sysconfig.zig");
 const backend = @import("backend.zig");
 const upstream = @import("upstream.zig");
 pub const client_mod = @import("stream/client.zig");
 pub const sse = @import("stream/sse.zig");
+pub const wget = @import("stream/wget.zig");
 
 pub const DeltaCallback = client_mod.DeltaCallback;
 pub const queryLocalGatewayStream = client_mod.queryLocalGatewayStream;
-
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
-
-fn streamViaWget(
-    allocator: std.mem.Allocator,
-    url: []const u8,
-    bearer_key: []const u8,
-    req_json: []const u8,
-    cfd: i32,
-    hdr_sent: *bool,
-    acc: *sse.StreamAcc,
-) !void {
-    if (net_http.hasControlOrCrlf(url) or
-        net_http.hasControlOrCrlf(bearer_key))
-    {
-        return error.InvalidHttpHeader;
-    }
-    net_http.ensureDirRecursive(sysconfig.CHARTER_SECRETS_DIR);
-    const pid = linux.getpid();
-    const cfg_p = try allocator.print(
-        "{s}/llm-st-{d}.cfg",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(cfg_p);
-    const req_p = try allocator.print(
-        "{s}/llm-st-{d}.req",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid },
-    );
-    defer allocator.free(req_p);
-
-    var cfg_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var req_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var url_z: [512]u8 = undefined;
-    const cfg_zs = common.toPathZ(cfg_p, &cfg_z) orelse
-        return error.PathTooLong;
-    const req_zs = common.toPathZ(req_p, &req_z) orelse
-        return error.PathTooLong;
-    const url_zs = common.toPathZ(url, &url_z) orelse return error.InvalidUrl;
-    defer {
-        _ = linux.unlink(cfg_zs.ptr);
-        _ = linux.unlink(req_zs.ptr);
-    }
-
-    const cfg_body = if (bearer_key.len > 0)
-        try allocator.print(
-            "header = Content-Type: application/json\n" ++
-                "header = Authorization: Bearer {s}\n",
-            .{bearer_key},
-        )
-    else
-        try allocator.dupe(u8, "header = Content-Type: application/json\n");
-    defer {
-        std.crypto.secureZero(u8, cfg_body);
-        allocator.free(cfg_body);
-    }
-    try common.writePrivateFile(cfg_p, cfg_body);
-    try common.writePrivateFile(req_p, req_json);
-
-    var pfd: [2]linux.fd_t = undefined;
-    const prc: isize = @bitCast(linux.pipe2(&pfd, .{ .CLOEXEC = true }));
-    if (prc < 0) return error.UpstreamLlmFailed;
-    const c_pid_s: isize = @bitCast(linux.fork());
-    if (c_pid_s < 0) {
-        _ = linux.close(pfd[0]);
-        _ = linux.close(pfd[1]);
-        return error.UpstreamLlmFailed;
-    }
-    if (c_pid_s == 0) {
-        _ = linux.close(pfd[0]);
-        const dn: isize = @bitCast(
-            linux.open(sysconfig.DEV_NULL_PATH, .{ .ACCMODE = .RDWR }, 0),
-        );
-        if (dn >= 0) {
-            const dfd: i32 = @intCast(dn);
-            _ = linux.dup2(dfd, 0);
-            _ = linux.dup2(dfd, 2);
-            if (dfd > 2) _ = linux.close(dfd);
-        }
-        _ = linux.dup2(pfd[1], 1);
-        _ = linux.close(pfd[1]);
-
-        const wget_bin = sysconfig.resolveBin(
-            sysconfig.WGET_LOCAL_BIN,
-            sysconfig.WGET_BIN,
-        );
-        const w_cfg = allocator.printSentinel("--config={s}", .{cfg_p}, 0) catch
-            linux.exit_group(127);
-        const w_post = allocator.printSentinel(
-            "--post-file={s}",
-            .{req_p},
-            0,
-        ) catch linux.exit_group(127);
-        const argv = [_:null]?[*:0]const u8{
-            wget_bin.ptr, "-q",       "-T", "90", "-t",       "1",
-            w_cfg.ptr,    w_post.ptr, "-O", "-",  url_zs.ptr, null,
-        };
-        const envp = [_:null]?[*:0]const u8{
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
-            null,
-        };
-        _ = linux.execve(wget_bin.ptr, &argv, &envp);
-        linux.exit_group(127);
-    }
-
-    _ = linux.close(pfd[1]);
-    var read_err: ?anyerror = null;
-    sse.consumeSseFd(
-        allocator,
-        pfd[0],
-        "",
-        false,
-        cfd,
-        hdr_sent,
-        acc,
-    ) catch |e| {
-        read_err = e;
-    };
-    _ = linux.close(pfd[0]);
-
-    var status: i32 = 0;
-    while (true) {
-        const wr: isize = @bitCast(
-            linux.waitpid(@intCast(c_pid_s), &status, 0),
-        );
-        if (wr >= 0) break;
-        if (wr == E_INTR) continue;
-        return error.UpstreamLlmFailed;
-    }
-    if (read_err) |e| return e;
-    const st_u: u32 = @bitCast(status);
-    if (!linux.W.IFEXITED(st_u) or linux.W.EXITSTATUS(st_u) != 0) {
-        if (!acc.saw_event) return error.UpstreamLlmFailed;
-    }
-    if (!acc.saw_event or acc.answer.items.len == 0) {
-        return error.InvalidLlmResponse;
-    }
-}
 
 fn emitDoneSseFrame(
     allocator: std.mem.Allocator,
@@ -202,58 +65,36 @@ fn emitDoneSseFrame(
     net_http.writeAllFd(cfd, frame) catch {};
 }
 
-fn streamModelWithRequest(
+/// Settles observed or worst-case reserved usage when a stream aborts after
+/// headers/events started, preventing 100% refund abuse on early disconnect
+/// (DSX-053). Only refunds when zero upstream events/bytes were received.
+pub fn settleOrAbortStream(
     allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
     cfg: *const cfg_mod.AgentConfig,
-    model_id: []const u8,
-    sys_prompt: []const u8,
-    history: []const llm.ChatTurnMsg,
-    prompt: []const u8,
-    max_out: u32,
-    eff_opt: ?[]const u8,
-    fb_opt: ?[]const u8,
-    is_or: bool,
-    cfd: i32,
-    hdr_sent: *bool,
-    acc: *sse.StreamAcc,
-) !void {
-    const base_req = try llm.buildChatMessagesWithFallbackAlloc(
-        allocator,
-        model_id,
-        sys_prompt,
-        history,
-        prompt,
-        max_out,
-        eff_opt,
-        fb_opt,
-    );
-    defer allocator.free(base_req);
-    const st_req = try sse.appendStreamOptionsAlloc(allocator, base_req, is_or);
-    defer allocator.free(st_req);
-    if (llm.parseHttpUrl(cfg.endpoint())) |pu| {
-        if (!pu.is_https and llm.resolveUrlHostIp(client, pu.host) != null) {
-            return sse.streamViaHttpSocket(
-                allocator,
-                client,
-                pu,
-                cfg.apiKey(),
-                st_req,
-                cfd,
-                hdr_sent,
-                acc,
-            );
-        }
+    res: ledger.Reservation,
+    in_est: u64,
+    hdr_sent: bool,
+    acc: *const sse.StreamAcc,
+    custom_path: ?[]const u8,
+) void {
+    if (hdr_sent or acc.saw_event or acc.answer.items.len > 0) {
+        const in_t = acc.in_tokens orelse in_est;
+        const obs_out = acc.out_tokens orelse
+            backend.approxTokens(acc.answer.items.len);
+        const worst_out = res.reserved_tokens -| in_est;
+        const out_t = @max(obs_out, worst_out);
+        _ = ledger.settleInferenceWithCost(
+            allocator,
+            cfg,
+            res,
+            in_t,
+            out_t,
+            acc.actual_cost_micros,
+            custom_path,
+        ) catch {};
+        return;
     }
-    try streamViaWget(
-        allocator,
-        cfg.endpoint(),
-        cfg.apiKey(),
-        st_req,
-        cfd,
-        hdr_sent,
-        acc,
-    );
+    ledger.abortInference(allocator, res, custom_path);
 }
 
 /// Handles `POST /v1/infer` with `"stream": true`, forwarding SSE deltas live.
@@ -324,13 +165,16 @@ pub fn handleInferStreamPost(
     );
     const is_or = cfg.resolved_provider == .openrouter;
     const eff_opt: ?[]const u8 = if (is_or) @tagName(res.thinking) else null;
-    const allow_fb = is_or and !cfg_mod.byom.isAutoOrPreset(sel.model);
-    const fb_opt: ?[]const u8 = if (allow_fb) "openrouter/auto" else null;
+    const fb_opt = upstream.resolveAutoFallbackModel(
+        cfg,
+        sel.model,
+        sel.reason,
+    );
 
     var acc = sse.StreamAcc{};
     defer acc.deinit(allocator);
     var retried_auto = false;
-    streamModelWithRequest(
+    wget.streamModelWithRequest(
         allocator,
         client,
         cfg,
@@ -346,14 +190,23 @@ pub fn handleInferStreamPost(
         &hdr_sent,
         &acc,
     ) catch |e| blk: {
-        if (hdr_sent or fb_opt == null) {
-            ledger.abortInference(allocator, res, null);
+        const started = hdr_sent or acc.saw_event or acc.answer.items.len > 0;
+        if (started or fb_opt == null or e == error.ThinkingTierDenied) {
+            settleOrAbortStream(
+                allocator,
+                cfg,
+                res,
+                in_est,
+                hdr_sent,
+                &acc,
+                null,
+            );
             if (!hdr_sent) gateway.mapGatewayErr(cfd, e, 502);
             return;
         }
         retried_auto = true;
         acc.answer.clearRetainingCapacity();
-        streamModelWithRequest(
+        wget.streamModelWithRequest(
             allocator,
             client,
             cfg,
@@ -369,7 +222,15 @@ pub fn handleInferStreamPost(
             &hdr_sent,
             &acc,
         ) catch |e2| {
-            ledger.abortInference(allocator, res, null);
+            settleOrAbortStream(
+                allocator,
+                cfg,
+                res,
+                in_est,
+                hdr_sent,
+                &acc,
+                null,
+            );
             if (!hdr_sent) gateway.mapGatewayErr(cfd, e2, 502);
             return;
         };
@@ -380,7 +241,7 @@ pub fn handleInferStreamPost(
     const out_t = acc.out_tokens orelse
         backend.approxTokens(acc.answer.items.len);
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
-        ledger.abortInference(allocator, res, null);
+        settleOrAbortStream(allocator, cfg, res, in_est, hdr_sent, &acc, null);
         if (!hdr_sent) {
             gateway.writeJsonErr(cfd, 423, "Locked", "containment_hold");
         }
@@ -427,8 +288,79 @@ pub fn handleInferStreamPost(
     );
 }
 
-test "agent/gateway/stream: exports SSE server and client submodules" {
+test "agent/gateway/stream: DSX-053 early disconnect settles" {
     _ = client_mod;
     _ = sse;
+    _ = wget;
     std.testing.refAllDecls(@This());
+    const t = std.testing;
+    const a = t.allocator;
+
+    // DSX-053: closing client socket mid-SSE settles used_tokens/cost rather
+    // than refunding 100% via abortInference.
+    const lp = ".zig-cache/test-stream-disc-ledger.json";
+    const llp = ".zig-cache/test-stream-disc-ledger.json.lock";
+    _ = linux.unlink(lp);
+    _ = linux.unlink(llp);
+    defer {
+        _ = linux.unlink(lp);
+        _ = linux.unlink(llp);
+    }
+    var cfg = cfg_mod.AgentConfig.initDefaults();
+    defer cfg.deinit();
+    cfg.root_token_budget = 5000;
+    cfg.root_cost_budget_micros = 100_000;
+    _ = try ledger.grantChildQuota(a, null, &cfg, false, 2, .{
+        .tokens = .{ .value = 2000 },
+        .cost_micros = .{ .value = 50_000 },
+        .max_thinking = .low,
+    }, lp);
+    const res = try ledger.reserveInferenceAt(
+        a,
+        null,
+        &cfg,
+        false,
+        2,
+        .low,
+        20,
+        100,
+        100,
+        lp,
+    );
+    var p_up: [2]linux.fd_t = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.pipe2(&p_up, .{ .CLOEXEC = true }))),
+    );
+    defer _ = linux.close(p_up[0]);
+    const sse_in =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"tok1\"}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"content\":\"tok2\"}}]}\n";
+    _ = linux.write(p_up[1], sse_in.ptr, sse_in.len);
+    _ = linux.close(p_up[1]);
+
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(@as(isize, 0), @as(
+        isize,
+        @bitCast(linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &pair,
+        )),
+    ));
+    defer _ = linux.close(pair[0]);
+    _ = linux.close(pair[1]); // Early client disconnect before [DONE].
+
+    var hdr_sent = false;
+    var acc = sse.StreamAcc{};
+    defer acc.deinit(a);
+    _ = sse.consumeSseFd(a, p_up[0], "", false, pair[0], &hdr_sent, &acc) catch
+        {};
+    settleOrAbortStream(a, &cfg, res, 20, hdr_sent, &acc, lp);
+
+    const view = try ledger.queryQuotaView(a, null, &cfg, false, 2, lp);
+    try t.expect(view.used_tokens >= 120);
+    try t.expect(view.used_cost_micros > 0);
+    try t.expectEqual(@as(u64, 0), view.reserved_tokens);
 }

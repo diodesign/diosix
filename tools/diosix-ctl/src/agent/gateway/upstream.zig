@@ -19,6 +19,79 @@ pub const deriveCatalogUrlForProviderAlloc =
 pub const deriveCatalogUrlAlloc = catalog.deriveCatalogUrlAlloc;
 pub const fetchOpenRouterCatalogAlloc = catalog.fetchOpenRouterCatalogAlloc;
 
+pub const CallerCeiling = struct {
+    max_thinking: cfg_mod.ThinkingLevel = .high,
+    max_output_tokens: u32 = 8192,
+};
+
+pub fn clampThinkingToCeiling(
+    lvl: cfg_mod.ThinkingLevel,
+    max_allowed: cfg_mod.ThinkingLevel,
+) cfg_mod.ThinkingLevel {
+    return if (@backingInt(lvl) > @backingInt(max_allowed))
+        max_allowed
+    else
+        lvl;
+}
+
+pub fn writeJsonErr(
+    cfd: i32,
+    status: u16,
+    reason: []const u8,
+    msg: []const u8,
+) void {
+    var buf: [256]u8 = undefined;
+    const body = std.fmt.bufPrint(&buf, "{{\"error\":\"{s}\"}}\n", .{msg}) catch
+        "{\"error\":\"proxy_failed\"}\n";
+    net_http.writeHttpResponse(
+        cfd,
+        status,
+        reason,
+        "application/json",
+        body,
+    ) catch {};
+}
+
+pub fn mapGatewayErr(cfd: i32, err: anyerror, fallback_status: u16) void {
+    switch (err) {
+        error.QuotaExceeded => writeJsonErr(
+            cfd,
+            429,
+            "Too Many Requests",
+            "quota_exceeded",
+        ),
+        error.RateLimited => writeJsonErr(
+            cfd,
+            429,
+            "Too Many Requests",
+            "rate_limited",
+        ),
+        error.ThinkingTierDenied => writeJsonErr(
+            cfd,
+            403,
+            "Forbidden",
+            "thinking_tier_denied",
+        ),
+        else => if (fallback_status == 502)
+            writeJsonErr(cfd, 502, "Bad Gateway", "upstream_llm_error")
+        else
+            writeJsonErr(cfd, 500, "Internal Server Error", "gateway_error"),
+    }
+}
+
+pub fn logInferFail(
+    allocator: std.mem.Allocator,
+    caller_cid: usize,
+    err: anyerror,
+) void {
+    const lm = allocator.print(
+        "[gateway] infer failed caller={d} err={s}",
+        .{ caller_cid, @errorName(err) },
+    ) catch return;
+    defer allocator.free(lm);
+    appendAgentLogLine(lm);
+}
+
 fn writeFileFd(fd: i32, data: []const u8) void {
     var off: usize = 0;
     while (off < data.len) {
@@ -202,7 +275,29 @@ pub fn effectiveUpstreamMaxTokens(
     return max_out_tokens;
 }
 
-/// Sends an OpenAI/OpenRouter chat completion request with BYOM auto fallback.
+/// Returns `"openrouter/auto"` ONLY when auto-router fallback is explicitly
+/// opted in (`cfg.allow_auto_fallback == true`), provider is `.openrouter`,
+/// and the tier/model is NOT pinned by config override or steward diversity
+/// (DSX-092).
+pub fn resolveAutoFallbackModel(
+    cfg: *const cfg_mod.AgentConfig,
+    model_id: []const u8,
+    reason: cfg_mod.ModelReason,
+) ?[]const u8 {
+    if (!cfg.allow_auto_fallback) return null;
+    if (cfg.resolved_provider != .openrouter) return null;
+    if (cfg_mod.byom.isAutoOrPreset(model_id)) return null;
+    return switch (reason) {
+        .config_override,
+        .single_model_override,
+        .steward_rotation,
+        => null,
+        else => "openrouter/auto",
+    };
+}
+
+/// Sends an OpenAI/OpenRouter chat completion request (fail-closed unless
+/// opt-in `allow_auto_fallback` is explicitly enabled).
 pub fn invokeUpstreamChat(
     allocator: std.mem.Allocator,
     client: ?*api.DiosixClient,
@@ -219,16 +314,15 @@ pub fn invokeUpstreamChat(
 ) !UpstreamChatResult {
     const is_or = cfg.resolved_provider == .openrouter;
     const eff_opt: ?[]const u8 = if (is_or) @tagName(lvl) else null;
-    const fb_opt: ?[]const u8 = if (is_or and
-        !cfg_mod.byom.isAutoOrPreset(model_id)) "openrouter/auto" else null;
+    const fb_opt = resolveAutoFallbackModel(cfg, model_id, reason);
     var retried_auto = false;
     var parsed: ?RawParsedChat = null;
     var last_err: anyerror = error.UpstreamLlmFailed;
     for (0..3) |attempt| {
         const use_fb = (attempt == 2);
         if (use_fb) {
-            if (fb_opt == null or (!isTransientErr(last_err) and
-                last_err != error.ThinkingTierDenied)) break;
+            // DSX-092: never retry ThinkingTierDenied or without opt-in.
+            if (fb_opt == null or !isTransientErr(last_err)) break;
             if (allocator.print(
                 "[byom] primary '{s}' failed; fell back to 'openrouter/auto'",
                 .{model_id},
@@ -348,4 +442,26 @@ test "agent/gateway/upstream: parses usage.cost and response model" {
     try t.expectEqual(@as(?u64, 420), pm.meta.actual_cost_micros);
     try t.expectEqual(@as(u32, 128), effectiveUpstreamMaxTokens(16, "minimal"));
     try t.expectEqual(@as(u32, 16), effectiveUpstreamMaxTokens(16, null));
+
+    // DSX-092: auto-router fallback is disabled by default, blocked on pinned
+    // overrides and steward diversity, and never retries ThinkingTierDenied.
+    var cfg = cfg_mod.AgentConfig.initDefaults();
+    defer cfg.deinit();
+    cfg.resolved_provider = .openrouter;
+    try t.expect(resolveAutoFallbackModel(&cfg, "m/a", .default_tier) == null);
+    cfg.allow_auto_fallback = true;
+    try t.expectEqualStrings(
+        "openrouter/auto",
+        resolveAutoFallbackModel(&cfg, "m/a", .default_tier).?,
+    );
+    try t.expect(
+        resolveAutoFallbackModel(&cfg, "m/a", .config_override) == null,
+    );
+    try t.expect(
+        resolveAutoFallbackModel(&cfg, "m/a", .single_model_override) == null,
+    );
+    try t.expect(
+        resolveAutoFallbackModel(&cfg, "m/a", .steward_rotation) == null,
+    );
+    try t.expect(!isTransientErr(error.ThinkingTierDenied));
 }

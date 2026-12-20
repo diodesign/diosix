@@ -2,7 +2,9 @@
 set -eu
 export PATH="/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin"
 SERVICE_PORT=8088
-mkdir -p /etc/diosix /var/lib/diosix /usr/local/bin
+mkdir -p /etc/diosix /var/lib/diosix /usr/local/bin /run/diosix/http-fwd
+chown 0:0 /run/diosix/http-fwd
+chmod 0700 /run/diosix/http-fwd
 printf 'root:personal-todo\n' > /etc/diosix/appliance-role
 chmod 0644 /etc/diosix/appliance-role
 printf 'allow_ports = "%s"\n' "$SERVICE_PORT" > /etc/diosix/tripwire.toml
@@ -11,12 +13,20 @@ chmod 0644 /etc/diosix/tripwire.toml
 cat <<'EOF' > /usr/local/bin/http-forward-steward
 #!/bin/sh
 UPSTREAM_PORT="${1:-8088}"
-TMP_REQ="/tmp/hreq.$$"
-TMP_RES="/tmp/hres.$$"
+MAX_BODY=8192
+FWD_DIR="/run/diosix/http-fwd"
+mkdir -p "$FWD_DIR"
+chmod 0700 "$FWD_DIR" 2>/dev/null || true
+umask 077
+TMP_REQ=$(mktemp "${FWD_DIR}/req.XXXXXX")
+TMP_RES=$(mktemp "${FWD_DIR}/res.XXXXXX")
 trap 'rm -f "$TMP_REQ" "$TMP_RES"' EXIT INT TERM
 clen=0
+hdr_cnt=0
 : > "$TMP_REQ"
 while IFS= read -r line; do
+    hdr_cnt=$((hdr_cnt + 1))
+    [ "$hdr_cnt" -gt 64 ] && break
     clean=$(printf '%s' "$line" | tr -d '\r')
     printf '%s\r\n' "$clean" >> "$TMP_REQ"
     [ -z "$clean" ] && break
@@ -28,6 +38,13 @@ while IFS= read -r line; do
             ;;
     esac
 done
+if [ "$clen" -gt "$MAX_BODY" ] 2>/dev/null; then
+    b='{"error":"413 payload too large"}'
+    printf 'HTTP/1.0 413 Payload Too Large\r\nConnection: close\r\n'
+    printf 'Content-Type: application/json\r\n'
+    printf 'Content-Length: %d\r\n\r\n%s' "${#b}" "$b"
+    exit 0
+fi
 if [ "$clen" -gt 0 ] 2>/dev/null; then
     dd bs=1 count="$clen" 2>/dev/null >> "$TMP_REQ"
 fi
@@ -65,7 +82,7 @@ chmod 0755 /usr/local/bin/todo-monitor
 
 if [ -f /etc/diosix/agent.toml ]; then
     BINS="/usr/sbin/dsx,/usr/bin/dsx,/usr/sbin/diosix-ctl,"
-    BINS="${BINS}/usr/bin/wget,/usr/local/bin/todo-monitor"
+    BINS="${BINS}/usr/local/bin/todo-monitor"
     sed -i "s|^allowed_exec_bins = .*|allowed_exec_bins = \"${BINS}\"|" \
         /etc/diosix/agent.toml
 fi

@@ -101,8 +101,13 @@ fn mergeUnitFields(dst: *WorkloadUnit, src: *const WorkloadUnit) void {
     if (src.forbid_volume_export) dst.forbid_volume_export = true;
 }
 
-pub fn applyIsolationKey(
+pub const ISO_BIT_CONF: u8 = 1 << 0;
+pub const ISO_BIT_WAN: u8 = 1 << 1;
+pub const ISO_BIT_NO_EXPORT: u8 = 1 << 2;
+
+pub fn applyIsolationKeyTracked(
     u: *WorkloadUnit,
+    iso_mask: *u8,
     key: []const u8,
     val: []const u8,
 ) void {
@@ -114,9 +119,49 @@ pub fn applyIsolationKey(
     const is_t = std.mem.eql(u8, val, "true");
     const k = std.meta.stringToEnum(IsoKey, key) orelse return;
     switch (k) {
-        .confidential_memory => u.confidential_memory = is_t,
-        .allow_wan_egress => u.allow_wan_egress = is_t,
-        .forbid_volume_export => u.forbid_volume_export = is_t,
+        .confidential_memory => {
+            u.confidential_memory = is_t;
+            iso_mask.* |= ISO_BIT_CONF;
+        },
+        .allow_wan_egress => {
+            u.allow_wan_egress = is_t;
+            iso_mask.* |= ISO_BIT_WAN;
+        },
+        .forbid_volume_export => {
+            u.forbid_volume_export = is_t;
+            iso_mask.* |= ISO_BIT_NO_EXPORT;
+        },
+    }
+}
+
+pub fn applyIsolationKey(
+    u: *WorkloadUnit,
+    key: []const u8,
+    val: []const u8,
+) void {
+    var dummy: u8 = 0;
+    applyIsolationKeyTracked(u, &dummy, key, val);
+}
+
+fn checkUnitIsoNotLoosened(
+    u: *const WorkloadUnit,
+    iso_mask: u8,
+    loosened_mask: u8,
+) !void {
+    if ((iso_mask & ISO_BIT_CONF) != 0 and u.confidential_memory and
+        (loosened_mask & ISO_BIT_CONF) != 0)
+    {
+        return error.IsolationDowngrade;
+    }
+    if ((iso_mask & ISO_BIT_WAN) != 0 and !u.allow_wan_egress and
+        (loosened_mask & ISO_BIT_WAN) != 0)
+    {
+        return error.IsolationDowngrade;
+    }
+    if ((iso_mask & ISO_BIT_NO_EXPORT) != 0 and u.forbid_volume_export and
+        (loosened_mask & ISO_BIT_NO_EXPORT) != 0)
+    {
+        return error.IsolationDowngrade;
     }
 }
 
@@ -124,6 +169,9 @@ pub fn applyUnitKey(
     charter: *ParsedCharter,
     active_unit_idx: *?usize,
     defined_mask: *u32,
+    unit_has_id: *bool,
+    iso_masks: *[charter_mod.MAX_CHARTER_UNITS]u8,
+    unit_loosened_mask: *u8,
     key: []const u8,
     val: []const u8,
 ) !void {
@@ -142,25 +190,73 @@ pub fn applyUnitKey(
     };
     const idx = active_unit_idx.* orelse return;
     var u = &charter.units[idx];
-    const k = std.meta.stringToEnum(UnitKey, key) orelse
-        return applyIsolationKey(u, key, val);
+    const k = std.meta.stringToEnum(UnitKey, key) orelse {
+        // DSX-100: reject [[units]] keys weakening [invariants.isolation].
+        const IsoKey = enum {
+            confidential_memory,
+            allow_wan_egress,
+            forbid_volume_export,
+        };
+        const ik = std.meta.stringToEnum(IsoKey, key) orelse return;
+        const is_t = std.mem.eql(u8, val, "true");
+        switch (ik) {
+            .confidential_memory => {
+                if (!is_t) {
+                    if ((iso_masks[idx] & ISO_BIT_CONF) != 0 and
+                        u.confidential_memory) return error.IsolationDowngrade;
+                    unit_loosened_mask.* |= ISO_BIT_CONF;
+                }
+                u.confidential_memory = is_t;
+            },
+            .allow_wan_egress => {
+                if (is_t) {
+                    if ((iso_masks[idx] & ISO_BIT_WAN) != 0 and
+                        !u.allow_wan_egress) return error.IsolationDowngrade;
+                    unit_loosened_mask.* |= ISO_BIT_WAN;
+                }
+                u.allow_wan_egress = is_t;
+            },
+            .forbid_volume_export => {
+                if (!is_t) {
+                    if ((iso_masks[idx] & ISO_BIT_NO_EXPORT) != 0 and
+                        u.forbid_volume_export) return error.IsolationDowngrade;
+                    unit_loosened_mask.* |= ISO_BIT_NO_EXPORT;
+                }
+                u.forbid_volume_export = is_t;
+            },
+        }
+        return;
+    };
     switch (k) {
         .id => {
-            for (0..idx) |prev_i| {
-                if (std.mem.eql(u8, charter.units[prev_i].id(), val)) {
-                    const bit = @as(u32, 1) << @intCast(prev_i);
+            // DSX-100: forbid repeated id key inside one [[units]] block and
+            // scan all 0..unit_count slots (skipping idx) for duplicates.
+            if (unit_has_id.*) return error.DuplicateUnitId;
+            for (0..charter.unit_count) |other_i| {
+                if (other_i == idx) continue;
+                if (std.mem.eql(u8, charter.units[other_i].id(), val)) {
+                    const bit = @as(u32, 1) << @intCast(other_i);
                     if ((defined_mask.* & bit) != 0) {
                         return error.DuplicateUnitId;
                     }
-                    mergeUnitFields(&charter.units[prev_i], u);
-                    active_unit_idx.* = prev_i;
+                    try checkUnitIsoNotLoosened(
+                        &charter.units[other_i],
+                        iso_masks[other_i],
+                        unit_loosened_mask.*,
+                    );
+                    mergeUnitFields(&charter.units[other_i], u);
+                    active_unit_idx.* = other_i;
                     defined_mask.* |= bit;
-                    charter.unit_count = idx;
+                    unit_has_id.* = true;
+                    if (idx + 1 == charter.unit_count) {
+                        charter.unit_count = idx;
+                    }
                     return;
                 }
             }
             setFixedBuf(&u.id_buf, &u.id_len, val);
             defined_mask.* |= @as(u32, 1) << @intCast(idx);
+            unit_has_id.* = true;
         },
         .artifact => setFixedBuf(&u.artifact_buf, &u.artifact_len, val),
         .packages => setFixedBuf(&u.packages_buf, &u.packages_len, val),

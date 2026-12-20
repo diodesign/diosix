@@ -4,9 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const api = @import("../api.zig");
 const charter = @import("../charter.zig");
+const charter_crypto = @import("../charter/crypto.zig");
 const common = @import("../common.zig");
+const enroll = @import("enroll.zig");
 const sysconfig = @import("../sysconfig.zig");
 pub const spec = @import("appliance/spec.zig");
 pub const quota = @import("appliance/quota.zig");
@@ -21,17 +24,45 @@ const ValidateOpt = enum {
     @"--bundle",
     @"-b",
     @"--require-signed",
+    @"--trust-principal",
     @"--json",
     @"-j",
 };
 
+fn loadPinnedPrincipalPubkey(
+    allocator: std.mem.Allocator,
+    trust_arg_opt: ?[]const u8,
+    require_signed: bool,
+) !?[api.MISSION_PUBKEY_LEN]u8 {
+    const src: []const u8 = if (trust_arg_opt) |ta|
+        ta
+    else if (require_signed and
+        common.fileExistsPath(sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH))
+        sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH
+    else
+        return null;
+    const hex = try enroll.readHexArgOrFileAlloc(
+        allocator,
+        src,
+        api.MISSION_PUBKEY_LEN * 2,
+    );
+    defer allocator.free(hex);
+    var pk: [api.MISSION_PUBKEY_LEN]u8 = undefined;
+    if (@import("../passkey.zig").hexToBytes(hex, &pk) == null) {
+        return error.InvalidPrincipalPubkey;
+    }
+    return pk;
+}
+
 /// Validates a Swarm Appliance directory (`charter.toml` + `swarm.toml` +
-/// prompts + skills + startup scripts), checking ML-DSA-87 & SHA-384 when
-/// signed or when `require_signed` is true.
-pub fn validateApplianceDir(
+/// prompts + skills + startup scripts), checking ML-DSA-87 & SHA-384 against
+/// any pinned Principal pubkey (`--trust-principal` or
+/// `/etc/diosix/principal.pub`; DSX-107).
+pub fn validateApplianceDirWithTrust(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
     require_signed: bool,
+    trust_principal_opt: ?[]const u8,
     json_mode: bool,
 ) !void {
     var bundle = try charter.bundle.readBundleDirectoryOnce(
@@ -44,9 +75,17 @@ pub fn validateApplianceDir(
     defer allocator.destroy(parsed);
     try charter.parseCharterTomlInto(bundle.charter_bytes, parsed);
 
+    const pinned_pk = try loadPinnedPrincipalPubkey(
+        allocator,
+        trust_principal_opt,
+        require_signed,
+    );
+    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned_pk) |*pk| pk else null;
+
     const is_signed = parsed.hasPrincipalPubkey();
-    if (require_signed or is_signed) {
-        try charter.bundle.verifyBundleInMemoryInto(&bundle, null, parsed);
+    if (require_signed or is_signed or pk_ptr != null) {
+        try charter.bundle.verifyBundleInMemoryInto(&bundle, pk_ptr, parsed);
     }
 
     const sw_file = bundle.findFile("swarm.toml") orelse
@@ -93,6 +132,21 @@ pub fn validateApplianceDir(
     }
 }
 
+pub fn validateApplianceDir(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    require_signed: bool,
+    json_mode: bool,
+) !void {
+    return validateApplianceDirWithTrust(
+        allocator,
+        dir_path,
+        require_signed,
+        null,
+        json_mode,
+    );
+}
+
 pub fn cmdValidateAppliance(
     allocator: std.mem.Allocator,
     args: []const [*:0]const u8,
@@ -100,6 +154,7 @@ pub fn cmdValidateAppliance(
 ) void {
     var bundle_dir: []const u8 = sysconfig.MISSION_BUNDLE_DIR;
     var req_sig = false;
+    var trust_principal: ?[]const u8 = null;
     var json_f = json_in;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -118,11 +173,27 @@ pub fn cmdValidateAppliance(
                 bundle_dir = std.mem.span(args[i]);
             },
             .@"--require-signed" => req_sig = true,
+            .@"--trust-principal" => {
+                if (i + 1 >= args.len) {
+                    common.printStr(
+                        "Error: --trust-principal requires hex or file.\n",
+                    );
+                    return common.failExit();
+                }
+                i += 1;
+                trust_principal = std.mem.span(args[i]);
+            },
             .@"--json", .@"-j" => json_f = true,
         }
     }
 
-    validateApplianceDir(allocator, bundle_dir, req_sig, json_f) catch |e| {
+    validateApplianceDirWithTrust(
+        allocator,
+        bundle_dir,
+        req_sig,
+        trust_principal,
+        json_f,
+    ) catch |e| {
         common.printApiError("Validate Swarm Appliance", e);
         common.failExit();
     };
@@ -172,5 +243,33 @@ test "swarm/appliance: validates unsigned and signed appliance directories" {
     try t.expectError(
         error.InvalidBundleSignature,
         validateApplianceDir(t.allocator, dir, true, false),
+    );
+
+    // DSX-107: pinned --trust-principal rejects wrong key, accepts real key.
+    const k1_priv = ".zig-cache/test-app-k1.key";
+    const k1_pub = ".zig-cache/test-app-k1.pub";
+    const k2_priv = ".zig-cache/test-app-k2.key";
+    const k2_pub = ".zig-cache/test-app-k2.pub";
+    defer {
+        _ = linux.unlink(k1_priv);
+        _ = linux.unlink(k1_pub);
+        _ = linux.unlink(k2_priv);
+        _ = linux.unlink(k2_pub);
+    }
+    _ = try charter_crypto.generatePrincipalKeypair(k1_priv, k1_pub);
+    _ = try charter_crypto.generatePrincipalKeypair(k2_priv, k2_pub);
+    _ = try charter.bundle.signBundleDir(t.allocator, dir, k1_priv, null);
+    try validateApplianceDirWithTrust(t.allocator, dir, true, k1_pub, false);
+    try t.expectError(
+        error.InvalidBundleSignature,
+        validateApplianceDirWithTrust(t.allocator, dir, true, k2_pub, false),
+    );
+
+    // DSX-107: signed 0-steward bundle fails if min_stewards > 0.
+    try common.writeFile(dir ++ "/swarm.toml", "[swarm]\nname=\"v-mesh\"\n");
+    _ = try charter.bundle.signBundleDir(t.allocator, dir, k1_priv, null);
+    try t.expectError(
+        error.StewardQuorumCountMismatch,
+        validateApplianceDirWithTrust(t.allocator, dir, true, k1_pub, false),
     );
 }

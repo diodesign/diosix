@@ -1,4 +1,9 @@
-// Guest SSH IPv4 Parsing and Non-Blocking Port Reachability Helpers.
+// IPv4 Parsing and Root-VM-Only Pinned SSH Execution Helpers.
+//
+// Inner-VM SSH has been removed (DSX-016 / DSX-047). Only loopback Root-VM
+// SSH with strict pinned host keys (`StrictHostKeyChecking=yes`) and pinned
+// CNSA/PQC OpenSSH algorithms (never unpinned Dropbear `dbclient` or TOFU)
+// is permitted here.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -39,58 +44,6 @@ pub fn parseIpv4(s: []const u8) ?u32 {
         (@as(u32, parts[3]) << 24);
 }
 
-pub fn isSshPortOpen(ip_str: []const u8) bool {
-    const ip_addr = parseIpv4(ip_str) orelse return false;
-    const sock_flags =
-        linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
-    const fd_res = linux.socket(linux.AF.INET, sock_flags, 0);
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return false;
-    const fd: i32 = @intCast(fd_signed);
-    defer _ = linux.close(fd);
-
-    var addr: linux.sockaddr.in = undefined;
-    addr.family = linux.AF.INET;
-    addr.port = std.mem.nativeToBig(u16, 22);
-    addr.addr = ip_addr;
-
-    const connect_res = linux.connect(
-        fd,
-        @ptrCast(&addr),
-        @sizeOf(linux.sockaddr.in),
-    );
-    const connect_signed: isize = @bitCast(connect_res);
-    if (connect_signed == 0) return true;
-
-    const neg_rc: usize = @bitCast(-connect_signed);
-    const err_code: u32 = @truncate(neg_rc);
-    if (err_code == @backingInt(linux.E.INPROGRESS)) {
-        var pfd = [_]linux.pollfd{.{
-            .fd = fd,
-            .events = linux.POLL.OUT,
-            .revents = 0,
-        }};
-        const poll_res = linux.poll(&pfd, 1, 1000);
-        const poll_signed: isize = @bitCast(poll_res);
-        const revents = pfd[0].revents;
-        const ready = (revents & linux.POLL.OUT) != 0 and
-            (revents & (linux.POLL.ERR | linux.POLL.HUP)) == 0;
-        if (poll_signed > 0 and ready) {
-            var so_error: i32 = 0;
-            var optlen: u32 = @sizeOf(i32);
-            const gs_rc: isize = @bitCast(linux.getsockopt(
-                fd,
-                linux.SOL.SOCKET,
-                linux.SO.ERROR,
-                @ptrCast(&so_error),
-                &optlen,
-            ));
-            return gs_rc == 0 and so_error == 0;
-        }
-    }
-    return false;
-}
-
 pub fn isDropbearBinary(bin_z: [:0]const u8) bool {
     const bin = std.mem.span(bin_z.ptr);
     if (std.mem.endsWith(u8, bin, "dbclient") or
@@ -109,6 +62,11 @@ pub fn isDropbearBinary(bin_z: [:0]const u8) bool {
     return false;
 }
 
+pub fn isRootLoopbackHost(host_ip: []const u8) bool {
+    return std.mem.eql(u8, host_ip, "127.0.0.1") or
+        std.mem.eql(u8, host_ip, "localhost");
+}
+
 fn redirectStderrToDevNull() void {
     const devnull_res = linux.open(
         sysconfig.DEV_NULL_PATH,
@@ -123,6 +81,8 @@ fn redirectStderrToDevNull() void {
     }
 }
 
+/// Runs a strictly pinned OpenSSH command targeting Root VM loopback only.
+/// Rejects all child/remote hosts, rejects unpinned TOFU, and skips Dropbear.
 pub fn runSshCommand(
     key_str: ?[:0]const u8,
     dest_str: [:0]const u8,
@@ -134,11 +94,18 @@ pub fn runSshCommand(
         dest_span[at + 1 ..]
     else
         dest_span;
-    const kh_status = ssh_quote.lookupKnownHostStatus(host_ip);
-    if (kh_status == .read_error) {
+    if (!isRootLoopbackHost(host_ip)) {
         common.printStr(
-            "Error: /root/.ssh/known_hosts unreadable or exceeds limit; " ++
-                "refusing SSH.\n",
+            "Error: Inner-VM SSH has been removed; refusing non-loopback " ++
+                "SSH target.\n",
+        );
+        return 1;
+    }
+    const kh_status = ssh_quote.lookupKnownHostStatus(host_ip);
+    if (kh_status != .pinned) {
+        common.printStr(
+            "Error: Refusing unpinned SSH without verified " ++
+                "/root/.ssh/known_hosts entry (TOFU disabled).\n",
         );
         return 1;
     }
@@ -148,10 +115,6 @@ pub fn runSshCommand(
     if (pid_signed < 0) return 255;
     if (pid_signed == 0) {
         if (silence_stderr) redirectStderrToDevNull();
-        const kh_opt: [:0]const u8 = if (kh_status == .pinned)
-            "StrictHostKeyChecking=yes"
-        else
-            "StrictHostKeyChecking=accept-new";
         const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
             "HOME=/root",
             "TERM=xterm",
@@ -162,44 +125,32 @@ pub fn runSshCommand(
         for (sysconfig.SSH_CLIENT_BINS) |bin| {
             var z_bin_buf: [common.MAX_PATH_LEN]u8 = undefined;
             const bin_z = common.toPathZ(bin, &z_bin_buf) orelse continue;
-            const is_db = isDropbearBinary(bin_z);
+            // DSX-047: Never use unpinned Dropbear `dbclient`.
+            if (isDropbearBinary(bin_z)) continue;
             var argv_buf: [26:null]?[*:0]const u8 = @splat(null);
             var argc: usize = 0;
             argv_buf[argc] = bin_z.ptr;
-            argc += 1;
-            if (is_db) {
-                if (cmd_str != null) {
-                    argv_buf[argc] = "-o";
-                    argv_buf[argc + 1] = "BatchMode=yes";
-                    argc += 2;
-                }
-            } else {
-                argv_buf[argc] = "-F";
-                argv_buf[argc + 1] = sysconfig.DEV_NULL_PATH;
-                argv_buf[argc + 2] = "-o";
-                argv_buf[argc + 3] = "BatchMode=yes";
-                argv_buf[argc + 4] = "-o";
-                argv_buf[argc + 5] = "KexAlgorithms=mlkem768x25519-sha256";
-                argv_buf[argc + 6] = "-o";
-                argv_buf[argc + 7] =
-                    "Ciphers=aes256-gcm@openssh.com," ++
-                    "chacha20-poly1305@openssh.com";
-                argv_buf[argc + 8] = "-o";
-                argv_buf[argc + 9] =
-                    "MACs=hmac-sha2-512-etm@openssh.com," ++
-                    "hmac-sha2-256-etm@openssh.com";
-                argv_buf[argc + 10] = "-o";
-                argv_buf[argc + 11] =
-                    "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384";
-                argc += 12;
-            }
+            argv_buf[argc + 1] = "-F";
+            argv_buf[argc + 2] = sysconfig.DEV_NULL_PATH;
+            argv_buf[argc + 3] = "-o";
+            argv_buf[argc + 4] = "BatchMode=yes";
+            argv_buf[argc + 5] = "-o";
+            argv_buf[argc + 6] = "KexAlgorithms=mlkem768x25519-sha256";
+            argv_buf[argc + 7] = "-o";
+            argv_buf[argc + 8] = "Ciphers=aes256-gcm@openssh.com";
+            argv_buf[argc + 9] = "-o";
+            argv_buf[argc + 10] = "MACs=hmac-sha2-512-etm@openssh.com";
+            argv_buf[argc + 11] = "-o";
+            argv_buf[argc + 12] =
+                "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp384";
+            argc += 13;
             if (key_str) |ks| {
                 argv_buf[argc] = "-i";
                 argv_buf[argc + 1] = ks.ptr;
                 argc += 2;
             }
             argv_buf[argc] = "-o";
-            argv_buf[argc + 1] = kh_opt.ptr;
+            argv_buf[argc + 1] = "StrictHostKeyChecking=yes";
             argv_buf[argc + 2] = dest_str.ptr;
             argc += 3;
             if (cmd_str) |cs| {
@@ -238,6 +189,9 @@ pub fn execSsh(
     if (!ssh.isValidSshUsername(username) or !ssh.isValidSshIp(ip_addr)) {
         return error.InvalidSshTarget;
     }
+    if (!isRootLoopbackHost(ip_addr)) {
+        return error.InnerVmSshRemoved;
+    }
     const allocator = std.heap.page_allocator;
     const key_str: ?[:0]const u8 = if (key_path) |kp|
         try allocator.dupeSentinel(u8, kp, 0)
@@ -258,51 +212,28 @@ pub fn execSsh(
         null;
     defer if (cmd_str) |cs| allocator.free(cs);
 
-    const LoopbackHost = enum { @"127.0.0.1", localhost };
-    const is_local = std.meta.stringToEnum(LoopbackHost, ip_addr) != null;
-    if (!is_local) {
-        var attempts: usize = 0;
-        var printed_waiting = false;
-        var ssh_ready = false;
-        while (attempts < 45) : (attempts += 1) {
-            if (isSshPortOpen(ip_addr)) {
-                ssh_ready = true;
-                break;
-            }
-            if (!printed_waiting) {
-                common.printStr(
-                    "Waiting for guest to finish booting and " ++
-                        "start SSH service...\n",
-                );
-                printed_waiting = true;
-            }
-            var req = linux.timespec{ .sec = 1, .nsec = 0 };
-            var rem: linux.timespec = undefined;
-            _ = linux.nanosleep(&req, &rem);
-        }
-        if (!ssh_ready) {
-            common.printStr(
-                "Error: SSH service not reachable on guest " ++
-                    "(port 22 closed or timed out).\n",
-            );
-            common.printStr(
-                "Note: If the guest is running a minimal payload without " ++
-                    "an SSH daemon, SSH connections are not supported.\n",
-            );
-            return error.SshUnreachable;
-        }
-    }
-
     if (runSshCommand(key_str, dest_str, cmd_str, false) != 0) {
         return error.SshCommandFailed;
     }
 }
 
-test "ssh_sync: parseIpv4 and declarations compile cleanly" {
+test "ssh_sync: rejects child SSH targets and validates IPv4 & Dropbear check" {
     std.testing.refAllDecls(@This());
-    try std.testing.expect(parseIpv4("127.0.0.1") != null);
-    try std.testing.expect(parseIpv4("10.0.3.2") != null);
-    try std.testing.expect(parseIpv4("256.0.0.1") == null);
-    try std.testing.expect(!isDropbearBinary("/usr/bin/openssh-ssh"));
-    try std.testing.expect(isDropbearBinary("/usr/local/bin/dbclient"));
+    const t = std.testing;
+    try t.expect(parseIpv4("127.0.0.1") != null);
+    try t.expect(parseIpv4("10.0.3.2") != null);
+    try t.expect(parseIpv4("256.0.0.1") == null);
+    try t.expect(!isDropbearBinary("/usr/bin/openssh-ssh"));
+    try t.expect(isDropbearBinary("/usr/local/bin/dbclient"));
+    try t.expect(isRootLoopbackHost("127.0.0.1"));
+    try t.expect(isRootLoopbackHost("localhost"));
+    try t.expect(!isRootLoopbackHost("10.0.3.2"));
+    try t.expectError(
+        error.InnerVmSshRemoved,
+        execSsh(null, "root", "10.0.3.2", null),
+    );
+    try t.expectEqual(
+        @as(u32, 1),
+        runSshCommand(null, "root@10.0.3.2", null, true),
+    );
 }

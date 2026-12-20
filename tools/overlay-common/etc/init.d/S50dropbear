@@ -1,11 +1,16 @@
 #!/bin/sh
 #
-# Starts dropbear sshd for Diosix guests and Root VM.
+# Starts hardened dropbear sshd on the Root VM only (HAS_PARENT=0).
+# Inner/child/Steward/leaf VMs (HAS_PARENT=1) MUST NEVER run an SSH daemon.
 #
 # Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 # SPDX-License-Identifier: MIT
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+NODE_ENV_FILE="${DIOSIX_NODE_ENV:-/run/diosix/node-env}"
+DROPBEAR_CONF_FILE="${DIOSIX_DROPBEAR_CONF:-/etc/diosix/dropbear.conf}"
+PID_FILE="${DIOSIX_DROPBEAR_PID:-/var/run/dropbear.pid}"
 
 find_bin() {
     name="$1"
@@ -19,21 +24,189 @@ find_bin() {
     command -v "$name" 2>/dev/null || return 1
 }
 
+is_valid_ipv4() {
+    ip="$1"
+    case "$ip" in
+        ''|*[!0-9.]*|.*|*.|*..*|0.0.0.0) return 1 ;;
+    esac
+    old_ifs="$IFS"
+    IFS=.
+    set -f
+    # shellcheck disable=SC2086
+    set -- $ip
+    set +f
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$@"; do
+        case "$oct" in
+            ''|*[!0-9]*|0[0-9]*) return 1 ;;
+        esac
+        [ "${#oct}" -le 3 ] || return 1
+        [ "$oct" -le 255 ] || return 1
+    done
+    return 0
+}
+
+resolve_has_parent() {
+    case "${HAS_PARENT:-}" in
+        0|1) printf '%s\n' "$HAS_PARENT"; return 0 ;;
+    esac
+
+    if [ -r "$NODE_ENV_FILE" ]; then
+        hp=$(sed -n 's/^HAS_PARENT=\([01]\)$/\1/p' "$NODE_ENV_FILE" \
+            2>/dev/null | head -n 1)
+        case "$hp" in
+            0|1) printf '%s\n' "$hp"; return 0 ;;
+        esac
+    fi
+
+    dsx_bin="$(find_bin dsx || true)"
+    if [ -n "$dsx_bin" ]; then
+        info=$("$dsx_bin" info --json 2>/dev/null || true)
+        case "$info" in
+            *'"has_parent":true'*) printf '1\n'; return 0 ;;
+            *'"has_parent":false'*) printf '0\n'; return 0 ;;
+        esac
+    fi
+
+    # Defense-in-depth: child virtual NICs use 02:00:00:00:* MAC addresses.
+    for nif in /sys/class/net/*; do
+        [ -r "${nif}/address" ] || continue
+        nname=$(basename "$nif")
+        [ "$nname" = "lo" ] || [ "$nname" = "diosix0" ] && continue
+        case "$(cat "${nif}/address" 2>/dev/null)" in
+            02:00:00:00:*) printf '1\n'; return 0 ;;
+        esac
+    done
+
+    printf '0\n'
+}
+
+resolve_diosix0_ips() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 -o addr show dev diosix0 2>/dev/null | \
+            awk '{split($4, a, "/"); print a[1]}'
+    fi
+}
+
+is_diosix0_ip() {
+    cand="$1"
+    for bip in $(resolve_diosix0_ips); do
+        [ "$cand" = "$bip" ] && return 0
+    done
+    return 1
+}
+
+resolve_bind_addrs() {
+    # 1. Explicit env or config override (valid non-wildcard, non-bridge IP).
+    cfg_ip="${DROPBEAR_BIND_ADDR:-}"
+    if [ -z "$cfg_ip" ] && [ -r "$DROPBEAR_CONF_FILE" ]; then
+        cfg_ip=$(awk -F= '/^[[:space:]]*bind_addr[[:space:]]*=/{
+            v=$2; gsub(/[[:space:]"]/, "", v); print v; exit
+        }' "$DROPBEAR_CONF_FILE" 2>/dev/null)
+    fi
+    if [ -z "$cfg_ip" ] && [ -r "$NODE_ENV_FILE" ]; then
+        cfg_ip=$(sed -n 's/^SSH_BIND_IP=\([0-9.]*\)$/\1/p' \
+            "$NODE_ENV_FILE" 2>/dev/null | head -n 1)
+    fi
+    if [ -n "$cfg_ip" ]; then
+        if is_valid_ipv4 "$cfg_ip" && ! is_diosix0_ip "$cfg_ip"; then
+            printf '%s\n' "$cfg_ip"
+            return 0
+        fi
+    fi
+
+    # 2. Prefer configured management interface IP from kernel cmdline.
+    if [ -r /proc/cmdline ]; then
+        mgmt_cidr=$(tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
+            sed -n 's/^diosix\.mgmt_ip=//p' | head -n 1)
+        mgmt_ip="${mgmt_cidr%%/*}"
+        if [ -n "$mgmt_ip" ] && is_valid_ipv4 "$mgmt_ip" && \
+           ! is_diosix0_ip "$mgmt_ip"; then
+            printf '%s\n' "$mgmt_ip"
+            return 0
+        fi
+    fi
+
+    # 3. Discover IPv4 addresses on external non-bridge Root interfaces only.
+    found=""
+    if command -v ip >/dev/null 2>&1; then
+        for nif in /sys/class/net/*; do
+            [ -d "$nif" ] || continue
+            iname=$(basename "$nif")
+            case "$iname" in
+                lo|diosix0|sit0|'*') continue ;;
+            esac
+            if [ -r "${nif}/address" ]; then
+                case "$(cat "${nif}/address" 2>/dev/null)" in
+                    02:00:00:00:*) continue ;;
+                esac
+            fi
+            for ip4 in $(ip -4 -o addr show dev "$iname" 2>/dev/null | \
+                awk '{split($4, a, "/"); print a[1]}'); do
+                if is_valid_ipv4 "$ip4" && ! is_diosix0_ip "$ip4"; then
+                    found="${found} ${ip4}"
+                fi
+            done
+        done
+    fi
+    if [ -n "$found" ]; then
+        for ip4 in $found; do
+            printf '%s\n' "$ip4"
+        done | awk '!seen[$0]++'
+        return 0
+    fi
+
+    # 4. Never bind wildcard 0.0.0.0:22; fall back to loopback only.
+    printf '127.0.0.1\n'
+}
+
+stop() {
+    printf "Stopping dropbear sshd: "
+    if [ -s "$PID_FILE" ]; then
+        DB_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+        case "$DB_PID" in
+            ''|*[!0-9]*|0|1) ;;
+            *)
+                if [ "$(cat "/proc/${DB_PID}/comm" 2>/dev/null)" = "dropbear" ]
+                then
+                    kill "$DB_PID" 2>/dev/null || true
+                fi
+                ;;
+        esac
+        rm -f "$PID_FILE"
+    fi
+    echo "OK"
+}
+
 start() {
     printf "Starting dropbear sshd: "
-    mkdir -p /run/dropbear /var/run/dropbear /etc/dropbear /root/.ssh
-    chmod 700 /run/dropbear /var/run/dropbear /etc/dropbear \
-        /root/.ssh 2>/dev/null || true
 
-    DROPBEAR_BIN="$(find_bin dropbear || true)"
-    DROPBEARKEY_BIN="$(find_bin dropbearkey || true)"
+    HP="$(resolve_has_parent)"
+    if [ "$HP" != "0" ]; then
+        echo "SKIP (disabled on inner VMs; HAS_PARENT=${HP})"
+        return 0
+    fi
+
+    DROPBEAR_BIN="${DIOSIX_DROPBEAR_BIN:-$(find_bin dropbear || true)}"
+    DROPBEARKEY_BIN="${DIOSIX_DROPBEARKEY_BIN:-$(find_bin dropbearkey || true)}"
     if [ -z "$DROPBEAR_BIN" ]; then
         echo "SKIP (missing binary)"
         return 0
     fi
 
-    HOST_KEY="/etc/dropbear/dropbear_ecdsa_host_key"
-    PERSIST_KEY="/var/lib/diosix/keys/dropbear_ecdsa_host_key"
+    DB_RUN_DIR="${DIOSIX_DROPBEAR_RUN_DIR:-/run/dropbear}"
+    DB_VAR_RUN_DIR="${DIOSIX_DROPBEAR_VAR_RUN_DIR:-/var/run/dropbear}"
+    DB_ETC_DIR="${DIOSIX_DROPBEAR_ETC_DIR:-/etc/dropbear}"
+    SSH_ROOT_DIR="${DIOSIX_ROOT_SSH_DIR:-/root/.ssh}"
+    KEY_STORE_DIR="${DIOSIX_KEY_STORE_DIR:-/var/lib/diosix/keys}"
+
+    mkdir -p "$DB_RUN_DIR" "$DB_VAR_RUN_DIR" "$DB_ETC_DIR" "$SSH_ROOT_DIR"
+    chmod 700 "$DB_RUN_DIR" "$DB_VAR_RUN_DIR" "$DB_ETC_DIR" \
+        "$SSH_ROOT_DIR" 2>/dev/null || true
+
+    HOST_KEY="${DB_ETC_DIR}/dropbear_ecdsa_host_key"
+    PERSIST_KEY="${KEY_STORE_DIR}/dropbear_ecdsa_host_key"
     OLD_UMASK=$(umask)
     umask 077
     if [ -s "$PERSIST_KEY" ] && [ ! -s "$HOST_KEY" ]; then
@@ -55,7 +228,7 @@ start() {
         echo "FAIL"
         return 1
     fi
-    if [ -s "$HOST_KEY" ] && [ -d /var/lib/diosix/keys ] && \
+    if [ -s "$HOST_KEY" ] && [ -d "$KEY_STORE_DIR" ] && \
        [ ! -s "$PERSIST_KEY" ]; then
         cp "$HOST_KEY" "$PERSIST_KEY" 2>/dev/null || true
         if [ -s "$PERSIST_KEY" ] && ! chmod 600 "$PERSIST_KEY" 2>/dev/null; then
@@ -68,7 +241,7 @@ start() {
         if [ -n "$HOST_PUB" ]; then
             echo "$HOST_PUB" > "${HOST_KEY}.pub" 2>/dev/null || true
             chmod 644 "${HOST_KEY}.pub" 2>/dev/null || true
-            KNOWN_HOSTS="/root/.ssh/known_hosts"
+            KNOWN_HOSTS="${SSH_ROOT_DIR}/known_hosts"
             touch "$KNOWN_HOSTS" 2>/dev/null || true
             grep -vE '^(127\.0\.0\.1|localhost) ' "$KNOWN_HOSTS" \
                 > "${KNOWN_HOSTS}.tmp" 2>/dev/null || true
@@ -80,8 +253,8 @@ start() {
     fi
     umask "$OLD_UMASK"
 
-    if [ -r /var/run/dropbear.pid ]; then
-        DB_PID=$(cat /var/run/dropbear.pid 2>/dev/null || true)
+    if [ -r "$PID_FILE" ]; then
+        DB_PID=$(cat "$PID_FILE" 2>/dev/null || true)
         case "$DB_PID" in
             ''|*[!0-9]*|0|1) ;;
             *)
@@ -93,29 +266,22 @@ start() {
         esac
     fi
 
-    "$DROPBEAR_BIN" -P /var/run/dropbear.pid -r "$HOST_KEY" -s -g -j -k \
-        -p 0.0.0.0:22
+    # Build explicit -p <ip>:22 bind list (never wildcard 0.0.0.0:22).
+    set -- -P "$PID_FILE" -r "$HOST_KEY" -s -g -j -k
+    bind_cnt=0
+    for bip in $(resolve_bind_addrs); do
+        set -- "$@" -p "${bip}:22"
+        bind_cnt=$((bind_cnt + 1))
+        [ "$bind_cnt" -ge 8 ] && break
+    done
+    if [ "$bind_cnt" -eq 0 ]; then
+        set -- "$@" -p "127.0.0.1:22"
+    fi
+
+    "$DROPBEAR_BIN" "$@"
     rc=$?
     [ "$rc" -eq 0 ] && echo "OK" || echo "FAIL"
     return "$rc"
-}
-
-stop() {
-    printf "Stopping dropbear sshd: "
-    if [ -s /var/run/dropbear.pid ]; then
-        DB_PID=$(cat /var/run/dropbear.pid 2>/dev/null || true)
-        case "$DB_PID" in
-            ''|*[!0-9]*|0|1) ;;
-            *)
-                if [ "$(cat "/proc/${DB_PID}/comm" 2>/dev/null)" = "dropbear" ]
-                then
-                    kill "$DB_PID" 2>/dev/null || true
-                fi
-                ;;
-        esac
-        rm -f /var/run/dropbear.pid
-    fi
-    echo "OK"
 }
 
 restart() {

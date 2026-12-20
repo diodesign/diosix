@@ -4,7 +4,7 @@ description: >-
   Relative CID addressing, Tier 0/1/2 tree roles, per-child specialization,
   protected VM rules, and spawn_vm/stop_vm lifecycle actions.
 license: MIT
-allowed-tools: dsx-list dsx-run dsx-stop dsx-quota dsx-ssh spawn_vm stop_vm
+allowed-tools: dsx-list dsx-run dsx-stop dsx-quota spawn_vm stop_vm
 ---
 # Diosix VM Hierarchy & Isolation
 
@@ -34,7 +34,7 @@ memory permissions and PMP hardware rules:
 
 ## Protected VM Classes
 
-`stop_vm`, `ssh_child`, and automated `AlertActionCeiling` repairs NEVER touch
+`stop_vm` and automated `AlertActionCeiling` repairs NEVER touch
 protected children marked in `/run/diosix/guests.toml`:
 
 - `confidential = true`
@@ -42,7 +42,7 @@ protected children marked in `/run/diosix/guests.toml`:
 - `standby_root = true`
 - `trust = "trusted"`
 
-Always exclude protected VMs from automated restarts or SSH orchestration.
+Always exclude protected VMs from automated restarts or lifecycle control.
 
 ## Network Bridges Over `diosix0`
 
@@ -54,9 +54,10 @@ bridges three local services to its direct children:
 - `:8081` (`dsx agent proxy`): MAC-bound LLM gateway keeping secrets in Root VM.
 - `:8485` (`dsx board serve`): Anti-collusion parent message board.
 
-No VM—not even Root VM—has access to the physical host serial UART. Use `dsx
-ssh <child> -- <cmd>` (or `dsx console <child>` on parent-owned non-protected
-children) for diagnostics.
+No VM—not even Root VM—has access to the physical host serial UART. Inner VMs
+disable SSH completely (`S50dropbear` runs only on the Root VM); provision
+children via Charter-signed `startup/units/<unit>.sh` and use `dsx console
+<child>` on parent-owned non-protected children for diagnostics.
 
 ## JSON Harness Actions
 

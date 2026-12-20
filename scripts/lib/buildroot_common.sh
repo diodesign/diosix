@@ -320,3 +320,85 @@ stage_alpine_apk_seed() {
             "$staging_dir/apk/v3.24/main/riscv64"
     fi
 }
+
+# Verify every inode in an ext4 image is owned by 0:0 (DSX-020).
+verify_ext4_root_ownership() {
+    local img="$1" dbg=""
+    dbg="$(command -v debugfs 2>/dev/null || true)"
+    [ -z "$dbg" ] && [ -x /usr/sbin/debugfs ] && dbg="/usr/sbin/debugfs"
+    [ -z "$dbg" ] && [ -x /sbin/debugfs ] && dbg="/sbin/debugfs"
+    [ -n "$dbg" ] || return 0
+
+    local queue="/" cur="" line="" mode="" uid="" gid="" name="" nxt=""
+    local visited="|"
+    while [ -n "$queue" ]; do
+        cur="${queue%%$'\n'*}"
+        if [ "$cur" = "$queue" ]; then
+            queue=""
+        else
+            queue="${queue#*$'\n'}"
+        fi
+        case "$visited" in
+            *"|${cur}|"*) continue ;;
+        esac
+        visited="${visited}${cur}|"
+        while IFS= read -r line; do
+            set -f
+            # shellcheck disable=SC2086
+            set -- $line
+            set +f
+            [ "$#" -ge 8 ] || continue
+            case "$1" in ''|*[!0-9]*) continue ;; esac
+            mode="$2"
+            uid="$4"
+            gid="$5"
+            name="${!#}"
+            if [ "$uid" != "0" ] || [ "$gid" != "0" ]; then
+                echo "Error: non-root inode in $img: ${cur}/${name}" \
+                    "(${uid}:${gid})" >&2
+                return 1
+            fi
+            case "$name" in
+                .|..|lost+found) continue ;;
+            esac
+            case "$mode" in
+                4*)
+                    [ "$cur" = "/" ] && nxt="/${name}" || nxt="${cur}/${name}"
+                    if [ -n "$queue" ]; then
+                        queue="${queue}"$'\n'"${nxt}"
+                    else
+                        queue="${nxt}"
+                    fi
+                    ;;
+            esac
+        done < <("$dbg" -R "ls -l ${cur}" "$img" 2>/dev/null)
+    done
+}
+
+# Build an ext4 image with strict 0:0 root ownership on all inodes (DSX-020).
+build_root_owned_ext4() {
+    local staging_dir="$1"
+    local out_img="$2"
+    local disk_size="$3"
+    local label="${4:-DIOSIX_DATA}"
+
+    rm -f "$out_img"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown -R -h 0:0 "$staging_dir"
+        mke2fs -F -q -t ext4 -E root_owner=0:0 -d "$staging_dir" \
+            -L "$label" "$out_img" "$disk_size"
+    elif command -v fakeroot >/dev/null 2>&1; then
+        fakeroot -- sh -c \
+            'chown -R -h 0:0 "$1" && exec mke2fs -F -q -t ext4 \
+            -E root_owner=0:0 -d "$1" -L "$4" "$2" "$3"' \
+            _ "$staging_dir" "$out_img" "$disk_size" "$label"
+    elif command -v unshare >/dev/null 2>&1 && unshare -r true 2>/dev/null; then
+        unshare -r -- mke2fs -F -q -t ext4 -E root_owner=0:0 \
+            -d "$staging_dir" -L "$label" "$out_img" "$disk_size"
+    else
+        echo "Error: cannot build root-owned (0:0) ${label} image" \
+            "without root, fakeroot, or unshare -r (DSX-020)." >&2
+        return 1
+    fi
+    verify_ext4_root_ownership "$out_img"
+}

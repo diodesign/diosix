@@ -19,7 +19,7 @@ default_unit_budget_usd = "1.00"
 provider = "auto"
 default_thinking = "low"
 poll_interval_sec = 5
-user_mode = "sudoer"
+user_mode = "non-sudoer"
 
 [[stewards]]
 id = "hunt-steward"
@@ -30,7 +30,7 @@ min_ram_mb = 192
 max_ram_mb = 384
 vcpus = 1
 allow_wan_egress = false
-agent_mode = "sudoer"
+agent_mode = "non-sudoer"
 
 [[stewards]]
 id = "forensics-steward"
@@ -41,7 +41,7 @@ min_ram_mb = 192
 max_ram_mb = 384
 vcpus = 1
 allow_wan_egress = false
-agent_mode = "sudoer"
+agent_mode = "non-sudoer"
 
 [[stewards]]
 id = "containment-steward"
@@ -52,4 +52,4 @@ min_ram_mb = 192
 max_ram_mb = 384
 vcpus = 1
 allow_wan_egress = false
-agent_mode = "sudoer"
+agent_mode = "non-sudoer"

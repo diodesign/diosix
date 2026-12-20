@@ -22,6 +22,19 @@ fn denyResult(reason: []const u8) AmendmentCheckResult {
     return .{ .allowed = false, .reason = reason };
 }
 
+fn hasWildcardToken(csv: []const u8) bool {
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        var s = raw;
+        while (s.len > 0 and (s[0] == ' ' or s[0] == '\t')) s = s[1..];
+        while (s.len > 0 and (s[s.len - 1] == ' ' or s[s.len - 1] == '\t')) {
+            s = s[0 .. s.len - 1];
+        }
+        if (std.mem.eql(u8, s, "*")) return true;
+    }
+    return false;
+}
+
 /// Deterministically verify that `proposed` is an authorized, invariant-safe
 /// successor to `current`, vetoing ransomware attacks even if validly signed
 /// by a compromised Principal key.
@@ -137,14 +150,53 @@ pub fn verifyCharterAmendment(
                 );
             }
         }
-        if (!u.allow_wan_egress and
-            (u.confidential_memory or u.forbid_volume_export))
-        {
+        if (!u.allow_wan_egress) {
             if (pu_opt == null or pu_opt.?.allow_wan_egress) {
                 return denyResult(
                     "Violates unit WAN isolation invariant",
                 );
             }
+        }
+        // DSX-094: prevent stealth wildcard escalation of packages/skills.
+        if (pu_opt) |pu| {
+            if (!hasWildcardToken(u.packages()) and
+                hasWildcardToken(pu.packages()))
+            {
+                return denyResult(
+                    "Amendment cannot escalate unit packages to wildcard '*'",
+                );
+            }
+            if (!hasWildcardToken(u.skills()) and
+                hasWildcardToken(pu.skills()))
+            {
+                return denyResult(
+                    "Amendment cannot escalate unit skills to wildcard '*'",
+                );
+            }
+        }
+    }
+
+    // DSX-094: deterministic checks on [contract.*] and [bundle] integrity.
+    const c_pc = &current.principal_contract;
+    const p_pc = &proposed.principal_contract;
+    if (c_pc.llm_provider_configured and !p_pc.llm_provider_configured) {
+        return denyResult(
+            "Cannot weaken [contract.principal_provides] llm_provider",
+        );
+    }
+    if (p_pc.min_daily_tokens < c_pc.min_daily_tokens or
+        p_pc.min_daily_budget_usd_micros < c_pc.min_daily_budget_usd_micros)
+    {
+        return denyResult(
+            "Cannot weaken [contract.principal_provides] minimum budget",
+        );
+    }
+    if (current.bundle_file_count > 0 and proposed.bundle_file_count == 0) {
+        return denyResult("Cannot strip signed [bundle] manifest entries");
+    }
+    for (proposed.bundle_files[0..proposed.bundle_file_count]) |bf| {
+        if (!charter_mod.contract.isSafeBundleRelPath(bf.path())) {
+            return denyResult("Unsafe path inside proposed [bundle] table");
         }
     }
 
@@ -330,4 +382,30 @@ test "charter/amend: vetoes ransomware replica drop+encrypt, allows scale" {
     defer t.allocator.free(ow_s);
     const ow = try charter_mod.parseCharterToml(ow_s);
     try t.expect(!verifyCharterAmendment(&cv1, &ow).allowed);
+
+    // 5. DSX-094: wildcard skill/package escalation is vetoed.
+    const esc_sk_raw =
+        \\[charter]
+        \\id = "dist-db"
+        \\version = 2
+        \\[invariants]
+        \\max_simultaneous_unit_termination_pct = 34
+        \\forbid_zero_replicas = true
+        \\forbid_unratified_encryption = true
+        \\[invariants.isolation."db"]
+        \\forbid_volume_export = true
+        \\[[units]]
+        \\id = "db"
+        \\skills = "*"
+        \\instances = { min = 3, target = 3, max = 6 }
+    ;
+    const es_s = try crypto.signCharterContent(
+        t.allocator,
+        esc_sk_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(es_s);
+    const es = try charter_mod.parseCharterToml(es_s);
+    try t.expect(!verifyCharterAmendment(&v1, &es).allowed);
 }

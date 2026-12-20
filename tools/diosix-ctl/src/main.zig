@@ -61,6 +61,7 @@ pub const Command = enum {
     ls,
     ssh,
     login,
+    ctrl,
     console,
     exec,
     stop,
@@ -139,6 +140,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .ssh, .login, .exec => {
                 try ssh.cmdSsh(&client, argv[2..]);
             },
+            .ctrl => try agent.vsock_ctrl.cmdCtrl(&client, argv[2..]),
             .console => try vm.cmdConsole(&client, argv[2..]),
             .stop, .kill, .terminate => {
                 if (!(try vm.cmdStop(&client, argv[2..])) and
@@ -271,7 +273,7 @@ pub fn formatUsage(
         \\      [--size <size>]                  Virtual disk capacity (4GiB)
         \\      [--vcpus <N>] [--ram <size>]     Override vCPU and RAM limits
         \\  {s} list / {s} ps                    List active VMs & endpoints
-        \\  {s} ssh [user@]<name|cid> [-- [cmd]] Open interactive SSH shell
+        \\  {s} ctrl <vm|cid> <op>               Typed vsock child control RPC
         \\  {s} console <name|cid> [--dump]      Attach to guest serial console
         \\  {s} stop <name|cid|self>             Stop and terminate guest VM
         \\  {s} kill <name|cid|self>             Alias for stop

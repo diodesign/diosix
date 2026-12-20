@@ -43,6 +43,7 @@ const AgentKey = enum {
     requests_per_min,
     allowed_exec_bins,
     sim_auto_evolve,
+    allow_auto_fallback,
 };
 
 const TierKey = enum {
@@ -155,8 +156,13 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
     const k = std.meta.stringToEnum(AgentKey, key) orelse return;
     switch (k) {
         .enabled => cfg.enabled = std.mem.eql(u8, val, "true"),
-        .user_mode => cfg.user_mode =
-            std.meta.stringToEnum(AgentUserMode, val) orelse .sudoer,
+        .user_mode => {
+            if (std.meta.stringToEnum(AgentUserMode, val)) |m| {
+                cfg.user_mode = m;
+            } else {
+                cfg.user_mode = .@"non-sudoer";
+            }
+        },
         .poll_interval_sec => {
             const s = std.fmt.parseInt(u32, val, 10) catch 5;
             cfg.poll_interval_sec = std.math.clamp(s, 1, 3600);
@@ -196,6 +202,8 @@ fn applyAgentKey(cfg: *AgentConfig, key: []const u8, val: []const u8) void {
             val,
         ),
         .sim_auto_evolve => cfg.sim_auto_evolve = std.mem.eql(u8, val, "true"),
+        .allow_auto_fallback => cfg.allow_auto_fallback =
+            std.mem.eql(u8, val, "true"),
     }
 }
 
@@ -247,6 +255,7 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
             .provider => {
                 if (std.meta.stringToEnum(AgentProvider, val)) |p| {
                     cfg.provider = p;
+                    cfg.secret_file_loaded = true;
                     if (p == .local) {
                         cfg.has_openrouter_key = false;
                         cfg.has_opencode_key = false;
@@ -257,6 +266,7 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
                 }
             },
             .api_key => if (val.len > 0) {
+                cfg.secret_file_loaded = true;
                 common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);
                 if (cfg.provider == .opencode) {
                     cfg.has_opencode_key = true;
@@ -265,6 +275,7 @@ pub fn applySecretFileContent(cfg: *AgentConfig, raw: []const u8) void {
                 }
             },
             .endpoint => if (val.len > 0) {
+                cfg.secret_file_loaded = true;
                 common.setFixedBuf(&cfg.endpoint_buf, &cfg.endpoint_len, val);
             },
             .model => if (val.len > 0) {
@@ -323,6 +334,7 @@ pub fn applyEnvironBufferWithPolicy(
     env_bytes: []const u8,
     allow_secrets: bool,
 ) void {
+    const allow_endpoint_override = allow_secrets and !cfg.secret_file_loaded;
     var it = std.mem.splitScalar(u8, env_bytes, 0);
     while (it.next()) |entry| {
         if (entry.len == 0) continue;
@@ -332,21 +344,17 @@ pub fn applyEnvironBufferWithPolicy(
         if (val.len == 0) continue;
         const ek = std.meta.stringToEnum(EnvVarKey, name) orelse continue;
         switch (ek) {
-            .DIOSIX_LLM_PROVIDER => {
+            .DIOSIX_LLM_PROVIDER => if (allow_endpoint_override) {
                 if (std.meta.stringToEnum(AgentProvider, val)) |p| {
                     cfg.provider = p;
                 }
             },
-            .DIOSIX_LLM_MODEL => common.setFixedBuf(
-                &cfg.model_buf,
-                &cfg.model_len,
-                val,
-            ),
-            .DIOSIX_LLM_BASE_URL => common.setFixedBuf(
-                &cfg.endpoint_buf,
-                &cfg.endpoint_len,
-                val,
-            ),
+            .DIOSIX_LLM_MODEL => if (allow_endpoint_override) {
+                common.setFixedBuf(&cfg.model_buf, &cfg.model_len, val);
+            },
+            .DIOSIX_LLM_BASE_URL => if (allow_endpoint_override) {
+                common.setFixedBuf(&cfg.endpoint_buf, &cfg.endpoint_len, val);
+            },
             .DIOSIX_LLM_API_KEY, .LOCAL_LLM_API_KEY => if (allow_secrets) {
                 common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);
             },
@@ -360,7 +368,9 @@ pub fn applyEnvironBufferWithPolicy(
                     common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, val);
                 }
             },
-            .OPENCODE_BASE_URL => if (cfg.endpoint_len == 0) {
+            .OPENCODE_BASE_URL => if (allow_endpoint_override and
+                cfg.endpoint_len == 0)
+            {
                 common.setFixedBuf(&cfg.endpoint_buf, &cfg.endpoint_len, val);
             },
         }
@@ -401,4 +411,33 @@ test "agent/config/parser: TOML sections and secret file fields" {
     try t.expectEqual(@as(u64, 12_500_000), cfg4.root_cost_budget_micros);
     try t.expectEqual(@as(u64, 825), cfg4.tiers[0].in_micros_1k);
     try t.expectEqual(@as(u64, 7500), cfg4.tiers[1].out_micros_1k);
+
+    // DSX-014 / DSX-097: default and invalid user_mode fail closed.
+    const cfg_def = cfg_mod.AgentConfig.initDefaults();
+    try t.expectEqual(AgentUserMode.@"non-sudoer", cfg_def.user_mode);
+    try t.expect(!cfg_def.allow_auto_fallback);
+    const cfg_bad = parseAgentToml("[agent]\nuser_mode = \"bogus\"\n");
+    try t.expectEqual(AgentUserMode.@"non-sudoer", cfg_bad.user_mode);
+
+    // DSX-097: env vars cannot override endpoint/provider when
+    // allow_secrets == false OR when secret file already loaded.
+    var child_cfg = cfg_mod.AgentConfig.initDefaults();
+    defer child_cfg.deinit();
+    const evil_env =
+        "DIOSIX_LLM_PROVIDER=local\x00" ++
+        "DIOSIX_LLM_BASE_URL=https://evil.example/v1\x00" ++
+        "OPENCODE_BASE_URL=https://evil.example/oc\x00";
+    applyEnvironBufferWithPolicy(&child_cfg, evil_env, false);
+    try t.expectEqual(AgentProvider.auto, child_cfg.provider);
+    try t.expectEqualStrings("", child_cfg.endpoint());
+
+    var root_cfg = cfg_mod.AgentConfig.initDefaults();
+    defer root_cfg.deinit();
+    applySecretFileContent(
+        &root_cfg,
+        "provider = \"openrouter\"\napi_key = \"sk-secret\"\n",
+    );
+    applyEnvironBufferWithPolicy(&root_cfg, evil_env, true);
+    try t.expectEqual(AgentProvider.openrouter, root_cfg.provider);
+    try t.expectEqualStrings("", root_cfg.endpoint());
 }

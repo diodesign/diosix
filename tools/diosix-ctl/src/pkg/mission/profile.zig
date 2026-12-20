@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const skills = @import("../../agent/skills.zig");
 const charter_mod = @import("../../charter.zig");
 const common = @import("../../common.zig");
 const registry = @import("../../registry.zig");
@@ -106,11 +107,9 @@ pub fn resolveProfileForVmName(
             common.setFixedBuf(&prof.unit_buf, &prof.unit_len, st.id());
             var ptmp: [128]u8 = undefined;
             const prel = st.resolvePromptRel(&ptmp);
-            const p_src = if (bundleRelExists(prel))
-                prel
-            else
-                "INSTRUCTIONS.md";
-            common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, p_src);
+            if (bundleRelExists(prel)) {
+                common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, prel);
+            }
             var stmp: [128]u8 = undefined;
             const srel = st.resolveStartupRel(&stmp);
             if (bundleHasSignedEntry(active, srel) and bundleRelExists(srel)) {
@@ -131,11 +130,11 @@ pub fn resolveProfileForVmName(
             "prompts/units/{s}.md",
             .{u.id()},
         ) catch "";
-        const p_src = if (bundleRelExists(u_prompt))
-            u_prompt
-        else
-            "INSTRUCTIONS.md";
-        common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, p_src);
+        // DSX-055: never fall back to INSTRUCTIONS.md (which holds the
+        // Steward's private prompt on depth-1 Stewards).
+        if (bundleRelExists(u_prompt)) {
+            common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, u_prompt);
+        }
         var sbuf: [128]u8 = undefined;
         const u_start = std.fmt.bufPrint(
             &sbuf,
@@ -166,13 +165,20 @@ pub fn resolveProfileForVmName(
         const has_s = bundleHasSignedEntry(active, u_start) and
             bundleRelExists(u_start);
         if (has_p or has_s) {
+            // DSX-055 / DSX-091: unlisted slugs receive empty skills (""),
+            // never wildcard "*", and never fall back to Steward prompt.
             var prof = WorkloadProfile{
                 .role = .unit,
-                .allowed_csv = allocator.dupe(u8, "*") catch return null,
+                .allowed_csv = allocator.dupe(u8, "") catch return null,
             };
             common.setFixedBuf(&prof.unit_buf, &prof.unit_len, vm_name);
-            const p_src = if (has_p) u_prompt else "INSTRUCTIONS.md";
-            common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, p_src);
+            if (has_p) {
+                common.setFixedBuf(
+                    &prof.prompt_buf,
+                    &prof.prompt_len,
+                    u_prompt,
+                );
+            }
             if (has_s) {
                 common.setFixedBuf(
                     &prof.startup_buf,
@@ -188,8 +194,66 @@ pub fn resolveProfileForVmName(
         .allowed_csv = allocator.dupe(u8, "") catch return null,
     };
     common.setFixedBuf(&prof.unit_buf, &prof.unit_len, vm_name);
-    common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, "INSTRUCTIONS.md");
     return prof;
+}
+
+/// Reports whether a depth-1 Steward may fetch `rel` from `/v1/mission/bundle/`
+/// to propagate verified depth-2 unit sub-bundles and swarm configuration.
+pub fn isStewardPropagableRel(rel: []const u8) bool {
+    if (!charter_mod.contract.isSafeBundleRelPath(rel)) return false;
+    if (std.mem.eql(u8, rel, "swarm.toml")) return true;
+    return std.mem.startsWith(u8, rel, "prompts/units/") or
+        std.mem.startsWith(u8, rel, "startup/units/");
+}
+
+pub const MissionRoute = union(enum) {
+    manifest,
+    instructions,
+    rules,
+    charter_toml,
+    startup,
+    bundle_file: []const u8,
+    skill_md: []const u8,
+    skill_ref: struct { name: []const u8, rel: []const u8 },
+};
+
+const StaticRouteKey = enum {
+    @"manifest.json",
+    @"instructions.md",
+    @"rules.md",
+    @"charter.toml",
+    @"startup.sh",
+};
+
+pub fn parseMissionRoute(url_path: []const u8) ?MissionRoute {
+    const pfx = "/v1/mission/";
+    if (!std.mem.startsWith(u8, url_path, pfx)) return null;
+    const rel = url_path[pfx.len..];
+    if (std.meta.stringToEnum(StaticRouteKey, rel)) |sk| {
+        return switch (sk) {
+            .@"manifest.json" => .manifest,
+            .@"instructions.md" => .instructions,
+            .@"rules.md" => .rules,
+            .@"charter.toml" => .charter_toml,
+            .@"startup.sh" => .startup,
+        };
+    }
+    const bnd_pfx = "bundle/";
+    if (std.mem.startsWith(u8, rel, bnd_pfx)) {
+        const sub = rel[bnd_pfx.len..];
+        if (!isStewardPropagableRel(sub)) return null;
+        return .{ .bundle_file = sub };
+    }
+    const sk_pfx = "skills/";
+    if (!std.mem.startsWith(u8, rel, sk_pfx)) return null;
+    const after_sk = rel[sk_pfx.len..];
+    const slash = std.mem.indexOfScalar(u8, after_sk, '/') orelse return null;
+    const sk_name = after_sk[0..slash];
+    const sub = after_sk[slash + 1 ..];
+    if (!skills.isValidSkillName(sk_name)) return null;
+    if (std.mem.eql(u8, sub, "SKILL.md")) return .{ .skill_md = sk_name };
+    if (!skills.isSafeSubpath(sub)) return null;
+    return .{ .skill_ref = .{ .name = sk_name, .rel = sub } };
 }
 
 pub fn resolveWorkloadProfileForCid(
@@ -248,5 +312,19 @@ test "pkg/mission/profile: matches units and steward profiles" {
     const dyn_p = resolveProfileForVmName(t.allocator, "child-a", ch, sw).?;
     defer @constCast(&dyn_p).deinit(t.allocator);
     try t.expectEqual(RoleKind.unknown, dyn_p.role);
+    try t.expectEqualStrings("", dyn_p.allowed_csv);
+    try t.expectEqualStrings("", dyn_p.promptRel());
     try t.expect(appliance_spec.isValidSwarmSlug("child-a"));
+
+    // DSX-055: declared unit with absent prompt does NOT fall back to
+    // INSTRUCTIONS.md (Steward prompt), preventing prompt leakage.
+    var db_p = resolveProfileForVmName(t.allocator, "db-1", ch, sw).?;
+    defer db_p.deinit(t.allocator);
+    try t.expectEqual(RoleKind.unit, db_p.role);
+    try t.expect(!std.mem.eql(u8, db_p.promptRel(), "INSTRUCTIONS.md"));
+    try t.expect(isStewardPropagableRel("prompts/units/web.md"));
+    try t.expect(isStewardPropagableRel("startup/units/web.sh"));
+    try t.expect(isStewardPropagableRel("swarm.toml"));
+    try t.expect(!isStewardPropagableRel("prompts/stewards/other.md"));
+    try t.expect(!isStewardPropagableRel("INSTRUCTIONS.md"));
 }

@@ -1,45 +1,11 @@
 """Local OpenAI-compatible mock LLM gateway backend for QEMU E2E tests."""
 
-import base64
 import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.dont_write_bytecode = True
-
-KV_SERVE_SH = (
-    "#!/bin/sh\n"
-    "D=/var/lib/diosix-kv; mkdir -p $D\n"
-    "IFS= read -r l || exit 0\n"
-    "r=$(printf '\\r'); set -- ${l%$r}; p=$2\n"
-    "while IFS= read -r h; do [ -z \"${h%$r}\" ] && break; done\n"
-    "q=${p#*\\?}\n"
-    "k=$(printf '%s\\n' \"$q\"|"
-    "sed -n 's/.*key=\\([^&]*\\).*/\\1/p'|tr -cd A-Za-z0-9_.-)\n"
-    "v=$(printf '%s\\n' \"$q\"|"
-    "sed -n 's/.*val=\\([^&]*\\).*/\\1/p'|tr -cd A-Za-z0-9_.-)\n"
-    "[ -z \"$k\" ] && k=default\n"
-    "if [ -n \"$v\" ]; then printf '%s\\n' \"$v\" > \"$D/$k\"; "
-    "b=\"OK:$v\"\n"
-    "else b=$(cat \"$D/$k\" 2>/dev/null || echo NOT_FOUND); fi\n"
-    "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %d\\r\\n\\r\\n%s\\n' "
-    "\"$((${#b}+1))\" \"$b\"\n"
-)
-
-KV_SERVE_B64 = base64.b64encode(KV_SERVE_SH.encode()).decode()
-
-KV_SETUP_CMD = (
-    "PATH=$PATH:/usr/local/sbin:/usr/local/bin; "
-    "iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT "
-    "2>/dev/null || true; "
-    "D=/var/lib/diosix-kv; mkdir -p $D && printf '%s' '"
-    + KV_SERVE_B64
-    + "' | base64 -d > $D/serve.sh && chmod 755 $D/serve.sh && "
-    "F=$D/nc.pid; ([ -s $F ] && kill $(cat $F) 2>/dev/null || true); "
-    "busybox nc -lk -p 8088 -e /bin/sh $D/serve.sh "
-    "</dev/null >/dev/null 2>&1 & echo $! > $F; sleep 1"
-)
 
 
 def _deploy_kv_plan():
@@ -68,14 +34,14 @@ def _deploy_kv_plan():
                 "max_thinking": "low",
             },
             {
-                "action": "ssh_child",
+                "action": "child_ctrl",
                 "target": "kv-1",
-                "cmd": KV_SETUP_CMD,
+                "ctrl_op": "kv_start",
             },
             {
-                "action": "ssh_child",
+                "action": "child_ctrl",
                 "target": "kv-2",
-                "cmd": KV_SETUP_CMD,
+                "ctrl_op": "kv_start",
             },
         ],
     }
@@ -95,7 +61,11 @@ def _repair_kv_plan(prompt_text):
                 "ram": "128M",
                 "leaf": True,
             },
-            {"action": "ssh_child", "target": failed, "cmd": KV_SETUP_CMD},
+            {
+                "action": "child_ctrl",
+                "target": failed,
+                "ctrl_op": "kv_start",
+            },
             {
                 "action": "sync_http",
                 "from_vm": peer,

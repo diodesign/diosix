@@ -175,7 +175,8 @@ fn checkChildPkgAccess(
     rp: RepoPath,
     port: u16,
 ) !bool {
-    if (caller_cid < common.CID_FIRST_CHILD) return true;
+    if (caller_cid == common.CID_PARENT) return true;
+    if (caller_cid < common.CID_FIRST_CHILD) return false;
     const pkg_name = index.parseApkFilenamePkgName(rp.file) orelse return true;
 
     var self_pol = try policy.loadGuestManifestPolicy(
@@ -240,27 +241,18 @@ fn handleServeNodeImage(
         writeForbidden(cfd, "Child policy denies nested node images\n");
         return;
     }
-    const cands = [_][]const u8{
-        sysconfig.DEFAULT_GUEST_IMAGE_PATH,
-        sysconfig.AGENT_WORK_DIR ++ "/diosix-node.elf",
-    };
-    var data_opt: ?[]u8 = null;
-    for (cands) |cand| {
-        if (common.readBinaryFile(cand, common.MAX_ELF_FILE_SIZE)) |d| {
-            data_opt = d;
-            break;
-        } else |_| {}
-    }
-    const data = data_opt orelse {
-        net_http.writeHttpResponse(
-            cfd,
-            404,
-            "Not Found",
-            "text/plain",
-            "Base node image not found\n",
-        ) catch {};
-        return;
-    };
+    // DSX-017: serve ONLY root-owned O_NOFOLLOW image under DEFAULT_IMAGES_DIR
+    // (never UID-1000-writable AGENT_WORK_DIR).
+    const data = image.mmapVerifiedNodeImage(
+        sysconfig.DEFAULT_IMAGES_DIR,
+        "diosix-node.elf",
+        !@import("builtin").is_test,
+    ) catch return writeTextResp(
+        cfd,
+        404,
+        "Not Found",
+        "Base node image not found\n",
+    );
     defer common.unmapBinaryFile(data);
     const payload = if (is_head) "" else data;
     net_http.writeHttpResponse(
@@ -411,11 +403,16 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
             return;
         }
     }
-    const listener = try net_http.DownstreamListener.open(port);
+    const listener = try net_http.DownstreamListener.openWithUnix(
+        port,
+        sysconfig.PKG_PROXY_SOCK_PATH,
+        0o660,
+        net_http.peer.unix.AGENT_GID,
+        true,
+    );
     if (daemon) {
-        const is_child = net_http.daemonizeDualServer(
-            listener.lo_fd,
-            listener.br_fd,
+        const is_child = net_http.peer.daemonizeListener(
+            &listener,
             sysconfig.PKG_PROXY_PID_PATH,
             sysconfig.PKG_PROXY_LOG_PATH,
         ) catch |err| {
@@ -464,4 +461,33 @@ test "pkg/server: parseRepoPath validation and path traversal defense" {
     try t.expect(parseRepoPath("/v3.24/main/../etc/passwd") == null);
     try t.expect(parseRepoPath("/v3.24/main/riscv64/random.txt") == null);
     try t.expect(parseRepoPath("/v3.24/main") == null);
+
+    // DSX-044: UID 1000 local caller (CID_SELF) cannot inherit Root cid=0.
+    var cl = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    for ([_][]const u8{
+        "/v1/images/diosix-node.elf",
+        "/v1/mission/manifest.json",
+        "/v3.24/main/riscv64/doas-6.8.2-r8.apk",
+    }) |p| {
+        var pair: [2]i32 = undefined;
+        const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+        const sp = linux.socketpair(linux.AF.UNIX, stype, 0, &pair);
+        try t.expectEqual(@as(isize, 0), @as(isize, @bitCast(sp)));
+        defer _ = linux.close(pair[0]);
+        defer _ = linux.close(pair[1]);
+        const a = t.allocator;
+        const req = try a.print(
+            "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            .{p},
+        );
+        defer a.free(req);
+        try net_http.writeAllFd(pair[1], req);
+        handlePkgClient(a, &cl, pair[0], common.CID_SELF, 8080, false);
+        var rbuf: [256]u8 = undefined;
+        const rn: isize = @bitCast(linux.read(pair[1], &rbuf, rbuf.len));
+        try t.expect(rn > 0);
+        try t.expect(
+            std.mem.indexOf(u8, rbuf[0..@intCast(rn)], "403 Forbidden") != null,
+        );
+    }
 }

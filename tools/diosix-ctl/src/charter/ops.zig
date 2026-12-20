@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const api = @import("../api.zig");
+const board_client = @import("../board/client.zig");
 const charter = @import("../charter.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
@@ -26,13 +27,17 @@ pub const VoteOutcome = struct {
     vote_args: api.MissionVoteArgs,
 };
 
-pub fn saveActiveCharterFile(content: []const u8) void {
+pub fn saveActiveCharterFileChecked(content: []const u8) !void {
     net_http.ensureParentDir(sysconfig.ACTIVE_CHARTER_STATE_PATH);
-    common.writeFileWithMode(
+    try common.writeFileWithMode(
         sysconfig.ACTIVE_CHARTER_STATE_PATH,
         content,
         0o644,
-    ) catch {};
+    );
+}
+
+pub fn saveActiveCharterFile(content: []const u8) void {
+    saveActiveCharterFileChecked(content) catch {};
 }
 
 pub fn savePendingCharterFile(content: []const u8) void {
@@ -85,7 +90,7 @@ pub fn postProposalToBoard(
     );
     defer allocator.free(payload);
 
-    const resp = try net_http.httpClientRequest(
+    const resp = try board_client.requestByIp(
         allocator,
         ip_be,
         port,
@@ -300,16 +305,8 @@ pub fn sealSignedMissionWithQuorum(
         return error.InvalidCharterSignature;
     }
 
-    const need_charter = if (client.getCharter()) |hv_c|
-        hv_c.is_sealed == 0
-    else |err| blk: {
-        if (client.dev_fd != null and err != error.NotSupported) return err;
-        break :blk true;
-    };
-    if (client.dev_fd != null and need_charter) {
-        const c_args = parsed.toSbiArgs(true);
-        try client.sealCharter(&c_args);
-    }
+    // DSX-022: invoke sealMissionInto directly (atomically seals the Charter
+    // hash & Mission in M-mode without a separate pre-call to sealCharter).
     try client.sealMissionInto(m_args, out_mission);
 }
 

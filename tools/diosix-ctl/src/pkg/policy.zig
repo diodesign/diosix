@@ -44,7 +44,8 @@ pub fn canChildPullNodeImage(
     client: *api.DiosixClient,
     cid: usize,
 ) bool {
-    if (cid < common.CID_FIRST_CHILD) return true;
+    if (cid == common.CID_PARENT) return true;
+    if (cid < common.CID_FIRST_CHILD) return false;
     _ = client.getInfo(cid) catch return false;
     if (common.readBinaryFile(
         common.GUEST_REGISTRY_PATH,

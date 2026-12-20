@@ -12,20 +12,37 @@ const common = @import("../common.zig");
 const loop = @import("loop.zig");
 const net_http = @import("../net/http.zig");
 const pkg_mission = @import("../pkg/mission.zig");
-const skills = @import("skills.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const sysconfig = @import("../sysconfig.zig");
 const tripwire_fim = @import("../tripwire/fim.zig");
+pub const fs = @import("daemon/fs.zig");
+
+pub const chownAndChmodPathNoFollow = fs.chownAndChmodPathNoFollow;
+const chownAndChmodBestEffort = fs.chownAndChmodBestEffort;
+const chownDirContents = fs.chownDirContents;
 
 pub const AGENT_UID: linux.uid_t = 1000;
 pub const AGENT_GID: linux.gid_t = 1000;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
-const DOAS_AGENT_CONF =
-    "permit nopass agent as root cmd /usr/sbin/dsx\n" ++
-    "permit nopass agent as root cmd /sbin/apk\n" ++
-    "permit nopass agent as root cmd /sbin/rc-service\n";
+pub const DOAS_AGENT_CONF =
+    "permit nopass agent as root cmd /usr/sbin/dsx args list\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args list --json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args info\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args info --json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args agent status\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args agent status " ++
+    "--json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args agent quota\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args agent quota --json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args board list\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args board list --json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args charter status\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args charter status " ++
+    "--json\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args charter audit\n" ++
+    "permit nopass agent as root cmd /usr/sbin/dsx args manifest show --hv\n";
 
 /// Reads the persisted daemon/step user mode from `/run/diosix/agent/mode`.
 pub fn readRecordedMode() ?cfg_mod.AgentUserMode {
@@ -45,7 +62,7 @@ pub fn resolveEffectiveMode(
     as_root: bool,
 ) cfg_mod.AgentUserMode {
     if (as_root) return .root;
-    if (override_opt) |m| return if (m == .off) .sudoer else m;
+    if (override_opt) |m| return if (m == .off) .@"non-sudoer" else m;
     if (!builtin.is_test and
         net_http.isPidFileRunning(sysconfig.AGENT_PID_PATH) != null)
     {
@@ -53,66 +70,7 @@ pub fn resolveEffectiveMode(
             if (m != .off) return m;
         }
     }
-    return if (cfg.user_mode == .off) .sudoer else cfg.user_mode;
-}
-
-fn chownAndChmodPath(
-    path: []const u8,
-    uid: linux.uid_t,
-    gid: linux.gid_t,
-    mode: linux.mode_t,
-) void {
-    var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const pz = common.toPathZ(path, &p_buf) orelse return;
-    _ = linux.fchownat(
-        linux.AT.FDCWD,
-        pz.ptr,
-        uid,
-        gid,
-        linux.AT.SYMLINK_NOFOLLOW,
-    );
-    _ = linux.fchmodat(linux.AT.FDCWD, pz.ptr, mode);
-}
-
-fn chownDirContents(
-    dir_path: []const u8,
-    uid: linux.uid_t,
-    gid: linux.gid_t,
-    skip_name_opt: ?[]const u8,
-) void {
-    const dfd = skills.openDirNoFollow(linux.AT.FDCWD, dir_path) catch return;
-    defer _ = linux.close(dfd);
-
-    var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
-    while (true) {
-        const rc: isize = @bitCast(linux.getdents64(dfd, &dbuf, dbuf.len));
-        if (rc <= 0) break;
-        const total: usize = @intCast(rc);
-        var off: usize = 0;
-        while (off < total) {
-            const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
-                dbuf[off..].ptr,
-            ));
-            if (de.d_reclen == 0 or off + de.d_reclen > total) break;
-            const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
-            off += de.d_reclen;
-            if (std.mem.eql(u8, dname, ".") or std.mem.eql(u8, dname, "..")) {
-                continue;
-            }
-            if (skip_name_opt) |skip| {
-                if (std.mem.eql(u8, dname, skip)) continue;
-            }
-            var n_buf: [common.MAX_PATH_LEN]u8 = undefined;
-            const nz = common.toPathZ(dname, &n_buf) orelse continue;
-            _ = linux.fchownat(
-                dfd,
-                nz.ptr,
-                uid,
-                gid,
-                linux.AT.SYMLINK_NOFOLLOW,
-            );
-        }
-    }
+    return if (cfg.user_mode == .off) .@"non-sudoer" else cfg.user_mode;
 }
 
 fn ensureLogFilePrepared() void {
@@ -128,7 +86,13 @@ fn ensureLogFilePrepared() void {
     };
     const fd_s: isize = @bitCast(linux.open(pz.ptr, fl, 0o640));
     if (fd_s >= 0) _ = linux.close(@intCast(fd_s));
-    chownAndChmodPath(sysconfig.AGENT_LOG_PATH, AGENT_UID, AGENT_GID, 0o640);
+    chownAndChmodBestEffort(
+        sysconfig.AGENT_LOG_PATH,
+        AGENT_UID,
+        AGENT_GID,
+        0o640,
+        false,
+    );
 }
 
 fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
@@ -137,34 +101,25 @@ fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
         sysconfig.DOAS_AGENT_CONF_PATH,
         &conf_buf,
     ) orelse return;
-    var bin_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const bin_z = common.toPathZ(sysconfig.DOAS_BIN_PATH, &bin_buf) orelse
-        return;
 
     if (mode == .sudoer) {
-        if (!common.fileExistsPath(bin_z.ptr)) {
-            const apk_argv = [_:null]?[*:0]const u8{
-                "/sbin/apk",
-                "add",
-                "--no-cache",
-                "doas",
-                null,
-            };
-            _ = loop.spawnLoggedSubprocess(&apk_argv);
-        }
         common.ensureParentDir(sysconfig.DOAS_AGENT_CONF_PATH);
         common.writePrivateFile(
             sysconfig.DOAS_AGENT_CONF_PATH,
             DOAS_AGENT_CONF,
         ) catch {};
-        chownAndChmodPath(sysconfig.DOAS_AGENT_CONF_PATH, 0, 0, 0o600);
+        chownAndChmodBestEffort(
+            sysconfig.DOAS_AGENT_CONF_PATH,
+            0,
+            0,
+            0o600,
+            false,
+        );
         tripwire_fim.syncManagedFileInBaseline(
             std.heap.page_allocator,
             sysconfig.DOAS_AGENT_CONF_PATH,
         );
-        if (common.fileExistsPath(bin_z.ptr)) {
-            _ = linux.fchmodat(linux.AT.FDCWD, bin_z.ptr, 0o4755);
-        }
+        chownAndChmodBestEffort(sysconfig.DOAS_BIN_PATH, 0, 0, 0o4755, false);
         return;
     }
 
@@ -173,8 +128,8 @@ fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
         std.heap.page_allocator,
         sysconfig.DOAS_AGENT_CONF_PATH,
     );
-    if (mode == .@"non-sudoer" and common.fileExistsPath(bin_z.ptr)) {
-        _ = linux.fchmodat(linux.AT.FDCWD, bin_z.ptr, 0o0755);
+    if (mode == .@"non-sudoer") {
+        chownAndChmodBestEffort(sysconfig.DOAS_BIN_PATH, 0, 0, 0o0755, false);
     }
 }
 
@@ -182,33 +137,66 @@ fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
 pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     if (builtin.is_test or linux.geteuid() != 0) return;
 
+    common.ensureDirRecursive(sysconfig.AGENT_CACHE_DIR);
     common.ensureDirRecursive(sysconfig.AGENT_WORK_DIR);
     common.ensureDirRecursive(sysconfig.AGENT_OBS_DIR);
     common.ensureDirRecursive(sysconfig.AGENT_RUNTIME_DIR);
     common.ensureDirRecursive(sysconfig.AGENT_STATE_DIR);
 
-    chownAndChmodPath(sysconfig.AGENT_RUNTIME_DIR, 0, 0, 0o755);
-    chownAndChmodPath(sysconfig.AGENT_WORK_DIR, AGENT_UID, AGENT_GID, 0o750);
-    chownDirContents(
+    chownAndChmodBestEffort(sysconfig.AGENT_CACHE_DIR, 0, 0, 0o755, true);
+    chownAndChmodBestEffort(sysconfig.AGENT_RUNTIME_DIR, 0, 0, 0o755, true);
+    chownAndChmodBestEffort(
         sysconfig.AGENT_WORK_DIR,
         AGENT_UID,
         AGENT_GID,
-        "resolved_models.toml",
+        0o750,
+        true,
     );
-    chownAndChmodPath(
+    // Remove legacy cache & harness inside UID-1000-writable dir (DSX-052/063).
+    var leg_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    for ([_][]const u8{
+        sysconfig.LEGACY_AGENT_MODELS_CACHE_PATH,
+        sysconfig.LEGACY_AGENT_HARNESS_PATH,
+    }) |leg_p| {
+        if (common.toPathZ(leg_p, &leg_buf)) |lz| {
+            _ = linux.unlink(lz.ptr);
+        }
+    }
+    chownDirContents(sysconfig.AGENT_WORK_DIR, AGENT_UID, AGENT_GID, null);
+    chownAndChmodBestEffort(
         sysconfig.AGENT_MODELS_CACHE_PATH,
         0,
         0,
         0o644,
+        false,
     );
-    chownAndChmodPath(sysconfig.AGENT_OBS_DIR, AGENT_UID, AGENT_GID, 0o750);
+    chownAndChmodBestEffort(
+        sysconfig.AGENT_HARNESS_PATH,
+        0,
+        AGENT_GID,
+        0o640,
+        false,
+    );
+    chownAndChmodBestEffort(
+        sysconfig.AGENT_OBS_DIR,
+        AGENT_UID,
+        AGENT_GID,
+        0o750,
+        true,
+    );
     chownDirContents(sysconfig.AGENT_OBS_DIR, AGENT_UID, AGENT_GID, null);
-    chownAndChmodPath(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID, 0o750);
+    chownAndChmodBestEffort(
+        sysconfig.AGENT_STATE_DIR,
+        AGENT_UID,
+        AGENT_GID,
+        0o750,
+        true,
+    );
     chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID, null);
 
     ensureLogFilePrepared();
     _ = swarm_proto.ensureNodeIdentity() catch {};
-    chownAndChmodPath(sysconfig.NODE_PUBKEY_PATH, 0, 0, 0o644);
+    chownAndChmodBestEffort(sysconfig.NODE_PUBKEY_PATH, 0, 0, 0o644, false);
     var tmp_cl = api.DiosixClient.init();
     defer tmp_cl.deinit();
     loop.consumeSelfWipeDirective(std.heap.page_allocator, &tmp_cl);
@@ -224,7 +212,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     };
     common.writeFileWithMode(sysconfig.AGENT_MODE_PATH, mode_line, 0o644) catch
         {};
-    chownAndChmodPath(sysconfig.AGENT_MODE_PATH, 0, 0, 0o644);
+    chownAndChmodBestEffort(sysconfig.AGENT_MODE_PATH, 0, 0, 0o644, false);
     syncDoasPolicy(mode);
 }
 
@@ -241,7 +229,10 @@ pub fn dropToAgentUserIfNeeded(
     client.* = .{ .dev_fd = null, .open_err = null };
 
     if (mode == .@"non-sudoer") {
-        _ = linux.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        const nnp_rc: isize = @bitCast(
+            linux.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+        );
+        if (nnp_rc < 0) return error.PrivilegeDropFailed;
     }
 
     const gids = [_]linux.gid_t{AGENT_GID};
@@ -288,7 +279,7 @@ fn sleepShort(ms: usize) void {
 pub fn stopDaemon() bool {
     var stopped = false;
     if (net_http.isPidFileRunning(sysconfig.AGENT_PID_PATH)) |pid| {
-        const rec_mode = readRecordedMode() orelse .sudoer;
+        const rec_mode = readRecordedMode() orelse .@"non-sudoer";
         const can_kill = if (rec_mode == .root)
             true
         else
@@ -339,7 +330,7 @@ pub fn startDaemon(
         var pb: [32]u8 = undefined;
         const ps = std.fmt.bufPrint(&pb, "{d}\n", .{pid_s}) catch return;
         common.writeFileWithMode(sysconfig.AGENT_PID_PATH, ps, 0o644) catch {};
-        chownAndChmodPath(sysconfig.AGENT_PID_PATH, 0, 0, 0o644);
+        chownAndChmodBestEffort(sysconfig.AGENT_PID_PATH, 0, 0, 0o644, false);
         if (json_f) {
             common.printFmt(
                 "{{\"status\":\"started\",\"pid\":{d},\"mode\":\"{s}\"," ++
@@ -375,26 +366,71 @@ pub fn cmdStop(json_f: bool) void {
     }
 }
 
-test "agent/daemon: resolves effective user modes and constants" {
+test "agent/daemon: least-privilege defaults, doas policy, & nofollow" {
+    _ = fs;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     var cfg = cfg_mod.AgentConfig.initDefaults();
     defer cfg.deinit();
-    cfg.user_mode = .sudoer;
-
+    try t.expectEqual(
+        cfg_mod.AgentUserMode.@"non-sudoer",
+        resolveEffectiveMode(&cfg, null, false),
+    );
     try t.expectEqual(
         cfg_mod.AgentUserMode.root,
         resolveEffectiveMode(&cfg, null, true),
     );
     try t.expectEqual(
         cfg_mod.AgentUserMode.@"non-sudoer",
-        resolveEffectiveMode(&cfg, .@"non-sudoer", false),
+        resolveEffectiveMode(&cfg, .off, false),
     );
-    try t.expectEqual(
-        cfg_mod.AgentUserMode.sudoer,
-        resolveEffectiveMode(&cfg, null, false),
+    // DSX-014: no apk, rc-service, or unconstrained dsx in DOAS_AGENT_CONF.
+    try t.expect(std.mem.indexOf(u8, DOAS_AGENT_CONF, "/sbin/apk") == null);
+    try t.expect(std.mem.indexOf(u8, DOAS_AGENT_CONF, "rc-service") == null);
+    var lines = std.mem.splitScalar(u8, DOAS_AGENT_CONF, '\n');
+    while (lines.next()) |ln| {
+        if (ln.len == 0) continue;
+        try t.expect(std.mem.indexOf(u8, ln, " args ") != null);
+    }
+
+    // DSX-052: chownAndChmodPathNoFollow rejects symlinks without chmodding
+    // the symlink target.
+    const td = ".zig-cache/test-daemon-nofollow";
+    common.ensureDirRecursive(td);
+    defer @import("../charter/bundle/reader.zig").unlinkTree(td);
+    const secret = td ++ "/secret.txt";
+    try common.writeFileWithMode(secret, "topsecret\n", 0o600);
+    const link = td ++ "/resolved_models.toml";
+    _ = linux.symlink("secret.txt", link);
+    const uid = linux.geteuid();
+    const gid = linux.getegid();
+    try t.expectError(
+        error.SymlinkBlocked,
+        chownAndChmodPathNoFollow(link, uid, gid, 0o644, false),
     );
-    try t.expectEqual(@as(linux.uid_t, 1000), AGENT_UID);
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(
+        linux.AT.FDCWD,
+        secret,
+        linux.AT.SYMLINK_NOFOLLOW,
+        .{ .MODE = true },
+        &st,
+    );
+    try t.expect(@as(isize, @bitCast(rc)) == 0);
+    try t.expectEqual(@as(u16, 0o600), st.mode & 0o777);
+    // Regular file succeeds cleanly.
+    try chownAndChmodPathNoFollow(secret, uid, gid, 0o640, false);
+    // DSX-063: harness overlay lives in root-owned cache dir, not agent dir.
+    try t.expect(std.mem.startsWith(
+        u8,
+        sysconfig.AGENT_HARNESS_PATH,
+        sysconfig.AGENT_CACHE_DIR ++ "/",
+    ));
+    try t.expect(!std.mem.startsWith(
+        u8,
+        sysconfig.AGENT_HARNESS_PATH,
+        sysconfig.AGENT_WORK_DIR ++ "/",
+    ));
     const eintr_expected: isize = -@as(isize, @backingInt(linux.E.INTR));
     try t.expectEqual(eintr_expected, E_INTR);
 }

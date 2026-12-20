@@ -8,16 +8,20 @@ const linux = std.os.linux;
 const skills = @import("../../agent/skills.zig");
 const common = @import("../../common.zig");
 
-fn unlinkTreeAt(parent_fd: i32, name_z: [*:0]const u8, depth: usize) void {
-    if (depth > 16) return;
+/// Removes a directory entry or subtree at `parent_fd`/`name_z` without
+/// following symlinks. Returns true when an entry/directory was removed
+/// (DSX-100: avoids redundant AT.REMOVEDIR breaking retry loops early).
+pub fn unlinkTreeAt(parent_fd: i32, name_z: [*:0]const u8, depth: usize) bool {
+    if (depth > 16) return false;
     const name = std.mem.span(name_z);
     const fd = skills.openDirNoFollow(parent_fd, name) catch {
-        _ = linux.unlinkat(parent_fd, name_z, 0);
-        return;
+        const urc: isize = @bitCast(linux.unlinkat(parent_fd, name_z, 0));
+        return urc >= 0;
     };
     defer _ = linux.close(fd);
 
     var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
+    var removed_any = false;
     var pass: usize = 0;
     while (pass < 64) : (pass += 1) {
         _ = linux.lseek(fd, 0, linux.SEEK.SET);
@@ -46,32 +50,39 @@ fn unlinkTreeAt(parent_fd: i32, name_z: [*:0]const u8, depth: usize) void {
                 const urc: isize = @bitCast(linux.unlinkat(fd, nz.ptr, 0));
                 if (urc >= 0) {
                     deleted_any = true;
-                } else {
-                    unlinkTreeAt(fd, nz.ptr, depth + 1);
-                    const rrc: isize = @bitCast(
-                        linux.unlinkat(fd, nz.ptr, linux.AT.REMOVEDIR),
-                    );
-                    if (rrc >= 0) deleted_any = true;
+                    removed_any = true;
+                } else if (unlinkTreeAt(fd, nz.ptr, depth + 1)) {
+                    deleted_any = true;
+                    removed_any = true;
                 }
             }
         }
         if (!saw_entry or !deleted_any) break;
     }
-    _ = linux.unlinkat(parent_fd, name_z, linux.AT.REMOVEDIR);
+    const rrc: isize = @bitCast(
+        linux.unlinkat(parent_fd, name_z, linux.AT.REMOVEDIR),
+    );
+    return rrc >= 0 or removed_any;
 }
 
 /// Removes a directory tree without following symlinks, bounded to depth 16.
 pub fn unlinkTree(dir_path: []const u8) void {
     var rbuf: [common.MAX_PATH_LEN]u8 = undefined;
     const rz = common.toPathZ(dir_path, &rbuf) orelse return;
-    unlinkTreeAt(linux.AT.FDCWD, rz.ptr, 0);
+    _ = unlinkTreeAt(linux.AT.FDCWD, rz.ptr, 0);
 }
 
-test "charter/bundle/unlink: unlinkTree removes test scratch dir" {
+test "charter/bundle/unlink: unlinkTree removes nested multi-subdir trees" {
     std.testing.refAllDecls(@This());
-    const p = ".zig-cache/test-bundle-unlink/sub";
-    common.ensureDirRecursive(p);
-    try common.writeFile(p ++ "/x.txt", "ok");
-    unlinkTree(".zig-cache/test-bundle-unlink");
-    try std.testing.expect(!common.fileExistsPath(p ++ "/x.txt"));
+    const root = ".zig-cache/test-bundle-unlink";
+    const s1 = root ++ "/a/deep";
+    const s2 = root ++ "/b/deep";
+    common.ensureDirRecursive(s1);
+    common.ensureDirRecursive(s2);
+    try common.writeFile(s1 ++ "/x.txt", "ok");
+    try common.writeFile(s2 ++ "/y.txt", "ok");
+    unlinkTree(root);
+    try std.testing.expect(!common.fileExistsPath(s1 ++ "/x.txt"));
+    try std.testing.expect(!common.fileExistsPath(s2 ++ "/y.txt"));
+    try std.testing.expect(!common.fileExistsPath(root));
 }
