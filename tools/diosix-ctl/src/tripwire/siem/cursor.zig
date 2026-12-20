@@ -58,7 +58,7 @@ pub fn readCursorAtPath(path: []const u8) u64 {
 
 /// Persist all four per-sink sequence cursors with private 0600 permissions.
 pub fn writeCursorsAtPath(path: []const u8, cur: SinkCursors) !void {
-    common.ensureParentDir(path);
+    common.ensurePrivateParentDir(path);
     var buf: [160]u8 = undefined;
     const s = std.fmt.bufPrint(
         &buf,
@@ -108,7 +108,7 @@ pub fn ensureWebhookSecretAlloc(
         else => return err,
     }
 
-    common.ensureParentDir(secret_path);
+    common.ensurePrivateParentDir(secret_path);
     var rnd: [32]u8 = undefined;
     try common.generateEntropyBytes(&rnd);
     var hex = std.fmt.bytesToHex(rnd, .lower);

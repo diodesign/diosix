@@ -15,6 +15,7 @@ pub const fanout = @import("dns/fanout.zig");
 pub const inspect = @import("dns/inspect.zig");
 pub const packet = @import("dns/packet.zig");
 pub const policy = @import("dns/policy.zig");
+pub const rebinding = @import("dns/rebinding.zig");
 pub const report = @import("dns/report.zig");
 pub const secret_exfil = @import("dns/secret_exfil.zig");
 pub const server = @import("dns/server.zig");
@@ -370,6 +371,7 @@ test "dns: all submodules compile cleanly" {
     _ = fanout;
     _ = packet;
     _ = policy;
+    _ = rebinding;
     _ = inspect;
     _ = report;
     _ = secret_exfil;

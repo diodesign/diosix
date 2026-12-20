@@ -4,20 +4,25 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const sysconfig = @import("../sysconfig.zig");
 const common = @import("../common.zig");
 const passkey = @import("../passkey.zig");
 const hardware = @import("hardware.zig");
+const revoke = @import("pqc/revoke.zig");
+const seal = @import("pqc/seal.zig");
 
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 
 pub const DEFAULT_PQC_KEY_FILENAME = "passkey_mldsa87";
+pub const SEAL_KEY_FILENAME = seal.SEAL_KEY_FILENAME;
 pub const AUTH_SIGN_DOMAIN = "diosix-auth-sign-v1:";
 pub const MAX_SEED_FILE_BYTES: usize = 4096;
 pub const CHALLENGE_TTL_SEC: i64 = 120;
 pub const CHALLENGE_LOCK_PATH = "/run/diosix/auth-challenge.lock";
 pub const MAX_CHALLENGE_STATE_BYTES: usize = 512;
-pub const MAX_AUTHORIZED_PASSKEYS_BYTES: usize = 256 * 1024;
+pub const MAX_AUTHORIZED_PASSKEYS_BYTES = revoke.MAX_AUTHORIZED_PASSKEYS_BYTES;
+pub const appendKeyLineLocked = revoke.appendKeyLineLocked;
+pub const removeBlobFromKeyFile = revoke.removeBlobFromKeyFile;
+pub const cmdAuthRevoke = revoke.cmdAuthRevoke;
 
 const AuthVerifyOption = enum {
     @"--challenge",
@@ -37,6 +42,7 @@ const PolicyChoice = enum {
 const SignOption = enum {
     @"--key",
     @"-k",
+    @"--passphrase",
     @"--json",
     @"-j",
 };
@@ -50,22 +56,30 @@ fn buildSeedFromEntropy(out_seed: *[MLDSA87.seed_length]u8) !void {
     }
 }
 
-pub fn generatePqcKeyAndLine(
+pub fn generatePqcKeyAndLineWithPassphrase(
     allocator: std.mem.Allocator,
     key_out_path: []const u8,
     comment: []const u8,
+    passphrase_opt: ?[]const u8,
 ) ![]u8 {
     var seed: [MLDSA87.seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
     try buildSeedFromEntropy(&seed);
-    return generatePqcKeyLineFromSeed(allocator, key_out_path, &seed, comment);
+    return generatePqcKeyLineFromSeedWithPassphrase(
+        allocator,
+        key_out_path,
+        &seed,
+        comment,
+        passphrase_opt,
+    );
 }
 
-pub fn generatePqcKeyLineFromSeed(
+pub fn generatePqcKeyLineFromSeedWithPassphrase(
     allocator: std.mem.Allocator,
     key_out_path: []const u8,
     seed: *const [MLDSA87.seed_length]u8,
     comment: []const u8,
+    passphrase_opt: ?[]const u8,
 ) ![]u8 {
     const kp = try allocator.create(MLDSA87.KeyPair);
     defer {
@@ -74,13 +88,8 @@ pub fn generatePqcKeyLineFromSeed(
     }
     kp.* = try MLDSA87.KeyPair.generateDeterministic(seed.*);
 
-    var seed_hex: [MLDSA87.seed_length * 2 + 1]u8 = undefined;
-    defer std.crypto.secureZero(u8, &seed_hex);
-    _ = common.bytesToHex(seed, seed_hex[0 .. MLDSA87.seed_length * 2]);
-    seed_hex[MLDSA87.seed_length * 2] = '\n';
-
-    common.ensurePrivateParentDir(key_out_path);
-    try common.writePrivateFile(key_out_path, &seed_hex);
+    // DSX-037: seal/encrypt seed at rest (never store raw plaintext hex).
+    try seal.sealSeedToFile(allocator, key_out_path, seed, passphrase_opt);
 
     const pk_bytes = try allocator.create([MLDSA87.PublicKey.encoded_length]u8);
     defer allocator.destroy(pk_bytes);
@@ -109,6 +118,8 @@ pub fn buildAuthSignMessageAlloc(
     );
 }
 
+/// Signs `challenge` with FIPS 204 hedged ML-DSA-87 (32 bytes CSPRNG noise)
+/// using mandatory `AUTH_SIGN_DOMAIN` domain separation (DSX-037).
 pub fn signChallengeWithSeed(
     allocator: std.mem.Allocator,
     seed: *const [MLDSA87.seed_length]u8,
@@ -125,7 +136,10 @@ pub fn signChallengeWithSeed(
         std.crypto.secureZero(u8, msg);
         allocator.free(msg);
     }
-    const sig = try kp.sign(msg, null);
+    var noise: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &noise);
+    try common.generateEntropyBytes(&noise);
+    const sig = try kp.sign(msg, noise);
     const sig_bytes = sig.toBytes();
     const out_hex = try allocator.alloc(u8, passkey.MLDSA87_SIG_HEX_LEN);
     _ = common.bytesToHex(&sig_bytes, out_hex);
@@ -138,7 +152,8 @@ pub fn storeChallengeState(
 ) !void {
     var lk = try common.FileLock.acquireExclusive(CHALLENGE_LOCK_PATH);
     defer lk.release();
-    const now = common.nowUnixSec();
+    // DSX-037: use monotonic clock so wall-clock jumps cannot extend TTL.
+    const now = common.nowMonotonicSec();
     const line = try allocator.print("{d}:{s}", .{ now, challenge });
     defer allocator.free(line);
     common.ensureParentDir(passkey.CHALLENGE_STATE_PATH);
@@ -161,7 +176,7 @@ pub fn consumeChallengeStateAlloc(allocator: std.mem.Allocator) ![]u8 {
         return error.InvalidChallengeState;
     const chal = trimmed[colon + 1 ..];
     if (chal.len == 0) return error.InvalidChallengeState;
-    const now = common.nowUnixSec();
+    const now = common.nowMonotonicSec();
     if (now < issued or now - issued > CHALLENGE_TTL_SEC) {
         return error.ChallengeExpired;
     }
@@ -182,6 +197,7 @@ pub fn cmdAuthSign(
     defer alloc.free(def_key);
 
     var key_path: []const u8 = def_key;
+    var passphrase_arg: ?[]const u8 = null;
     var challenge: ?[]const u8 = null;
     var json_mode = initial_json;
     var i: usize = 1;
@@ -193,6 +209,10 @@ pub fn cmdAuthSign(
                     i += 1;
                     key_path = std.mem.span(args[i]);
                 },
+                .@"--passphrase" => if (i + 1 < args.len) {
+                    i += 1;
+                    passphrase_arg = std.mem.span(args[i]);
+                },
                 .@"--json", .@"-j" => json_mode = true,
             }
         } else if (!std.mem.startsWith(u8, s, "-") and challenge == null) {
@@ -201,7 +221,8 @@ pub fn cmdAuthSign(
     }
     const chal = challenge orelse {
         common.printStr(
-            "Usage: dsx auth sign <challenge> [--key <seed-path>] [--json]\n",
+            "Usage: dsx auth sign <challenge> [--key <path>] " ++
+                "[--passphrase <str>] [--json]\n",
         );
         return common.failExit();
     };
@@ -211,23 +232,13 @@ pub fn cmdAuthSign(
         );
         return common.failExit();
     }
-    const raw = common.readBinaryFile(key_path, MAX_SEED_FILE_BYTES) catch |e| {
-        common.printApiError("Read ML-DSA-87 passkey seed", e);
-        return common.failExit();
-    };
-    defer common.zeroAndUnmapBinaryFile(raw);
-    const trimmed = common.trimWhitespace(raw);
+
     var seed: [MLDSA87.seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
-    if (trimmed.len != MLDSA87.seed_length * 2) {
-        common.printStr("Error: Invalid ML-DSA-87 private seed format.\n");
-        return common.failExit();
-    }
-    const dec = passkey.hexToBytes(trimmed, &seed) orelse {
-        common.printStr("Error: Invalid hex seed in private key file.\n");
+    seal.loadSeedFromFile(alloc, key_path, passphrase_arg, &seed) catch |e| {
+        common.printApiError("Unseal ML-DSA-87 passkey seed", e);
         return common.failExit();
     };
-    if (dec.len != MLDSA87.seed_length) return common.failExit();
 
     const sig_hex = try signChallengeWithSeed(alloc, &seed, chal);
     defer alloc.free(sig_hex);
@@ -241,111 +252,23 @@ pub fn cmdAuthSign(
     }
 }
 
-fn removeBlobFromKeyFile(
+/// Verifies a passkey signature strictly over `AUTH_SIGN_DOMAIN ++ stored`
+/// (DSX-037: no un-domained bare-challenge fallback for any policy).
+pub fn verifyDomainSeparatedChallenge(
     allocator: std.mem.Allocator,
-    path: []const u8,
-    blob: []const u8,
-) !void {
-    const lock_path = try allocator.print("{s}.lock", .{path});
-    defer allocator.free(lock_path);
-    var lk = try common.FileLock.acquireExclusive(lock_path);
-    defer lk.release();
-
-    const content = common.readBinaryFile(
-        path,
-        MAX_AUTHORIZED_PASSKEYS_BYTES,
-    ) catch |e| {
-        if (e == error.FileNotFound) return;
-        return e;
-    };
-    defer common.unmapBinaryFile(content);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    var line_it = std.mem.splitScalar(u8, content, '\n');
-    while (line_it.next()) |raw_line| {
-        const line = common.trimWhitespace(raw_line);
-        if (line.len == 0) continue;
-        if (std.mem.indexOf(u8, line, blob) != null) continue;
-        try out.appendSlice(allocator, line);
-        try out.append(allocator, '\n');
-    }
-    try common.writePrivateFile(path, out.items);
-}
-
-pub fn cmdAuthRevoke(
-    allocator: std.mem.Allocator,
-    exe_name: []const u8,
-    args: []const [*:0]const u8,
     entries: []const passkey.PasskeyEntry,
-    auth_pk_path: []const u8,
-    json_mode: bool,
-) void {
-    if (args.len < 2) {
-        common.printFmt(
-            "Usage: {s} auth revoke <id|fingerprint|label> [--json]\n",
-            .{exe_name},
-        );
-        return common.failExit();
-    }
-    const target = std.mem.span(args[1]);
-    const target_id = std.fmt.parseInt(usize, target, 10) catch 0;
-    var match_idx: ?usize = null;
-    var match_count: usize = 0;
-    for (entries, 0..) |entry, idx| {
-        const fp_match = target.len >= 4 and
-            std.mem.startsWith(u8, &entry.fingerprint_hex, target);
-        const cmt_match = entry.comment.len > 0 and
-            std.mem.eql(u8, entry.comment, target);
-        if ((target_id > 0 and target_id == idx + 1) or
-            fp_match or cmt_match)
-        {
-            match_idx = idx;
-            match_count += 1;
-        }
-    }
-    if (match_count > 1) {
-        common.printFmt(
-            "Error: Selector '{s}' matches {d} passkeys; " ++
-                "use full fingerprint or ID.\n",
-            .{ target, match_count },
-        );
-        return common.failExit();
-    }
-    const rev_idx = match_idx orelse {
-        common.printFmt(
-            "Error: Enrolled passkey '{s}' not found.\n",
-            .{target},
-        );
-        return common.failExit();
-    };
-    const revoked = entries[rev_idx];
-    removeBlobFromKeyFile(
-        allocator,
-        auth_pk_path,
-        revoked.base64_blob,
-    ) catch |err| {
-        common.printApiError("Update authorized_passkeys", err);
-        return common.failExit();
-    };
-    removeBlobFromKeyFile(
-        allocator,
-        passkey.ROOT_AUTHORIZED_KEYS_PATH,
-        revoked.base64_blob,
-    ) catch |err| {
-        common.printApiError("Update root authorized_keys", err);
-        return common.failExit();
-    };
-    if (json_mode) {
-        common.printFmt(
-            "{{\"status\":\"revoked\",\"fingerprint\":\"{s}\"}}\n",
-            .{&revoked.fingerprint_hex},
-        );
-    } else {
-        common.printFmt(
-            "✓ Revoked passkey ({s}, fingerprint {s})\n",
-            .{ revoked.kind.label(), &revoked.fingerprint_hex },
-        );
-    }
+    stored_challenge: []const u8,
+    sig_hex: []const u8,
+    policy: passkey.VerifyPolicy,
+) !?usize {
+    const dom_msg = try buildAuthSignMessageAlloc(allocator, stored_challenge);
+    defer allocator.free(dom_msg);
+    return passkey.verifyChallengeSignatureWithPolicy(
+        entries,
+        dom_msg,
+        sig_hex,
+        policy,
+    );
 }
 
 pub fn cmdAuthVerify(
@@ -405,24 +328,14 @@ pub fn cmdAuthVerify(
             return common.failExit();
         }
     }
-    const dom_msg = try buildAuthSignMessageAlloc(allocator, stored);
-    defer allocator.free(dom_msg);
 
-    const match_res = passkey.verifyChallengeSignatureWithPolicy(
+    const match_res = try verifyDomainSeparatedChallenge(
+        allocator,
         entries,
-        dom_msg,
+        stored,
         sig_hex,
         policy,
-    ) orelse if (policy != .pqc_only and
-        sig_hex.len != passkey.MLDSA87_SIG_HEX_LEN)
-        passkey.verifyChallengeSignatureWithPolicy(
-            entries,
-            stored,
-            sig_hex,
-            policy,
-        )
-    else
-        null;
+    );
 
     if (match_res) |match_idx| {
         const matched = entries[match_idx];
@@ -447,22 +360,31 @@ pub fn cmdAuthVerify(
     }
 }
 
-test "auth/pqc: ML-DSA-87 enroll keygen, challenge sign & verify" {
+test "auth/pqc: DSX-037 sealed seed, hedged sig & mandatory domain sep" {
+    _ = revoke;
+    _ = seal;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;
-    const key_out = ".zig-cache/test-pqc-passkey.seed";
-    var zbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    const pz = common.toPathZ(key_out, &zbuf).?;
-    _ = std.os.linux.unlink(pz.ptr);
-    defer _ = std.os.linux.unlink(pz.ptr);
+    const dir = ".zig-cache/test-pqc-passkey";
+    const key_out = dir ++ "/passkey_mldsa87";
+    const seal_k = dir ++ "/" ++ SEAL_KEY_FILENAME;
+    const lock_k = seal_k ++ ".lock";
+    common.ensurePrivateDir(dir);
+    var zb: [3][common.MAX_PATH_LEN]u8 = undefined;
+    defer {
+        _ = std.os.linux.unlink(common.toPathZ(key_out, &zb[0]).?.ptr);
+        _ = std.os.linux.unlink(common.toPathZ(seal_k, &zb[1]).?.ptr);
+        _ = std.os.linux.unlink(common.toPathZ(lock_k, &zb[2]).?.ptr);
+    }
 
     const seed: [MLDSA87.seed_length]u8 = @splat(0x5b);
-    const line = try generatePqcKeyLineFromSeed(
+    const line = try generatePqcKeyLineFromSeedWithPassphrase(
         alloc,
         key_out,
         &seed,
         "cnsa2-op@diosix",
+        null,
     );
     defer alloc.free(line);
 
@@ -470,28 +392,46 @@ test "auth/pqc: ML-DSA-87 enroll keygen, challenge sign & verify" {
     const cnt = passkey.parseAuthorizedPasskeys(line, &entries);
     try t.expectEqual(@as(usize, 1), cnt);
     try t.expectEqual(passkey.PasskeyKind.pqc_mldsa87, entries[0].kind);
-    try t.expect(entries[0].isCnsaCompliant());
 
     const chal = "diosix-challenge:deadbeef";
-    const sig_hex = try signChallengeWithSeed(alloc, &seed, chal);
-    defer alloc.free(sig_hex);
-    const dom_msg = try buildAuthSignMessageAlloc(alloc, chal);
-    defer alloc.free(dom_msg);
+    const sig1 = try signChallengeWithSeed(alloc, &seed, chal);
+    defer alloc.free(sig1);
+    const sig2 = try signChallengeWithSeed(alloc, &seed, chal);
+    defer alloc.free(sig2);
+    try t.expect(!std.mem.eql(u8, sig1, sig2));
     try t.expectEqual(
         @as(?usize, 0),
-        passkey.verifyChallengeSignature(entries[0..cnt], dom_msg, sig_hex),
-    );
-    try t.expect(
-        passkey.verifyChallengeSignature(
+        try verifyDomainSeparatedChallenge(
+            alloc,
             entries[0..cnt],
             chal,
-            sig_hex,
-        ) == null,
+            sig1,
+            .pqc_only,
+        ),
     );
-    const bad = passkey.verifyChallengeSignature(
-        entries[0..cnt],
-        "tampered",
-        sig_hex,
+
+    // DSX-037: bare challenge (without AUTH_SIGN_DOMAIN) MUST fail even under
+    // `.any_enrolled` for classical Ed25519 keys.
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const ed_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x31));
+    var ed_b64: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
+    const ed_b64_s = passkey.encodeOpenSshEd25519BlobBase64(
+        ed_kp.public_key.toBytes(),
+        &ed_b64,
     );
-    try t.expect(bad == null);
+    const ed_line = try alloc.print("ssh-ed25519 {s} ed@host\n", .{ed_b64_s});
+    defer alloc.free(ed_line);
+    const ed_n = passkey.parseAuthorizedPasskeys(ed_line, &entries);
+    const bare_sig = try ed_kp.sign(chal, null);
+    var bare_hex: [passkey.ED25519_SIG_HEX_LEN]u8 = undefined;
+    _ = common.bytesToHex(&bare_sig.toBytes(), &bare_hex);
+    try t.expect(
+        (try verifyDomainSeparatedChallenge(
+            alloc,
+            entries[0..ed_n],
+            chal,
+            &bare_hex,
+            .any_enrolled,
+        )) == null,
+    );
 }

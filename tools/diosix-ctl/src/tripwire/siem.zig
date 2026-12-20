@@ -32,6 +32,7 @@ pub const SiemConfig = struct {
     syslog_url: []u8 = &.{},
     webhook_url: []u8 = &.{},
     webhook_secret: []u8 = &.{},
+    allow_insecure: bool = false,
 
     pub fn deinit(self: *SiemConfig, allocator: std.mem.Allocator) void {
         if (self.ocsf_path.len > 0) allocator.free(self.ocsf_path);
@@ -75,6 +76,8 @@ const ConfigKey = enum {
     webhook_url,
     siem_webhook_secret,
     webhook_secret,
+    siem_allow_insecure,
+    allow_insecure,
 };
 
 fn assignDup(
@@ -123,6 +126,10 @@ pub fn loadSiemConfigFromPath(
             },
             .siem_webhook_secret, .webhook_secret => {
                 assignDup(allocator, &cfg.webhook_secret, v, true);
+            },
+            .siem_allow_insecure, .allow_insecure => {
+                cfg.allow_insecure = std.ascii.eqlIgnoreCase(v, "true") or
+                    std.mem.eql(u8, v, "1");
             },
         }
     }
@@ -219,8 +226,9 @@ pub fn flushSinksFromCursorsAtPaths(
                 defer allocator.free(line);
                 if (syslog_is_tcp) {
                     if (tcp_sys_fd == null) {
-                        tcp_sys_fd = sink.openTcpSyslogFd(
+                        tcp_sys_fd = sink.openTcpSyslogFdWithPolicy(
                             cfg.syslog_url,
+                            cfg.allow_insecure,
                         ) catch null;
                     }
                     if (tcp_sys_fd) |fd| {
@@ -236,7 +244,12 @@ pub fn flushSinksFromCursorsAtPaths(
                         ok_syslog = false;
                         summary.sink_errors += 1;
                     }
-                } else if (sink.sendSyslogLine(cfg.syslog_url, line)) {
+                } else if (sink.sendSyslogLineWithPolicy(
+                    allocator,
+                    cfg.syslog_url,
+                    line,
+                    cfg.allow_insecure,
+                )) {
                     summary.syslog_sent += 1;
                 } else |_| {
                     ok_syslog = false;
@@ -270,11 +283,12 @@ pub fn flushSinksFromCursorsAtPaths(
             wh_pending.items,
         );
         defer allocator.free(batch);
-        if (sink.postWebhookBatch(
+        if (sink.postWebhookBatchWithPolicy(
             allocator,
             cfg.webhook_url,
             wh_secret,
             batch,
+            cfg.allow_insecure,
         )) {
             summary.webhook_sent = wh_pending.items.len;
         } else |_| {
@@ -322,7 +336,7 @@ fn runFlushWorkerLocked(
     allocator: std.mem.Allocator,
     cfg: *const SiemConfig,
 ) void {
-    common.ensureParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
+    common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
     var lk = common.FileLock.tryAcquireExclusive(
         sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
     ) catch return;
@@ -342,7 +356,7 @@ pub fn autoFlushBestEffort(allocator: std.mem.Allocator) void {
     defer cfg.deinit(allocator);
     if (!cfg.hasAnySink()) return;
 
-    common.ensureParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
+    common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
     var probe = common.FileLock.tryAcquireExclusive(
         sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
     ) catch return;
@@ -392,6 +406,8 @@ fn cleanTestDir() void {
     const paths = [_][*:0]const u8{
         "/tmp/diosix-tw-siem-test/tripwire.toml",
         "/tmp/diosix-tw-siem-test/events.jsonl",
+        "/tmp/diosix-tw-siem-test/events.jsonl.key",
+        "/tmp/diosix-tw-siem-test/events.jsonl.lock",
         "/tmp/diosix-tw-siem-test/siem.cursor",
         "/tmp/diosix-tw-siem-test/wh.secret",
         "/tmp/diosix-tw-siem-test/out.ocsf.jsonl",

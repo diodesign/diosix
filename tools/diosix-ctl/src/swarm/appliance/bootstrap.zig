@@ -184,6 +184,33 @@ pub fn seedApplianceRootMissionIfReady(
     }
 }
 
+/// Verifies a bootstrap bundle strictly against a pinned Principal ML-DSA-87
+/// public key (either M-mode sealed or `/etc/diosix/principal.pub`). Never
+/// accepts unpinned self-signed bundles (DSX-038).
+pub fn verifyBootstrapBundlePinned(
+    bundle: *const charter.bundle.LoadedBundle,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    parsed: *charter.ParsedCharter,
+) !void {
+    const pinned_pk = pinned_pk_opt orelse return error.MissingPinnedPrincipal;
+    try charter.bundle.verifyBundleInMemoryInto(bundle, pinned_pk, parsed);
+    if (!parsed.hasPrincipalPubkey()) return error.MissingPrincipalPubkey;
+}
+
+fn resolveBootstrapPrincipalKey(
+    client: *api.DiosixClient,
+) ![api.MISSION_PUBKEY_LEN]u8 {
+    if (client.getMission(null)) |m| {
+        if (m.is_sealed != 0 and m.has_pubkey != 0) {
+            return m.principal_pubkey;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) return err;
+    }
+    return charter_ops.loadPinnedPrincipalKey() orelse
+        return error.MissingPinnedPrincipal;
+}
+
 pub fn runRootBootstrap(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -203,9 +230,12 @@ pub fn runRootBootstrap(
     );
     defer bundle.deinit(allocator);
 
+    // DSX-038: require pinned Principal ML-DSA-87 pubkey verification before
+    // staging config, spawning stewards, sealing M-mode, or running root.sh.
+    const pinned_pk = try resolveBootstrapPrincipalKey(client);
     const parsed = try allocator.create(charter.ParsedCharter);
     defer allocator.destroy(parsed);
-    try charter.bundle.verifyBundleInMemoryInto(&bundle, null, parsed);
+    try verifyBootstrapBundlePinned(&bundle, &pinned_pk, parsed);
 
     const sw_file = bundle.findFile("swarm.toml") orelse
         return error.MissingSwarmToml;
@@ -216,17 +246,6 @@ pub fn runRootBootstrap(
 
     charter_ops.saveActiveCharterFile(bundle.charter_bytes);
     try agent_sync.syncAgentTomlOnDisk(allocator, &sw_cfg.llm);
-
-    const root_start_rel: ?[]const u8 = if (sw_cfg.root_startup_len > 0)
-        sw_cfg.rootStartup()
-    else if (bundle.findFile("startup/root.sh") != null)
-        "startup/root.sh"
-    else
-        null;
-    if (root_start_rel) |rel| {
-        const sf = bundle.findFile(rel) orelse return error.MissingRootStartup;
-        try guest.executeVerifiedScript(allocator, sf.bytes, rel);
-    }
 
     const snap = quota.discoverHostResources(client);
     var a_cfg = agent_cfg.loadAgentConfig(allocator, false);
@@ -277,9 +296,22 @@ pub fn runRootBootstrap(
         spawned += 1;
     }
 
+    // DSX-038: seal M-mode BEFORE executing startup/root.sh as UID 0 so
+    // startup code can never hijack M-mode Principal sealing.
     const sealed_m = try allocator.create(api.MissionArgs);
     defer allocator.destroy(sealed_m);
     try charter_ops.sealSignedMissionWithQuorum(client, parsed, sealed_m);
+
+    const root_start_rel: ?[]const u8 = if (sw_cfg.root_startup_len > 0)
+        sw_cfg.rootStartup()
+    else if (bundle.findFile("startup/root.sh") != null)
+        "startup/root.sh"
+    else
+        null;
+    if (root_start_rel) |rel| {
+        const sf = bundle.findFile(rel) orelse return error.MissingRootStartup;
+        try guest.executeVerifiedScript(allocator, sf.bytes, rel);
+    }
 
     common.writeFile(sysconfig.SWARM_BOOTSTRAP_STAMP_PATH, "ok\n") catch {};
     seedApplianceRootMissionIfReady(allocator, client, parsed, sw_cfg, snap);
@@ -307,10 +339,51 @@ pub fn cmdBootstrap(client: *api.DiosixClient, json_mode: bool) void {
     };
 }
 
-test "swarm/appliance/bootstrap: budget formatter & sync submodule" {
+test "swarm/appliance/bootstrap: DSX-038 pinned principal & budget formatter" {
     _ = agent_sync;
     std.testing.refAllDecls(@This());
-    const usd = try formatBudgetUsdAlloc(std.testing.allocator, 1_250_000);
-    defer std.testing.allocator.free(usd);
-    try std.testing.expectEqualStrings("1.25", usd);
+    const t = std.testing;
+    const alloc = t.allocator;
+    const usd = try formatBudgetUsdAlloc(alloc, 1_250_000);
+    defer alloc.free(usd);
+    try t.expectEqualStrings("1.25", usd);
+
+    const charter_crypto = @import("../../charter/crypto.zig");
+    const raw =
+        \\[charter]
+        \\id = "boot-pin"
+        \\version = 1
+        \\principal_pubkey = ""
+    ;
+    const s1: [charter_crypto.PRIV_SEED_BYTES]u8 = @splat(0x31);
+    var s1_hex: [charter_crypto.PRIV_SEED_HEX_LEN]u8 = undefined;
+    _ = common.bytesToHex(&s1, &s1_hex);
+    const signed = try charter_crypto.signCharterContent(
+        alloc,
+        raw,
+        &s1_hex,
+        null,
+    );
+    defer alloc.free(signed);
+    var bundle = charter.bundle.LoadedBundle{
+        .charter_bytes = try alloc.dupe(u8, signed),
+    };
+    defer bundle.deinit(alloc);
+    const parsed = try alloc.create(charter.ParsedCharter);
+    defer alloc.destroy(parsed);
+    // Missing pinned key MUST fail closed.
+    try t.expectError(
+        error.MissingPinnedPrincipal,
+        verifyBootstrapBundlePinned(&bundle, null, parsed),
+    );
+    // Mismatched pinned key MUST fail closed.
+    var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0x55);
+    try t.expectError(
+        error.InvalidBundleSignature,
+        verifyBootstrapBundlePinned(&bundle, &wrong_pk, parsed),
+    );
+    // Exact pinned Principal key succeeds.
+    try charter.parseCharterTomlInto(signed, parsed);
+    const right_pk = parsed.decodePrincipalPubkey().?;
+    try verifyBootstrapBundlePinned(&bundle, &right_pk, parsed);
 }

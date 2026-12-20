@@ -10,7 +10,10 @@ const std = @import("std");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
 const bootargs = @import("bootargs.zig");
+const fdt_expand = @import("fdt_expand.zig");
 const fdt_guest = @import("fdt_guest.zig");
+
+pub const expandChildDtbCpuNodes = fdt_expand.expandChildDtbCpuNodes;
 
 pub const FDT_MAGIC_BE: u32 = 0xd00dfeed;
 pub const FDT_OFF_DT_STRUCT: usize = 8;
@@ -46,6 +49,12 @@ fn writeBeU64(buf: []u8, off: usize, val: u64) void {
     std.mem.writeInt(u64, buf[off .. off + 8][0..8], val, .big);
 }
 
+fn addAlign4(a: usize, b: usize) ?usize {
+    const sum = std.math.add(usize, a, b) catch return null;
+    if (sum > std.math.maxInt(usize) - (FDT_ALIGN - 1)) return null;
+    return std.mem.alignForward(usize, sum, FDT_ALIGN);
+}
+
 fn nopFdtRange(dtb: []u8, start_off: usize, end_off: usize) void {
     const limit = @min(end_off, dtb.len);
     var cur = start_off;
@@ -55,7 +64,7 @@ fn nopFdtRange(dtb: []u8, start_off: usize, end_off: usize) void {
     }
 }
 
-fn scanNopSubtree(dtb: []const u8, start_off: usize) usize {
+pub fn scanNopSubtree(dtb: []const u8, start_off: usize) usize {
     var depth: usize = 1;
     var scan_off = start_off;
     while (scan_off + FDT_ALIGN <= dtb.len and depth > 0) {
@@ -99,186 +108,6 @@ pub fn loadHostOrCustomDtb(dtb_path: ?[]const u8) []u8 {
         @constCast(&[_]u8{});
 }
 
-fn patchClonedCpuBody(
-    body: []u8,
-    dtb: []const u8,
-    off_dt_strings: usize,
-    cpu_idx: usize,
-) void {
-    var off: usize = 0;
-    var depth: usize = 1;
-    var ph_sub: u32 = 0;
-    while (off + FDT_ALIGN <= body.len and depth > 0) {
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(body, off)));
-        off += FDT_ALIGN;
-        switch (tag) {
-            .begin_node => {
-                while (off < body.len and body[off] != 0) : (off += 1) {}
-                off = std.mem.alignForward(usize, off + 1, FDT_ALIGN);
-                depth += 1;
-            },
-            .end_node => depth -= 1,
-            .prop => {
-                if (off + FDT_PROP_HEADER_SIZE > body.len) break;
-                const plen: usize = readBeU32(body, off);
-                const noff: usize = readBeU32(body, off + 4);
-                off += FDT_PROP_HEADER_SIZE;
-                if (off + plen > body.len) break;
-                const spos = off_dt_strings +| noff;
-                if (spos < dtb.len) {
-                    const s = std.mem.sliceTo(dtb[spos..], 0);
-                    if (depth == 1 and std.mem.eql(u8, s, "reg")) {
-                        if (plen >= 8) {
-                            writeBeU64(body, off, cpu_idx);
-                        } else if (plen >= 4) {
-                            writeBeU32(body, off, @truncate(cpu_idx));
-                        }
-                    } else if (plen == 4 and
-                        (std.mem.eql(u8, s, "phandle") or
-                            std.mem.eql(u8, s, "linux,phandle")))
-                    {
-                        const new_ph: u32 = 0x4000 +
-                            @as(u32, @truncate(cpu_idx * 2)) + ph_sub;
-                        writeBeU32(body, off, new_ph);
-                        ph_sub += 1;
-                    }
-                }
-                off = std.mem.alignForward(usize, off + plen, FDT_ALIGN);
-            },
-            .nop => {},
-            else => break,
-        }
-    }
-}
-
-/// Expands `/cpus/cpu@N` nodes in `dtb` when `vcpus` exceeds the number of
-/// CPU nodes present in the host template FDT (up to 4096 vCPUs).
-pub fn expandChildDtbCpuNodes(
-    allocator: std.mem.Allocator,
-    dtb: []const u8,
-    vcpus: usize,
-) ?[]u8 {
-    if (dtb.len < FDT_MIN_HEADER_SIZE) return null;
-    if (readBeU32(dtb, 0) != FDT_MAGIC_BE) return null;
-    if (vcpus <= 1) return fdt_guest.ensureChosenRngSeed(allocator, dtb);
-    const off_struct = readBeU32(dtb, FDT_OFF_DT_STRUCT);
-    const off_strings = readBeU32(dtb, FDT_OFF_DT_STRINGS);
-    if (off_struct >= dtb.len or off_strings >= dtb.len) return null;
-
-    var off: usize = off_struct;
-    var depth: usize = 0;
-    var cpus_depth: usize = 0;
-    var cpu0_body_start: usize = 0;
-    var cpu0_end: usize = 0;
-    var cpus_end_off: usize = 0;
-    var existing_cpus: usize = 0;
-
-    while (off + FDT_ALIGN <= dtb.len) {
-        const tag_off = off;
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(dtb, off)));
-        off += FDT_ALIGN;
-        switch (tag) {
-            .begin_node => {
-                const nstart = off;
-                while (off < dtb.len and dtb[off] != 0) : (off += 1) {}
-                const name = dtb[nstart..off];
-                off = std.mem.alignForward(usize, off + 1, FDT_ALIGN);
-                depth += 1;
-                if (depth == 2 and std.mem.eql(u8, name, "cpus")) {
-                    cpus_depth = depth;
-                } else if (cpus_depth > 0 and depth == cpus_depth + 1 and
-                    std.mem.startsWith(u8, name, "cpu@"))
-                {
-                    existing_cpus += 1;
-                    const sub_end = scanNopSubtree(dtb, off);
-                    if (cpu0_end == 0) {
-                        cpu0_body_start = off;
-                        cpu0_end = sub_end;
-                    }
-                    off = sub_end;
-                    depth -= 1;
-                }
-            },
-            .end_node => {
-                if (cpus_depth > 0 and depth == cpus_depth) {
-                    cpus_end_off = tag_off;
-                    cpus_depth = 0;
-                }
-                depth -|= 1;
-            },
-            .prop => {
-                if (off + FDT_PROP_HEADER_SIZE > dtb.len) break;
-                const plen: usize = readBeU32(dtb, off);
-                off = std.mem.alignForward(
-                    usize,
-                    off + FDT_PROP_HEADER_SIZE + plen,
-                    FDT_ALIGN,
-                );
-            },
-            .nop => {},
-            else => break,
-        }
-    }
-
-    const target_vcpus: usize = @min(vcpus, 4096);
-    if (target_vcpus <= existing_cpus or cpu0_end <= cpu0_body_start or
-        cpus_end_off == 0 or off_strings < cpus_end_off)
-    {
-        return fdt_guest.ensureChosenRngSeed(allocator, dtb);
-    }
-
-    const body_tpl = dtb[cpu0_body_start..cpu0_end];
-    var extra = std.ArrayList(u8).empty;
-    defer extra.deinit(allocator);
-
-    for (existing_cpus..target_vcpus) |idx| {
-        var hdr_buf: [20]u8 = @splat(0);
-        writeBeU32(&hdr_buf, 0, @backingInt(FdtToken.begin_node));
-        const name_s = std.fmt.bufPrint(
-            hdr_buf[4..19],
-            "cpu@{x}",
-            .{idx},
-        ) catch return null;
-        const hdr_len = std.mem.alignForward(
-            usize,
-            4 + name_s.len + 1,
-            FDT_ALIGN,
-        );
-        extra.appendSlice(allocator, hdr_buf[0..hdr_len]) catch return null;
-        const bstart = extra.items.len;
-        extra.appendSlice(allocator, body_tpl) catch return null;
-        patchClonedCpuBody(
-            extra.items[bstart..],
-            dtb,
-            off_strings,
-            idx,
-        );
-    }
-
-    const add_len: u32 = @intCast(extra.items.len);
-    const out = allocator.alloc(u8, dtb.len + extra.items.len) catch
-        return null;
-    @memcpy(out[0..cpus_end_off], dtb[0..cpus_end_off]);
-    @memcpy(
-        out[cpus_end_off .. cpus_end_off + extra.items.len],
-        extra.items,
-    );
-    @memcpy(
-        out[cpus_end_off + extra.items.len ..],
-        dtb[cpus_end_off..],
-    );
-    writeBeU32(out, 4, readBeU32(dtb, 4) + add_len);
-    writeBeU32(out, FDT_OFF_DT_STRINGS, off_strings + add_len);
-    if (out.len >= 40) {
-        writeBeU32(out, 36, readBeU32(dtb, 36) + add_len);
-    }
-    if (fdt_guest.ensureChosenRngSeed(allocator, out)) |seeded| {
-        allocator.free(out);
-        return seeded;
-    }
-    return out;
-}
-
 pub fn patchChildDtb(
     dtb: []u8,
     base_gpa: u64,
@@ -295,15 +124,36 @@ pub fn patchChildDtbWithExclusions(
     vcpus: usize,
     keep_prefixes: []const []const u8,
 ) void {
-    if (dtb.len < FDT_MIN_HEADER_SIZE) return;
-    if (readBeU32(dtb, 0) != FDT_MAGIC_BE) return;
+    _ = patchChildDtbWithExclusionsChecked(
+        dtb,
+        base_gpa,
+        ram_bytes,
+        vcpus,
+        keep_prefixes,
+    );
+}
+
+/// Patches a child DTB in place and returns `true` iff `/chosen/bootargs`
+/// was found and safely replaced in place. Returns `false` if template
+/// `bootargs` was missing or too short so callers MUST rebuild `/chosen`
+/// via `fdt_guest.injectChosenProperties` (DSX-087).
+pub fn patchChildDtbWithExclusionsChecked(
+    dtb: []u8,
+    base_gpa: u64,
+    ram_bytes: u64,
+    vcpus: usize,
+    keep_prefixes: []const []const u8,
+) bool {
+    if (dtb.len < FDT_MIN_HEADER_SIZE) return false;
+    if (readBeU32(dtb, 0) != FDT_MAGIC_BE) return false;
 
     const off_dt_struct = readBeU32(dtb, FDT_OFF_DT_STRUCT);
     const off_dt_strings = readBeU32(dtb, FDT_OFF_DT_STRINGS);
-    if (off_dt_struct >= dtb.len or off_dt_strings >= dtb.len) return;
+    if (off_dt_struct >= dtb.len or off_dt_strings >= dtb.len) return false;
 
     var offset: usize = off_dt_struct;
     var in_memory_node = false;
+    var bootargs_patched = false;
 
     while (offset + FDT_ALIGN <= dtb.len) {
         const node_tag_offset = offset;
@@ -437,23 +287,26 @@ pub fn patchChildDtbWithExclusions(
                                         prop_slice[0..child_args.len],
                                         child_args,
                                     );
+                                    bootargs_patched = true;
                                 }
                             },
                         }
                     }
                 }
 
-                offset = std.mem.alignForward(usize, prop_end, FDT_ALIGN);
+                offset = addAlign4(prop_end, 0) orelse break;
             },
             .nop => {},
             .end => break,
             _ => break,
         }
     }
+    return bootargs_patched;
 }
 
 test "vm/fdt_patch: patchChildDtb handles malformed FDT headers safely" {
     std.testing.refAllDecls(@This());
+    _ = fdt_expand;
     _ = fdt_guest;
     const malformed_dtb_len: usize = 64;
     var bad_dtb: [malformed_dtb_len]u8 = @splat(0);
@@ -491,6 +344,18 @@ test "vm/fdt_patch: patchChildDtb handles malformed FDT headers safely" {
     );
     try std.testing.expectEqual(@as(u32, 1), readBeU32(&kept, 56));
     var stripped = min_fdt;
-    patchChildDtb(&stripped, 0x8000_0000, 0x1000_0000, 1);
+    try std.testing.expect(
+        !patchChildDtbWithExclusionsChecked(
+            &stripped,
+            0x8000_0000,
+            0x1000_0000,
+            1,
+            &.{},
+        ),
+    );
     try std.testing.expectEqual(@as(u32, 4), readBeU32(&stripped, 56));
+    // DSX-087: expandChildDtbCpuNodes handles 0xffff_ffff property len safely.
+    try std.testing.expect(
+        expandChildDtbCpuNodes(std.testing.allocator, &bad_dtb, 4) == null,
+    );
 }

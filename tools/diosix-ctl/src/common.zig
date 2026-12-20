@@ -4,11 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("api.zig");
 const registry = @import("registry.zig");
 const sysconfig = @import("sysconfig.zig");
 const flock = @import("common/flock.zig");
+const io = @import("common/io.zig");
 const output = @import("common/output.zig");
 
 pub const FileLock = flock.FileLock;
@@ -95,13 +97,14 @@ pub const TargetAlias = enum {
     @"0",
 };
 
-pub const LinuxDirent64 = extern struct {
-    d_ino: u64,
-    d_off: i64,
-    d_reclen: u16,
-    d_type: u8,
-    d_name: [0]u8,
-};
+pub const LinuxDirent64 = io.LinuxDirent64;
+pub const DirentIter = io.DirentIter;
+pub const DirReader = io.DirReader;
+pub const readBinaryFile = io.readBinaryFile;
+pub const unmapBinaryFile = io.unmapBinaryFile;
+pub const zeroAndUnmapBinaryFile = io.zeroAndUnmapBinaryFile;
+pub const fileExistsPath = io.fileExistsPath;
+pub const appendFileLine = io.appendFileLine;
 
 pub fn parseCid(str: []const u8) !usize {
     if (std.meta.stringToEnum(TargetAlias, str)) |alias| {
@@ -150,17 +153,25 @@ fn matchesPathPrefix(path: []const u8, prefix: []const u8) bool {
     return path.len > prefix.len and path[prefix.len] == '/';
 }
 
-pub fn isSafeStoragePath(path: []const u8, allowed_prefix: []const u8) bool {
+pub fn isSafeStoragePathWithTmp(
+    path: []const u8,
+    allowed_prefix: []const u8,
+    allow_tmp: bool,
+) bool {
     if (path.len == 0 or path.len >= MAX_PATH_LEN) return false;
     for (path) |c| {
         if (c < 0x20 or c == 0x7f) return false;
     }
     if (std.mem.indexOf(u8, path, "..") != null) return false;
     if (std.mem.startsWith(u8, path, "/")) {
-        return matchesPathPrefix(path, allowed_prefix) or
-            matchesPathPrefix(path, sysconfig.TMP_DIR_PREFIX);
+        if (matchesPathPrefix(path, allowed_prefix)) return true;
+        return allow_tmp and matchesPathPrefix(path, sysconfig.TMP_DIR_PREFIX);
     }
     return isSafeIdentifier(path);
+}
+
+pub fn isSafeStoragePath(path: []const u8, allowed_prefix: []const u8) bool {
+    return isSafeStoragePathWithTmp(path, allowed_prefix, builtin.is_test);
 }
 
 pub fn parseMemorySizeMb(str: []const u8) usize {
@@ -183,159 +194,6 @@ pub fn parseMemorySizeMb(str: []const u8) usize {
         return @max(1, base_val / 1024);
     }
     return base_val;
-}
-
-pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
-    if (max_size == 0) return @constCast(&[_]u8{});
-    if (path.len == 0) return error.FileNotFound;
-    var path_buf: [MAX_PATH_LEN]u8 = undefined;
-    if (path.len >= path_buf.len) return error.PathTooLong;
-    const zpath = output.toPathZ(path, &path_buf) orelse
-        return error.InvalidPath;
-
-    const fd_res = linux.open(
-        zpath.ptr,
-        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
-        0,
-    );
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) {
-        return if (linux.errno(fd_res) == .NOENT)
-            error.FileNotFound
-        else
-            error.CannotOpenFile;
-    }
-    const fd: i32 = @intCast(fd_signed);
-    defer _ = linux.close(fd);
-
-    const end_offset = linux.lseek(fd, 0, linux.SEEK.END);
-    _ = linux.lseek(fd, 0, linux.SEEK.SET);
-    const end_signed: isize = @bitCast(end_offset);
-    var file_size: usize = max_size;
-    if (end_signed > 0) {
-        const actual_size: usize = @intCast(end_signed);
-        if (actual_size > max_size) return error.FileTooLarge;
-        file_size = actual_size;
-    }
-    const alloc_size = std.mem.alignForward(
-        usize,
-        file_size,
-        DEV_MEM_PAGE_SIZE,
-    );
-
-    if (end_signed > 0) {
-        const file_map_res = linux.mmap(
-            null,
-            alloc_size,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE },
-            fd,
-            0,
-        );
-        if (linux.errno(file_map_res) == .SUCCESS) {
-            const mapped: [*]u8 = @ptrFromInt(file_map_res);
-            return mapped[0..file_size];
-        }
-    }
-
-    const anon_res = linux.mmap(
-        null,
-        alloc_size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    );
-    if (linux.errno(anon_res) != .SUCCESS) return error.OutOfMemory;
-    const buf: [*]u8 = @ptrFromInt(anon_res);
-    var total_read: usize = 0;
-    while (total_read < file_size) {
-        const rem = file_size - total_read;
-        const read_res = linux.read(fd, buf + total_read, rem);
-        const r_signed: isize = @bitCast(read_res);
-        if (r_signed < 0 and linux.errno(read_res) == .INTR) continue;
-        if (r_signed <= 0) break;
-        total_read += @intCast(r_signed);
-    }
-    if (total_read == 0) {
-        _ = linux.munmap(buf, alloc_size);
-        return @constCast(&[_]u8{});
-    }
-    const used_alloc = std.mem.alignForward(
-        usize,
-        total_read,
-        DEV_MEM_PAGE_SIZE,
-    );
-    if (used_alloc < alloc_size) {
-        _ = linux.munmap(buf + used_alloc, alloc_size - used_alloc);
-    }
-    return buf[0..total_read];
-}
-
-pub fn unmapBinaryFile(slice: []const u8) void {
-    if (slice.len > 0) {
-        const alloc_size = std.mem.alignForward(
-            usize,
-            slice.len,
-            DEV_MEM_PAGE_SIZE,
-        );
-        _ = linux.munmap(@constCast(slice.ptr), alloc_size);
-    }
-}
-
-pub fn zeroAndUnmapBinaryFile(slice: []u8) void {
-    if (slice.len > 0) {
-        std.crypto.secureZero(u8, slice);
-        unmapBinaryFile(slice);
-    }
-}
-
-pub fn fileExistsPath(path: [*:0]const u8) bool {
-    const fd_res = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed >= 0) {
-        _ = linux.close(@intCast(fd_signed));
-        return true;
-    }
-    return false;
-}
-
-pub fn appendFileLine(path: [*:0]const u8, line: []const u8) !void {
-    const flags: linux.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .APPEND = true,
-        .CLOEXEC = true,
-    };
-    const fd_res = linux.open(path, flags, PRIVATE_FILE_MODE);
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return error.CannotOpenFile;
-    const fd: i32 = @intCast(fd_signed);
-    defer _ = linux.close(fd);
-
-    const need_nl = line.len == 0 or line[line.len - 1] != '\n';
-    var owned: ?[]u8 = null;
-    defer if (owned) |buf| std.heap.page_allocator.free(buf);
-    const payload: []const u8 = if (need_nl) blk: {
-        const b = try std.heap.page_allocator.alloc(u8, line.len + 1);
-        owned = b;
-        @memcpy(b[0..line.len], line);
-        b[line.len] = '\n';
-        break :blk b;
-    } else line;
-
-    var written: usize = 0;
-    while (written < payload.len) {
-        const rc = linux.write(
-            fd,
-            payload.ptr + written,
-            payload.len - written,
-        );
-        const signed_rc: isize = @bitCast(rc);
-        if (signed_rc < 0 and linux.errno(rc) == .INTR) continue;
-        if (signed_rc <= 0) return error.WriteFailed;
-        written += @intCast(signed_rc);
-    }
 }
 
 pub fn runSubprocess(argv: [*:null]const ?[*:0]const u8) u32 {
@@ -460,6 +318,7 @@ pub fn loadRuntimeSystemConfig() sysconfig.SystemConfig {
 test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     std.testing.refAllDecls(@This());
     _ = flock;
+    _ = io;
     _ = registry;
     _ = output;
 
@@ -477,6 +336,8 @@ test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     try t.expect(isSafeStoragePath(dir ++ "/a.img", dir));
     try t.expect(!isSafeStoragePath(dir ++ "-evil/a.img", dir));
     try t.expect(!isSafeStoragePath("/tmp-evil/a.img", dir));
+    try t.expect(!isSafeStoragePathWithTmp("/tmp/a.img", dir, false));
+    try t.expect(isSafeStoragePathWithTmp("/tmp/a.img", dir, true));
     try t.expect(!isSafeStoragePath(dir ++ "/a\x00b", dir));
     try t.expect(!isSafeStoragePath(dir ++ "/a\x1fb", dir));
     try t.expect(!isSafeStoragePath(dir ++ "/a\x7fb", dir));

@@ -9,6 +9,7 @@ const api = @import("../api.zig");
 const board_store = @import("../board/store.zig");
 const common = @import("../common.zig");
 const fence = @import("../agent/fence.zig");
+const firewall = @import("../net/firewall.zig");
 const net_http = @import("../net/http.zig");
 const registry = @import("../registry.zig");
 const sysconfig = @import("../sysconfig.zig");
@@ -135,6 +136,12 @@ pub fn triggerAndonCordAtPaths(
             break :blk null;
         };
         contained = true;
+        // DSX-041 / DSX-051: immediately drop & flush conntrack on jail.
+        if (!builtin.is_test) {
+            firewall.applyHostFirewall(child_cid, "", .none, 0) catch |e| {
+                common.printApiError("Warning: Revoke jailed child net", e);
+            };
+        }
         if (hold_tr == null or hold_tr.?.prev_mode != .jail) {
             const sys_cfg = common.loadRuntimeSystemConfig();
             const sdir = paths.snapshots_dir orelse sys_cfg.snapshotsDir();
@@ -250,20 +257,24 @@ fn trapKindFromCode(code: u32) TripwireKind {
     };
 }
 
+/// Returns the `waitEvent` flags for draining M-mode security trap events.
+/// Passes `WAIT_EVENT_SECURITY_TRAP_FLAG` in `flags` (never `target_cid`) so
+/// `/dev/diosix` `handle_wait_event` (`DSX-084`) accepts `target_cid = 0`.
+pub fn securityTrapWaitFlags() u64 {
+    return api.WAIT_EVENT_FLAG_NOHANG | api.WAIT_EVENT_SECURITY_TRAP_FLAG;
+}
+
 /// Drains queued M-mode `child_security_trap` events and fires the Andon cord.
 pub fn pollAndActOnMmodeTraps(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
 ) usize {
     if (builtin.is_test or client.dev_fd == null) return 0;
-    const flag: usize = @intCast(api.WAIT_EVENT_SECURITY_TRAP_FLAG);
+    const wait_flags = securityTrapWaitFlags();
     const trap_ev_type: u32 = @backingInt(api.EventType.child_security_trap);
     var handled: usize = 0;
     while (handled < MAX_MMODE_DRAIN) : (handled += 1) {
-        const ev = client.waitEvent(
-            flag,
-            api.WAIT_EVENT_FLAG_NOHANG,
-        ) catch break;
+        const ev = client.waitEvent(0, wait_flags) catch break;
         if (ev.event_type != trap_ev_type) continue;
         const kind = trapKindFromCode(ev.exit_code);
         const sub: u32 = ev.exit_code >> 8;
@@ -297,6 +308,7 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const ev_p = "/tmp/dsx-test-tw-events.jsonl";
+    const ev_k = "/tmp/dsx-test-tw-events.jsonl.key";
     const ev_lk = "/tmp/dsx-test-tw-events.jsonl.lock";
     const ev_rot = "/tmp/dsx-test-tw-events.jsonl.1";
     const lk_p = "/tmp/dsx-test-tw.lock";
@@ -306,7 +318,7 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     const bp_p = "/tmp/dsx-test-tw-board-pol.toml";
     const r_p = "/tmp/dsx-test-tw-reg.toml";
     const cleanup = [_][]const u8{
-        ev_p, ev_lk, ev_rot, lk_p, h_p, hl_p, b_p, bp_p, r_p,
+        ev_p, ev_k, ev_lk, ev_rot, lk_p, h_p, hl_p, b_p, bp_p, r_p,
     };
     fence.wipeStatePaths(&cleanup);
     defer fence.wipeStatePaths(&cleanup);
@@ -355,4 +367,9 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     var bad = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
     defer bad.deinit(t.allocator);
     try t.expect(!bad.chain_valid);
+
+    // Wave A hook: security trap bit must live in `flags`, not `target_cid`.
+    const wf = securityTrapWaitFlags();
+    try t.expect((wf & api.WAIT_EVENT_FLAG_NOHANG) != 0);
+    try t.expect((wf & api.WAIT_EVENT_SECURITY_TRAP_FLAG) != 0);
 }

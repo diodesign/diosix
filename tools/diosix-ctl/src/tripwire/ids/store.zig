@@ -129,11 +129,13 @@ pub const FlowRow = struct {
 pub const FlowSample = struct {
     cid: usize,
     tx_bytes: u64,
+    is_protected: bool = false,
 };
 
 pub const SpikeFinding = struct {
     cid: usize,
     delta_bytes: u64,
+    is_protected: bool = false,
 };
 
 fn readFlowRows(allocator: std.mem.Allocator, path: []const u8) ![]FlowRow {
@@ -235,6 +237,7 @@ pub fn updateFlowAndDetectSpikes(
             try spikes_out.append(allocator, .{
                 .cid = s.cid,
                 .delta_bytes = eval_delta,
+                .is_protected = s.is_protected,
             });
         }
         try next.append(allocator, row);
@@ -307,6 +310,7 @@ pub fn isCidCurrentlyJailed(
 pub const MissedHbFinding = struct {
     cid: usize,
     age_sec: i64,
+    is_protected: bool = false,
 };
 
 pub fn scanMissedHeartbeatsAtPaths(
@@ -355,13 +359,16 @@ pub fn scanMissedHeartbeatsAtPaths(
             holds_lock_path,
             row.cid,
         );
-        if (!prot and !jailed and row.last_ts > 0 and !row.alerted and
+        // DSX-090: monitor protected/Steward VMs in alert-only mode instead of
+        // blinding IDS to compromised Stewards or trusted VMs.
+        if (!jailed and row.last_ts > 0 and !row.alerted and
             now_ts > row.last_ts and now_ts - row.last_ts > timeout_sec)
         {
             updated.alerted = true;
             try out_missed.append(allocator, .{
                 .cid = row.cid,
                 .age_sec = now_ts - row.last_ts,
+                .is_protected = prot,
             });
         }
         try next.append(allocator, updated);
@@ -413,10 +420,14 @@ test "ids store boundary spike, live containment & missed heartbeat" {
     try common.writePrivateFile(
         reg_p,
         "[[guests]]\ncid = 2\nname = \"alive-2\"\nstatus = \"running\"\n\n" ++
-            "[[guests]]\ncid = 3\nname = \"stopped-3\"\nstatus = \"stopped\"\n",
+            "[[guests]]\ncid = 3\nname = \"stopped-3\"\n" ++
+            "status = \"stopped\"\n\n" ++
+            "[[guests]]\ncid = 4\nname = \"stew-4\"\nstatus = \"running\"\n" ++
+            "steward = true\n",
     );
     try recordChildHeartbeatAtPath(a, hb_p, 2, 100);
     try recordChildHeartbeatAtPath(a, hb_p, 3, 100);
+    try recordChildHeartbeatAtPath(a, hb_p, 4, 100);
     var missed: std.ArrayListUnmanaged(MissedHbFinding) = .empty;
     defer missed.deinit(a);
     try scanMissedHeartbeatsAtPaths(
@@ -430,12 +441,21 @@ test "ids store boundary spike, live containment & missed heartbeat" {
         8,
         &missed,
     );
-    try std.testing.expectEqual(@as(usize, 1), missed.items.len);
+    // DSX-090: both normal child (cid=2) and Steward (cid=4, alert-only) fire.
+    try std.testing.expectEqual(@as(usize, 2), missed.items.len);
     try std.testing.expectEqual(@as(usize, 2), missed.items[0].cid);
+    try std.testing.expect(!missed.items[0].is_protected);
+    try std.testing.expectEqual(@as(usize, 4), missed.items[1].cid);
+    try std.testing.expect(missed.items[1].is_protected);
 
     try purgeCidIdsStateAtPaths(a, hb_p, flow_p, 2);
     const rem = try readHbRows(a, hb_p);
     defer a.free(rem);
-    try std.testing.expectEqual(@as(usize, 0), rem.len);
+    try std.testing.expectEqual(@as(usize, 1), rem.len);
+    try std.testing.expectEqual(@as(usize, 4), rem[0].cid);
+    try purgeCidIdsStateAtPaths(a, hb_p, flow_p, 4);
+    const rem2 = try readHbRows(a, hb_p);
+    defer a.free(rem2);
+    try std.testing.expectEqual(@as(usize, 0), rem2.len);
     std.testing.refAllDecls(@This());
 }

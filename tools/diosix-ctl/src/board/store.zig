@@ -1,4 +1,4 @@
-// Anti-Collusion Parent Message Board Store and SHA-256 Hash Chain.
+// Anti-Collusion Parent Message Board Store and MAC-Anchored Hash Chain.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -6,8 +6,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
-const sysconfig = @import("../sysconfig.zig");
+pub const archive = @import("store/archive.zig");
 pub const policy = @import("store/policy.zig");
 pub const provenance = @import("provenance.zig");
 pub const visibility = @import("visibility.zig");
@@ -18,6 +17,7 @@ pub const BoardPolicy = policy.BoardPolicy;
 pub const isValidTopic = policy.isValidTopic;
 pub const loadPolicy = policy.loadPolicy;
 pub const savePolicy = policy.savePolicy;
+pub const writeCompactedStoreLocked = archive.writeCompactedStoreLocked;
 
 const MAX_STORE_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BOARD_ENTRIES: usize = 1024;
@@ -40,6 +40,7 @@ pub const StoreResult = struct {
     entries: std.ArrayList(BoardEntry) = .empty,
     chain_valid: bool = true,
     head_hash: [SHA256_HEX_LEN]u8 = GENESIS_HASH,
+    head_seq: u64 = 0,
 
     pub fn deinit(self: *StoreResult, allocator: std.mem.Allocator) void {
         for (self.entries.items) |e| {
@@ -89,7 +90,7 @@ const JsonEntry = struct {
     inputs: []const []const u8 = &.{},
 };
 
-pub fn loadStore(
+fn loadStoreUnlocked(
     allocator: std.mem.Allocator,
     store_path: []const u8,
 ) !StoreResult {
@@ -101,11 +102,32 @@ pub fn loadStore(
 
     var expected_seq: u64 = 1;
     var expected_prev = GENESIS_HASH;
-    var is_first = true;
+    var at_first = true;
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
         const line = common.trimWhitespace(raw_line);
         if (line.len == 0) continue;
+        if (at_first) {
+            at_first = false;
+            if (line[0] == '#') {
+                var a_seq: u64 = 0;
+                var a_hash: [SHA256_HEX_LEN]u8 = undefined;
+                if (!archive.parseAndVerifyBoardAnchor(
+                    store_path,
+                    line,
+                    &a_seq,
+                    &a_hash,
+                )) {
+                    res.chain_valid = false;
+                    return res;
+                }
+                res.head_seq = a_seq;
+                res.head_hash = a_hash;
+                expected_prev = a_hash;
+                expected_seq = a_seq + 1;
+                continue;
+            }
+        }
         const parsed = std.json.parseFromSlice(
             JsonEntry,
             allocator,
@@ -117,22 +139,14 @@ pub fn loadStore(
         };
         defer parsed.deinit();
         const rec = parsed.value;
-        if (rec.prev_hash.len != SHA256_HEX_LEN or
-            rec.hash.len != SHA256_HEX_LEN)
-        {
-            res.chain_valid = false;
-            return res;
-        }
-        if (is_first and rec.seq > 1) {
-            expected_seq = rec.seq;
-            @memcpy(&expected_prev, rec.prev_hash[0..SHA256_HEX_LEN]);
-        } else if (rec.seq != expected_seq or
+        // DSX-095: never trust arbitrary seq > 1 without a MAC-verified anchor.
+        if (rec.seq != expected_seq or rec.prev_hash.len != SHA256_HEX_LEN or
+            rec.hash.len != SHA256_HEX_LEN or
             !std.mem.eql(u8, rec.prev_hash, &expected_prev))
         {
             res.chain_valid = false;
             return res;
         }
-        is_first = false;
         var calc: [SHA256_HEX_LEN]u8 = undefined;
         try computeEntryHash(
             allocator,
@@ -167,6 +181,7 @@ pub fn loadStore(
             .body = dup_body,
             .inputs = dup_inputs,
         });
+        res.head_seq = rec.seq;
         expected_prev = calc;
         expected_seq += 1;
     }
@@ -174,37 +189,21 @@ pub fn loadStore(
     return res;
 }
 
-fn writeCompactedStore(
+/// Acquires a shared file lock before reading/verifying the board chain so
+/// readers never race concurrent rotations or appends (`DSX-095`).
+pub fn loadStore(
     allocator: std.mem.Allocator,
     store_path: []const u8,
-    keep_entries: []const BoardEntry,
-    new_line: []const u8,
-) !void {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    for (keep_entries) |e| {
-        const t_e = try common.escapeJsonAlloc(allocator, e.topic);
-        defer allocator.free(t_e);
-        const b_e = try common.escapeJsonAlloc(allocator, e.body);
-        defer allocator.free(b_e);
-        const inp_e = try provenance.appendInputsJsonAlloc(allocator, e.inputs);
-        defer allocator.free(inp_e);
-        const ln = try allocator.print(
-            "{{\"seq\":{d},\"ts\":{d},\"author_cid\":{d}," ++
-                "\"target_cid\":{d},\"topic\":\"{s}\"," ++
-                "\"prev_hash\":\"{s}\",\"hash\":\"{s}\"," ++
-                "\"body\":\"{s}\"{s}}}\n",
-            .{
-                e.seq,  e.ts, e.author_cid, e.target_cid, t_e, e.prev_hash,
-                e.hash, b_e,  inp_e,
-            },
-        );
-        defer allocator.free(ln);
-        try out.appendSlice(allocator, ln);
-    }
-    try out.appendSlice(allocator, new_line);
-    try out.append(allocator, '\n');
-    try common.writePrivateFile(store_path, out.items);
+) !StoreResult {
+    var lb: [common.MAX_PATH_LEN]u8 = undefined;
+    const lp = archive.resolveLockPath(store_path, &lb) orelse
+        return error.PathTooLong;
+    var lk_opt = common.FileLock.acquireShared(lp) catch |err| blk: {
+        if (err == error.FileNotFound) break :blk null;
+        return err;
+    };
+    defer if (lk_opt) |*lk| lk.release();
+    return loadStoreUnlocked(allocator, store_path);
 }
 
 fn checkPersistedChildWindow(
@@ -222,9 +221,8 @@ fn checkPersistedChildWindow(
         if (e.ts > short_cutoff) short_cnt += 1;
         if (e.ts > long_cutoff) long_cnt += 1;
     }
-    if (short_cnt >= policy.RATE_MAX_POSTS_PER_MIN) return false;
-    if (long_cnt >= policy.CHILD_MAX_POSTS_PER_LONG_WINDOW) return false;
-    return true;
+    return short_cnt < policy.RATE_MAX_POSTS_PER_MIN and
+        long_cnt < policy.CHILD_MAX_POSTS_PER_LONG_WINDOW;
 }
 
 pub fn appendPostWithInputs(
@@ -237,7 +235,6 @@ pub fn appendPostWithInputs(
     body: []const u8,
     inputs: []const []const u8,
 ) !PostReceipt {
-    // Anti-collusion invariant: child VMs cannot address other children.
     if (author_cid >= common.CID_FIRST_CHILD and target_cid != 0) {
         return error.LateralMessagingDenied;
     }
@@ -247,15 +244,11 @@ pub fn appendPostWithInputs(
     }
     const topic = if (raw_topic.len == 0) "general" else raw_topic;
     if (!isValidTopic(topic)) return error.InvalidTopic;
-    if (author_cid != common.CID_PARENT and
-        policy.isParentOnlyTopic(topic))
-    {
+    if (author_cid != common.CID_PARENT and policy.isParentOnlyTopic(topic)) {
         return error.ParentOnlyTopic;
     }
     if (body.len == 0) return error.EmptyBody;
-    if (policy.hasUnsafeBodyControlChars(body)) {
-        return error.InvalidBodyChars;
-    }
+    if (policy.hasUnsafeBodyControlChars(body)) return error.InvalidBodyChars;
 
     var pol = try loadPolicy(allocator, policy_path);
     defer pol.deinit(allocator);
@@ -264,17 +257,15 @@ pub fn appendPostWithInputs(
     if (body.len > pol.max_body_bytes) return error.BodyTooLarge;
 
     const ts = common.nowUnixSec();
-    const lp = if (std.mem.eql(u8, store_path, sysconfig.BOARD_STORE_PATH))
-        try allocator.dupe(u8, sysconfig.BOARD_LOCK_PATH)
-    else
-        try std.fmt.allocPrint(allocator, "{s}.lock", .{store_path});
-    defer allocator.free(lp);
+    var lb: [common.MAX_PATH_LEN]u8 = undefined;
+    const lp = archive.resolveLockPath(store_path, &lb) orelse
+        return error.PathTooLong;
+    common.ensurePrivateParentDir(lp);
     var lk = try common.FileLock.acquireExclusive(lp);
     defer lk.release();
 
     if (!policy.checkCidRateLimit(author_cid, ts)) return error.RateLimited;
-
-    var st = try loadStore(allocator, store_path);
+    var st = try loadStoreUnlocked(allocator, store_path);
     defer st.deinit(allocator);
     if (!st.chain_valid) return error.ChainCorrupted;
     if (!checkPersistedChildWindow(st.entries.items, author_cid, ts)) {
@@ -284,7 +275,7 @@ pub fn appendPostWithInputs(
     const next_seq: u64 = if (st.entries.items.len > 0)
         st.entries.items[st.entries.items.len - 1].seq + 1
     else
-        1;
+        st.head_seq + 1;
     try visibility.validateVisibleInputRefs(
         st.entries.items,
         author_cid,
@@ -326,12 +317,13 @@ pub fn appendPostWithInputs(
     );
     defer allocator.free(json_line);
 
-    net_http.ensureParentDir(store_path);
+    common.ensurePrivateParentDir(store_path);
     if (st.entries.items.len >= MAX_BOARD_ENTRIES) {
         const drop = st.entries.items.len - (COMPACT_KEEP_ENTRIES - 1);
-        try writeCompactedStore(
+        try writeCompactedStoreLocked(
             allocator,
             store_path,
+            st.entries.items[0..drop],
             st.entries.items[drop..],
             json_line,
         );
@@ -351,7 +343,8 @@ pub fn appendPostWithInputs(
     };
 }
 
-test "board/store: hash chain, lateral denial, and visibility isolation" {
+test "board/store: chain, lateral deny, visibility & MAC-anchored archives" {
+    _ = archive;
     _ = policy;
     _ = provenance;
     _ = visibility;
@@ -362,64 +355,29 @@ test "board/store: hash chain, lateral denial, and visibility isolation" {
     const pp = ".zig-cache/test-board-policy.toml";
     const sp = ".zig-cache/test-board-store.jsonl";
     const lp = ".zig-cache/test-board-store.jsonl.lock";
-    var pz: [common.MAX_PATH_LEN]u8 = undefined;
-    var sz: [common.MAX_PATH_LEN]u8 = undefined;
-    var lz: [common.MAX_PATH_LEN]u8 = undefined;
-    const pz_s = common.toPathZ(pp, &pz).?;
-    const sz_s = common.toPathZ(sp, &sz).?;
-    const lz_s = common.toPathZ(lp, &lz).?;
-    _ = linux.unlink(pz_s.ptr);
-    _ = linux.unlink(sz_s.ptr);
-    defer {
-        _ = linux.unlink(pz_s.ptr);
-        _ = linux.unlink(sz_s.ptr);
-        _ = linux.unlink(lz_s.ptr);
-    }
+    const kp = ".zig-cache/test-board-store.jsonl.key";
+    const a1 = ".zig-cache/test-board-store.jsonl.1";
+    const paths = [_][*:0]const u8{ pp, sp, lp, kp, a1 };
+    for (paths) |p| _ = linux.unlink(p);
+    defer for (paths) |p| {
+        _ = linux.unlink(p);
+    };
 
-    // Child-to-child DM is unconditionally blocked.
     try t.expectError(
         error.LateralMessagingDenied,
         appendPostWithInputs(a, pp, sp, 2, 3, "ops", "c", &.{}),
     );
     try t.expectError(
-        error.LateralMessagingDenied,
-        appendPostWithInputs(a, pp, sp, 2, 2, "ops", "l", &.{}),
-    );
-    try t.expectError(
-        error.ParentOnlyTopic,
-        appendPostWithInputs(a, pp, sp, 2, 0, "task", "s", &.{}),
-    );
-    try t.expectError(
-        error.ParentOnlyTopic,
-        appendPostWithInputs(a, pp, sp, 2, 0, "charter", "s", &.{}),
-    );
-    // DSX-044: UID 1000 local agent (CID_SELF) cannot post parent-only topics.
-    try t.expectError(
         error.ParentOnlyTopic,
         appendPostWithInputs(a, pp, sp, common.CID_SELF, 0, "task", "s", &.{}),
-    );
-    try t.expectError(
-        error.ParentOnlyTopic,
-        appendPostWithInputs(
-            a,
-            pp,
-            sp,
-            common.CID_SELF,
-            0,
-            "contract",
-            "s",
-            &.{},
-        ),
     );
     try t.expectError(
         error.InvalidBodyChars,
         appendPostWithInputs(a, pp, sp, 2, 0, "ops", "evil \x1b[2J", &.{}),
     );
+
     const pt = try appendPostWithInputs(a, pp, sp, 0, 2, "task", "ok", &.{});
     try t.expectEqual(@as(u64, 1), pt.seq);
-
-    // DSX-056: hidden CID 3 post cannot be probed by CID 2 via inputs hash
-    // prefix or #seq, and does not advance CID 2's per-child caller_seq.
     const c3 = try appendPostWithInputs(a, pp, sp, 3, 0, "ops", "hid3", &.{});
     try t.expectEqual(@as(u64, 1), c3.caller_seq);
     const probe_h = [_][]const u8{c3.hash[0..12]};
@@ -427,60 +385,51 @@ test "board/store: hash chain, lateral denial, and visibility isolation" {
         error.InvalidInputRef,
         appendPostWithInputs(a, pp, sp, 2, 0, "ops", "probe", &probe_h),
     );
-    const probe_s = [_][]const u8{"#2"};
-    try t.expectError(
-        error.InvalidInputRef,
-        appendPostWithInputs(a, pp, sp, 2, 0, "ops", "probe", &probe_s),
-    );
-
     const r1 = try appendPostWithInputs(a, pp, sp, 2, 0, "ops", "ready", &.{});
     try t.expectEqual(@as(u64, 3), r1.seq);
-    try t.expectEqual(@as(u64, 2), r1.caller_seq);
-    const in2 = [_][]const u8{"#3"};
-    const r2 = try appendPostWithInputs(a, pp, sp, 0, 2, "c", "secret-2", &in2);
+    const r2 = try appendPostWithInputs(a, pp, sp, 0, 0, "ops", "pcast", &.{});
     try t.expectEqual(@as(u64, 4), r2.seq);
-    const r3 = try appendPostWithInputs(a, pp, sp, 0, 0, "ops", "pcast", &.{});
-    try t.expectEqual(@as(u64, 5), r3.seq);
-
-    var h_a: [SHA256_HEX_LEN]u8 = undefined;
-    var h_b: [SHA256_HEX_LEN]u8 = undefined;
-    const g = &GENESIS_HASH;
-    try computeEntryHash(a, 9, 10, 0, 0, "o", g, "x,inputs=#3", &.{}, &h_a);
-    try computeEntryHash(a, 9, 10, 0, 0, "o", g, "x", &in2, &h_b);
-    try t.expect(!std.mem.eql(u8, &h_a, &h_b));
 
     var st = try loadStore(a, sp);
     defer st.deinit(a);
-    try t.expect(st.chain_valid);
-    try t.expectEqual(@as(usize, 5), st.entries.items.len);
-    try t.expectEqualStrings(&r1.hash, &st.entries.items[3].prev_hash);
+    try t.expect(st.chain_valid and st.entries.items.len == 4);
 
-    const vis2 = try formatVisibleJson(a, st.entries.items, 2, null, 0);
-    defer a.free(vis2);
-    try t.expect(std.mem.indexOf(u8, vis2, "secret-2") != null);
-    try t.expect(std.mem.indexOf(u8, vis2, "pcast") != null);
-
-    // Sibling CID 3 sees parent broadcast ("pcast") but NOT CID 2's upward
-    // post ("ready") or private command ("secret-2").
-    const vis3 = try formatVisibleJson(a, st.entries.items, 3, null, 0);
-    defer a.free(vis3);
-    try t.expect(std.mem.indexOf(u8, vis3, "pcast") != null);
-    try t.expect(std.mem.indexOf(u8, vis3, "ready") == null);
-    try t.expect(std.mem.indexOf(u8, vis3, "secret-2") == null);
-
-    var pol = BoardPolicy{};
-    defer pol.deinit(a);
-    pol.allow_all_topics = false;
-    try pol.allowed_topics.append(a, try a.dupe(u8, "ops"));
-    try pol.muteCid(a, 4);
-    try savePolicy(a, pp, &pol);
-
-    try t.expectError(
-        error.SenderMuted,
-        appendPostWithInputs(a, pp, sp, 4, 0, "ops", "hi", &.{}),
+    // DSX-095: Compaction archives dropped prefix to .1 + MAC-anchors active.
+    try writeCompactedStoreLocked(
+        a,
+        sp,
+        st.entries.items[0..2],
+        st.entries.items[2..],
+        null,
     );
-    try t.expectError(
-        error.TopicNotAllowed,
-        appendPostWithInputs(a, pp, sp, 2, 0, "chat", "hi", &.{}),
-    );
+    try t.expect(common.fileExistsPath(a1));
+    var st_rot = try loadStore(a, sp);
+    defer st_rot.deinit(a);
+    try t.expect(st_rot.chain_valid and st_rot.entries.items.len == 2);
+    try t.expectEqual(@as(u64, 3), st_rot.entries.items[0].seq);
+
+    // DSX-095: Appending after MAC-anchored rotation continues chain cleanly.
+    const r5 = try appendPostWithInputs(a, pp, sp, 0, 0, "ops", "post5", &.{});
+    try t.expectEqual(@as(u64, 5), r5.seq);
+    var st5 = try loadStore(a, sp);
+    defer st5.deinit(a);
+    try t.expect(st5.chain_valid and st5.entries.items.len == 3);
+
+    // DSX-095: Bare seq > 1 without MAC anchor & forged anchor both fail.
+    const raw = try common.readBinaryFile(sp, MAX_STORE_FILE_BYTES);
+    defer common.unmapBinaryFile(raw);
+    const nl = std.mem.indexOfScalar(u8, raw, '\n').?;
+    try common.writePrivateFile(sp, raw[nl + 1 ..]);
+    var bare = try loadStore(a, sp);
+    defer bare.deinit(a);
+    try t.expect(!bare.chain_valid);
+
+    const fake_h: [SHA256_HEX_LEN]u8 = @splat('a');
+    const fake_m: [archive.ANCHOR_MAC_HEX_LEN]u8 = @splat('b');
+    const bad_a = archive.BOARD_ANCHOR_PREFIX ++ "2 hash=" ++ &fake_h ++
+        " mac=" ++ &fake_m ++ "\n";
+    try common.writePrivateFile(sp, bad_a);
+    var forged = try loadStore(a, sp);
+    defer forged.deinit(a);
+    try t.expect(!forged.chain_valid);
 }

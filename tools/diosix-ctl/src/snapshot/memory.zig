@@ -13,6 +13,9 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const loader = @import("../loader.zig");
+const snap_auth = @import("auth.zig");
+
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const SNAP_MEM_MAGIC = "DSXMEM01";
 pub const SNAP_RECORD_HDR_LEN: usize = 12;
@@ -87,13 +90,70 @@ fn writeAllMem(fd: i32, data: []const u8) !void {
     while (written < data.len) {
         const rc = linux.write(fd, data.ptr + written, data.len - written);
         const signed_rc: isize = @bitCast(rc);
+        if (signed_rc == E_INTR) continue;
         if (signed_rc <= 0) return error.SnapshotWriteFailed;
         written += @intCast(signed_rc);
     }
 }
 
-/// Dumps non-zero 4 KiB pages of child `cid` into `mem_path`, returning the
-/// count of saved pages. Safe no-op when `client.fd < 0` or in unit tests.
+fn fsyncRetry(fd: i32) !void {
+    while (true) {
+        const rc: isize = @bitCast(linux.fsync(fd));
+        if (rc == E_INTR) continue;
+        if (rc < 0) return error.SnapshotWriteFailed;
+        return;
+    }
+}
+
+/// Validates a `.mem` checkpoint buffer's header, `base_gpa` alignment and
+/// overflow bounds, and sparse record offsets without wraparound (DSX-048).
+pub fn validateSnapshotMemBytes(
+    data: []const u8,
+    base_gpa: usize,
+    ram_mb: usize,
+) !struct { eff_base: usize, total_bytes: usize } {
+    if (data.len < SNAP_MEM_MAGIC.len or
+        !std.mem.eql(u8, data[0..SNAP_MEM_MAGIC.len], SNAP_MEM_MAGIC))
+    {
+        return error.InvalidSnapshot;
+    }
+    const eff_ram_mb = if (ram_mb > 0) ram_mb else 256;
+    const total_bytes = std.math.mul(usize, eff_ram_mb, 1024 * 1024) catch
+        return error.InvalidRamSize;
+    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
+    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
+    if ((eff_base & (PAGE_BYTES - 1)) != 0) return error.InvalidSnapshot;
+    _ = std.math.add(usize, eff_base, total_bytes) catch
+        return error.InvalidSnapshot;
+
+    var check_pos: usize = SNAP_MEM_MAGIC.len;
+    while (check_pos + SNAP_RECORD_HDR_LEN <= data.len) {
+        const gpa_off = std.math.cast(
+            usize,
+            std.mem.readInt(u64, data[check_pos..][0..8], .little),
+        ) orelse return error.InvalidSnapshot;
+        const page_len: usize = @intCast(
+            std.mem.readInt(u32, data[check_pos + 8 ..][0..4], .little),
+        );
+        check_pos += SNAP_RECORD_HDR_LEN;
+        const next_pos = std.math.add(usize, check_pos, page_len) catch
+            return error.InvalidSnapshot;
+        if (page_len != PAGE_BYTES or next_pos > data.len or
+            (gpa_off & (PAGE_BYTES - 1)) != 0 or
+            gpa_off >= total_bytes or
+            total_bytes - gpa_off < PAGE_BYTES)
+        {
+            return error.InvalidSnapshot;
+        }
+        check_pos = next_pos;
+    }
+    if (check_pos != data.len) return error.InvalidSnapshot;
+    return .{ .eff_base = eff_base, .total_bytes = total_bytes };
+}
+
+/// Dumps non-zero 4 KiB pages of child `cid` atomically into `mem_path`
+/// (`0o600`, `O_CREAT | O_EXCL | O_NOFOLLOW` temp file + `fsync` + `rename`),
+/// enforcing `fstatfs` disk-space headroom and forensic caps (DSX-048).
 pub fn dumpChildRamPages(
     client: *api.DiosixClient,
     cid: usize,
@@ -107,30 +167,73 @@ pub fn dumpChildRamPages(
         return 0;
     }
 
+    const total_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch
+        return error.InvalidRamSize;
+    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
+    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
+    if ((eff_base & (PAGE_BYTES - 1)) != 0) return error.InvalidSnapshot;
+    _ = std.math.add(usize, eff_base, total_bytes) catch
+        return error.InvalidSnapshot;
+
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const z_path = common.toPathZ(mem_path, &z_buf) orelse
         return error.PathTooLong;
+    var rnd: [8]u8 = undefined;
+    common.generateEntropyBytes(&rnd) catch return error.SnapshotWriteFailed;
+    var rnd_hex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rnd_hex);
+    var tmp_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const tmp_z = std.mem.printSentinel(
+        &tmp_z_buf,
+        "{s}.tmp.{s}",
+        .{ mem_path, &rnd_hex },
+        0,
+    ) catch return error.PathTooLong;
+
     const fd_res = linux.open(
-        z_path.ptr,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        tmp_z.ptr,
+        .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
         common.PRIVATE_FILE_MODE,
     );
     const fd_signed: isize = @bitCast(fd_res);
     if (fd_signed < 0) return error.SnapshotWriteFailed;
     const fd: i32 = @intCast(fd_signed);
-    defer _ = linux.close(fd);
+    var committed = false;
+    defer {
+        _ = linux.close(fd);
+        if (!committed) _ = linux.unlink(tmp_z.ptr);
+    }
+
+    if (snap_auth.availableBytesForFd(fd)) |avail| {
+        if (!snap_auth.hasEnoughDiskHeadroom(avail, PAGE_BYTES)) {
+            return error.NoSpaceLeft;
+        }
+    }
+    const is_forensic = std.mem.indexOf(u8, mem_path, "forensic") != null;
+    const max_dump_bytes: usize = if (is_forensic)
+        snap_auth.MAX_FORENSIC_DUMP_BYTES
+    else
+        MAX_SNAPSHOT_RAM_BYTES;
 
     try writeAllMem(fd, SNAP_MEM_MAGIC);
 
-    const total_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch
-        return error.InvalidRamSize;
-    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
-    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
     const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
     var saved_pages: usize = 0;
+    var bytes_written: usize = SNAP_MEM_MAGIC.len;
     var chunk_off: usize = 0;
 
     while (chunk_off < total_bytes) : (chunk_off += CHUNK_BYTES) {
+        if (snap_auth.availableBytesForFd(fd)) |avail| {
+            if (!snap_auth.hasEnoughDiskHeadroom(avail, CHUNK_BYTES)) {
+                return error.NoSpaceLeft;
+            }
+        }
         const chunk_sz: usize = @min(CHUNK_BYTES, total_bytes - chunk_off);
         const mapped = try client.mapChildMemory(
             cid,
@@ -145,6 +248,12 @@ pub fn dumpChildRamPages(
         while (page_off + PAGE_BYTES <= chunk_sz) : (page_off += PAGE_BYTES) {
             const page = mapped[page_off .. page_off + PAGE_BYTES];
             if (!isPageAllZero(page)) {
+                const next_w = std.math.add(
+                    usize,
+                    bytes_written,
+                    SNAP_RECORD_HDR_LEN + PAGE_BYTES,
+                ) catch return error.NoSpaceLeft;
+                if (next_w > max_dump_bytes) return error.NoSpaceLeft;
                 var rec_hdr: [SNAP_RECORD_HDR_LEN]u8 = undefined;
                 std.mem.writeInt(
                     u64,
@@ -160,10 +269,15 @@ pub fn dumpChildRamPages(
                 );
                 try writeAllMem(fd, &rec_hdr);
                 try writeAllMem(fd, page);
+                bytes_written = next_w;
                 saved_pages += 1;
             }
         }
     }
+    try fsyncRetry(fd);
+    const ren_s: isize = @bitCast(linux.rename(tmp_z.ptr, z_path.ptr));
+    if (ren_s < 0) return error.SnapshotWriteFailed;
+    committed = true;
     return saved_pages;
 }
 
@@ -185,40 +299,9 @@ pub fn restoreChildRamPages(
     const data = try common.readBinaryFile(mem_path, MAX_SNAPSHOT_RAM_BYTES);
     defer common.unmapBinaryFile(data);
 
-    if (data.len < SNAP_MEM_MAGIC.len or
-        !std.mem.eql(u8, data[0..SNAP_MEM_MAGIC.len], SNAP_MEM_MAGIC))
-    {
-        return error.InvalidSnapshot;
-    }
-
-    const eff_ram_mb = if (ram_mb > 0) ram_mb else 256;
-    const total_bytes = std.math.mul(usize, eff_ram_mb, 1024 * 1024) catch
-        return error.InvalidRamSize;
-    if (total_bytes > MAX_SNAPSHOT_RAM_BYTES) return error.InvalidRamSize;
-
-    var check_pos: usize = SNAP_MEM_MAGIC.len;
-    while (check_pos + SNAP_RECORD_HDR_LEN <= data.len) {
-        const gpa_off = std.math.cast(
-            usize,
-            std.mem.readInt(u64, data[check_pos..][0..8], .little),
-        ) orelse return error.InvalidSnapshot;
-        const page_len: usize = @intCast(
-            std.mem.readInt(u32, data[check_pos + 8 ..][0..4], .little),
-        );
-        check_pos += SNAP_RECORD_HDR_LEN;
-        const next_pos = std.math.add(usize, check_pos, page_len) catch
-            return error.InvalidSnapshot;
-        if (page_len != PAGE_BYTES or next_pos > data.len or
-            (gpa_off & (PAGE_BYTES - 1)) != 0 or
-            gpa_off + PAGE_BYTES > total_bytes)
-        {
-            return error.InvalidSnapshot;
-        }
-        check_pos = next_pos;
-    }
-    if (check_pos != data.len) return error.InvalidSnapshot;
-
-    const eff_base = if (base_gpa > 0) base_gpa else GUEST_BASE_GPA;
+    const validated = try validateSnapshotMemBytes(data, base_gpa, ram_mb);
+    const eff_base = validated.eff_base;
+    const total_bytes = validated.total_bytes;
     const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
 
     var chunk_off: usize = 0;
@@ -311,13 +394,49 @@ pub fn parseSnapMetadata(content: []const u8) SavedVmMeta {
     return meta;
 }
 
-test "snapshot/memory: isPageAllZero and parseSnapMetadata" {
+test "snapshot/memory: DSX-048 rejects wrapping gpa_off & misaligned base" {
+    _ = snap_auth;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     var page: [PAGE_BYTES]u8 = @splat(0);
     try testing.expect(isPageAllZero(&page));
     page[123] = 1;
     try testing.expect(!isPageAllZero(&page));
+
+    // Craft `.mem` with gpa_off = 0xffff_ffff_ffff_f000 (wraps + PAGE_BYTES).
+    var bad_mem: [SNAP_MEM_MAGIC.len + SNAP_RECORD_HDR_LEN + PAGE_BYTES]u8 =
+        @splat(0);
+    @memcpy(bad_mem[0..SNAP_MEM_MAGIC.len], SNAP_MEM_MAGIC);
+    std.mem.writeInt(
+        u64,
+        bad_mem[SNAP_MEM_MAGIC.len..][0..8],
+        0xffff_ffff_ffff_f000,
+        .little,
+    );
+    std.mem.writeInt(
+        u32,
+        bad_mem[SNAP_MEM_MAGIC.len + 8 ..][0..4],
+        @intCast(PAGE_BYTES),
+        .little,
+    );
+    try testing.expectError(
+        error.InvalidSnapshot,
+        validateSnapshotMemBytes(&bad_mem, GUEST_BASE_GPA, 256),
+    );
+    // Unaligned and wrapping base_gpa MUST fail.
+    try testing.expectError(
+        error.InvalidSnapshot,
+        validateSnapshotMemBytes(SNAP_MEM_MAGIC, GUEST_BASE_GPA + 1, 256),
+    );
+    try testing.expectError(
+        error.InvalidSnapshot,
+        validateSnapshotMemBytes(
+            SNAP_MEM_MAGIC,
+            std.math.maxInt(usize) - (PAGE_BYTES - 1),
+            256,
+        ),
+    );
+    _ = try validateSnapshotMemBytes(SNAP_MEM_MAGIC, GUEST_BASE_GPA, 256);
 
     const sample =
         \\[snapshot]

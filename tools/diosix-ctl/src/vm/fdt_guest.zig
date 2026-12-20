@@ -60,6 +60,15 @@ fn writeBeU64(buf: []u8, off: usize, val: u64) void {
     std.mem.writeInt(u64, buf[off .. off + 8][0..8], val, .big);
 }
 
+fn addChecked(a: usize, b: usize) ?usize {
+    return std.math.add(usize, a, b) catch null;
+}
+
+fn align4Checked(v: usize) ?usize {
+    if (v > std.math.maxInt(usize) - (FDT_ALIGN - 1)) return null;
+    return std.mem.alignForward(usize, v, FDT_ALIGN);
+}
+
 fn findOrAppendString(
     allocator: std.mem.Allocator,
     strings: *std.ArrayList(u8),
@@ -165,15 +174,16 @@ fn injectChosenInternal(
     const size_strings: usize = readBeU32(dtb, HDR_SIZE_DT_STRINGS);
     const off_rsvmap: usize = readBeU32(dtb, HDR_OFF_MEM_RSVMAP);
 
-    if (total_size > dtb.len or off_struct + size_struct > dtb.len or
-        off_strings + size_strings > dtb.len)
-    {
+    const struct_end = addChecked(off_struct, size_struct) orelse return null;
+    const strings_end = addChecked(off_strings, size_strings) orelse
+        return null;
+    if (total_size > dtb.len or struct_end > dtb.len or strings_end > dtb.len) {
         return null;
     }
 
     const struct_copy = allocator.dupe(
         u8,
-        dtb[off_struct .. off_struct + size_struct],
+        dtb[off_struct..struct_end],
     ) catch return null;
     defer allocator.free(struct_copy);
 
@@ -194,8 +204,9 @@ fn injectChosenInternal(
                 while (cursor < struct_copy.len and struct_copy[cursor] != 0) {
                     cursor += 1;
                 }
+                if (cursor >= struct_copy.len) return null;
                 const name = struct_copy[nstart..cursor];
-                cursor = std.mem.alignForward(usize, cursor + 1, FDT_ALIGN);
+                cursor = align4Checked(cursor + 1) orelse return null;
                 depth += 1;
                 if (depth == 2 and std.mem.eql(u8, name, "chosen")) {
                     in_chosen = true;
@@ -207,41 +218,37 @@ fn injectChosenInternal(
                 depth -|= 1;
             },
             .prop => {
-                if (cursor + FDT_PROP_HEADER_SIZE > struct_copy.len) {
+                const hdr_end = addChecked(cursor, FDT_PROP_HEADER_SIZE) orelse
                     return null;
-                }
+                if (hdr_end > struct_copy.len) return null;
                 const plen: usize = readBeU32(struct_copy, cursor);
                 const noff: usize = readBeU32(struct_copy, cursor + 4);
-                cursor += FDT_PROP_HEADER_SIZE;
-                if (cursor + plen > struct_copy.len) return null;
-                const next_cur = std.mem.alignForward(
-                    usize,
-                    cursor + plen,
-                    FDT_ALIGN,
-                );
-                if (in_chosen and off_strings + noff < dtb.len) {
-                    const pname = std.mem.sliceTo(
-                        dtb[off_strings + noff ..],
-                        0,
-                    );
-                    const is_rng = std.mem.eql(u8, pname, "rng-seed");
-                    const is_boot = replace_boot_props and
-                        (std.mem.eql(u8, pname, "bootargs") or
-                            std.mem.eql(u8, pname, "linux,initrd-start") or
-                            std.mem.eql(u8, pname, "linux,initrd-end"));
-                    if (is_rng or is_boot) {
-                        var nop_cur = prop_tag_off;
-                        while (nop_cur + FDT_ALIGN <= next_cur) : (nop_cur +=
-                            FDT_ALIGN)
-                        {
-                            writeBeU32(
-                                struct_copy,
-                                nop_cur,
-                                @backingInt(FdtToken.nop),
-                            );
+                cursor = hdr_end;
+                const prop_end = addChecked(cursor, plen) orelse return null;
+                if (prop_end > struct_copy.len) return null;
+                const next_cur = align4Checked(prop_end) orelse return null;
+                if (in_chosen) if (addChecked(off_strings, noff)) |spos| {
+                    if (spos < dtb.len) {
+                        const pn = std.mem.sliceTo(dtb[spos..], 0);
+                        const is_rng = std.mem.eql(u8, pn, "rng-seed");
+                        const is_boot = replace_boot_props and
+                            (std.mem.eql(u8, pn, "bootargs") or
+                                std.mem.eql(u8, pn, "linux,initrd-start") or
+                                std.mem.eql(u8, pn, "linux,initrd-end"));
+                        if (is_rng or is_boot) {
+                            var nc = prop_tag_off;
+                            while (nc + FDT_ALIGN <= next_cur) : (nc +=
+                                FDT_ALIGN)
+                            {
+                                writeBeU32(
+                                    struct_copy,
+                                    nc,
+                                    @backingInt(FdtToken.nop),
+                                );
+                            }
                         }
                     }
-                }
+                };
                 cursor = next_cur;
             },
             .nop => {},
@@ -298,78 +305,59 @@ fn injectChosenInternal(
     var inject = std.ArrayList(u8).empty;
     defer inject.deinit(allocator);
 
-    const rng_noff = findOrAppendString(
-        allocator,
-        &strings,
-        "rng-seed",
-    ) catch return null;
+    const rng_noff = findOrAppendString(allocator, &strings, "rng-seed") catch
+        return null;
     appendPropRaw(allocator, &inject, rng_noff, &rng_seed, false) catch
         return null;
 
     if (bootargs_opt) |bootargs| {
-        const bootargs_noff = findOrAppendString(
-            allocator,
-            &strings,
-            "bootargs",
-        ) catch return null;
-        appendPropRaw(allocator, &inject, bootargs_noff, bootargs, true) catch
+        const ba = findOrAppendString(allocator, &strings, "bootargs") catch
             return null;
+        appendPropRaw(allocator, &inject, ba, bootargs, true) catch return null;
     }
 
     if (replace_boot_props and cfg.initrd_end > cfg.initrd_start and
         cfg.initrd_start != 0)
     {
-        const start_noff = findOrAppendString(
+        const s_no = findOrAppendString(
             allocator,
             &strings,
             "linux,initrd-start",
         ) catch return null;
-        const end_noff = findOrAppendString(
+        const e_no = findOrAppendString(
             allocator,
             &strings,
             "linux,initrd-end",
         ) catch return null;
-        appendPropU64(allocator, &inject, start_noff, cfg.initrd_start) catch
+        appendPropU64(allocator, &inject, s_no, cfg.initrd_start) catch
             return null;
-        appendPropU64(allocator, &inject, end_noff, cfg.initrd_end) catch
+        appendPropU64(allocator, &inject, e_no, cfg.initrd_end) catch
             return null;
     }
 
-    const new_off_struct = FDT_RSVMAP_OFFSET + rsvmap.items.len;
-    const new_struct_size = struct_copy.len + inject.items.len;
-    const new_off_strings = std.mem.alignForward(
-        usize,
-        new_off_struct + new_struct_size,
-        FDT_ALIGN,
-    );
-    const new_total = std.mem.alignForward(
-        usize,
-        new_off_strings + strings.items.len,
-        FDT_ALIGN,
-    );
+    const new_off_struct = addChecked(
+        FDT_RSVMAP_OFFSET,
+        rsvmap.items.len,
+    ) orelse return null;
+    const new_struct_size = addChecked(struct_copy.len, inject.items.len) orelse
+        return null;
+    const raw_off_str = addChecked(new_off_struct, new_struct_size) orelse
+        return null;
+    const new_off_strings = align4Checked(raw_off_str) orelse return null;
+    const raw_tot = addChecked(new_off_strings, strings.items.len) orelse
+        return null;
+    const new_total = align4Checked(raw_tot) orelse return null;
 
     const out = allocator.alloc(u8, new_total) catch return null;
     @memset(out, 0);
     @memcpy(out[0..FDT_HEADER_SIZE], dtb[0..FDT_HEADER_SIZE]);
-    @memcpy(
-        out[FDT_RSVMAP_OFFSET .. FDT_RSVMAP_OFFSET + rsvmap.items.len],
-        rsvmap.items,
-    );
-    @memcpy(
-        out[new_off_struct .. new_off_struct + rel_insert],
-        struct_copy[0..rel_insert],
-    );
-    const after_prefix = new_off_struct + rel_insert;
-    @memcpy(out[after_prefix .. after_prefix + inject.items.len], inject.items);
-    const after_inject = after_prefix + inject.items.len;
-    @memcpy(
-        out[after_inject .. new_off_struct + new_struct_size],
-        struct_copy[rel_insert..],
-    );
-    @memcpy(
-        out[new_off_strings .. new_off_strings + strings.items.len],
-        strings.items,
-    );
+    @memcpy(out[FDT_RSVMAP_OFFSET..][0..rsvmap.items.len], rsvmap.items);
+    @memcpy(out[new_off_struct..][0..rel_insert], struct_copy[0..rel_insert]);
+    const ap = new_off_struct + rel_insert;
+    @memcpy(out[ap..][0..inject.items.len], inject.items);
+    const tail = struct_copy[rel_insert..];
+    @memcpy(out[ap + inject.items.len ..][0..tail.len], tail);
+    @memcpy(out[new_off_strings..][0..strings.items.len], strings.items);
 
     writeBeU32(out, HDR_TOTALSIZE, @intCast(new_total));
     writeBeU32(out, HDR_OFF_MEM_RSVMAP, @intCast(FDT_RSVMAP_OFFSET));
@@ -450,6 +438,12 @@ test "vm/fdt_guest: injectChosenProperties and FDT mem_rsvmap serialization" {
         return error.TestExpectedEqual;
     try testing.expectEqual(RNG_SEED_BYTES, seed3.len);
     try testing.expect(!std.mem.allEqual(u8, seed3, 0));
+
+    // DSX-087: overflowing header/property offsets return null without panic.
+    var ovf = dtb;
+    writeBeU32(&ovf, HDR_OFF_DT_STRUCT, 0xffff_fff0);
+    writeBeU32(&ovf, HDR_SIZE_DT_STRUCT, 0x20);
+    try testing.expect(injectChosenProperties(alloc, &ovf, .{}) == null);
 }
 
 fn findChosenProp(dtb: []const u8, want: []const u8) ?[]const u8 {

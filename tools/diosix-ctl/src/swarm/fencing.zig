@@ -6,7 +6,6 @@
 const std = @import("std");
 const charter = @import("../charter.zig");
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 pub const DEFAULT_MAX_HOST_STAKE_PAGES: u64 = 1_048_576;
@@ -25,11 +24,26 @@ const EpochEntry = struct {
     max_epoch: u64,
 };
 
+/// Computes the SHA-384 fencing table key over canonical lowercased ASCII
+/// bytes so mixed-case variants of the same key always map to one slot.
 pub fn epochKeyHex(
     node_pubkey: []const u8,
     out_hex: *[SHA384_HEX_LEN]u8,
 ) []const u8 {
-    return common.sha384Hex(node_pubkey, out_hex);
+    var h = std.crypto.hash.sha2.Sha384.init(.{});
+    var chunk: [128]u8 = undefined;
+    var off: usize = 0;
+    while (off < node_pubkey.len) {
+        const n: usize = @min(chunk.len, node_pubkey.len - off);
+        for (0..n) |i| {
+            chunk[i] = std.ascii.toLower(node_pubkey[off + i]);
+        }
+        h.update(chunk[0..n]);
+        off += n;
+    }
+    var digest: [48]u8 = undefined;
+    h.final(&digest);
+    return common.bytesToHex(&digest, out_hex);
 }
 
 pub fn clampPeerStake(
@@ -146,7 +160,7 @@ pub fn checkAndUpdatePeerEpochAtPath(
         });
     }
 
-    net_http.ensureParentDir(path);
+    common.ensureParentDir(path);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     for (entries.items) |e| {
@@ -209,4 +223,14 @@ test "swarm/fencing: monotonic epoch checks and stake cap clamping" {
     try t.expect(std.mem.indexOf(u8, saved, "pkA") == null);
     var kh: [SHA384_HEX_LEN]u8 = undefined;
     try t.expect(std.mem.indexOf(u8, saved, epochKeyHex("pkA", &kh)) != null);
+
+    // DSX-012: mixed-case node_pubkey hashes identically to lowercase and
+    // cannot bypass monotonic failover_epoch fencing.
+    var kh_lo: [SHA384_HEX_LEN]u8 = undefined;
+    var kh_hi: [SHA384_HEX_LEN]u8 = undefined;
+    _ = epochKeyHex("deadbeef0123", &kh_lo);
+    _ = epochKeyHex("DeAdBeEf0123", &kh_hi);
+    try t.expectEqualStrings(&kh_lo, &kh_hi);
+    try t.expect(try check(t.allocator, ep_path, "deadbeef0123", 5));
+    try t.expect(!(try check(t.allocator, ep_path, "DeAdBeEf0123", 4)));
 }

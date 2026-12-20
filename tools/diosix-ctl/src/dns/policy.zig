@@ -5,11 +5,15 @@
 
 const std = @import("std");
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
-const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 const store = @import("store.zig");
+pub const upstream_mod = @import("policy/upstream.zig");
+
+pub const UpstreamAddr = upstream_mod.UpstreamAddr;
+pub const parseIpPortSpec = upstream_mod.parseIpPortSpec;
+pub const isSafeUpstreamIp = upstream_mod.isSafeUpstreamIp;
+pub const pickUpstreamFromResolv = upstream_mod.pickUpstreamFromResolv;
 
 pub const isValidCanaryDomain = store.isValidCanaryDomain;
 pub const listCanariesAlloc = store.listCanariesAlloc;
@@ -74,12 +78,18 @@ fn parseBoolVal(v: []const u8) ?bool {
     return null;
 }
 
-fn copyIntoChecked(buf: []u8, len_out: *usize, val: []const u8) void {
+fn copyIntoChecked(
+    buf: []u8,
+    len_out: *usize,
+    val: []const u8,
+    fail_closed_none: bool,
+) void {
     if (val.len > buf.len) {
         common.printFmt(
-            "Warning: DNS config value exceeds {d}B limit; ignored.\n",
+            "Warning: DNS config value exceeds {d}B limit; fail-closed.\n",
             .{buf.len},
         );
+        if (fail_closed_none) common.setFixedBuf(buf, len_out, "none");
         return;
     }
     common.setFixedBuf(buf, len_out, val);
@@ -103,6 +113,7 @@ pub fn loadDnsConfigFromPath(path: []const u8) DnsConfig {
                 &cfg.upstream_buf,
                 &cfg.upstream_len,
                 v,
+                false,
             ),
             .dns_max_label_len => {
                 cfg.max_label_len = std.fmt.parseInt(usize, v, 10) catch
@@ -135,84 +146,17 @@ pub fn loadDnsConfigFromPath(path: []const u8) DnsConfig {
                 &cfg.default_allow_buf,
                 &cfg.default_allow_len,
                 v,
+                true,
             ),
             .dns_canary_domains => copyIntoChecked(
                 &cfg.extra_canary_buf,
                 &cfg.extra_canary_len,
                 v,
+                false,
             ),
         }
     }
     return cfg;
-}
-
-pub const UpstreamAddr = struct {
-    ip_be: u32,
-    port: u16,
-};
-
-pub fn parseIpPortSpec(spec: []const u8) ?UpstreamAddr {
-    const t = common.trimWhitespace(spec);
-    if (t.len == 0) return null;
-    if (std.mem.lastIndexOfScalar(u8, t, ':')) |c| {
-        const ip = ssh.parseIpv4(t[0..c]) orelse return null;
-        const port = std.fmt.parseInt(u16, t[c + 1 ..], 10) catch return null;
-        if (port == 0) return null;
-        return .{ .ip_be = ip, .port = port };
-    }
-    const ip = ssh.parseIpv4(t) orelse return null;
-    return .{ .ip_be = ip, .port = sysconfig.DEFAULT_DNS_PORT };
-}
-
-pub fn isSafeUpstreamIp(
-    ip_be: u32,
-    bind_ip_be: u32,
-    self_br_ip: ?u32,
-    self_eth_ip: ?u32,
-    bind_port: u16,
-    up_port: u16,
-    allow_loopback_diff_port: bool,
-) bool {
-    const b: [4]u8 = @bitCast(ip_be);
-    if (ip_be == 0 or b[0] >= 224) return false;
-    if (b[0] == 169 and b[1] == 254) return false;
-    if (b[0] == 127) {
-        if (!allow_loopback_diff_port or up_port == bind_port) return false;
-    }
-    if (up_port == bind_port) {
-        if (bind_ip_be != 0 and ip_be == bind_ip_be) return false;
-        if (self_br_ip) |br| if (ip_be == br) return false;
-        if (self_eth_ip) |eth| if (ip_be == eth) return false;
-    }
-    return true;
-}
-
-pub fn pickUpstreamFromResolv(
-    resolv_raw: []const u8,
-    self_br_ip: ?u32,
-    self_eth_ip: ?u32,
-) ?UpstreamAddr {
-    var lines = std.mem.splitScalar(u8, resolv_raw, '\n');
-    while (lines.next()) |line_raw| {
-        const line = common.stripTomlComment(line_raw);
-        if (!std.mem.startsWith(u8, line, "nameserver")) continue;
-        const ip_s = common.trimWhitespace(line["nameserver".len..]);
-        if (std.mem.indexOfScalar(u8, ip_s, ':') != null) continue;
-        const ip_be = ssh.parseIpv4(ip_s) orelse continue;
-        if (!isSafeUpstreamIp(
-            ip_be,
-            0,
-            self_br_ip,
-            self_eth_ip,
-            sysconfig.DEFAULT_DNS_PORT,
-            sysconfig.DEFAULT_DNS_PORT,
-            false,
-        )) {
-            continue;
-        }
-        return .{ .ip_be = ip_be, .port = sysconfig.DEFAULT_DNS_PORT };
-    }
-    return null;
 }
 
 pub fn resolveUpstreamAddrForBind(
@@ -220,43 +164,11 @@ pub fn resolveUpstreamAddrForBind(
     bind_ip_be: u32,
     bind_port: u16,
 ) UpstreamAddr {
-    const br_ip = net_http.peer.queryIfaceIpv4("diosix0");
-    const eth_ip = net_http.peer.queryIfaceIpv4("eth0");
-    if (parseIpPortSpec(cfg.upstream())) |u| {
-        if (isSafeUpstreamIp(
-            u.ip_be,
-            bind_ip_be,
-            br_ip,
-            eth_ip,
-            bind_port,
-            u.port,
-            true,
-        )) {
-            return u;
-        }
-        return .{ .ip_be = 0, .port = 0 };
-    }
-    if (common.readBinaryFile(sysconfig.RESOLV_CONF_PATH, 4096)) |raw| {
-        defer common.unmapBinaryFile(raw);
-        if (pickUpstreamFromResolv(raw, br_ip, eth_ip)) |u| {
-            if (isSafeUpstreamIp(
-                u.ip_be,
-                bind_ip_be,
-                br_ip,
-                eth_ip,
-                bind_port,
-                u.port,
-                false,
-            )) {
-                return u;
-            }
-        }
-    } else |_| {}
-    const fb = ssh.parseIpv4("10.0.2.3") orelse 0;
-    if (isSafeUpstreamIp(fb, bind_ip_be, br_ip, eth_ip, bind_port, 53, false)) {
-        return .{ .ip_be = fb, .port = sysconfig.DEFAULT_DNS_PORT };
-    }
-    return .{ .ip_be = 0, .port = 0 };
+    return upstream_mod.resolveUpstreamAddrForBindSpec(
+        cfg.upstream(),
+        bind_ip_be,
+        bind_port,
+    );
 }
 
 pub fn resolveUpstreamAddr(cfg: *const DnsConfig) UpstreamAddr {
@@ -265,10 +177,11 @@ pub fn resolveUpstreamAddr(cfg: *const DnsConfig) UpstreamAddr {
 
 /// Strict label-boundary domain matcher (`qname == rule` or `qname` ends with
 /// `.rule`). Strips trailing dots and optional leading `*.` / `.` on `rule`.
+/// Bare `"*"` wildcard fails closed (`DSX-042`).
 pub fn domainMatchesRule(qname_raw: []const u8, rule_raw: []const u8) bool {
     const qn = std.mem.trim(u8, common.trimWhitespace(qname_raw), ".");
     var rl = common.trimWhitespace(rule_raw);
-    if (std.mem.eql(u8, rl, "*")) return true;
+    if (std.mem.eql(u8, rl, "*")) return false;
     if (std.mem.startsWith(u8, rl, "*.")) rl = rl[2..];
     rl = std.mem.trim(u8, rl, ".");
     if (qn.len == 0 or rl.len == 0) return false;
@@ -308,6 +221,11 @@ pub const AllowOutcome = enum {
     denied_explicit,
 };
 
+fn copyRuleNone(out_buf: *[MAX_POLICY_LIST_BYTES]u8) []const u8 {
+    @memcpy(out_buf[0..4], "none");
+    return out_buf[0..4];
+}
+
 pub fn lookupChildRuleBuf(
     policy_path: []const u8,
     cid: usize,
@@ -331,25 +249,32 @@ pub fn lookupChildRuleBuf(
             if (std.mem.eql(u8, k, "*")) wild = v;
         }
         if (exact) |e| {
-            if (e.len <= out_buf.len) {
-                @memcpy(out_buf[0..e.len], e);
-                return out_buf[0..e.len];
-            }
+            if (e.len > out_buf.len) return copyRuleNone(out_buf);
+            @memcpy(out_buf[0..e.len], e);
+            return out_buf[0..e.len];
         }
         if (wild) |w| {
-            if (w.len <= out_buf.len) {
-                @memcpy(out_buf[0..w.len], w);
-                return out_buf[0..w.len];
-            }
+            if (w.len > out_buf.len) return copyRuleNone(out_buf);
+            @memcpy(out_buf[0..w.len], w);
+            return out_buf[0..w.len];
         }
-    } else |_| {}
+    } else |err| {
+        // DSX-042: fail closed on any read/size error (never fall open to "*").
+        if (err != error.FileNotFound) return copyRuleNone(out_buf);
+    }
     const def = cfg.defaultAllow();
-    if (def.len > 0 and def.len <= out_buf.len) {
+    if (def.len > 0) {
+        if (def.len > out_buf.len) return copyRuleNone(out_buf);
         @memcpy(out_buf[0..def.len], def);
         return out_buf[0..def.len];
     }
-    out_buf[0] = '*';
-    return out_buf[0..1];
+    // Host/parent loopback (cid == 0) keeps default resolution; child VMs
+    // fail closed ("none") until explicitly allowlisted (DSX-042).
+    if (cid < common.CID_FIRST_CHILD) {
+        out_buf[0] = '*';
+        return out_buf[0..1];
+    }
+    return copyRuleNone(out_buf);
 }
 
 pub fn evaluateDomainAllowlistAtPath(
@@ -362,10 +287,17 @@ pub fn evaluateDomainAllowlistAtPath(
     var rule_buf: [MAX_POLICY_LIST_BYTES]u8 = undefined;
     const csv = lookupChildRuleBuf(policy_path, cid, cfg, &rule_buf);
     if (std.mem.eql(u8, csv, "*")) {
-        return if (allow_external_net) .allowed else .denied_silent;
+        // DSX-042: wildcard "*" fails closed for child VMs; allowed only for
+        // parent host loopback queries (cid == 0).
+        if (cid < common.CID_FIRST_CHILD) {
+            return if (allow_external_net) .allowed else .denied_silent;
+        }
+        return if (allow_external_net) .denied_explicit else .denied_silent;
+    }
+    if (std.ascii.eqlIgnoreCase(csv, "none")) {
+        return if (allow_external_net) .denied_explicit else .denied_silent;
     }
     if (!allow_external_net) return .denied_explicit;
-    if (std.ascii.eqlIgnoreCase(csv, "none")) return .denied_explicit;
     var it = std.mem.splitScalar(u8, csv, ',');
     while (it.next()) |tok| {
         if (domainMatchesRule(qname, tok)) return .allowed;
@@ -374,6 +306,7 @@ pub fn evaluateDomainAllowlistAtPath(
 }
 
 test "dns/policy: label boundary rules allowlist CRUD and canary matching" {
+    _ = upstream_mod;
     const a = std.testing.allocator;
     const t = std.testing;
     try t.expect(
@@ -457,6 +390,23 @@ test "dns/policy: label boundary rules allowlist CRUD and canary matching" {
     try t.expectEqual(
         @as(u32, 0),
         resolveUpstreamAddrForBind(&loop_cfg, bind_ip, 53).ip_be,
+    );
+
+    // DSX-042: wildcard "*" fails closed for child CIDs & oversized policy
+    // fails closed ("none") instead of opening allow-all.
+    try t.expect(!domainMatchesRule("evil.org", "*"));
+    try setChildAllowlistAtPath(a, pol_p, lk_p, "7", "*");
+    try t.expectEqual(
+        AllowOutcome.denied_explicit,
+        evaluateDomainAllowlistAtPath(pol_p, 7, "evil.org", true, &cfg),
+    );
+    const big_pol = try a.alloc(u8, 70000);
+    defer a.free(big_pol);
+    @memset(big_pol, ' ');
+    try common.writePrivateFile(pol_p, big_pol);
+    try t.expectEqual(
+        AllowOutcome.denied_explicit,
+        evaluateDomainAllowlistAtPath(pol_p, 2, "alpinelinux.org", true, &cfg),
     );
     std.testing.refAllDecls(@This());
 }

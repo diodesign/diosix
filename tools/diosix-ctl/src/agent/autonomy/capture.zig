@@ -11,6 +11,7 @@ const actions_fs = @import("actions/fs.zig");
 
 pub const MAX_CAPTURE_BYTES: usize = 16384;
 pub const MAX_OFFLOAD_INLINE_BYTES: usize = 2048;
+pub const DEFAULT_SUBPROCESS_TIMEOUT_MS: i64 = 60_000;
 pub const MAX_READ_FILE_BYTES: usize = actions_fs.MAX_READ_FILE_BYTES;
 pub const isSafeAgentReadPath = actions_fs.isSafeAgentReadPath;
 pub const readConfinedUnderDirResult = actions_fs.readConfinedUnderDirResult;
@@ -58,6 +59,8 @@ pub fn makeResult(
     };
 }
 
+/// Drains stdout & stderr pipes until EOF or `deadline_ms`. Returns `true`
+/// if `deadline_ms` expired before both pipes closed (`DSX-095`).
 fn drainTwoPipes(
     allocator: std.mem.Allocator,
     out_fd: linux.fd_t,
@@ -65,7 +68,8 @@ fn drainTwoPipes(
     out_buf: *std.ArrayListUnmanaged(u8),
     err_buf: *std.ArrayListUnmanaged(u8),
     trunc: *bool,
-) void {
+    deadline_ms: i64,
+) bool {
     const fds = [2]linux.fd_t{ out_fd, err_fd };
     const bufs = [2]*std.ArrayListUnmanaged(u8){ out_buf, err_buf };
     var open = [2]bool{ true, true };
@@ -74,6 +78,10 @@ fn drainTwoPipes(
         linux.POLL.NVAL;
 
     while (open[0] or open[1]) {
+        const rem_ms = deadline_ms - common.nowMonotonicMs();
+        if (rem_ms <= 0) return true;
+        const poll_ms: i32 = @intCast(@min(rem_ms, 1000));
+
         var pfds: [2]linux.pollfd = undefined;
         var map: [2]usize = undefined;
         var nfds: usize = 0;
@@ -84,11 +92,12 @@ fn drainTwoPipes(
             map[nfds] = idx;
             nfds += 1;
         }
-        const prc: isize = @bitCast(linux.poll(&pfds, nfds, -1));
+        const prc: isize = @bitCast(linux.poll(&pfds, nfds, poll_ms));
         if (prc < 0) {
             if (prc == E_INTR) continue;
             break;
         }
+        if (prc == 0) continue;
         for (0..nfds) |i| {
             if ((pfds[i].revents & mask) == 0) continue;
             const s = map[i];
@@ -107,6 +116,7 @@ fn drainTwoPipes(
             if (got > take) trunc.* = true;
         }
     }
+    return false;
 }
 
 fn appendAuditLine(prog: [*:0]const u8, res: *const ActionResult) void {
@@ -149,6 +159,20 @@ pub fn spawnCapturedSubprocess(
     argv: [*:null]const ?[*:0]const u8,
     append_log: bool,
 ) ActionResult {
+    return spawnCapturedSubprocessWithTimeout(
+        allocator,
+        argv,
+        append_log,
+        DEFAULT_SUBPROCESS_TIMEOUT_MS,
+    );
+}
+
+pub fn spawnCapturedSubprocessWithTimeout(
+    allocator: std.mem.Allocator,
+    argv: [*:null]const ?[*:0]const u8,
+    append_log: bool,
+    timeout_ms: i64,
+) ActionResult {
     const prog = argv[0] orelse
         return makeResult(allocator, false, -1, "", "missing argv[0]");
     var out_fds: [2]linux.fd_t = .{ -1, -1 };
@@ -164,6 +188,7 @@ pub fn spawnCapturedSubprocess(
     const pid_s: isize = @bitCast(linux.fork());
     if (pid_s < 0) return failPipes(allocator, out_fds, err_fds, "fork failed");
     if (pid_s == 0) {
+        _ = linux.setpgid(0, 0);
         _ = linux.close(out_fds[0]);
         _ = linux.close(err_fds[0]);
         const ro: linux.O = .{ .ACCMODE = .RDONLY };
@@ -183,6 +208,7 @@ pub fn spawnCapturedSubprocess(
         _ = linux.execve(prog, argv, &envp);
         linux.exit_group(127);
     }
+    const child: linux.pid_t = @intCast(pid_s);
     _ = linux.close(out_fds[1]);
     _ = linux.close(err_fds[1]);
     var out_list: std.ArrayListUnmanaged(u8) = .empty;
@@ -190,24 +216,41 @@ pub fn spawnCapturedSubprocess(
     var err_list: std.ArrayListUnmanaged(u8) = .empty;
     defer err_list.deinit(allocator);
     var trunc = false;
-    drainTwoPipes(
+    const eff_ms: i64 = @max(@as(i64, 1), timeout_ms);
+    const timed_out = drainTwoPipes(
         allocator,
         out_fds[0],
         err_fds[0],
         &out_list,
         &err_list,
         &trunc,
+        common.nowMonotonicMs() +| eff_ms,
     );
     _ = linux.close(out_fds[0]);
     _ = linux.close(err_fds[0]);
 
+    if (timed_out) {
+        _ = linux.kill(-child, linux.SIG.KILL);
+        _ = linux.kill(child, linux.SIG.KILL);
+    }
+
     var status: i32 = 0;
-    const child: linux.pid_t = @intCast(pid_s);
     while (true) {
         const w_s: isize = @bitCast(linux.waitpid(child, &status, 0));
         if (w_s == E_INTR) continue;
         if (w_s < 0) return makeResult(allocator, false, -1, "", "wait failed");
         break;
+    }
+    if (timed_out) {
+        const res = ActionResult{
+            .ok = false,
+            .exit_code = -1,
+            .stdout = out_list.toOwnedSlice(allocator) catch @constCast(&.{}),
+            .stderr = dupeOpt(allocator, "subprocess timed out"),
+            .truncated = true,
+        };
+        if (append_log) appendAuditLine(prog, &res);
+        return res;
     }
     const st_u: u32 = @bitCast(status);
     const ec: i32 = if (linux.W.IFEXITED(st_u))
@@ -419,4 +462,19 @@ test "autonomy/capture: subprocess capture, path safety & ObsLog masking" {
     try t.expect(std.mem.indexOf(u8, rendered, "[masked") != null);
     try t.expect(std.mem.indexOf(u8, rendered, "-hidden-tail") == null);
     try t.expect(std.mem.indexOf(u8, rendered, "fresh-error-detail") != null);
+
+    // DSX-095: Bounded subprocess timeout kills hung child process group.
+    const slow = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "sleep 30" };
+    const t0 = common.nowMonotonicMs();
+    var slow_res = spawnCapturedSubprocessWithTimeout(
+        t.allocator,
+        &slow,
+        false,
+        150,
+    );
+    defer slow_res.deinit(t.allocator);
+    const elapsed = common.nowMonotonicMs() - t0;
+    try t.expect(!slow_res.ok and slow_res.exit_code == -1);
+    try t.expectEqualStrings("subprocess timed out", slow_res.stderr);
+    try t.expect(elapsed < 3000);
 }

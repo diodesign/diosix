@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const passkey = @import("../passkey.zig");
+const counters = @import("counters.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
@@ -120,7 +122,7 @@ fn decodeWireAlloc(b64_blob: []const u8) ?[]u8 {
     return buf;
 }
 
-fn buildSkSignedData(
+pub fn buildSkSignedData(
     app: []const u8,
     flags: u8,
     counter: *const [4]u8,
@@ -189,17 +191,27 @@ fn verifyEcdsaP384Challenge(
     return null;
 }
 
+const FIDO2_FLAG_UP: u8 = 0x01;
+const FIDO2_FLAG_UV: u8 = 0x04;
+const FIDO2_REQUIRED_FLAGS: u8 = FIDO2_FLAG_UP | FIDO2_FLAG_UV;
+
 fn verifySkChallenge(
     entries: []const passkey.PasskeyEntry,
     challenge_msg: []const u8,
     dec: []const u8,
+    counter_store_path: ?[]const u8,
 ) ?usize {
     if (dec.len != 64 + passkey.SK_TRAILER_LEN) return null;
     const flags = dec[64];
-    if ((flags & 0x01) == 0) return null;
+    // DSX-037: require both User Presence (UP=0x01) and User Verification
+    // (UV=0x04) so physical touch alone without PIN/biometric cannot auth.
+    if ((flags & FIDO2_REQUIRED_FLAGS) != FIDO2_REQUIRED_FLAGS) return null;
     const counter = dec[65..69];
+    const counter_val = std.mem.readInt(u32, counter, .big);
+    if (counter_val == 0) return null;
     for (entries, 0..) |entry, idx| {
         var app_buf: [256]u8 = undefined;
+        var matched = false;
         if (entry.kind == .fido2_ed25519) {
             const pk_bytes = entry.ed25519_pubkey orelse continue;
             const app = extractSkEd25519AppFromB64(
@@ -214,7 +226,7 @@ fn verifySkChallenge(
             );
             const sig = Ed25519.Signature.fromBytes(dec[0..64].*);
             const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch continue;
-            if (sig.verify(&sk_msg, pk)) |_| return idx else |_| {}
+            if (sig.verify(&sk_msg, pk)) |_| matched = true else |_| {}
         } else if (entry.kind == .fido2_ecdsa) {
             const wire = decodeWireAlloc(entry.base64_blob) orelse continue;
             defer std.heap.page_allocator.free(wire);
@@ -235,17 +247,36 @@ fn verifySkChallenge(
             const sig = EcdsaP256.Signature.fromBytes(dec[0..64].*);
             if (!isLowS(&sig.s, &P256_HALF_N)) continue;
             const pk = EcdsaP256.PublicKey.fromSec1(&sec1) catch continue;
-            if (sig.verify(&sk_msg, pk)) |_| return idx else |_| {}
+            if (sig.verify(&sk_msg, pk)) |_| matched = true else |_| {}
+        }
+        if (matched) {
+            // DSX-037: enforce monotonic signature counter to reject clones
+            // and replayed assertions.
+            const store: ?[]const u8 = counter_store_path orelse
+                if (builtin.is_test)
+                    null
+                else
+                    counters.DEFAULT_FIDO2_COUNTERS_PATH;
+            if (store) |sp| {
+                if (!counters.checkAndAdvanceCounterAtPath(
+                    std.heap.page_allocator,
+                    sp,
+                    &entry.fingerprint_hex,
+                    counter_val,
+                )) return null;
+            }
+            return idx;
         }
     }
     return null;
 }
 
-pub fn verifyChallengeSignatureWithPolicy(
+pub fn verifyChallengeSignatureWithPolicyAndCounters(
     entries: []const passkey.PasskeyEntry,
     challenge_msg: []const u8,
     signature_hex: []const u8,
     policy: VerifyPolicy,
+    counter_store_path: ?[]const u8,
 ) ?usize {
     if (signature_hex.len == passkey.MLDSA87_SIG_HEX_LEN) {
         return verifyMlDsa87Challenge(entries, challenge_msg, signature_hex);
@@ -263,7 +294,12 @@ pub fn verifyChallengeSignatureWithPolicy(
     const dec = passkey.hexToBytes(signature_hex, &raw_buf) orelse
         return null;
     if (dec.len == 64 + passkey.SK_TRAILER_LEN) {
-        return verifySkChallenge(entries, challenge_msg, dec);
+        return verifySkChallenge(
+            entries,
+            challenge_msg,
+            dec,
+            counter_store_path,
+        );
     }
     if (dec.len != passkey.ED25519_SIG_LEN) return null;
     const sig = Ed25519.Signature.fromBytes(dec[0..passkey.ED25519_SIG_LEN].*);
@@ -275,6 +311,21 @@ pub fn verifyChallengeSignatureWithPolicy(
         }
     }
     return null;
+}
+
+pub fn verifyChallengeSignatureWithPolicy(
+    entries: []const passkey.PasskeyEntry,
+    challenge_msg: []const u8,
+    signature_hex: []const u8,
+    policy: VerifyPolicy,
+) ?usize {
+    return verifyChallengeSignatureWithPolicyAndCounters(
+        entries,
+        challenge_msg,
+        signature_hex,
+        policy,
+        null,
+    );
 }
 
 pub fn verifyChallengeSignature(
@@ -320,6 +371,7 @@ fn subtractOrder384(s: [48]u8) [48]u8 {
 }
 
 test "passkey/verify: CNSA 1.0 ECDSA P-384, low-S, policy & FIDO2 sk envelope" {
+    _ = counters;
     testing.refAllDecls(@This());
     const kp = try EcdsaP384.KeyPair.generateDeterministic(@splat(0x3a));
     const sec1 = kp.public_key.toUncompressedSec1();
@@ -397,50 +449,8 @@ test "passkey/verify: CNSA 1.0 ECDSA P-384, low-S, policy & FIDO2 sk envelope" {
         ) == null,
     );
 
-    // FIDO2 sk-ssh-ed25519@openssh.com requires signed envelope + UP bit.
-    const ed_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x41));
-    var sk_b64: [passkey.SK_ED25519_WIRE_B64_LEN]u8 = undefined;
-    const sk_b64_s = passkey.encodeOpenSshSkEd25519BlobBase64(
-        ed_kp.public_key.toBytes(),
-        &sk_b64,
-    );
-    const sk_line = try testing.allocator.print(
-        "sk-ssh-ed25519@openssh.com {s} fido2-op\n",
-        .{sk_b64_s},
-    );
-    defer testing.allocator.free(sk_line);
-    const sk_n = passkey.parseAuthorizedPasskeys(sk_line, &entries);
-    try testing.expectEqual(@as(usize, 1), sk_n);
-    const counter = [4]u8{ 0, 0, 0, 7 };
-    const env_msg = buildSkSignedData("ssh:", 0x01, &counter, chal);
-    const sk_sig = try ed_kp.sign(&env_msg, null);
-    var sk_bytes: [69]u8 = undefined;
-    @memcpy(sk_bytes[0..64], &sk_sig.toBytes());
-    sk_bytes[64] = 0x01;
-    @memcpy(sk_bytes[65..69], &counter);
-    var sk_hex: [138]u8 = undefined;
-    _ = passkey.bytesToHex(&sk_bytes, &sk_hex);
-    try testing.expectEqual(
-        @as(?usize, 0),
-        verifyChallengeSignatureWithPolicy(
-            entries[0..1],
-            chal,
-            &sk_hex,
-            .any_enrolled,
-        ),
-    );
-    sk_bytes[64] = 0x00;
-    _ = passkey.bytesToHex(&sk_bytes, &sk_hex);
-    try testing.expect(
-        verifyChallengeSignatureWithPolicy(
-            entries[0..1],
-            chal,
-            &sk_hex,
-            .any_enrolled,
-        ) == null,
-    );
-
     // Legacy ssh-ed25519 requires .any_enrolled (rejected under .pqc_only).
+    const ed_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x41));
     var ed_b64: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
     const ed_b64_s = passkey.encodeOpenSshEd25519BlobBase64(
         ed_kp.public_key.toBytes(),

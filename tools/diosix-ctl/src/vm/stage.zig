@@ -8,6 +8,7 @@ const api = @import("../api.zig");
 const manifest = @import("../manifest.zig");
 const common = @import("../common.zig");
 const loader = @import("../loader.zig");
+const passkey = @import("../passkey.zig");
 const storage = @import("../storage.zig");
 const sysconfig = @import("../sysconfig.zig");
 const owned = @import("owned.zig");
@@ -17,15 +18,11 @@ const MAX_PATH_LEN = common.MAX_PATH_LEN;
 const MAX_ELF_FILE_SIZE = common.MAX_ELF_FILE_SIZE;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const OwnedStrings = owned.OwnedStrings;
-const OOM_MSG = owned.OOM_MSG;
 const printStr = common.printStr;
 const trimWhitespace = common.trimWhitespace;
 const parseMemorySizeMb = common.parseMemorySizeMb;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
-
-/// Upper bound when reading a management public key file: an OpenSSH-style
-/// public key line is a few hundred bytes, so one page is ample.
 const MAX_PUBKEY_FILE_SIZE: usize = 4096;
 
 const ImageAlias = enum {
@@ -122,6 +119,19 @@ pub fn resolveElfImage(elf_path: []const u8) error{OutOfMemory}!?[]u8 {
     return null;
 }
 
+/// Validates a single-line OpenSSH/PQC management public key (DSX-118).
+/// Rejects embedded CR/LF, control bytes, and malformed key entries.
+pub fn validateManagementPubkeyLine(raw: []const u8) ![]const u8 {
+    const trimmed = trimWhitespace(raw);
+    if (trimmed.len == 0) return error.InvalidManagementPubkey;
+    for (trimmed) |c| {
+        if (c < 0x20 or c >= 0x7f) return error.InvalidManagementPubkey;
+    }
+    _ = passkey.parsePasskeyLine(trimmed) orelse
+        return error.InvalidManagementPubkey;
+    return trimmed;
+}
+
 pub fn stageChildVmManifest(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -153,8 +163,14 @@ pub fn stageChildVmManifest(
             if (readBinaryFile(cand, MAX_PUBKEY_FILE_SIZE)) |pk_bytes| {
                 const trimmed = trimWhitespace(pk_bytes);
                 if (trimmed.len > 0) {
+                    const valid = validateManagementPubkeyLine(
+                        pk_bytes,
+                    ) catch |err| {
+                        unmapBinaryFile(pk_bytes);
+                        return err;
+                    };
                     pk_mapped = pk_bytes;
-                    pubkey_line = trimmed;
+                    pubkey_line = valid;
                     break;
                 }
                 unmapBinaryFile(pk_bytes);
@@ -172,7 +188,6 @@ pub fn stageChildVmManifest(
         defer allocator.free(hdr);
         try staged.appendSlice(allocator, hdr);
     }
-
     var wrote_domain_manifest = false;
     if (domain_name) |dname| {
         const m_file = manifest_path orelse sys_cfg.systemManifestPath();
@@ -196,9 +211,7 @@ pub fn stageChildVmManifest(
             defer allocator.free(child_toml);
             try staged.appendSlice(allocator, child_toml);
             wrote_domain_manifest = true;
-        } else |err| {
-            if (err != error.FileNotFound) return err;
-        }
+        } else |err| if (err != error.FileNotFound) return err;
     }
 
     if (!wrote_domain_manifest) {
@@ -244,22 +257,16 @@ pub fn copyDomainFields(
     cdrom_str: *?[]const u8,
     ip_str: *[]const u8,
 ) !void {
-    if (elf_path.* == null and dom.image.len > 0) {
+    if (elf_path.* == null and dom.image.len > 0)
         elf_path.* = try strings.dupe(dom.image);
-    }
-    const is_def_ram = std.mem.eql(u8, ram_str.*, "256 MB");
-    if (dom.ram.len > 0 and is_def_ram) {
+    if (dom.ram.len > 0 and std.mem.eql(u8, ram_str.*, "256 MB"))
         ram_str.* = try strings.dupe(dom.ram);
-    }
-    if (disk_str.* == null and dom.disk.len > 0) {
+    if (disk_str.* == null and dom.disk.len > 0)
         disk_str.* = try strings.dupe(dom.disk);
-    }
-    if (cdrom_str.* == null and dom.cdrom.len > 0) {
+    if (cdrom_str.* == null and dom.cdrom.len > 0)
         cdrom_str.* = try strings.dupe(dom.cdrom);
-    }
-    if (dom.ip.len > 0 and ip_str.len == 0) {
+    if (dom.ip.len > 0 and ip_str.len == 0)
         ip_str.* = try strings.dupe(dom.ip);
-    }
 }
 
 /// Formats a path into `buf`, reporting overflow instead of truncating.
@@ -412,57 +419,36 @@ pub fn printRunSuccess(
     cdrom: []const u8,
     ip: []const u8,
 ) void {
-    if (disk.len > 0 and cdrom.len > 0) {
-        common.printFmt(
-            "✓ Child VM '{s}' (CID {d}, {d} vCPUs, {s} RAM, " ++
-                "Disk: {s}, CD-ROM: {s}, IP: {s}) started in background.\n",
-            .{ vm_name, child_cid, vcpus, ram_str, disk, cdrom, ip },
-        );
-    } else if (disk.len > 0) {
-        common.printFmt(
-            "✓ Child VM '{s}' (CID {d}, {d} vCPUs, {s} RAM, " ++
-                "Disk: {s}, IP: {s}) started in background.\n",
-            .{ vm_name, child_cid, vcpus, ram_str, disk, ip },
-        );
-    } else if (cdrom.len > 0) {
-        common.printFmt(
-            "✓ Child VM '{s}' (CID {d}, {d} vCPUs, {s} RAM, " ++
-                "CD-ROM: {s}, IP: {s}) started in background.\n",
-            .{ vm_name, child_cid, vcpus, ram_str, cdrom, ip },
-        );
-    } else {
-        common.printFmt(
-            "✓ Child VM '{s}' (CID {d}, {d} vCPUs, {s} RAM, " ++
-                "IP: {s}) started in background.\n",
-            .{ vm_name, child_cid, vcpus, ram_str, ip },
-        );
-    }
+    var ext_buf: [MAX_PATH_LEN]u8 = undefined;
+    const ext = if (disk.len > 0 and cdrom.len > 0)
+        std.fmt.bufPrint(&ext_buf, "Disk: {s}, CD-ROM: {s}, ", .{ disk, cdrom })
+    else if (disk.len > 0)
+        std.fmt.bufPrint(&ext_buf, "Disk: {s}, ", .{disk})
+    else if (cdrom.len > 0)
+        std.fmt.bufPrint(&ext_buf, "CD-ROM: {s}, ", .{cdrom})
+    else
+        @as(anyerror![]u8, @constCast(""));
+    const media = ext catch "";
+    common.printFmt(
+        "✓ Child VM '{s}' (CID {d}, {d} vCPUs, {s} RAM, " ++
+            "{s}IP: {s}) started in background.\n",
+        .{ vm_name, child_cid, vcpus, ram_str, media, ip },
+    );
 }
 
-test "vm_stage: resolveRunDisk returns empty slice when disk_str is null" {
+test "vm_stage: resolveRunDisk, formatPath, copyDomainFields & pubkey" {
     std.testing.refAllDecls(@This());
     var buf: [MAX_PATH_LEN]u8 = undefined;
-    const out = try resolveRunDisk(null, "test", &buf);
-    try std.testing.expectEqualStrings("", out);
-}
-
-test "vm_stage: formatPath reports overflow instead of truncating" {
-    var buf: [MAX_PATH_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings("", try resolveRunDisk(null, "t", &buf));
     const too_long: [MAX_PATH_LEN + 1]u8 = @splat('d');
     try std.testing.expectEqualStrings(
         "/disks/a.img",
         try formatPath(&buf, "{s}/{s}.img", .{ "/disks", "a" }),
     );
-    try std.testing.expectError(
-        error.PathTooLong,
-        copyPath(&buf, &too_long),
-    );
-}
+    try std.testing.expectError(error.PathTooLong, copyPath(&buf, &too_long));
 
-test "vm_stage: copyDomainFields keeps long fields and user options" {
     var strings = OwnedStrings.init(std.testing.allocator);
     defer strings.deinit();
-
     const long_image: [MAX_PATH_LEN + 1]u8 = @splat('i');
     var dom = manifest.DomainSpec.init("web");
     dom.image = &long_image;
@@ -485,6 +471,26 @@ test "vm_stage: copyDomainFields keeps long fields and user options" {
     try std.testing.expectEqualStrings(&long_image, elf_path.?);
     try std.testing.expectEqualStrings("512M", ram_str);
     try std.testing.expectEqualStrings("user-disk", disk_str.?);
-    try std.testing.expect(cdrom_str == null);
-    try std.testing.expectEqual(@as(usize, 0), ip_str.len);
+    try std.testing.expect(cdrom_str == null and ip_str.len == 0);
+
+    // DSX-118: reject multi-line & control-byte id_management.pub injections.
+    const ok_ed = "ssh-ed25519 " ++
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l" ++
+        "9GKJl mgt@diosix";
+    try std.testing.expectEqualStrings(
+        ok_ed,
+        try validateManagementPubkeyLine(ok_ed ++ "\n"),
+    );
+    try std.testing.expectError(
+        error.InvalidManagementPubkey,
+        validateManagementPubkeyLine(ok_ed ++ "\n# diosix-net-mode: wan"),
+    );
+    try std.testing.expectError(
+        error.InvalidManagementPubkey,
+        validateManagementPubkeyLine(ok_ed ++ "\r# injected"),
+    );
+    try std.testing.expectError(
+        error.InvalidManagementPubkey,
+        validateManagementPubkeyLine("not-a-valid-key"),
+    );
 }

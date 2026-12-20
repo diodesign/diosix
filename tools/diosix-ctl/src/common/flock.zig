@@ -163,7 +163,22 @@ pub fn ensurePrivateDir(path: []const u8) void {
     var buf: [MAX_PATH_LEN]u8 = undefined;
     if (output.toPathZ(path, &buf)) |z| {
         _ = linux.mkdir(z.ptr, 0o700);
-        _ = linux.chmod(z.ptr, 0o700);
+        const fd_res = linux.open(
+            z.ptr,
+            .{
+                .ACCMODE = .RDONLY,
+                .DIRECTORY = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            },
+            0,
+        );
+        const fd_s: isize = @bitCast(fd_res);
+        if (fd_s >= 0) {
+            const fd: i32 = @intCast(fd_s);
+            defer _ = linux.close(fd);
+            _ = linux.fchmod(fd, 0o700);
+        }
     }
 }
 
@@ -185,6 +200,7 @@ pub const FileLock = struct {
         const flags: linux.O = .{
             .ACCMODE = .RDWR,
             .CREAT = true,
+            .NOFOLLOW = true,
             .CLOEXEC = true,
         };
         const fd_res = linux.open(z.ptr, flags, 0o600);
@@ -192,6 +208,18 @@ pub const FileLock = struct {
         if (fd_signed < 0) return error.LockFailed;
         const fd: i32 = @intCast(fd_signed);
         errdefer _ = linux.close(fd);
+
+        var st: linux.Statx = undefined;
+        const st_rc: isize = @bitCast(linux.statx(
+            fd,
+            "",
+            linux.AT.EMPTY_PATH,
+            .{ .TYPE = true },
+            &st,
+        ));
+        if (st_rc < 0 or (st.mode & linux.S.IFMT) != linux.S.IFREG) {
+            return error.LockFailed;
+        }
 
         while (true) {
             const rc = linux.flock(fd, lock_op);
@@ -298,4 +326,42 @@ test "common/flock: shared traversal guard and FileLock round-trip" {
         ))),
     );
     try t.expectEqual(@as(u16, 0o700), priv_st.mode & 0o777);
+
+    // DSX-049: ensurePrivateDir & FileLock refuse symlinks via O_NOFOLLOW.
+    const sym_tgt_dir = "/tmp/diosix-test-sym-tgt-dir";
+    const sym_dir = "/tmp/diosix-test-sym-dir";
+    _ = linux.unlink(sym_dir);
+    _ = linux.rmdir(sym_tgt_dir);
+    _ = linux.mkdir(sym_tgt_dir, 0o755);
+    _ = linux.chmod(sym_tgt_dir, 0o755);
+    defer {
+        _ = linux.unlink(sym_dir);
+        _ = linux.rmdir(sym_tgt_dir);
+    }
+    _ = linux.symlink(sym_tgt_dir, sym_dir);
+    ensurePrivateDir(sym_dir);
+    var tgt_st: linux.Statx = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.statx(
+            linux.AT.FDCWD,
+            sym_tgt_dir,
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .MODE = true },
+            &tgt_st,
+        ))),
+    );
+    try t.expectEqual(@as(u16, 0o755), tgt_st.mode & 0o777);
+
+    const sym_lock_tgt = "/tmp/diosix-test-sym-lock-tgt";
+    const sym_lock = "/tmp/diosix-test-sym-lock";
+    _ = linux.unlink(sym_lock);
+    _ = linux.unlink(sym_lock_tgt);
+    defer {
+        _ = linux.unlink(sym_lock);
+        _ = linux.unlink(sym_lock_tgt);
+    }
+    try writePrivateFile(sym_lock_tgt, "keep");
+    _ = linux.symlink(sym_lock_tgt, sym_lock);
+    try t.expectError(error.LockFailed, FileLock.acquireExclusive(sym_lock));
 }

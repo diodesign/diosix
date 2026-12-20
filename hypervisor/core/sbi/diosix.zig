@@ -13,6 +13,7 @@ const scheduler = @import("../scheduler.zig");
 const physmem = @import("../physmem.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
+const children_sbi = @import("children.zig");
 const containment = @import("containment.zig");
 const lifecycle = @import("diosix/lifecycle.zig");
 const snapshot_sbi = @import("snapshot.zig");
@@ -129,6 +130,7 @@ pub fn handleDiosix(
         D.CONTAINMENT => containment.handleContainment(vc, ctx, g, a0, a1),
         D.SNAPSHOT => snapshot_sbi.handleSnapshot(vc, ctx, g, a0),
         D.GET_ENTROPY => entropy.handleGetEntropy(vc, ctx, g, a0, a1),
+        D.LIST_CHILDREN => children_sbi.handleListChildren(vc, ctx, g, a0),
         else => {
             guest.tripwire_mod.recordUntrustedSbiViolation(
                 g,
@@ -141,6 +143,7 @@ pub fn handleDiosix(
 }
 
 test "SBI Diosix hypervisor extension get info and drop trust" {
+    _ = children_sbi;
     _ = containment;
     _ = lifecycle;
     _ = snapshot_sbi;

@@ -16,6 +16,7 @@ pub const appliance = @import("swarm/appliance.zig");
 pub const client_mod = @import("swarm/client.zig");
 pub const enroll = @import("swarm/enroll.zig");
 pub const envelope = @import("swarm/envelope.zig");
+pub const failover = @import("swarm/failover.zig");
 pub const protocol = @import("swarm/protocol.zig");
 pub const server = @import("swarm/server.zig");
 
@@ -27,6 +28,8 @@ const SwarmSubcmd = enum {
     @"allow-peer",
     propose,
     sync,
+    @"failover-sync",
+    @"failover-promote",
     bootstrap,
     @"guest-init",
     resources,
@@ -319,21 +322,14 @@ fn cmdPropose(
         return failExit();
     };
 
-    var sig_valid = parsed.hasPrincipalPubkey();
-    if (sig_valid) {
-        if (client.getMission(null)) |m| {
-            if (m.is_sealed != 0 and m.has_pubkey != 0) {
-                sig_valid = charter_crypto.verifyCharterSignature(
-                    parsed,
-                    &m.principal_pubkey,
-                );
-            } else {
-                sig_valid = charter_crypto.verifyCharterSignature(parsed, null);
-            }
-        } else |_| {
-            sig_valid = charter_crypto.verifyCharterSignature(parsed, null);
-        }
-    }
+    const pinned_pk = charter_ops.loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned_pk) |*pk| pk else null;
+    const sig_valid = server.verifyProposalPrincipalKey(
+        client,
+        parsed,
+        pinned_ptr,
+    ) catch false;
     const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
     // DSX-121: gate local dissemination AND fleet broadcast strictly on a
     // valid Principal signature and constitutional invariant check.
@@ -399,7 +395,14 @@ fn cmdSync(
     defer peers_parsed.deinit();
     var synced: usize = 0;
     for (peers_parsed.value) |p| {
-        if (server.joinPeerEndpoint(allocator, client, p.endpoint)) |r| {
+        // DSX-013: pin each existing peer's expected ML-DSA-87 public key.
+        if (client_mod.joinPeerEndpointPinned(
+            allocator,
+            client,
+            p.endpoint,
+            p.node_pubkey,
+            null,
+        )) |r| {
             freeJoinResponse(allocator, r);
             synced += 1;
         } else |_| {}
@@ -452,6 +455,13 @@ pub fn cmdSwarm(
         .@"allow-peer" => enroll.cmdAllowPeer(allocator, args, json_f),
         .propose => cmdPropose(allocator, client, args, json_f),
         .sync => cmdSync(allocator, client, json_f),
+        .@"failover-sync" => failover.cmdFailoverSync(allocator, args, json_f),
+        .@"failover-promote" => failover.cmdFailoverPromote(
+            allocator,
+            client,
+            args,
+            json_f,
+        ),
         .bootstrap => appliance.cmdBootstrap(client, json_f),
         .@"guest-init" => appliance.cmdGuestInit(client, json_f),
         .resources => appliance.cmdResources(client, json_f),
@@ -469,6 +479,7 @@ test "swarm: subcommand enum and submodule declarations compile" {
     _ = appliance;
     _ = client_mod;
     _ = enroll;
+    _ = failover;
     _ = protocol;
     _ = server;
     try std.testing.expectEqual(

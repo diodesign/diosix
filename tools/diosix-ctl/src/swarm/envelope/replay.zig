@@ -6,7 +6,6 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 
 pub const REPLAY_TTL_SEC: i64 = 120;
 const MAX_REPLAY_CACHE_BYTES: usize = 512 * 1024;
@@ -29,6 +28,15 @@ fn freeEntries(
     list.deinit(allocator);
 }
 
+fn isCanonicalLowerHex(s: []const u8) bool {
+    if (s.len == 0 or (s.len % 2) != 0) return false;
+    for (s) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 pub fn checkAndRecordNonceAtPath(
     allocator: std.mem.Allocator,
     cache_path: []const u8,
@@ -38,6 +46,12 @@ pub fn checkAndRecordNonceAtPath(
     nonce_hex: []const u8,
     now_sec: i64,
 ) !void {
+    // DSX-039: enforce strict canonical lowercase hex without whitespace.
+    if (!isCanonicalLowerHex(sender_hash_hex) or
+        !isCanonicalLowerHex(nonce_hex))
+    {
+        return error.InvalidHex;
+    }
     common.ensureParentDir(lock_path);
     var lk = try common.FileLock.acquireExclusive(lock_path);
     defer lk.release();
@@ -83,14 +97,14 @@ pub fn checkAndRecordNonceAtPath(
         }
     }
 
-    const start: usize = if (entries.items.len >= MAX_REPLAY_ENTRIES)
-        entries.items.len - MAX_REPLAY_ENTRIES + 1
-    else
-        0;
-    net_http.ensureParentDir(cache_path);
+    // DSX-039: fail closed rather than FIFO-evicting unexpired nonces.
+    if (entries.items.len >= MAX_REPLAY_ENTRIES) {
+        return error.ReplayCacheFull;
+    }
+    common.ensureParentDir(cache_path);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    for (entries.items[start..]) |e| {
+    for (entries.items) |e| {
         const row = try allocator.print(
             "{s} {d} {s}\n",
             .{ e.sender_hash, e.ts, e.nonce_hex },
@@ -146,5 +160,43 @@ test "swarm/envelope/replay: blocks duplicates & expires stale entries" {
         1200,
         "1122",
         1200,
+    );
+
+    // DSX-039: reject uppercase/whitespace hex in replay cache checks.
+    try t.expectError(
+        error.InvalidHex,
+        checkAndRecordNonceAtPath(
+            t.allocator,
+            cp,
+            lp,
+            "aa",
+            1201,
+            "11AA",
+            1201,
+        ),
+    );
+    try t.expectError(
+        error.InvalidHex,
+        checkAndRecordNonceAtPath(
+            t.allocator,
+            cp,
+            lp,
+            "aa",
+            1201,
+            " 1122",
+            1201,
+        ),
+    );
+    try t.expectError(
+        error.InvalidHex,
+        checkAndRecordNonceAtPath(
+            t.allocator,
+            cp,
+            lp,
+            "AA",
+            1201,
+            "3344",
+            1201,
+        ),
     );
 }

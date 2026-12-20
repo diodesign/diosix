@@ -167,6 +167,8 @@ pub fn loadGuestImageViaForeignMapping(
     if (!std.mem.eql(u8, elf_data[0..4], ELF_MAGIC)) {
         return error.InvalidElfHeader;
     }
+    _ = std.math.add(usize, base_gpa, ram_bytes) catch
+        return error.SegmentOutOfBounds;
 
     const class = elf_data[ELF_EI_CLASS_OFFSET];
     var entry_point: u64 = 0;
@@ -212,7 +214,8 @@ pub fn loadGuestImageViaForeignMapping(
             if (p_vaddr < min_vaddr) min_vaddr = p_vaddr;
         }
     }
-    if (min_vaddr == std.math.maxInt(u64)) min_vaddr = 0;
+    // DSX-087: reject ELFs with zero PT_LOAD segments.
+    if (load_seg_total == 0) return error.InvalidElfHeader;
     if (entry_point < min_vaddr) return error.InvalidElfHeader;
 
     const parent_gpa: usize = DEFAULT_PARENT_MAP_GPA;
@@ -278,9 +281,16 @@ pub fn loadGuestImageViaForeignMapping(
                     .{ pct, seg_idx, load_seg_total, p_memsz / 1024 },
                 );
             }
+            const seg_gpa_base = std.math.add(
+                usize,
+                base_gpa,
+                aligned_start,
+            ) catch return error.SegmentOutOfBounds;
+            const seg_gpa = std.math.add(usize, seg_gpa_base, chunk_off) catch
+                return error.SegmentOutOfBounds;
             const seg_ram = try client.mapChildMemory(
                 child_cid,
-                base_gpa + aligned_start + chunk_off,
+                seg_gpa,
                 parent_gpa,
                 chunk_sz,
                 MAP_CHILD_RW_FLAGS,
@@ -377,5 +387,65 @@ test "loader: patchChildDtb handles malformed FDT headers safely" {
     );
     try std.testing.expect(
         checkGuestArch(&elf_hdr, .riscv64) == null,
+    );
+
+    // DSX-087: reject 0-PT_LOAD ELF and overflowing base_gpa + ram_bytes.
+    var no_load_elf: [ELF64_EHDR_SIZE + ELF64_PHDR_SIZE]u8 = @splat(0);
+    @memcpy(no_load_elf[0..4], ELF_MAGIC);
+    no_load_elf[ELF_EI_CLASS_OFFSET] = ELFCLASS64;
+    std.mem.writeInt(
+        u16,
+        no_load_elf[ELF_E_MACHINE_OFFSET..][0..2],
+        EM_RISCV,
+        .little,
+    );
+    std.mem.writeInt(
+        u64,
+        no_load_elf[ELF64_E_PHOFF_OFFSET..][0..8],
+        ELF64_EHDR_SIZE,
+        .little,
+    );
+    std.mem.writeInt(
+        u16,
+        no_load_elf[ELF64_E_PHENTSIZE_OFFSET..][0..2],
+        ELF64_PHDR_SIZE,
+        .little,
+    );
+    std.mem.writeInt(
+        u16,
+        no_load_elf[ELF64_E_PHNUM_OFFSET..][0..2],
+        1,
+        .little,
+    );
+    // p_type = 0 (PT_NULL, not PT_LOAD)
+    var dummy_client = api.DiosixClient.init();
+    defer dummy_client.deinit();
+    try std.testing.expectError(
+        error.InvalidElfHeader,
+        loadGuestImageViaForeignMapping(
+            &dummy_client,
+            2,
+            &no_load_elf,
+            &.{},
+            &.{},
+            .{},
+            0x8000_0000,
+            0x1000_0000,
+            1,
+        ),
+    );
+    try std.testing.expectError(
+        error.SegmentOutOfBounds,
+        loadGuestImageViaForeignMapping(
+            &dummy_client,
+            2,
+            &no_load_elf,
+            &.{},
+            &.{},
+            .{},
+            std.math.maxInt(usize) - 0x1000,
+            0x1000_0000,
+            1,
+        ),
     );
 }

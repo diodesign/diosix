@@ -8,7 +8,6 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const charter_crypto = @import("../../charter/crypto.zig");
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 const passkey = @import("../../passkey.zig");
 const sysconfig = @import("../../sysconfig.zig");
 
@@ -34,17 +33,32 @@ pub const KemIdentity = struct {
     pubkey_hex: [KEM_PUBKEY_HEX_LEN]u8,
 };
 
+/// Validates and decodes strict canonical lowercase hexadecimal with no
+/// leading/trailing whitespace, rejecting uppercase `A-F` and non-hex chars.
 pub fn decodeFixedHex(hex_raw: []const u8, out: []u8) bool {
-    const trimmed = common.trimWhitespace(hex_raw);
-    if (trimmed.len != out.len * 2) return false;
-    const dec = passkey.hexToBytes(trimmed, out) orelse return false;
-    return dec.len == out.len;
+    if (hex_raw.len != out.len * 2) return false;
+    var i: usize = 0;
+    while (i < hex_raw.len) : (i += 2) {
+        const hi = lowerHexNibble(hex_raw[i]) orelse return false;
+        const lo = lowerHexNibble(hex_raw[i + 1]) orelse return false;
+        out[i / 2] = (hi << 4) | lo;
+    }
+    return true;
+}
+
+fn lowerHexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        else => null,
+    };
 }
 
 pub fn loadSeedHexFile(path: []const u8, out_seed: []u8) !void {
     const priv_raw = try common.readBinaryFile(path, 4096);
     defer common.zeroAndUnmapBinaryFile(priv_raw);
-    if (!decodeFixedHex(priv_raw, out_seed)) return error.InvalidKeySeed;
+    const trimmed = common.trimWhitespace(priv_raw);
+    if (!decodeFixedHex(trimmed, out_seed)) return error.InvalidKeySeed;
 }
 
 fn writeHexFile(path: []const u8, bytes: []const u8, private: bool) !void {
@@ -56,7 +70,7 @@ fn writeHexFile(path: []const u8, bytes: []const u8, private: bool) !void {
     }
     _ = common.bytesToHex(bytes, buf[0 .. bytes.len * 2]);
     buf[bytes.len * 2] = '\n';
-    net_http.ensureParentDir(path);
+    common.ensureParentDir(path);
     if (private) {
         try common.writePrivateFile(path, buf);
     } else {
@@ -88,7 +102,8 @@ pub fn ensurePqcKeypairLocked(
     var existed = false;
     if (common.readBinaryFile(priv_path, 4096)) |raw| {
         defer common.zeroAndUnmapBinaryFile(raw);
-        if (!decodeFixedHex(raw, &seed)) return error.InvalidKeySeed;
+        const trimmed = common.trimWhitespace(raw);
+        if (!decodeFixedHex(trimmed, &seed)) return error.InvalidKeySeed;
         existed = true;
     } else |err| switch (err) {
         error.FileNotFound => try common.generateEntropyBytes(&seed),
@@ -226,4 +241,14 @@ test "swarm/envelope/keys: fails closed on invalid seed without overwriting" {
     const preserved = try common.readBinaryFile(priv_p, 256);
     defer common.unmapBinaryFile(preserved);
     try t.expectEqualStrings("corrupt-seed\n", preserved);
+
+    // DSX-012 / DSX-039: decodeFixedHex rejects uppercase and whitespace.
+    var out2: [2]u8 = undefined;
+    try t.expect(decodeFixedHex("0a1f", &out2));
+    try t.expectEqual(@as(u8, 0x0a), out2[0]);
+    try t.expectEqual(@as(u8, 0x1f), out2[1]);
+    try t.expect(!decodeFixedHex("0A1f", &out2));
+    try t.expect(!decodeFixedHex(" 0a1f", &out2));
+    try t.expect(!decodeFixedHex("0a1f\n", &out2));
+    try t.expect(!decodeFixedHex("0a1", &out2));
 }

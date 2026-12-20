@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const common = @import("../../common.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const ledger = @import("../andon/ledger.zig");
@@ -29,6 +30,8 @@ pub const SiemFlag = enum {
     @"--webhook",
     @"--webhook-secret",
     @"--webhook-secret-file",
+    @"--webhook-secret-stdin",
+    @"--allow-insecure-transport",
     @"--help",
     @"-h",
 };
@@ -55,10 +58,11 @@ fn printSiemHelp() void {
             "  --reset-cursor              Reset siem.cursor to 0\n" ++
             "  --ocsf-out <path>           Override OCSF v1.3 JSONL sink\n" ++
             "  --cef-out <path>            Override ArcSight CEF sink\n" ++
-            "  --syslog <url>              Override udp:// or tcp:// sink\n" ++
-            "  --webhook <url>             Override HMAC webhook URL\n" ++
-            "  --webhook-secret <sec>      HMAC-SHA256 signing secret\n" ++
-            "  --webhook-secret-file <p>   Read HMAC secret from file\n" ++
+            "  --syslog <url>              Override tls:// syslog sink\n" ++
+            "  --webhook <url>             Override https:// webhook URL\n" ++
+            "  --webhook-secret-file <p>   Read HMAC-SHA384 secret file\n" ++
+            "  --webhook-secret-stdin      Read HMAC-SHA384 from stdin\n" ++
+            "  --allow-insecure-transport  Permit plaintext dev sinks\n" ++
             "  --json                      Emit machine-readable JSON\n",
     );
 }
@@ -171,11 +175,9 @@ pub fn cmdSiem(
                 );
             },
             .@"--webhook-secret" => {
-                replaceDup(
-                    allocator,
-                    &cfg.webhook_secret,
-                    takeNextArg(args, &i, "--webhook-secret"),
-                    true,
+                failMsg(
+                    "--webhook-secret in argv is forbidden; use " ++
+                        "--webhook-secret-file or --webhook-secret-stdin",
                 );
             },
             .@"--webhook-secret-file" => {
@@ -187,11 +189,27 @@ pub fn cmdSiem(
                 if (t.len == 0) failMsg("empty webhook secret file");
                 replaceDup(allocator, &cfg.webhook_secret, t, true);
             },
+            .@"--webhook-secret-stdin" => {
+                var sbuf: [4096]u8 = undefined;
+                defer std.crypto.secureZero(u8, &sbuf);
+                var n: usize = 0;
+                while (n < sbuf.len) {
+                    const rc: isize = @bitCast(
+                        linux.read(0, sbuf[n..].ptr, sbuf.len - n),
+                    );
+                    if (rc <= 0) break;
+                    n += @intCast(rc);
+                }
+                const t = common.trimWhitespace(sbuf[0..n]);
+                if (t.len == 0) failMsg("empty webhook secret on stdin");
+                replaceDup(allocator, &cfg.webhook_secret, t, true);
+            },
+            .@"--allow-insecure-transport" => cfg.allow_insecure = true,
         }
     }
 
     if (reset_cursor) {
-        common.ensureParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
+        common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
         var lk = common.FileLock.acquireExclusive(
             sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
         ) catch failMsg("failed to acquire SIEM lock");
@@ -217,7 +235,7 @@ pub fn cmdSiem(
         return;
     }
 
-    common.ensureParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
+    common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
     var lk = common.FileLock.acquireExclusive(
         sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
     ) catch failMsg("failed to acquire SIEM lock");
@@ -348,10 +366,18 @@ fn printSiemStatus(
     }
 }
 
-test "siem cli enum flags parse" {
+test "siem cli enum flags parse and reject argv secret flag" {
     try std.testing.expectEqual(
         SiemFlag.@"--flush",
         std.meta.stringToEnum(SiemFlag, "--flush").?,
+    );
+    try std.testing.expectEqual(
+        SiemFlag.@"--webhook-secret-stdin",
+        std.meta.stringToEnum(SiemFlag, "--webhook-secret-stdin").?,
+    );
+    try std.testing.expectEqual(
+        SiemFlag.@"--allow-insecure-transport",
+        std.meta.stringToEnum(SiemFlag, "--allow-insecure-transport").?,
     );
     try std.testing.expectEqual(
         SiemFormat.ocsf,

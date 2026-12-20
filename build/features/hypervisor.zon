@@ -257,6 +257,7 @@
             "hypervisor/core/guest/vmid.zig",
             "hypervisor/core/guest/failover.zig",
             "hypervisor/core/guest/failover/tests.zig",
+            "hypervisor/core/guest/failover/tests_ha.zig",
         },
         .summary =
         \\Parent-child guest tree, relative CID translation, RAM and CPU
@@ -293,6 +294,7 @@
             "hypervisor/core/sbi/ipc/child_mem/tests.zig",
             "hypervisor/core/sbi/charter.zig",
             "hypervisor/core/sbi/charter/state.zig",
+            "hypervisor/core/sbi/children.zig",
             "hypervisor/core/sbi/containment.zig",
             "hypervisor/core/sbi/snapshot.zig",
             "hypervisor/core/sbi/snapshot/devices.zig",
@@ -357,6 +359,7 @@
         .files = .{
             "hypervisor/interface/lib.zig",
             "hypervisor/interface/sbi.zig",
+            "hypervisor/interface/sbi/children.zig",
             "hypervisor/interface/sbi/containment.zig",
             "hypervisor/interface/sbi/governance.zig",
             "hypervisor/interface/sbi/passthrough.zig",

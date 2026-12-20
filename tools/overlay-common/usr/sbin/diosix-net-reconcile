@@ -21,41 +21,25 @@ CACHE_DIR="/var/cache/diosix"
 
 diosix_validate_hostname() {
     h="$1"
-    [ -n "$h" ] || return 1
-    [ "${#h}" -le 63 ] || return 1
-    case "$h" in
-        -*|*-|*[!A-Za-z0-9-]*) return 1 ;;
-    esac
+    [ -n "$h" ] && [ "${#h}" -le 63 ] || return 1
+    case "$h" in -*|*-|*[!A-Za-z0-9-]*) return 1 ;; esac
     return 0
 }
 
 diosix_validate_ipv4() {
     ip="$1"
-    case "$ip" in
-        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
-    esac
-    old_ifs="$IFS"
-    IFS=.
-    set -f
-    set -- $ip
-    set +f
-    IFS="$old_ifs"
+    case "$ip" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    old_ifs="$IFS"; IFS=.; set -f; set -- $ip; set +f; IFS="$old_ifs"
     [ "$#" -eq 4 ] || return 1
     for oct in "$@"; do
-        case "$oct" in
-            ''|*[!0-9]*|0[0-9]*) return 1 ;;
-        esac
-        [ "${#oct}" -le 3 ] || return 1
-        [ "$oct" -le 255 ] || return 1
+        case "$oct" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+        [ "${#oct}" -le 3 ] && [ "$oct" -le 255 ] || return 1
     done
     return 0
 }
 
 diosix_validate_net_mode() {
-    case "$1" in
-        none|local|wan|router) return 0 ;;
-        *) return 1 ;;
-    esac
+    case "$1" in none|local|wan|router) return 0 ;; *) return 1 ;; esac
 }
 
 diosix_quarantine_nics() {
@@ -75,25 +59,19 @@ diosix_cmdline_has() {
     IFS= read -r raw < /proc/cmdline || true
     set -f
     for tok in $raw; do
-        if [ "$tok" = "$want" ]; then
-            set +f
-            return 0
-        fi
+        if [ "$tok" = "$want" ]; then set +f; return 0; fi
     done
     set +f
     return 1
 }
 
 diosix_cmdline_val() {
-    key="$1"
+    key="$1"; out=""
     [ -r /proc/cmdline ] || return 1
     IFS= read -r raw < /proc/cmdline || true
-    out=""
     set -f
     for tok in $raw; do
-        case "$tok" in
-            "${key}="*) out="${tok#${key}=}" ;;
-        esac
+        case "$tok" in "${key}="*) out="${tok#${key}=}" ;; esac
     done
     set +f
     [ -n "$out" ] || return 1
@@ -126,19 +104,23 @@ diosix_reseed_entropy() {
 }
 
 diosix_purge_clone_state() {
-    # Passkeys, hardware token handles, and auth challenge state.
+    # Passkeys, hardware token handles, seal keys, counters & challenge state.
     rm -f "${KEY_DIR}/passkey_mldsa87" "${KEY_DIR}/passkey_mldsa87.pub" \
+        "${KEY_DIR}/.passkey_seal.key" "${KEY_DIR}/.passkey_seal.key.lock" \
+        "${KEY_DIR}/fido2_counters.tab" "${KEY_DIR}/fido2_counters.tab.lock" \
         "${KEY_DIR}/authorized_passkeys" "${KEY_DIR}/dev_authorized_keys" \
         "${KEY_DIR}"/fido2_ed25519_sk* \
         "${ETC_DIR}/keys/passkey_mldsa87" \
         "${ETC_DIR}/keys/passkey_mldsa87.pub" \
-        "${RUN_DIR}/auth_challenge.state" \
-        2>/dev/null || true
+        "${ETC_DIR}/keys/.passkey_seal.key" \
+        "${ETC_DIR}/keys/.passkey_seal.key.lock" \
+        "${ETC_DIR}/keys/fido2_counters.tab" \
+        "${ETC_DIR}/keys/fido2_counters.tab.lock" \
+        "${RUN_DIR}/auth_challenge.state" 2>/dev/null || true
 
     # Dropbear, management, Principal, and SSH host/client keys.
     rm -f "${DROPBEAR_DIR}"/dropbear_*_host_key* \
-        "${KEY_DIR}"/dropbear_*_host_key* \
-        "$MGT_KEY" "${MGT_KEY}.pub" \
+        "${KEY_DIR}"/dropbear_*_host_key* "$MGT_KEY" "${MGT_KEY}.pub" \
         "${ETC_DIR}/keys/id_management" "${ETC_DIR}/keys/id_management.pub" \
         "${ETC_DIR}/management_ed25519.pub" \
         "${ETC_DIR}/keys/principal_mldsa87" \
@@ -146,33 +128,29 @@ diosix_purge_clone_state() {
         "${KEY_DIR}/principal_mldsa87" "${KEY_DIR}/principal_mldsa87.pub" \
         "${ETC_DIR}/.parent_recovery.env" \
         "${ROOT_SSH_DIR}/id_ecdsa_parent_maint" \
-        "${ROOT_SSH_DIR}/id_ecdsa_parent_maint.pub" \
-        "${ROOT_SSH_DIR}"/id_* \
-        "${ROOT_SSH_DIR}/authorized_keys" \
-        "${ROOT_SSH_DIR}/known_hosts" "${ROOT_SSH_DIR}/known_hosts.lock" \
-        2>/dev/null || true
+        "${ROOT_SSH_DIR}/id_ecdsa_parent_maint.pub" "${ROOT_SSH_DIR}"/id_* \
+        "${ROOT_SSH_DIR}/authorized_keys" "${ROOT_SSH_DIR}/known_hosts" \
+        "${ROOT_SSH_DIR}/known_hosts.lock" 2>/dev/null || true
 
-    # Agent, CRSI, board, and startup state.
+    # Agent, CRSI, board archives, vm-policy files, and startup state.
     rm -rf "${STATE_DIR}/agent" "${RUN_DIR}/agent/state" 2>/dev/null || true
     rm -f "${RUN_DIR}/agent/containment-holds.txt" \
-        "${RUN_DIR}/agent/containment-holds.lock" \
-        "${RUN_DIR}/agent/mode" \
-        "${STATE_DIR}/agent-voted.txt" \
-        "${RUN_DIR}/startup-ran" "${RUN_DIR}/verified-startup.sh" \
-        "${RUN_DIR}/host.diosixrc" \
-        "${RUN_DIR}/board.jsonl" "${RUN_DIR}/board.lock" \
+        "${RUN_DIR}/agent/containment-holds.lock" "${RUN_DIR}/agent/mode" \
+        "${STATE_DIR}/agent-voted.txt" "${RUN_DIR}/startup-ran" \
+        "${RUN_DIR}/verified-startup.sh" "${RUN_DIR}/host.diosixrc" \
+        "${RUN_DIR}/board.jsonl" "${RUN_DIR}"/board.jsonl.[1-8] \
+        "${RUN_DIR}/board.lock" "${RUN_DIR}"/vm-policy-*.toml \
         2>/dev/null || true
 
     # LLM secrets, gateway ledgers, KV data, and caches.
     rm -f "${KEY_DIR}/llm.secret" "${ETC_DIR}/keys/llm.secret" \
-        "${STATE_DIR}/gateway-ledger.json" \
-        "${RUN_DIR}/gateway-ledger.json" "${RUN_DIR}/gateway-ledger.lock" \
-        "${RUN_DIR}/kv.token" \
+        "${STATE_DIR}/gateway-ledger.json" "${RUN_DIR}/gateway-ledger.json" \
+        "${RUN_DIR}/gateway-ledger.lock" "${RUN_DIR}/kv.token" \
         2>/dev/null || true
     rm -rf "${CACHE_DIR}/llm" "${STATE_DIR}/cache" "/var/lib/diosix-kv" \
         2>/dev/null || true
 
-    # Swarm node identity, enrollment signatures, peers, epochs & replay state.
+    # Swarm node identity, enrollment, failover bundles, peers & replay state.
     rm -f "${KEY_DIR}/swarm_mldsa87" "${KEY_DIR}/swarm_mldsa87.pub" \
         "${KEY_DIR}/swarm_mlkem1024" "${KEY_DIR}/swarm_mlkem1024.pub" \
         "${ETC_DIR}/keys/swarm_mldsa87" "${ETC_DIR}/keys/swarm_mldsa87.pub" \
@@ -181,7 +159,9 @@ diosix_purge_clone_state() {
         "${ETC_DIR}/swarm-enroll.sig" "${STATE_DIR}/swarm-enroll.sig" \
         "${RUN_DIR}/swarm-peers.json" "${RUN_DIR}/swarm-epochs.txt" \
         "${RUN_DIR}/swarm-replay.cache" "${RUN_DIR}/swarm-bootstrapped" \
-        "${RUN_DIR}/swarm.lock" \
+        "${RUN_DIR}/swarm.lock" "${RUN_DIR}/standby_mlkem1024.key" \
+        2>/dev/null || true
+    rm -rf "${STATE_DIR}/failover" "${RUN_DIR}/failover-tmp" \
         2>/dev/null || true
 
     # Tripwire keys, FIM baselines, canaries, SIEM cursors, and telemetry.
@@ -192,21 +172,17 @@ diosix_purge_clone_state() {
         "${STATE_DIR}/tripwire/fim.sha384" \
         "${STATE_DIR}/tripwire/siem.cursor" \
         "${STATE_DIR}/tripwire/events.jsonl" \
+        "${STATE_DIR}/tripwire"/events.jsonl.[1-8] \
         "${RUN_DIR}/tripwire/fim-alerted.flag" \
-        "${RUN_DIR}/fim-self-alert.flag" \
-        "${RUN_DIR}/tripwire-heartbeats.tab" \
-        "${RUN_DIR}/tripwire-flow.tab" \
-        "${RUN_DIR}/tripwire-decoys.tab" \
-        "${RUN_DIR}/dns-stats.tab" \
-        2>/dev/null || true
+        "${RUN_DIR}/fim-self-alert.flag" "${RUN_DIR}/tripwire-heartbeats.tab" \
+        "${RUN_DIR}/tripwire-flow.tab" "${RUN_DIR}/tripwire-decoys.tab" \
+        "${RUN_DIR}/dns-stats.tab" 2>/dev/null || true
     rm -rf "${RUN_DIR}/tripwire/canaries" 2>/dev/null || true
 
     # Machine ID and TLS private keys / certificates.
-    rm -f "$MACHINE_ID_FILE" "$DBUS_MACHINE_ID_FILE" \
-        "${KEY_DIR}"/*.key "${KEY_DIR}"/*.pem "${KEY_DIR}"/tls* \
-        "${ETC_DIR}/keys"/*.key "${ETC_DIR}/keys"/*.pem \
-        "${ETC_DIR}/keys"/tls* \
-        2>/dev/null || true
+    rm -f "$MACHINE_ID_FILE" "$DBUS_MACHINE_ID_FILE" "${KEY_DIR}"/*.key \
+        "${KEY_DIR}"/*.pem "${KEY_DIR}"/tls* "${ETC_DIR}/keys"/*.key \
+        "${ETC_DIR}/keys"/*.pem "${ETC_DIR}/keys"/tls* 2>/dev/null || true
     rm -rf "${ETC_DIR}/tls" "${STATE_DIR}/tls" "${SSL_PRIVATE_DIR}"/* \
         2>/dev/null || true
 }
@@ -233,13 +209,13 @@ diosix_apply_sysctls() {
         fs.protected_regular=2 >/dev/null 2>&1 || true
 }
 
-diosix_apply_guest_firewall() {
-    hp="$1"
-    mode="$2"
-    down_pfx="$3"
-    net_gw="$4"
-    up_if="$5"
+diosix_ipt_ins() {
+    ch="$1"; shift
+    iptables -C "$ch" "$@" 2>/dev/null || iptables -I "$ch" 1 "$@"
+}
 
+diosix_apply_guest_firewall() {
+    hp="$1"; mode="$2"; down_pfx="$3"; net_gw="$4"; up_if="$5"
     diosix_apply_sysctls
     if [ "$mode" != "none" ]; then
         if [ ! -r "$IPTABLES_CONF" ] || \
@@ -273,30 +249,29 @@ diosix_apply_guest_firewall() {
         fi
     fi
     if [ "$hp" -eq 1 ] && [ "$mode" = "router" ]; then
-        iptables -C INPUT -i diosix0 -p udp --dport 53 -j ACCEPT \
-            2>/dev/null || \
-        iptables -I INPUT 1 -i diosix0 -p udp --dport 53 -j ACCEPT || return 1
-        iptables -C INPUT -i diosix0 -p tcp --dport 53 -j ACCEPT \
-            2>/dev/null || \
-        iptables -I INPUT 1 -i diosix0 -p tcp --dport 53 -j ACCEPT || return 1
+        for dp in udp tcp; do
+            diosix_ipt_ins INPUT -i diosix0 -p "$dp" --dport 53 -j ACCEPT || \
+                return 1
+        done
         if [ -n "$up_if" ] && [ "$up_if" != "diosix0" ]; then
             gw_ip="${net_gw:-10.0.3.1}"
             up_pfx=$(printf '%s\n' "$gw_ip" | cut -s -d. -f1-3)
             if [ -n "$up_pfx" ]; then
-                iptables -I INPUT 1 -i "$up_if" -s "${up_pfx}.0/24" \
-                    -p udp --dport 53 -j ACCEPT || return 1
-                iptables -I INPUT 1 -i "$up_if" -s "${up_pfx}.0/24" \
-                    -p tcp --dport 53 -j ACCEPT || return 1
+                for dp in udp tcp; do
+                    iptables -I INPUT 1 -i "$up_if" -s "${up_pfx}.0/24" \
+                        -p "$dp" --dport 53 -j ACCEPT || return 1
+                done
                 iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
                     -s "${up_pfx}.0/24" -d "${up_pfx}.0/24" -j DROP || return 1
                 iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
                     -s "$gw_ip" -d "${up_pfx}.0/24" -j ACCEPT || return 1
                 iptables -I FORWARD 1 -i "$up_if" -o "$up_if" \
                     -s "${up_pfx}.0/24" -d "$gw_ip" -j ACCEPT || return 1
-                iptables -I FORWARD 1 -i "$up_if" -d "$gw_ip" -p tcp \
-                    --dport 22 -m conntrack --ctstate NEW -j DROP || return 1
-                iptables -I FORWARD 1 -i "$up_if" -d "$gw_ip" -p tcp \
-                    --dport 8486 -m conntrack --ctstate NEW -j DROP || return 1
+                for dp in 22 8486; do
+                    iptables -I FORWARD 1 -i "$up_if" -d "$gw_ip" -p tcp \
+                        --dport "$dp" -m conntrack --ctstate NEW -j DROP || \
+                        return 1
+                done
             fi
         fi
     fi
@@ -309,52 +284,38 @@ diosix_apply_guest_firewall() {
 
     [ -z "$down_pfx" ] || [ "$mode" = "none" ] && return 0
     subnet="${down_pfx}.0/24"
-    iptables -C FORWARD -i diosix0 -o diosix0 -j DROP 2>/dev/null || \
-        iptables -I FORWARD 1 -i diosix0 -o diosix0 -j DROP || return 1
-    iptables -C FORWARD -s "$subnet" -d "$subnet" -j DROP 2>/dev/null || \
-        iptables -I FORWARD 1 -s "$subnet" -d "$subnet" -j DROP || return 1
+    diosix_ipt_ins FORWARD -i diosix0 -o diosix0 -j DROP || return 1
+    diosix_ipt_ins FORWARD -s "$subnet" -d "$subnet" -j DROP || return 1
     if [ "$mode" = "router" ]; then
-        iptables -C FORWARD -p udp --dport 53 -j DROP 2>/dev/null || \
-            iptables -I FORWARD 1 -p udp --dport 53 -j DROP || return 1
-        iptables -C FORWARD -p tcp --dport 53 -j DROP 2>/dev/null || \
-            iptables -I FORWARD 1 -p tcp --dport 53 -j DROP || return 1
+        for dp in udp tcp; do
+            diosix_ipt_ins FORWARD -p "$dp" --dport 53 -j DROP || return 1
+        done
         iptables -P FORWARD ACCEPT || return 1
     else
         iptables -P FORWARD DROP || return 1
     fi
-    iptables -t nat -C POSTROUTING -s "$subnet" \
-        ! -d "$subnet" -j MASQUERADE 2>/dev/null || \
-    iptables -t nat -A POSTROUTING -s "$subnet" \
-        ! -d "$subnet" -j MASQUERADE || return 1
+    iptables -t nat -C POSTROUTING -s "$subnet" ! -d "$subnet" \
+        -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING \
+        -s "$subnet" ! -d "$subnet" -j MASQUERADE || return 1
     iptables -C FORWARD -d "$subnet" -m conntrack \
         --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-    iptables -A FORWARD -d "$subnet" -m conntrack \
+        iptables -A FORWARD -d "$subnet" -m conntrack \
         --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || return 1
 }
 
 diosix_write_resolv_and_hosts() {
-    hp="$1"
-    net_gw="$2"
-    down_pfx="$3"
-    g_host="$4"
-    m_name="$5"
-    wan_dns="${6:-10.0.2.3}"
-
+    hp="$1"; net_gw="$2"; down_pfx="$3"
+    g_host="$4"; m_name="$5"; wan_dns="${6:-10.0.2.3}"
     if [ "$hp" -eq 1 ]; then
-        {
-            echo "options timeout:2 attempts:1"
-            echo "nameserver ${net_gw:-10.0.3.1}"
-        } > /etc/resolv.conf
+        printf 'options timeout:2 attempts:1\nnameserver %s\n' \
+            "${net_gw:-10.0.3.1}" > /etc/resolv.conf
     else
-        {
-            echo "options timeout:1 attempts:1"
-            echo "nameserver 1.1.1.1"
-            echo "nameserver 8.8.8.8"
-            echo "nameserver ${wan_dns}"
-        } > /etc/resolv.conf
+        printf 'options timeout:1 attempts:1\nnameserver 1.1.1.1\n' \
+            > /etc/resolv.conf
+        printf 'nameserver 8.8.8.8\nnameserver %s\n' "$wan_dns" \
+            >> /etc/resolv.conf
     fi
-
     hpfx="${down_pfx:-10.0.3}"
     pip="${hpfx}.1"
     [ "$hp" -eq 1 ] && [ -n "$net_gw" ] && pip="$net_gw"
@@ -377,46 +338,61 @@ diosix_stop_dsx_daemons() {
     pids="${RUN_DIR}/board.pid ${RUN_DIR}/pkg-proxy.pid ${RUN_DIR}/dns.pid"
     pids="${pids} ${RUN_DIR}/decoy.pid ${RUN_DIR}/llm-proxy.pid"
     pids="${pids} ${RUN_DIR}/vsock-ctrl.pid ${RUN_DIR}/kv.pid"
-    pids="${pids} ${RUN_DIR}/kv-service.pid"
-    pids="${pids} ${RUN_DIR}/agent/agent.pid ${RUN_DIR}/swarm.pid"
+    pids="${pids} ${RUN_DIR}/kv-service.pid ${RUN_DIR}/agent/agent.pid"
+    pids="${pids} ${RUN_DIR}/swarm.pid ${RUN_DIR}/watchdog.pid"
     [ "$keep_cw" -eq 0 ] && pids="${pids} ${RUN_DIR}/diosix-clone-watch.pid"
     for pidf in $pids; do
-        if [ -r "$pidf" ]; then
-            sv_pid=$(cat "$pidf" 2>/dev/null || true)
-            case "$sv_pid" in
-                ''|*[!0-9]*|0|1) ;;
-                *) kill "$sv_pid" 2>/dev/null || true ;;
-            esac
-            rm -f "$pidf"
-        fi
+        [ -r "$pidf" ] || continue
+        sv_pid=""; sv_start=""
+        read -r sv_pid sv_start _ < "$pidf" 2>/dev/null || true
+        case "$sv_pid" in
+            ''|*[!0-9]*|0|1) ;;
+            *)
+                sv_ok=1
+                case "$sv_start" in
+                    '') ;;
+                    *[!0-9]*) sv_ok=0 ;;
+                    *)
+                        sv_ok=0
+                        if [ -r "/proc/${sv_pid}/stat" ]; then
+                            st_raw=$(cat "/proc/${sv_pid}/stat" \
+                                2>/dev/null || true)
+                            set -f
+                            # shellcheck disable=SC2086
+                            set -- ${st_raw##*) }
+                            set +f
+                            if [ "$#" -ge 20 ]; then
+                                shift 19
+                                [ "$1" = "$sv_start" ] && sv_ok=1
+                            fi
+                        fi
+                        ;;
+                esac
+                [ "$sv_ok" -eq 1 ] && kill "$sv_pid" 2>/dev/null || true
+                ;;
+        esac
+        rm -f "$pidf"
     done
 }
 
 diosix_start_dsx_daemons() {
-    hp="$1"
-    ed="$2"
-    force_swarm="${3:-0}"
+    hp="$1"; ed="$2"; force_swarm="${3:-0}"
     [ -x "$DSX_BIN" ] || return 0
-
     mkdir -p "$RUN_DIR"
     if [ "$hp" -eq 1 ]; then
         "$DSX_BIN" ctrl serve --daemon >/dev/null 2>&1 || true
-        if diosix_is_swarm_mode "$ed"; then
+        diosix_is_swarm_mode "$ed" && \
             "$DSX_BIN" swarm guest-init >> /var/log/diosix-startup.log 2>&1 || \
-                true
-        fi
+            true
         "$DSX_BIN" tripwire init-guest >/dev/null 2>&1 || true
-        if diosix_cmdline_has "diosix.decoy=1"; then
+        diosix_cmdline_has "diosix.decoy=1" && \
             "$DSX_BIN" tripwire decoy serve --daemon >/dev/null 2>&1 || true
-        fi
     else
         [ ! -f "${STATE_DIR}/charter/bundle/swarm.toml" ] && \
             "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
     fi
-
     "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
     "$DSX_BIN" dns serve --daemon >/dev/null 2>&1 || true
-
     if diosix_is_swarm_mode "$ed"; then
         "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
         "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
@@ -434,14 +410,11 @@ diosix_start_dsx_daemons() {
                 true
             if [ -n "$speers" ]; then
                 (
-                    sleep 1
-                    set -f
-                    old_ifs="$IFS"; IFS=,
+                    sleep 1; set -f; old_ifs="$IFS"; IFS=,
                     for sp in $speers; do
                         "$DSX_BIN" swarm join "$sp" >/dev/null 2>&1 || true
                     done
-                    IFS="$old_ifs"
-                    set +f
+                    IFS="$old_ifs"; set +f
                 ) &
             fi
         fi
@@ -451,8 +424,7 @@ diosix_start_dsx_daemons() {
 }
 
 diosix_ensure_mgt_key() {
-    old_um=$(umask)
-    umask 077
+    old_um=$(umask); umask 077
     if [ -f "$MGT_KEY" ] && command -v dropbearkey >/dev/null 2>&1; then
         if ! dropbearkey -y -f "$MGT_KEY" 2>/dev/null | \
              grep -q "^ecdsa-sha2-nistp384 "; then
@@ -480,27 +452,19 @@ diosix_ensure_mgt_key() {
 }
 
 diosix_build_auth_keys() {
-    hp="$1"
-    auth_keys="/root/.ssh/authorized_keys"
-    if [ "$hp" -ne 0 ]; then
-        rm -f "$auth_keys" 2>/dev/null || true
-        return 0
-    fi
+    hp="$1"; auth_keys="/root/.ssh/authorized_keys"
+    [ "$hp" -ne 0 ] && { rm -f "$auth_keys" 2>/dev/null || true; return 0; }
     passkeys="${KEY_DIR}/authorized_passkeys"
     dev_keys="${KEY_DIR}/dev_authorized_keys"
-
-    old_um=$(umask)
-    umask 077
+    old_um=$(umask); umask 077
     : > "$auth_keys" 2>/dev/null || true
     chmod 600 "$auth_keys" 2>/dev/null || true
     touch "$passkeys" 2>/dev/null || true
     chmod 600 "$passkeys" 2>/dev/null || true
     [ -s "$passkeys" ] && cat "$passkeys" >> "$auth_keys" 2>/dev/null || true
-
     [ -s "${MGT_KEY}.pub" ] && \
         cat "${MGT_KEY}.pub" >> "$auth_keys" 2>/dev/null || true
-    bmode=$(diosix_boot_mode)
-    allow_cmd=0
+    bmode=$(diosix_boot_mode); allow_cmd=0
     case "$bmode" in
         dev|live) allow_cmd=1 ;;
         diskless) diosix_cmdline_has "diosix.dev_keys=1" && allow_cmd=1 ;;
@@ -508,16 +472,13 @@ diosix_build_auth_keys() {
     if [ "$allow_cmd" -eq 1 ]; then
         cmd_spec=$(diosix_cmdline_val "diosix.ssh_pubkey" 2>/dev/null) || \
             cmd_spec=""
-        cmd_type="${cmd_spec%%:*}"
-        cmd_key="${cmd_spec#*:}"
+        cmd_type="${cmd_spec%%:*}"; cmd_key="${cmd_spec#*:}"
         case "$cmd_type" in
             ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|\
             ssh-mldsa87@diosix.org) ;;
             *) cmd_type=""; cmd_key="" ;;
         esac
-        case "$cmd_key" in
-            *[!A-Za-z0-9+/=]*) cmd_key="" ;;
-        esac
+        case "$cmd_key" in *[!A-Za-z0-9+/=]*) cmd_key="" ;; esac
         if [ -n "$cmd_type" ] && [ "${#cmd_key}" -ge 32 ]; then
             printf '%s %s host-runner\n' "$cmd_type" "$cmd_key" \
                 >> "$auth_keys" 2>/dev/null || true

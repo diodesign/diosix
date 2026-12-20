@@ -52,63 +52,6 @@ fn closeListenerFds(fds: []const i32) void {
     }
 }
 
-fn daemonizeThreeFds(
-    keep_fds: [3]i32,
-    pid_path: []const u8,
-    log_path: []const u8,
-) !bool {
-    if (net_http.isPidFileRunning(pid_path) != null) {
-        closeListenerFds(&keep_fds);
-        return false;
-    }
-    common.ensureParentDir(pid_path);
-    common.ensureParentDir(log_path);
-
-    const pid_s: isize = @bitCast(linux.fork());
-    if (pid_s < 0) return error.ForkFailed;
-    if (pid_s > 0) {
-        var pbuf: [32]u8 = undefined;
-        const ps = std.fmt.bufPrint(&pbuf, "{d}\n", .{pid_s}) catch
-            unreachable;
-        common.writePrivateFile(pid_path, ps) catch {};
-        closeListenerFds(&keep_fds);
-        return false;
-    }
-
-    _ = linux.setsid();
-    const null_fd_s: isize = @bitCast(linux.open(
-        sysconfig.DEV_NULL_PATH,
-        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
-        0,
-    ));
-    if (null_fd_s >= 0) {
-        const nfd: i32 = @intCast(null_fd_s);
-        _ = linux.dup2(nfd, linux.STDIN_FILENO);
-        if (nfd > 2) _ = linux.close(nfd);
-    }
-    var lbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    if (common.toPathZ(log_path, &lbuf)) |lz| {
-        const lfd_s: isize = @bitCast(linux.open(
-            lz.ptr,
-            .{
-                .ACCMODE = .WRONLY,
-                .CREAT = true,
-                .APPEND = true,
-                .NOFOLLOW = true,
-                .CLOEXEC = true,
-            },
-            common.PRIVATE_FILE_MODE,
-        ));
-        if (lfd_s >= 0) {
-            const lfd: i32 = @intCast(lfd_s);
-            _ = linux.dup2(lfd, linux.STDOUT_FILENO);
-            _ = linux.dup2(lfd, linux.STDERR_FILENO);
-            if (lfd > 2) _ = linux.close(lfd);
-        }
-    }
-    return true;
-}
-
 fn handleDecoyClient(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -122,10 +65,12 @@ fn handleDecoyClient(
     const peer_ip = net_http.formatIpv4(peer_addr_be, &ip_buf);
     net_http.setSocketTimeouts(cfd, 1);
 
+    var ev_buf: [256]u8 = undefined;
+    var ev_len: usize = 0;
     if (spec.banner_first) {
         net_http.writeAllFd(cfd, spec.banner) catch {};
-        var buf: [256]u8 = undefined;
-        _ = linux.read(cfd, &buf, buf.len);
+        const n: isize = @bitCast(linux.read(cfd, &ev_buf, ev_buf.len));
+        if (n > 0) ev_len = @intCast(n);
     } else {
         var pfd = [_]linux.pollfd{.{
             .fd = cfd,
@@ -133,8 +78,8 @@ fn handleDecoyClient(
             .revents = 0,
         }};
         if (@as(isize, @bitCast(linux.poll(&pfd, 1, 200))) > 0) {
-            var buf: [256]u8 = undefined;
-            _ = linux.read(cfd, &buf, buf.len);
+            const n: isize = @bitCast(linux.read(cfd, &ev_buf, ev_buf.len));
+            if (n > 0) ev_len = @intCast(n);
         }
         net_http.writeAllFd(cfd, spec.banner) catch {};
     }
@@ -147,11 +92,16 @@ fn handleDecoyClient(
     const offender_cid = policy.resolveDecoyArpCid(arp, peer_ip) orelse return;
     if (!net_http.isHasParent(client)) return;
 
+    var safe_ev: [256]u8 = undefined;
+    const clean_ev = common.sanitizeJsonStr(&safe_ev, ev_buf[0..ev_len]);
+    const ev_esc = common.escapeJsonAlloc(allocator, clean_ev) catch return;
+    defer allocator.free(ev_esc);
+
     const parent_ip = net_http.resolveParentIpv4(client);
     const body = allocator.print(
         "{{\"offender_cid\":{d},\"service\":\"{s}\",\"port\":{d}," ++
-            "\"peer_ip\":\"{s}\"}}",
-        .{ offender_cid, spec.service, spec.port, peer_ip },
+            "\"peer_ip\":\"{s}\",\"evidence\":\"{s}\"}}",
+        .{ offender_cid, spec.service, spec.port, peer_ip, ev_esc },
     ) catch return;
     defer allocator.free(body);
 
@@ -164,27 +114,80 @@ fn handleDecoyClient(
         "application/json",
         body,
         4096,
-        5,
+        3,
     ) catch return;
     resp.deinit(allocator);
 }
 
+pub const DecoyBindTarget = struct {
+    ip: u32,
+    dev: [:0]const u8,
+};
+
+/// Fails closed when `eth0` or its IPv4 address is unavailable (`DSX-043`);
+/// never falls back to wildcard `0.0.0.0`.
+pub fn resolveDecoyBindTarget(
+    ip_opt: ?u32,
+    has_eth0: bool,
+) !DecoyBindTarget {
+    if (!has_eth0) return error.DecoyInterfaceUnavailable;
+    const ip = ip_opt orelse return error.DecoyInterfaceUnavailable;
+    if (ip == 0) return error.DecoyInterfaceUnavailable;
+    return .{ .ip = ip, .dev = "eth0" };
+}
+
+const DecoyWorkerArg = struct {
+    client: *api.DiosixClient,
+    cfd: i32,
+    peer_addr_be: u32,
+    spec: DecoyTrapSpec,
+};
+
+fn decoyWorkerMain(arg: DecoyWorkerArg) void {
+    handleDecoyClient(
+        std.heap.page_allocator,
+        arg.client,
+        arg.cfd,
+        arg.peer_addr_be,
+        arg.spec,
+    );
+}
+
 fn serveDecoyPorts(
-    allocator: std.mem.Allocator,
+    _: std.mem.Allocator,
     client: *api.DiosixClient,
     daemon: bool,
 ) void {
-    const bind_ip = net_http.peer.queryIfaceIpv4("eth0") orelse 0;
-    const bind_dev: ?[:0]const u8 =
-        if (common.fileExistsPath("/sys/class/net/eth0")) "eth0" else null;
+    var target_opt: ?DecoyBindTarget = null;
+    var tries: usize = 0;
+    while (tries < 10) : (tries += 1) {
+        const has_eth0 = common.fileExistsPath("/sys/class/net/eth0");
+        const ip_opt = if (has_eth0)
+            net_http.peer.queryIfaceIpv4("eth0")
+        else
+            null;
+        if (resolveDecoyBindTarget(ip_opt, has_eth0)) |t| {
+            target_opt = t;
+            break;
+        } else |_| {}
+        const ts = linux.timespec{ .sec = 0, .nsec = 200_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    const target = target_opt orelse {
+        common.printStr(
+            "decoy serve: eth0 IPv4 unavailable; refusing 0.0.0.0\n",
+        );
+        if (!builtin.is_test) std.process.exit(1);
+        return;
+    };
 
     var lfds: [DECOY_TRAPS.len]i32 = @splat(-1);
     var bound: usize = 0;
     for (DECOY_TRAPS, 0..) |spec, idx| {
         lfds[idx] = net_http.peer.bindTcpOnAddr(
             spec.port,
-            bind_ip,
-            bind_dev,
+            target.ip,
+            target.dev,
         ) catch |err| {
             common.printFmt("decoy serve bind :{d} failed: {s}\n", .{
                 spec.port, @errorName(err),
@@ -196,8 +199,12 @@ fn serveDecoyPorts(
     }
 
     if (daemon) {
-        const am_child = daemonizeThreeFds(
-            lfds,
+        if (net_http.isPidFileRunning(sysconfig.DECOY_PID_PATH) != null) {
+            closeListenerFds(lfds[0..bound]);
+            return;
+        }
+        const am_child = net_http.peer.daemonizeFds(
+            &lfds,
             sysconfig.DECOY_PID_PATH,
             sysconfig.DECOY_LOG_PATH,
         ) catch {
@@ -206,15 +213,16 @@ fn serveDecoyPorts(
         };
         if (!am_child) return;
     } else {
-        common.ensureParentDir(sysconfig.DECOY_PID_PATH);
-        var pbuf: [32]u8 = undefined;
-        const ps = std.fmt.bufPrint(&pbuf, "{d}\n", .{
-            linux.getpid(),
-        }) catch unreachable;
-        common.writePrivateFile(sysconfig.DECOY_PID_PATH, ps) catch {};
+        common.ensurePrivateParentDir(sysconfig.DECOY_PID_PATH);
+        net_http.writePidFile(sysconfig.DECOY_PID_PATH, linux.getpid());
     }
     defer closeListenerFds(&lfds);
 
+    var limiter = net_http.ConnLimiter{
+        .max_total = 12,
+        .max_per_child_cid = 2,
+        .max_per_local = 2,
+    };
     var pfds: [DECOY_TRAPS.len]linux.pollfd = undefined;
     while (true) {
         for (lfds, 0..) |fd, idx| {
@@ -233,13 +241,21 @@ fn serveDecoyPorts(
                 linux.SOCK.CLOEXEC,
             ));
             if (cfd_s < 0) continue;
-            handleDecoyClient(
-                allocator,
-                client,
-                @intCast(cfd_s),
-                psa.addr,
-                DECOY_TRAPS[idx],
-            );
+            const cfd: i32 = @intCast(cfd_s);
+            const key: usize = @intCast(psa.addr);
+            net_http.spawnBounded(
+                &limiter,
+                key,
+                decoyWorkerMain,
+                DecoyWorkerArg{
+                    .client = client,
+                    .cfd = cfd,
+                    .peer_addr_be = psa.addr,
+                    .spec = DECOY_TRAPS[idx],
+                },
+            ) catch {
+                _ = linux.close(cfd);
+            };
         }
     }
 }
@@ -434,10 +450,25 @@ pub fn cmdDecoy(
     }
 }
 
-test "tripwire/decoy: trap ports and action enum compile" {
+test "tripwire/decoy: fail-closed bind, trap ports & action enum" {
+    _ = policy;
     try std.testing.expectEqual(@as(usize, 3), DECOY_TRAPS.len);
     try std.testing.expect(!isSafeDecoyImage("--evil"));
     try std.testing.expect(isSafeDecoyImage("diosix-node"));
+    try std.testing.expectError(
+        error.DecoyInterfaceUnavailable,
+        resolveDecoyBindTarget(null, true),
+    );
+    try std.testing.expectError(
+        error.DecoyInterfaceUnavailable,
+        resolveDecoyBindTarget(0, true),
+    );
+    try std.testing.expectError(
+        error.DecoyInterfaceUnavailable,
+        resolveDecoyBindTarget(0x0203000a, false),
+    );
+    const ok_bind = try resolveDecoyBindTarget(0x0203000a, true);
+    try std.testing.expectEqualStrings("eth0", ok_bind.dev);
     try std.testing.expectEqual(
         DecoyAction.deploy,
         std.meta.stringToEnum(DecoyAction, "deploy").?,

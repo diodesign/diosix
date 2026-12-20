@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const api = @import("../../api.zig");
 const agent_admin = @import("../../agent/admin.zig");
 const agent_cfg = @import("../../agent/config.zig");
@@ -14,8 +16,10 @@ const fdt_guest = @import("../fdt_guest.zig");
 const manifest = @import("../../manifest.zig");
 const net = @import("../../net.zig");
 const net_http = @import("../../net/http.zig");
+const owned = @import("../owned.zig");
 const pkg_policy = @import("../../pkg/policy.zig");
 const registry = @import("../../registry.zig");
+const restart_state = @import("../restart/state.zig");
 const run_opts = @import("../run_opts.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const tripwire_canary = @import("../../tripwire/canary.zig");
@@ -101,6 +105,93 @@ fn isConfidentialLockSkip(
         (opts.is_confidential or opts.is_steward or opts.is_standby_root);
 }
 
+/// Persists initial launch policies and quotas into `/run/diosix/vm-policy-*`
+/// (`0o600`, `O_NOFOLLOW`) so the very first `dsx restart` preserves settings
+/// on Confidential, Steward, Standby Root, and normal VMs (`DSX-050`).
+pub fn saveRunSidecarAtPath(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    path: []const u8,
+    opts: run_opts.ParsedRunOptions,
+    ram_quota_mb: usize,
+    eff_pcpu: usize,
+    llm_entry: ?ledger.ChildQuotaEntry,
+) !void {
+    var self_pol = pkg_policy.loadGuestManifestPolicy(
+        allocator,
+        client,
+        common.CID_SELF,
+    ) catch pkg_policy.PkgPolicy{};
+    defer self_pol.deinit(allocator);
+
+    var owned_allow: ?[]u8 = null;
+    defer if (owned_allow) |oa| allocator.free(oa);
+    const allow_s: []const u8 = if (opts.packages_str) |p|
+        common.trimWhitespace(p)
+    else if (!self_pol.allow_all) blk: {
+        owned_allow = try pkg_policy.formatCsv(
+            allocator,
+            self_pol.allow.items,
+            "none",
+        );
+        break :blk owned_allow.?;
+    } else "";
+
+    var owned_deny: ?[]u8 = null;
+    defer if (owned_deny) |od| allocator.free(od);
+    const deny_s: []const u8 = if (self_pol.deny.items.len > 0) blk: {
+        owned_deny = try pkg_policy.formatCsv(
+            allocator,
+            self_pol.deny.items,
+            "none",
+        );
+        break :blk owned_deny.?;
+    } else "";
+
+    var strings = owned.OwnedStrings.init(allocator);
+    defer strings.deinit();
+    var saved = restart_state.SavedGuest{
+        .name = opts.vm_name orelse "",
+        .vcpus = opts.vcpus,
+        .ram = opts.ram_str,
+        .ram_quota_mb = ram_quota_mb,
+        .pcpu_quota_pct = if (eff_pcpu > 0) @intCast(eff_pcpu) else null,
+        .max_children = opts.max_children,
+        .max_depth = opts.max_depth,
+        .delegate_stake = opts.delegate_stake,
+        .cmdline = opts.cmdline_str,
+        .trusted = opts.trusted,
+        .confidential = opts.is_confidential,
+        .steward = opts.is_steward,
+        .standby_root = opts.is_standby_root,
+        .leaf = opts.is_leaf,
+        .pkg_allow = allow_s,
+        .pkg_deny = deny_s,
+        .agent_mode = opts.agent_mode_str orelse "",
+    };
+    if (llm_entry) |ent| {
+        if (ent.max_tokens > 0) {
+            saved.llm_max_tokens = try strings.print("{d}", .{ent.max_tokens});
+        }
+        if (ent.max_cost_micros > 0) {
+            saved.llm_max_cost_micros = try strings.print(
+                "{d}",
+                .{ent.max_cost_micros},
+            );
+        }
+        if (ent.max_thinking.len > 0) {
+            saved.llm_max_thinking = ent.max_thinking;
+        }
+        if (ent.rpm_limit > 0) {
+            saved.llm_rpm = try strings.print("{d}", .{ent.rpm_limit});
+        }
+        if (ent.tpm_limit > 0) {
+            saved.llm_tpm = try strings.print("{d}", .{ent.tpm_limit});
+        }
+    }
+    try restart_state.saveSidecarAtPath(allocator, path, &saved);
+}
+
 pub fn applyChildPoliciesAndQuotas(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -109,6 +200,8 @@ pub fn applyChildPoliciesAndQuotas(
     final_ip: []const u8,
     eff_net_mode: net.NetMode,
     upstream_cid: usize,
+    ram_quota_mb: usize,
+    eff_pcpu: usize,
 ) !void {
     const inject_key = !opts.is_confidential and !opts.is_steward and
         !opts.is_standby_root;
@@ -153,6 +246,7 @@ pub fn applyChildPoliciesAndQuotas(
     };
 
     ledger.resetChildQuota(allocator, child_cid, null);
+    var granted_entry: ?ledger.ChildQuotaEntry = null;
     if (opts.tokens_str != null or
         opts.budget_usd_str != null or
         opts.max_thinking_str != null)
@@ -184,6 +278,7 @@ pub fn applyChildPoliciesAndQuotas(
             req,
             null,
         );
+        granted_entry = entry;
         agent_admin.updateManifestLlmDirectives(
             allocator,
             client,
@@ -207,6 +302,20 @@ pub fn applyChildPoliciesAndQuotas(
         }) catch |err| {
             if (!isConfidentialLockSkip(opts, err)) return err;
         };
+    }
+    if (!builtin.is_test) {
+        var sp_buf: [common.MAX_PATH_LEN]u8 = undefined;
+        if (restart_state.sidecarPath(child_cid, &sp_buf)) |sp| {
+            saveRunSidecarAtPath(
+                allocator,
+                client,
+                sp,
+                opts,
+                ram_quota_mb,
+                eff_pcpu,
+                granted_entry,
+            ) catch {};
+        }
     }
 }
 
@@ -274,6 +383,13 @@ pub fn purgeChildLifecycleState(allocator: std.mem.Allocator, cid: usize) void {
     agent_fence.purgeHold(allocator, cid);
     tripwire_ids.purgeCidIdsState(allocator, cid);
     tripwire_decoy_policy.unregisterDecoyCid(allocator, cid);
+    if (!builtin.is_test) {
+        var sp_buf: [common.MAX_PATH_LEN]u8 = undefined;
+        if (restart_state.sidecarPath(cid, &sp_buf)) |sp| {
+            var sz: [common.MAX_PATH_LEN]u8 = undefined;
+            if (common.toPathZ(sp, &sz)) |z| _ = linux.unlink(z.ptr);
+        }
+    }
 }
 
 pub fn securityFlagsFromOpts(
@@ -301,4 +417,73 @@ test "vm/run/policy: leaf flags and zero sentinel computation" {
     try t.expectEqual(api.QUOTA_ZERO_SENTINEL, computeDepthQuota(o));
     try t.expectEqual(api.QUOTA_ZERO_SENTINEL, computeDescendantQuota(o));
     try t.expect(validateRunPolicyOpts(o));
+
+    // DSX-050: first-restart sidecar persistence for Confidential/Steward VMs.
+    const sp = "/tmp/diosix-test-run-sidecar-2.toml";
+    _ = linux.unlink(sp);
+    defer _ = linux.unlink(sp);
+    var cli = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    const run_o = run_opts.ParsedRunOptions{
+        .vm_name = "conf-1",
+        .vcpus = 2,
+        .ram_str = "256 MB",
+        .is_confidential = true,
+        .packages_str = "curl,jq",
+        .agent_mode_str = "non-sudoer",
+        .max_children = 2,
+        .max_depth = 1,
+        .delegate_stake = true,
+        .cmdline_str = "console=ttyS0 quiet",
+    };
+    try saveRunSidecarAtPath(t.allocator, &cli, sp, run_o, 512, 25, .{
+        .cid = 2,
+        .max_tokens = 40000,
+        .max_cost_micros = 9500,
+        .max_thinking = "low",
+        .rpm_limit = 6,
+        .tpm_limit = 8000,
+    });
+
+    // Verify 0o600 permissions on created sidecar.
+    var st: linux.Statx = undefined;
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.statx(
+            linux.AT.FDCWD,
+            sp,
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .MODE = true },
+            &st,
+        ))),
+    );
+    try t.expectEqual(@as(u16, 0o600), st.mode & 0o777);
+
+    // Simulate first dsx restart capture on a Confidential VM (no manifest).
+    var strings = owned.OwnedStrings.init(t.allocator);
+    defer strings.deinit();
+    const captured = try restart_state.captureGuestWithSidecarPath(
+        &strings,
+        &cli,
+        .{
+            .cid = 2,
+            .name = "conf-1",
+            .vcpus = 2,
+            .ram = "256 MB",
+            .confidential = true,
+        },
+        sp,
+    );
+    try t.expectEqualStrings("curl,jq", captured.pkg_allow);
+    try t.expectEqualStrings("non-sudoer", captured.agent_mode);
+    try t.expectEqualStrings("console=ttyS0 quiet", captured.cmdline.?);
+    try t.expectEqual(@as(?usize, 2), captured.max_children);
+    try t.expectEqual(@as(?usize, 1), captured.max_depth);
+    try t.expect(captured.delegate_stake);
+    try t.expectEqual(@as(usize, 512), captured.ram_quota_mb);
+    try t.expectEqual(@as(?u32, 25), captured.pcpu_quota_pct);
+    try t.expectEqualStrings("40000", captured.llm_max_tokens);
+    try t.expectEqualStrings("9500", captured.llm_max_cost_micros);
+    try t.expectEqualStrings("low", captured.llm_max_thinking);
+    try t.expectEqualStrings("6", captured.llm_rpm);
+    try t.expectEqualStrings("8000", captured.llm_tpm);
 }

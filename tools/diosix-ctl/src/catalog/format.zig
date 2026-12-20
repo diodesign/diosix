@@ -57,6 +57,50 @@ pub fn writeCatalogTable(
     }
 }
 
+/// Writes `raw` with full RFC 8259 JSON string escaping (without quotes).
+fn writeJsonEscapedStr(
+    w: *std.Io.Writer,
+    raw: []const u8,
+) std.Io.Writer.Error!void {
+    const hex_chars = "0123456789abcdef";
+    for (raw) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            else => {
+                if (ch < 0x20 or ch == 0x7f) {
+                    const seq = [6]u8{
+                        '\\',
+                        'u',
+                        '0',
+                        '0',
+                        hex_chars[ch >> 4],
+                        hex_chars[ch & 0x0f],
+                    };
+                    try w.writeAll(&seq);
+                } else {
+                    try w.writeByte(ch);
+                }
+            },
+        }
+    }
+}
+
+fn writeJsonFieldStr(
+    w: *std.Io.Writer,
+    prefix: []const u8,
+    val: []const u8,
+) std.Io.Writer.Error!void {
+    try w.writeAll(prefix);
+    try writeJsonEscapedStr(w, val);
+    try w.writeByte('"');
+}
+
 /// Writes `entries` as deterministic JSON for Operator Agents. Nothing is
 /// truncated: a failure comes only from the writer itself.
 pub fn writeCatalogJson(
@@ -65,18 +109,22 @@ pub fn writeCatalogJson(
 ) std.Io.Writer.Error!void {
     try w.writeAll("{\"catalog\":[");
     for (entries, 0..) |e, idx| {
-        const sep: []const u8 = if (idx > 0) "," else "";
-        const item_fmt =
-            "{s}{{\"id\":\"{s}\",\"alias\":\"{s}\",\"tier\":\"{s}\"," ++
-            "\"os_family\":\"{s}\",\"format\":\"{s}\",\"arch\":\"{s}\"," ++
-            "\"vcpus\":{d},\"ram_mb\":{d},\"disk_mb\":{d}," ++
-            "\"filename\":\"{s}\",\"url\":\"{s}\",\"sha256\":\"{s}\"}}";
-        try w.print(item_fmt, .{
-            sep,              e.id,              e.alias,    e.tier,
-            e.os_family,      e.format,          e.arch,     e.default_vcpus,
-            e.default_ram_mb, e.default_disk_mb, e.filename, e.url,
-            e.sha256,
+        if (idx > 0) try w.writeByte(',');
+        try writeJsonFieldStr(w, "{\"id\":\"", e.id);
+        try writeJsonFieldStr(w, ",\"alias\":\"", e.alias);
+        try writeJsonFieldStr(w, ",\"tier\":\"", e.tier);
+        try writeJsonFieldStr(w, ",\"os_family\":\"", e.os_family);
+        try writeJsonFieldStr(w, ",\"format\":\"", e.format);
+        try writeJsonFieldStr(w, ",\"arch\":\"", e.arch);
+        try w.print(",\"vcpus\":{d},\"ram_mb\":{d},\"disk_mb\":{d}", .{
+            e.default_vcpus,
+            e.default_ram_mb,
+            e.default_disk_mb,
         });
+        try writeJsonFieldStr(w, ",\"filename\":\"", e.filename);
+        try writeJsonFieldStr(w, ",\"url\":\"", e.url);
+        try writeJsonFieldStr(w, ",\"sha256\":\"", e.sha256);
+        try w.writeByte('}');
     }
     try w.writeAll("]}\n");
 }
@@ -113,4 +161,33 @@ test "catalog/format: formatSpec fits maximal values" {
     e.default_ram_mb = std.math.maxInt(usize);
     e.default_disk_mb = std.math.maxInt(usize);
     try std.testing.expect(formatSpec(&buf, e).len <= SPEC_BYTES);
+}
+
+test "catalog/format: writeCatalogJson escapes quotes, backslashes & ctrl" {
+    const alloc = std.testing.allocator;
+    var bad = catalog.OFFICIAL_CATALOG[0];
+    bad.id = "img\"evil\\n\n\x01";
+    bad.url = "https://example.org/a\"b\\c\r\n";
+    bad.filename = "x\t\"y.iso";
+
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    try writeCatalogJson(&aw.writer, &.{bad});
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        aw.written(),
+        .{},
+    );
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("catalog").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), arr.len);
+    const obj = arr[0].object;
+    try std.testing.expectEqualStrings(bad.id, obj.get("id").?.string);
+    try std.testing.expectEqualStrings(bad.url, obj.get("url").?.string);
+    try std.testing.expectEqualStrings(
+        bad.filename,
+        obj.get("filename").?.string,
+    );
 }

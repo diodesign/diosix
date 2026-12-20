@@ -38,118 +38,87 @@ fn listImagesInDir(
     json_out: ?*std.ArrayList(u8),
     first_json: *bool,
 ) usize {
-    var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const dir_z = common.toPathZ(dir_path, &dir_z_buf) orelse {
-        disk.reportPathTooLong();
-        return 0;
-    };
-
-    const dir_res = linux.open(
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
-        0,
-    );
-    const dir_signed: isize = @bitCast(dir_res);
-    if (dir_signed < 0) return 0;
-    const dir_fd: i32 = @intCast(dir_signed);
-    defer _ = linux.close(dir_fd);
+    var reader = common.DirReader.open(dir_path) orelse return 0;
+    defer reader.close();
 
     const allocator = std.heap.page_allocator;
     var count: usize = 0;
-    var dents_buf: [disk.DIRENT_BUF_BYTES]u8 = undefined;
-    while (true) {
-        const nread_res = linux.getdents64(
-            dir_fd,
-            &dents_buf,
-            dents_buf.len,
+    while (reader.nextName()) |dname| {
+        if (std.mem.startsWith(u8, dname, ".")) continue;
+        if (only_elf and !std.mem.endsWith(u8, dname, ".elf")) continue;
+
+        var file_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+        const file_z = disk.joinPathZ(
+            &file_z_buf,
+            dir_path,
+            dname,
+        ) orelse {
+            common.printFmt("Error: Path too long for '{s}'.\n", .{dname});
+            continue;
+        };
+        const file_path: []const u8 = file_z;
+
+        var link_probe: [SYMLINK_PROBE_BYTES]u8 = undefined;
+        const link_res = linux.readlink(
+            file_z.ptr,
+            &link_probe,
+            link_probe.len,
         );
-        const nread: isize = @bitCast(nread_res);
-        if (nread <= 0) break;
+        const link_signed: isize = @bitCast(link_res);
+        if (link_signed > 0) continue;
 
-        var pos: usize = 0;
-        const total: usize = @intCast(nread);
-        while (pos < total) {
-            const dent: *const common.LinuxDirent64 =
-                @ptrCast(@alignCast(&dents_buf[pos]));
-            pos += dent.d_reclen;
-            const dname_ptr: [*:0]const u8 = @ptrCast(&dent.d_name);
-            const dname = std.mem.span(dname_ptr);
-            if (std.mem.startsWith(u8, dname, ".")) continue;
-            if (only_elf and !std.mem.endsWith(u8, dname, ".elf")) continue;
+        const size_mb = disk.fileSizeBytes(file_z.ptr) / disk.MIB_BYTES;
+        const is_iso = !only_elf and
+            (std.mem.endsWith(u8, dname, ".iso") or
+                std.mem.eql(u8, dir_path, iso_dir));
+        const meta = catalog.inferImageMetadata(
+            dname,
+            is_iso,
+            active_catalog,
+        );
 
-            var file_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-            const file_z = disk.joinPathZ(
-                &file_z_buf,
-                dir_path,
-                dname,
-            ) orelse {
-                common.printFmt("Error: Path too long for '{s}'.\n", .{dname});
-                continue;
-            };
-            const file_path: []const u8 = file_z;
-
-            var link_probe: [SYMLINK_PROBE_BYTES]u8 = undefined;
-            const link_res = linux.readlink(
-                file_z.ptr,
-                &link_probe,
-                link_probe.len,
-            );
-            const link_signed: isize = @bitCast(link_res);
-            if (link_signed > 0) continue;
-
-            const size_mb = disk.fileSizeBytes(file_z.ptr) / disk.MIB_BYTES;
-            const is_iso = !only_elf and
-                (std.mem.endsWith(u8, dname, ".iso") or
-                    std.mem.eql(u8, dir_path, iso_dir));
-            const meta = catalog.inferImageMetadata(
-                dname,
-                is_iso,
-                active_catalog,
-            );
-
-            if (json_out) |out| {
-                if (!first_json.*) {
-                    out.append(allocator, ',') catch continue;
-                }
-                first_json.* = false;
-                out.appendSlice(allocator, "{\"name\":\"") catch continue;
-                common.writeJsonEscaped(out, allocator, dname) catch continue;
-                out.appendSlice(allocator, "\",\"tier\":\"") catch continue;
-                common.writeJsonEscaped(out, allocator, meta.tier) catch
-                    continue;
-                out.appendSlice(allocator, "\",\"os_family\":\"") catch
-                    continue;
-                common.writeJsonEscaped(out, allocator, meta.os_family) catch
-                    continue;
-                out.appendSlice(allocator, "\",\"format\":\"") catch continue;
-                common.writeJsonEscaped(out, allocator, meta.format) catch
-                    continue;
-                const sz_part = allocator.print(
-                    "\",\"size_mb\":{d},\"path\":\"",
-                    .{size_mb},
-                ) catch continue;
-                defer allocator.free(sz_part);
-                out.appendSlice(allocator, sz_part) catch continue;
-                common.writeJsonEscaped(out, allocator, file_path) catch
-                    continue;
-                out.appendSlice(allocator, "\"}") catch continue;
-            } else {
-                var size_buf: [disk.SIZE_STR_BYTES]u8 = undefined;
-                const size_str = disk.formatSizeMb(&size_buf, size_mb);
-                common.printFmt(
-                    "{s:<28} {s:<9} {s:<16} {s:<8} {s:<10} {s}\n",
-                    .{
-                        dname,
-                        meta.tier,
-                        meta.os_family,
-                        meta.format,
-                        size_str,
-                        file_path,
-                    },
-                );
+        if (json_out) |out| {
+            if (!first_json.*) {
+                out.append(allocator, ',') catch continue;
             }
-            count += 1;
+            first_json.* = false;
+            out.appendSlice(allocator, "{\"name\":\"") catch continue;
+            common.writeJsonEscaped(out, allocator, dname) catch continue;
+            out.appendSlice(allocator, "\",\"tier\":\"") catch continue;
+            common.writeJsonEscaped(out, allocator, meta.tier) catch
+                continue;
+            out.appendSlice(allocator, "\",\"os_family\":\"") catch
+                continue;
+            common.writeJsonEscaped(out, allocator, meta.os_family) catch
+                continue;
+            out.appendSlice(allocator, "\",\"format\":\"") catch continue;
+            common.writeJsonEscaped(out, allocator, meta.format) catch
+                continue;
+            const sz_part = allocator.print(
+                "\",\"size_mb\":{d},\"path\":\"",
+                .{size_mb},
+            ) catch continue;
+            defer allocator.free(sz_part);
+            out.appendSlice(allocator, sz_part) catch continue;
+            common.writeJsonEscaped(out, allocator, file_path) catch
+                continue;
+            out.appendSlice(allocator, "\"}") catch continue;
+        } else {
+            var size_buf: [disk.SIZE_STR_BYTES]u8 = undefined;
+            const size_str = disk.formatSizeMb(&size_buf, size_mb);
+            common.printFmt(
+                "{s:<28} {s:<9} {s:<16} {s:<8} {s:<10} {s}\n",
+                .{
+                    dname,
+                    meta.tier,
+                    meta.os_family,
+                    meta.format,
+                    size_str,
+                    file_path,
+                },
+            );
         }
+        count += 1;
     }
     return count;
 }

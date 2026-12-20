@@ -106,36 +106,96 @@ fn removeActiveDesktopFile() void {
     }
 }
 
-fn unbindPlatformDevice(spec: []const u8) void {
-    if (spec.len == 0) return;
-    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return;
+pub const PlatformUnbindSpec = struct {
+    drv: []const u8,
+    dev: []const u8,
+};
+
+fn isSafeSysfsToken(tok: []const u8) bool {
+    if (tok.len == 0 or tok.len > 128) return false;
+    if (tok[0] == '.') return false;
+    if (std.mem.indexOf(u8, tok, "..") != null) return false;
+    for (tok) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or
+            ch == '-' or ch == '_' or ch == '.' or ch == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Parses and strictly validates `<driver>:<device>` for sysfs unbinding,
+/// rejecting path traversal (`..`, `/`, leading `.`) (DSX-049).
+pub fn parsePlatformUnbindSpec(spec: []const u8) ?PlatformUnbindSpec {
+    if (spec.len == 0) return null;
+    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return null;
     const drv = spec[0..colon];
     const dev = spec[colon + 1 ..];
-    if (drv.len == 0 or dev.len == 0) return;
+    if (drv.len == 0 or drv[0] == '.' or
+        !common.isSafeIdentifier(drv) or !isSafeSysfsToken(dev)) return null;
+    return .{ .drv = drv, .dev = dev };
+}
 
-    const alloc = std.heap.page_allocator;
-    const bound_path = alloc.print(
-        "/sys/bus/platform/drivers/{s}/{s}",
-        .{ drv, dev },
-    ) catch return;
-    defer alloc.free(bound_path);
+fn unbindPlatformDevice(spec: []const u8) void {
+    const parsed = parsePlatformUnbindSpec(spec) orelse return;
+    var drv_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const drv_z = common.toPathZ(parsed.drv, &drv_z_buf) orelse return;
+    var dev_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const dev_z = common.toPathZ(parsed.dev, &dev_z_buf) orelse return;
 
-    var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const bz = common.toPathZ(bound_path, &z_buf) orelse return;
-    if (!common.fileExistsPath(bz.ptr)) return;
+    const base_s: isize = @bitCast(linux.open(
+        "/sys/bus/platform/drivers",
+        .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
+        0,
+    ));
+    if (base_s < 0) return;
+    const base_fd: i32 = @intCast(base_s);
+    defer _ = linux.close(base_fd);
 
-    const unbind_path = alloc.print(
-        "/sys/bus/platform/drivers/{s}/unbind",
-        .{drv},
-    ) catch return;
-    defer alloc.free(unbind_path);
-    const uz = common.toPathZ(unbind_path, &z_buf) orelse return;
-    const fd_res = linux.open(uz.ptr, .{ .ACCMODE = .WRONLY }, 0);
-    const fd_signed: isize = @bitCast(fd_res);
-    if (fd_signed < 0) return;
-    const fd: i32 = @intCast(fd_signed);
-    defer _ = linux.close(fd);
-    _ = linux.write(fd, dev.ptr, dev.len);
+    const drv_s: isize = @bitCast(linux.openat(
+        base_fd,
+        drv_z.ptr,
+        .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
+        0,
+    ));
+    if (drv_s < 0) return;
+    const drv_fd: i32 = @intCast(drv_s);
+    defer _ = linux.close(drv_fd);
+
+    // Check that the device symlink/node exists under this driver dir first.
+    const chk_s: isize = @bitCast(linux.openat(
+        drv_fd,
+        dev_z.ptr,
+        .{
+            .ACCMODE = .RDONLY,
+            .PATH = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
+        0,
+    ));
+    if (chk_s < 0) return;
+    _ = linux.close(@intCast(chk_s));
+
+    const u_s: isize = @bitCast(linux.openat(
+        drv_fd,
+        "unbind",
+        .{ .ACCMODE = .WRONLY, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    ));
+    if (u_s < 0) return;
+    const u_fd: i32 = @intCast(u_s);
+    defer _ = linux.close(u_fd);
+    _ = linux.write(u_fd, parsed.dev.ptr, parsed.dev.len);
 }
 
 fn findLatestCidByName(name: []const u8) ?usize {
@@ -341,4 +401,16 @@ pub fn stopActiveDesktop(client: *api.DiosixClient, quiet: bool) bool {
         removeActiveDesktopFile();
     }
     return ok;
+}
+
+test "personal/launch: DSX-049 rejects sysfs unbind path traversal" {
+    const t = std.testing;
+    const ok = parsePlatformUnbindSpec("pci-host-generic:30000000.pci").?;
+    try t.expectEqualStrings("pci-host-generic", ok.drv);
+    try t.expectEqualStrings("30000000.pci", ok.dev);
+    try t.expect(parsePlatformUnbindSpec("../../../etc:foo") == null);
+    try t.expect(parsePlatformUnbindSpec("drv/sub:30000000.pci") == null);
+    try t.expect(parsePlatformUnbindSpec("pci-host-generic:../evil") == null);
+    try t.expect(parsePlatformUnbindSpec("pci-host-generic:a/b") == null);
+    try t.expect(parsePlatformUnbindSpec(".hidden:dev") == null);
 }

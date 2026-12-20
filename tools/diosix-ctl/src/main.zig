@@ -89,6 +89,8 @@ pub const Command = enum {
     swarm,
     personal,
     tripwire,
+    watchdog,
+    @"diosix-watchdog",
     dns,
     quota,
     @"reseed-entropy",
@@ -186,6 +188,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .swarm => try swarm.cmdSwarm(&client, argv[2..]),
             .personal => try personal.cmdPersonal(&client, argv[2..]),
             .tripwire => try tripwire.cmdTripwire(&client, argv[2..]),
+            .watchdog, .@"diosix-watchdog" => {
+                try tripwire.watchdog.cmdWatchdog(&client, argv[2..]);
+            },
             .dns => try dns.cmdDns(&client, argv[2..]),
             .quota => {
                 var target_cid: usize = 1;
@@ -354,6 +359,10 @@ pub fn formatUsage(
         \\  {s} dns <subcmd> [options]           DNS canary & exfil guard (:53)
         \\      serve | status | policy | allow  Daemon & per-child allowlist
         \\      canary | query                   Manage canary domains & resolve
+        \\
+        \\  {s} watchdog <subcmd> [options]      Isolated M-mode trap watchdog
+        \\      serve | --daemon | --once        Non-network trap & IDS monitor
+        \\      status [--json]                  Show watchdog daemon status
         \\
         \\  {s} drop-trust                       Relinquish hardware trust
         \\  {s} help                             Show this help message

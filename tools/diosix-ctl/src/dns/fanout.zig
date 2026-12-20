@@ -8,6 +8,10 @@ const std = @import("std");
 pub const FANOUT_SLOTS: usize = 128;
 pub const MAX_PER_CID_SLOTS: usize = 16;
 pub const MAX_TRACKED_SUBS: usize = 24;
+pub const GLOBAL_CID_SLOTS: usize = 64;
+pub const MAX_GLOBAL_DISTINCT: usize = 32;
+pub const MAX_PTR_IP4_PER_MIN: usize = 8;
+pub const MAX_PTR_IP6_PER_MIN: usize = 4;
 pub const TUNNEL_ESCALATION_SLOTS: usize = 64;
 pub const SUSTAINED_TUNNEL_THRESHOLD: u8 = 3;
 pub const SUSTAINED_WINDOW_SEC: i64 = 300;
@@ -28,9 +32,107 @@ const FanoutSlot = struct {
     subs: [MAX_TRACKED_SUBS]u64 = @splat(0),
 };
 
+const GlobalCidSlot = struct {
+    used: bool = false,
+    cid: usize = 0,
+    win_start: i64 = 0,
+    last_seen: i64 = 0,
+    alerted: bool = false,
+    ptr_alerted: bool = false,
+    q_count: u8 = 0,
+    ptr4_count: u8 = 0,
+    ptr6_count: u8 = 0,
+    hashes: [MAX_GLOBAL_DISTINCT]u64 = @splat(0),
+};
+
 pub const FanoutTracker = struct {
     locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     slots: [FANOUT_SLOTS]FanoutSlot = @splat(.{}),
+    global_slots: [GLOBAL_CID_SLOTS]GlobalCidSlot = @splat(.{}),
+
+    fn pickGlobalSlotLocked(
+        self: *FanoutTracker,
+        cid: usize,
+        now_ts: i64,
+    ) *GlobalCidSlot {
+        var free_idx: ?usize = null;
+        var oldest_idx: usize = 0;
+        var oldest_ts: i64 = std.math.maxInt(i64);
+        for (&self.global_slots, 0..) |*s, idx| {
+            if (!s.used) {
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (s.cid == cid) return s;
+            if (now_ts -| s.win_start >= 60) {
+                s.used = false;
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (s.last_seen < oldest_ts) {
+                oldest_ts = s.last_seen;
+                oldest_idx = idx;
+            }
+        }
+        return &self.global_slots[free_idx orelse oldest_idx];
+    }
+
+    fn resetGlobalIfExpired(
+        slot: *GlobalCidSlot,
+        cid: usize,
+        now_ts: i64,
+    ) void {
+        if (!slot.used or slot.cid != cid or now_ts -| slot.win_start >= 60) {
+            slot.* = .{
+                .used = true,
+                .cid = cid,
+                .win_start = now_ts,
+                .last_seen = now_ts,
+            };
+        }
+        slot.last_seen = now_ts;
+    }
+
+    /// Rate-limits `.in-addr.arpa` and `.ip6.arpa` PTR queries per CID so
+    /// 128-bit `.ip6.arpa` covert channels cannot bypass fanout (`DSX-042`).
+    pub fn recordPtr(
+        self: *FanoutTracker,
+        cid: usize,
+        qhash: u64,
+        now_mono_sec: i64,
+        is_ip6: bool,
+    ) FanoutDecision {
+        while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.locked.store(false, .release);
+
+        const g = self.pickGlobalSlotLocked(cid, now_mono_sec);
+        resetGlobalIfExpired(g, cid, now_mono_sec);
+        for (g.hashes[0..g.q_count]) |h| {
+            if (h == qhash) {
+                return .{ .triggered = g.ptr_alerted, .emit_alert = false };
+            }
+        }
+        if (g.q_count < MAX_GLOBAL_DISTINCT) {
+            g.hashes[g.q_count] = qhash;
+            g.q_count += 1;
+        }
+        if (is_ip6) {
+            if (g.ptr6_count < 255) g.ptr6_count += 1;
+            if (g.ptr6_count > MAX_PTR_IP6_PER_MIN) {
+                const first = !g.ptr_alerted;
+                g.ptr_alerted = true;
+                return .{ .triggered = true, .emit_alert = first };
+            }
+        } else {
+            if (g.ptr4_count < 255) g.ptr4_count += 1;
+            if (g.ptr4_count > MAX_PTR_IP4_PER_MIN) {
+                const first = !g.ptr_alerted;
+                g.ptr_alerted = true;
+                return .{ .triggered = true, .emit_alert = first };
+            }
+        }
+        return .{ .triggered = g.ptr_alerted, .emit_alert = false };
+    }
 
     fn pickSlotLocked(
         self: *FanoutTracker,
@@ -117,6 +219,30 @@ pub const FanoutTracker = struct {
         if (slot.sub_count >= eff_thr) {
             const first = !slot.alerted;
             slot.alerted = true;
+            return .{ .triggered = true, .emit_alert = first };
+        }
+        // Global per-CID distinct-query cap across all base domains (DSX-042).
+        const g = self.pickGlobalSlotLocked(cid, now_mono_sec);
+        resetGlobalIfExpired(g, cid, now_mono_sec);
+        const combo_h = base_hash ^ (sub_hash *% 0x9e37_79b9_7f4a_7c15);
+        var seen_g = false;
+        for (g.hashes[0..g.q_count]) |h| {
+            if (h == combo_h) {
+                seen_g = true;
+                break;
+            }
+        }
+        if (!seen_g and g.q_count < MAX_GLOBAL_DISTINCT) {
+            g.hashes[g.q_count] = combo_h;
+            g.q_count += 1;
+        }
+        const g_thr: usize = @min(
+            @max(threshold *| 2, 24),
+            MAX_GLOBAL_DISTINCT,
+        );
+        if (g.q_count >= g_thr) {
+            const first = !g.alerted;
+            g.alerted = true;
             return .{ .triggered = true, .emit_alert = first };
         }
         return .{ .triggered = slot.alerted, .emit_alert = false };
@@ -209,5 +335,19 @@ test "dns/fanout: per-CID isolation latched block and sustained escalation" {
     try t.expect(!esc.record(5, 100));
     try t.expect(!esc.record(5, 105));
     try t.expect(esc.record(5, 110));
+
+    // DSX-042: multi-domain rotation hits global per-CID cap; ip6 PTR capped.
+    var g_hit = false;
+    var d_i: u64 = 1;
+    while (d_i <= 32) : (d_i += 1) {
+        if (trk.record(7, 5000 + d_i, d_i, 300, 15).triggered) g_hit = true;
+    }
+    try t.expect(g_hit);
+    var p_i: u64 = 1;
+    var p_hit = false;
+    while (p_i <= 6) : (p_i += 1) {
+        if (trk.recordPtr(8, p_i, 300, true).triggered) p_hit = true;
+    }
+    try t.expect(p_hit);
     std.testing.refAllDecls(@This());
 }

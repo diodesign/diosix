@@ -14,7 +14,6 @@ const sanitizeJsonStr = common.sanitizeJsonStr;
 const trimWhitespace = common.trimWhitespace;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
-const appendFileLine = common.appendFileLine;
 const generateEntropyBytes = common.generateEntropyBytes;
 
 const MAX_PUBKEY_FILE_BYTES: usize = 8192;
@@ -28,6 +27,8 @@ pub const AuthEnrollOption = enum {
     @"-l",
     @"--comment",
     @"--key-out",
+    @"--passphrase",
+    @"--allow-classical",
     @"--pqc",
     @"--tpm",
     @"--fido2",
@@ -35,6 +36,24 @@ pub const AuthEnrollOption = enum {
     @"--json",
     @"-j",
 };
+
+/// Validates whether a passkey kind is permitted for enrollment (DSX-037):
+/// - Unverifiable `ecdsa-sha2-nistp256` (`.ssh_ecdsa`) is always rejected.
+/// - CNSA keys (`pqc_mldsa87`, `ssh_ecdsa_p384`) are always allowed.
+/// - FIDO2 hardware keys require `--fido2` or `--allow-classical`.
+/// - Classical `ssh_ed25519` requires `--allow-classical`.
+pub fn isEnrollmentKindAllowed(
+    kind: passkey.PasskeyKind,
+    allow_classical: bool,
+    fido2_mode: bool,
+) bool {
+    return switch (kind) {
+        .pqc_mldsa87, .ssh_ecdsa_p384 => true,
+        .fido2_ed25519, .fido2_ecdsa => fido2_mode or allow_classical,
+        .ssh_ed25519 => allow_classical,
+        .ssh_ecdsa => false,
+    };
+}
 
 pub fn cmdAuthEnroll(
     args: []const [*:0]const u8,
@@ -47,6 +66,8 @@ pub fn cmdAuthEnroll(
     var label_arg: []const u8 = "operator@diosix";
     var comment_arg: ?[]const u8 = null;
     var key_out_arg: ?[]const u8 = null;
+    var passphrase_arg: ?[]const u8 = null;
+    var allow_classical = false;
     var pqc_mode = false;
     var tpm_mode = false;
     var fido2_mode = false;
@@ -108,6 +129,17 @@ pub fn cmdAuthEnroll(
                     i += 1;
                     key_out_arg = std.mem.span(args[i]);
                 },
+                .@"--passphrase" => {
+                    if (i + 1 >= args.len) {
+                        printStr(
+                            "Error: Option '--passphrase' requires a value.\n",
+                        );
+                        return;
+                    }
+                    i += 1;
+                    passphrase_arg = std.mem.span(args[i]);
+                },
+                .@"--allow-classical" => allow_classical = true,
                 .@"--pqc" => pqc_mode = true,
                 .@"--tpm" => tpm_mode = true,
                 .@"--fido2" => fido2_mode = true,
@@ -181,10 +213,11 @@ pub fn cmdAuthEnroll(
         defer allocator.free(def_pqc);
         const key_dest = key_out_arg orelse def_pqc;
         const cmt = comment_arg orelse label_arg;
-        synth_line = pqc.generatePqcKeyAndLine(
+        synth_line = pqc.generatePqcKeyAndLineWithPassphrase(
             allocator,
             key_dest,
             cmt,
+            passphrase_arg,
         ) catch |err| {
             common.printApiError("Generate ML-DSA-87 passkey", err);
             common.failExit();
@@ -192,9 +225,10 @@ pub fn cmdAuthEnroll(
         };
         line_to_enroll = synth_line;
     } else if (line_to_enroll == null and (tpm_mode or fido2_mode)) {
-        synth_line = hardware.enrollHardwarePasskey(
+        synth_line = hardware.enrollHardwarePasskeyAt(
             allocator,
             sys_cfg.keysDir(),
+            key_out_arg,
             tpm_mode,
             label_arg,
         ) catch |err| {
@@ -222,18 +256,37 @@ pub fn cmdAuthEnroll(
         return;
     };
 
-    const auth_pk_z = try allocator.printSentinel(
+    if (!isEnrollmentKindAllowed(validated.kind, allow_classical, fido2_mode)) {
+        if (validated.kind == .ssh_ecdsa) {
+            printStr(
+                "Error: Classical ecdsa-sha2-nistp256 keys are unsupported; " ++
+                    "use ML-DSA-87 (--pqc) or ECDSA P-384.\n",
+            );
+        } else {
+            printStr(
+                "Error: Non-CNSA key rejected; pass '--allow-classical' to " ++
+                    "enroll classical/FIDO2 keys.\n",
+            );
+        }
+        common.failExit();
+        return;
+    }
+
+    const auth_pk_path = try allocator.print(
         "{s}/authorized_passkeys",
         .{sys_cfg.keysDir()},
-        0,
     );
-    defer allocator.free(auth_pk_z);
+    defer allocator.free(auth_pk_path);
 
-    try appendFileLine(auth_pk_z.ptr, line_to_enroll.?);
-    try appendFileLine(passkey.ROOT_AUTHORIZED_KEYS_PATH, line_to_enroll.?);
+    // DSX-037: flock-lock both key files to prevent enroll/revoke race.
+    try pqc.appendKeyLineLocked(allocator, auth_pk_path, line_to_enroll.?);
+    try pqc.appendKeyLineLocked(
+        allocator,
+        passkey.ROOT_AUTHORIZED_KEYS_PATH,
+        line_to_enroll.?,
+    );
 
     if (json_mode) {
-        // Sanitizing only removes characters, so the comment length bounds it.
         const comment_buf = try allocator.alloc(u8, validated.comment.len);
         defer allocator.free(comment_buf);
         common.printFmt(
@@ -253,11 +306,19 @@ pub fn cmdAuthEnroll(
     }
 }
 
-test "auth/enroll: option enum parses enrollment flags" {
+test "auth/enroll: DSX-037 classical gating and unverifiable ssh_ecdsa reject" {
     std.testing.refAllDecls(@This());
     _ = hardware;
-    try std.testing.expectEqual(
+    const t = std.testing;
+    try t.expectEqual(
         AuthEnrollOption.@"--tpm",
         std.meta.stringToEnum(AuthEnrollOption, "--tpm").?,
     );
+    try t.expect(isEnrollmentKindAllowed(.pqc_mldsa87, false, false));
+    try t.expect(isEnrollmentKindAllowed(.ssh_ecdsa_p384, false, false));
+    try t.expect(!isEnrollmentKindAllowed(.ssh_ed25519, false, false));
+    try t.expect(isEnrollmentKindAllowed(.ssh_ed25519, true, false));
+    try t.expect(!isEnrollmentKindAllowed(.fido2_ed25519, false, false));
+    try t.expect(isEnrollmentKindAllowed(.fido2_ed25519, false, true));
+    try t.expect(!isEnrollmentKindAllowed(.ssh_ecdsa, true, true));
 }

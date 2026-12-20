@@ -12,6 +12,7 @@ const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const andon = @import("../andon.zig");
+const canary = @import("../canary.zig");
 const ids = @import("../ids.zig");
 
 pub const DECOY_LOCK_PATH = "/run/diosix/tripwire-decoy.lock";
@@ -23,10 +24,13 @@ const DecoyReportSlot = struct {
     last_ts: i64 = -1000,
 };
 
+var report_slots_mu: net_http.Mutex = .{};
 var report_slots: [16]DecoyReportSlot = @splat(.{});
 
 fn allowDecoyReport(caller_cid: usize, offender_cid: usize) bool {
     const now = common.nowMonotonicSec();
+    report_slots_mu.lock();
+    defer report_slots_mu.unlock();
     var empty_idx: ?usize = null;
     var oldest_idx: usize = 0;
     for (report_slots, 0..) |slot, i| {
@@ -224,11 +228,53 @@ fn isValidServiceName(s: []const u8) bool {
     return true;
 }
 
+fn isKnownDecoyPort(port: u16) bool {
+    return port == 2222 or port == 6379 or port == 8088;
+}
+
+/// Corroborates a decoy VM's accusation before allowing automatic jailing
+/// (`DSX-090`): requires either a parent-verified active canary token for
+/// `offender_cid` in `evidence` OR M-mode flow anomaly counters.
+pub fn isDecoyEvidenceCorroborated(
+    client_opt: ?*api.DiosixClient,
+    offender_cid: usize,
+    evidence: []const u8,
+    secret_path: []const u8,
+    nonce_dir: []const u8,
+) bool {
+    if (evidence.len >= canary.CANARY_TOKEN_LEN) {
+        var sec: [canary.SECRET_BYTES]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sec);
+        if (canary.loadSecretIntoAtPath(secret_path, &sec)) {
+            if (canary.findVerifiedCanaryInSlice(
+                evidence,
+                &sec,
+                nonce_dir,
+            )) |m| {
+                if (m.cid == offender_cid) return true;
+            }
+        }
+    }
+    if (client_opt) |cl| {
+        if (cl.dev_fd != null) {
+            if (cl.queryFlowStats(offender_cid)) |fs| {
+                if (fs.lateral_probes > 0 or fs.upward_syn_probes > 0 or
+                    fs.spoof_drops > 0)
+                {
+                    return true;
+                }
+            } else |_| {}
+        }
+    }
+    return false;
+}
+
 const DecoyReportPayload = struct {
     offender_cid: usize = 0,
     service: []const u8 = "decoy",
     port: u16 = 0,
     peer_ip: []const u8 = "",
+    evidence: []const u8 = "",
 };
 
 pub fn handleParentDecoyReport(
@@ -256,7 +302,9 @@ pub fn handleParentDecoyReport(
     defer parsed.deinit();
 
     const p = parsed.value;
-    if (!isValidServiceName(p.service) or ssh.parseIpv4(p.peer_ip) == null) {
+    if (!isValidServiceName(p.service) or !isKnownDecoyPort(p.port) or
+        ssh.parseIpv4(p.peer_ip) == null)
+    {
         net_http.writeHttpResponse(
             cfd,
             400,
@@ -320,10 +368,18 @@ pub fn handleParentDecoyReport(
         return;
     }
 
-    const contain = ids.shouldAutoJailDecoy();
+    const corroborated = isDecoyEvidenceCorroborated(
+        client,
+        p.offender_cid,
+        p.evidence,
+        sysconfig.TRIPWIRE_SECRET_PATH,
+        sysconfig.TRIPWIRE_CANARY_NONCE_DIR,
+    );
+    const contain = corroborated and ids.shouldAutoJailDecoy();
+    const tag: []const u8 = if (corroborated) "verified" else "uncorroborated";
     const det_owned: ?[]u8 = allocator.print(
-        "decoy_cid={d} service={s} port={d} peer={s}",
-        .{ caller_cid, p.service, p.port, p.peer_ip },
+        "decoy_cid={d} [{s}] service={s} port={d} peer={s}",
+        .{ caller_cid, tag, p.service, p.port, p.peer_ip },
     ) catch null;
     defer if (det_owned) |d| allocator.free(d);
 
@@ -426,5 +482,15 @@ test "decoy eth0-only ARP lookup, unregister & zero-trust ceiling" {
         CeilingCheck.unregistered_decoy,
         validateDecoyReportCeiling(dec_p, reg_p, 2, 3),
     );
+    // DSX-090: uncorroborated decoy reports must NOT allow blind jailing.
+    try std.testing.expect(!isDecoyEvidenceCorroborated(
+        null,
+        3,
+        "",
+        "/tmp/diosix-no-tw-sec",
+        "/tmp/diosix-no-tw-nonce",
+    ));
+    try std.testing.expect(isKnownDecoyPort(2222));
+    try std.testing.expect(!isKnownDecoyPort(443));
     std.testing.refAllDecls(@This());
 }

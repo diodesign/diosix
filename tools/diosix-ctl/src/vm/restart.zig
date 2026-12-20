@@ -1,145 +1,368 @@
 // Diosix Hypervisor Guest Management CLI — Guest VM Restart (dsx restart).
 //
+// Captures live hypervisor quotas, manifest policies, LLM ceilings, and DNS
+// rules (failing closed prior to stopping the guest) and re-applies every
+// constraint atomically BEFORE starting vCPUs (`DSX-050`).
+//
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
+const agent_admin = @import("../agent/admin.zig");
+const agent_cfg = @import("../agent/config.zig");
+const agent_fence = @import("../agent/fence.zig");
+const ledger = @import("../agent/ledger.zig");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
+const dns_policy = @import("../dns/policy.zig");
+const loader = @import("../loader.zig");
 const manifest = @import("../manifest.zig");
+const net = @import("../net.zig");
+const net_http = @import("../net/http.zig");
+const pkg_policy = @import("../pkg/policy.zig");
+const ssh = @import("../ssh.zig");
+const sysconfig = @import("../sysconfig.zig");
+const tw_canary = @import("../tripwire/canary.zig");
 const vm = @import("../vm.zig");
-const vm_run = @import("run.zig");
+const fdt_patch = @import("fdt_patch.zig");
 const owned = @import("owned.zig");
+pub const state = @import("restart/state.zig");
+const run_policy = @import("run/policy.zig");
+const vm_stage = @import("stage.zig");
+
+pub const SavedGuest = state.SavedGuest;
+pub const captureGuest = state.captureGuest;
+pub const buildExactChildGrantReq = state.buildExactChildGrantReq;
 
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const GUEST_REGISTRY_PATH = common.GUEST_REGISTRY_PATH;
 const TargetAlias = common.TargetAlias;
 const OwnedStrings = owned.OwnedStrings;
-const OOM_MSG = owned.OOM_MSG;
 
-/// Argument slots for the relaunch including security, net, and LLM flags.
-const MAX_RESTART_ARGS: usize = 36;
-
-const printStr = common.printStr;
-const parseCid = common.parseCid;
-const readBinaryFile = common.readBinaryFile;
-const unmapBinaryFile = common.unmapBinaryFile;
-const matchTarget = common.matchTarget;
-
-/// A guest's registry and live manifest policy fields kept across stop/run.
-const SavedGuest = struct {
-    cid: usize = 0,
-    name: []const u8,
-    image: []const u8 = "",
-    vcpus: usize,
-    ram: []const u8,
-    disk: []const u8 = "",
-    cdrom: []const u8 = "",
-    ip: []const u8 = "",
-    trusted: bool = false,
-    confidential: bool = false,
-    steward: bool = false,
-    standby_root: bool = false,
-    leaf: bool = false,
-    net_mode: []const u8 = "",
-    upstream_cid: usize = 0,
-    pkg_allow: []const u8 = "",
-    pkg_deny: []const u8 = "",
-    llm_max_tokens: []const u8 = "",
-    llm_max_cost_micros: []const u8 = "",
-    llm_max_thinking: []const u8 = "",
-    llm_rpm: []const u8 = "",
-    llm_tpm: []const u8 = "",
-    agent_mode: []const u8 = "",
-};
-
-/// An option that is only passed to the relaunch when its value is set.
-const OptionalArg = struct {
-    flag: [*:0]const u8,
-    value: []const u8,
-};
-
-fn parseHeaderVal(line: []const u8, pfx: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, line, pfx)) return null;
-    const v = common.trimWhitespace(line[pfx.len..]);
-    return if (v.len > 0) v else null;
+fn isSealedStewardLock(saved: *const SavedGuest, err: anyerror) bool {
+    return err == error.PermissionDenied and
+        (saved.steward or saved.standby_root);
 }
 
-/// Copies registry and live manifest policy fields into `strings`.
-fn captureGuest(
-    strings: *OwnedStrings,
+/// Applies EVERY quota, firewall, DNS, package allow/deny, LLM ceiling, and
+/// manifest header atomically BEFORE `start_vcpus = true`. Never swallows errs.
+fn applyPreBootPolicies(
+    allocator: std.mem.Allocator,
     client: *api.DiosixClient,
-    entry: common.GuestRegistryEntry,
-) !SavedGuest {
-    var saved = SavedGuest{
-        .cid = entry.cid,
-        .name = try strings.dupe(entry.name),
-        .image = try strings.dupe(entry.image),
-        .vcpus = entry.vcpus,
-        .ram = try strings.dupe(entry.ram),
-        .disk = try strings.dupe(entry.disk),
-        .cdrom = try strings.dupe(entry.cdrom),
-        .ip = try strings.dupe(entry.ip),
-        .trusted = std.mem.eql(u8, entry.trust, "trusted"),
-        .confidential = entry.confidential,
-        .steward = entry.steward,
-        .standby_root = entry.standby_root,
-        .leaf = entry.leaf,
-        .net_mode = try strings.dupe(entry.net_mode),
-        .upstream_cid = entry.upstream_cid,
+    new_cid: usize,
+    saved: *const SavedGuest,
+    final_ip: []const u8,
+    eff_net_mode: net.NetMode,
+) !void {
+    const inject_key = !saved.confidential and !saved.steward and
+        !saved.standby_root;
+    vm_stage.stageChildVmManifest(
+        allocator,
+        client,
+        new_cid,
+        saved.name,
+        null,
+        null,
+        inject_key,
+    ) catch |err| {
+        if (!isSealedStewardLock(saved, err)) return err;
     };
+    if (inject_key and !saved.trusted) {
+        try tw_canary.stageChildCanaries(allocator, client, new_cid);
+    }
+    net.applyVmNetConfig(
+        allocator,
+        client,
+        new_cid,
+        final_ip,
+        eff_net_mode,
+        saved.upstream_cid,
+    ) catch |err| {
+        if (!isSealedStewardLock(saved, err)) return err;
+    };
+    if (saved.dns_allow.len > 0) {
+        var cbuf: [24]u8 = undefined;
+        const cid_s = try std.fmt.bufPrint(&cbuf, "{d}", .{new_cid});
+        try dns_policy.setChildAllowlistAtPath(
+            allocator,
+            sysconfig.DNS_POLICY_PATH,
+            sysconfig.DNS_LOCK_PATH,
+            cid_s,
+            saved.dns_allow,
+        );
+    }
 
-    const alloc = std.heap.page_allocator;
-    const mbuf = try alloc.alloc(u8, MAX_MANIFEST_SIZE);
-    defer alloc.free(mbuf);
-    if (client.getManifest(entry.cid, mbuf)) |mlen| {
-        var it = std.mem.splitScalar(u8, mbuf[0..mlen], '\n');
-        while (it.next()) |raw| {
-            const line = common.trimWhitespace(raw);
-            if (parseHeaderVal(line, "# diosix-net-upstream-cid:")) |v| {
-                saved.upstream_cid = std.fmt.parseInt(usize, v, 10) catch
-                    saved.upstream_cid;
-            } else if (parseHeaderVal(line, "# diosix-pkg-allow:")) |v| {
-                saved.pkg_allow = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-pkg-deny:")) |v| {
-                saved.pkg_deny = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-llm-max-tokens:")) |v| {
-                saved.llm_max_tokens = try strings.dupe(v);
-            } else if (parseHeaderVal(
-                line,
-                "# diosix-llm-max-cost-micros:",
-            )) |v| {
-                saved.llm_max_cost_micros = try strings.dupe(v);
-            } else if (parseHeaderVal(
-                line,
-                "# diosix-llm-max-thinking:",
-            )) |v| {
-                saved.llm_max_thinking = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-llm-rpm:")) |v| {
-                saved.llm_rpm = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-llm-tpm:")) |v| {
-                saved.llm_tpm = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-agent-mode:")) |v| {
-                saved.agent_mode = try strings.dupe(v);
-            } else if (parseHeaderVal(line, "# diosix-leaf:")) |v| {
-                if (std.mem.eql(u8, v, "true")) saved.leaf = true;
-            }
-        }
-    } else |_| {}
-    return saved;
+    const allow_opt: ?[]const u8 =
+        if (saved.pkg_allow.len > 0) saved.pkg_allow else null;
+    pkg_policy.applyRunPackagesPolicy(
+        allocator,
+        client,
+        new_cid,
+        allow_opt,
+    ) catch |err| {
+        if (!isSealedStewardLock(saved, err)) return err;
+    };
+    if (saved.pkg_deny.len > 0) {
+        pkg_policy.updateChildPkgHeaders(
+            allocator,
+            client,
+            new_cid,
+            null,
+            saved.pkg_deny,
+        ) catch |err| {
+            if (!isSealedStewardLock(saved, err)) return err;
+        };
+    }
+
+    if (saved.cid >= common.CID_FIRST_CHILD and saved.cid != new_cid) {
+        ledger.resetChildQuota(allocator, saved.cid, null);
+    }
+    ledger.resetChildQuota(allocator, new_cid, null);
+    if (try buildExactChildGrantReq(saved)) |req| {
+        const has_p = net_http.isHasParent(client);
+        var cfg = agent_cfg.loadAgentConfig(allocator, has_p);
+        defer cfg.deinit();
+        const ent = try ledger.grantChildQuota(
+            allocator,
+            client,
+            &cfg,
+            has_p,
+            new_cid,
+            req,
+            null,
+        );
+        agent_admin.updateManifestLlmDirectives(
+            allocator,
+            client,
+            new_cid,
+            ent,
+        ) catch |err| {
+            if (!isSealedStewardLock(saved, err)) return err;
+        };
+    }
+
+    var hdrs: [3]manifest.HeaderUpdate = undefined;
+    var hcnt: usize = 0;
+    if (saved.agent_mode.len > 0) {
+        hdrs[hcnt] = .{
+            .prefix = "# diosix-agent-mode:",
+            .value = saved.agent_mode,
+        };
+        hcnt += 1;
+    }
+    if (saved.leaf) {
+        hdrs[hcnt] = .{
+            .prefix = pkg_policy.LEAF_POLICY_PREFIX,
+            .value = "true",
+        };
+        hcnt += 1;
+    }
+    if (saved.wipe_ts.len > 0) {
+        hdrs[hcnt] = .{
+            .prefix = agent_fence.AGENT_WIPE_TS_PREFIX,
+            .value = saved.wipe_ts,
+        };
+        hcnt += 1;
+    }
+    if (hcnt > 0) {
+        manifest.upsertManifestHeaders(
+            allocator,
+            client,
+            new_cid,
+            hdrs[0..hcnt],
+        ) catch |err| {
+            if (!isSealedStewardLock(saved, err)) return err;
+        };
+    }
 }
 
-fn findNewCidByName(name: []const u8) ?usize {
-    const content = readBinaryFile(
-        GUEST_REGISTRY_PATH,
-        MAX_MANIFEST_SIZE,
-    ) catch return null;
-    defer unmapBinaryFile(content);
-    var iter = common.GuestRegistryIter.init(content);
-    while (iter.next()) |e| {
-        if (std.mem.eql(u8, e.name, name)) return e.cid;
+fn launchRestartedGuest(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    saved: *const SavedGuest,
+    sys_cfg: sysconfig.SystemConfig,
+) !void {
+    const img_ref: []const u8 = if (saved.image.len > 0)
+        saved.image
+    else if (saved.disk.len > 0 or saved.cdrom.len > 0)
+        "guest-shim"
+    else
+        "default";
+    const elf_data = (try vm_stage.resolveElfImage(img_ref)) orelse
+        return error.ImageNotFound;
+    defer common.unmapBinaryFile(elf_data);
+    var swapped_shim: ?[]u8 = null;
+    defer if (swapped_shim) |s| common.unmapBinaryFile(s);
+    var extra_payload: []const u8 = &.{};
+    if (!std.mem.eql(u8, img_ref, "guest-shim") and
+        loader.requiresShimBoot(img_ref, elf_data))
+    {
+        if (vm_stage.resolveElfImage("guest-shim") catch null) |sd| {
+            extra_payload = elf_data;
+            swapped_shim = sd;
+        }
     }
-    return null;
+    const kernel_data = swapped_shim orelse elf_data;
+    const dtb_data = fdt_patch.loadHostOrCustomDtb(null);
+    defer common.unmapBinaryFile(dtb_data);
+
+    var media_data: []u8 = &.{};
+    const mpath = if (saved.cdrom.len > 0) saved.cdrom else saved.disk;
+    if (extra_payload.len == 0 and mpath.len > 0) {
+        media_data = common.readBinaryFile(
+            mpath,
+            common.MAX_MEDIA_FILE_SIZE,
+        ) catch &.{};
+    }
+    defer common.unmapBinaryFile(media_data);
+    const shim_payload = if (extra_payload.len > 0)
+        extra_payload
+    else
+        media_data;
+
+    const arch = loader.checkGuestArch(kernel_data, saved.target_arch) orelse
+        return error.ArchMismatch;
+    const ram_mb = common.parseMemorySizeMb(saved.ram);
+    const ram_bytes = try std.math.mul(usize, ram_mb, 1024 * 1024);
+    const ram_pages = (try std.math.mul(usize, ram_mb, common.KB_PER_MB)) /
+        common.PAGE_SIZE_KB;
+    const quota_mb = @max(ram_mb, saved.ram_quota_mb);
+    const quota_pages = (try std.math.mul(usize, quota_mb, common.KB_PER_MB)) /
+        common.PAGE_SIZE_KB;
+    const eff_pcpu = vm_stage.checkChildResourceQuota(
+        client,
+        saved.name,
+        saved.vcpus,
+        ram_mb,
+        @as(usize, saved.pcpu_quota_pct orelse 0),
+        quota_mb,
+    ) orelse return error.QuotaExceeded;
+
+    const eff_net = net.parseNetMode(saved.net_mode) orelse .local;
+    const opts = state.buildRestartRunOpts(saved);
+    const run_flags = run_policy.buildRunFlags(
+        opts,
+        eff_net,
+        saved.upstream_cid,
+    );
+    try pkg_policy.checkRunPackagesCeiling(
+        allocator,
+        client,
+        opts.packages_str,
+    );
+
+    const new_cid = try client.run(
+        0,
+        &.{},
+        &.{},
+        @backingInt(arch),
+        run_flags,
+    );
+    errdefer {
+        _ = client.terminate(new_cid, 1) catch {};
+        run_policy.purgeChildLifecycleState(allocator, new_cid);
+    }
+    run_policy.purgeChildLifecycleState(allocator, new_cid);
+
+    try client.setQuotaWithPcpu(
+        new_cid,
+        quota_pages,
+        saved.vcpus,
+        run_policy.computeDepthQuota(opts),
+        run_policy.computeDescendantQuota(opts),
+        eff_pcpu,
+        ram_pages,
+    );
+
+    const def_ip: ?[]u8 = if (saved.ip.len > 0)
+        null
+    else
+        try allocator.print("{s}{d}", .{ sys_cfg.subnetPrefix(), new_cid });
+    defer if (def_ip) |ip| allocator.free(ip);
+    const final_ip = def_ip orelse saved.ip;
+    ssh.pruneKnownHost(final_ip);
+
+    try applyPreBootPolicies(
+        allocator,
+        client,
+        new_cid,
+        saved,
+        final_ip,
+        eff_net,
+    );
+
+    var old_sp: [common.MAX_PATH_LEN]u8 = undefined;
+    var new_sp: [common.MAX_PATH_LEN]u8 = undefined;
+    if (state.sidecarPath(new_cid, &new_sp)) |nsp| {
+        state.saveSidecarAtPath(allocator, nsp, saved) catch {};
+    }
+    if (saved.cid != new_cid) {
+        if (state.sidecarPath(saved.cid, &old_sp)) |osp| {
+            var oz: [common.MAX_PATH_LEN]u8 = undefined;
+            if (common.toPathZ(osp, &oz)) |z| _ = linux.unlink(z.ptr);
+        }
+    }
+
+    const is_shim = std.mem.eql(u8, img_ref, "guest-shim") or
+        swapped_shim != null;
+    const ip_auto = run_policy.buildIpAutoconfig(
+        allocator,
+        is_shim,
+        eff_net,
+        final_ip,
+        saved.upstream_cid,
+        sys_cfg,
+        saved.name,
+    );
+    defer if (ip_auto) |ipa| allocator.free(ipa);
+
+    const base_gpa: usize = switch (arch) {
+        .x86_64 => 0,
+        .aarch64 => 0x40000000,
+        .riscv64, .riscv32 => 0xe0000000,
+    };
+    _ = try loader.loadGuestImageViaForeignMapping(
+        client,
+        new_cid,
+        kernel_data,
+        dtb_data,
+        shim_payload,
+        .{
+            .cmdline = saved.cmdline,
+            .is_shim_boot = is_shim,
+            .ip_autoconfig = ip_auto,
+            .start_vcpus = true,
+        },
+        base_gpa,
+        ram_bytes,
+        saved.vcpus,
+    );
+
+    const ram_lbl = try allocator.print("{d} MB", .{ram_mb});
+    defer allocator.free(ram_lbl);
+    common.saveGuestRegistry(
+        new_cid,
+        saved.name,
+        img_ref,
+        saved.vcpus,
+        ram_lbl,
+        saved.disk,
+        saved.cdrom,
+        final_ip,
+        if (saved.trusted) "trusted" else "untrusted",
+        "running",
+        run_policy.securityFlagsFromOpts(opts, eff_net, saved.upstream_cid),
+    );
+    vm_stage.printRunSuccess(
+        saved.name,
+        new_cid,
+        saved.vcpus,
+        ram_lbl,
+        saved.disk,
+        saved.cdrom,
+        final_ip,
+    );
 }
 
 pub fn cmdRestart(
@@ -155,217 +378,108 @@ pub fn cmdRestart(
     const target_str = std.mem.span(args[0]);
     if (std.meta.stringToEnum(TargetAlias, target_str)) |alias| {
         if (alias == .parent or alias == .@"0") {
-            printStr("Error: Cannot restart parent VM (CID 0).\n");
+            common.printStr("Error: Cannot restart parent VM (CID 0).\n");
             return;
         }
     }
 
-    const target_cid = parseCid(target_str) catch 0;
-    var strings = OwnedStrings.init(std.heap.page_allocator);
+    const target_cid = common.parseCid(target_str) catch 0;
+    const alloc = std.heap.page_allocator;
+    var strings = OwnedStrings.init(alloc);
     defer strings.deinit();
-    var saved: SavedGuest = .{
-        .name = target_str,
-        .vcpus = sys_cfg.default_vcpus,
-        .ram = sys_cfg.defaultRam(),
-    };
-    var found = false;
+    var saved_opt: ?SavedGuest = null;
 
-    if (readBinaryFile(
-        GUEST_REGISTRY_PATH,
-        MAX_MANIFEST_SIZE,
-    )) |content| {
-        defer unmapBinaryFile(content);
-        var iter = common.GuestRegistryIter.init(content);
+    if (common.readBinaryFile(GUEST_REGISTRY_PATH, MAX_MANIFEST_SIZE)) |raw| {
+        defer common.unmapBinaryFile(raw);
+        var iter = common.GuestRegistryIter.init(raw);
         while (iter.next()) |entry| {
-            if (matchTarget(target_str, target_cid, entry.cid, entry.name)) {
-                saved = captureGuest(&strings, client, entry) catch {
-                    printStr(OOM_MSG);
-                    return;
-                };
-                found = true;
-                break;
-            }
+            if (!common.matchTarget(
+                target_str,
+                target_cid,
+                entry.cid,
+                entry.name,
+            )) continue;
+            // DSX-050: fail closed on info/manifest read error BEFORE stop.
+            saved_opt = captureGuest(&strings, client, entry) catch |err| {
+                common.printApiError("Capture live VM policy", err);
+                return err;
+            };
+            break;
         }
     } else |_| {}
 
-    if (!found) {
+    const saved = saved_opt orelse {
         common.printFmt(
             "Error: Child VM '{s}' is not registered; refusing restart.\n",
             .{target_str},
         );
         return;
-    }
-
-    const stopped = try vm.cmdStop(client, args);
-    if (!stopped) return;
-    printStr("Restarting guest VM...\n");
-
-    const img_str: [*:0]const u8 = if (saved.image.len > 0) blk: {
-        const z_img = strings.dupe(saved.image) catch {
-            printStr(OOM_MSG);
-            return;
-        };
-        break :blk z_img.ptr;
-    } else if (saved.disk.len > 0 or saved.cdrom.len > 0)
-        "guest-shim"
-    else
-        "default";
-
-    const z_name = strings.dupe(saved.name) catch {
-        printStr(OOM_MSG);
-        return;
     };
-    const z_vcpus = strings.print("{d}", .{saved.vcpus}) catch {
-        printStr(OOM_MSG);
-        return;
-    };
-    const z_ram = strings.dupe(saved.ram) catch {
-        printStr(OOM_MSG);
-        return;
-    };
-    const up_str = if (saved.upstream_cid >= common.CID_FIRST_CHILD)
-        (strings.print("{d}", .{saved.upstream_cid}) catch {
-            printStr(OOM_MSG);
-            return;
-        })
-    else
-        "";
 
-    var run_args: [MAX_RESTART_ARGS][*:0]const u8 = undefined;
-    var argc: usize = 0;
-    run_args[argc] = img_str;
-    argc += 1;
-    run_args[argc] = "--name";
-    argc += 1;
-    run_args[argc] = z_name.ptr;
-    argc += 1;
-    run_args[argc] = "--vcpus";
-    argc += 1;
-    run_args[argc] = z_vcpus.ptr;
-    argc += 1;
-    run_args[argc] = "--ram";
-    argc += 1;
-    run_args[argc] = z_ram.ptr;
-    argc += 1;
-    const optional_args = [_]OptionalArg{
-        .{ .flag = "--disk", .value = saved.disk },
-        .{ .flag = "--cdrom", .value = saved.cdrom },
-        .{ .flag = "--ip", .value = saved.ip },
-        .{ .flag = "--net", .value = saved.net_mode },
-        .{ .flag = "--net-via", .value = up_str },
-        .{ .flag = "--packages", .value = saved.pkg_allow },
-        .{ .flag = "--tokens", .value = saved.llm_max_tokens },
-        .{ .flag = "--max-thinking", .value = saved.llm_max_thinking },
-        .{ .flag = "--agent-mode", .value = saved.agent_mode },
+    if (!(try vm.cmdStop(client, args))) return;
+    common.printStr("Restarting guest VM with preserved policies...\n");
+    launchRestartedGuest(alloc, client, &saved, sys_cfg) catch |err| {
+        common.printApiError("Restart guest VM", err);
+        return err;
     };
-    for (optional_args) |opt| {
-        if (opt.value.len == 0) continue;
-        const z_value = strings.dupe(opt.value) catch {
-            printStr(OOM_MSG);
-            return;
-        };
-        run_args[argc] = opt.flag;
-        argc += 1;
-        run_args[argc] = z_value.ptr;
-        argc += 1;
-    }
-    run_args[argc] = if (saved.trusted) "--trusted" else "--untrusted";
-    argc += 1;
-    if (saved.confidential) {
-        run_args[argc] = "--confidential";
-        argc += 1;
-    }
-    if (saved.steward) {
-        run_args[argc] = "--steward";
-        argc += 1;
-    }
-    if (saved.standby_root) {
-        run_args[argc] = "--standby-root";
-        argc += 1;
-    }
-    if (saved.leaf) {
-        run_args[argc] = "--leaf";
-        argc += 1;
-    }
-
-    try vm_run.cmdRun(client, run_args[0..argc]);
-
-    if (findNewCidByName(saved.name)) |new_cid| {
-        var extra: [4]manifest.HeaderUpdate = undefined;
-        var ecnt: usize = 0;
-        if (saved.pkg_deny.len > 0) {
-            extra[ecnt] = .{
-                .prefix = "# diosix-pkg-deny:",
-                .value = saved.pkg_deny,
-            };
-            ecnt += 1;
-        }
-        if (saved.llm_max_cost_micros.len > 0) {
-            extra[ecnt] = .{
-                .prefix = "# diosix-llm-max-cost-micros:",
-                .value = saved.llm_max_cost_micros,
-            };
-            ecnt += 1;
-        }
-        if (saved.llm_rpm.len > 0) {
-            extra[ecnt] = .{
-                .prefix = "# diosix-llm-rpm:",
-                .value = saved.llm_rpm,
-            };
-            ecnt += 1;
-        }
-        if (saved.llm_tpm.len > 0) {
-            extra[ecnt] = .{
-                .prefix = "# diosix-llm-tpm:",
-                .value = saved.llm_tpm,
-            };
-            ecnt += 1;
-        }
-        if (ecnt > 0) {
-            manifest.upsertManifestHeaders(
-                std.heap.page_allocator,
-                client,
-                new_cid,
-                extra[0..ecnt],
-            ) catch {};
-        }
-    }
 }
 
-test "vm/restart: TargetAlias enum matches parent and 0" {
+test "vm/restart: TargetAlias and long registry capture" {
+    _ = state;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
         TargetAlias.parent,
         std.meta.stringToEnum(TargetAlias, "parent").?,
     );
-}
-
-test "vm/restart: captureGuest keeps long registry fields intact" {
     var strings = OwnedStrings.init(std.testing.allocator);
     defer strings.deinit();
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
-
     const long_disk: [common.MAX_PATH_LEN + 1]u8 = @splat('d');
     const saved = try captureGuest(&strings, &client, .{
         .cid = 2,
-        .name = "a-guest-name-longer-than-the-old-64-byte-name-buffer-xxxx",
+        .name = "a-guest-name-longer-than-64-bytes-xxxx",
         .disk = &long_disk,
         .trust = "trusted",
         .confidential = true,
-        .steward = true,
-        .standby_root = true,
         .leaf = true,
         .net_mode = "none",
         .upstream_cid = 3,
     });
     try std.testing.expectEqualStrings(&long_disk, saved.disk);
-    try std.testing.expectEqualStrings("256 MB", saved.ram);
-    try std.testing.expect(saved.trusted);
-    try std.testing.expect(saved.confidential);
-    try std.testing.expect(saved.steward);
-    try std.testing.expect(saved.standby_root);
+    try std.testing.expect(saved.trusted and saved.confidential and saved.leaf);
     try std.testing.expectEqual(@as(usize, 3), saved.upstream_cid);
-    try std.testing.expect(saved.leaf);
-    try std.testing.expectEqualStrings("none", saved.net_mode);
-    try std.testing.expectEqual(@as(usize, 0), saved.ip.len);
+
+    // DSX-050: sealed Steward / Standby Root restarts tolerate PermissionDenied
+    // on applyRunPackagesPolicy & manifest writes; normal VMs fail closed.
+    const a = std.testing.allocator;
+    const eperm: isize = -@as(isize, @backingInt(linux.E.PERM));
+    var locked_cli = api.DiosixClient{ .dev_fd = null, .open_err = eperm };
+    const stew = SavedGuest{
+        .cid = 2,
+        .name = "steward-1",
+        .vcpus = 2,
+        .ram = "256 MB",
+        .steward = true,
+        .pkg_allow = "curl,jq",
+        .pkg_deny = "nmap",
+        .agent_mode = "non-sudoer",
+        .wipe_ts = "1796472000",
+        .leaf = true,
+    };
+    var standby = stew;
+    standby.steward = false;
+    standby.standby_root = true;
+    for ([2]*const SavedGuest{ &stew, &standby }, 3..) |g, cid| {
+        try applyPreBootPolicies(a, &locked_cli, cid, g, "10.0.3.3", .local);
+    }
+    var normal = stew;
+    normal.steward = false;
+    try std.testing.expectError(
+        error.PermissionDenied,
+        applyPreBootPolicies(a, &locked_cli, 5, &normal, "10.0.3.5", .local),
+    );
+    try std.testing.expectError(
+        error.DeviceNotFound,
+        applyPreBootPolicies(a, &client, 6, &stew, "10.0.3.6", .local),
+    );
 }

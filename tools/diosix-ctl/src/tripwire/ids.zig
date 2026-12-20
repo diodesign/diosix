@@ -210,11 +210,8 @@ pub fn pollFlowAndHeartbeats(
             while (it.next()) |e| {
                 if (e.cid < common.CID_FIRST_CHILD) continue;
                 if (!std.mem.eql(u8, e.status, "running")) continue;
-                if (e.confidential or e.steward or e.standby_root or
-                    std.mem.eql(u8, e.trust, "trusted"))
-                {
-                    continue;
-                }
+                const prot = e.confidential or e.steward or e.standby_root or
+                    std.mem.eql(u8, e.trust, "trusted");
                 if (store.isCidCurrentlyJailed(
                     allocator,
                     client,
@@ -226,6 +223,7 @@ pub fn pollFlowAndHeartbeats(
                 samples.append(allocator, .{
                     .cid = e.cid,
                     .tx_bytes = fs.tx_bytes,
+                    .is_protected = prot,
                 }) catch {};
             }
             store.updateFlowAndDetectSpikes(
@@ -258,6 +256,7 @@ pub fn pollFlowAndHeartbeats(
             .{ sf.delta_bytes, cfg.egress_spike_kb },
         ) catch null;
         defer if (det_owned) |d| allocator.free(d);
+        // DSX-090: protected/Steward VMs trigger alert-only IDS.
         andon.triggerAndonCord(
             allocator,
             client,
@@ -265,7 +264,7 @@ pub fn pollFlowAndHeartbeats(
             .egress_volume_spike,
             sf.cid,
             det_owned orelse "egress_volume_spike",
-            cfg.auto_jail_egress_spike,
+            if (sf.is_protected) false else cfg.auto_jail_egress_spike,
         );
         fired += 1;
     }
@@ -282,7 +281,7 @@ pub fn pollFlowAndHeartbeats(
             .missing_agent_heartbeat,
             mf.cid,
             det_owned orelse "missing_agent_heartbeat",
-            cfg.auto_jail_missing_heartbeat,
+            if (mf.is_protected) false else cfg.auto_jail_missing_heartbeat,
         );
         fired += 1;
     }

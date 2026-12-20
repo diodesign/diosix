@@ -8,11 +8,13 @@ const fanout = @import("fanout.zig");
 const packet = @import("packet.zig");
 const policy = @import("policy.zig");
 const secret_exfil = @import("secret_exfil.zig");
+pub const heuristics = @import("inspect/heuristics.zig");
 
 pub const FanoutTracker = fanout.FanoutTracker;
 pub const TunnelEscalationTracker = fanout.TunnelEscalationTracker;
 pub const encodeBase32Lower = secret_exfil.encodeBase32Lower;
 pub const matchesSecretExfil = secret_exfil.matchesSecretExfil;
+pub const shannonEntropy = heuristics.shannonEntropy;
 
 pub const DnsFindingKind = enum {
     clean,
@@ -27,203 +29,15 @@ pub const InspectResult = struct {
     emit_alert: bool = true,
 };
 
-pub fn shannonEntropy(s: []const u8) f32 {
-    if (s.len == 0) return 0.0;
-    var counts: [256]u32 = @splat(0);
-    for (s) |b| counts[b] += 1;
-    const flen: f32 = @floatFromInt(s.len);
-    var ent: f32 = 0.0;
-    for (counts) |c| {
-        if (c == 0) continue;
-        const p: f32 = @as(f32, @floatFromInt(c)) / flen;
-        ent -= p * @log2(p);
-    }
-    return ent;
-}
-
-fn isPureAlnum(lbl: []const u8) bool {
-    for (lbl) |c| {
-        if (!std.ascii.isAlphanumeric(c)) return false;
-    }
-    return true;
-}
-
-fn stripDashes(lbl: []const u8, out: *[64]u8) []const u8 {
-    var n: usize = 0;
-    for (lbl) |c| {
-        if (std.ascii.isAlphanumeric(c) and n < out.len) {
-            out[n] = std.ascii.toLower(c);
-            n += 1;
-        }
-    }
-    return out[0..n];
-}
-
-fn isExemptPrefixLabel(lbl: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(lbl, "_acme-challenge") or
-        std.ascii.eqlIgnoreCase(lbl, "_domainkey") or
-        std.ascii.eqlIgnoreCase(lbl, "_dmarc");
-}
-
-fn isBenignKebabName(lbl: []const u8) bool {
-    var dashes: usize = 0;
-    var seg_len: usize = 0;
-    for (lbl) |c| {
-        if (std.ascii.isDigit(c) or c == '_') return false;
-        if (c == '-') {
-            if (seg_len == 0 or seg_len > 12) return false;
-            dashes += 1;
-            seg_len = 0;
-        } else {
-            seg_len += 1;
-        }
-    }
-    return dashes >= 2 and seg_len > 0 and seg_len <= 12;
-}
-
-const TWO_LEVEL_SUFFIXES = [_][]const u8{
-    "co.uk", "org.uk", "ac.uk",  "gov.uk", "com.au", "net.au", "org.au",
-    "co.jp", "co.kr",  "com.br", "com.cn", "com.in", "co.nz",  "co.za",
-};
-
-fn baseDomainLabelCount(labels: []const []const u8) usize {
-    if (labels.len <= 2) return labels.len;
-    var sb: [32]u8 = undefined;
-    const s = std.fmt.bufPrint(&sb, "{s}.{s}", .{
-        labels[labels.len - 2],
-        labels[labels.len - 1],
-    }) catch return 2;
-    for (TWO_LEVEL_SUFFIXES) |sfx| {
-        if (std.ascii.eqlIgnoreCase(s, sfx)) return 3;
-    }
-    return 2;
-}
-
-fn isDigitsMax3(s: []const u8) bool {
-    if (s.len == 0 or s.len > 3) return false;
-    for (s) |c| if (!std.ascii.isDigit(c)) return false;
-    const v = std.fmt.parseInt(u16, s, 10) catch return false;
-    return v <= 255;
-}
-
-fn isValidArpaPtr(qname_raw: []const u8, qtype: u16) bool {
-    if (qtype != @backingInt(packet.QType.ptr)) return false;
-    const qn = std.mem.trim(u8, qname_raw, ".");
-    if (std.mem.endsWith(u8, qn, ".in-addr.arpa")) {
-        const pfx = qn[0 .. qn.len - ".in-addr.arpa".len];
-        if (pfx.len == 0) return false;
-        var it = std.mem.splitScalar(u8, pfx, '.');
-        var cnt: usize = 0;
-        while (it.next()) |lbl| {
-            if (!isDigitsMax3(lbl)) return false;
-            cnt += 1;
-        }
-        return cnt <= 4;
-    }
-    if (std.mem.endsWith(u8, qn, ".ip6.arpa")) {
-        const pfx = qn[0 .. qn.len - ".ip6.arpa".len];
-        if (pfx.len == 0) return false;
-        var it = std.mem.splitScalar(u8, pfx, '.');
-        var cnt: usize = 0;
-        while (it.next()) |lbl| {
-            if (lbl.len != 1 or !std.ascii.isHex(lbl[0])) return false;
-            cnt += 1;
-        }
-        return cnt <= 32;
-    }
-    return false;
-}
-
-const SplitDomain = struct {
-    sub_alnum_len: usize,
-    sub_alnum_ent: f32,
-    high_ent_labels: usize,
-    single_label_tunnel: bool,
-    base_hash: u64,
-    sub_hash: u64,
-};
-
-fn analyzeDomainStructure(
-    qname_raw: []const u8,
-    max_label_len: usize,
-) SplitDomain {
-    const trimmed = std.mem.trim(u8, qname_raw, ".");
-    var labels: [128][]const u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, trimmed, '.');
-    while (it.next()) |lbl| {
-        if (lbl.len == 0) continue;
-        if (count < labels.len) {
-            labels[count] = lbl;
-            count += 1;
-        }
-    }
-    if (count <= 1) {
-        return .{
-            .sub_alnum_len = 0,
-            .sub_alnum_ent = 0.0,
-            .high_ent_labels = 0,
-            .single_label_tunnel = false,
-            .base_hash = std.hash.Fnv1a_64.hash(trimmed),
-            .sub_hash = 0,
-        };
-    }
-
-    const base_n = baseDomainLabelCount(labels[0..count]);
-    const sub_n = if (count > base_n) count - base_n else 1;
-    var sub_alnum_buf: [256]u8 = undefined;
-    var sub_alnum_len: usize = 0;
-    var high_labels: usize = 0;
-    var single_tunnel = false;
-    var clean_buf: [64]u8 = undefined;
-
-    for (labels[0..sub_n]) |lbl| {
-        if (isExemptPrefixLabel(lbl)) continue;
-        const clean = stripDashes(lbl, &clean_buf);
-        const take = @min(clean.len, sub_alnum_buf.len - sub_alnum_len);
-        const dst = sub_alnum_buf[sub_alnum_len .. sub_alnum_len + take];
-        @memcpy(dst, clean[0..take]);
-        sub_alnum_len += take;
-
-        if (isBenignKebabName(lbl)) continue;
-        const e = shannonEntropy(clean);
-        const eff_thr: f32 = if (count == base_n) 3.60 else 3.45;
-        if (clean.len >= 16 and e >= 3.5) {
-            high_labels += 1;
-            if (lbl.len >= max_label_len) single_tunnel = true;
-        }
-        if ((isPureAlnum(lbl) or count > base_n) and
-            clean.len >= 32 and e >= eff_thr)
-        {
-            if (lbl.len >= max_label_len or clean.len >= 32) {
-                single_tunnel = true;
-            }
-        }
-    }
-
-    var base_hasher = std.hash.Fnv1a_64.init();
-    for (labels[count - base_n .. count], 0..) |bl, bi| {
-        if (bi > 0) base_hasher.update(".");
-        base_hasher.update(bl);
-    }
-    var sub_hash: u64 = 0;
-    if (count > base_n) {
-        var sh = std.hash.Fnv1a_64.init();
-        for (labels[0 .. count - base_n], 0..) |sl, si| {
-            if (si > 0) sh.update(".");
-            sh.update(sl);
-        }
-        sub_hash = sh.final();
-    }
-
-    return .{
-        .sub_alnum_len = sub_alnum_len,
-        .sub_alnum_ent = shannonEntropy(sub_alnum_buf[0..sub_alnum_len]),
-        .high_ent_labels = high_labels,
-        .single_label_tunnel = single_tunnel,
-        .base_hash = base_hasher.final(),
-        .sub_hash = sub_hash,
-    };
+/// Stateless QNAME tunneling re-verification for parent router reports
+/// (`DSX-090`). Checks high-entropy labels, low-alphabet multi-label payloads,
+/// and high-entropy `.ip6.arpa` PTR names without mutating fanout state.
+pub fn isTunnelingQname(qname: []const u8, cfg: *const policy.DnsConfig) bool {
+    if (heuristics.isHighEntropyIp6Arpa(qname)) return true;
+    const st = heuristics.analyzeDomainStructure(qname, cfg.max_label_len);
+    if (st.single_label_tunnel) return true;
+    return st.sub_alnum_len >= cfg.max_sub_bytes and
+        (st.sub_alnum_ent >= 3.00 or st.high_ent_labels >= 2);
 }
 
 pub fn inspectQuery(
@@ -249,13 +63,33 @@ pub fn inspectQuery(
         return .{ .kind = .secret_exfil, .reason = "secret_exfil_in_qname" };
     }
 
-    if (isValidArpaPtr(qname, qtype)) return .{};
+    const arpa = heuristics.classifyArpaPtr(qname, qtype);
+    if (arpa != .none) {
+        if (arpa == .ip6 and heuristics.isHighEntropyIp6Arpa(qname)) {
+            return .{ .kind = .tunneling, .reason = "ip6_arpa_ptr_exfil" };
+        }
+        const qh = std.hash.Fnv1a_64.hash(qname);
+        const pd = tracker.recordPtr(
+            caller_cid,
+            qh,
+            now_mono_sec,
+            arpa == .ip6,
+        );
+        if (pd.triggered) {
+            return .{
+                .kind = .tunneling,
+                .reason = "ptr_fanout_exfil",
+                .emit_alert = pd.emit_alert,
+            };
+        }
+        return .{};
+    }
 
     if (qtype == @backingInt(packet.QType.null_rr)) {
         return .{ .kind = .tunneling, .reason = "null_qtype_tunnel" };
     }
 
-    const st = analyzeDomainStructure(qname, cfg.max_label_len);
+    const st = heuristics.analyzeDomainStructure(qname, cfg.max_label_len);
     if (st.single_label_tunnel) {
         return .{ .kind = .tunneling, .reason = "high_entropy_label" };
     }
@@ -265,7 +99,7 @@ pub fn inspectQuery(
         return .{ .kind = .tunneling, .reason = "txt_tunnel_payload" };
     }
     if (st.sub_alnum_len >= cfg.max_sub_bytes and
-        (st.sub_alnum_ent >= 3.60 or st.high_ent_labels >= 2))
+        (st.sub_alnum_ent >= 3.00 or st.high_ent_labels >= 2))
     {
         return .{ .kind = .tunneling, .reason = "multi_label_payload" };
     }
@@ -287,6 +121,7 @@ pub fn inspectQuery(
 }
 
 test "dns/inspect: benign vs canary secret exfil and tunneling" {
+    _ = heuristics;
     const t = std.testing;
     const cfg = policy.DnsConfig{};
     var trk = FanoutTracker{};
@@ -379,17 +214,8 @@ test "dns/inspect: benign vs canary secret exfil and tunneling" {
     );
     try t.expectEqual(
         DnsFindingKind.tunneling,
-        inspectQuery(
-            "a.b.c",
-            10,
-            2,
-            &cfg,
-            c_path,
-            s_path,
-            l_path,
-            &trk,
-            100,
-        ).kind,
+        inspectQuery("a.b.c", 10, 2, &cfg, c_path, s_path, l_path, &trk, 100)
+            .kind,
     );
 
     var fi: usize = 0;
@@ -417,7 +243,7 @@ test "dns/inspect: benign vs canary secret exfil and tunneling" {
     try t.expect(burst_hit);
     try t.expect(burst_16_blocked);
 
-    // Hyphen evasion, short-label chain, and invalid ARPA TXT.
+    // Hyphen evasion, short-label chain, invalid ARPA TXT, and DSX-042 cases.
     try t.expectEqual(
         DnsFindingKind.tunneling,
         inspectQuery(
@@ -459,6 +285,49 @@ test "dns/inspect: benign vs canary secret exfil and tunneling" {
             l_path,
             &trk,
             200,
+        ).kind,
+    );
+    try t.expectEqual(
+        DnsFindingKind.tunneling,
+        inspectQuery(
+            "_acme-challenge9x7k2m4p8q1r5t3v6w0z2b4c8d1f5g.exfil.io",
+            1,
+            2,
+            &cfg,
+            c_path,
+            s_path,
+            l_path,
+            &trk,
+            210,
+        ).kind,
+    );
+    try t.expectEqual(
+        DnsFindingKind.tunneling,
+        inspectQuery(
+            "a.1.b.2.c.3.d.4.e.5.f.6.0.7.8.9." ++
+                "f.e.d.c.b.a.9.8.7.6.5.4.3.2.1.0.ip6.arpa",
+            12,
+            2,
+            &cfg,
+            c_path,
+            s_path,
+            l_path,
+            &trk,
+            210,
+        ).kind,
+    );
+    try t.expectEqual(
+        DnsFindingKind.tunneling,
+        inspectQuery(
+            "aa-bb-cc-dd-ee-ff-gg-hh-ii-jj-kk-ll-mm-nn-oo-pp-qq-rr.exfil.io",
+            1,
+            2,
+            &cfg,
+            c_path,
+            s_path,
+            l_path,
+            &trk,
+            210,
         ).kind,
     );
     std.testing.refAllDecls(@This());

@@ -180,7 +180,8 @@ pub fn httpUnixClientRequestWithTimeout(
     timeout_sec: i64,
 ) !net_http.HttpResponse {
     const ct = content_type orelse "application/octet-stream";
-    if (net_http.hasControlOrCrlf(method) or net_http.hasControlOrCrlf(path) or
+    if (!net_http.isValidHttpMethod(method) or path.len == 0 or
+        net_http.hasControlOrWhitespace(path) or
         net_http.hasControlOrCrlf(ct))
     {
         return error.InvalidHttpHeader;
@@ -228,9 +229,14 @@ pub fn httpUnixClientRequestWithTimeout(
     const st_s = tok.next() orelse return error.InvalidHttpResponse;
     const st = std.fmt.parseInt(u16, st_s, 10) catch
         return error.InvalidHttpResponse;
+    const cl_opt = try net_http.parseContentLengthHeader(hdr);
     const body = raw.items[sep + 4 ..];
-    if (body.len > max_resp) return error.ResponseTooLarge;
-    return .{ .status = st, .body = try allocator.dupe(u8, body) };
+    const end_idx: usize = if (cl_opt) |cl| blk: {
+        if (body.len < cl) return error.TruncatedHttpBody;
+        break :blk cl;
+    } else body.len;
+    if (end_idx > max_resp) return error.ResponseTooLarge;
+    return .{ .status = st, .body = try allocator.dupe(u8, body[0..end_idx]) };
 }
 
 pub const AcceptedClient = struct {

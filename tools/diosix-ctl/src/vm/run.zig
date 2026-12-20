@@ -384,6 +384,8 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         final_ip,
         eff_net_mode,
         upstream_cid,
+        ram_quota_mb,
+        eff_pcpu,
     ) catch |err| {
         printApiError("Configure child VM LLM/agent policy", err);
         return abortChildRun(client, child_cid);

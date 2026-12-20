@@ -12,43 +12,20 @@ const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const sysconfig_parser = @import("../sysconfig/parser.zig");
 const vsock_ctrl = @import("../agent/vsock_ctrl.zig");
+pub const rules = @import("firewall/rules.zig");
 
 const CID_FIRST_CHILD = common.CID_FIRST_CHILD;
 const NetMode = net.NetMode;
 
 const MAX_IPTABLES_FLUSH_TRIES: usize = 64;
 
-fn applyMacAntiSpoofChain(
-    ipt_bin: [*:0]const u8,
-    chain: [*:0]const u8,
-    z_ip: [*:0]const u8,
-    z_mac: [*:0]const u8,
-    insert: bool,
-) void {
-    const del_argv = [_:null]?[*:0]const u8{
-        ipt_bin, "-D",  chain, "-i",           "diosix0", "-s", z_ip,
-        "-m",    "mac", "!",   "--mac-source", z_mac,     "-j", "DROP",
-        null,
-    };
-    var tries: usize = 0;
-    while (tries < MAX_IPTABLES_FLUSH_TRIES) : (tries += 1) {
-        if (common.runSubprocess(&del_argv) != 0) break;
-    }
-    if (!insert) return;
-    const ins_argv = [_:null]?[*:0]const u8{
-        ipt_bin, "-I",  chain, "1",            "-i",  "diosix0", "-s",   z_ip,
-        "-m",    "mac", "!",   "--mac-source", z_mac, "-j",      "DROP", null,
-    };
-    _ = common.runSubprocess(&ins_argv);
-}
-
-pub fn applyHostFirewall(
+pub fn applyHostFirewallWithExec(
+    exec: rules.ExecHooks,
     cid: usize,
     ip_str: []const u8,
     mode: NetMode,
     upstream_cid: usize,
 ) !void {
-    if (@import("builtin").is_test) return;
     if (ip_str.len > 0 and ssh.parseIpv4(ip_str) == null) {
         return error.InvalidIpAddress;
     }
@@ -66,11 +43,9 @@ pub fn applyHostFirewall(
     const z_subnet = try allocator.printSentinel("{s}0/24", .{prefix}, 0);
     defer allocator.free(z_subnet);
 
-    const ipt_bin = sysconfig.resolveFirstBin(&.{
-        sysconfig.IPTABLES_LOCAL_BIN,
-        sysconfig.IPTABLES_BIN,
-        sysconfig.IPTABLES_SBIN,
-    });
+    const ipt_bin = rules.resolveIptablesBin();
+    try rules.applyIpv6Lockdown(exec);
+    try rules.applyPrivateEgressDeny(exec, ipt_bin.ptr);
 
     const del_argv = [_:null]?[*:0]const u8{
         ipt_bin.ptr, "-D", "FORWARD",    "-s", z_ip.ptr,
@@ -79,27 +54,32 @@ pub fn applyHostFirewall(
     };
     var tries: usize = 0;
     while (tries < MAX_IPTABLES_FLUSH_TRIES) : (tries += 1) {
-        if (common.runSubprocess(&del_argv) != 0) break;
+        if (exec.run(&del_argv) != 0) break;
     }
-    if ((mode == .wan or mode == .router) and upstream_cid == 0) {
+    const grant_wan = (mode == .wan or mode == .router) and upstream_cid == 0;
+    try rules.applyRevokeDropAndConntrack(
+        exec,
+        ipt_bin.ptr,
+        z_ip.ptr,
+        z_subnet.ptr,
+        !grant_wan,
+    );
+    if (grant_wan) {
         const ins_argv = [_:null]?[*:0]const u8{
             ipt_bin.ptr, "-A", "FORWARD",    "-s", z_ip.ptr,
             "!",         "-d", z_subnet.ptr, "-j", "ACCEPT",
             null,
         };
-        if (common.runSubprocess(&ins_argv) != 0) {
+        if (exec.run(&ins_argv) != 0) {
             return error.FirewallRuleFailed;
         }
     }
-    const ip_bin = sysconfig.resolveFirstBin(&.{
-        sysconfig.IP_LOCAL_BIN,
-        sysconfig.IP_BIN,
-        sysconfig.IP_FALLBACK_BIN,
-    });
+
+    const ip_bin = rules.resolveIpBin();
     const rt_del = [_:null]?[*:0]const u8{
         ip_bin.ptr, "route", "del", z_ip.ptr, "dev", "diosix0", null,
     };
-    _ = common.runSubprocess(&rt_del);
+    _ = exec.run(&rt_del);
     if (mode != .none and upstream_cid >= CID_FIRST_CHILD) {
         const z_gw = try allocator.printSentinel(
             "{s}{d}",
@@ -111,7 +91,7 @@ pub fn applyHostFirewall(
             ip_bin.ptr, "route", "replace", z_ip.ptr, "via",
             z_gw.ptr,   "dev",   "diosix0", null,
         };
-        if (common.runSubprocess(&rt_add) != 0) {
+        if (exec.run(&rt_add) != 0) {
             return error.RouteRuleFailed;
         }
     }
@@ -125,34 +105,43 @@ pub fn applyHostFirewall(
         );
         defer allocator.free(z_mac);
         const direct_child = mode != .none and upstream_cid < CID_FIRST_CHILD;
-        applyMacAntiSpoofChain(
+        const bind_mac_to_ip = direct_child and mode != .router;
+        try rules.applyMacAntiSpoofChain(
+            exec,
             ipt_bin.ptr,
             "INPUT",
             z_ip.ptr,
             z_mac.ptr,
             direct_child,
+            bind_mac_to_ip,
         );
-        applyMacAntiSpoofChain(
+        try rules.applyMacAntiSpoofChain(
+            exec,
             ipt_bin.ptr,
             "FORWARD",
             z_ip.ptr,
             z_mac.ptr,
             direct_child,
+            bind_mac_to_ip,
         );
-        if (!direct_child) {
-            const neigh_del = [_:null]?[*:0]const u8{
-                ip_bin.ptr, "neigh", "del", z_ip.ptr, "dev", "diosix0", null,
-            };
-            _ = common.runSubprocess(&neigh_del);
-        } else {
-            const neigh_rep = [_:null]?[*:0]const u8{
-                ip_bin.ptr, "neigh", "replace", z_ip.ptr, "lladdr",
-                z_mac.ptr,  "dev",   "diosix0", "nud",    "permanent",
-                null,
-            };
-            _ = common.runSubprocess(&neigh_rep);
-        }
+        try rules.applyPermanentArpNeighbor(
+            exec,
+            ip_bin.ptr,
+            z_ip.ptr,
+            z_mac.ptr,
+            direct_child,
+        );
     }
+}
+
+pub fn applyHostFirewall(
+    cid: usize,
+    ip_str: []const u8,
+    mode: NetMode,
+    upstream_cid: usize,
+) !void {
+    if (@import("builtin").is_test) return;
+    return applyHostFirewallWithExec(.{}, cid, ip_str, mode, upstream_cid);
 }
 
 pub fn updateManifestNetHeaders(
@@ -316,6 +305,7 @@ pub fn applyVmNetConfig(
 }
 
 test "net/firewall: subnet validation & DSX-016 route_sync ordering" {
+    _ = rules;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     try testing.expect(sysconfig_parser.isValidSubnetPrefix("10.0.3."));

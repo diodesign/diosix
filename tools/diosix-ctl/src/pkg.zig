@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("api.zig");
 const common = @import("common.zig");
@@ -12,6 +13,7 @@ const sysconfig = @import("sysconfig.zig");
 const pkg_index = @import("pkg/index.zig");
 const pkg_policy = @import("pkg/policy.zig");
 const pkg_server = @import("pkg/server.zig");
+const restart_state = @import("vm/restart/state.zig");
 
 pub const policy = pkg_policy;
 pub const index = pkg_index;
@@ -60,30 +62,11 @@ pub fn resolveChildTargetCid(target: []const u8) ?usize {
 }
 
 fn countApkFiles(dir_path: []const u8) usize {
-    var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const z = common.toPathZ(dir_path, &z_buf) orelse return 0;
-    const fd_s: isize = @bitCast(
-        linux.open(z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0),
-    );
-    if (fd_s < 0) return 0;
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-
+    var reader = common.DirReader.open(dir_path) orelse return 0;
+    defer reader.close();
     var count: usize = 0;
-    var dbuf: [4096]u8 = undefined;
-    while (true) {
-        const nr: isize = @bitCast(linux.getdents64(fd, &dbuf, dbuf.len));
-        if (nr <= 0) break;
-        var pos: usize = 0;
-        const tot: usize = @intCast(nr);
-        while (pos < tot) {
-            const dent: *const common.LinuxDirent64 =
-                @ptrCast(@alignCast(&dbuf[pos]));
-            pos += dent.d_reclen;
-            const dname_ptr: [*:0]const u8 = @ptrCast(&dent.d_name);
-            const dname = std.mem.span(dname_ptr);
-            if (std.mem.endsWith(u8, dname, ".apk")) count += 1;
-        }
+    while (reader.nextName()) |dname| {
+        if (std.mem.endsWith(u8, dname, ".apk")) count += 1;
     }
     return count;
 }
@@ -240,6 +223,22 @@ fn cmdPolicy(
     });
 }
 
+fn persistPkgSidecar(
+    alloc: std.mem.Allocator,
+    cid: usize,
+    allow_csv: ?[]const u8,
+    deny_csv: ?[]const u8,
+) void {
+    if (builtin.is_test or cid < common.CID_FIRST_CHILD) return;
+    var b: [common.MAX_PATH_LEN]u8 = undefined;
+    const sp = restart_state.sidecarPath(cid, &b) orelse return;
+    restart_state.patchSidecarAtPath(
+        alloc,
+        sp,
+        .{ .pkg_allow = allow_csv, .pkg_deny = deny_csv },
+    ) catch {};
+}
+
 fn failExit() void {
     if (!@import("builtin").is_test) std.process.exit(1);
 }
@@ -335,6 +334,7 @@ fn cmdAllow(
         common.printApiError("Update child package policy", err);
         return failExit();
     };
+    persistPkgSidecar(allocator, cid, csv, eff_deny);
     common.printFmt("✓ Child CID {d} package allowlist set to '{s}'.\n", .{
         cid, csv,
     });
@@ -390,6 +390,7 @@ fn cmdDeny(
         common.printApiError("Update child deny policy", err);
         return failExit();
     };
+    persistPkgSidecar(allocator, cid, null, merged);
     common.printFmt("✓ Child CID {d} package denylist set to '{s}'.\n", .{
         cid, merged,
     });
@@ -478,4 +479,22 @@ test "pkg: submodule declarations compile cleanly" {
     _ = policy;
     _ = index;
     _ = server;
+    const t = std.testing;
+    const sp = "/tmp/diosix-test-pkg-sidecar.toml";
+    _ = linux.unlink(sp);
+    defer _ = linux.unlink(sp);
+    try restart_state.patchSidecarAtPath(
+        t.allocator,
+        sp,
+        .{ .pkg_allow = "curl,jq", .pkg_deny = "nmap" },
+    );
+    try restart_state.patchSidecarAtPath(
+        t.allocator,
+        sp,
+        .{ .pkg_deny = "nmap,socat" },
+    );
+    const raw = try common.readBinaryFile(sp, 4096);
+    defer common.unmapBinaryFile(raw);
+    try t.expect(std.mem.indexOf(u8, raw, "pkg_allow = curl,jq\n") != null);
+    try t.expect(std.mem.indexOf(u8, raw, "pkg_deny = nmap,socat\n") != null);
 }

@@ -10,7 +10,11 @@ const common = @import("../../common.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const pid_mod = @import("peer/pid.zig");
 pub const unix = @import("peer/unix.zig");
+
+pub const writePidFile = pid_mod.writePidFile;
+pub const isPidFileRunning = pid_mod.isPidFileRunning;
 
 pub const Ucred = unix.Ucred;
 pub const LocalCallerRole = unix.LocalCallerRole;
@@ -352,16 +356,6 @@ pub fn bindAndListenTcp(port: u16) !i32 {
     return bindTcpOnAddr(port, 0, null);
 }
 
-pub fn isPidFileRunning(pid_path: []const u8) ?i32 {
-    const raw = common.readBinaryFile(pid_path, 128) catch return null;
-    defer common.unmapBinaryFile(raw);
-    const pid = std.fmt.parseInt(i32, common.trimWhitespace(raw), 10) catch
-        return null;
-    if (pid <= 1) return null;
-    const rc: isize = @bitCast(linux.kill(pid, @fromBackingInt(@intCast(0))));
-    return if (rc == 0) pid else null;
-}
-
 fn redirectStdioFd(
     path: [*:0]const u8,
     flags: linux.O,
@@ -376,23 +370,20 @@ fn redirectStdioFd(
     if (fd > 2) _ = linux.close(fd);
 }
 
-pub fn daemonizeServer(
-    listener_fd: i32,
-    extra_fd: i32,
+pub fn daemonizeFds(
+    keep_fds: []const i32,
     pid_path: []const u8,
     log_path: []const u8,
 ) !bool {
-    ensureParentDir(pid_path);
-    ensureParentDir(log_path);
+    common.ensurePrivateParentDir(pid_path);
+    common.ensurePrivateParentDir(log_path);
     const pid_s: isize = @bitCast(linux.fork());
     if (pid_s < 0) return error.ForkFailed;
     if (pid_s > 0) {
-        var pid_buf: [32]u8 = undefined;
-        const ps = std.fmt.bufPrint(&pid_buf, "{d}\n", .{pid_s}) catch
-            return false;
-        common.writePrivateFile(pid_path, ps) catch {};
-        _ = linux.close(listener_fd);
-        if (extra_fd >= 0) _ = linux.close(extra_fd);
+        writePidFile(pid_path, @intCast(pid_s));
+        for (keep_fds) |fd| {
+            if (fd >= 0) _ = linux.close(fd);
+        }
         return false;
     }
     _ = linux.setsid();
@@ -403,13 +394,25 @@ pub fn daemonizeServer(
             .ACCMODE = .WRONLY,
             .CREAT = true,
             .APPEND = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
         };
         redirectStdioFd(lz.ptr, wf, 1, 2);
     }
     return true;
 }
 
+pub fn daemonizeServer(
+    listener_fd: i32,
+    extra_fd: i32,
+    pid_path: []const u8,
+    log_path: []const u8,
+) !bool {
+    return daemonizeFds(&.{ listener_fd, extra_fd }, pid_path, log_path);
+}
+
 test "net/http/peer: ARP bridge check, CID lookup, and hosts parser" {
+    _ = pid_mod;
     _ = unix;
     std.testing.refAllDecls(@This());
     const t = std.testing;

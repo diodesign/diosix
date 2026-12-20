@@ -11,6 +11,7 @@ const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
 const restore = @import("snapshot/restore.zig");
+const snap_auth = @import("snapshot/auth.zig");
 const snap_mem = @import("snapshot/memory.zig");
 
 const SNAP_EXT = ".snap";
@@ -77,35 +78,11 @@ pub fn findMatchingSnapshotPathZ(
         }
     }
 
-    var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const dir_z = common.toPathZ(snaps_dir, &dir_z_buf) orelse return null;
-    const dir_res = linux.open(
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
-        0,
-    );
-    const dir_signed: isize = @bitCast(dir_res);
-    if (dir_signed < 0) return null;
-    const dir_fd: i32 = @intCast(dir_signed);
-    defer _ = linux.close(dir_fd);
-
-    var dents_buf: [disk.DIRENT_BUF_BYTES]u8 = undefined;
-    while (true) {
-        const nread_res = linux.getdents64(dir_fd, &dents_buf, dents_buf.len);
-        const nread: isize = @bitCast(nread_res);
-        if (nread <= 0) break;
-
-        var pos: usize = 0;
-        const total: usize = @intCast(nread);
-        while (pos < total) {
-            const dent: *const common.LinuxDirent64 =
-                @ptrCast(@alignCast(&dents_buf[pos]));
-            pos += dent.d_reclen;
-            const dname_ptr: [*:0]const u8 = @ptrCast(&dent.d_name);
-            const dname = std.mem.span(dname_ptr);
-            if (hasSnapSuffix(dname, snap_id)) {
-                return disk.joinPathZ(out_z_buf, snaps_dir, dname);
-            }
+    var reader = common.DirReader.open(snaps_dir) orelse return null;
+    defer reader.close();
+    while (reader.nextName()) |dname| {
+        if (hasSnapSuffix(dname, snap_id)) {
+            return disk.joinPathZ(out_z_buf, snaps_dir, dname);
         }
     }
     return null;
@@ -147,12 +124,8 @@ fn snapSave(
     }
 
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
-    {
-        var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(snaps_dir, &dir_z_buf)) |dz| {
-            _ = linux.mkdir(dz.ptr, 0o755);
-        }
-    }
+    // DSX-048: restrict snapshot directory to 0o700 (owner-only).
+    common.ensurePrivateDir(snaps_dir);
 
     const allocator = std.heap.page_allocator;
     const snap_path = try allocator.print(
@@ -187,7 +160,8 @@ fn snapSave(
             return;
         };
         child_paused = true;
-        _ = common.writeFile(arch_path, arch_bytes) catch {
+        // DSX-048: CPU registers/secrets MUST be written mode 0o600.
+        common.writePrivateFile(arch_path, arch_bytes) catch {
             common.printStr("Error: Failed to write arch snapshot file.\n");
             if (!builtin.is_test) std.process.exit(1);
             return;
@@ -206,6 +180,18 @@ fn snapSave(
         return;
     };
 
+    const auth_section = snap_auth.formatHostSignedAuthSectionAlloc(
+        allocator,
+        snap_path,
+        &meta,
+        null,
+    ) catch |err| {
+        common.printApiError("Sign snapshot manifest", err);
+        if (!builtin.is_test) std.process.exit(1);
+        return;
+    };
+    defer allocator.free(auth_section);
+
     const snap_header = try allocator.print(
         \\[snapshot]
         \\version = "1.0"
@@ -218,7 +204,7 @@ fn snapSave(
         \\pcpu_quota_pct = {d}
         \\saved_pages = {d}
         \\status = "saved"
-        \\
+        \\{s}
     , .{
         target_name,
         meta.cid,
@@ -228,10 +214,12 @@ fn snapSave(
         meta.base_gpa,
         meta.pcpu_quota_pct,
         meta.saved_pages,
+        auth_section,
     });
     defer allocator.free(snap_header);
 
-    _ = common.writeFile(snap_path, snap_header) catch {
+    // DSX-048: write signed manifest with 0o600 + O_NOFOLLOW.
+    common.writePrivateFile(snap_path, snap_header) catch {
         common.printStr("Error: Failed to write snapshot file.\n");
         return;
     };
@@ -244,12 +232,7 @@ fn snapSave(
 
 fn snapList(snaps_dir: []const u8, json_mode: bool) void {
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
-    var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const dir_z = common.toPathZ(snaps_dir, &dir_z_buf) orelse {
-        disk.reportPathTooLong();
-        return;
-    };
-    _ = linux.mkdir(dir_z.ptr, 0o755);
+    common.ensurePrivateDir(snaps_dir);
 
     const allocator = std.heap.page_allocator;
     var json_out: std.ArrayList(u8) = .empty;
@@ -268,78 +251,53 @@ fn snapList(snaps_dir: []const u8, json_mode: bool) void {
         );
     }
 
-    const dir_res = linux.open(
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
-        0,
-    );
-    const dir_signed: isize = @bitCast(dir_res);
-    if (dir_signed >= 0) {
-        const dir_fd: i32 = @intCast(dir_signed);
-        defer _ = linux.close(dir_fd);
+    if (common.DirReader.open(snaps_dir)) |dir_val| {
+        var reader = dir_val;
+        defer reader.close();
+        while (reader.nextName()) |dname| {
+            if (std.mem.eql(u8, dname, ".") or
+                std.mem.eql(u8, dname, "..") or
+                !std.mem.endsWith(u8, dname, SNAP_EXT)) continue;
 
-        var dents_buf: [disk.DIRENT_BUF_BYTES]u8 = undefined;
-        while (true) {
-            const nread_res = linux.getdents64(
-                dir_fd,
-                &dents_buf,
-                dents_buf.len,
-            );
-            const nread: isize = @bitCast(nread_res);
-            if (nread <= 0) break;
+            var target_vm: []const u8 = "guest";
+            if (std.mem.indexOfScalar(u8, dname, '_')) |und| {
+                target_vm = dname[0..und];
+            }
 
-            var pos: usize = 0;
-            const total: usize = @intCast(nread);
-            while (pos < total) {
-                const dent: *const common.LinuxDirent64 =
-                    @ptrCast(@alignCast(&dents_buf[pos]));
-                pos += dent.d_reclen;
-                const dname_ptr: [*:0]const u8 = @ptrCast(&dent.d_name);
-                const dname = std.mem.span(dname_ptr);
-                if (std.mem.eql(u8, dname, ".") or
-                    std.mem.eql(u8, dname, "..") or
-                    !std.mem.endsWith(u8, dname, SNAP_EXT)) continue;
-
-                var target_vm: []const u8 = "guest";
-                if (std.mem.indexOfScalar(u8, dname, '_')) |und| {
-                    target_vm = dname[0..und];
+            if (json_mode) {
+                var full_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+                const full_z = disk.joinPathZ(
+                    &full_z_buf,
+                    snaps_dir,
+                    dname,
+                ) orelse continue;
+                if (!first_json) {
+                    json_out.append(allocator, ',') catch continue;
                 }
-
-                if (json_mode) {
-                    var full_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-                    const full_z = disk.joinPathZ(
-                        &full_z_buf,
-                        snaps_dir,
-                        dname,
-                    ) orelse continue;
-                    if (!first_json) {
-                        json_out.append(allocator, ',') catch continue;
-                    }
-                    first_json = false;
-                    json_out.appendSlice(allocator, "{\"id\":\"") catch
-                        continue;
-                    common.writeJsonEscaped(&json_out, allocator, dname) catch
-                        continue;
-                    json_out.appendSlice(allocator, "\",\"target_vm\":\"") catch
-                        continue;
-                    common.writeJsonEscaped(
-                        &json_out,
-                        allocator,
-                        target_vm,
-                    ) catch continue;
-                    json_out.appendSlice(
-                        allocator,
-                        "\",\"status\":\"saved\",\"path\":\"",
-                    ) catch continue;
-                    common.writeJsonEscaped(&json_out, allocator, full_z) catch
-                        continue;
-                    json_out.appendSlice(allocator, "\"}") catch continue;
-                } else {
-                    common.printFmt(
-                        "{s:<24} {s:<11} saved     {s}/{s}\n",
-                        .{ dname, target_vm, snaps_dir, dname },
-                    );
-                }
+                first_json = false;
+                json_out.appendSlice(allocator, "{\"id\":\"") catch
+                    continue;
+                common.writeJsonEscaped(&json_out, allocator, dname) catch
+                    continue;
+                json_out.appendSlice(allocator, "\",\"target_vm\":\"") catch
+                    continue;
+                common.writeJsonEscaped(
+                    &json_out,
+                    allocator,
+                    target_vm,
+                ) catch continue;
+                json_out.appendSlice(
+                    allocator,
+                    "\",\"status\":\"saved\",\"path\":\"",
+                ) catch continue;
+                common.writeJsonEscaped(&json_out, allocator, full_z) catch
+                    continue;
+                json_out.appendSlice(allocator, "\"}") catch continue;
+            } else {
+                common.printFmt(
+                    "{s:<24} {s:<11} saved     {s}/{s}\n",
+                    .{ dname, target_vm, snaps_dir, dname },
+                );
             }
         }
     }

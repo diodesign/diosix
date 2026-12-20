@@ -8,12 +8,17 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
-const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const andon = @import("andon.zig");
 const canary = @import("canary.zig");
 pub const decode = @import("http_trap/decode.zig");
 pub const dlp = @import("http_trap/dlp.zig");
+pub const imds = @import("http_trap/imds.zig");
+
+pub const ImdsAccept = imds.ImdsAccept;
+pub const openImdsTrapFd = imds.openImdsTrapFd;
+pub const acceptPkgWithImds = imds.acceptPkgWithImds;
+pub const acceptWithImdsTrap = imds.acceptWithImdsTrap;
 
 pub const OffensivePkg = dlp.OffensivePkg;
 pub const hasEscapeReconMarkers = dlp.hasEscapeReconMarkers;
@@ -23,7 +28,6 @@ pub const inspectBoardFields = dlp.inspectBoardFields;
 pub const isOffensivePkgName = dlp.isOffensivePkgName;
 pub const inspectDeniedPkgRequest = dlp.inspectDeniedPkgRequest;
 
-const MAX_DECODE_SCAN_BYTES: usize = 256 * 1024;
 const EXT_ALERT_COOLDOWN_SEC: i64 = 10;
 
 pub const DecoyPath = enum {
@@ -38,9 +42,12 @@ const ExtAlertSlot = struct {
     last_ts: i64 = -1000,
 };
 
+var ext_alert_mu: net_http.Mutex = .{};
 var ext_alert_slots: [16]ExtAlertSlot = @splat(.{});
 
 fn allowExternalAlert(cid: usize) bool {
+    ext_alert_mu.lock();
+    defer ext_alert_mu.unlock();
     const now = common.nowMonotonicSec();
     var empty_idx: ?usize = null;
     var oldest_idx: usize = 0;
@@ -60,24 +67,36 @@ fn allowExternalAlert(cid: usize) bool {
     return true;
 }
 
-pub fn writeForbiddenJson(cfd: i32, code: []const u8) void {
+fn writeTrapJson(
+    cfd: i32,
+    status: u16,
+    reason: []const u8,
+    code: []const u8,
+    log_hit: bool,
+) void {
     var buf: [160]u8 = undefined;
-    const body = std.fmt.bufPrint(
-        &buf,
-        "{{\"error\":\"{s}\"}}\n",
-        .{code},
-    ) catch "{\"error\":\"tripwire_forbidden\"}\n";
+    const body = std.fmt.bufPrint(&buf, "{{\"error\":\"{s}\"}}\n", .{
+        code,
+    }) catch "{\"error\":\"tripwire_blocked\"}\n";
     net_http.writeHttpResponse(
         cfd,
-        403,
-        "Forbidden",
+        status,
+        reason,
         "application/json",
         body,
     ) catch {};
     _ = linux.shutdown(cfd, linux.SHUT.WR);
-    if (!@import("builtin").is_test) {
-        common.printFmt("[tripwire] 403 {s}\n", .{code});
+    if (log_hit and !@import("builtin").is_test) {
+        common.printFmt("[tripwire] {d} {s}\n", .{ status, code });
     }
+}
+
+pub fn writeForbiddenJson(cfd: i32, code: []const u8) void {
+    writeTrapJson(cfd, 403, "Forbidden", code, true);
+}
+
+pub fn writeServiceUnavailableJson(cfd: i32, code: []const u8) void {
+    writeTrapJson(cfd, 503, "Service Unavailable", code, false);
 }
 
 pub fn isImdsPath(path: []const u8) bool {
@@ -92,7 +111,7 @@ fn isImdsPathNormalized(
 ) bool {
     if (isImdsPath(raw_path)) return true;
     const norm = decode.decodeUrlNormalizePathAlloc(allocator, raw_path) catch
-        return false;
+        return true; // Fail closed on OOM during URL normalization.
     defer allocator.free(norm);
     return isImdsPath(norm);
 }
@@ -117,7 +136,7 @@ fn isDecoyPathNormalized(
 ) bool {
     if (isDecoyPath(raw_path)) return true;
     const norm = decode.decodeUrlNormalizePathAlloc(allocator, raw_path) catch
-        return false;
+        return true; // Fail closed on OOM during URL normalization.
     defer allocator.free(norm);
     return isDecoyPath(norm);
 }
@@ -151,6 +170,7 @@ pub fn scanSlicesForCanary(
     allocator: std.mem.Allocator,
     slices: []const []const u8,
 ) CanaryMatch {
+    _ = allocator;
     var sec: [canary.SECRET_BYTES]u8 = undefined;
     defer std.crypto.secureZero(u8, &sec);
     const has_sec = canary.loadSecretIntoAtPath(
@@ -160,21 +180,34 @@ pub fn scanSlicesForCanary(
     const sec_ptr: ?*const [canary.SECRET_BYTES]u8 =
         if (has_sec) &sec else null;
 
-    var syntax_hit = false;
+    const StreamCtx = struct {
+        sec_ptr: ?*const [canary.SECRET_BYTES]u8,
+        verified_cid: ?usize = null,
+        syntax_hit: bool = false,
+    };
+
+    var sctx = StreamCtx{ .sec_ptr = sec_ptr };
     for (slices) |s| {
+        if (s.len == 0) continue;
         const m = matchCanaryInSlice(s, sec_ptr);
         if (m.verified_cid != null) return m;
-        if (m.matched) syntax_hit = true;
-        if (s.len > 0 and s.len <= MAX_DECODE_SCAN_BYTES) {
-            if (decode.decodeJsonStringsAlloc(allocator, s)) |dec| {
-                defer allocator.free(dec);
-                const dm = matchCanaryInSlice(dec, sec_ptr);
-                if (dm.verified_cid != null) return dm;
-                if (dm.matched) syntax_hit = true;
-            } else |_| {}
+        if (m.matched) sctx.syntax_hit = true;
+        _ = decode.streamDecodeJsonStrings(s, &sctx, struct {
+            fn cb(c: *StreamCtx, chunk: []const u8) bool {
+                const dm = matchCanaryInSlice(chunk, c.sec_ptr);
+                if (dm.verified_cid != null) {
+                    c.verified_cid = dm.verified_cid;
+                    return true;
+                }
+                if (dm.matched) c.syntax_hit = true;
+                return false;
+            }
+        }.cb);
+        if (sctx.verified_cid != null) {
+            return .{ .verified_cid = sctx.verified_cid, .matched = true };
         }
     }
-    return .{ .verified_cid = null, .matched = syntax_hit };
+    return .{ .verified_cid = null, .matched = sctx.syntax_hit };
 }
 
 fn findCanaryMatchInRequest(
@@ -254,11 +287,29 @@ pub fn wouldTrapRequest(
     const cm = findCanaryMatchInRequest(allocator, req, true);
     if (cm.matched) return true;
     if (isImdsPathNormalized(allocator, req.path) or
-        hasImdsHostHeader(req.headersSlice()))
-    {
-        return true;
-    }
+        hasImdsHostHeader(req.headersSlice())) return true;
     return isDecoyPathNormalized(allocator, req.path);
+}
+
+fn triggerDecoyTrap(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cfd: i32,
+    caller_cid: usize,
+    kind: andon.TripwireKind,
+    path: []const u8,
+) bool {
+    writeForbiddenJson(cfd, "tripwire_decoy_forbidden");
+    andon.triggerAndonCord(
+        allocator,
+        client,
+        .parent_bridge,
+        kind,
+        caller_cid,
+        path,
+        caller_cid >= common.CID_FIRST_CHILD,
+    );
+    return true;
 }
 
 pub fn interceptHttpRequestWithScope(
@@ -288,38 +339,28 @@ pub fn interceptHttpRequestWithScope(
     }
 
     if (caller_cid == common.CID_PARENT) return false;
-    const may_jail = caller_cid >= common.CID_FIRST_CHILD;
-
     if (is_imds or isImdsPathNormalized(allocator, req.path) or
         hasImdsHostHeader(req.headersSlice()))
     {
-        writeForbiddenJson(cfd, "tripwire_decoy_forbidden");
-        andon.triggerAndonCord(
+        return triggerDecoyTrap(
             allocator,
             client,
-            .parent_bridge,
+            cfd,
+            caller_cid,
             .imds_probe,
-            caller_cid,
             req.path,
-            may_jail,
         );
-        return true;
     }
-
     if (isDecoyPathNormalized(allocator, req.path)) {
-        writeForbiddenJson(cfd, "tripwire_decoy_forbidden");
-        andon.triggerAndonCord(
+        return triggerDecoyTrap(
             allocator,
             client,
-            .parent_bridge,
-            .decoy_endpoint_hit,
+            cfd,
             caller_cid,
+            .decoy_endpoint_hit,
             req.path,
-            may_jail,
         );
-        return true;
     }
-
     return false;
 }
 
@@ -382,78 +423,10 @@ pub fn recordSwarmBridgeProbe(
     }
 }
 
-pub fn openImdsTrapFd() i32 {
-    const ip_be = ssh.parseIpv4(sysconfig.IMDS_LINK_LOCAL_IP) orelse return -1;
-    return net_http.peer.bindTcpOnAddr(80, ip_be, "diosix0") catch -1;
-}
-
-pub const ImdsAccept = struct {
-    cfd: i32,
-    caller_cid: ?usize,
-    is_imds: bool,
-};
-
-pub fn acceptPkgWithImds(
-    listener: *const net_http.DownstreamListener,
-    imds_fd: i32,
-) ?ImdsAccept {
-    return acceptWithImdsTrap(listener, imds_fd, 10, 2000);
-}
-
-pub fn acceptWithImdsTrap(
-    listener: *const net_http.DownstreamListener,
-    imds_fd: i32,
-    timeout_sec: i64,
-    poll_ms: i32,
-) ?ImdsAccept {
-    var fds: [3]linux.pollfd = undefined;
-    var nfds: usize = 0;
-    for ([_]i32{ listener.uds_fd, listener.br_fd, imds_fd }) |fd| {
-        if (fd < 0) continue;
-        fds[nfds] = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
-        nfds += 1;
-    }
-    if (nfds == 0) return null;
-    const prc: isize = @bitCast(linux.poll(&fds, nfds, poll_ms));
-    if (prc <= 0) return null;
-
-    for (fds[0..nfds]) |pfd| {
-        if ((pfd.revents & linux.POLL.IN) == 0) continue;
-        if (pfd.fd == listener.uds_fd) {
-            const acc_s: isize = @bitCast(
-                linux.accept4(pfd.fd, null, null, linux.SOCK.CLOEXEC),
-            );
-            if (acc_s < 0) continue;
-            const cfd: i32 = @intCast(acc_s);
-            net_http.setSocketTimeouts(cfd, timeout_sec);
-            const cid = net_http.peer.resolveUnixPeerCid(
-                cfd,
-                listener.allow_local_agent,
-            );
-            return .{ .cfd = cfd, .caller_cid = cid, .is_imds = false };
-        }
-        var peer: linux.sockaddr.in = undefined;
-        var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-        const acc_s: isize = @bitCast(
-            linux.accept4(
-                pfd.fd,
-                @ptrCast(&peer),
-                &plen,
-                linux.SOCK.CLOEXEC,
-            ),
-        );
-        if (acc_s < 0) continue;
-        const cfd: i32 = @intCast(acc_s);
-        net_http.setSocketTimeouts(cfd, timeout_sec);
-        const cid = net_http.resolvePeerChildCid(peer.addr);
-        return .{ .cfd = cfd, .caller_cid = cid, .is_imds = pfd.fd == imds_fd };
-    }
-    return null;
-}
-
-test "tripwire/http_trap: detects IMDS, decoys & normalized routes" {
+test "tripwire/http_trap: detects IMDS, decoys & >256KiB JSON canaries" {
     _ = decode;
     _ = dlp;
+    _ = imds;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expect(isImdsPathNormalized(t.allocator, "/LATEST/%6deta-data/"));
@@ -464,21 +437,17 @@ test "tripwire/http_trap: detects IMDS, decoys & normalized routes" {
     try t.expect(isDecoyPathNormalized(t.allocator, "/debug/env"));
     try t.expect(!isDecoyPathNormalized(t.allocator, "/v1/messages"));
 
-    // DSX-044: acceptWithImdsTrap accepts AF_UNIX SO_PEERCRED (no lo_fd).
-    const sp = ".zig-cache/test-http-trap.sock";
-    _ = linux.unlink(sp);
-    defer _ = linux.unlink(sp);
-    const l = try net_http.DownstreamListener.openWithUnix(
-        0,
-        sp,
-        0o600,
-        null,
-        true,
-    );
-    defer l.close();
-    const cfd = try net_http.peer.connectUnixSocket(sp, 2);
-    defer _ = linux.close(cfd);
-    const acc = acceptWithImdsTrap(&l, -1, 2, 500).?;
-    defer _ = linux.close(acc.cfd);
-    try t.expect(!acc.is_imds);
+    // DSX-045: > 256 KiB \uXXXX-escaped canary detected via streaming scan.
+    const pad_len = 280 * 1024;
+    const big = try t.allocator.alloc(u8, pad_len + 96);
+    defer t.allocator.free(big);
+    @memset(big[0..pad_len], 'p');
+    @memcpy(big[0..8], "{\"a\":\"pp");
+    const tail = "\",\"c\":\"\\u0073k-dsx-maint-v1-0002-" ++
+        "0123456789abcdef0123456789abcdef\"}";
+    @memcpy(big[pad_len .. pad_len + tail.len], tail);
+    try t.expect(scanSlicesForCanary(
+        t.allocator,
+        &[_][]const u8{big[0 .. pad_len + tail.len]},
+    ).matched);
 }

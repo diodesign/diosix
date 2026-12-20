@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const api = @import("../../api.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
@@ -13,6 +14,18 @@ const sysconfig = @import("../../sysconfig.zig");
 const TCP_STATE_LISTEN = "0A";
 const UDP_STATE_UNCONN = "07";
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+
+pub const VmPortRole = enum {
+    root_or_parent,
+    router,
+    leaf,
+};
+
+pub const LEAF_ALLOWED_TCP_PORTS = [_]u16{22};
+pub const ROUTER_ALLOWED_TCP_PORTS = [_]u16{
+    22,
+    sysconfig.DEFAULT_DNS_PORT,
+};
 
 pub const DEFAULT_ALLOWED_TCP_PORTS = [_]u16{
     22,
@@ -26,13 +39,40 @@ pub const DEFAULT_ALLOWED_TCP_PORTS = [_]u16{
 
 pub const DECOY_ALLOWED_PORTS = [_]u16{ 2222, 6379, 8088 };
 
-pub fn loadAllowedPortsAlloc(
+/// Classifies the local VM's role so leaf VMs never silently allow host daemon
+/// ports (`8080`, `8081`, `8485`, `8486`, `53`, `80`) in port audits.
+pub fn detectVmPortRole(client: *api.DiosixClient) VmPortRole {
+    if (builtin.is_test or client.dev_fd == null) return .root_or_parent;
+    if (!net_http.isHasParent(client)) return .root_or_parent;
+
+    var mbuf: [4096]u8 = undefined;
+    if (client.getManifest(common.CID_SELF, &mbuf)) |mlen| {
+        const txt = mbuf[0..mlen];
+        if (std.mem.indexOf(u8, txt, "# diosix-leaf: true") != null or
+            std.mem.indexOf(u8, txt, "# diosix-leaf: 1") != null)
+        {
+            return .leaf;
+        }
+        if (std.mem.indexOf(u8, txt, "# diosix-net-mode: router") != null) {
+            return .router;
+        }
+    } else |_| {}
+    return .root_or_parent;
+}
+
+pub fn loadAllowedPortsForRoleAlloc(
     allocator: std.mem.Allocator,
     config_path: []const u8,
+    role: VmPortRole,
 ) !std.ArrayList(u16) {
     var ports: std.ArrayList(u16) = .empty;
     errdefer ports.deinit(allocator);
-    for (DEFAULT_ALLOWED_TCP_PORTS) |p| try ports.append(allocator, p);
+    const base_ports: []const u16 = switch (role) {
+        .leaf => &LEAF_ALLOWED_TCP_PORTS,
+        .router => &ROUTER_ALLOWED_TCP_PORTS,
+        .root_or_parent => &DEFAULT_ALLOWED_TCP_PORTS,
+    };
+    for (base_ports) |p| try ports.append(allocator, p);
     if (!builtin.is_test and
         net_http.isPidFileRunning(sysconfig.DECOY_PID_PATH) != null)
     {
@@ -129,22 +169,6 @@ pub fn scanProcNetText(
             out_ports,
         );
     }
-}
-
-pub fn scanProcNetTcpText(
-    allocator: std.mem.Allocator,
-    raw_tcp: []const u8,
-    allowed_ports: []const u16,
-    out_ports: *std.ArrayList(u16),
-) !void {
-    return scanProcNetText(
-        allocator,
-        raw_tcp,
-        TCP_STATE_LISTEN,
-        false,
-        allowed_ports,
-        out_ports,
-    );
 }
 
 /// Streams any-sized `/proc/net/{tcp,tcp6,udp,udp6}` table line-by-line.
@@ -253,9 +277,11 @@ test "tripwire/fim/ports: detects IPv4/IPv6 TCP and UDP LISTEN ports" {
         "00000000000000000000000000000000:0000 0A\n" ++
         "   1: 00000000000000000000000000000000:7a69 " ++
         "00000000000000000000000000000000:0000 0A\n";
-    try scanProcNetTcpText(
+    try scanProcNetText(
         std.testing.allocator,
         tcp6,
+        TCP_STATE_LISTEN,
+        false,
         &DEFAULT_ALLOWED_TCP_PORTS,
         &out,
     );
@@ -272,4 +298,27 @@ test "tripwire/fim/ports: detects IPv4/IPv6 TCP and UDP LISTEN ports" {
         &out,
     );
     try std.testing.expectEqualSlices(u16, &[_]u16{ 31337, 4444 }, out.items);
+
+    // DSX-046: Leaf VMs only allow port 22 by default; 8080 triggers an alert.
+    var leaf_allowed = try loadAllowedPortsForRoleAlloc(
+        std.testing.allocator,
+        "/nonexistent/tripwire.toml",
+        .leaf,
+    );
+    defer leaf_allowed.deinit(std.testing.allocator);
+    var leaf_out: std.ArrayList(u16) = .empty;
+    defer leaf_out.deinit(std.testing.allocator);
+    const leaf_tcp =
+        "  sl  local_address rem_address st\n" ++
+        "   0: 00000000:0016 00000000:0000 0A\n" ++
+        "   1: 00000000:1f90 00000000:0000 0A\n";
+    try scanProcNetText(
+        std.testing.allocator,
+        leaf_tcp,
+        TCP_STATE_LISTEN,
+        false,
+        leaf_allowed.items,
+        &leaf_out,
+    );
+    try std.testing.expectEqualSlices(u16, &[_]u16{8080}, leaf_out.items);
 }

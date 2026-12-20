@@ -54,6 +54,8 @@ pub const PersonalConfig = struct {
         if (raw_name.len == 0 or std.mem.eql(u8, raw_name, "desktop")) {
             return &self.desktop;
         }
+        // DSX-089: reject TOML section injection in profile names.
+        if (!common.isSafeIdentifier(raw_name)) return error.InvalidProfileName;
         for (self.profiles[0..self.profile_count]) |*p| {
             if (std.mem.eql(u8, p.name, raw_name)) return p;
         }
@@ -317,6 +319,7 @@ pub fn serializePersonalConfig(
     try appendProfileBody(allocator, &out, cfg.desktop);
 
     for (cfg.profiles[0..cfg.profile_count]) |p| {
+        if (!common.isSafeIdentifier(p.name)) return error.InvalidProfileName;
         const sec = try allocator.print("\n[profile.{s}]\n", .{p.name});
         defer allocator.free(sec);
         try out.appendSlice(allocator, sec);
@@ -367,5 +370,15 @@ test "personal/config: parse, lookup, and round-trip serialization" {
     try testing.expectEqualStrings(
         "ubuntu-desktop",
         cfg2.findProfile("workstation").?.image,
+    );
+
+    // DSX-089: reject TOML section injection in profile name.
+    try testing.expectError(
+        error.InvalidProfileName,
+        cfg2.upsertProfile("evil]\n[desktop"),
+    );
+    try testing.expectError(
+        error.InvalidProfileName,
+        cfg2.upsertProfile("../escape"),
     );
 }

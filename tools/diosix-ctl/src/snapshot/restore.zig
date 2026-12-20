@@ -11,6 +11,7 @@ const fence = @import("../agent/fence.zig");
 const net = @import("../net.zig");
 const pkg_policy = @import("../pkg/policy.zig");
 const registry = @import("../registry.zig");
+const snap_auth = @import("auth.zig");
 const snap_mem = @import("memory.zig");
 
 /// Intersects a restored child's network mode against the active parent ceiling
@@ -178,6 +179,10 @@ pub fn restoreSnapshotAtPath(
     const content = try common.readBinaryFile(snap_z, common.MAX_MANIFEST_SIZE);
     defer common.unmapBinaryFile(content);
     const meta = snap_mem.parseSnapMetadata(content);
+
+    // DSX-048: authenticate ML-DSA-87 manifest signature and SHA-384 digests
+    // of `.mem` and `.arch` BEFORE pausing or restoring the child VM.
+    try snap_auth.verifySnapshotAtPath(allocator, snap_z, content, &meta, null);
 
     var restored_pages: usize = 0;
     if (meta.cid >= common.CID_FIRST_CHILD and client.dev_fd != null) {

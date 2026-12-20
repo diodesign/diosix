@@ -11,101 +11,45 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../common.zig");
+const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
 const disk = @import("disk.zig");
 const confined = @import("seed/confined.zig");
+const format = @import("seed/format.zig");
 
 const MAX_PUBKEY_BYTES: usize = 4096;
 const STAGING_PATH_MAX: usize = 256;
+const DEBUGFS_BINS = [_][*:0]const u8{ "/sbin/debugfs", "/usr/sbin/debugfs" };
+const SEED_DIRS = [_][]const u8{
+    "etc",                        "etc/network",   "keys",
+    "root",                       "root/.ssh",     "var",
+    "var/lib",                    "var/lib/cloud", "var/lib/cloud/seed",
+    "var/lib/cloud/seed/nocloud",
+};
+const SEED_PRIVATE_DIRS = [_][]const u8{ "keys", "root", "root/.ssh" };
+const SEED_BASE_FILES = [_][]const u8{
+    "etc/hostname",
+    "etc/network/interfaces",
+    "var/lib/cloud/seed/nocloud/meta-data",
+    "var/lib/cloud/seed/nocloud/user-data",
+    "var/lib/cloud/seed/nocloud/network-config",
+};
+const SEED_PUBKEY_FILES = [_][]const u8{
+    "root/.ssh/authorized_keys",
+    "keys/authorized_passkeys",
+};
 
 const openRootDirFd = confined.openRootDirFd;
 const mkdirRelConfined = confined.mkdirRelConfined;
 const writeFileRelConfined = confined.writeFileRelConfined;
 
-pub const SeedOptions = struct {
-    hostname: []const u8 = "diosix-guest",
-    ip: []const u8 = "192.168.10.2",
-    gateway: []const u8 = "192.168.10.1",
-    pubkey_line: []const u8 = "",
-};
-
-pub fn formatCloudInitMetaData(
-    allocator: std.mem.Allocator,
-    opts: SeedOptions,
-) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "instance-id: diosix-{s}\nlocal-hostname: {s}\n",
-        .{ opts.hostname, opts.hostname },
-    );
-}
-
-pub fn formatCloudInitUserData(
-    allocator: std.mem.Allocator,
-    opts: SeedOptions,
-) ![]u8 {
-    if (opts.pubkey_line.len > 0) {
-        return std.fmt.allocPrint(
-            allocator,
-            \\#cloud-config
-            \\hostname: {s}
-            \\disable_root: false
-            \\ssh_pwauth: false
-            \\users:
-            \\  - name: root
-            \\    ssh_authorized_keys:
-            \\      - {s}
-            \\
-        ,
-            .{ opts.hostname, opts.pubkey_line },
-        );
-    }
-    return std.fmt.allocPrint(
-        allocator,
-        "#cloud-config\nhostname: {s}\ndisable_root: false\n",
-        .{opts.hostname},
-    );
-}
-
-pub fn formatCloudInitNetworkConfig(
-    allocator: std.mem.Allocator,
-    opts: SeedOptions,
-) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        \\version: 2
-        \\ethernets:
-        \\  eth0:
-        \\    match:
-        \\      name: "eth*"
-        \\    addresses:
-        \\      - {s}/24
-        \\    gateway4: {s}
-        \\
-    ,
-        .{ opts.ip, opts.gateway },
-    );
-}
-
-pub fn formatInterfacesFile(
-    allocator: std.mem.Allocator,
-    opts: SeedOptions,
-) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        \\auto lo
-        \\iface lo inet loopback
-        \\
-        \\auto eth0
-        \\iface eth0 inet static
-        \\    address {s}
-        \\    netmask 255.255.255.0
-        \\    gateway {s}
-        \\
-    ,
-        .{ opts.ip, opts.gateway },
-    );
-}
+pub const SeedOptions = format.SeedOptions;
+pub const isValidSeedHostname = format.isValidSeedHostname;
+pub const validateSeedOptions = format.validateSeedOptions;
+pub const formatCloudInitMetaData = format.formatCloudInitMetaData;
+pub const formatCloudInitUserData = format.formatCloudInitUserData;
+pub const formatCloudInitNetworkConfig = format.formatCloudInitNetworkConfig;
+pub const formatInterfacesFile = format.formatInterfacesFile;
 
 pub fn resolveManagementPubkey(
     allocator: std.mem.Allocator,
@@ -149,25 +93,21 @@ pub fn seedMountedRootfs(
     mnt_dir: []const u8,
     opts: SeedOptions,
 ) void {
+    validateSeedOptions(opts) catch return;
     const root_fd = openRootDirFd(mnt_dir) orelse return;
     defer _ = linux.close(root_fd);
 
-    mkdirRelConfined(root_fd, "etc", 0o755);
-    mkdirRelConfined(root_fd, "etc/network", 0o755);
-    mkdirRelConfined(root_fd, "keys", 0o700);
-    mkdirRelConfined(root_fd, "root", 0o700);
-    mkdirRelConfined(root_fd, "root/.ssh", 0o700);
-    mkdirRelConfined(root_fd, "var", 0o755);
-    mkdirRelConfined(root_fd, "var/lib", 0o755);
-    mkdirRelConfined(root_fd, "var/lib/cloud", 0o755);
-    mkdirRelConfined(root_fd, "var/lib/cloud/seed", 0o755);
-    mkdirRelConfined(root_fd, "var/lib/cloud/seed/nocloud", 0o755);
+    for (SEED_DIRS) |d| {
+        const mode: u32 = if (std.mem.eql(u8, d, "keys") or
+            std.mem.eql(u8, d, "root") or
+            std.mem.eql(u8, d, "root/.ssh")) 0o700 else 0o755;
+        mkdirRelConfined(root_fd, d, mode);
+    }
 
     if (allocator.print("{s}\n", .{opts.hostname})) |hn| {
         defer allocator.free(hn);
         _ = writeFileRelConfined(root_fd, "etc/hostname", hn, 0o644);
     } else |_| {}
-
     if (formatInterfacesFile(allocator, opts)) |ifaces| {
         defer allocator.free(ifaces);
         _ = writeFileRelConfined(
@@ -177,25 +117,14 @@ pub fn seedMountedRootfs(
             0o644,
         );
     } else |_| {}
-
     if (opts.pubkey_line.len > 0) {
         if (allocator.print("{s}\n", .{opts.pubkey_line})) |ak| {
             defer allocator.free(ak);
-            _ = writeFileRelConfined(
-                root_fd,
-                "root/.ssh/authorized_keys",
-                ak,
-                0o600,
-            );
-            _ = writeFileRelConfined(
-                root_fd,
-                "keys/authorized_passkeys",
-                ak,
-                0o600,
-            );
+            for (SEED_PUBKEY_FILES) |f| {
+                _ = writeFileRelConfined(root_fd, f, ak, 0o600);
+            }
         } else |_| {}
     }
-
     if (formatCloudInitMetaData(allocator, opts)) |md| {
         defer allocator.free(md);
         _ = writeFileRelConfined(
@@ -205,7 +134,6 @@ pub fn seedMountedRootfs(
             0o644,
         );
     } else |_| {}
-
     if (formatCloudInitUserData(allocator, opts)) |ud| {
         defer allocator.free(ud);
         _ = writeFileRelConfined(
@@ -215,7 +143,6 @@ pub fn seedMountedRootfs(
             0o600,
         );
     } else |_| {}
-
     if (formatCloudInitNetworkConfig(allocator, opts)) |nc| {
         defer allocator.free(nc);
         _ = writeFileRelConfined(
@@ -227,24 +154,125 @@ pub fn seedMountedRootfs(
     } else |_| {}
 }
 
-/// Mounts `disk_path_z` via loop device, seeds rootfs & NoCloud `cloud-init`
-/// metadata, and unmounts cleanly.
+fn findDebugfsBin() ?[*:0]const u8 {
+    for (DEBUGFS_BINS) |bin| {
+        if (common.fileExistsPath(bin)) return bin;
+    }
+    return null;
+}
+
+/// Removes all staged seed files and subdirectories inside `stage_dir` before
+/// `rmdir(stage_dir)` so `/run/diosix/staging.seed.<hex>` never leaks keys.
+fn cleanupStageTree(stage_dir: []const u8) void {
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    for (SEED_BASE_FILES) |f| {
+        if (disk.joinPathZ(&pbuf, stage_dir, f)) |pz| _ = linux.unlink(pz.ptr);
+    }
+    for (SEED_PUBKEY_FILES) |f| {
+        if (disk.joinPathZ(&pbuf, stage_dir, f)) |pz| _ = linux.unlink(pz.ptr);
+    }
+    var i: usize = SEED_DIRS.len;
+    while (i > 0) {
+        i -= 1;
+        if (disk.joinPathZ(&pbuf, stage_dir, SEED_DIRS[i])) |pz| {
+            _ = linux.rmdir(pz.ptr);
+        }
+    }
+}
+
+/// Builds a `debugfs -w -f` script that creates dirs, enforces `0700` on
+/// private dirs, runs `rm` before `write` for overwrites, and sets `0600`.
+fn buildDebugfsScriptAlloc(
+    allocator: std.mem.Allocator,
+    stage_dir: []const u8,
+    has_pubkey: bool,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (SEED_DIRS) |d| {
+        const l = try allocator.print("mkdir {s}\n", .{d});
+        defer allocator.free(l);
+        try out.appendSlice(allocator, l);
+    }
+    for (SEED_PRIVATE_DIRS) |d| {
+        const l = try allocator.print("sif {s} mode 040700\n", .{d});
+        defer allocator.free(l);
+        try out.appendSlice(allocator, l);
+    }
+    for (SEED_BASE_FILES) |f| {
+        const l = try allocator.print(
+            "rm {s}\nwrite {s}/{s} {s}\n",
+            .{ f, stage_dir, f, f },
+        );
+        defer allocator.free(l);
+        try out.appendSlice(allocator, l);
+    }
+    try out.appendSlice(
+        allocator,
+        "sif var/lib/cloud/seed/nocloud/user-data mode 0100600\n",
+    );
+    if (has_pubkey) {
+        for (SEED_PUBKEY_FILES) |f| {
+            const l = try allocator.print(
+                "rm {s}\nwrite {s}/{s} {s}\nsif {s} mode 0100600\n",
+                .{ f, stage_dir, f, f, f },
+            );
+            defer allocator.free(l);
+            try out.appendSlice(allocator, l);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Seeds `disk_path_z` safely using userland `debugfs -w` when available
+/// (avoiding host kernel ext4 loop-mounts), or falls back to a random-named
+/// `0o700` `loop,nosuid,nodev,noexec` mount with confined `O_NOFOLLOW` I/O.
 pub fn seedDiskImage(
     allocator: std.mem.Allocator,
     disk_path_z: [*:0]const u8,
     opts: SeedOptions,
 ) bool {
+    validateSeedOptions(opts) catch return false;
     _ = linux.mkdir(sysconfig.RUN_DIOSIX_DIR, 0o755);
-    const pid_val: u32 = @bitCast(linux.getpid());
+    var rnd: [8]u8 = undefined;
+    common.generateEntropyBytes(&rnd) catch return false;
+    var rnd_hex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rnd_hex);
+
     var mnt_buf: [STAGING_PATH_MAX]u8 = undefined;
     const mnt_dir = std.mem.printSentinel(
         &mnt_buf,
-        "{s}.seed.{d}",
-        .{ sysconfig.DISK_STAGING_PREFIX, pid_val },
+        "{s}.seed.{s}",
+        .{ sysconfig.DISK_STAGING_PREFIX, &rnd_hex },
         0,
     ) catch return false;
-    _ = linux.mkdir(mnt_dir.ptr, 0o700);
+    if (@as(isize, @bitCast(linux.mkdir(mnt_dir.ptr, 0o700))) < 0) return false;
     defer _ = linux.rmdir(mnt_dir.ptr);
+
+    if (findDebugfsBin()) |debugfs_bin| {
+        defer cleanupStageTree(mnt_dir);
+        seedMountedRootfs(allocator, mnt_dir, opts);
+        const script_path = allocator.printSentinel(
+            "{s}/debugfs.{s}.cmd",
+            .{ sysconfig.RUN_DIOSIX_DIR, &rnd_hex },
+            0,
+        ) catch return false;
+        defer {
+            _ = linux.unlink(script_path.ptr);
+            allocator.free(script_path);
+        }
+        const full_cmds = buildDebugfsScriptAlloc(
+            allocator,
+            mnt_dir,
+            opts.pubkey_line.len > 0,
+        ) catch return false;
+        defer allocator.free(full_cmds);
+        common.writePrivateFile(script_path, full_cmds) catch return false;
+        const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+            debugfs_bin, "-w", "-f", script_path.ptr, disk_path_z, null,
+        };
+        return common.runSubprocess(argv) == 0;
+    }
 
     const mount_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
         sysconfig.MOUNT_BIN,
@@ -279,21 +307,14 @@ pub fn cmdDiskSeed(exe_name: []const u8, args: []const [*:0]const u8) void {
     var ip_str: []const u8 = "192.168.10.2";
     var pubkey_file: ?[]const u8 = null;
 
-    const SeedFlag = enum {
-        @"--hostname",
-        @"-h",
-        @"--ip",
-        @"--pubkey",
-        @"-k",
-    };
-
+    const SeedFlag = enum { @"--hostname", @"-h", @"--ip", @"--pubkey", @"-k" };
     var idx: usize = 2;
     while (idx < args.len) : (idx += 1) {
         const span = std.mem.span(args[idx]);
         if (std.meta.stringToEnum(SeedFlag, span)) |fl| {
             if (idx + 1 >= args.len) {
                 common.printFmt(
-                    "Error: Option '{s}' requires a value.\n",
+                    "Error: Option '{s}' needs a value.\n",
                     .{span},
                 );
                 return;
@@ -310,7 +331,6 @@ pub fn cmdDiskSeed(exe_name: []const u8, args: []const [*:0]const u8) void {
             return;
         }
     }
-
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const path = disk.resolveDiskPath(disk_name, &path_buf) orelse {
         common.printStr("Error: Invalid disk name or path.\n");
@@ -321,15 +341,17 @@ pub fn cmdDiskSeed(exe_name: []const u8, args: []const [*:0]const u8) void {
         disk.reportPathTooLong();
         return;
     };
-
     const allocator = std.heap.page_allocator;
     const pk_owned = resolveManagementPubkey(allocator, pubkey_file);
     defer if (pk_owned) |pk| allocator.free(pk);
-
     const opts = SeedOptions{
         .hostname = hostname,
         .ip = ip_str,
         .pubkey_line = pk_owned orelse "",
+    };
+    validateSeedOptions(opts) catch {
+        common.printStr("Error: Invalid seed hostname, IP, or public key.\n");
+        return;
     };
     if (seedDiskImage(allocator, z_path.ptr, opts)) {
         common.printFmt(
@@ -345,75 +367,114 @@ pub fn cmdDiskSeed(exe_name: []const u8, args: []const [*:0]const u8) void {
     }
 }
 
-test "storage/seed: formats NoCloud cloud-init and network config" {
+test "storage/seed: DSX-049 validates cloud-init inputs & rejects injection" {
     _ = confined;
+    _ = format;
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const alloc = testing.allocator;
+    const t = std.testing;
+    const alloc = t.allocator;
 
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x27));
+    var b64_buf: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
+    const b64 = passkey.encodeOpenSshEd25519BlobBase64(
+        kp.public_key.toBytes(),
+        &b64_buf,
+    );
+    const pk_line = try alloc.print("ssh-ed25519 {s} root@diosix", .{b64});
+    defer alloc.free(pk_line);
     const opts = SeedOptions{
         .hostname = "ubuntu-vm",
         .ip = "192.168.10.5",
-        .pubkey_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest root@diosix",
+        .pubkey_line = pk_line,
     };
+
+    try t.expectError(error.InvalidSeedHostname, formatCloudInitUserData(
+        alloc,
+        .{ .hostname = "vm\nruncmd:\n  - id", .ip = "192.168.10.5" },
+    ));
+    try t.expectError(error.InvalidSeedIp, formatCloudInitNetworkConfig(
+        alloc,
+        .{ .hostname = "ubuntu-vm", .ip = "192.168.10.5\n    routes:" },
+    ));
+    try t.expectError(error.InvalidSeedPubkey, formatCloudInitUserData(
+        alloc,
+        .{
+            .hostname = "ubuntu-vm",
+            .ip = "192.168.10.5",
+            .pubkey_line = "ssh-ed25519 AAAA\nruncmd: [id]",
+        },
+    ));
 
     const md = try formatCloudInitMetaData(alloc, opts);
     defer alloc.free(md);
-    try testing.expect(
-        std.mem.indexOf(u8, md, "local-hostname: ubuntu-vm") != null,
-    );
-
+    try t.expect(std.mem.indexOf(u8, md, "local-hostname: ubuntu-vm") != null);
     const ud = try formatCloudInitUserData(alloc, opts);
     defer alloc.free(ud);
-    try testing.expect(std.mem.indexOf(u8, ud, "#cloud-config") != null);
-    try testing.expect(
-        std.mem.indexOf(u8, ud, "ssh_authorized_keys:") != null,
-    );
-
+    try t.expect(std.mem.indexOf(u8, ud, "#cloud-config") != null);
+    try t.expect(std.mem.indexOf(u8, ud, "ssh_authorized_keys:") != null);
     const nc = try formatCloudInitNetworkConfig(alloc, opts);
     defer alloc.free(nc);
-    try testing.expect(std.mem.indexOf(u8, nc, "192.168.10.5/24") != null);
+    try t.expect(std.mem.indexOf(u8, nc, "192.168.10.5/24") != null);
 
-    // Confined seeding refuses directory and leaf symlinks inside guest root.
     const root_dir = "/tmp/diosix-seed-sym-test";
     const out_dir = "/tmp/diosix-seed-outside";
-    const out_target = "/tmp/diosix-seed-outside/pwned";
-    _ = linux.unlink(out_target);
+    const out_tgt = "/tmp/diosix-seed-outside/pwned";
+    const pk_out = "/tmp/diosix-seed-sym-test/keys/authorized_passkeys";
+    _ = linux.unlink(out_tgt);
     _ = linux.unlink("/tmp/diosix-seed-sym-test/etc");
     _ = linux.unlink("/tmp/diosix-seed-sym-test/leaf-link");
     _ = linux.rmdir(out_dir);
     _ = linux.rmdir(root_dir);
     _ = linux.mkdir(out_dir, 0o700);
     _ = linux.mkdir(root_dir, 0o700);
-    const passkeys_out = "/tmp/diosix-seed-sym-test/keys/authorized_passkeys";
     defer {
-        _ = linux.unlink(out_target);
-        _ = linux.unlink(passkeys_out);
+        _ = linux.unlink(out_tgt);
+        _ = linux.unlink(pk_out);
         _ = linux.rmdir("/tmp/diosix-seed-sym-test/keys");
         _ = linux.unlink("/tmp/diosix-seed-sym-test/etc");
         _ = linux.unlink("/tmp/diosix-seed-sym-test/leaf-link");
         _ = linux.rmdir(out_dir);
         _ = linux.rmdir(root_dir);
     }
-    _ = linux.unlink(passkeys_out);
+    _ = linux.unlink(pk_out);
     _ = linux.rmdir("/tmp/diosix-seed-sym-test/keys");
     _ = linux.symlink(out_dir, "/tmp/diosix-seed-sym-test/etc");
-    _ = linux.symlink(out_target, "/tmp/diosix-seed-sym-test/leaf-link");
+    _ = linux.symlink(out_tgt, "/tmp/diosix-seed-sym-test/leaf-link");
     seedMountedRootfs(alloc, root_dir, opts);
-    const pk_saved = try common.readBinaryFile(passkeys_out, 256);
+    const pk_saved = try common.readBinaryFile(pk_out, 256);
     defer common.unmapBinaryFile(pk_saved);
-    try testing.expect(
-        std.mem.indexOf(u8, pk_saved, opts.pubkey_line) != null,
-    );
-    try testing.expectError(
-        error.FileNotFound,
-        common.readBinaryFile(out_target, 64),
-    );
+    try t.expect(std.mem.indexOf(u8, pk_saved, opts.pubkey_line) != null);
+    try t.expectError(error.FileNotFound, common.readBinaryFile(out_tgt, 64));
     const rfd = openRootDirFd(root_dir).?;
     defer _ = linux.close(rfd);
-    try testing.expect(!writeFileRelConfined(rfd, "leaf-link", "evil", 0o600));
-    try testing.expectError(
-        error.FileNotFound,
-        common.readBinaryFile(out_target, 64),
-    );
+    try t.expect(!writeFileRelConfined(rfd, "leaf-link", "evil", 0o600));
+    try t.expectError(error.FileNotFound, common.readBinaryFile(out_tgt, 64));
+
+    const dbg = try buildDebugfsScriptAlloc(alloc, "/run/diosix/s.1", true);
+    defer alloc.free(dbg);
+    try t.expect(std.mem.indexOf(
+        u8,
+        dbg,
+        "rm etc/hostname\nwrite /run/diosix/s.1/etc/hostname etc/hostname\n",
+    ) != null);
+    try t.expect(std.mem.indexOf(
+        u8,
+        dbg,
+        "rm root/.ssh/authorized_keys\n" ++
+            "write /run/diosix/s.1/root/.ssh/authorized_keys " ++
+            "root/.ssh/authorized_keys\n" ++
+            "sif root/.ssh/authorized_keys mode 0100600\n",
+    ) != null);
+    try t.expect(std.mem.indexOf(u8, dbg, "sif root mode 040700") != null);
+
+    const stg = ".zig-cache/test-dsx049-stage";
+    cleanupStageTree(stg);
+    _ = linux.rmdir(stg);
+    const mk_rc: isize = @bitCast(linux.mkdir(stg, 0o700));
+    try t.expectEqual(@as(isize, 0), mk_rc);
+    seedMountedRootfs(alloc, stg, opts);
+    cleanupStageTree(stg);
+    const rm_rc: isize = @bitCast(linux.rmdir(stg));
+    try t.expectEqual(@as(isize, 0), rm_rc);
 }

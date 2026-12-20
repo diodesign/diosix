@@ -43,6 +43,16 @@ fn cmdStatus(
     const active_name: []const u8 = if (active) |*a| a.profile() else "";
 
     if (json_mode) {
+        const active_esc = common.escapeJsonAlloc(
+            allocator,
+            active_name,
+        ) catch return;
+        defer allocator.free(active_esc);
+        const def_esc = common.escapeJsonAlloc(
+            allocator,
+            cfg.default_profile,
+        ) catch return;
+        defer allocator.free(def_esc);
         common.printFmt(
             "{{\"running\":{s},\"cid\":{d},\"active_profile\":\"{s}\"," ++
                 "\"default_profile\":\"{s}\",\"auto_start\":{s}," ++
@@ -50,8 +60,8 @@ fn cmdStatus(
             .{
                 if (active != null) "true" else "false",
                 active_cid,
-                active_name,
-                cfg.default_profile,
+                active_esc,
+                def_esc,
                 if (cfg.auto_start) "true" else "false",
                 if (cfg.desktop.dma_trusted) "true" else "false",
                 cfg.profile_count,

@@ -109,9 +109,54 @@ fn countTransferableChildrenLocked(
     return count;
 }
 
+const MAX_REPARENT_DEPTH: usize = 32;
+
+/// Recursively updates `quotas.current_depth` for `node` and its descendants
+/// (bounded by `MAX_REPARENT_DEPTH`) so depth invariants stay exact after
+/// Standby Root promotion (DSX-007).
+fn updateSubtreeDepth(g: *guest_mod.Guest, depth: usize) void {
+    @atomicStore(usize, &g.quotas.current_depth, depth, .release);
+    if (depth >= MAX_REPARENT_DEPTH) return;
+    // Snapshot up to 64 direct children under tree_lock to avoid nested locks.
+    var batch: [64]*guest_mod.Guest = undefined;
+    var cursor: usize = 0;
+    while (true) {
+        var count: usize = 0;
+        var seen: usize = 0;
+        var has_more = false;
+        {
+            const s = g.tree_lock.lock();
+            defer g.tree_lock.unlock(s);
+            var it = g.children.start;
+            while (it) |n| : (it = n.next) {
+                if (seen >= cursor) {
+                    if (count < batch.len) {
+                        if (n.contents.tryAcquireRef()) {
+                            batch[count] = n.contents;
+                            count += 1;
+                        }
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
+                seen += 1;
+            }
+        }
+        for (batch[0..count]) |c| {
+            defer c.releaseRef();
+            updateSubtreeDepth(c, depth + 1);
+        }
+        if (!has_more or count == 0) break;
+        cursor += count;
+    }
+}
+
 /// Promote a designated Standby Root VM (`standby`) to replace `old_root` as
-/// the active top-of-tree VM (`CID 1`, `parent = null`, `is_trusted = true`)
-/// and non-destructively re-parent all surviving Steward and Leaf subtrees.
+/// the active top-of-tree VM (`CID 1`, `parent = null`, `is_trusted = true`),
+/// transferring FDT-allowlisted host peripheral passthrough authority,
+/// preserving `committed_ram_pages`, updating subtree depths recursively, and
+/// non-destructively re-parenting all surviving Steward and Leaf subtrees.
 pub fn promoteStandbyRoot(
     old_root: *guest_mod.Guest,
     standby: *guest_mod.Guest,
@@ -161,11 +206,15 @@ pub fn promoteStandbyRoot(
         if (stby_detached) |stby_node| old_root.allocator.destroy(stby_node);
 
         const inherited_delegate = old_root.loadCanDelegatePassthrough();
+        const inherited_passthrough = old_root.loadHostPassthrough();
         @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
         standby.is_standby_root = false;
         standby.has_voting_stake = false;
         standby.storeTrusted(true);
         standby.storeCanDelegatePassthrough(inherited_delegate);
+        // DSX-007: transfer host peripheral passthrough authority cleanly
+        // (FDT-allowlisted & critical-MMIO shielded by DSX-010 in fault.zig).
+        standby.storeHostPassthrough(inherited_passthrough);
         guest_mod.containment_mod.setGuestContainmentMode(standby, .normal);
         standby.setNetIsolated(false);
         standby.setNetUpstreamCid(0);
@@ -174,13 +223,12 @@ pub fn promoteStandbyRoot(
         standby.vsock.guest_cid = sbi.CID_SELF;
         emulation.global_vsock_router.register(&standby.vsock);
 
+        // DSX-007: preserve `standby.quotas.committed_ram_pages` and existing
+        // subtree accounting rather than zeroing them on promotion.
         standby.quotas.current_depth = 0;
         standby.quotas.max_ram_pages = old_root.quotas.max_ram_pages;
         standby.quotas.max_vcpus = old_root.quotas.max_vcpus;
         standby.quotas.pcpu_quota_pct = 100;
-        standby.quotas.delegated_pcpu_pct = 0;
-        standby.quotas.committed_ram_pages = 0;
-        standby.quotas.delegated_ram_pages = 0;
         standby.quotas.max_child_depth = old_root.quotas.max_child_depth;
         standby.quotas.max_descendants = old_root.quotas.max_descendants;
 
@@ -192,6 +240,11 @@ pub fn promoteStandbyRoot(
         }) |node| {
             const child = node.contents;
             const prev_cid = child.local_cid;
+
+            // DSX-007: unlink `child` from `old_root`'s static/dynamic handle
+            // table BEFORE inserting it into `standby`, so `freeChildHandle`
+            // never clobbers `child.child_handle_next` in `standby`'s buckets.
+            old_root.freeChildHandle(child);
 
             const assigned_static = blk: {
                 const s = standby.tree_lock.lock();
@@ -216,14 +269,13 @@ pub fn promoteStandbyRoot(
                 prev_cid
             else
                 standby.allocChildHandle(child) catch |err| {
+                    _ = old_root.allocChildHandle(child) catch {};
                     const s = old_root.tree_lock.lock();
                     old_root.children.pushStart(node);
                     old_root.tree_lock.unlock(s);
                     return err;
                 };
 
-            child.local_cid = prev_cid;
-            old_root.freeChildHandle(child);
             child.local_cid = new_cid;
             @atomicStore(?*guest_mod.Guest, &child.parent, standby, .release);
             node.next = null;
@@ -265,6 +317,10 @@ pub fn promoteStandbyRoot(
             );
         }
 
+        // DSX-007: recursively normalize current_depth across the entire
+        // promoted tree (both pre-existing standby children & reparented ones).
+        updateSubtreeDepth(standby, 0);
+
         _ = guest_mod.casGlobalRootVm(old_root, standby);
         old_root.storeTrusted(false);
         old_root.storeCanDelegatePassthrough(false);
@@ -280,4 +336,5 @@ pub fn promoteStandbyRoot(
 test {
     std.testing.refAllDecls(@This());
     _ = @import("failover/tests.zig");
+    _ = @import("failover/tests_ha.zig");
 }

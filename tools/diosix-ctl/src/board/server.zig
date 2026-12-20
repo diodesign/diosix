@@ -264,10 +264,12 @@ pub fn handleBoardClient(
     const cid = caller_cid orelse {
         return writeJsonErr(cfd, 403, "Forbidden", "peer_auth_failed");
     };
-    const req = net_http.readHttpRequest(
+    const req = net_http.readHttpRequestWithDeadlines(
         allocator,
         cfd,
         MAX_POST_REQ_BYTES,
+        3,
+        5,
     ) catch return writeJsonErr(cfd, 400, "Bad Request", "malformed_http");
     defer req.deinit(allocator);
     if (tw_http.interceptBoardRequest(allocator, cfd, cid, &req)) return;
@@ -297,6 +299,22 @@ pub fn handleBoardClient(
     writeJsonErr(cfd, 404, "Not Found", "unknown_endpoint");
 }
 
+const BoardWorkerArg = struct {
+    cfd: i32,
+    caller_cid: ?usize,
+};
+
+fn boardWorkerMain(arg: BoardWorkerArg) void {
+    defer _ = linux.close(arg.cfd);
+    handleBoardClient(
+        std.heap.page_allocator,
+        arg.cfd,
+        arg.caller_cid,
+        sysconfig.BOARD_POLICY_PATH,
+        sysconfig.BOARD_STORE_PATH,
+    );
+}
+
 pub fn runServer(port: u16, daemon: bool) !void {
     if (net_http.isPidFileRunning(sysconfig.BOARD_PID_PATH) != null) return;
     const listener = try net_http.DownstreamListener.openWithUnix(
@@ -319,17 +337,30 @@ pub fn runServer(port: u16, daemon: bool) !void {
     }
     defer listener.close();
 
-    const allocator = std.heap.page_allocator;
+    var limiter = net_http.ConnLimiter{
+        .max_total = 16,
+        .max_per_child_cid = 2,
+        .max_per_local = 6,
+    };
     while (true) {
         const acc = listener.accept(3) orelse continue;
-        defer _ = linux.close(acc.cfd);
-        handleBoardClient(
-            allocator,
-            acc.cfd,
+        net_http.spawnBounded(
+            &limiter,
             acc.caller_cid,
-            sysconfig.BOARD_POLICY_PATH,
-            sysconfig.BOARD_STORE_PATH,
-        );
+            boardWorkerMain,
+            BoardWorkerArg{
+                .cfd = acc.cfd,
+                .caller_cid = acc.caller_cid,
+            },
+        ) catch {
+            writeJsonErr(
+                acc.cfd,
+                429,
+                "Too Many Requests",
+                "too_many_connections",
+            );
+            _ = linux.close(acc.cfd);
+        };
     }
 }
 

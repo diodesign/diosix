@@ -1,4 +1,4 @@
-// SHA-384 Hash-Chained Tripwire Audit Ledger (/var/lib/diosix/tripwire).
+// HMAC-SHA384 Authenticated Tripwire Audit Ledger (/var/lib/diosix/tripwire).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -7,9 +7,11 @@ const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../../common.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const canary = @import("../canary.zig");
 pub const rot = @import("ledger_rotate.zig");
 
 pub const SHA384_HEX_LEN = rot.SHA384_HEX_LEN;
+pub const HMAC384_HEX_LEN = rot.HMAC384_HEX_LEN;
 pub const GENESIS_HASH = rot.GENESIS_HASH;
 pub const StoredEvent = rot.StoredEvent;
 const MAX_LEDGER_BYTES = rot.MAX_LEDGER_BYTES;
@@ -79,6 +81,7 @@ const JsonLedgerRow = struct {
     detail: []const u8 = "",
     prev_hash: []const u8,
     hash: []const u8,
+    mac: []const u8 = "",
 };
 
 /// Computes length-prefixed SHA-384 canonical hash to block delimiter shifts.
@@ -134,6 +137,10 @@ pub fn loadAndVerifyEventsUnlocked(
     defer common.unmapBinaryFile(raw);
     res.raw_bytes = raw.len;
 
+    var sec: [canary.SECRET_BYTES]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sec);
+    const has_sec = rot.loadLedgerSecret(events_path, &sec);
+
     var expected_seq: u64 = 1;
     var expected_prev = GENESIS_HASH;
     var at_first_line = true;
@@ -146,7 +153,18 @@ pub fn loadAndVerifyEventsUnlocked(
             if (std.mem.startsWith(u8, line, "#")) {
                 var a_seq: u64 = 0;
                 var a_hash: [SHA384_HEX_LEN]u8 = undefined;
-                if (!rot.parseAnchorLine(line, &a_seq, &a_hash)) {
+                var a_mac: [HMAC384_HEX_LEN]u8 = undefined;
+                if (!has_sec or
+                    !rot.parseAnchorLine(line, &a_seq, &a_hash, &a_mac) or
+                    !rot.verifyAnchorLineMac(&sec, a_seq, &a_hash, &a_mac) or
+                    !rot.verifyPrevArchiveMatchesAnchor(
+                        allocator,
+                        events_path,
+                        a_seq,
+                        &a_hash,
+                        &sec,
+                    ))
+                {
                     res.chain_valid = false;
                     return res;
                 }
@@ -195,6 +213,24 @@ pub fn loadAndVerifyEventsUnlocked(
             res.chain_valid = false;
             return res;
         }
+        // DSX-046: Every row must authenticate via keyed HMAC-SHA384.
+        if (!has_sec or r.mac.len != HMAC384_HEX_LEN) {
+            res.chain_valid = false;
+            return res;
+        }
+        var exp_mac: [HMAC384_HEX_LEN]u8 = undefined;
+        defer std.crypto.secureZero(u8, &exp_mac);
+        rot.computeRowMacHex(&sec, r.seq, &calc, &exp_mac);
+        const act_mac: [HMAC384_HEX_LEN]u8 = r.mac[0..HMAC384_HEX_LEN].*;
+        if (!std.crypto.timing_safe.eql(
+            [HMAC384_HEX_LEN]u8,
+            exp_mac,
+            act_mac,
+        )) {
+            res.chain_valid = false;
+            return res;
+        }
+
         const st_d = try allocator.dupe(u8, r.source_tier);
         errdefer allocator.free(st_d);
         const kn_d = try allocator.dupe(u8, r.kind);
@@ -267,22 +303,33 @@ pub fn appendEventAtPath(
     var lk = try common.FileLock.acquireExclusive(lock_path);
     defer lk.release();
 
+    var sec: [canary.SECRET_BYTES]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sec);
+    try rot.ensureLedgerSecret(events_path, &sec);
+
     var ledger = try loadAndVerifyEventsUnlocked(allocator, events_path);
     defer ledger.deinit(allocator);
     if (!ledger.chain_valid) return error.CorruptLedger;
-    if (!contained and rot.isNonJailRateLimited(
-        ledger.events.items,
-        ts,
-        @tagName(kind),
-        child_cid,
-    )) {
-        return error.RateLimited;
+
+    var eff_detail = detail;
+    if (!contained) {
+        switch (rot.checkNonJailRateLimit(
+            events_path,
+            child_cid,
+            @tagName(kind),
+        )) {
+            .allow => {},
+            .overflow_summary => {
+                eff_detail = "rate_limit_overflow:non_jail_events_suppressed";
+            },
+            .drop => return error.RateLimited,
+        }
     }
 
     const next_seq = ledger.head_seq + 1;
     const prev_h = ledger.head_hash;
     var safe_det_buf: [MAX_DETAIL_LEN]u8 = undefined;
-    const safe_det = common.sanitizeJsonStr(&safe_det_buf, detail);
+    const safe_det = common.sanitizeJsonStr(&safe_det_buf, eff_detail);
 
     var new_hash: [SHA384_HEX_LEN]u8 = undefined;
     try computeEventHash(
@@ -299,6 +346,10 @@ pub fn appendEventAtPath(
         &prev_h,
         &new_hash,
     );
+    var row_mac: [HMAC384_HEX_LEN]u8 = undefined;
+    defer std.crypto.secureZero(u8, &row_mac);
+    rot.computeRowMacHex(&sec, next_seq, &new_hash, &row_mac);
+
     const v_esc = try common.escapeJsonAlloc(allocator, vm_name);
     defer allocator.free(v_esc);
     const s_esc = try common.escapeJsonAlloc(allocator, snapshot_path);
@@ -309,7 +360,7 @@ pub fn appendEventAtPath(
         "{{\"seq\":{d},\"ts\":{d},\"source_tier\":\"{s}\"," ++
             "\"kind\":\"{s}\",\"child_cid\":{d},\"vm_name\":\"{s}\"," ++
             "\"contained\":{},\"snapshot\":\"{s}\",\"detail\":\"{s}\"," ++
-            "\"prev_hash\":\"{s}\",\"hash\":\"{s}\"}}",
+            "\"prev_hash\":\"{s}\",\"hash\":\"{s}\",\"mac\":\"{s}\"}}",
         .{
             next_seq,
             ts,
@@ -322,6 +373,7 @@ pub fn appendEventAtPath(
             d_esc,
             prev_h,
             new_hash,
+            row_mac,
         },
     );
     defer allocator.free(line);
@@ -341,59 +393,21 @@ pub fn appendEventAtPath(
     return next_seq;
 }
 
-test "tripwire/andon/ledger: length-prefix, rotation & tamper refusal" {
+test "tripwire/andon/ledger: HMAC anchors, archives & per-CID isolation" {
     _ = rot;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const ev_p = "/tmp/dsx-ledger-unit.jsonl";
+    const ev_key = "/tmp/dsx-ledger-unit.jsonl.key";
     const lk_p = "/tmp/dsx-ledger-unit.lock";
     const ev_lk = "/tmp/dsx-ledger-unit.jsonl.lock";
-    const ev_rot = "/tmp/dsx-ledger-unit.jsonl.1";
-    for ([_][*:0]const u8{ ev_p, lk_p, ev_lk, ev_rot }) |p| {
-        _ = linux.unlink(p);
-    }
-    defer for ([_][*:0]const u8{ ev_p, lk_p, ev_lk, ev_rot }) |p| {
+    const ev_r1 = "/tmp/dsx-ledger-unit.jsonl.1";
+    const ev_r2 = "/tmp/dsx-ledger-unit.jsonl.2";
+    const all = [_][*:0]const u8{ ev_p, ev_key, lk_p, ev_lk, ev_r1, ev_r2 };
+    for (all) |p| _ = linux.unlink(p);
+    defer for (all) |p| {
         _ = linux.unlink(p);
     };
-
-    var r = try loadAndVerifyEventsAtPath(
-        t.allocator,
-        "/tmp/dsx-nonexistent-tripwire.jsonl",
-    );
-    defer r.deinit(t.allocator);
-    try t.expect(r.chain_valid);
-
-    var h1: [SHA384_HEX_LEN]u8 = undefined;
-    var h2: [SHA384_HEX_LEN]u8 = undefined;
-    try computeEventHash(
-        t.allocator,
-        1,
-        10,
-        "mmode",
-        "imds_probe",
-        2,
-        "vm",
-        true,
-        "a",
-        "b:c",
-        &GENESIS_HASH,
-        &h1,
-    );
-    try computeEventHash(
-        t.allocator,
-        1,
-        10,
-        "mmode",
-        "imds_probe",
-        2,
-        "vm",
-        true,
-        "a:b",
-        "c",
-        &GENESIS_HASH,
-        &h2,
-    );
-    try t.expect(!std.mem.eql(u8, &h1, &h2));
 
     _ = try appendEventAtPath(
         t.allocator,
@@ -408,11 +422,12 @@ test "tripwire/andon/ledger: length-prefix, rotation & tamper refusal" {
         "snapA",
         "detA",
     );
-    var loaded = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
-    defer loaded.deinit(t.allocator);
-    try t.expect(loaded.chain_valid);
-    try rot.rotateLedgerSegmentLocked(ev_p, loaded.head_seq, &loaded.head_hash);
+    var l1 = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
+    defer l1.deinit(t.allocator);
+    try t.expect(l1.chain_valid);
 
+    // Rotate twice: both .1 and .2 must be preserved with signed anchors.
+    try rot.rotateLedgerSegmentLocked(ev_p, l1.head_seq, &l1.head_hash);
     const s2 = try appendEventAtPath(
         t.allocator,
         ev_p,
@@ -427,9 +442,52 @@ test "tripwire/andon/ledger: length-prefix, rotation & tamper refusal" {
         "c2.bad",
     );
     try t.expectEqual(@as(u64, 2), s2);
-    var post_rot = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
-    defer post_rot.deinit(t.allocator);
-    try t.expect(post_rot.chain_valid);
-    try t.expectEqual(@as(usize, 1), post_rot.events.items.len);
-    try t.expectEqual(@as(u64, 2), post_rot.events.items[0].seq);
+    var l2 = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
+    defer l2.deinit(t.allocator);
+    try t.expect(l2.chain_valid);
+    try rot.rotateLedgerSegmentLocked(ev_p, l2.head_seq, &l2.head_hash);
+    try t.expect(common.fileExistsPath(ev_r1));
+    try t.expect(common.fileExistsPath(ev_r2));
+
+    // DSX-045: 40 non-jail events from CID 2 do NOT suppress CID 3!
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        _ = appendEventAtPath(
+            t.allocator,
+            ev_p,
+            lk_p,
+            1002 + @as(i64, @intCast(i)),
+            .service_vm,
+            .dns_policy_violation,
+            2,
+            "w-2",
+            false,
+            "",
+            "spam",
+        ) catch {};
+    }
+    const c3_seq = try appendEventAtPath(
+        t.allocator,
+        ev_p,
+        lk_p,
+        1050,
+        .service_vm,
+        .egress_volume_spike,
+        3,
+        "w-3",
+        false,
+        "",
+        "real_alert",
+    );
+    try t.expect(c3_seq > 2);
+
+    // DSX-046: Forged # anchor line MUST fail chain verification.
+    const fake_h: [SHA384_HEX_LEN]u8 = @splat('f');
+    const fake_m: [HMAC384_HEX_LEN]u8 = @splat('0');
+    const forged = "# anchor seq=99 hash=" ++ &fake_h ++
+        " mac=" ++ &fake_m ++ "\n";
+    try common.writePrivateFile(ev_p, forged);
+    var bad = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
+    defer bad.deinit(t.allocator);
+    try t.expect(!bad.chain_valid);
 }

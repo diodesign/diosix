@@ -170,13 +170,17 @@ pub fn handleProxyClient(
     const cid = caller_cid orelse {
         return gateway.writeJsonErr(cfd, 403, "Forbidden", "peer_auth_failed");
     };
-    const req = net_http.readHttpRequest(
+    const req = net_http.readHttpRequestWithDeadlines(
         allocator,
         cfd,
         MAX_LLM_REQ_BYTES,
+        5,
+        15,
     ) catch
         return gateway.writeJsonErr(cfd, 400, "Bad Request", "malformed_http");
     defer req.deinit(allocator);
+    // Extend response timeout for upstream inference only after request parse.
+    net_http.setSocketTimeouts(cfd, 240);
     const is_infer = std.mem.eql(u8, req.method, "POST") and
         (std.mem.eql(u8, req.path, "/v1/infer") or
             std.mem.eql(u8, req.path, "/v1/chat/completions"));
@@ -263,6 +267,22 @@ pub fn handleProxyClient(
     gateway.writeJsonErr(cfd, 404, "Not Found", "unknown_endpoint");
 }
 
+const ProxyWorkerArg = struct {
+    client: *api.DiosixClient,
+    cfd: i32,
+    caller_cid: ?usize,
+};
+
+fn proxyWorkerMain(arg: ProxyWorkerArg) void {
+    defer _ = linux.close(arg.cfd);
+    handleProxyClient(
+        std.heap.page_allocator,
+        arg.client,
+        arg.cfd,
+        arg.caller_cid,
+    );
+}
+
 pub fn runProxyServer(port: u16, daemon: bool) !void {
     if (daemon) {
         if (net_http.isPidFileRunning(sysconfig.LLM_PROXY_PID_PATH) != null) {
@@ -289,14 +309,34 @@ pub fn runProxyServer(port: u16, daemon: bool) !void {
     }
     defer listener.close();
 
-    const allocator = std.heap.page_allocator;
     var client = api.DiosixClient.init();
     defer client.deinit();
+    var limiter = net_http.ConnLimiter{
+        .max_total = 16,
+        .max_per_child_cid = 2,
+        .max_per_local = 6,
+    };
 
     while (true) {
-        const acc = listener.accept(240) orelse continue;
-        defer _ = linux.close(acc.cfd);
-        handleProxyClient(allocator, &client, acc.cfd, acc.caller_cid);
+        const acc = listener.accept(5) orelse continue;
+        net_http.spawnBounded(
+            &limiter,
+            acc.caller_cid,
+            proxyWorkerMain,
+            ProxyWorkerArg{
+                .client = &client,
+                .cfd = acc.cfd,
+                .caller_cid = acc.caller_cid,
+            },
+        ) catch {
+            gateway.writeJsonErr(
+                acc.cfd,
+                429,
+                "Too Many Requests",
+                "too_many_connections",
+            );
+            _ = linux.close(acc.cfd);
+        };
     }
 }
 

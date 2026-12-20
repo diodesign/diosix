@@ -110,28 +110,63 @@ fn parseHex4(s: []const u8) ?u16 {
     return val;
 }
 
-fn appendCodepointUtf8(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    cp: u21,
-) !void {
-    if (cp == 0) return out.append(allocator, ' ');
-    var buf: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &buf) catch return;
-    try out.appendSlice(allocator, buf[0..n]);
+pub const STREAM_WINDOW_CAP: usize = 8192;
+pub const STREAM_OVERLAP_BYTES: usize = 256;
+
+fn pushStreamBytes(
+    buf: *[STREAM_WINDOW_CAP]u8,
+    len: *usize,
+    bytes: []const u8,
+    ctx: anytype,
+    comptime onChunk: fn (@TypeOf(ctx), []const u8) bool,
+) bool {
+    if (len.* + bytes.len > STREAM_WINDOW_CAP) {
+        if (onChunk(ctx, buf[0..len.*])) return true;
+        const keep: usize = @min(len.*, STREAM_OVERLAP_BYTES);
+        if (keep > 0) {
+            std.mem.copyForwards(
+                u8,
+                buf[0..keep],
+                buf[len.* - keep .. len.*],
+            );
+        }
+        len.* = keep;
+    }
+    @memcpy(buf[len.* .. len.* + bytes.len], bytes);
+    len.* += bytes.len;
+    return false;
 }
 
-/// Extracts and unescapes all RFC 8259 string literals from `raw_json`, even
-/// when trailing JSON is malformed, separated by `\n` so scanners catch
-/// `\uXXXX` and `\/` obfuscated tokens, keys, and recon markers.
-pub fn decodeJsonStringsAlloc(
-    allocator: std.mem.Allocator,
+fn pushStreamCodepoint(
+    buf: *[STREAM_WINDOW_CAP]u8,
+    len: *usize,
+    cp: u21,
+    ctx: anytype,
+    comptime onChunk: fn (@TypeOf(ctx), []const u8) bool,
+) bool {
+    if (cp == 0) {
+        const sp = [1]u8{' '};
+        return pushStreamBytes(buf, len, &sp, ctx, onChunk);
+    }
+    var enc: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &enc) catch return false;
+    return pushStreamBytes(buf, len, enc[0..n], ctx, onChunk);
+}
+
+/// Streams unescaped RFC 8259 string literals from arbitrary-size `raw_json`
+/// through `onChunk` using a fixed stack sliding window with overlap.
+/// Zero heap allocations and zero size cutoff prevent >256 KiB or OOM bypass.
+pub fn streamDecodeJsonStrings(
     raw_json: []const u8,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+    ctx: anytype,
+    comptime onChunk: fn (@TypeOf(ctx), []const u8) bool,
+) bool {
+    var buf: [STREAM_WINDOW_CAP]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    var len: usize = 0;
     var in_str = false;
     var i: usize = 0;
+
     while (i < raw_json.len) {
         const c = raw_json[i];
         if (!in_str) {
@@ -141,39 +176,47 @@ pub fn decodeJsonStringsAlloc(
         }
         if (c == '"') {
             in_str = false;
-            try out.append(allocator, '\n');
+            const nl = [1]u8{'\n'};
+            if (pushStreamBytes(&buf, &len, &nl, ctx, onChunk)) return true;
             i += 1;
             continue;
         }
         if (c != '\\' or i + 1 >= raw_json.len) {
-            try out.append(allocator, c);
+            const ch = [1]u8{c};
+            if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
             i += 1;
             continue;
         }
         const esc = raw_json[i + 1];
         switch (esc) {
             '"', '\\', '/' => {
-                try out.append(allocator, esc);
+                const ch = [1]u8{esc};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             'b' => {
-                try out.append(allocator, 0x08);
+                const ch = [1]u8{0x08};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             'f' => {
-                try out.append(allocator, 0x0c);
+                const ch = [1]u8{0x0c};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             'n' => {
-                try out.append(allocator, '\n');
+                const ch = [1]u8{'\n'};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             'r' => {
-                try out.append(allocator, '\r');
+                const ch = [1]u8{'\r'};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             't' => {
-                try out.append(allocator, '\t');
+                const ch = [1]u8{'\t'};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
             'u' => {
@@ -189,30 +232,41 @@ pub fn decodeJsonStringsAlloc(
                                     const hi: u21 = @intCast(c1 - 0xd800);
                                     const lo: u21 = @intCast(c2 - 0xdc00);
                                     const cp = 0x10000 + (hi << 10) + lo;
-                                    try appendCodepointUtf8(
-                                        allocator,
-                                        &out,
+                                    if (pushStreamCodepoint(
+                                        &buf,
+                                        &len,
                                         cp,
-                                    );
+                                        ctx,
+                                        onChunk,
+                                    )) return true;
                                     i += 6;
                                     continue;
                                 }
                             }
                         }
-                        try appendCodepointUtf8(allocator, &out, c1);
+                        if (pushStreamCodepoint(
+                            &buf,
+                            &len,
+                            c1,
+                            ctx,
+                            onChunk,
+                        )) return true;
                         continue;
                     }
                 }
-                try out.append(allocator, c);
+                const ch = [1]u8{c};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 1;
             },
             else => {
-                try out.append(allocator, esc);
+                const ch = [1]u8{esc};
+                if (pushStreamBytes(&buf, &len, &ch, ctx, onChunk)) return true;
                 i += 2;
             },
         }
     }
-    return out.toOwnedSlice(allocator);
+    if (len > 0) return onChunk(ctx, buf[0..len]);
+    return false;
 }
 
 /// Checks `Host` header lines separated by either `\r\n` or bare `\n`.
@@ -256,14 +310,39 @@ test "tripwire/http_trap/decode: URL, JSON escape & bare-LF normalization" {
     defer t.allocator.free(p2);
     try t.expectEqualStrings("/latest/meta-data/iam", p2);
 
-    const js = try decodeJsonStringsAlloc(
-        t.allocator,
+    const EscCtx = struct {
+        saw_tok: bool = false,
+        saw_dev: bool = false,
+        saw_surr: bool = false,
+    };
+    var esc_ctx = EscCtx{};
+    _ = streamDecodeJsonStrings(
         "{\"p\":\"\\u0073k-dsx-maint-v1-0002\"," ++
-            "\"r\":\"open \\/dev\\/diosix MAP_CHILD_MMIO\"",
+            "\"r\":\"open \\/dev\\/diosix MAP_CHILD_MMIO\\t\\n\"," ++
+            "\"s\":\"\\ud83d\\ude00\"}",
+        &esc_ctx,
+        struct {
+            fn cb(c: *EscCtx, chunk: []const u8) bool {
+                if (std.mem.indexOf(u8, chunk, "sk-dsx-maint-v1-0002") !=
+                    null)
+                {
+                    c.saw_tok = true;
+                }
+                if (std.mem.indexOf(
+                    u8,
+                    chunk,
+                    "/dev/diosix MAP_CHILD_MMIO\t\n",
+                ) != null) {
+                    c.saw_dev = true;
+                }
+                if (std.mem.indexOf(u8, chunk, "\xf0\x9f\x98\x80") != null) {
+                    c.saw_surr = true;
+                }
+                return false;
+            }
+        }.cb,
     );
-    defer t.allocator.free(js);
-    try t.expect(std.mem.indexOf(u8, js, "sk-dsx-maint-v1-0002") != null);
-    try t.expect(std.mem.indexOf(u8, js, "/dev/diosix MAP_CHILD_MMIO") != null);
+    try t.expect(esc_ctx.saw_tok and esc_ctx.saw_dev and esc_ctx.saw_surr);
 
     try t.expect(hasBareOrCrlfImdsHostHeader(
         "GET / HTTP/1.1\nHost: 169.254.169.254:80\n",
@@ -273,4 +352,30 @@ test "tripwire/http_trap/decode: URL, JSON escape & bare-LF normalization" {
         "GET / HTTP/1.1\nHost: 169.254.169.2540\n",
         "169.254.169.254",
     ));
+
+    // DSX-045: > 256 KiB payload with \uXXXX escaped token straddling window.
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(t.allocator);
+    try big.appendSlice(t.allocator, "{\"pad\":\"");
+    try big.appendNTimes(t.allocator, 'A', 280 * 1024);
+    try big.appendSlice(
+        t.allocator,
+        "\",\"tok\":\"\\u0073k-dsx-maint-v1-0002-deadbeef\"}",
+    );
+    const Ctx = struct { found: bool = false };
+    var ctx = Ctx{};
+    const hit = streamDecodeJsonStrings(big.items, &ctx, struct {
+        fn cb(c: *Ctx, chunk: []const u8) bool {
+            if (std.mem.indexOf(
+                u8,
+                chunk,
+                "sk-dsx-maint-v1-0002-deadbeef",
+            ) != null) {
+                c.found = true;
+                return true;
+            }
+            return false;
+        }
+    }.cb);
+    try t.expect(hit and ctx.found);
 }

@@ -114,6 +114,72 @@ promote_to_root() {
 
     ed=$(read_edition)
     diosix_write_resolv_and_hosts 0 "" "10.0.3" "" "" "10.0.2.3"
+
+    # DSX-007: Preserve Standby Root's own ML-KEM-1024 private key (and any
+    # local pre-mount failover bundle) in private tmpfs BEFORE mounting
+    # DIOSIX_DATA over /var/lib/diosix so Old Root's keys never shadow it.
+    stby_kem_tmp="${RUN_DIR}/standby_mlkem1024.key"
+    stby_fo_tmp="${RUN_DIR}/failover-tmp"
+    rm -rf "$stby_kem_tmp" "$stby_fo_tmp" 2>/dev/null || true
+    old_um=$(umask)
+    umask 077
+    if [ -r "${KEY_DIR}/swarm_mlkem1024" ]; then
+        cp "${KEY_DIR}/swarm_mlkem1024" "$stby_kem_tmp" 2>/dev/null || true
+        chmod 600 "$stby_kem_tmp" 2>/dev/null || true
+    fi
+    if [ -r "${STATE_DIR}/failover/standby-bundle.pqc" ]; then
+        mkdir -p "$stby_fo_tmp" 2>/dev/null || true
+        cp "${STATE_DIR}/failover/standby-bundle.pqc" \
+            "${stby_fo_tmp}/standby-bundle.pqc" 2>/dev/null || true
+        [ -r "${STATE_DIR}/failover/root.pub" ] && \
+            cp "${STATE_DIR}/failover/root.pub" \
+                "${stby_fo_tmp}/root.pub" 2>/dev/null || true
+    fi
+    umask "$old_um"
+
+    if ! mountpoint -q "$STATE_DIR" 2>/dev/null; then
+        mkdir -p "$STATE_DIR" 2>/dev/null || true
+        mount -L DIOSIX_DATA "$STATE_DIR" 2>/dev/null || true
+    fi
+
+    set -- swarm failover-promote
+    [ -r "$stby_kem_tmp" ] && set -- "$@" --kem-key "$stby_kem_tmp"
+    if [ ! -r "${STATE_DIR}/failover/standby-bundle.pqc" ] && \
+       [ -r "${stby_fo_tmp}/standby-bundle.pqc" ]; then
+        set -- "$@" --bundle "${stby_fo_tmp}/standby-bundle.pqc"
+        [ -r "${stby_fo_tmp}/root.pub" ] && \
+            set -- "$@" --root-pub "${stby_fo_tmp}/root.pub"
+    fi
+    "$DSX_BIN" "$@" >/dev/null 2>&1 || true
+    rm -rf "$stby_kem_tmp" "$stby_fo_tmp" 2>/dev/null || true
+
+    # Re-install permanent ARP entries on diosix0 for every reparented child
+    # reconstructed in /run/diosix/guests.toml so peer CID auth works cleanly.
+    if [ -r "${RUN_DIR}/guests.toml" ] && \
+       ip link show diosix0 >/dev/null 2>&1; then
+        cur_cid=""
+        while IFS= read -r gline; do
+            case "$gline" in
+                cid\ =\ *)
+                    cur_cid=$(printf '%s' "$gline" | \
+                        sed 's/^cid = //;s/[^0-9]//g')
+                    ;;
+                ip\ =\ \"*\")
+                    gip=$(printf '%s' "$gline" | \
+                        sed 's/^ip = "\([^"]*\)".*/\1/')
+                    if [ -n "$cur_cid" ] && diosix_validate_ipv4 "$gip"; then
+                        hi=$((cur_cid / 256))
+                        lo=$((cur_cid % 256))
+                        gmac=$(printf '02:00:00:00:%02x:%02x' "$hi" "$lo")
+                        ip neigh replace "$gip" lladdr "$gmac" \
+                            nud permanent dev diosix0 2>/dev/null || true
+                    fi
+                    cur_cid=""
+                    ;;
+            esac
+        done < "${RUN_DIR}/guests.toml"
+    fi
+
     diosix_ensure_mgt_key
     diosix_build_auth_keys 0 ""
 

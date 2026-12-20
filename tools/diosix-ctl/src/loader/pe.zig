@@ -159,20 +159,24 @@ pub fn loadFlatImageToChildRam(
     ram_bytes: usize,
 ) !usize {
     if (!isRiscvFlatImage(image_data)) return error.InvalidElfHeader;
-    const raw_text_off: usize = @intCast(
+    _ = std.math.add(usize, base_gpa, ram_bytes) catch
+        return error.SegmentOutOfBounds;
+    const raw_text_off = std.math.cast(
+        usize,
         std.mem.readInt(
             u64,
             image_data[RISCV_IMAGE_TEXT_OFFSET_POS..][0..8],
             .little,
         ),
-    );
-    const raw_img_sz: usize = @intCast(
+    ) orelse return error.SegmentOutOfBounds;
+    const raw_img_sz = std.math.cast(
+        usize,
         std.mem.readInt(
             u64,
             image_data[RISCV_IMAGE_SIZE_POS..][0..8],
             .little,
         ),
-    );
+    ) orelse return error.SegmentOutOfBounds;
     const text_off: usize = if (raw_text_off < ram_bytes / 2)
         std.mem.alignBackward(usize, raw_text_off, PAGE_ALIGN)
     else
@@ -184,13 +188,17 @@ pub fn loadFlatImageToChildRam(
 
     const aligned_end = std.mem.alignForward(usize, img_end, PAGE_ALIGN);
     const map_total = aligned_end - text_off;
+    const text_base_gpa = std.math.add(usize, base_gpa, text_off) catch
+        return error.SegmentOutOfBounds;
 
     var chunk_off: usize = 0;
     while (chunk_off < map_total) : (chunk_off += LOAD_CHUNK_BYTES) {
         const chunk_sz = @min(LOAD_CHUNK_BYTES, map_total - chunk_off);
+        const chunk_gpa = std.math.add(usize, text_base_gpa, chunk_off) catch
+            return error.SegmentOutOfBounds;
         const seg_ram = try client.mapChildMemory(
             child_cid,
-            base_gpa + text_off + chunk_off,
+            chunk_gpa,
             DEFAULT_PARENT_MAP_GPA,
             chunk_sz,
             MAP_CHILD_RW_FLAGS,
@@ -212,7 +220,7 @@ pub fn loadFlatImageToChildRam(
         "[80%] Loaded RISC-V flat Image ({d} KB) at +0x{x}...\n",
         .{ image_data.len / 1024, text_off },
     );
-    return base_gpa + text_off;
+    return text_base_gpa;
 }
 
 /// Stages `initrd_data`, `dtb_data`, and `shim_payload` into child RAM and
@@ -228,6 +236,8 @@ pub fn finalizeChildBootState(
     ram_bytes: usize,
     vcpus: usize,
 ) !GuestBootResult {
+    _ = std.math.add(usize, base_gpa, ram_bytes) catch
+        return error.SegmentOutOfBounds;
     const dtb_offset = if (ram_bytes > 4 * 1024 * 1024)
         ram_bytes - (3 * 1024 * 1024)
     else
@@ -241,7 +251,12 @@ pub fn finalizeChildBootState(
             extras.initrd_data.len,
             PAGE_ALIGN,
         );
-        if (aligned_initrd_len + 0x0040_0000 >= dtb_offset) {
+        const initrd_need = std.math.add(
+            usize,
+            aligned_initrd_len,
+            0x0040_0000,
+        ) catch return error.SegmentOutOfBounds;
+        if (initrd_need >= dtb_offset) {
             return error.SegmentOutOfBounds;
         }
         const initrd_off = std.mem.alignBackward(
@@ -249,6 +264,8 @@ pub fn finalizeChildBootState(
             dtb_offset - aligned_initrd_len - PAGE_ALIGN,
             PAGE_ALIGN,
         );
+        const initrd_base_gpa = std.math.add(usize, base_gpa, initrd_off) catch
+            return error.SegmentOutOfBounds;
         var off: usize = 0;
         while (off < extras.initrd_data.len) : (off += LOAD_CHUNK_BYTES) {
             const copy_sz = @min(
@@ -256,9 +273,11 @@ pub fn finalizeChildBootState(
                 extras.initrd_data.len - off,
             );
             const map_sz = std.mem.alignForward(usize, copy_sz, PAGE_ALIGN);
+            const chunk_gpa = std.math.add(usize, initrd_base_gpa, off) catch
+                return error.SegmentOutOfBounds;
             const chunk_ram = try client.mapChildMemory(
                 child_cid,
-                base_gpa + initrd_off + off,
+                chunk_gpa,
                 DEFAULT_PARENT_MAP_GPA,
                 map_sz,
                 MAP_CHILD_RW_FLAGS,
@@ -272,8 +291,12 @@ pub fn finalizeChildBootState(
                 extras.initrd_data[off .. off + copy_sz],
             );
         }
-        initrd_start_gpa = @intCast(base_gpa + initrd_off);
-        initrd_end_gpa = initrd_start_gpa + extras.initrd_data.len;
+        initrd_start_gpa = @intCast(initrd_base_gpa);
+        initrd_end_gpa = std.math.add(
+            u64,
+            initrd_start_gpa,
+            extras.initrd_data.len,
+        ) catch return error.SegmentOutOfBounds;
     }
 
     const payload_ceiling = if (initrd_start_gpa != 0)
@@ -298,7 +321,7 @@ pub fn finalizeChildBootState(
         );
         defer if (expanded) |exp| std.heap.page_allocator.free(exp);
         const cpu_dtb = expanded orelse dtb_data;
-        fdt_patch.patchChildDtbWithExclusions(
+        const bootargs_patched = fdt_patch.patchChildDtbWithExclusionsChecked(
             cpu_dtb,
             base_gpa,
             @intCast(ram_bytes),
@@ -311,12 +334,19 @@ pub fn finalizeChildBootState(
         );
         var rsv_count: usize = 0;
         if (maybe_payload_offset) |poff| {
+            const shim_hdr_gpa = std.math.add(
+                usize,
+                base_gpa,
+                SHIM_HEADER_OFFSET,
+            ) catch return error.SegmentOutOfBounds;
+            const payload_gpa = std.math.add(usize, base_gpa, poff) catch
+                return error.SegmentOutOfBounds;
             rsv_entries[0] = .{
-                .address = @intCast(base_gpa + SHIM_HEADER_OFFSET),
+                .address = @intCast(shim_hdr_gpa),
                 .size = PAGE_ALIGN,
             };
             rsv_entries[1] = .{
-                .address = @intCast(base_gpa + poff),
+                .address = @intCast(payload_gpa),
                 .size = @intCast(
                     std.mem.alignForward(usize, shim_payload.len, PAGE_ALIGN),
                 ),
@@ -324,7 +354,10 @@ pub fn finalizeChildBootState(
             rsv_count = 2;
         }
 
-        const need_inject = extras.is_shim_boot or
+        // DSX-087: always fall back to injectChosenProperties when in-place
+        // bootargs patching did not fit so host bootargs are never leaked.
+        const need_inject = !bootargs_patched or
+            extras.is_shim_boot or
             extras.cmdline != null or
             initrd_start_gpa != 0 or
             rsv_count > 0;
@@ -363,9 +396,11 @@ pub fn finalizeChildBootState(
             PAGE_ALIGN,
         );
         const dtb_map_sz = dtb_end_aligned - dtb_aligned;
+        const dtb_map_gpa = std.math.add(usize, base_gpa, dtb_aligned) catch
+            return error.SegmentOutOfBounds;
         const dtb_ram = try client.mapChildMemory(
             child_cid,
-            base_gpa + dtb_aligned,
+            dtb_map_gpa,
             DEFAULT_PARENT_MAP_GPA,
             dtb_map_sz,
             MAP_CHILD_RW_FLAGS,
@@ -376,13 +411,17 @@ pub fn finalizeChildBootState(
     }
 
     if (maybe_payload_offset) |payload_offset| {
+        const pay_base_gpa = std.math.add(usize, base_gpa, payload_offset) catch
+            return error.SegmentOutOfBounds;
         var off: usize = 0;
         while (off < shim_payload.len) : (off += LOAD_CHUNK_BYTES) {
             const copy_sz = @min(LOAD_CHUNK_BYTES, shim_payload.len - off);
             const map_sz = std.mem.alignForward(usize, copy_sz, PAGE_ALIGN);
+            const chunk_gpa = std.math.add(usize, pay_base_gpa, off) catch
+                return error.SegmentOutOfBounds;
             const chunk_ram = try client.mapChildMemory(
                 child_cid,
-                base_gpa + payload_offset + off,
+                chunk_gpa,
                 DEFAULT_PARENT_MAP_GPA,
                 map_sz,
                 MAP_CHILD_RW_FLAGS,
@@ -393,9 +432,14 @@ pub fn finalizeChildBootState(
             ) catch {};
             @memcpy(chunk_ram[0..copy_sz], shim_payload[off .. off + copy_sz]);
         }
+        const hdr_gpa = std.math.add(
+            usize,
+            base_gpa,
+            SHIM_HEADER_OFFSET,
+        ) catch return error.SegmentOutOfBounds;
         const hdr_ram = try client.mapChildMemory(
             child_cid,
-            base_gpa + SHIM_HEADER_OFFSET,
+            hdr_gpa,
             DEFAULT_PARENT_MAP_GPA,
             PAGE_ALIGN,
             MAP_CHILD_RW_FLAGS,

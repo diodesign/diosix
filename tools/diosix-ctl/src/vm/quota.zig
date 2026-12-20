@@ -4,8 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
+const owned = @import("owned.zig");
+const restart_state = @import("restart/state.zig");
 
 const CID_PARENT = common.CID_PARENT;
 const PAGE_SIZE_KB = common.PAGE_SIZE_KB;
@@ -43,6 +47,22 @@ pub fn resolvePcpuQuotaArg(
     return if (retained_pcpu_pct > 0) retained_pcpu_pct else pcpu_pct;
 }
 
+pub fn persistQuotaSidecarAtPath(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    ram_quota_mb: ?usize,
+    pcpu_pct: usize,
+    max_children: ?usize,
+    max_depth: ?usize,
+) !void {
+    try restart_state.patchSidecarAtPath(allocator, path, .{
+        .ram_quota_mb = ram_quota_mb,
+        .pcpu_quota_pct = if (pcpu_pct > 0) @intCast(pcpu_pct) else null,
+        .max_children = max_children,
+        .max_depth = max_depth,
+    });
+}
+
 /// Queries or updates symmetric resource quotas for `target_cid`.
 pub fn cmdQuota(
     client: *api.DiosixClient,
@@ -50,11 +70,14 @@ pub fn cmdQuota(
     argv: []const [*:0]const u8,
 ) !void {
     var ram_pages: usize = 0;
+    var ram_quota_mb: ?usize = null;
     var pcpu_pct: usize = 0;
     var retained_pcpu_pct: usize = 0;
     var vcpus: usize = 0;
     var depth: u64 = 0;
+    var depth_val: ?usize = null;
     var descendants: u64 = 0;
+    var desc_val: ?usize = null;
     var has_update = false;
 
     if (target_cid == CID_PARENT) {
@@ -91,6 +114,7 @@ pub fn cmdQuota(
                         );
                     };
                     ram_pages = ram_kb / PAGE_SIZE_KB;
+                    ram_quota_mb = mb;
                     has_update = true;
                 },
                 .@"--pcpu", .@"--pcpu-quota" => {
@@ -189,6 +213,7 @@ pub fn cmdQuota(
                         api.QUOTA_ZERO_SENTINEL
                     else
                         parsed_d;
+                    depth_val = std.math.cast(usize, parsed_d);
                     has_update = true;
                 },
                 .@"--descendants" => {
@@ -214,6 +239,7 @@ pub fn cmdQuota(
                         api.QUOTA_ZERO_SENTINEL
                     else
                         parsed_desc;
+                    desc_val = std.math.cast(usize, parsed_desc);
                     has_update = true;
                 },
             }
@@ -316,6 +342,19 @@ pub fn cmdQuota(
         printApiError("Set quota", err);
         return;
     };
+    if (!builtin.is_test and target_cid >= common.CID_FIRST_CHILD) {
+        var sp_buf: [common.MAX_PATH_LEN]u8 = undefined;
+        if (restart_state.sidecarPath(target_cid, &sp_buf)) |sp| {
+            persistQuotaSidecarAtPath(
+                std.heap.page_allocator,
+                sp,
+                ram_quota_mb,
+                pcpu_pct,
+                desc_val,
+                depth_val,
+            ) catch {};
+        }
+    }
     printStr("Quotas updated successfully.\n");
 }
 
@@ -350,4 +389,38 @@ test "vm/quota: QuotaOption enum parses expected CLI flags" {
         @as(usize, 20),
         try resolvePcpuQuotaArg(common.CID_SELF, 0, 20),
     );
+
+    // DSX-050: quota updates persist to sidecar without dropping other fields.
+    const t = std.testing;
+    const sp = "/tmp/diosix-test-quota-sidecar.toml";
+    _ = linux.unlink(sp);
+    defer _ = linux.unlink(sp);
+    try restart_state.saveSidecarAtPath(t.allocator, sp, &.{
+        .name = "w1",
+        .vcpus = 2,
+        .ram = "256 MB",
+        .pkg_allow = "curl",
+        .delegate_stake = true,
+        .cmdline = "quiet",
+        .ram_quota_mb = 256,
+        .pcpu_quota_pct = 20,
+        .max_children = 4,
+        .max_depth = 2,
+    });
+    try persistQuotaSidecarAtPath(t.allocator, sp, 512, 35, 0, 1);
+    var strings = owned.OwnedStrings.init(t.allocator);
+    defer strings.deinit();
+    var loaded = restart_state.SavedGuest{
+        .name = "w1",
+        .vcpus = 2,
+        .ram = "256 MB",
+    };
+    restart_state.loadSidecarAtPath(sp, &strings, &loaded);
+    try t.expectEqual(@as(usize, 512), loaded.ram_quota_mb);
+    try t.expectEqual(@as(?u32, 35), loaded.pcpu_quota_pct);
+    try t.expectEqual(@as(?usize, 0), loaded.max_children);
+    try t.expectEqual(@as(?usize, 1), loaded.max_depth);
+    try t.expectEqualStrings("curl", loaded.pkg_allow);
+    try t.expect(loaded.delegate_stake);
+    try t.expectEqualStrings("quiet", loaded.cmdline.?);
 }

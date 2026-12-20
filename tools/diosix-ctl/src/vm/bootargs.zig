@@ -317,6 +317,23 @@ pub fn formatDnsSuffixFromResolv(
     return allocator.dupe(u8, "");
 }
 
+/// Strips any `ipv6.disable=*` overrides from untrusted `--cmdline` so guest
+/// kernels cannot re-enable IPv6 via `--cmdline ipv6.disable=0` (`DSX-041`).
+fn stripIpv6DisableTokensAlloc(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    while (it.next()) |tok| {
+        if (std.ascii.startsWithIgnoreCase(tok, "ipv6.disable=")) continue;
+        if (out.items.len > 0) try out.append(allocator, ' ');
+        try out.appendSlice(allocator, tok);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn formatBootargs(
     allocator: std.mem.Allocator,
     opts: BootargsOptions,
@@ -328,22 +345,20 @@ pub fn formatBootargs(
         DEFAULT_ELF_CONSOLE;
 
     if (opts.custom_cmdline) |custom| {
-        const trimmed = std.mem.trim(u8, custom, " \t\r\n");
-        if (trimmed.len > 0) {
-            const has_ipv6 =
-                std.mem.indexOf(u8, trimmed, "ipv6.disable=") != null;
-            const ipv6_sfx = if (has_ipv6) "" else " ipv6.disable=1";
-            if (std.mem.indexOf(u8, trimmed, "console=") != null) {
+        const sanitized = try stripIpv6DisableTokensAlloc(allocator, custom);
+        defer allocator.free(sanitized);
+        if (sanitized.len > 0) {
+            if (std.mem.indexOf(u8, sanitized, "console=") != null) {
                 return std.fmt.allocPrint(
                     allocator,
-                    "{s}{s}",
-                    .{ trimmed, ipv6_sfx },
+                    "{s} ipv6.disable=1",
+                    .{sanitized},
                 );
             }
             return std.fmt.allocPrint(
                 allocator,
-                "{s} maxcpus={d} {s}{s}",
-                .{ default_console, base_vcpus, trimmed, ipv6_sfx },
+                "{s} maxcpus={d} {s} ipv6.disable=1",
+                .{ default_console, base_vcpus, sanitized },
             );
         }
     }
@@ -447,4 +462,14 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     try testing.expect(isValidCloneId("deadbeef01020304"));
     try testing.expect(!isValidCloneId(""));
     try testing.expect(!isValidCloneId("dead;reboot"));
+
+    // DSX-041: custom --cmdline ipv6.disable=0 must be stripped & locked to 1.
+    const locked = try formatBootargs(alloc, .{
+        .vcpus = 2,
+        .custom_cmdline = "root=/dev/vda ipv6.disable=0 rw",
+    });
+    defer alloc.free(locked);
+    try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=0") == null);
+    try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=1") != null);
+    try testing.expect(std.mem.indexOf(u8, locked, "root=/dev/vda rw") != null);
 }

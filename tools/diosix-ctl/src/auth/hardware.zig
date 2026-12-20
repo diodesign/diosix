@@ -1,157 +1,116 @@
-// Diosix TPM 2.0 & FIDO2 CTAPHID Hardware Passkey Enrollment Primitives.
+// Diosix TPM 2.0 & FIDO2 Hardware Passkey Enrollment Primitives.
 //
-// Communicates directly with `/dev/tpmrm0` / `/dev/tpm0` using marshaled
-// TPM 2.0 `TPM2_GetRandom` (`0x0000017b`) packets and with `/dev/hidraw*` /
-// `ssh-keygen -t ed25519-sk` for FIDO2 authenticator enrollment, persisting
-// sealed key handles in `/var/lib/diosix/keys/`.
+// Communicates directly with `/dev/tpmrm0` / `/dev/tpm0` for TPM 2.0
+// `TPM2_GetRandom` and Owner-SRK sealed ML-DSA-87 seeds (`DSXTPM1:`), and
+// invokes `ssh-keygen -t ed25519-sk -O verify-required` for FIDO2
+// authenticator enrollment (DSX-037, DSX-116).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 const common = @import("../common.zig");
 const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
+const tpm2 = @import("hardware/tpm2.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
+const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 
-pub const TPM_ST_NO_SESSIONS: u16 = 0x8001;
-pub const TPM_CC_GET_RANDOM: u32 = 0x0000_017b;
-pub const TPM_RC_SUCCESS: u32 = 0x0000_0000;
-pub const TPM_CMD_GET_RANDOM_LEN: usize = 12;
-pub const TPM_RESP_MIN_LEN: usize = 12;
-pub const TPM_RESP_BUF_LEN: usize = 64;
+pub const TPM_ST_NO_SESSIONS = tpm2.TPM_ST_NO_SESSIONS;
+pub const TPM_CC_GET_RANDOM = tpm2.TPM_CC_GET_RANDOM;
+pub const TPM_RC_SUCCESS = tpm2.TPM_RC_SUCCESS;
+pub const TPM_CMD_GET_RANDOM_LEN = tpm2.TPM_CMD_GET_RANDOM_LEN;
+pub const TPM_RESP_MIN_LEN = tpm2.TPM_RESP_MIN_LEN;
+pub const TPM_RESP_BUF_LEN = tpm2.TPM_RESP_BUF_LEN;
 
-pub const CTAPHID_BROADCAST_CID: u32 = 0xffff_ffff;
-pub const CTAPHID_INIT_CMD: u8 = 0x86;
-pub const CTAPHID_PACKET_LEN: usize = 64;
+pub const buildTpm2GetRandomCmd = tpm2.buildTpm2GetRandomCmd;
+pub const parseTpm2GetRandomResp = tpm2.parseTpm2GetRandomResp;
+pub const isUsableTpmRandom = tpm2.isUsableTpmRandom;
+pub const readTpm2HardwareSeed = tpm2.readTpm2HardwareSeed;
+pub const isTpmSealedBlob = tpm2.isTpmSealedBlob;
+pub const sealSeedToTpm2File = tpm2.sealSeedToTpm2File;
+pub const unsealSeedFromTpm2Blob = tpm2.unsealSeedFromTpm2Blob;
 
 const MAX_PUBKEY_FILE_BYTES: usize = 4096;
 
-/// Builds a 12-byte big-endian `TPM2_GetRandom` command packet requesting
-/// `bytes_requested` bytes from a TPM 2.0 device.
-pub fn buildTpm2GetRandomCmd(bytes_requested: u16) [TPM_CMD_GET_RANDOM_LEN]u8 {
-    var cmd: [TPM_CMD_GET_RANDOM_LEN]u8 = undefined;
-    std.mem.writeInt(u16, cmd[0..2], TPM_ST_NO_SESSIONS, .big);
-    std.mem.writeInt(u32, cmd[2..6], TPM_CMD_GET_RANDOM_LEN, .big);
-    std.mem.writeInt(u32, cmd[6..10], TPM_CC_GET_RANDOM, .big);
-    std.mem.writeInt(u16, cmd[10..12], bytes_requested, .big);
-    return cmd;
-}
-
-/// Parses a `TPM2_GetRandom` response packet and extracts the returned random
-/// bytes slice if the TPM returned `TPM_RC_SUCCESS`.
-pub fn parseTpm2GetRandomResp(resp: []const u8) ?[]const u8 {
-    if (resp.len < TPM_RESP_MIN_LEN) return null;
-    const tag = std.mem.readInt(u16, resp[0..2], .big);
-    const total_sz = std.mem.readInt(u32, resp[2..6], .big);
-    const rc = std.mem.readInt(u32, resp[6..10], .big);
-    if (tag != TPM_ST_NO_SESSIONS or rc != TPM_RC_SUCCESS) return null;
-    if (total_sz < TPM_RESP_MIN_LEN or total_sz > resp.len) return null;
-    const digest_len = std.mem.readInt(u16, resp[10..12], .big);
-    if (12 + @as(usize, digest_len) > total_sz) return null;
-    return resp[12 .. 12 + digest_len];
-}
-
-/// Builds a 64-byte CTAPHID `CTAPHID_INIT` packet for a USB FIDO2 token.
-pub fn buildCtaphidInitPacket(nonce: [8]u8) [CTAPHID_PACKET_LEN]u8 {
-    var pkt: [CTAPHID_PACKET_LEN]u8 = @splat(0);
-    std.mem.writeInt(u32, pkt[0..4], CTAPHID_BROADCAST_CID, .big);
-    pkt[4] = CTAPHID_INIT_CMD;
-    std.mem.writeInt(u16, pkt[5..7], 8, .big);
-    @memcpy(pkt[7..15], &nonce);
-    return pkt;
-}
-
-pub fn isUsableTpmRandom(rnd: []const u8) bool {
-    if (rnd.len == 0) return false;
-    return !std.mem.allEqual(u8, rnd, rnd[0]);
-}
-
-pub fn readTpm2HardwareSeed(out_seed: *[Ed25519.KeyPair.seed_length]u8) bool {
-    if (builtin.is_test) return false;
-    const devs = [_][*:0]const u8{
-        sysconfig.DEV_TPMRM0_PATH,
-        sysconfig.DEV_TPM0_PATH,
-    };
-    const cmd = buildTpm2GetRandomCmd(Ed25519.KeyPair.seed_length);
-    for (devs) |dev| {
-        const fd_res = linux.open(
-            dev,
-            .{ .ACCMODE = .RDWR, .CLOEXEC = true },
-            0,
-        );
-        const fd_signed: isize = @bitCast(fd_res);
-        if (fd_signed < 0) continue;
-        const fd: i32 = @intCast(fd_signed);
-        defer _ = linux.close(fd);
-
-        const w_rc = linux.write(fd, &cmd, cmd.len);
-        if (@as(isize, @bitCast(w_rc)) != @as(isize, cmd.len)) continue;
-
-        var resp: [TPM_RESP_BUF_LEN]u8 = @splat(0);
-        defer std.crypto.secureZero(u8, &resp);
-        const r_rc = linux.read(fd, &resp, resp.len);
-        const r_signed: isize = @bitCast(r_rc);
-        if (r_signed < @as(isize, TPM_RESP_MIN_LEN)) continue;
-        const r_len: usize = @intCast(r_signed);
-
-        if (parseTpm2GetRandomResp(resp[0..r_len])) |rnd| {
-            if (rnd.len != Ed25519.KeyPair.seed_length) continue;
-            if (!isUsableTpmRandom(rnd)) continue;
-            var os_rnd: [Ed25519.KeyPair.seed_length]u8 = undefined;
-            defer std.crypto.secureZero(u8, &os_rnd);
-            common.generateEntropyBytes(&os_rnd) catch return false;
-            for (out_seed, rnd, os_rnd) |*dst, t, o| dst.* = t ^ o;
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Probes USB HIDraw tokens using an independent CSPRNG CTAPHID PING nonce.
-pub fn probeCtaphidPresent() bool {
-    if (builtin.is_test) return false;
-    var nonce: [8]u8 = undefined;
-    common.generateEntropyBytes(&nonce) catch return false;
-    const pkt = buildCtaphidInitPacket(nonce);
-    const devs = [_][*:0]const u8{
-        sysconfig.DEV_HIDRAW0_PATH,
-        sysconfig.DEV_HIDRAW1_PATH,
-    };
-    for (devs) |dev| {
-        const fd_res = linux.open(
-            dev,
-            .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true },
-            0,
-        );
-        const fd_signed: isize = @bitCast(fd_res);
-        if (fd_signed < 0) continue;
-        const fd: i32 = @intCast(fd_signed);
-        defer _ = linux.close(fd);
-
-        const w_rc = linux.write(fd, &pkt, pkt.len);
-        if (@as(isize, @bitCast(w_rc)) != @as(isize, pkt.len)) continue;
-        var resp: [CTAPHID_PACKET_LEN]u8 = @splat(0);
-        const r_rc = linux.read(fd, &resp, resp.len);
-        if (@as(isize, @bitCast(r_rc)) > 0) return true;
-    }
-    return false;
-}
-
-/// Enrolls a FIDO2 hardware passkey via `ssh-keygen -t ed25519-sk`.
-/// Fails closed if hardware key enrollment is unavailable rather than falling
-/// back to plaintext software keys on disk.
-pub fn enrollHardwarePasskey(
+/// Generates a collision-free FIDO2 key handle base path in `keys_dir` so
+/// enrolling additional hardware keys never overwrites prior handles (DSX-037).
+pub fn allocUniqueFido2KeyBasePath(
     allocator: std.mem.Allocator,
     keys_dir: []const u8,
+) ![]u8 {
+    var rnd: [8]u8 = undefined;
+    try common.generateEntropyBytes(&rnd);
+    var hex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &hex);
+    return allocator.print("{s}/fido2_ed25519_sk_{s}", .{ keys_dir, &hex });
+}
+
+fn enrollTpmSealedMlDsa87(
+    allocator: std.mem.Allocator,
+    keys_dir: []const u8,
+    key_out_override: ?[]const u8,
+    label_arg: []const u8,
+) ![]u8 {
+    var seed: [MLDSA87.seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    try common.generateEntropyBytes(&seed);
+    var tpm_rnd: [MLDSA87.seed_length]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &tpm_rnd);
+    if (readTpm2HardwareSeed(&tpm_rnd)) {
+        for (&seed, tpm_rnd) |*dst, src| dst.* ^= src;
+    }
+
+    const def_dest = try allocator.print(
+        "{s}/passkey_mldsa87",
+        .{keys_dir},
+    );
+    defer allocator.free(def_dest);
+    const dest = key_out_override orelse def_dest;
+
+    // Fails closed with error.TpmSealingUnavailable if /dev/tpmrm0 is absent.
+    try sealSeedToTpm2File(allocator, dest, &seed);
+
+    const kp = try allocator.create(MLDSA87.KeyPair);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+        allocator.destroy(kp);
+    }
+    kp.* = try MLDSA87.KeyPair.generateDeterministic(seed);
+    const pk_bytes = try allocator.create([MLDSA87.PublicKey.encoded_length]u8);
+    defer allocator.destroy(pk_bytes);
+    pk_bytes.* = kp.public_key.toBytes();
+    const b64_buf = try allocator.alloc(u8, passkey.MLDSA87_WIRE_B64_LEN);
+    defer allocator.free(b64_buf);
+    const out_b64: *[passkey.MLDSA87_WIRE_B64_LEN]u8 = @ptrCast(b64_buf.ptr);
+    const b64_str = passkey.encodeOpenSshMlDsa87BlobBase64(pk_bytes, out_b64);
+    return allocator.print(
+        "{s} {s} tpm2:{s}",
+        .{ passkey.MLDSA87_KEY_TYPE, b64_str, label_arg },
+    );
+}
+
+/// Enrolls a hardware passkey:
+/// - `tpm_mode == true`: seals a fresh ML-DSA-87 seed inside `/dev/tpmrm0`
+///   (`DSXTPM1:` blob) and fails closed if hardware TPM 2.0 is unavailable.
+/// - `tpm_mode == false`: invokes `ssh-keygen -t ed25519-sk -O verify-required`
+///   with a unique per-enrollment key filename (never overwriting prior keys).
+pub fn enrollHardwarePasskeyAt(
+    allocator: std.mem.Allocator,
+    keys_dir: []const u8,
+    key_out_override: ?[]const u8,
     tpm_mode: bool,
     label_arg: []const u8,
 ) ![]u8 {
     if (tpm_mode) {
-        return error.TpmSealingUnavailable;
+        return enrollTpmSealedMlDsa87(
+            allocator,
+            keys_dir,
+            key_out_override,
+            label_arg,
+        );
     }
     if (builtin.is_test) {
         var kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x51));
@@ -170,30 +129,23 @@ pub fn enrollHardwarePasskey(
         return error.Fido2Unavailable;
     }
     common.ensurePrivateDir(keys_dir);
-    const key_path_z = try allocator.printSentinel(
-        "{s}/fido2_ed25519_sk",
-        .{keys_dir},
-        0,
-    );
+    const base_path = try allocUniqueFido2KeyBasePath(allocator, keys_dir);
+    defer allocator.free(base_path);
+    const key_path_z = try allocator.printSentinel("{s}", .{base_path}, 0);
     defer allocator.free(key_path_z);
-    const pub_path = try allocator.print(
-        "{s}/fido2_ed25519_sk.pub",
-        .{keys_dir},
-    );
+    const pub_path = try allocator.print("{s}.pub", .{base_path});
     defer allocator.free(pub_path);
-    const cmt_z = try allocator.printSentinel(
-        "fido2:{s}",
-        .{label_arg},
-        0,
-    );
+    const cmt_z = try allocator.printSentinel("fido2:{s}", .{label_arg}, 0);
     defer allocator.free(cmt_z);
 
-    _ = linux.unlink(key_path_z.ptr);
+    // DSX-037: enforce FIDO2 user verification (PIN/biometric) on every key.
     const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
         sysconfig.SSH_KEYGEN_BIN,
         "-q",
         "-t",
         "ed25519-sk",
+        "-O",
+        "verify-required",
         "-N",
         "",
         "-C",
@@ -215,7 +167,8 @@ pub fn enrollHardwarePasskey(
     return allocator.dupe(u8, trimmed);
 }
 
-test "auth/hardware: TPM2_GetRandom packet and CTAPHID_INIT framing" {
+test "auth/hardware: TPM2_GetRandom, TPM2 fail-closed & unique FIDO2 paths" {
+    _ = tpm2;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const cmd = buildTpm2GetRandomCmd(32);
@@ -234,17 +187,21 @@ test "auth/hardware: TPM2_GetRandom packet and CTAPHID_INIT framing" {
     const ones: [32]u8 = @splat(0xff);
     try testing.expect(!isUsableTpmRandom(&zeroes));
     try testing.expect(!isUsableTpmRandom(&ones));
-    const pkt = buildCtaphidInitPacket(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
-    try testing.expectEqual(@as(u8, CTAPHID_INIT_CMD), pkt[4]);
-    try testing.expect(!probeCtaphidPresent());
     try testing.expectError(
         error.TpmSealingUnavailable,
-        enrollHardwarePasskey(testing.allocator, "/tmp", true, "tpm"),
+        enrollHardwarePasskeyAt(testing.allocator, "/tmp", null, true, "tpm"),
     );
 
-    const fido_line = try enrollHardwarePasskey(
+    const p1 = try allocUniqueFido2KeyBasePath(testing.allocator, "/tmp");
+    defer testing.allocator.free(p1);
+    const p2 = try allocUniqueFido2KeyBasePath(testing.allocator, "/tmp");
+    defer testing.allocator.free(p2);
+    try testing.expect(!std.mem.eql(u8, p1, p2));
+
+    const fido_line = try enrollHardwarePasskeyAt(
         testing.allocator,
         "/tmp",
+        null,
         false,
         "yubikey",
     );

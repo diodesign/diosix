@@ -12,7 +12,6 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const andon = @import("andon.zig");
-const canary = @import("canary.zig");
 pub const ports = @import("fim/ports.zig");
 pub const scan = @import("fim/scan.zig");
 
@@ -24,8 +23,20 @@ const PROC_NET_TCP_PATH = "/proc/net/tcp";
 
 pub const WATCHED_FILES = [_][]const u8{
     "/usr/sbin/dsx",
+    "/usr/sbin/dropbear",
     "/etc/passwd",
+    "/etc/shadow",
     "/etc/group",
+    "/root/.ssh/authorized_keys",
+    sysconfig.AUTHORIZED_PASSKEYS_PATH,
+    sysconfig.TRIPWIRE_CONFIG_PATH,
+    sysconfig.DEFAULT_SYSCONFIG_PATH,
+    sysconfig.DEFAULT_AGENT_CONFIG_PATH,
+    sysconfig.DEFAULT_CHARTER_CONFIG_PATH,
+    sysconfig.DEFAULT_CATALOG_CONFIG_PATH,
+    sysconfig.PERSONAL_CONFIG_PATH,
+    sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
+    "/etc/diosix/system.toml",
     "/etc/iptables.conf",
     "/etc/ssl/openssl.cnf",
     "/etc/init.d/S50diosix",
@@ -45,6 +56,9 @@ pub const FimConfig = struct {
     watched_files: []const []const u8 = &WATCHED_FILES,
     watched_dirs: []const []const u8 = &WATCHED_DIRS,
     check_canaries: bool = true,
+    require_baseline: bool = true,
+    expect_canaries: bool = false,
+    role_override: ?ports.VmPortRole = null,
 };
 
 pub const CheckReport = struct {
@@ -110,38 +124,6 @@ pub fn syncManagedFileInBaseline(
         MAX_BASELINE_BYTES,
         managed_path,
     );
-}
-
-fn checkGuestCanaries(allocator: std.mem.Allocator) bool {
-    const raw_meta = common.readBinaryFile(
-        sysconfig.TRIPWIRE_CANARY_META_PATH,
-        256,
-    ) catch |err| {
-        return err != error.FileNotFound;
-    };
-    defer common.unmapBinaryFile(raw_meta);
-    const tok = common.trimWhitespace(raw_meta);
-    if (!std.mem.startsWith(u8, tok, canary.CANARY_PREFIX)) return false;
-
-    const exp_env = canary.formatMaintEnvAlloc(allocator, tok) catch
-        return false;
-    defer allocator.free(exp_env);
-    const act_env = common.readBinaryFile(
-        sysconfig.PARENT_RECOVERY_ENV_PATH,
-        4096,
-    ) catch return true;
-    defer common.unmapBinaryFile(act_env);
-    if (!std.mem.eql(u8, exp_env, act_env)) return true;
-
-    const exp_ssh = canary.formatDecoySshKeyAlloc(allocator, tok) catch
-        return false;
-    defer allocator.free(exp_ssh);
-    const act_ssh = common.readBinaryFile(
-        sysconfig.PARENT_MAINT_SSH_KEY_PATH,
-        4096,
-    ) catch return true;
-    defer common.unmapBinaryFile(act_ssh);
-    return !std.mem.eql(u8, exp_ssh, act_ssh);
 }
 
 fn actOnCheckReport(
@@ -240,6 +222,13 @@ pub fn runCheckAtConfig(
                 try report.anomalies.append(allocator, msg);
             }
         }
+        if (basemap.count() == 0 and cfg.require_baseline) {
+            const msg = try allocator.print(
+                "empty_baseline:{s}",
+                .{cfg.fim_path},
+            );
+            try report.anomalies.append(allocator, msg);
+        }
         var cur_files = try scan.collectWatchedPathsAlloc(
             allocator,
             cfg.watched_files,
@@ -257,7 +246,15 @@ pub fn runCheckAtConfig(
             }
         }
     } else |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => {
+            if (cfg.require_baseline) {
+                const msg = try allocator.print(
+                    "missing_baseline:{s}",
+                    .{cfg.fim_path},
+                );
+                try report.anomalies.append(allocator, msg);
+            }
+        },
         else => {
             const msg = try allocator.print(
                 "unreadable_baseline:{s}",
@@ -267,9 +264,11 @@ pub fn runCheckAtConfig(
         },
     }
 
-    var allowed_ports = try ports.loadAllowedPortsAlloc(
+    const role = cfg.role_override orelse ports.detectVmPortRole(client);
+    var allowed_ports = try ports.loadAllowedPortsForRoleAlloc(
         allocator,
         cfg.config_path,
+        role,
     );
     defer allowed_ports.deinit(allocator);
     try ports.scanAllProcNetTables(
@@ -281,7 +280,11 @@ pub fn runCheckAtConfig(
     );
 
     if (cfg.check_canaries) {
-        report.canary_tamper = checkGuestCanaries(allocator);
+        report.canary_tamper = scan.checkGuestCanaries(
+            allocator,
+            client,
+            cfg.expect_canaries,
+        );
     }
 
     if (client.dev_fd != null) {
@@ -469,7 +472,17 @@ test "tripwire/fim: SHA-384 baseline, symlink anomaly & port allowlist" {
     defer rep2.deinit(t.allocator);
     try t.expectEqual(@as(usize, 2), rep2.anomalies.items.len);
     try t.expect(std.mem.startsWith(u8, rep2.anomalies.items[0], "modified:"));
-    try t.expect(
-        std.mem.startsWith(u8, rep2.anomalies.items[1], "symlink"),
-    );
+    try t.expect(std.mem.startsWith(u8, rep2.anomalies.items[1], "symlink"));
+
+    // DSX-046: Deleting fim.sha384 fails closed with missing_baseline anomaly.
+    _ = linux.unlink(fim_p);
+    var rep3 = try runCheckAtConfig(t.allocator, &client, fcfg, false, false);
+    defer rep3.deinit(t.allocator);
+    try t.expect(!rep3.baseline_present);
+    try t.expect(rep3.anomalies.items.len >= 1);
+    try t.expect(std.mem.startsWith(
+        u8,
+        rep3.anomalies.items[0],
+        "missing_baseline:",
+    ));
 }

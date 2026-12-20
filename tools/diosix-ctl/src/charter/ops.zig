@@ -9,10 +9,39 @@ const board_client = @import("../board/client.zig");
 const charter = @import("../charter.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
+const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
 const amend = @import("amend.zig");
 const crypto = @import("crypto.zig");
 const ops_cmd = @import("ops/cmd.zig");
+
+const MAX_PINNED_PRINCIPAL_BYTES: usize = 32 * 1024;
+
+/// Loads the pinned Principal ML-DSA-87 public key from `path` (defaulting to
+/// `/etc/diosix/principal.pub`), requiring canonical lowercase hex.
+pub fn loadPinnedPrincipalKeyAtPath(
+    path: []const u8,
+) ?[api.MISSION_PUBKEY_LEN]u8 {
+    const raw = common.readBinaryFile(path, MAX_PINNED_PRINCIPAL_BYTES) catch
+        return null;
+    defer common.unmapBinaryFile(raw);
+    const trimmed = common.trimWhitespace(raw);
+    if (trimmed.len != api.MISSION_PUBKEY_LEN * 2) return null;
+    for (trimmed) |c| {
+        const ok = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
+        if (!ok) return null;
+    }
+    var out: [api.MISSION_PUBKEY_LEN]u8 = undefined;
+    const dec = passkey.hexToBytes(trimmed, &out) orelse return null;
+    if (dec.len != api.MISSION_PUBKEY_LEN) return null;
+    return out;
+}
+
+pub fn loadPinnedPrincipalKey() ?[api.MISSION_PUBKEY_LEN]u8 {
+    return loadPinnedPrincipalKeyAtPath(
+        sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
+    );
+}
 
 pub const cmdCharterDisseminate = ops_cmd.cmdCharterDisseminate;
 pub const cmdCharterVote = ops_cmd.cmdCharterVote;
@@ -104,11 +133,20 @@ pub fn postProposalToBoard(
     if (resp.status >= 400) return error.BoardRejected;
 }
 
-pub fn evaluateProposalAgainstState(
+pub fn evaluateProposalWithPinnedKey(
     client: *api.DiosixClient,
     proposed: *const charter.ParsedCharter,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
 ) amend.AmendmentCheckResult {
     const alloc = std.heap.page_allocator;
+    // DSX-038: reject unsigned proposals unconditionally.
+    if (!proposed.hasPrincipalPubkey()) {
+        return .{
+            .allowed = false,
+            .reason = "Unsigned Charter proposal missing Principal public key",
+        };
+    }
+
     var has_mmode = false;
     var mmode_info = std.mem.zeroes(api.MissionArgs);
     if (client.getMission(null)) |mi| {
@@ -167,11 +205,17 @@ pub fn evaluateProposalAgainstState(
                 };
             }
         }
-    } else if (proposed.hasPrincipalPubkey()) {
-        if (!crypto.verifyCharterSignature(proposed, null)) {
+    } else {
+        // DSX-038: unsealed or non-root paths MUST verify strictly against a
+        // pinned Principal public key (fail closed if none is configured).
+        const pinned = pinned_pk_opt orelse return .{
+            .allowed = false,
+            .reason = "Unpinned Charter verification denied",
+        };
+        if (!crypto.verifyCharterSignature(proposed, pinned)) {
             return .{
                 .allowed = false,
-                .reason = "Invalid ML-DSA-87 signature over Charter",
+                .reason = "Invalid ML-DSA-87 signature for pinned Principal",
             };
         }
     }
@@ -193,6 +237,16 @@ pub fn evaluateProposalAgainstState(
         };
     }
     return .{ .allowed = true, .reason = "Signature and invariants valid" };
+}
+
+pub fn evaluateProposalAgainstState(
+    client: *api.DiosixClient,
+    proposed: *const charter.ParsedCharter,
+) amend.AmendmentCheckResult {
+    const pinned = loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned) |*pk| pk else null;
+    return evaluateProposalWithPinnedKey(client, proposed, pinned_ptr);
 }
 
 pub fn postVoteReceiptToParent(
@@ -310,15 +364,57 @@ pub fn sealSignedMissionWithQuorum(
     try client.sealMissionInto(m_args, out_mission);
 }
 
-test "charter/ops: VoteMode and ops submodule dispatch" {
+test "charter/ops: DSX-038 rejects unsigned & unpinned proposals" {
     std.testing.refAllDecls(@This());
     _ = ops_cmd;
-    try std.testing.expectEqual(
+    const t = std.testing;
+    const alloc = t.allocator;
+    try t.expectEqual(
         VoteMode.reject,
         std.meta.stringToEnum(VoteMode, "reject").?,
     );
-    try std.testing.expect(std.meta.hasFn(@This(), "failExit"));
-    try std.testing.expect(
+    try t.expect(std.meta.hasFn(@This(), "failExit"));
+    try t.expect(
         std.meta.hasFn(@This(), "sealSignedMissionWithQuorum"),
+    );
+
+    var client = api.DiosixClient.init();
+    defer client.deinit();
+
+    // 1. Unsigned proposal MUST be rejected unconditionally.
+    const unsigned = try alloc.create(charter.ParsedCharter);
+    defer alloc.destroy(unsigned);
+    try charter.parseCharterTomlInto(
+        "[charter]\nid = \"unsigned\"\nversion = 1\n",
+        unsigned,
+    );
+    const r_uns = evaluateProposalWithPinnedKey(&client, unsigned, null);
+    try t.expect(!r_uns.allowed);
+
+    // 2. Self-signed proposal without pinned key MUST fail closed.
+    const s1: [crypto.PRIV_SEED_BYTES]u8 = @splat(0x27);
+    var s1_hex: [crypto.PRIV_SEED_HEX_LEN]u8 = undefined;
+    _ = common.bytesToHex(&s1, &s1_hex);
+    const signed_toml = try crypto.signCharterContent(
+        alloc,
+        "[charter]\nid = \"signed\"\nversion = 1\nprincipal_pubkey = \"\"\n",
+        &s1_hex,
+        null,
+    );
+    defer alloc.free(signed_toml);
+    const signed_p = try alloc.create(charter.ParsedCharter);
+    defer alloc.destroy(signed_p);
+    try charter.parseCharterTomlInto(signed_toml, signed_p);
+
+    try t.expect(
+        !evaluateProposalWithPinnedKey(&client, signed_p, null).allowed,
+    );
+    var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0xaa);
+    try t.expect(
+        !evaluateProposalWithPinnedKey(&client, signed_p, &wrong_pk).allowed,
+    );
+    const right_pk = signed_p.decodePrincipalPubkey().?;
+    try t.expect(
+        evaluateProposalWithPinnedKey(&client, signed_p, &right_pk).allowed,
     );
 }

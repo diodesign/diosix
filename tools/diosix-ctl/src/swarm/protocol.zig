@@ -10,13 +10,20 @@ const common = @import("../common.zig");
 pub const enroll = @import("enroll.zig");
 const envelope = @import("envelope.zig");
 const fencing = @import("fencing.zig");
-const net_http = @import("../net/http.zig");
 const ssh = @import("../ssh.zig");
+const store = @import("protocol/store.zig");
 const sysconfig = @import("../sysconfig.zig");
 
-pub const PEER_STALE_WINDOW_SEC: i64 = 120;
-const MAX_PEERS_FILE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SWARM_PEERS: usize = 64;
+pub const PEER_STALE_WINDOW_SEC = store.PEER_STALE_WINDOW_SEC;
+pub const isPeerStale = store.isPeerStale;
+pub const loadPeersAtPathAlloc = store.loadPeersAtPathAlloc;
+pub const loadPeersAlloc = store.loadPeersAlloc;
+pub const upsertPeerRecordAtPath = store.upsertPeerRecordAtPath;
+pub const upsertPeerRecord = store.upsertPeerRecord;
+pub const computeLocalUnitTargetAtPath = store.computeLocalUnitTargetAtPath;
+pub const computeLocalUnitTarget = store.computeLocalUnitTarget;
+pub const aggregateFleetTallyAtPath = store.aggregateFleetTallyAtPath;
+pub const aggregateFleetTally = store.aggregateFleetTally;
 
 pub const NodeIdentity = envelope.NodeIdentity;
 pub const ensureNodeIdentity = envelope.ensureNodeIdentity;
@@ -29,6 +36,7 @@ pub const SwarmPeerRecord = struct {
     principal_pubkey: []const u8 = "",
     charter_version: u32 = 0,
     charter_sha384: []const u8 = "",
+    voted_proposal_hash: []const u8 = "",
     eligible_stake_pages: u64 = 0,
     approved_stake_pages: u64 = 0,
     rejected_stake_pages: u64 = 0,
@@ -52,27 +60,9 @@ pub fn buildPeerSignPreimage(
     allocator: std.mem.Allocator,
     rec: *const SwarmPeerRecord,
 ) ![]u8 {
-    if (rec.failover_epoch > 0) {
-        return allocator.print(
-            "diosix-swarm-mldsa87-v2:{s}:{s}:{s}:{s}:{d}:{s}:{d}:{d}:{d}:" ++
-                "{d};epoch={d}",
-            .{
-                rec.node_pubkey,
-                rec.kem_pubkey,
-                rec.endpoint,
-                rec.principal_pubkey,
-                rec.charter_version,
-                rec.charter_sha384,
-                rec.eligible_stake_pages,
-                rec.approved_stake_pages,
-                rec.rejected_stake_pages,
-                rec.last_seen_ts,
-                rec.failover_epoch,
-            },
-        );
-    }
     return allocator.print(
-        "diosix-swarm-mldsa87-v2:{s}:{s}:{s}:{s}:{d}:{s}:{d}:{d}:{d}:{d}",
+        "diosix-swarm-mldsa87-v3:{s}:{s}:{s}:{s}:{d}:{s}:{s}:{d}:{d}:{d}:" ++
+            "{d}:{d}",
         .{
             rec.node_pubkey,
             rec.kem_pubkey,
@@ -80,10 +70,12 @@ pub fn buildPeerSignPreimage(
             rec.principal_pubkey,
             rec.charter_version,
             rec.charter_sha384,
+            rec.voted_proposal_hash,
             rec.eligible_stake_pages,
             rec.approved_stake_pages,
             rec.rejected_stake_pages,
             rec.last_seen_ts,
+            rec.failover_epoch,
         },
     );
 }
@@ -146,7 +138,12 @@ pub fn detectLocalAdvertiseIp(
                     linux.getsockname(fd, @ptrCast(&loc), &l_len),
                 );
                 if (gr == 0 and loc.addr != 0) {
-                    return net_http.formatIpv4(loc.addr, out_buf);
+                    const b = std.mem.asBytes(&loc.addr);
+                    return std.fmt.bufPrint(
+                        out_buf,
+                        "{d}.{d}.{d}.{d}",
+                        .{ b[0], b[1], b[2], b[3] },
+                    ) catch "127.0.0.1";
                 }
             }
         }
@@ -154,11 +151,12 @@ pub fn detectLocalAdvertiseIp(
     return "127.0.0.1";
 }
 
-pub fn buildSignedSelfRecordJson(
+pub fn buildSignedSelfRecordJsonForProposal(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     port: u16,
     peer_ip_be: ?u32,
+    proposal_hash_opt: ?[api.CHARTER_HASH_LEN]u8,
 ) ![]u8 {
     const id = try ensureNodeIdentity();
     const kem = try envelope.ensureKemIdentity();
@@ -168,7 +166,7 @@ pub fn buildSignedSelfRecordJson(
     defer allocator.free(ep);
 
     var m_args = std.mem.zeroes(api.MissionArgs);
-    if (client.getMission(null)) |mi| {
+    if (client.getMission(proposal_hash_opt)) |mi| {
         m_args = mi;
     } else |_| {}
     var pk_hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
@@ -178,6 +176,12 @@ pub fn buildSignedSelfRecordJson(
     } else "";
     var h_hex: [api.CHARTER_HASH_LEN * 2]u8 = @splat('0');
     _ = common.bytesToHex(&m_args.charter_hash, &h_hex);
+
+    var voted_hex_buf: [api.CHARTER_HASH_LEN * 2]u8 = undefined;
+    const voted_slice: []const u8 = if (proposal_hash_opt) |ph|
+        common.bytesToHex(&ph, &voted_hex_buf)
+    else
+        "";
 
     var failover_ep: u64 = 0;
     if (client.getCharter()) |hv_c| {
@@ -194,6 +198,7 @@ pub fn buildSignedSelfRecordJson(
         .principal_pubkey = p_pk_slice,
         .charter_version = if (m_args.is_sealed != 0) m_args.version else 0,
         .charter_sha384 = &h_hex,
+        .voted_proposal_hash = voted_slice,
         .eligible_stake_pages = m_args.eligible_stake_pages,
         .approved_stake_pages = m_args.approved_stake_pages,
         .rejected_stake_pages = m_args.rejected_stake_pages,
@@ -212,6 +217,7 @@ pub fn buildSignedSelfRecordJson(
         "{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
             "\"endpoint\":\"{s}\",\"principal_pubkey\":\"{s}\"," ++
             "\"charter_version\":{d},\"charter_sha384\":\"{s}\"," ++
+            "\"voted_proposal_hash\":\"{s}\"," ++
             "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
             "\"rejected_stake_pages\":{d},\"last_seen_ts\":{d}," ++
             "\"failover_epoch\":{d},\"enroll_sig\":\"{s}\"," ++
@@ -223,6 +229,7 @@ pub fn buildSignedSelfRecordJson(
             rec.principal_pubkey,
             rec.charter_version,
             rec.charter_sha384,
+            rec.voted_proposal_hash,
             rec.eligible_stake_pages,
             rec.approved_stake_pages,
             rec.rejected_stake_pages,
@@ -234,207 +241,26 @@ pub fn buildSignedSelfRecordJson(
     );
 }
 
-pub fn loadPeersAtPathAlloc(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-) !std.json.Parsed([]const SwarmPeerRecord) {
-    const opts = std.json.ParseOptions{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    };
-    const T = []const SwarmPeerRecord;
-    const raw = common.readBinaryFile(
-        path,
-        MAX_PEERS_FILE_BYTES,
-    ) catch |err| switch (err) {
-        error.FileNotFound => {
-            return std.json.parseFromSlice(T, allocator, "[]", opts);
-        },
-        else => return err,
-    };
-    defer common.unmapBinaryFile(raw);
-    if (common.trimWhitespace(raw).len == 0) {
-        return std.json.parseFromSlice(T, allocator, "[]", opts);
-    }
-    return std.json.parseFromSlice(
-        T,
-        allocator,
-        raw,
-        opts,
-    ) catch return error.CorruptPeerStore;
-}
-
-pub fn loadPeersAlloc(
-    allocator: std.mem.Allocator,
-) !std.json.Parsed([]const SwarmPeerRecord) {
-    return loadPeersAtPathAlloc(allocator, sysconfig.SWARM_PEERS_PATH);
-}
-
-pub fn upsertPeerRecord(
-    allocator: std.mem.Allocator,
-    new_rec: SwarmPeerRecord,
-) !void {
-    common.ensureParentDir(sysconfig.SWARM_LOCK_PATH);
-    var lk = try common.FileLock.acquireExclusive(sysconfig.SWARM_LOCK_PATH);
-    defer lk.release();
-    const parsed = try loadPeersAlloc(allocator);
-    defer parsed.deinit();
-
-    var list: std.ArrayList(SwarmPeerRecord) = .empty;
-    defer list.deinit(allocator);
-    var replaced = false;
-    for (parsed.value) |old| {
-        if (std.mem.eql(u8, old.node_pubkey, new_rec.node_pubkey)) {
-            if (old.last_seen_ts > 0 and
-                new_rec.last_seen_ts < old.last_seen_ts)
-            {
-                return error.StalePeerTimestamp;
-            }
-            if (!replaced) {
-                try list.append(allocator, new_rec);
-                replaced = true;
-            }
-        } else if (list.items.len < MAX_SWARM_PEERS) {
-            try list.append(allocator, old);
-        }
-    }
-    if (!replaced and list.items.len < MAX_SWARM_PEERS) {
-        try list.append(allocator, new_rec);
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    try out.append(allocator, '[');
-    for (list.items, 0..) |r, idx| {
-        if (idx > 0) try out.append(allocator, ',');
-        const np_e = try common.escapeJsonAlloc(allocator, r.node_pubkey);
-        defer allocator.free(np_e);
-        const kp_e = try common.escapeJsonAlloc(allocator, r.kem_pubkey);
-        defer allocator.free(kp_e);
-        const ep_e = try common.escapeJsonAlloc(allocator, r.endpoint);
-        defer allocator.free(ep_e);
-        const pp_e = try common.escapeJsonAlloc(allocator, r.principal_pubkey);
-        defer allocator.free(pp_e);
-        const cs_e = try common.escapeJsonAlloc(allocator, r.charter_sha384);
-        defer allocator.free(cs_e);
-        const es_e = try common.escapeJsonAlloc(allocator, r.enroll_sig);
-        defer allocator.free(es_e);
-        const sg_e = try common.escapeJsonAlloc(allocator, r.signature);
-        defer allocator.free(sg_e);
-        const item = try allocator.print(
-            "{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
-                "\"endpoint\":\"{s}\",\"principal_pubkey\":\"{s}\"," ++
-                "\"charter_version\":{d},\"charter_sha384\":\"{s}\"," ++
-                "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
-                "\"rejected_stake_pages\":{d},\"last_seen_ts\":{d}," ++
-                "\"local_seen_ts\":{d},\"failover_epoch\":{d}," ++
-                "\"enroll_sig\":\"{s}\",\"signature\":\"{s}\"}}",
-            .{
-                np_e,
-                kp_e,
-                ep_e,
-                pp_e,
-                r.charter_version,
-                cs_e,
-                r.eligible_stake_pages,
-                r.approved_stake_pages,
-                r.rejected_stake_pages,
-                r.last_seen_ts,
-                r.local_seen_ts,
-                r.failover_epoch,
-                es_e,
-                sg_e,
-            },
-        );
-        defer allocator.free(item);
-        try out.appendSlice(allocator, item);
-    }
-    try out.append(allocator, ']');
-    net_http.ensureParentDir(sysconfig.SWARM_PEERS_PATH);
-    try common.writeFile(sysconfig.SWARM_PEERS_PATH, out.items);
-}
-
-fn isPeerStale(p: SwarmPeerRecord, now_ts: i64) bool {
-    const seen = if (p.local_seen_ts != 0) p.local_seen_ts else p.last_seen_ts;
-    if (seen < 0) return true;
-    return now_ts > seen and (now_ts - seen) > PEER_STALE_WINDOW_SEC;
-}
-
-/// Deterministically compute this host's shard count of `total_target` across
-/// active fleet peers sorted lexicographically by node ML-DSA-87 public key.
-pub fn computeLocalUnitTarget(
-    allocator: std.mem.Allocator,
-    self_pubkey_hex: []const u8,
-    total_target: u16,
-    now_ts: i64,
-) u16 {
-    const parsed = loadPeersAlloc(allocator) catch return total_target;
-    defer parsed.deinit();
-
-    var rank: usize = 0;
-    var hosts: usize = 1;
-    for (parsed.value) |p| {
-        if (std.mem.eql(u8, p.node_pubkey, self_pubkey_hex)) continue;
-        if (isPeerStale(p, now_ts)) continue;
-        hosts += 1;
-        if (std.mem.order(u8, p.node_pubkey, self_pubkey_hex) == .lt) {
-            rank += 1;
-        }
-    }
-    const base = total_target / @as(u16, @intCast(hosts));
-    const rem = total_target % @as(u16, @intCast(hosts));
-    return base + @as(u16, @intFromBool(rank < rem));
-}
-
-pub fn aggregateFleetTally(
+pub fn buildSignedSelfRecordJson(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
-    self_pubkey_hex: []const u8,
-    proposal_hash: ?[api.CHARTER_HASH_LEN]u8,
-) FleetTally {
-    var tally = FleetTally{};
-    var expected_pk_hex_buf: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
-    var expected_pk_hex: ?[]const u8 = null;
-    if (client.getMission(proposal_hash)) |m| {
-        tally.eligible_stake_pages +|= m.eligible_stake_pages;
-        tally.approved_stake_pages +|= m.approved_stake_pages;
-        tally.rejected_stake_pages +|= m.rejected_stake_pages;
-        if (m.is_sealed != 0 and m.has_pubkey != 0) {
-            expected_pk_hex = common.bytesToHex(
-                &m.principal_pubkey,
-                &expected_pk_hex_buf,
-            );
-        }
-    } else |_| {}
-
-    const parsed = loadPeersAlloc(allocator) catch return tally;
-    defer parsed.deinit();
-    const cap = fencing.loadActiveMaxHostStakePages();
-    const now = nowUnixSec();
-    for (parsed.value) |p| {
-        if (std.mem.eql(u8, p.node_pubkey, self_pubkey_hex)) continue;
-        if (expected_pk_hex) |exp_pk| {
-            if (!std.ascii.eqlIgnoreCase(p.principal_pubkey, exp_pk)) continue;
-        }
-        if (isPeerStale(p, now)) continue;
-        const clamped = fencing.clampPeerStake(
-            p.eligible_stake_pages,
-            p.approved_stake_pages,
-            p.rejected_stake_pages,
-            cap,
-        );
-        tally.live_hosts += 1;
-        tally.eligible_stake_pages +|= clamped.eligible;
-        tally.approved_stake_pages +|= clamped.approved;
-        tally.rejected_stake_pages +|= clamped.rejected;
-    }
-    return tally;
+    port: u16,
+    peer_ip_be: ?u32,
+) ![]u8 {
+    return buildSignedSelfRecordJsonForProposal(
+        allocator,
+        client,
+        port,
+        peer_ip_be,
+        null,
+    );
 }
 
 test "swarm/protocol: signs peer record and shards workload deterministically" {
     _ = fencing;
     _ = envelope;
     _ = enroll;
+    _ = store;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;

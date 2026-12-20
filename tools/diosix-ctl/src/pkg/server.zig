@@ -71,8 +71,8 @@ pub fn ensureRepoArtifact(
     errdefer allocator.free(cache_path);
 
     if (!force_refresh) {
-        var cz_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(cache_path, &cz_buf)) |cz| {
+        var zb: [common.MAX_PATH_LEN]u8 = undefined;
+        if (common.toPathZ(cache_path, &zb)) |cz| {
             if (common.fileExistsPath(cz.ptr)) return cache_path;
         }
         const seed_path = try joinRepoPath(
@@ -80,8 +80,7 @@ pub fn ensureRepoArtifact(
             sysconfig.DEFAULT_APK_SEED_DIR,
             rp,
         );
-        var sz_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(seed_path, &sz_buf)) |sz| {
+        if (common.toPathZ(seed_path, &zb)) |sz| {
             if (common.fileExistsPath(sz.ptr)) {
                 allocator.free(cache_path);
                 return seed_path;
@@ -91,7 +90,14 @@ pub fn ensureRepoArtifact(
     }
 
     net_http.ensureParentDir(cache_path);
-    const part_z = try allocator.printSentinel("{s}.part", .{cache_path}, 0);
+    var rnd: [8]u8 = @splat(0x5a);
+    common.generateEntropyBytes(&rnd) catch {};
+    var tag: [16]u8 = undefined;
+    const part_z = try allocator.printSentinel(
+        "{s}.part.{s}",
+        .{ cache_path, common.bytesToHex(&rnd, &tag) },
+        0,
+    );
     defer allocator.free(part_z);
     if (part_z.len >= common.MAX_PATH_LEN) return error.PathTooLong;
     var cache_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -136,21 +142,14 @@ pub fn ensureRepoArtifact(
                 defer allocator.free(boot_url);
                 if (image.fetchRemoteFile(boot_url, part_z.ptr)) {
                     fetched_boot = true;
-                } else |_| {
-                    _ = linux.unlink(part_z.ptr);
-                }
+                } else |_| _ = linux.unlink(part_z.ptr);
             }
         }
         if (!fetched_boot) {
-            const url = try allocator.print(
-                "{s}/{s}/{s}/{s}/{s}",
-                .{
-                    sysconfig.ALPINE_CDN_BASE_URL,
-                    rp.branch,
-                    rp.repo,
-                    rp.arch,
-                    rp.file,
-                },
+            const url = try joinRepoPath(
+                allocator,
+                sysconfig.ALPINE_CDN_BASE_URL,
+                rp,
             );
             defer allocator.free(url);
             image.fetchRemoteFile(url, part_z.ptr) catch {
@@ -160,8 +159,7 @@ pub fn ensureRepoArtifact(
         }
     }
 
-    const rn: isize = @bitCast(linux.rename(part_z.ptr, cache_z.ptr));
-    if (rn < 0) {
+    if (@as(isize, @bitCast(linux.rename(part_z.ptr, cache_z.ptr))) < 0) {
         _ = linux.unlink(part_z.ptr);
         return error.RenameFailed;
     }
@@ -238,29 +236,21 @@ fn handleServeNodeImage(
     is_head: bool,
 ) void {
     if (!policy.canChildPullNodeImage(allocator, client, cid)) {
-        writeForbidden(cfd, "Child policy denies nested node images\n");
-        return;
+        return writeForbidden(cfd, "Child policy denies nested node images\n");
     }
-    // DSX-017: serve ONLY root-owned O_NOFOLLOW image under DEFAULT_IMAGES_DIR
-    // (never UID-1000-writable AGENT_WORK_DIR).
+    // DSX-017: serve ONLY root-owned O_NOFOLLOW image under DEFAULT_IMAGES_DIR.
     const data = image.mmapVerifiedNodeImage(
         sysconfig.DEFAULT_IMAGES_DIR,
         "diosix-node.elf",
         !@import("builtin").is_test,
-    ) catch return writeTextResp(
-        cfd,
-        404,
-        "Not Found",
-        "Base node image not found\n",
-    );
+    ) catch return writeTextResp(cfd, 404, "Not Found", "Base image missing\n");
     defer common.unmapBinaryFile(data);
-    const payload = if (is_head) "" else data;
     net_http.writeHttpResponse(
         cfd,
         200,
         "OK",
         "application/octet-stream",
-        payload,
+        if (is_head) "" else data,
     ) catch {};
 }
 
@@ -273,17 +263,15 @@ fn handlePkgClient(
     is_imds: bool,
 ) void {
     const cid = caller_cid orelse {
-        writeForbidden(cfd, "Peer CID authentication failed\n");
-        return;
+        return writeForbidden(cfd, "Peer CID authentication failed\n");
     };
-    const req = net_http.readHttpRequest(
+    const req = net_http.readHttpRequestWithDeadlines(
         allocator,
         cfd,
         MAX_HTTP_REQ_BODY,
-    ) catch {
-        writeTextResp(cfd, 400, "Bad Request", "Malformed HTTP request\n");
-        return;
-    };
+        5,
+        10,
+    ) catch return writeTextResp(cfd, 400, "Bad Request", "Malformed HTTP\n");
     defer req.deinit(allocator);
     if (tw.http_trap.interceptHttpRequest(
         allocator,
@@ -293,24 +281,12 @@ fn handlePkgClient(
         &req,
         is_imds,
     )) return;
-    if (tw.ids.handlePkgAuxEndpoint(
-        allocator,
-        client,
-        cfd,
-        cid,
-        &req,
-    )) return;
+    if (tw.ids.handlePkgAuxEndpoint(allocator, client, cfd, cid, &req)) return;
 
     const is_get = std.mem.eql(u8, req.method, "GET");
     const is_head = std.mem.eql(u8, req.method, "HEAD");
     if (!is_get and !is_head) {
-        writeTextResp(
-            cfd,
-            405,
-            "Method Not Allowed",
-            "Only GET and HEAD are supported\n",
-        );
-        return;
+        return writeTextResp(cfd, 405, "Method Not Allowed", "GET/HEAD only\n");
     }
     if (std.mem.eql(u8, req.path, "/healthz")) {
         const body = if (is_head) "" else "{\"ok\":true}\n";
@@ -338,10 +314,8 @@ fn handlePkgClient(
     }
 
     const rp = parseRepoPath(req.path) orelse {
-        writeTextResp(cfd, 404, "Not Found", "Unknown APK repository path\n");
-        return;
+        return writeTextResp(cfd, 404, "Not Found", "Unknown APK repo path\n");
     };
-
     const allowed = checkChildPkgAccess(allocator, client, cid, rp, port) catch
         false;
     if (!allowed) {
@@ -349,8 +323,7 @@ fn handlePkgClient(
         common.printFmt("[pkg] cid={d} {s} {s} -> 403\n", .{
             cid, req.method, req.path,
         });
-        writeForbidden(cfd, "Package denied by parent policy\n");
-        return;
+        return writeForbidden(cfd, "Package denied by parent policy\n");
     }
 
     const art_path = ensureRepoArtifact(
@@ -373,18 +346,15 @@ fn handlePkgClient(
         common.printFmt("[pkg] cid={d} {s} {s} -> {d}\n", .{
             cid, req.method, req.path, st,
         });
-        writeTextResp(cfd, st, rsn, "Package unavailable\n");
-        return;
+        return writeTextResp(cfd, st, rsn, "Package unavailable\n");
     };
     defer allocator.free(art_path);
 
     const data = common.readBinaryFile(art_path, MAX_APK_ARTIFACT_BYTES) catch {
-        writeTextResp(cfd, 404, "Not Found", "Artifact unreadable\n");
-        return;
+        return writeTextResp(cfd, 404, "Not Found", "Artifact unreadable\n");
     };
     defer common.unmapBinaryFile(data);
 
-    const payload = if (is_head) "" else data;
     common.printFmt("[pkg] cid={d} {s} {s} -> 200 ({d}B)\n", .{
         cid, req.method, req.path, data.len,
     });
@@ -393,15 +363,35 @@ fn handlePkgClient(
         200,
         "OK",
         "application/octet-stream",
-        payload,
+        if (is_head) "" else data,
     ) catch {};
 }
 
+const PkgWorkerArg = struct {
+    client: *api.DiosixClient,
+    cfd: i32,
+    caller_cid: ?usize,
+    port: u16,
+    is_imds: bool,
+};
+
+fn pkgWorkerMain(arg: PkgWorkerArg) void {
+    defer _ = linux.close(arg.cfd);
+    handlePkgClient(
+        std.heap.page_allocator,
+        arg.client,
+        arg.cfd,
+        arg.caller_cid,
+        arg.port,
+        arg.is_imds,
+    );
+}
+
 pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
-    if (daemon) {
-        if (net_http.isPidFileRunning(sysconfig.PKG_PROXY_PID_PATH) != null) {
-            return;
-        }
+    if (daemon and
+        net_http.isPidFileRunning(sysconfig.PKG_PROXY_PID_PATH) != null)
+    {
+        return;
     }
     const listener = try net_http.DownstreamListener.openWithUnix(
         port,
@@ -423,41 +413,55 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
     }
     defer listener.close();
 
-    const allocator = std.heap.page_allocator;
+    // DSX-051: M-mode trap & IDS polling run in isolated `diosix-watchdog`,
+    // never co-hosted inside the :8080 HTTP proxy loop.
+    tw.watchdog.ensureWatchdogDaemonStarted();
+
     const imds_fd = tw.http_trap.openImdsTrapFd();
     defer if (imds_fd >= 0) {
         _ = linux.close(imds_fd);
     };
+    var limiter = net_http.ConnLimiter{
+        .max_total = 16,
+        .max_per_child_cid = 2,
+        .max_per_local = 6,
+    };
     while (true) {
-        _ = tw.andon.pollAndActOnMmodeTraps(allocator, client);
-        _ = tw.ids.pollFlowAndHeartbeats(allocator, client);
-        const acc = tw.http_trap.acceptPkgWithImds(&listener, imds_fd) orelse
-            continue;
-        defer _ = linux.close(acc.cfd);
-        handlePkgClient(
-            allocator,
-            client,
-            acc.cfd,
+        const acc = tw.http_trap.acceptWithImdsTrap(
+            &listener,
+            imds_fd,
+            5,
+            2000,
+        ) orelse continue;
+        net_http.spawnBounded(
+            &limiter,
             acc.caller_cid,
-            port,
-            acc.is_imds,
-        );
+            pkgWorkerMain,
+            PkgWorkerArg{
+                .client = client,
+                .cfd = acc.cfd,
+                .caller_cid = acc.caller_cid,
+                .port = port,
+                .is_imds = acc.is_imds,
+            },
+        ) catch {
+            writeTextResp(acc.cfd, 429, "Too Many Requests", "Limit hit\n");
+            _ = linux.close(acc.cfd);
+        };
     }
 }
 
 test "pkg/server: parseRepoPath validation and path traversal defense" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
-
+    const a = t.allocator;
     const rp1 = parseRepoPath("/v3.24/main/riscv64/APKINDEX.tar.gz").?;
     try t.expectEqualStrings("v3.24", rp1.branch);
-    try t.expectEqualStrings("main", rp1.repo);
-    try t.expectEqualStrings("riscv64", rp1.arch);
     try t.expectEqualStrings("APKINDEX.tar.gz", rp1.file);
-
-    const rp2 = parseRepoPath("/v3.24/main/riscv64/doas-6.8.2-r8.apk").?;
-    try t.expectEqualStrings("doas-6.8.2-r8.apk", rp2.file);
-
+    try t.expectEqualStrings(
+        "doas-6.8.2-r8.apk",
+        parseRepoPath("/v3.24/main/riscv64/doas-6.8.2-r8.apk").?.file,
+    );
     try t.expect(parseRepoPath("/v3.24/main/../etc/passwd") == null);
     try t.expect(parseRepoPath("/v3.24/main/riscv64/random.txt") == null);
     try t.expect(parseRepoPath("/v3.24/main") == null);
@@ -470,24 +474,22 @@ test "pkg/server: parseRepoPath validation and path traversal defense" {
         "/v3.24/main/riscv64/doas-6.8.2-r8.apk",
     }) |p| {
         var pair: [2]i32 = undefined;
-        const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-        const sp = linux.socketpair(linux.AF.UNIX, stype, 0, &pair);
-        try t.expectEqual(@as(isize, 0), @as(isize, @bitCast(sp)));
-        defer _ = linux.close(pair[0]);
-        defer _ = linux.close(pair[1]);
-        const a = t.allocator;
-        const req = try a.print(
-            "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            .{p},
+        const st = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+        const sp: isize = @bitCast(
+            linux.socketpair(linux.AF.UNIX, st, 0, &pair),
         );
+        try t.expectEqual(@as(isize, 0), sp);
+        defer {
+            _ = linux.close(pair[0]);
+            _ = linux.close(pair[1]);
+        }
+        const req = try a.print("GET {s} HTTP/1.1\r\nHost: l\r\n\r\n", .{p});
         defer a.free(req);
         try net_http.writeAllFd(pair[1], req);
         handlePkgClient(a, &cl, pair[0], common.CID_SELF, 8080, false);
         var rbuf: [256]u8 = undefined;
         const rn: isize = @bitCast(linux.read(pair[1], &rbuf, rbuf.len));
-        try t.expect(rn > 0);
-        try t.expect(
-            std.mem.indexOf(u8, rbuf[0..@intCast(rn)], "403 Forbidden") != null,
-        );
+        const r = if (rn > 0) rbuf[0..@intCast(rn)] else "";
+        try t.expect(std.mem.indexOf(u8, r, "403 Forbidden") != null);
     }
 }

@@ -50,13 +50,16 @@ pub fn countRunningUnitInstances(
     return count;
 }
 
-fn isCharterVerifiedForReconcile(
+fn isCharterVerifiedForReconcileWithPinnedKey(
     client: *api.DiosixClient,
     active: *const charter.ParsedCharter,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
 ) bool {
     if (client.dev_fd == null) {
-        const pk = active.decodePrincipalPubkey() orelse return false;
-        return charter.verifyCharterSignature(active, &pk);
+        // DSX-038: non-root reconciler MUST verify strictly against the pinned
+        // Principal key (never trust self-embedded `principal_pubkey`).
+        const pinned = pinned_pk_opt orelse return false;
+        return charter.verifyCharterSignature(active, pinned);
     }
     const m_info = client.getMission(null) catch
         std.mem.zeroes(api.MissionArgs);
@@ -77,6 +80,20 @@ fn isCharterVerifiedForReconcile(
         return false;
     }
     return true;
+}
+
+fn isCharterVerifiedForReconcile(
+    client: *api.DiosixClient,
+    active: *const charter.ParsedCharter,
+) bool {
+    const pinned = charter_ops.loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned) |*pk| pk else null;
+    return isCharterVerifiedForReconcileWithPinnedKey(
+        client,
+        active,
+        pinned_ptr,
+    );
 }
 
 fn availableRamMb(client: *api.DiosixClient) u64 {
@@ -349,11 +366,62 @@ pub fn reconcileCharterUnitsOnRoot(
     }
 }
 
-test "agent/loop/reconcile: declarations compile cleanly" {
+test "agent/loop/reconcile: DSX-038 rejects unpinned self-signed charters" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
+    const alloc = t.allocator;
+    const crypto = @import("../../charter/crypto.zig");
+
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
-    try std.testing.expectEqual(
+    try t.expectEqual(
         @as(usize, 0),
         countRunningUnitInstances(&client, "nonexistent"),
     );
+
+    const seed: [crypto.PRIV_SEED_BYTES]u8 = @splat(0x42);
+    var seed_hex: [crypto.PRIV_SEED_HEX_LEN]u8 = undefined;
+    _ = common.bytesToHex(&seed, &seed_hex);
+    const signed_toml = try crypto.signCharterContent(
+        alloc,
+        "[charter]\nid = \"rec-pin\"\nversion = 1\nprincipal_pubkey = \"\"\n",
+        &seed_hex,
+        null,
+    );
+    defer alloc.free(signed_toml);
+    const signed = try alloc.create(charter.ParsedCharter);
+    defer alloc.destroy(signed);
+    try charter.parseCharterTomlInto(signed_toml, signed);
+
+    // Self-signed charter MUST fail closed without a pinned Principal key.
+    try t.expect(!isCharterVerifiedForReconcileWithPinnedKey(
+        &client,
+        signed,
+        null,
+    ));
+    // Self-signed charter signed by non-pinned key MUST fail closed.
+    var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0xbb);
+    try t.expect(!isCharterVerifiedForReconcileWithPinnedKey(
+        &client,
+        signed,
+        &wrong_pk,
+    ));
+    // Charter signed by exact pinned Principal key succeeds.
+    const right_pk = signed.decodePrincipalPubkey().?;
+    try t.expect(isCharterVerifiedForReconcileWithPinnedKey(
+        &client,
+        signed,
+        &right_pk,
+    ));
+    // Unsigned charter MUST fail closed even when a pinned key is present.
+    const unsigned = try alloc.create(charter.ParsedCharter);
+    defer alloc.destroy(unsigned);
+    try charter.parseCharterTomlInto(
+        "[charter]\nid = \"unsigned\"\nversion = 1\n",
+        unsigned,
+    );
+    try t.expect(!isCharterVerifiedForReconcileWithPinnedKey(
+        &client,
+        unsigned,
+        &right_pk,
+    ));
 }

@@ -8,17 +8,25 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const ssh = @import("../ssh.zig");
+pub const client = @import("http/client.zig");
+pub const concurrency = @import("http/concurrency.zig");
 pub const peer = @import("http/peer.zig");
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const IO_CHUNK_BYTES: usize = 8192;
-const CLIENT_TIMEOUT_SEC: i64 = 35;
+pub const HEADER_READ_TIMEOUT_SEC: i64 = 5;
 const SERVER_READ_TIMEOUT_SEC: i64 = 15;
 const WRITE_TIMEOUT_MS: i64 = 15_000;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 const E_AGAIN: isize = -@as(isize, @backingInt(linux.E.AGAIN));
 const E_NOTSOCK: isize = -@as(isize, @backingInt(linux.E.NOTSOCK));
 
+pub const HttpResponse = client.HttpResponse;
+pub const httpClientRequestWithTimeout = client.httpClientRequestWithTimeout;
+pub const httpClientRequest = client.httpClientRequest;
+pub const Mutex = concurrency.Mutex;
+pub const ConnLimiter = concurrency.ConnLimiter;
+pub const spawnBounded = concurrency.spawnBounded;
 pub const setSocketTimeouts = peer.setSocketTimeouts;
 pub const formatIpv4 = peer.formatIpv4;
 pub const parseArpChildCid = peer.parseArpChildCid;
@@ -34,6 +42,7 @@ pub const ensureParentDir = peer.ensureParentDir;
 pub const bindAndListenTcp = peer.bindAndListenTcp;
 pub const DownstreamListener = peer.DownstreamListener;
 pub const isPidFileRunning = peer.isPidFileRunning;
+pub const writePidFile = peer.writePidFile;
 pub const daemonizeDualServer = peer.daemonizeServer;
 
 pub fn daemonizeServer(
@@ -67,6 +76,27 @@ pub fn hasControlOrCrlf(s: []const u8) bool {
         if (c < 0x20 or c == 0x7f) return true;
     }
     return false;
+}
+
+/// Rejects ASCII spaces (`0x20`), tabs, CR/LF, and control bytes to prevent
+/// HTTP/1.1 request-line splitting (`DSX-089`).
+pub fn hasControlOrWhitespace(s: []const u8) bool {
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+pub fn isValidHttpMethod(method: []const u8) bool {
+    if (method.len == 0 or method.len > 16) return false;
+    for (method) |c| {
+        if (!std.ascii.isUpper(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
+pub fn parseContentLengthHeader(headers: []const u8) !?usize {
+    return validateAndParseHeaders(headers);
 }
 
 fn validateAndParseHeaders(headers: []const u8) !?usize {
@@ -116,7 +146,7 @@ pub fn parseHttpRequestBuffer(
     };
 }
 
-const HttpRawFrame = struct {
+pub const HttpRawFrame = struct {
     buf: []u8,
     hdr_end: usize,
     content_len_opt: ?usize,
@@ -141,11 +171,12 @@ fn pollUntilReady(fd: i32, events: i16, deadline_ms: i64) !void {
     }
 }
 
-fn readHttpFrame(
+pub fn readHttpFrame(
     allocator: std.mem.Allocator,
     fd: i32,
     max_body: usize,
     default_zero_cl: bool,
+    header_timeout_sec: i64,
     total_timeout_sec: i64,
 ) !HttpRawFrame {
     var buf: std.ArrayList(u8) = .empty;
@@ -155,8 +186,11 @@ fn readHttpFrame(
     var cl_opt: ?usize = null;
     const cap = std.math.add(usize, max_body, MAX_HEADER_BYTES) catch
         std.math.maxInt(usize);
-    const secs: i64 = @max(1, total_timeout_sec);
-    const deadline_ms = common.nowMonotonicMs() +| (secs *| 1000);
+    const now_ms = common.nowMonotonicMs();
+    const hdr_secs: i64 = @max(1, header_timeout_sec);
+    const tot_secs: i64 = @max(hdr_secs, total_timeout_sec);
+    const hdr_deadline_ms = now_ms +| (hdr_secs *| 1000);
+    const total_deadline_ms = now_ms +| (tot_secs *| 1000);
 
     while (true) {
         if (hdr_end_opt) |hend| {
@@ -168,7 +202,11 @@ fn readHttpFrame(
         } else if (buf.items.len > MAX_HEADER_BYTES) {
             return error.HeadersTooLarge;
         }
-        try pollUntilReady(fd, linux.POLL.IN, deadline_ms);
+        const cur_deadline = if (hdr_end_opt == null)
+            hdr_deadline_ms
+        else
+            total_deadline_ms;
+        try pollUntilReady(fd, linux.POLL.IN, cur_deadline);
         const rs: isize = @bitCast(
             linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
         );
@@ -200,20 +238,37 @@ fn readHttpFrame(
     };
 }
 
-pub fn readHttpRequest(
+pub fn readHttpRequestWithDeadlines(
     allocator: std.mem.Allocator,
     fd: i32,
     max_body: usize,
+    header_timeout_sec: i64,
+    total_timeout_sec: i64,
 ) !HttpRequest {
     const f = try readHttpFrame(
         allocator,
         fd,
         max_body,
         true,
-        SERVER_READ_TIMEOUT_SEC,
+        header_timeout_sec,
+        total_timeout_sec,
     );
     errdefer allocator.free(f.buf);
     return parseHttpRequestBuffer(f.buf, f.hdr_end, f.content_len_opt orelse 0);
+}
+
+pub fn readHttpRequest(
+    allocator: std.mem.Allocator,
+    fd: i32,
+    max_body: usize,
+) !HttpRequest {
+    return readHttpRequestWithDeadlines(
+        allocator,
+        fd,
+        max_body,
+        HEADER_READ_TIMEOUT_SEC,
+        SERVER_READ_TIMEOUT_SEC,
+    );
 }
 
 pub fn writeAllFd(fd: i32, data: []const u8) !void {
@@ -262,124 +317,9 @@ pub fn writeHttpResponse(
     if (body.len > 0) try writeAllFd(fd, body);
 }
 
-pub const HttpResponse = struct {
-    status: u16,
-    body: []u8,
-
-    pub fn deinit(
-        self: *const HttpResponse,
-        allocator: std.mem.Allocator,
-    ) void {
-        allocator.free(self.body);
-    }
-};
-
-pub fn httpClientRequestWithTimeout(
-    allocator: std.mem.Allocator,
-    ip_be: u32,
-    port: u16,
-    method: []const u8,
-    path: []const u8,
-    content_type: ?[]const u8,
-    req_body: []const u8,
-    max_resp: usize,
-    timeout_sec: i64,
-) !HttpResponse {
-    const ct = content_type orelse "application/octet-stream";
-    if (hasControlOrCrlf(method) or hasControlOrCrlf(path) or
-        hasControlOrCrlf(ct))
-    {
-        return error.InvalidHttpHeader;
-    }
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
-    if (fd_s < 0) return error.SocketFailed;
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-    setSocketTimeouts(fd, timeout_sec);
-    var addr: linux.sockaddr.in = .{
-        .family = linux.AF.INET,
-        .port = std.mem.nativeToBig(u16, port),
-        .addr = ip_be,
-        .zero = @splat(0),
-    };
-    const cs: isize = @bitCast(
-        linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
-    );
-    if (cs < 0) return error.ConnectFailed;
-
-    var host_buf: [16]u8 = undefined;
-    const host_ip = formatIpv4(ip_be, &host_buf);
-    const req_hdr = if (req_body.len > 0)
-        try allocator.print(
-            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Type: {s}\r\n" ++
-                "Content-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ method, path, host_ip, port, ct, req_body.len },
-        )
-    else
-        try allocator.print(
-            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n",
-            .{ method, path, host_ip, port },
-        );
-    defer allocator.free(req_hdr);
-    try writeAllFd(fd, req_hdr);
-    if (req_body.len > 0) try writeAllFd(fd, req_body);
-
-    const frame = readHttpFrame(
-        allocator,
-        fd,
-        max_resp,
-        false,
-        timeout_sec,
-    ) catch |e| {
-        return if (e == error.InvalidHttpRequest)
-            error.InvalidHttpResponse
-        else
-            e;
-    };
-    defer allocator.free(frame.buf);
-    const le = std.mem.indexOf(u8, frame.buf[0..frame.hdr_end], "\r\n") orelse
-        frame.hdr_end;
-    var tok = std.mem.tokenizeScalar(u8, frame.buf[0..le], ' ');
-    _ = tok.next() orelse return error.InvalidHttpResponse;
-    const st_str = tok.next() orelse return error.InvalidHttpResponse;
-    const st = std.fmt.parseInt(u16, st_str, 10) catch
-        return error.InvalidHttpResponse;
-    const raw_body = frame.buf[frame.hdr_end + 4 ..];
-    const end_idx: usize = if (frame.content_len_opt) |cl|
-        @min(raw_body.len, cl)
-    else
-        raw_body.len;
-    return .{
-        .status = st,
-        .body = try allocator.dupe(u8, raw_body[0..end_idx]),
-    };
-}
-
-pub fn httpClientRequest(
-    allocator: std.mem.Allocator,
-    ip_be: u32,
-    port: u16,
-    method: []const u8,
-    path: []const u8,
-    content_type: ?[]const u8,
-    req_body: []const u8,
-    max_resp: usize,
-) !HttpResponse {
-    return httpClientRequestWithTimeout(
-        allocator,
-        ip_be,
-        port,
-        method,
-        path,
-        content_type,
-        req_body,
-        max_resp,
-        CLIENT_TIMEOUT_SEC,
-    );
-}
-
 test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {
+    _ = client;
+    _ = concurrency;
     _ = peer;
     std.testing.refAllDecls(@This());
     const t = std.testing;

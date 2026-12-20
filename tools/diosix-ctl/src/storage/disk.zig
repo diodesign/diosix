@@ -15,6 +15,7 @@ pub const EXT4_SUPERBLOCK_OFFSET: usize = 1024;
 pub const EXT4_MAGIC_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 56;
 pub const EXT4_SUPER_MAGIC: u16 = 0xef53;
 pub const MIB_BYTES: usize = 1024 * 1024;
+pub const MAX_VIRTUAL_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
 
 pub const DIRENT_BUF_BYTES: usize = 4096;
 pub const SIZE_STR_BYTES: usize = 24;
@@ -23,6 +24,15 @@ pub const EXT4_LABEL_MAX: usize = 16;
 
 const DEFAULT_DISK_LABEL = "diosix-data";
 const STAGING_PATH_MAX: usize = 128;
+
+/// Computes `size_mb * MIB_BYTES` with overflow and bound checks (DSX-049).
+pub fn checkedDiskSizeBytes(size_mb: usize) ?u64 {
+    if (size_mb == 0) return null;
+    const bytes = std.math.mul(u64, @as(u64, size_mb), MIB_BYTES) catch
+        return null;
+    if (bytes > MAX_VIRTUAL_DISK_BYTES) return null;
+    return bytes;
+}
 
 pub fn reportPathTooLong() void {
     common.printStr("Error: Path too long.\n");
@@ -33,7 +43,11 @@ pub fn joinPathZ(buf: []u8, dir: []const u8, name: []const u8) ?[:0]const u8 {
 }
 
 pub fn fileSizeBytes(path_z: [*:0]const u8) u64 {
-    const fd_res = linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_res = linux.open(
+        path_z,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
     const fd_signed: isize = @bitCast(fd_res);
     if (fd_signed < 0) return 0;
     const fd: i32 = @intCast(fd_signed);
@@ -77,7 +91,7 @@ pub fn ext4LabelZ(
 pub fn detectDiskFormat(file_path_z: [*:0]const u8) []const u8 {
     const fd_res = linux.open(
         @ptrCast(file_path_z),
-        .{ .ACCMODE = .RDONLY },
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
         0,
     );
     const fd_signed: isize = @bitCast(fd_res);
@@ -117,6 +131,44 @@ pub fn resolveDiskPath(disk_name: []const u8, out_buf: []u8) ?[]const u8 {
     ) catch null;
 }
 
+fn cleanupStageTree(stage_dir: []const u8) void {
+    const files = [_][]const u8{
+        "images/default.bin",
+        "images/Image",
+        "etc/hostname",
+        "etc/network/interfaces",
+        "root/.ssh/authorized_keys",
+        "keys/authorized_passkeys",
+        "var/lib/cloud/seed/nocloud/meta-data",
+        "var/lib/cloud/seed/nocloud/user-data",
+        "var/lib/cloud/seed/nocloud/network-config",
+    };
+    const dirs = [_][]const u8{
+        "var/lib/cloud/seed/nocloud",
+        "var/lib/cloud/seed",
+        "var/lib/cloud",
+        "var/lib",
+        "var",
+        "root/.ssh",
+        "root",
+        "etc/network",
+        "etc",
+        "keys",
+        "disks",
+        "images",
+    };
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    for (files) |f| {
+        if (joinPathZ(&pbuf, stage_dir, f)) |pz| _ = linux.unlink(pz.ptr);
+    }
+    for (dirs) |d| {
+        if (joinPathZ(&pbuf, stage_dir, d)) |pz| _ = linux.rmdir(pz.ptr);
+    }
+}
+
+/// Formats `disk_path_z` as ext4 populated directly from a private userland
+/// staging directory (`mkfs.ext4 -d`), avoiding host kernel loop-mounts of
+/// guest-writable filesystems (DSX-049).
 pub fn formatAndSeedDisk(
     disk_path_z: [*:0]const u8,
     disk_label: []const u8,
@@ -135,94 +187,97 @@ pub fn formatAndSeedDisk(
     };
     defer allocator.free(cfg_img);
 
+    _ = linux.mkdir(sysconfig.RUN_DIOSIX_DIR, 0o755);
+    var rnd: [8]u8 = undefined;
+    common.generateEntropyBytes(&rnd) catch return;
+    var rnd_hex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rnd_hex);
+    var stage_buf: [STAGING_PATH_MAX]u8 = undefined;
+    const stage_dir = std.mem.printSentinel(
+        &stage_buf,
+        "{s}.{s}",
+        .{ sysconfig.DISK_STAGING_PREFIX, &rnd_hex },
+        0,
+    ) catch return;
+    if (@as(isize, @bitCast(linux.mkdir(stage_dir.ptr, 0o700))) < 0) return;
+    defer {
+        cleanupStageTree(stage_dir);
+        _ = linux.rmdir(stage_dir.ptr);
+    }
+
+    const confined = @import("seed/confined.zig");
+    if (confined.openRootDirFd(stage_dir)) |root_fd| {
+        defer _ = linux.close(root_fd);
+        confined.mkdirRelConfined(root_fd, "images", 0o755);
+        confined.mkdirRelConfined(root_fd, "disks", 0o755);
+        confined.mkdirRelConfined(root_fd, "keys", 0o700);
+        const copy_sources = [_][]const u8{
+            cfg_img,
+            loader.DEFAULT_GUEST_IMAGE_PATH,
+        };
+        for (copy_sources) |src| {
+            if (common.readBinaryFile(src, common.MAX_ELF_FILE_SIZE)) |raw| {
+                defer common.unmapBinaryFile(raw);
+                _ = confined.writeFileRelConfined(
+                    root_fd,
+                    "images/default.bin",
+                    raw,
+                    0o644,
+                );
+                _ = confined.writeFileRelConfined(
+                    root_fd,
+                    "images/Image",
+                    raw,
+                    0o644,
+                );
+                break;
+            } else |_| {}
+        }
+    }
+
+    const pk_owned = seed.resolveManagementPubkey(allocator, null);
+    defer if (pk_owned) |pk| allocator.free(pk);
+    const safe_host = if (seed.isValidSeedHostname(disk_label))
+        disk_label
+    else
+        DEFAULT_DISK_LABEL;
+    seed.seedMountedRootfs(allocator, stage_dir, .{
+        .hostname = safe_host,
+        .pubkey_line = pk_owned orelse "",
+    });
+
     const mkfs_bin = sysconfig.resolveBin(
         sysconfig.MKFS_EXT4_BIN,
         sysconfig.MKFS_EXT4_LOCAL_BIN,
     );
     const mkfs_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        mkfs_bin.ptr, "-F", "-q", "-L", label_z.ptr, disk_path_z, null,
+        mkfs_bin.ptr,
+        "-F",
+        "-q",
+        "-L",
+        label_z.ptr,
+        "-d",
+        stage_dir.ptr,
+        disk_path_z,
+        null,
     };
-    if (common.runSubprocess(mkfs_argv) != 0) return;
-
-    _ = linux.mkdir(sysconfig.RUN_DIOSIX_DIR, 0o755);
-    const pid_val: u32 = @bitCast(linux.getpid());
-    var mnt_buf: [STAGING_PATH_MAX]u8 = undefined;
-    const mnt_dir = std.mem.printSentinel(
-        &mnt_buf,
-        "{s}.{d}",
-        .{ sysconfig.DISK_STAGING_PREFIX, pid_val },
-        0,
-    ) catch return;
-    _ = linux.mkdir(mnt_dir.ptr, 0o700);
-    defer _ = linux.rmdir(mnt_dir.ptr);
-
-    const mount_argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        sysconfig.MOUNT_BIN, "-o", "loop", disk_path_z, mnt_dir.ptr, null,
-    };
-    if (common.runSubprocess(mount_argv) == 0) {
-        var sub_buf: [STAGING_PATH_MAX]u8 = undefined;
-        if (joinPathZ(&sub_buf, mnt_dir, "images")) |p| {
-            _ = linux.mkdir(p.ptr, 0o755);
-        }
-        if (joinPathZ(&sub_buf, mnt_dir, "disks")) |p| {
-            _ = linux.mkdir(p.ptr, 0o755);
-        }
-        if (joinPathZ(&sub_buf, mnt_dir, "keys")) |p| {
-            _ = linux.mkdir(p.ptr, 0o700);
-        }
-
-        var dst1_buf: [STAGING_PATH_MAX]u8 = undefined;
-        var dst2_buf: [STAGING_PATH_MAX]u8 = undefined;
-        const dst1 = joinPathZ(&dst1_buf, mnt_dir, "images/default.bin");
-        const dst2 = joinPathZ(&dst2_buf, mnt_dir, "images/Image");
-
-        const copy_sources = [_][]const u8{
-            cfg_img,
-            loader.DEFAULT_GUEST_IMAGE_PATH,
-        };
-        if (dst1 != null and dst2 != null) {
-            for (copy_sources) |src| {
-                var src_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-                const src_z = common.toPathZ(src, &src_z_buf) orelse {
-                    reportPathTooLong();
-                    continue;
-                };
-
-                const cp_argv: [*:null]const ?[*:0]const u8 =
-                    &[_:null]?[*:0]const u8{
-                        sysconfig.CP_BIN, "-L", src_z.ptr, dst1.?.ptr, null,
-                    };
-                if (common.runSubprocess(cp_argv) == 0) {
-                    const cp2_argv: [*:null]const ?[*:0]const u8 =
-                        &[_:null]?[*:0]const u8{
-                            sysconfig.CP_BIN, "-L", src_z.ptr, dst2.?.ptr, null,
-                        };
-                    _ = common.runSubprocess(cp2_argv);
-                    break;
-                }
-            }
-        }
-
-        const pk_owned = seed.resolveManagementPubkey(allocator, null);
-        defer if (pk_owned) |pk| allocator.free(pk);
-        seed.seedMountedRootfs(allocator, mnt_dir, .{
-            .hostname = disk_label,
-            .pubkey_line = pk_owned orelse "",
-        });
-
-        const umount_argv: [*:null]const ?[*:0]const u8 =
-            &[_:null]?[*:0]const u8{ sysconfig.UMOUNT_BIN, mnt_dir.ptr, null };
-        _ = common.runSubprocess(umount_argv);
-    }
+    _ = common.runSubprocess(mkfs_argv);
 }
 
-/// Extends a virtual disk image to `new_size_bytes` (refusing to shrink) and
-/// resizes its ext4 filesystem in place when formatted as ext4.
+/// Extends a virtual disk image to `new_size_bytes` (refusing to shrink or
+/// follow symlinks) and resizes its ext4 filesystem in place when ext4.
 pub fn resizeVirtualDisk(
     z_path: [*:0]const u8,
     new_size_bytes: u64,
 ) !void {
-    const fd_res = linux.open(z_path, .{ .ACCMODE = .RDWR }, 0);
+    if (new_size_bytes == 0 or new_size_bytes > MAX_VIRTUAL_DISK_BYTES) {
+        return error.DiskSizeTooLarge;
+    }
+    const fd_res = linux.open(
+        z_path,
+        .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
     const fd_signed: isize = @bitCast(fd_res);
     if (fd_signed < 0) return error.FileNotFound;
     const fd: i32 = @intCast(fd_signed);
@@ -260,6 +315,7 @@ pub fn provisionVirtualDisk(
     size_mb: usize,
     out_path_buf: []u8,
 ) ?[]const u8 {
+    const size_bytes = checkedDiskSizeBytes(size_mb) orelse return null;
     const sys_cfg = common.loadRuntimeSystemConfig();
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
     {
@@ -275,7 +331,12 @@ pub fn provisionVirtualDisk(
 
     const fd_res = linux.open(
         z_path.ptr,
-        .{ .ACCMODE = .RDWR, .CREAT = true },
+        .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
         common.DEFAULT_FILE_MODE,
     );
     const fd_signed: isize = @bitCast(fd_res);
@@ -283,8 +344,9 @@ pub fn provisionVirtualDisk(
     const fd: i32 = @intCast(fd_signed);
     defer _ = linux.close(fd);
 
-    const size_bytes: u64 = @as(u64, size_mb) * MIB_BYTES;
-    _ = linux.ftruncate(fd, @intCast(size_bytes));
+    if (@as(isize, @bitCast(linux.ftruncate(fd, @intCast(size_bytes)))) < 0) {
+        return null;
+    }
 
     formatAndSeedDisk(z_path.ptr, name);
     return path;
@@ -307,6 +369,21 @@ test "storage/disk: formatSizeMb switches to GB at 1024 MB" {
     try std.testing.expectEqualStrings("1023 MB", formatSizeMb(&buf, 1023));
     try std.testing.expectEqualStrings("1 GB", formatSizeMb(&buf, 1024));
     try std.testing.expectEqualStrings("3 GB", formatSizeMb(&buf, 3500));
+}
+
+test "storage/disk: DSX-049 checkedDiskSizeBytes rejects overflow" {
+    try std.testing.expect(checkedDiskSizeBytes(0) == null);
+    try std.testing.expectEqual(
+        @as(?u64, 1024 * MIB_BYTES),
+        checkedDiskSizeBytes(1024),
+    );
+    try std.testing.expect(
+        checkedDiskSizeBytes(std.math.maxInt(usize)) == null,
+    );
+    try std.testing.expectError(
+        error.DiskSizeTooLarge,
+        resizeVirtualDisk("/tmp/no-such-disk", MAX_VIRTUAL_DISK_BYTES + 1),
+    );
 }
 
 test "storage/disk: isSafeNameUnderDir enforces the store prefix" {

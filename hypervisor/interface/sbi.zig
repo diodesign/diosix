@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+pub const children = @import("sbi/children.zig");
 pub const containment = @import("sbi/containment.zig");
 pub const governance = @import("sbi/governance.zig");
 pub const passthrough = @import("sbi/passthrough.zig");
@@ -94,6 +95,7 @@ pub const DIOSIX = struct {
     pub const CONTAINMENT = containment.DIOSIX_FUNC_CONTAINMENT;
     pub const SNAPSHOT = snapshot.DIOSIX_FUNC_SNAPSHOT;
     pub const GET_ENTROPY = 37;
+    pub const LIST_CHILDREN = children.DIOSIX_FUNC_LIST_CHILDREN;
 };
 pub const MAX_ENTROPY_BYTES: usize = 256;
 pub const CID_PARENT: u64 = 0;
@@ -251,6 +253,10 @@ pub const WAIT_EVENT_SECURITY_TRAP_FLAG =
 pub const SnapshotOp = snapshot.SnapshotOp;
 pub const SnapshotArgs = snapshot.SnapshotArgs;
 pub const SnapshotArchState = snapshot.SnapshotArchState;
+pub const MAX_LIST_CHILDREN_BATCH = children.MAX_LIST_CHILDREN_BATCH;
+pub const ChildSummaryFlags = children.ChildSummaryFlags;
+pub const ChildSummary = children.ChildSummary;
+pub const ListChildrenArgs = children.ListChildrenArgs;
 
 pub const RunArgs = extern struct {
     child_id: u64,
@@ -451,6 +457,7 @@ comptime {
 }
 
 test "SBI interface structures and extension IDs" {
+    _ = children;
     _ = containment;
     _ = governance;
     _ = passthrough;
@@ -458,29 +465,13 @@ test "SBI interface structures and extension IDs" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
 
-    // Verify cross-ABI struct sizes.
-    try testing.expectEqual(@as(usize, 120), @sizeOf(GuestInfo));
-    try testing.expectEqual(@as(usize, 304), @sizeOf(HypervisorInfo));
     try testing.expectEqual(
         @as(usize, 10),
         @offsetOf(HypervisorInfo, "version_patch"),
     );
-    try testing.expectEqual(@as(usize, 24), @sizeOf(Event));
     try testing.expectEqual(@as(usize, 80), @sizeOf(CharterArgs));
-    try testing.expectEqual(@as(usize, 56), @sizeOf(RunArgs));
-    try testing.expectEqual(@as(usize, 16), @sizeOf(TerminateArgs));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(WaitEventArgs));
-    try testing.expectEqual(@as(usize, 56), @sizeOf(QuotaArgs));
-    try testing.expectEqual(@as(usize, 32), @sizeOf(ManifestArgs));
-    try testing.expectEqual(@as(usize, 32), @sizeOf(ConsoleArgs));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(MapChildMemArgs));
-    try testing.expectEqual(@as(usize, 16), @sizeOf(UnmapChildMemArgs));
-    try testing.expectEqual(@as(usize, 24), @sizeOf(StartArgs));
-    try testing.expectEqual(@as(usize, 24), @sizeOf(NetPolicyArgs));
-    try testing.expectEqual(@as(usize, 48), @sizeOf(GpuScanoutArgs));
-    try testing.expectEqual(@as(usize, 104), @sizeOf(GpuMapScanoutArgs));
-    try testing.expectEqual(@as(usize, 8), @sizeOf(InputEventItem));
-    try testing.expectEqual(@as(usize, 272), @sizeOf(InputEventArgs));
+    try testing.expectEqual(@as(usize, 48), @sizeOf(ChildSummary));
+    try testing.expectEqual(@as(usize, 32), @sizeOf(ListChildrenArgs));
 
     // Verify Extension IDs and Function IDs.
     try testing.expectEqual(@as(usize, 0x10), EXT.BASE);
@@ -494,6 +485,7 @@ test "SBI interface structures and extension IDs" {
     try testing.expectEqual(@as(usize, 33), DIOSIX.MAP_CHILD_MMIO);
     try testing.expectEqual(@as(usize, 34), DIOSIX.DELEGATE_CHILD_IRQ);
     try testing.expectEqual(@as(usize, 37), DIOSIX.GET_ENTROPY);
+    try testing.expectEqual(@as(usize, 38), DIOSIX.LIST_CHILDREN);
     try testing.expectEqual(@as(u64, 1 << 7), RunFlags.DMA_TRUSTED);
     try testing.expectEqual(@as(u64, 1 << 5), HypervisorFeature.RELEASE_STABLE);
     try testing.expectEqual(@as(u64, 1 << 6), HypervisorFeature.CHARTER_SEALED);

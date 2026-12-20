@@ -130,9 +130,9 @@ pub fn openProposalChecked(
     const ct_len = env.ciphertext_hex.len / 2;
     const ct = try allocator.alloc(u8, ct_len);
     defer allocator.free(ct);
-    const ct_dec = passkey.hexToBytes(env.ciphertext_hex, ct) orelse
+    if (!keys.decodeFixedHex(env.ciphertext_hex, ct)) {
         return error.InvalidPqcEnvelope;
-    if (ct_dec.len != ct_len) return error.InvalidPqcEnvelope;
+    }
 
     const ts_be: [8]u8 = @bitCast(
         std.mem.nativeToBig(i64, env.timestamp_sec),
@@ -160,13 +160,16 @@ pub fn openProposalChecked(
         const lp = replay_lock_opt orelse sysconfig.SWARM_LOCK_PATH;
         var sh_hex: [96]u8 = undefined;
         _ = common.sha384Hex(&sc.sender_pk, &sh_hex);
+        // DSX-039: key replay cache by canonical re-encoded binary nonce.
+        var canon_nonce_hex: [envelope.NONCE_LEN * 2]u8 = undefined;
+        _ = common.bytesToHex(&sc.nonce, &canon_nonce_hex);
         try replay.checkAndRecordNonceAtPath(
             allocator,
             rp,
             lp,
             &sh_hex,
             env.timestamp_sec,
-            env.nonce_hex,
+            &canon_nonce_hex,
             now_sec,
         );
     }
@@ -269,5 +272,68 @@ test "swarm/envelope/open: untrusted peer rejection check" {
             null,
             null,
         ),
+    );
+
+    // DSX-039: replaying a valid envelope with uppercase or padded nonce_hex
+    // MUST fail closed and never bypass replay cache.
+    const rp = ".zig-cache/test-open-replay-case.cache";
+    const rlp = ".zig-cache/test-open-replay-case.lock";
+    _ = std.os.linux.unlink(rp);
+    _ = std.os.linux.unlink(rlp);
+    defer _ = std.os.linux.unlink(rp);
+    defer _ = std.os.linux.unlink(rlp);
+
+    const first = try openProposalChecked(
+        alloc,
+        &rec_seed,
+        sealed,
+        now_ts,
+        null,
+        rp,
+        rlp,
+    );
+    defer alloc.free(first);
+
+    const nonce_tag = "\"nonce_hex\":\"";
+    const n_start = std.mem.indexOf(u8, sealed, nonce_tag).? + nonce_tag.len;
+    const n_end = std.mem.indexOfScalarPos(u8, sealed, n_start, '"').?;
+    const orig_nonce = sealed[n_start..n_end];
+
+    // Variant 1: leading whitespace padding in nonce_hex.
+    const padded = try std.fmt.allocPrint(
+        alloc,
+        "{s} {s}{s}",
+        .{ sealed[0..n_start], orig_nonce, sealed[n_end..] },
+    );
+    defer alloc.free(padded);
+    try t.expectError(
+        error.InvalidPqcEnvelope,
+        openProposalChecked(alloc, &rec_seed, padded, now_ts, null, rp, rlp),
+    );
+
+    // Variant 2: uppercase hex in nonce_hex (or sender_pubkey).
+    const upper = try alloc.dupe(u8, sealed);
+    defer alloc.free(upper);
+    var flipped = false;
+    for (upper[n_start..n_end]) |*ch| {
+        if (ch.* >= 'a' and ch.* <= 'f') {
+            ch.* = std.ascii.toUpper(ch.*);
+            flipped = true;
+            break;
+        }
+    }
+    if (!flipped) {
+        const sp_tag = "\"sender_pubkey\":\"";
+        const sp_s = std.mem.indexOf(u8, upper, sp_tag).? + sp_tag.len;
+        for (upper[sp_s .. sp_s + 64]) |*ch| {
+            if (ch.* >= 'a' and ch.* <= 'f') {
+                ch.* = std.ascii.toUpper(ch.*);
+                break;
+            }
+        }
+    }
+    try t.expectError(
+        error.InvalidPqcEnvelope,
+        openProposalChecked(alloc, &rec_seed, upper, now_ts, null, rp, rlp),
     );
 }

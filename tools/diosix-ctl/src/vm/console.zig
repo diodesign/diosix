@@ -66,13 +66,102 @@ pub fn scanForDetachKey(input: []const u8) DetachScan {
     return .{ .forward_len = input.len, .should_detach = false };
 }
 
-fn drainConsoleOutput(client: *api.DiosixClient, cid: usize) !usize {
+const DumpSanitizer = struct {
+    const State = enum { normal, esc, csi, osc, osc_esc, c1_prefix };
+    state: State = .normal,
+
+    fn sanitizeChunkAlloc(
+        self: *DumpSanitizer,
+        allocator: std.mem.Allocator,
+        raw: []const u8,
+    ) ![]u8 {
+        var stripped: std.ArrayList(u8) = .empty;
+        defer stripped.deinit(allocator);
+        for (raw) |c| {
+            switch (self.state) {
+                .normal => {
+                    if (c == 0x1b) {
+                        self.state = .esc;
+                    } else if (c == 0xc2) {
+                        self.state = .c1_prefix;
+                    } else if (c == '\n') {
+                        try stripped.append(allocator, '\n');
+                    } else if (c == '\r') {
+                        continue;
+                    } else {
+                        try stripped.append(allocator, c);
+                    }
+                },
+                .c1_prefix => {
+                    self.state = .normal;
+                    if (c >= 0x80 and c <= 0x9f) {
+                        if (c == 0x9b) self.state = .csi;
+                        if (c == 0x9d) self.state = .osc;
+                    } else {
+                        try stripped.append(allocator, 0xc2);
+                        try stripped.append(allocator, c);
+                    }
+                },
+                .esc => {
+                    if (c == '[') {
+                        self.state = .csi;
+                    } else if (c == ']' or c == 'P' or c == '_' or c == '^') {
+                        self.state = .osc;
+                    } else {
+                        self.state = .normal;
+                    }
+                },
+                .csi => {
+                    if (c >= 0x40 and c <= 0x7e) self.state = .normal;
+                },
+                .osc => {
+                    if (c == 0x07) {
+                        self.state = .normal;
+                    } else if (c == 0x1b) {
+                        self.state = .osc_esc;
+                    }
+                },
+                .osc_esc => {
+                    self.state = if (c == '\\') .normal else .osc;
+                },
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var lines = std.mem.splitScalar(u8, stripped.items, '\n');
+        var first = true;
+        while (lines.next()) |ln| {
+            if (!first) try out.append(allocator, '\n');
+            first = false;
+            const clean = try common.sanitizeForTtyAlloc(allocator, ln);
+            defer allocator.free(clean);
+            try out.appendSlice(allocator, clean);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+fn drainConsoleOutput(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    cid: usize,
+    sanitize: bool,
+) !usize {
     var total: usize = 0;
     var buf: [CONSOLE_READ_CHUNK_BYTES]u8 = undefined;
+    var san = DumpSanitizer{};
     while (true) {
         const n = try client.consoleRead(cid, &buf);
         if (n == 0) break;
-        _ = linux.write(linux.STDOUT_FILENO, &buf, n);
+        if (sanitize) {
+            const clean = try san.sanitizeChunkAlloc(allocator, buf[0..n]);
+            defer allocator.free(clean);
+            if (clean.len > 0) {
+                _ = linux.write(linux.STDOUT_FILENO, clean.ptr, clean.len);
+            }
+        } else {
+            _ = linux.write(linux.STDOUT_FILENO, &buf, n);
+        }
         total += n;
         if (n < buf.len) break;
     }
@@ -135,8 +224,8 @@ pub fn cmdConsole(
     };
 
     if (dump_only) {
-        _ = drainConsoleOutput(client, target.cid) catch |err| {
-            common.printApiError("Read guest console", err);
+        _ = drainConsoleOutput(allocator, client, target.cid, true) catch |e| {
+            common.printApiError("Read guest console", e);
         };
         return;
     }
@@ -152,7 +241,8 @@ pub fn cmdConsole(
 
     var in_buf: [STDIN_READ_CHUNK_BYTES]u8 = undefined;
     while (true) {
-        _ = drainConsoleOutput(client, target.cid) catch break;
+        _ = drainConsoleOutput(allocator, client, target.cid, false) catch
+            break;
 
         var pfds = [1]linux.pollfd{.{
             .fd = linux.STDIN_FILENO,
@@ -211,4 +301,19 @@ test "console: scanForDetachKey and resolveConsoleTarget" {
         "2",
     )).?;
     try std.testing.expectEqual(@as(usize, 2), res_cid.cid);
+
+    // DSX-118: --dump strips ANSI CSI, OSC title/clipboard & C1 sequences.
+    const a = std.testing.allocator;
+    var san = DumpSanitizer{};
+    const p1 = try san.sanitizeChunkAlloc(
+        a,
+        "boot \x1b[31mred\x1b[0m\n\x1b]52;c;cHdu\x07ok\x1b]0;spo",
+    );
+    defer a.free(p1);
+    const p2 = try san.sanitizeChunkAlloc(a, "of\x1b\\done \xc2\x9b2J!\x07");
+    defer a.free(p2);
+    try std.testing.expectEqualStrings("boot red\nok", p1);
+    try std.testing.expectEqualStrings("done !?", p2);
+    try std.testing.expect(std.mem.indexOfScalar(u8, p1, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, p2, 0x1b) == null);
 }

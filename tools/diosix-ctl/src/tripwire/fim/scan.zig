@@ -4,9 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+const api = @import("../../api.zig");
 const skills = @import("../../agent/skills.zig");
 const common = @import("../../common.zig");
+const sysconfig = @import("../../sysconfig.zig");
+const canary = @import("../canary.zig");
 
 const Sha384 = std.crypto.hash.sha2.Sha384;
 pub const SHA384_HEX_LEN: usize = Sha384.digest_length * 2;
@@ -129,7 +133,20 @@ pub fn collectWatchedPathsAlloc(
 
     var dummy_hex: [SHA384_HEX_LEN]u8 = undefined;
     for (watched_files) |fp| {
-        hashFileSha384Hex(fp, &dummy_hex) catch continue;
+        hashFileSha384Hex(fp, &dummy_hex) catch |err| {
+            if (err != error.NotFound) {
+                if (anomalies_out) |anoms| {
+                    const pfx = switch (err) {
+                        error.SymlinkOrNonRegular => "symlink_or_nonreg",
+                        error.AccessDenied => "unreadable",
+                        else => "hash_error",
+                    };
+                    const m = try allocator.print("{s}:{s}", .{ pfx, fp });
+                    try anoms.append(allocator, m);
+                }
+            }
+            continue;
+        };
         const dup = try allocator.dupe(u8, fp);
         seen.put(dup, {}) catch {
             allocator.free(dup);
@@ -252,6 +269,66 @@ pub fn syncBaselineEntryAtPath(
     }
 
     common.writePrivateFile(fim_path, out.items) catch {};
+}
+
+fn guestExpectsCanaries(
+    client: *api.DiosixClient,
+    expect_canaries: bool,
+) bool {
+    if (expect_canaries) return true;
+    if (common.fileExistsPath(sysconfig.PARENT_RECOVERY_ENV_PATH) or
+        common.fileExistsPath(sysconfig.PARENT_MAINT_SSH_KEY_PATH))
+    {
+        return true;
+    }
+    if (!builtin.is_test and client.dev_fd != null) {
+        var mbuf: [4096]u8 = undefined;
+        if (client.getManifest(common.CID_SELF, &mbuf)) |mlen| {
+            return canary.extractManifestToken(mbuf[0..mlen]) != null;
+        } else |_| {}
+    }
+    return false;
+}
+
+/// Fail-closed guest canary verification: flags missing `guest-canaries.meta`
+/// when canaries are expected, corrupted metadata, or tampered decoy files.
+pub fn checkGuestCanaries(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    expect_canaries: bool,
+) bool {
+    const raw_meta = common.readBinaryFile(
+        sysconfig.TRIPWIRE_CANARY_META_PATH,
+        256,
+    ) catch |err| {
+        if (err == error.FileNotFound) {
+            return guestExpectsCanaries(client, expect_canaries);
+        }
+        return true;
+    };
+    defer common.unmapBinaryFile(raw_meta);
+    const tok = common.trimWhitespace(raw_meta);
+    if (!std.mem.startsWith(u8, tok, canary.CANARY_PREFIX)) return true;
+
+    const exp_env = canary.formatMaintEnvAlloc(allocator, tok) catch
+        return true;
+    defer allocator.free(exp_env);
+    const act_env = common.readBinaryFile(
+        sysconfig.PARENT_RECOVERY_ENV_PATH,
+        4096,
+    ) catch return true;
+    defer common.unmapBinaryFile(act_env);
+    if (!std.mem.eql(u8, exp_env, act_env)) return true;
+
+    const exp_ssh = canary.formatDecoySshKeyAlloc(allocator, tok) catch
+        return true;
+    defer allocator.free(exp_ssh);
+    const act_ssh = common.readBinaryFile(
+        sysconfig.PARENT_MAINT_SSH_KEY_PATH,
+        4096,
+    ) catch return true;
+    defer common.unmapBinaryFile(act_ssh);
+    return !std.mem.eql(u8, exp_ssh, act_ssh);
 }
 
 test "tripwire/fim/scan: flags symlinks while hashing regular files" {

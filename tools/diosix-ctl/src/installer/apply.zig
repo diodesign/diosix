@@ -10,15 +10,29 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
-const cfg_mod = @import("../agent/config.zig");
-const skills = @import("../agent/skills.zig");
 const common = @import("../common.zig");
 const installer = @import("../installer.zig");
+const inst_seed = @import("seed.zig");
 const sysconfig = @import("../sysconfig.zig");
+
+const copyFileIfPresent = inst_seed.copyFileIfPresent;
+const seedKeyFiles = inst_seed.seedKeyFiles;
+pub const seedKeyFilesFromDir = inst_seed.seedKeyFilesFromDir;
 
 const MAX_MOUNTS_BYTES: usize = 64 * 1024;
 const MIB_BYTES: u64 = 1024 * 1024;
 const DEFAULT_DATA_PART_MB: usize = 512;
+const MAX_INSTALL_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+
+pub fn checkedInstallTotalBytes(boot_mb: usize, state_mb: usize) ?u64 {
+    const ab = std.math.add(u64, @as(u64, boot_mb), @as(u64, state_mb)) catch
+        return null;
+    const total_mb = std.math.add(u64, ab, DEFAULT_DATA_PART_MB) catch
+        return null;
+    const bytes = std.math.mul(u64, total_mb, MIB_BYTES) catch return null;
+    if (bytes > MAX_INSTALL_IMAGE_BYTES) return null;
+    return bytes;
+}
 
 fn makeDirPath(path: []const u8, mode: usize) void {
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -123,102 +137,6 @@ fn runSubprocessWithStdinFile(
     }
     return common.WAIT_SIGNAL_EXIT_BASE +
         @as(u32, @intCast(status & common.WAIT_SIGNAL_MASK));
-}
-
-fn copyFileIfPresentWithMode(
-    src_path: []const u8,
-    dst_path: []const u8,
-    mode: usize,
-) void {
-    const data = common.readBinaryFile(
-        src_path,
-        common.MAX_ELF_FILE_SIZE * 2,
-    ) catch return;
-    defer {
-        if (mode == common.PRIVATE_FILE_MODE and data.len > 0) {
-            std.crypto.secureZero(u8, data);
-        }
-        common.unmapBinaryFile(data);
-    }
-    common.writeFileWithMode(dst_path, data, mode) catch {};
-}
-
-fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
-    copyFileIfPresentWithMode(src_path, dst_path, common.DEFAULT_FILE_MODE);
-}
-
-fn seedExplicitLlmKey(
-    allocator: std.mem.Allocator,
-    root_dir: []const u8,
-    src_path: []const u8,
-) !void {
-    const raw = try skills.readRegularFileNoFollow(
-        allocator,
-        linux.AT.FDCWD,
-        src_path,
-        16 * 1024,
-    );
-    defer {
-        std.crypto.secureZero(u8, raw);
-        allocator.free(raw);
-    }
-    var creds = cfg_mod.parseCredentialsText(raw);
-    defer creds.deinit();
-    const prov = creds.provider orelse if (creds.apiKey().len > 0)
-        cfg_mod.AgentProvider.openrouter
-    else
-        return;
-    if (prov == .parent or prov == .auto) return error.InvalidConfigValue;
-    const dst = try allocator.print("{s}/keys/llm.secret", .{root_dir});
-    defer allocator.free(dst);
-    try cfg_mod.writeSecretCredentialsToPath(
-        allocator,
-        dst,
-        prov,
-        creds.apiKey(),
-        if (creds.endpoint().len > 0) creds.endpoint() else null,
-        if (creds.model().len > 0) creds.model() else null,
-        creds.default_thinking,
-    );
-}
-
-fn seedKeyFiles(
-    allocator: std.mem.Allocator,
-    root_dir: []const u8,
-    llm_key_file: []const u8,
-) !void {
-    const KeySeed = struct {
-        name: []const u8,
-        mode: usize,
-    };
-    const key_files = [_]KeySeed{
-        .{ .name = "authorized_passkeys", .mode = common.PRIVATE_FILE_MODE },
-        .{ .name = "id_management", .mode = common.PRIVATE_FILE_MODE },
-        .{ .name = "id_management.pub", .mode = common.DEFAULT_FILE_MODE },
-        .{
-            .name = "dropbear_ecdsa_host_key",
-            .mode = common.PRIVATE_FILE_MODE,
-        },
-        .{ .name = "llm.secret", .mode = common.PRIVATE_FILE_MODE },
-    };
-    for (key_files) |kf| {
-        const src = try allocator.print(
-            "{s}/{s}",
-            .{ sysconfig.DEFAULT_KEYS_DIR, kf.name },
-        );
-        defer allocator.free(src);
-        const dst = try allocator.print(
-            "{s}/keys/{s}",
-            .{ root_dir, kf.name },
-        );
-        defer allocator.free(dst);
-        if (!std.mem.eql(u8, src, dst)) {
-            copyFileIfPresentWithMode(src, dst, kf.mode);
-        }
-    }
-    if (llm_key_file.len > 0) {
-        try seedExplicitLlmKey(allocator, root_dir, llm_key_file);
-    }
 }
 
 fn seedTargetRoot(
@@ -363,19 +281,25 @@ pub fn applyInstallPlan(
     if (!std.mem.startsWith(u8, plan.target_disk, sysconfig.DEV_DIR_PREFIX) and
         !common.fileExistsPath(target_z.ptr))
     {
+        const total_bytes = checkedInstallTotalBytes(
+            plan.boot_part_mb,
+            plan.state_part_mb,
+        ) orelse return error.DiskSizeTooLarge;
         const fd_res = linux.open(
             target_z.ptr,
-            .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+            .{
+                .ACCMODE = .RDWR,
+                .CREAT = true,
+                .EXCL = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            },
             common.DEFAULT_FILE_MODE,
         );
         const fd_signed: isize = @bitCast(fd_res);
         if (fd_signed < 0) return error.CannotOpenTarget;
         const fd: i32 = @intCast(fd_signed);
         defer _ = linux.close(fd);
-        const total_mb = plan.boot_part_mb +
-            plan.state_part_mb +
-            DEFAULT_DATA_PART_MB;
-        const total_bytes: u64 = @as(u64, total_mb) * MIB_BYTES;
         if (@as(isize, @bitCast(linux.ftruncate(fd, @intCast(total_bytes)))) <
             0) return error.WriteFailed;
     }
@@ -482,7 +406,8 @@ pub fn applyInstallPlan(
     try seedTargetRoot(allocator, mnt_z, plan, rec_toml);
 }
 
-test "installer/apply: allocSfdiskScript formats 3-partition GPT layout" {
+test "installer/apply: DSX-049 sfdisk & checked total bytes" {
+    _ = inst_seed;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const plan = installer.InstallPlan{
@@ -495,4 +420,7 @@ test "installer/apply: allocSfdiskScript formats 3-partition GPT layout" {
     try testing.expect(std.mem.indexOf(u8, script, "size=256M") != null);
     try testing.expect(std.mem.indexOf(u8, script, "size=512M") != null);
     try testing.expect(std.mem.indexOf(u8, script, "DIOSIX_DATA") != null);
+    try testing.expect(
+        checkedInstallTotalBytes(std.math.maxInt(usize), 1) == null,
+    );
 }

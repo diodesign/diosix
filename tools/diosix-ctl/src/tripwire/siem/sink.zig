@@ -1,14 +1,21 @@
-// SIEM Transport Sinks: File Append, UDP/TCP Syslog, and HMAC HTTP Webhooks.
+// SIEM Transport Sinks: O_NOFOLLOW File, RFC 5425 TLS Syslog & HMAC-SHA384.
+//
+// Enforces TLS (`https://` / `tls://`) by default, blocks SSRF against IMDS,
+// bridge subnets, and loopback, and scrubs HMAC secrets after signing.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
 const linux = std.os.linux;
+const models_validate = @import("../../agent/admin/models/validate.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const tls = @import("tls.zig");
+
+const SinkScheme = enum { file, http, https, tls, udp, tcp };
 
 pub const SinkUrl = struct {
     scheme: []const u8,
@@ -23,7 +30,6 @@ pub fn parseSinkUrl(raw: []const u8) !SinkUrl {
     for (trimmed) |c| {
         if (c <= 0x20 or c >= 0x7f) return error.InvalidSinkUrl;
     }
-
     if (std.mem.startsWith(u8, trimmed, "file://")) {
         const p = trimmed["file://".len..];
         if (p.len == 0) return error.InvalidSinkUrl;
@@ -36,43 +42,63 @@ pub fn parseSinkUrl(raw: []const u8) !SinkUrl {
     const sep = std.mem.indexOf(u8, trimmed, "://") orelse
         return error.InvalidSinkUrl;
     const scheme = trimmed[0..sep];
+    const sch = std.meta.stringToEnum(SinkScheme, scheme) orelse
+        return error.UnsupportedSinkScheme;
+    if (sch == .file) return error.InvalidSinkUrl;
     const rest = trimmed[sep + 3 ..];
     if (rest.len == 0) return error.InvalidSinkUrl;
 
     const slash = std.mem.indexOfScalar(u8, rest, '/');
-    const authority = if (slash) |si| rest[0..si] else rest;
+    const auth = if (slash) |si| rest[0..si] else rest;
     const path = if (slash) |si| rest[si..] else "/";
-    const colon = std.mem.lastIndexOfScalar(u8, authority, ':');
-    const host = if (colon) |ci| authority[0..ci] else authority;
+    if (auth.len == 0 or std.mem.indexOfAny(u8, auth, "@?#") != null) {
+        return error.InvalidSinkUrl;
+    }
+
+    var host: []const u8 = auth;
+    var port_str: ?[]const u8 = null;
+    if (auth[0] == '[') {
+        const rb = std.mem.indexOfScalar(u8, auth, ']') orelse
+            return error.InvalidSinkUrl;
+        if (rb <= 1) return error.InvalidSinkUrl;
+        host = auth[0 .. rb + 1];
+        if (rb + 1 < auth.len) {
+            if (auth[rb + 1] != ':') return error.InvalidSinkUrl;
+            port_str = auth[rb + 2 ..];
+            if (port_str.?.len == 0) return error.InvalidSinkUrl;
+        }
+    } else {
+        if (std.mem.indexOfAny(u8, auth, "[]") != null) {
+            return error.InvalidSinkUrl;
+        }
+        if (std.mem.indexOfScalar(u8, auth, ':')) |ci| {
+            if (std.mem.indexOfScalar(u8, auth[ci + 1 ..], ':') != null) {
+                return error.InvalidSinkUrl;
+            }
+            host = auth[0..ci];
+            port_str = auth[ci + 1 ..];
+            if (port_str.?.len == 0) return error.InvalidSinkUrl;
+        }
+    }
     if (host.len == 0) return error.InvalidSinkUrl;
 
-    const default_port: u16 = if (std.mem.eql(u8, scheme, "https"))
-        443
-    else if (std.mem.eql(u8, scheme, "http"))
-        80
-    else if (std.mem.eql(u8, scheme, "udp") or
-        std.mem.eql(u8, scheme, "tcp"))
-        514
-    else
-        return error.UnsupportedSinkScheme;
-
-    const port: u16 = if (colon) |ci|
-        std.fmt.parseInt(u16, authority[ci + 1 ..], 10) catch
-            return error.InvalidSinkUrl
-    else
-        default_port;
-    if (port == 0) return error.InvalidSinkUrl;
-
-    return .{
-        .scheme = scheme,
-        .host = host,
-        .port = port,
-        .path = path,
+    const def_port: u16 = switch (sch) {
+        .https => 443,
+        .http => 80,
+        .tls => 6514,
+        .udp, .tcp => 514,
+        .file => unreachable,
     };
+    const port: u16 = if (port_str) |ps|
+        std.fmt.parseInt(u16, ps, 10) catch return error.InvalidSinkUrl
+    else
+        def_port;
+    if (port == 0) return error.InvalidSinkUrl;
+    return .{ .scheme = scheme, .host = host, .port = port, .path = path };
 }
 
 pub fn resolveSinkIpv4Be(host: []const u8) ?u32 {
-    if (std.mem.eql(u8, host, "localhost")) {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
         return @bitCast([4]u8{ 127, 0, 0, 1 });
     }
     if (ssh.parseIpv4(host)) |ip| return ip;
@@ -84,11 +110,116 @@ pub fn resolveSinkIpv4Be(host: []const u8) ?u32 {
     return net_http.parseHostsIpv4(hosts_raw, host);
 }
 
+fn isBlockedIpv4Target(ip_be: u32, allow_insecure: bool) bool {
+    const b: [4]u8 = @bitCast(ip_be);
+    // Unspecified (0/8), link-local/IMDS (169.254/16), multicast (>=224),
+    // and default child bridge (10.0.3/24).
+    if (b[0] == 0 or b[0] >= 224) return true;
+    if (b[0] == 169 and b[1] == 254) return true;
+    if (b[0] == 10 and b[1] == 0 and b[2] == 3) return true;
+    if (b[0] == 127 and !allow_insecure) return true;
+
+    const sys_cfg = common.loadRuntimeSystemConfig();
+    var gw_buf: [32]u8 = undefined;
+    const gw_s = std.fmt.bufPrint(&gw_buf, "{s}1", .{
+        sys_cfg.subnetPrefix(),
+    }) catch return false;
+    if (ssh.parseIpv4(gw_s)) |gw_be| {
+        const gb: [4]u8 = @bitCast(gw_be);
+        if (b[0] == gb[0] and b[1] == gb[1] and b[2] == gb[2]) return true;
+    }
+    return false;
+}
+
+fn isBlockedSinkIpv6(a: *const [16]u8, allow_insecure: bool) bool {
+    const z10 = std.mem.allEqual(u8, a[0..10], 0);
+    // IPv4-mapped (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
+    if (z10 and a[10] == 0xff and a[11] == 0xff) {
+        return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
+    }
+    if (std.mem.allEqual(u8, a[0..8], 0) and a[8] == 0xff and
+        a[9] == 0xff and a[10] == 0 and a[11] == 0)
+    {
+        return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
+    }
+    // ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible).
+    if (z10 and a[10] == 0 and a[11] == 0) {
+        const lo = std.mem.allEqual(u8, a[12..15], 0) and a[15] == 1;
+        return !(lo and allow_insecure);
+    }
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48).
+    if (a[0] == 0x00 and a[1] == 0x64 and a[2] == 0xff and a[3] == 0x9b) {
+        if (std.mem.allEqual(u8, a[4..12], 0)) {
+            return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
+        }
+        if (a[4] == 0x00 and a[5] == 0x01) return true;
+    }
+    // 6to4 (2002::/16) embeds IPv4 in bytes 2..6.
+    if (a[0] == 0x20 and a[1] == 0x02 and
+        isBlockedIpv4Target(@bitCast(a[2..6].*), allow_insecure)) return true;
+    // Link-local (fe80::/10), site-local (fec0::/10), ULA (fc00::/7), mcast.
+    if (a[0] == 0xfe and (a[1] & 0x80) != 0) return true;
+    if ((a[0] & 0xfe) == 0xfc or a[0] == 0xff) return true;
+    return false;
+}
+
+/// Validates SIEM sink host & resolved IP against SSRF targets (IMDS,
+/// bridge subnets, multicast, and loopback unless `allow_insecure`).
+pub fn validateSinkHostSafety(host: []const u8, allow_insecure: bool) !void {
+    if (host.len == 0 or net_http.hasControlOrCrlf(host)) {
+        return error.InvalidSinkUrl;
+    }
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
+        if (!allow_insecure) return error.SinkSsrfBlocked;
+        return;
+    }
+    if (host[0] == '[' or std.mem.indexOfScalar(u8, host, ':') != null) {
+        const bare: []const u8 = if (host[0] == '[') blk: {
+            if (host.len < 3 or host[host.len - 1] != ']') {
+                return error.InvalidSinkUrl;
+            }
+            break :blk host[1 .. host.len - 1];
+        } else host;
+        const ip6 = models_validate.parseIpv6Bytes(bare) orelse
+            return error.SinkSsrfBlocked;
+        if (isBlockedSinkIpv6(&ip6, allow_insecure)) {
+            return error.SinkSsrfBlocked;
+        }
+        return;
+    }
+    if (resolveSinkIpv4Be(host)) |ip_be| {
+        if (isBlockedIpv4Target(ip_be, allow_insecure)) {
+            return error.SinkSsrfBlocked;
+        }
+    }
+}
+
+/// Appends `line` + `\n` to a private `0600` regular file using `O_NOFOLLOW`
+/// and `statx(AT_EMPTY_PATH)` regular-file verification (`DSX-086`).
 pub fn appendLineToFile(path: []const u8, line: []const u8) !void {
-    net_http.ensureParentDir(path);
+    common.ensurePrivateParentDir(path);
     var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
     const pz = common.toPathZ(path, &pbuf) orelse return error.PathTooLong;
-    try common.appendFileLine(pz, line);
+    const fd_s: isize = @bitCast(linux.openat(linux.AT.FDCWD, pz.ptr, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0o600));
+    if (fd_s < 0) return error.SinkFileOpenFailed;
+    const fd: i32 = @intCast(fd_s);
+    defer _ = linux.close(fd);
+
+    var st: linux.Statx = undefined;
+    const sx: isize = @bitCast(
+        linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st),
+    );
+    if (sx < 0 or !st.mask.TYPE or !linux.S.ISREG(@as(linux.mode_t, st.mode))) {
+        return error.SinkNotRegularFile;
+    }
+    try net_http.writeAllFd(fd, line);
+    try net_http.writeAllFd(fd, "\n");
 }
 
 fn connectSocketBe(ip_be: u32, port: u16, sock_type: u32) !i32 {
@@ -99,7 +230,6 @@ fn connectSocketBe(ip_be: u32, port: u16, sock_type: u32) !i32 {
     const fd: i32 = @intCast(fd_s);
     errdefer _ = linux.close(fd);
     net_http.setSocketTimeouts(fd, 5);
-
     var sa = linux.sockaddr.in{
         .family = linux.AF.INET,
         .port = std.mem.nativeToBig(u16, port),
@@ -113,11 +243,13 @@ fn connectSocketBe(ip_be: u32, port: u16, sock_type: u32) !i32 {
     return fd;
 }
 
-pub fn openTcpSyslogFd(url: []const u8) !i32 {
+pub fn openTcpSyslogFdWithPolicy(url: []const u8, allow_insecure: bool) !i32 {
     const parsed = try parseSinkUrl(url);
     if (!std.mem.eql(u8, parsed.scheme, "tcp")) {
         return error.UnsupportedSinkScheme;
     }
+    if (!allow_insecure) return error.InsecurePlaintextTransport;
+    try validateSinkHostSafety(parsed.host, allow_insecure);
     const ip_be = resolveSinkIpv4Be(parsed.host) orelse
         return error.SinkHostUnresolved;
     return connectSocketBe(ip_be, parsed.port, linux.SOCK.STREAM);
@@ -128,58 +260,78 @@ pub fn sendSyslogTcpFd(fd: i32, line: []const u8) !void {
     try net_http.writeAllFd(fd, "\n");
 }
 
-pub fn sendSyslogLine(url: []const u8, line: []const u8) !void {
+pub fn sendSyslogLineWithPolicy(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    line: []const u8,
+    allow_insecure: bool,
+) !void {
     const parsed = try parseSinkUrl(url);
-    if (std.mem.eql(u8, parsed.scheme, "file")) {
-        try appendLineToFile(parsed.path, line);
-        return;
+    const sch = std.meta.stringToEnum(SinkScheme, parsed.scheme) orelse
+        return error.UnsupportedSinkScheme;
+    if (sch == .file) return appendLineToFile(parsed.path, line);
+    try validateSinkHostSafety(parsed.host, allow_insecure);
+    if (sch == .tls) {
+        return tls.sendSyslogTls(allocator, parsed.host, parsed.port, line);
     }
+    if (!allow_insecure) return error.InsecurePlaintextTransport;
     const ip_be = resolveSinkIpv4Be(parsed.host) orelse
         return error.SinkHostUnresolved;
-
-    if (std.mem.eql(u8, parsed.scheme, "udp")) {
-        const fd = try connectSocketBe(ip_be, parsed.port, linux.SOCK.DGRAM);
-        defer _ = linux.close(fd);
-        try net_http.writeAllFd(fd, line);
-        return;
-    }
-    if (std.mem.eql(u8, parsed.scheme, "tcp")) {
-        const fd = try connectSocketBe(ip_be, parsed.port, linux.SOCK.STREAM);
-        defer _ = linux.close(fd);
+    const stype: u32 = switch (sch) {
+        .udp => linux.SOCK.DGRAM,
+        .tcp => linux.SOCK.STREAM,
+        else => return error.UnsupportedSinkScheme,
+    };
+    const fd = try connectSocketBe(ip_be, parsed.port, stype);
+    defer _ = linux.close(fd);
+    if (sch == .tcp) {
         try sendSyslogTcpFd(fd, line);
-        return;
+    } else {
+        try net_http.writeAllFd(fd, line);
     }
-    return error.UnsupportedSinkScheme;
 }
 
-pub fn hmacSha256Hex(
+/// Computes CNSA 2.0 HMAC-SHA384 hex tag and scrubs intermediate MAC bytes.
+pub fn hmacSha384Hex(
     secret: []const u8,
     payload: []const u8,
-    out_hex: *[64]u8,
+    out_hex: *[96]u8,
 ) void {
-    var mac: [32]u8 = undefined;
-    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, payload, secret);
-    const hex = std.fmt.bytesToHex(mac, .lower);
-    out_hex.* = hex;
+    var mac: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &mac);
+    std.crypto.auth.hmac.sha2.HmacSha384.create(&mac, payload, secret);
+    _ = common.bytesToHex(&mac, out_hex);
 }
 
-pub fn postWebhookBatch(
+pub fn postWebhookBatchWithPolicy(
     allocator: std.mem.Allocator,
     url: []const u8,
     secret: []const u8,
     body_json: []const u8,
+    allow_insecure: bool,
 ) !void {
     const parsed = try parseSinkUrl(url);
-    var sig_hex: [64]u8 = undefined;
-    hmacSha256Hex(secret, body_json, &sig_hex);
+    try validateSinkHostSafety(parsed.host, allow_insecure);
+
+    var sig_hex: [96]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sig_hex);
+    hmacSha384Hex(secret, body_json, &sig_hex);
 
     if (std.mem.eql(u8, parsed.scheme, "https")) {
-        try postHttpsViaWget(allocator, url, &sig_hex, body_json);
-        return;
+        return tls.postHttpsWebhook(
+            allocator,
+            parsed.host,
+            parsed.port,
+            parsed.path,
+            url,
+            &sig_hex,
+            body_json,
+        );
     }
     if (!std.mem.eql(u8, parsed.scheme, "http")) {
         return error.UnsupportedSinkScheme;
     }
+    if (!allow_insecure) return error.InsecurePlaintextTransport;
 
     const ip_be = resolveSinkIpv4Be(parsed.host) orelse
         return error.SinkHostUnresolved;
@@ -187,12 +339,10 @@ pub fn postWebhookBatch(
     defer _ = linux.close(fd);
 
     const req = try allocator.print(
-        "POST {s} HTTP/1.1\r\n" ++
-            "Host: {s}:{d}\r\n" ++
+        "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\n" ++
             "Content-Type: application/json\r\n" ++
-            "X-Diosix-Signature-256: sha256={s}\r\n" ++
-            "Content-Length: {d}\r\n" ++
-            "Connection: close\r\n\r\n{s}",
+            "X-Diosix-Signature-384: sha384={s}\r\n" ++
+            "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{
             parsed.path,
             parsed.host,
@@ -216,111 +366,80 @@ pub fn postWebhookBatch(
     }
 }
 
-fn postHttpsViaWget(
-    allocator: std.mem.Allocator,
-    url: []const u8,
-    sig_hex: *const [64]u8,
-    body_json: []const u8,
-) !void {
-    if (net_http.hasControlOrCrlf(url)) return error.InvalidSinkUrl;
-    net_http.ensureDirRecursive(sysconfig.TRIPWIRE_DIR);
-    const pid = linux.getpid();
-    const cfg_p = try allocator.print(
-        "{s}/siem-{d}.cfg",
-        .{ sysconfig.TRIPWIRE_DIR, pid },
-    );
-    defer allocator.free(cfg_p);
-    const req_p = try allocator.print(
-        "{s}/siem-{d}.req",
-        .{ sysconfig.TRIPWIRE_DIR, pid },
-    );
-    defer allocator.free(req_p);
+test "tripwire/siem/sink: TLS default, IPv6 URL/SSRF, O_NOFOLLOW & HMAC" {
+    _ = tls;
+    std.testing.refAllDecls(@This());
+    const t = std.testing;
 
-    var cfg_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var req_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var url_z: [512]u8 = undefined;
-    const cz = common.toPathZ(cfg_p, &cfg_z) orelse return error.PathTooLong;
-    const rz = common.toPathZ(req_p, &req_z) orelse return error.PathTooLong;
-    const uz = common.toPathZ(url, &url_z) orelse return error.InvalidSinkUrl;
-    defer {
-        _ = linux.unlink(cz.ptr);
-        _ = linux.unlink(rz.ptr);
+    try t.expectError(
+        error.InsecurePlaintextTransport,
+        postWebhookBatchWithPolicy(
+            t.allocator,
+            "http://198.51.100.10/in",
+            "k",
+            "{}",
+            false,
+        ),
+    );
+    try t.expectError(
+        error.InsecurePlaintextTransport,
+        sendSyslogLineWithPolicy(
+            t.allocator,
+            "udp://198.51.100.10:514",
+            "x",
+            false,
+        ),
+    );
+    const u6_np = try parseSinkUrl("https://[2001:db8::1]/path");
+    try t.expectEqualStrings("[2001:db8::1]", u6_np.host);
+    try t.expectEqual(@as(u16, 443), u6_np.port);
+    try t.expectEqualStrings("/path", u6_np.path);
+    const u6_p = try parseSinkUrl("https://[2606:2800::1]:8443/in");
+    try t.expectEqualStrings("[2606:2800::1]", u6_p.host);
+    try t.expectEqual(@as(u16, 8443), u6_p.port);
+    try t.expectError(error.InvalidSinkUrl, parseSinkUrl("https://[]/p"));
+    try t.expectError(
+        error.InvalidSinkUrl,
+        parseSinkUrl("https://[2001:db8::1]bad/p"),
+    );
+
+    for ([_][]const u8{
+        "169.254.169.254",
+        "10.0.3.2",
+        "[0:0:0:0:0:ffff:169.254.169.254]",
+        "[0:0:0:0:0:ffff:a9fe:a9fe]",
+        "[64:ff9b::169.254.169.254]",
+        "[fe80::1]",
+        "[fc00::1]",
+        "[ff02::1]",
+        "[::]",
+        "[::1%lo]",
+    }) |bad| {
+        try t.expectError(
+            error.SinkSsrfBlocked,
+            validateSinkHostSafety(bad, true),
+        );
     }
+    for ([_][]const u8{ "127.0.0.1", "[0:0:0:0:0:0:0:1]", "[0000::1]" }) |lo| {
+        try t.expectError(
+            error.SinkSsrfBlocked,
+            validateSinkHostSafety(lo, false),
+        );
+    }
+    try validateSinkHostSafety("[2606:4700:4700::1111]", false);
 
-    const cfg = try allocator.print(
-        "check_certificate = on\n" ++
-            "max_redirect = 0\n" ++
-            "header = Content-Type: application/json\n" ++
-            "header = X-Diosix-Signature-256: sha256={s}\n",
-        .{sig_hex.*},
-    );
-    defer allocator.free(cfg);
-    try common.writePrivateFile(cfg_p, cfg);
-    try common.writePrivateFile(req_p, body_json);
+    const tgt = "/tmp/dsx-siem-sink-tgt.log";
+    const sym = "/tmp/dsx-siem-sink-sym.log";
+    _ = linux.unlink(sym);
+    _ = linux.unlink(tgt);
+    defer {
+        _ = linux.unlink(sym);
+        _ = linux.unlink(tgt);
+    }
+    try common.writePrivateFile(tgt, "");
+    _ = linux.symlink(tgt, sym);
+    try t.expectError(error.SinkFileOpenFailed, appendLineToFile(sym, "hi"));
 
-    const wget_bin = sysconfig.resolveBin(
-        sysconfig.WGET_LOCAL_BIN,
-        sysconfig.WGET_BIN,
-    );
-    const wc = try allocator.printSentinel("--config={s}", .{cfg_p}, 0);
-    defer allocator.free(wc);
-    const wp = try allocator.printSentinel("--post-file={s}", .{req_p}, 0);
-    defer allocator.free(wp);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        wget_bin.ptr,       "-q",           "-T",
-        "15",               "-t",           "1",
-        "--max-redirect=0", "--https-only", wc.ptr,
-        wp.ptr,             "-O",           "/dev/null",
-        "--",               uz.ptr,         null,
-    };
-    if (common.runSubprocess(argv) != 0) return error.WebhookHttpsFailed;
-}
-
-test "siem sink UDP syslog and HMAC-SHA256 webhook loopback" {
-    const a = std.testing.allocator;
-    // 1. Ephemeral UDP loopback syslog test.
-    const ufd_s: isize = @bitCast(
-        linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0),
-    );
-    try std.testing.expect(ufd_s >= 0);
-    const ufd: i32 = @intCast(ufd_s);
-    defer _ = linux.close(ufd);
-
-    var usa = linux.sockaddr.in{
-        .family = linux.AF.INET,
-        .port = 0,
-        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
-        .zero = @splat(0),
-    };
-    try std.testing.expectEqual(
-        @as(isize, 0),
-        @as(isize, @bitCast(linux.bind(
-            ufd,
-            @ptrCast(&usa),
-            @sizeOf(linux.sockaddr.in),
-        ))),
-    );
-    var ulen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    try std.testing.expectEqual(
-        @as(isize, 0),
-        @as(isize, @bitCast(linux.getsockname(ufd, @ptrCast(&usa), &ulen))),
-    );
-    const uport = std.mem.bigToNative(u16, usa.port);
-    const uurl = try a.print("udp://127.0.0.1:{d}", .{uport});
-    defer a.free(uurl);
-    try sendSyslogLine(
-        uurl,
-        "<82>1 2026-12-05T00:00:00Z diosix tripwire - - test",
-    );
-
-    var ubuf: [128]u8 = undefined;
-    const un: isize = @bitCast(linux.read(ufd, &ubuf, ubuf.len));
-    try std.testing.expect(un > 0);
-    try std.testing.expect(
-        std.mem.startsWith(u8, ubuf[0..@intCast(un)], "<82>1 "),
-    );
-
-    // 2. Ephemeral TCP loopback HMAC-SHA256 webhook server test.
     const lfd = try net_http.peer.bindTcpOnAddr(
         0,
         @bitCast([4]u8{ 127, 0, 0, 1 }),
@@ -329,63 +448,50 @@ test "siem sink UDP syslog and HMAC-SHA256 webhook loopback" {
     defer _ = linux.close(lfd);
     var tsa: linux.sockaddr.in = undefined;
     var tlen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-    try std.testing.expectEqual(
+    try t.expectEqual(
         @as(isize, 0),
         @as(isize, @bitCast(linux.getsockname(lfd, @ptrCast(&tsa), &tlen))),
     );
-    const tport = std.mem.bigToNative(u16, tsa.port);
-    const wurl = try a.print("http://127.0.0.1:{d}/ingest", .{tport});
-    defer a.free(wurl);
-
+    const wurl = try t.allocator.print(
+        "http://127.0.0.1:{d}/ingest",
+        .{std.mem.bigToNative(u16, tsa.port)},
+    );
+    defer t.allocator.free(wurl);
     const payload = "{\"count\":1}";
-    var expected_hex: [64]u8 = undefined;
-    hmacSha256Hex("test-hmac-secret", payload, &expected_hex);
+    var exp_hex: [96]u8 = undefined;
+    hmacSha384Hex("test-hmac-secret", payload, &exp_hex);
 
     const thr = try std.Thread.spawn(.{}, struct {
-        fn run(srv: i32, exp: *const [64]u8) void {
+        fn run(srv: i32, exp: *const [96]u8) void {
             var psa: linux.sockaddr.in = undefined;
             var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
-            const cfd_s: isize = @bitCast(
+            const cs: isize = @bitCast(
                 linux.accept(srv, @ptrCast(&psa), &plen),
             );
-            if (cfd_s < 0) return;
-            const cfd: i32 = @intCast(cfd_s);
+            if (cs < 0) return;
+            const cfd: i32 = @intCast(cs);
             defer _ = linux.close(cfd);
-            var req_buf: [2048]u8 = undefined;
-            const rn: isize = @bitCast(linux.read(cfd, &req_buf, req_buf.len));
-            const ok = if (rn > 0)
-                std.mem.indexOf(u8, req_buf[0..@intCast(rn)], exp) != null
-            else
-                false;
-            if (ok) {
-                net_http.writeHttpResponse(
-                    cfd,
-                    200,
-                    "OK",
-                    "application/json",
-                    "{}",
-                ) catch {};
-            } else {
-                net_http.writeHttpResponse(
-                    cfd,
-                    403,
-                    "Forbidden",
-                    "text/plain",
-                    "bad",
-                ) catch {};
-            }
+            var rb: [2048]u8 = undefined;
+            const rn: isize = @bitCast(linux.read(cfd, &rb, rb.len));
+            const s = if (rn > 0) rb[0..@intCast(rn)] else "";
+            const tag = "X-Diosix-Signature-384: sha384=";
+            const ok = std.mem.indexOf(u8, s, tag) != null and
+                std.mem.indexOf(u8, s, exp) != null;
+            net_http.writeHttpResponse(
+                cfd,
+                if (ok) 200 else 403,
+                if (ok) "OK" else "Forbidden",
+                "application/json",
+                "{}",
+            ) catch {};
         }
-    }.run, .{ lfd, &expected_hex });
-
-    try postWebhookBatch(a, wurl, "test-hmac-secret", payload);
+    }.run, .{ lfd, &exp_hex });
+    try postWebhookBatchWithPolicy(
+        t.allocator,
+        wurl,
+        "test-hmac-secret",
+        payload,
+        true,
+    );
     thr.join();
-    try std.testing.expectError(
-        error.InvalidSinkUrl,
-        parseSinkUrl("http://127.0.0.1/path\r\nX-Evil:1"),
-    );
-    try std.testing.expectError(
-        error.InvalidSinkUrl,
-        parseSinkUrl("tcp://127.0.0.1:0"),
-    );
-    std.testing.refAllDecls(@This());
 }

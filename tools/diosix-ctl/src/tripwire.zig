@@ -18,6 +18,7 @@ pub const siem = @import("tripwire/siem.zig");
 pub const siem_cli = @import("tripwire/siem/cli.zig");
 pub const ids = @import("tripwire/ids.zig");
 pub const decoy = @import("tripwire/decoy.zig");
+pub const watchdog = @import("tripwire/watchdog.zig");
 pub const dns_mod = @import("dns.zig");
 
 const printStr = common.printStr;
@@ -36,6 +37,7 @@ const Subcommand = enum {
     ids,
     decoy,
     dns,
+    watchdog,
     help,
     @"--help",
     @"-h",
@@ -59,6 +61,7 @@ pub fn printUsage() void {
         \\  ids [--scan] [--json]             Inspect M-mode flow/heartbeat IDS
         \\  decoy <deploy|serve|status>       Manage zero-trust decoy service VM
         \\  dns <serve|status|allow|canary>   Manage DNS canary & exfil guard
+        \\  watchdog <serve|--daemon|status>  Isolated non-network trap watchdog
         \\
     , .{exe});
 }
@@ -323,6 +326,7 @@ pub fn cmdTripwire(
         .ids => ids.cmdIds(allocator, client, args[1..], json_mode),
         .decoy => decoy.cmdDecoy(allocator, client, args[1..], json_mode),
         .dns => dns_mod.cmdDns(client, args[1..]) catch {},
+        .watchdog => watchdog.cmdWatchdog(client, args[1..]) catch {},
         .help, .@"--help", .@"-h" => printUsage(),
     }
 }
@@ -337,6 +341,7 @@ test "tripwire: submodules wired and enum dispatch complete" {
     _ = siem_cli;
     _ = ids;
     _ = decoy;
+    _ = watchdog;
     _ = dns_mod;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(

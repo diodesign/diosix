@@ -58,95 +58,70 @@ fn listVirtualDisks(json_mode: bool) void {
         );
     }
 
-    const dir_res = linux.open(
-        dir_z.ptr,
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
-        0,
-    );
-    const dir_signed: isize = @bitCast(dir_res);
-    if (dir_signed >= 0) {
-        const dir_fd: i32 = @intCast(dir_signed);
-        defer _ = linux.close(dir_fd);
+    if (common.DirReader.open(disks_dir)) |dir_val| {
+        var reader = dir_val;
+        defer reader.close();
+        while (reader.nextName()) |dname| {
+            if (std.mem.eql(u8, dname, ".") or
+                std.mem.eql(u8, dname, "..")) continue;
 
-        var dents_buf: [disk.DIRENT_BUF_BYTES]u8 = undefined;
-        while (true) {
-            const nread_res = linux.getdents64(
-                dir_fd,
-                &dents_buf,
-                dents_buf.len,
-            );
-            const nread: isize = @bitCast(nread_res);
-            if (nread <= 0) break;
+            var file_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+            const file_z = disk.joinPathZ(
+                &file_z_buf,
+                disks_dir,
+                dname,
+            ) orelse {
+                common.printFmt(
+                    "Error: Path too long for '{s}'.\n",
+                    .{dname},
+                );
+                continue;
+            };
+            const file_path: []const u8 = file_z;
 
-            var pos: usize = 0;
-            const total: usize = @intCast(nread);
-            while (pos < total) {
-                const dent: *const common.LinuxDirent64 =
-                    @ptrCast(@alignCast(&dents_buf[pos]));
-                pos += dent.d_reclen;
-                const dname_ptr: [*:0]const u8 = @ptrCast(&dent.d_name);
-                const dname = std.mem.span(dname_ptr);
-                if (std.mem.eql(u8, dname, ".") or
-                    std.mem.eql(u8, dname, "..")) continue;
+            const size_mb = disk.fileSizeBytes(file_z.ptr) / MIB_BYTES;
+            const fmt_str = detectDiskFormat(file_z.ptr);
+            var att_buf: [disk.ATTACHED_LABEL_BYTES]u8 = undefined;
+            const att_str = findAttachedGuest(file_path, &att_buf);
 
-                var file_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-                const file_z = disk.joinPathZ(
-                    &file_z_buf,
-                    disks_dir,
-                    dname,
-                ) orelse {
-                    common.printFmt(
-                        "Error: Path too long for '{s}'.\n",
-                        .{dname},
-                    );
-                    continue;
-                };
-                const file_path: []const u8 = file_z;
-
-                const size_mb = disk.fileSizeBytes(file_z.ptr) / MIB_BYTES;
-                const fmt_str = detectDiskFormat(file_z.ptr);
-                var att_buf: [disk.ATTACHED_LABEL_BYTES]u8 = undefined;
-                const att_str = findAttachedGuest(file_path, &att_buf);
-
-                if (json_mode) {
-                    if (!first_json) {
-                        json_out.append(allocator, ',') catch continue;
-                    }
-                    first_json = false;
-                    json_out.appendSlice(allocator, "{\"name\":\"") catch
-                        continue;
-                    common.writeJsonEscaped(&json_out, allocator, dname) catch
-                        continue;
-                    const sz_part = allocator.print(
-                        "\",\"size_mb\":{d},\"format\":\"",
-                        .{size_mb},
-                    ) catch continue;
-                    defer allocator.free(sz_part);
-                    json_out.appendSlice(allocator, sz_part) catch continue;
-                    common.writeJsonEscaped(&json_out, allocator, fmt_str) catch
-                        continue;
-                    json_out.appendSlice(
-                        allocator,
-                        "\",\"attached_vm\":\"",
-                    ) catch continue;
-                    common.writeJsonEscaped(&json_out, allocator, att_str) catch
-                        continue;
-                    json_out.appendSlice(allocator, "\",\"path\":\"") catch
-                        continue;
-                    common.writeJsonEscaped(
-                        &json_out,
-                        allocator,
-                        file_path,
-                    ) catch continue;
-                    json_out.appendSlice(allocator, "\"}") catch continue;
-                } else {
-                    var size_buf: [disk.SIZE_STR_BYTES]u8 = undefined;
-                    const size_str = disk.formatSizeMb(&size_buf, size_mb);
-                    common.printFmt(
-                        "{s:<21} {s:<10} {s:<8} {s:<18} {s}\n",
-                        .{ dname, size_str, fmt_str, att_str, file_path },
-                    );
+            if (json_mode) {
+                if (!first_json) {
+                    json_out.append(allocator, ',') catch continue;
                 }
+                first_json = false;
+                json_out.appendSlice(allocator, "{\"name\":\"") catch
+                    continue;
+                common.writeJsonEscaped(&json_out, allocator, dname) catch
+                    continue;
+                const sz_part = allocator.print(
+                    "\",\"size_mb\":{d},\"format\":\"",
+                    .{size_mb},
+                ) catch continue;
+                defer allocator.free(sz_part);
+                json_out.appendSlice(allocator, sz_part) catch continue;
+                common.writeJsonEscaped(&json_out, allocator, fmt_str) catch
+                    continue;
+                json_out.appendSlice(
+                    allocator,
+                    "\",\"attached_vm\":\"",
+                ) catch continue;
+                common.writeJsonEscaped(&json_out, allocator, att_str) catch
+                    continue;
+                json_out.appendSlice(allocator, "\",\"path\":\"") catch
+                    continue;
+                common.writeJsonEscaped(
+                    &json_out,
+                    allocator,
+                    file_path,
+                ) catch continue;
+                json_out.appendSlice(allocator, "\"}") catch continue;
+            } else {
+                var size_buf: [disk.SIZE_STR_BYTES]u8 = undefined;
+                const size_str = disk.formatSizeMb(&size_buf, size_mb);
+                common.printFmt(
+                    "{s:<21} {s:<10} {s:<8} {s:<18} {s}\n",
+                    .{ dname, size_str, fmt_str, att_str, file_path },
+                );
             }
         }
     }
@@ -232,7 +207,11 @@ fn diskInfo(args: []const [*:0]const u8) void {
         return;
     };
 
-    const fd_res = linux.open(file_z.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd_res = linux.open(
+        file_z.ptr,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
     const fd_signed: isize = @bitCast(fd_res);
     if (fd_signed < 0) {
         common.printFmt(
@@ -314,13 +293,26 @@ fn diskResize(exe_name: []const u8, args: []const [*:0]const u8) void {
         return;
     };
     const size_mb = common.parseMemorySizeMb(size_str);
-    const size_bytes: u64 = @as(u64, size_mb) * MIB_BYTES;
+    const size_bytes = disk.checkedDiskSizeBytes(size_mb) orelse {
+        common.printStr("Error: Invalid or overflowing disk size.\n");
+        return;
+    };
 
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const path = resolveDiskPath(disk_name, &path_buf) orelse {
         common.printStr("Error: Invalid disk name or path.\n");
         return;
     };
+    var att_buf: [disk.ATTACHED_LABEL_BYTES]u8 = undefined;
+    const att_str = findAttachedGuest(path, &att_buf);
+    if (!std.mem.eql(u8, att_str, "-")) {
+        common.printFmt(
+            "Error: Cannot resize virtual disk '{s}': currently " ++
+                "attached to running VM '{s}'. Stop the VM first.\n",
+            .{ disk_name, att_str },
+        );
+        return;
+    }
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const z_path = common.toPathZ(path, &z_buf) orelse {
         disk.reportPathTooLong();

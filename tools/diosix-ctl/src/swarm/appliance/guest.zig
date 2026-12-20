@@ -9,6 +9,7 @@ const api = @import("../../api.zig");
 const capture = @import("../../agent/autonomy/capture.zig");
 const charter = @import("../../charter.zig");
 const charter_crypto = @import("../../charter/crypto.zig");
+const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const pkg_mission = @import("../../pkg/mission.zig");
@@ -128,7 +129,10 @@ pub fn verifySignedScriptBytes(
             return error.CharterHashMismatch;
         }
     }
-    if (!charter.verifyCharterSignature(parsed, mmode_pk_opt)) {
+    // DSX-038: require an explicit M-mode or pinned Principal pubkey; never
+    // fall back to verifying against the bundle's own self-embedded pubkey.
+    const verify_pk = mmode_pk_opt orelse return error.MissingPinnedPrincipal;
+    if (!charter.verifyCharterSignature(parsed, verify_pk)) {
         return error.InvalidCharterSignature;
     }
 
@@ -208,7 +212,13 @@ const SealedAnchor = struct {
 };
 
 fn waitForSealedAnchor(client: *api.DiosixClient) !SealedAnchor {
-    if (client.dev_fd == null) return .{};
+    if (client.dev_fd == null) {
+        // DSX-038: non-root / dev_fd==null path MUST fail closed unless a
+        // pinned Principal pubkey exists on `/etc/diosix/principal.pub`.
+        const pinned = charter_ops.loadPinnedPrincipalKey() orelse
+            return error.MissingPinnedPrincipal;
+        return .{ .hash = null, .pk = pinned };
+    }
     var attempt: usize = 0;
     while (attempt < 150) : (attempt += 1) {
         if (client.getCharter()) |hv_c| {
@@ -219,6 +229,10 @@ fn waitForSealedAnchor(client: *api.DiosixClient) !SealedAnchor {
                         out.pk = hv_m.principal_pubkey;
                     }
                 } else |_| {}
+                if (out.pk == null) {
+                    out.pk = charter_ops.loadPinnedPrincipalKey();
+                }
+                if (out.pk == null) return error.MissingPinnedPrincipal;
                 return out;
             }
         } else |_| {}
@@ -434,11 +448,24 @@ test "swarm/appliance/guest: signed startup verification and tamper checks" {
     const parsed = try t.allocator.create(charter.ParsedCharter);
     defer t.allocator.destroy(parsed);
     try charter.parseCharterTomlInto(signed, parsed);
+    const pk_bytes = parsed.decodePrincipalPubkey().?;
+    // DSX-038: null (self-embedded) pubkey MUST be rejected.
+    try t.expectError(
+        error.MissingPinnedPrincipal,
+        verifySignedScriptBytes(
+            t.allocator,
+            signed,
+            parsed.sha384_bytes,
+            null,
+            "startup/stewards/ops-steward.sh",
+            script,
+        ),
+    );
     try verifySignedScriptBytes(
         t.allocator,
         signed,
         parsed.sha384_bytes,
-        null,
+        &pk_bytes,
         "startup/stewards/ops-steward.sh",
         script,
     );
@@ -448,7 +475,7 @@ test "swarm/appliance/guest: signed startup verification and tamper checks" {
             t.allocator,
             signed,
             parsed.sha384_bytes,
-            null,
+            &pk_bytes,
             "startup/stewards/ops-steward.sh",
             "#!/bin/sh\necho evil\n",
         ),
@@ -461,7 +488,7 @@ test "swarm/appliance/guest: signed startup verification and tamper checks" {
             t.allocator,
             signed,
             bad_h,
-            null,
+            &pk_bytes,
             "startup/stewards/ops-steward.sh",
             script,
         ),
