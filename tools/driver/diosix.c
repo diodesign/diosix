@@ -21,6 +21,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/sched/signal.h>
+#include <linux/string.h>
 #include <asm/sbi.h>
 
 #include "diosix.h"
@@ -116,7 +117,10 @@ static long handle_run_guest(unsigned long arg)
             goto out_free_sbi;
         }
         if (kargs.elf_size <= DIOSIX_MAX_EXACT_ALLOC_SIZE) {
-            elf_kbuf = alloc_pages_exact(kargs.elf_size, GFP_KERNEL);
+            elf_kbuf = alloc_pages_exact(
+                kargs.elf_size,
+                GFP_KERNEL | __GFP_ZERO
+            );
             if (elf_kbuf) {
                 elf_pa = virt_to_phys(elf_kbuf);
             }
@@ -126,7 +130,7 @@ static long handle_run_guest(unsigned long arg)
                 diosix_dev.this_device,
                 kargs.elf_size,
                 &elf_dma_handle,
-                GFP_KERNEL
+                GFP_KERNEL | __GFP_ZERO
             );
             if (elf_kbuf) {
                 elf_is_dma = true;
@@ -149,7 +153,7 @@ static long handle_run_guest(unsigned long arg)
             ret_val = -EFAULT;
             goto out_free_elf;
         }
-        dtb_kbuf = alloc_pages_exact(kargs.dtb_size, GFP_KERNEL);
+        dtb_kbuf = alloc_pages_exact(kargs.dtb_size, GFP_KERNEL | __GFP_ZERO);
         if (!dtb_kbuf) {
             ret_val = -ENOMEM;
             goto out_free_elf;
@@ -189,10 +193,13 @@ static long handle_run_guest(unsigned long arg)
     ret_val = ret.value;
 
 out_free_dtb:
-    if (dtb_kbuf)
+    if (dtb_kbuf) {
+        memzero_explicit(dtb_kbuf, kargs.dtb_size);
         free_pages_exact(dtb_kbuf, kargs.dtb_size);
+    }
 out_free_elf:
     if (elf_kbuf) {
+        memzero_explicit(elf_kbuf, kargs.elf_size);
         if (elf_is_dma) {
             dma_free_coherent(
                 diosix_dev.this_device,
@@ -205,7 +212,7 @@ out_free_elf:
         }
     }
 out_free_sbi:
-    kfree(sbi_args);
+    kfree_sensitive(sbi_args);
     return ret_val;
 }
 
@@ -227,6 +234,10 @@ static long handle_wait_event(unsigned long arg)
     }
     if (wargs.flags & ~(DIOSIX_WAIT_FLAG_NONBLOCK |
                         DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG)) {
+        kfree(kev);
+        return -EINVAL;
+    }
+    if (wargs.target_cid >= DIOSIX_MAX_USER_CID_EXCL) {
         kfree(kev);
         return -EINVAL;
     }
@@ -374,9 +385,16 @@ static struct miscdevice diosix_dev = {
 
 static int __init diosix_init(void)
 {
-    int ret = misc_register(&diosix_dev);
+    int ret = diosix_child_mem_init();
+    if (ret) {
+        pr_err("diosix: failed to allocate child_mem unmap buffer\n");
+        return ret;
+    }
+
+    ret = misc_register(&diosix_dev);
     if (ret) {
         pr_err("diosix: failed to register /dev/diosix device\n");
+        diosix_child_mem_exit();
         return ret;
     }
     dma_coerce_mask_and_coherent(diosix_dev.this_device, DMA_BIT_MASK(64));
@@ -385,6 +403,7 @@ static int __init diosix_init(void)
     ret = init_diosix_net();
     if (ret) {
         misc_deregister(&diosix_dev);
+        diosix_child_mem_exit();
         return ret;
     }
     return 0;
@@ -394,6 +413,7 @@ static void __exit diosix_exit(void)
 {
     cleanup_diosix_net();
     misc_deregister(&diosix_dev);
+    diosix_child_mem_exit();
     pr_info("diosix: /dev/diosix device unregistered\n");
 }
 

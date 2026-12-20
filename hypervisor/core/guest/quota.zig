@@ -161,11 +161,57 @@ fn computeParentAvailRamPages(
     return ceil.quotas.max_ram_pages -| (own_used +| other_com);
 }
 
+fn checkedLogicalRangeBytes(
+    target: *const guest_mod.Guest,
+    pages_u64: u64,
+) !usize {
+    const pages = std.math.cast(usize, pages_u64) orelse
+        return error.InvalidParam;
+    const bytes = std.math.mul(usize, pages, physmem.PageSize) catch
+        return error.InvalidParam;
+    const end_gpa = std.math.add(usize, target.space.base_gpa, bytes) catch
+        return error.InvalidParam;
+    const sbi_core = @import("../sbi.zig");
+    const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
+    const cap: usize = if (target.space.base_hpa == 0)
+        @min(sbi_core.DIOSIX_CHILD_MEM_BASE, sv39x4.MAX_GPA)
+    else
+        sv39x4.MAX_GPA;
+    if (end_gpa > cap) return error.InvalidParam;
+    return bytes;
+}
+
+fn clampedRamRangeBytes(target: *const guest_mod.Guest, pages: usize) usize {
+    const sbi_core = @import("../sbi.zig");
+    const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
+    const cap: usize = if (target.space.base_hpa == 0)
+        @min(sbi_core.DIOSIX_CHILD_MEM_BASE, sv39x4.MAX_GPA)
+    else
+        sv39x4.MAX_GPA;
+    const max_span = cap -| target.space.base_gpa;
+    const raw = std.math.mul(usize, pages, physmem.PageSize) catch max_span;
+    return @min(raw, max_span);
+}
+
 fn applyQuotaToTarget(
     target: *guest_mod.Guest,
     ceil: *guest_mod.Guest,
     args: sbi.QuotaArgs,
 ) !void {
+    const ceil_ql = ceil.quota_lock.lock();
+    const tgt_ql = if (target != ceil) target.quota_lock.lock() else 0;
+    var locks_held = true;
+    defer if (locks_held) {
+        if (target != ceil) target.quota_lock.unlock(tgt_ql);
+        ceil.quota_lock.unlock(ceil_ql);
+    };
+
+    const validated_log_bytes: ?usize = if (!target.is_dma_trusted and
+        !target.hasAnyVcoreStarted() and args.logical_ram_pages > 0)
+        try checkedLogicalRangeBytes(target, args.logical_ram_pages)
+    else
+        null;
+
     if (args.pcpu_quota_pct > 0) {
         if (target != ceil) {
             const max_child_pct = maxChildPcpuPct(ceil);
@@ -229,14 +275,7 @@ fn applyQuotaToTarget(
         }
     }
 
-    if (!target.is_dma_trusted and !target.hasAnyVcoreStarted() and
-        args.logical_ram_pages > 0)
-    {
-        const log_bytes = std.math.mul(
-            usize,
-            @intCast(args.logical_ram_pages),
-            physmem.PageSize,
-        ) catch std.math.maxInt(usize);
+    if (validated_log_bytes) |log_bytes| {
         target.space.setRangeSize(log_bytes);
     }
 
@@ -263,34 +302,39 @@ fn applyQuotaToTarget(
                 clamped,
                 .release,
             );
-            const max_bytes = std.math.mul(
-                usize,
-                clamped,
-                physmem.PageSize,
-            ) catch std.math.maxInt(usize);
+            const max_bytes = clampedRamRangeBytes(target, clamped);
             if (target.space.range_size == 0 or
                 target.space.range_size > max_bytes)
             {
                 target.space.setRangeSize(max_bytes);
             }
         } else {
-            if (target.is_dma_trusted and !target.hasAnyVcoreStarted() and
-                target.space.mode == .h_paging)
-            {
+            const need_contig_ram = !target.hasAnyVcoreStarted() and
+                ((target.is_dma_trusted and target.space.mode == .h_paging) or
+                    target.space.mode == .pmp_fallback);
+            if (need_contig_ram) {
                 if (target.space.is_ram_allocated and
                     target.space.allocated_pages != req_ram)
                 {
-                    target.releaseQuota(target.space.allocated_pages, 0);
-                    target.space.releaseIdentityRam();
+                    // Release quota locks before remote TLB shootdown inside
+                    // releaseIdentityRam to prevent cross-hart lock inversions,
+                    // then release ONLY the exact pages atomically claimed.
+                    target.quota_lock.unlock(tgt_ql);
+                    ceil.quota_lock.unlock(ceil_ql);
+                    locks_held = false;
+                    const rel_pages = target.space.releaseIdentityRam();
+                    if (rel_pages > 0) target.releaseQuota(rel_pages, 0);
+                    return applyQuotaToTarget(target, ceil, args);
                 }
                 if (!target.space.is_ram_allocated) {
                     const hpa_base = physmem.allocContiguousPages(
                         req_ram,
                     ) catch return error.OutOfMemory;
-                    target.space.configureIdentityRam(
-                        hpa_base,
-                        req_ram,
-                    ) catch |err| {
+                    const cfg_res = if (target.space.mode == .pmp_fallback)
+                        target.space.configurePmpRam(hpa_base, req_ram)
+                    else
+                        target.space.configureIdentityRam(hpa_base, req_ram);
+                    cfg_res catch |err| {
                         for (0..req_ram) |i| {
                             physmem.decrementPageRef(
                                 hpa_base + (i * physmem.PageSize),
@@ -298,6 +342,8 @@ fn applyQuotaToTarget(
                         }
                         return if (err == error.OutOfMemory)
                             error.OutOfMemory
+                        else if (err == error.AccessDenied)
+                            error.AccessDenied
                         else
                             error.InvalidParam;
                     };
@@ -319,12 +365,8 @@ fn applyQuotaToTarget(
             if (!target.is_dma_trusted and !target.hasAnyVcoreStarted() and
                 args.logical_ram_pages == 0)
             {
-                const max_bytes = std.math.mul(
-                    usize,
-                    req_ram,
-                    physmem.PageSize,
-                ) catch std.math.maxInt(usize);
-                target.space.setRangeSize(max_bytes);
+                const clamped_b = clampedRamRangeBytes(target, req_ram);
+                target.space.setRangeSize(clamped_b);
             }
 
             const pmp_in_use = if (target.space.mode == .pmp_fallback and
@@ -339,6 +381,9 @@ fn applyQuotaToTarget(
             );
             const in_use = @max(cur_used, pmp_in_use);
             if (in_use > target.quotas.max_ram_pages) {
+                target.quota_lock.unlock(tgt_ql);
+                ceil.quota_lock.unlock(ceil_ql);
+                locks_held = false;
                 onMemoryPoolExhausted(target);
                 return;
             }
@@ -356,7 +401,7 @@ fn applyQuotaToTarget(
         }
         @atomicStore(usize, &target.quotas.max_vcpus, max_v, .release);
         if (target != ceil) {
-            const cur_vcpus = target.vcores.count();
+            const cur_vcpus = target.getVcoreCount();
             if (!target.hasAnyVcoreStarted() and
                 target.quotas.max_vcpus > cur_vcpus)
             {
@@ -426,6 +471,10 @@ pub fn setQuota(self: *guest_mod.Guest, args: sbi.QuotaArgs) !void {
     } else if (args.target_cid >= sbi.CID_FIRST_CHILD) {
         if (self.acquireGuestByCid(args.target_cid)) |child| {
             defer child.releaseRef();
+            const need_guard =
+                child.is_dma_trusted or child.space.mode == .pmp_fallback;
+            if (need_guard) child.space.acquireRamReconfig();
+            defer if (need_guard) child.space.releaseRamReconfig();
             try applyQuotaToTarget(child, self, args);
         } else {
             return error.InvalidParam;
@@ -439,5 +488,6 @@ test "guest quota management, manifest, and VMID double-free guard" {
     _ = manifest_mod;
     _ = vmid_mod;
     _ = accounting_mod;
+    _ = @import("quota/tests.zig");
     std.testing.refAllDecls(@This());
 }

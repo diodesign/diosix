@@ -11,6 +11,7 @@ const guest = @import("../guest.zig");
 const scheduler = @import("../scheduler.zig");
 const physmem = @import("../physmem.zig");
 const sbi_core = @import("../sbi.zig");
+const ipc = @import("ipc.zig");
 const interface = @import("interface").sbi;
 const arch = @import("interface").riscv;
 
@@ -21,10 +22,14 @@ pub const CharterState = state.CharterState;
 pub const resetCharterForTest = state.resetCharterForTest;
 pub const isCharterSealed = state.isCharterSealed;
 pub const isStewardCharterSealed = state.isStewardCharterSealed;
+pub const beginSealBarrier = state.beginSealBarrier;
+pub const endSealBarrier = state.endSealBarrier;
+pub const isSealingInProgress = state.isSealingInProgress;
 pub const rootHasStewardChild = state.rootHasStewardChild;
 pub const syncCharterHashFromMission = state.syncCharterHashFromMission;
 pub const incrementFailoverEpoch = state.incrementFailoverEpoch;
 pub const clearStewardVote = state.clearStewardVote;
+pub const hasQuorumOp = state.hasQuorumOp;
 pub const checkAndConsumeQuorumOp = state.checkAndConsumeQuorumOp;
 pub const checkAndConsumeQuorumOpAux = state.checkAndConsumeQuorumOpAux;
 
@@ -38,6 +43,26 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
 
 pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.SEAL_CHARTER,
+            a1,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    if (g.hasParent() and !g.is_steward) {
+        if (a1 != 0) {
+            guest.tripwire_mod.recordUntrustedSbiViolation(
+                g,
+                interface.DIOSIX.SEAL_CHARTER,
+                0,
+            );
+        }
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     if (a1 == 0) {
         const out_args = state.snapshotArgs();
         if (a0 != 0) {
@@ -48,16 +73,6 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             };
         }
         reply(vc, ctx, sbi_core.SBI_SUCCESS, out_args.is_sealed);
-        return;
-    }
-
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_CHARTER,
-            a1,
-        );
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
 
@@ -74,14 +89,29 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         return;
     }
 
-    if (g.hasParent() and !g.is_steward) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_CHARTER,
-            0,
-        );
+    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(g)) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
+    }
+
+    beginSealBarrier();
+    defer endSealBarrier();
+    if (!g.hasParent()) {
+        ipc.revokeParentForeignMaps(g, null);
+        guest.golden_mod.captureAllStewardsForRoot(g) catch {
+            reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+            return;
+        };
+    }
+    if (guest.loadGlobalRootVm()) |root| {
+        if (root != g and root.tryAcquireRef()) {
+            defer root.releaseRef();
+            ipc.revokeParentForeignMaps(root, null);
+            guest.golden_mod.captureAllStewardsForRoot(root) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+                return;
+            };
+        }
     }
 
     state.sealOrAmend(!g.hasParent(), g.is_steward, in_args) catch {

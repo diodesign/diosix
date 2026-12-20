@@ -13,6 +13,7 @@ const physmem = @import("../physmem.zig");
 const atomic = @import("../atomic.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
+const ipc = @import("ipc.zig");
 const tally_mod = @import("mission/tally.zig");
 const interface = @import("interface").sbi;
 const arch = @import("interface").riscv;
@@ -20,7 +21,7 @@ const arch = @import("interface").riscv;
 const MissionState = tally_mod.MissionState;
 const isZeroBytes = tally_mod.isZeroBytes;
 const acquireTreeRoot = tally_mod.acquireTreeRoot;
-const computeRetainedStakePages = tally_mod.computeRetainedStakePages;
+const computeEffectiveStakePages = tally_mod.computeEffectiveStakePages;
 const tallyTreeMissionVotes = tally_mod.tallyTreeMissionVotes;
 const verifyMissionMlDsa87 = tally_mod.verifyMissionMlDsa87;
 const passesRansomwareGuard = tally_mod.passesRansomwareGuard;
@@ -129,10 +130,16 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
         const st = guard.get();
         const tgt_hash = if (!isZeroBytes(&req_hash))
             req_hash
+        else if (!isZeroBytes(&st.last_voted_proposal_hash))
+            st.last_voted_proposal_hash
         else
-            tally_mod.latestProposalHash(st) orelse st.charter_hash;
-        const cutoff = tally_mod.lookupProposalCutoff(st, &tgt_hash);
-        const tally = tallyTreeMissionVotes(root, tgt_hash, cutoff);
+            st.charter_hash;
+        const tally = tallyTreeMissionVotes(
+            root,
+            tgt_hash,
+            st.sealed_guest_id_floor,
+            st.sealed,
+        );
         io_args.charter_hash = st.charter_hash;
         io_args.principal_pubkey = st.principal_pubkey;
         io_args.version = st.version;
@@ -225,7 +232,15 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         &sc.proposal_hash,
     );
 
-    const now_tick: u64 = if (builtin.is_test) 0 else riscv.readTime();
+    const now_tick: u64 = riscv.readTime();
+    const last_fail = g.last_failed_mission_sig_tick.load(.acquire);
+    if (now_tick > 0 and last_fail != 0 and
+        now_tick -| last_fail < FAILED_SIG_COOLDOWN_TICKS)
+    {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+
     var snap_sealed = false;
     var snap_has_pk = false;
     var snap_version: u32 = 0;
@@ -233,15 +248,18 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         const guard = mission_manager.acquire();
         defer guard.release();
         const st = guard.get();
-        if (!st.sealed and g.hasParent()) {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        }
-        if (now_tick > 0 and st.last_failed_sig_tick != 0 and
-            now_tick -| st.last_failed_sig_tick < FAILED_SIG_COOLDOWN_TICKS)
-        {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
+        if (!st.sealed) {
+            if (charter.isCharterSealed()) {
+                if (!g.is_steward or
+                    !charter.hasQuorumOp(guest.CID_SELF, .amend_charter))
+                {
+                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                    return;
+                }
+            } else if (g.hasParent()) {
+                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                return;
+            }
         }
         snap_sealed = st.sealed;
         snap_has_pk = st.has_pubkey;
@@ -253,7 +271,7 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
         if (st.sealed) {
             if (st.has_pubkey and
-                !std.mem.eql(u8, &st.principal_pubkey, &sc.verify_pk))
+                !std.mem.eql(u8, &st.principal_pubkey, &sc.io.principal_pubkey))
             {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                 return;
@@ -266,14 +284,11 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                 return;
             }
-            const cutoff = tally_mod.lookupProposalCutoff(
-                st,
-                &sc.proposal_hash,
-            );
             const tally = tallyTreeMissionVotes(
                 root,
                 sc.proposal_hash,
-                cutoff,
+                st.sealed_guest_id_floor,
+                true,
             );
             if (!passesMissionQuorum(st, tally)) {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -284,13 +299,24 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
     if (!verifyMissionMlDsa87(g.allocator, &sc.io, &sc.verify_pk)) {
         if (now_tick > 0) {
-            const guard = mission_manager.acquire();
-            defer guard.release();
-            guard.get().last_failed_sig_tick = now_tick;
+            g.last_failed_mission_sig_tick.store(now_tick, .release);
         }
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
+
+    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(root)) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+
+    charter.beginSealBarrier();
+    defer charter.endSealBarrier();
+    ipc.revokeParentForeignMaps(root, null);
+    guest.golden_mod.captureAllStewardsForRoot(root) catch {
+        reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+        return;
+    };
 
     {
         const guard = mission_manager.acquire();
@@ -308,14 +334,11 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                 return;
             }
-            const cutoff = tally_mod.lookupProposalCutoff(
-                st,
-                &sc.proposal_hash,
-            );
             const tally = tallyTreeMissionVotes(
                 root,
                 sc.proposal_hash,
-                cutoff,
+                st.sealed_guest_id_floor,
+                true,
             );
             if (!passesMissionQuorum(st, tally)) {
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -326,6 +349,15 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             sc.io.rejected_stake_pages = tally.rejected_stake_pages;
             sc.io.voter_count = tally.voter_count;
         }
+        charter.syncCharterHashFromMission(
+            sc.io.charter_hash,
+            charter.rootHasStewardChild(root),
+            st.sealed,
+            g.is_steward,
+        ) catch {
+            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+            return;
+        };
         st.sealed = true;
         st.has_pubkey = true;
         st.charter_hash = sc.io.charter_hash;
@@ -339,16 +371,12 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             root.id,
             guest.quota_mod.vmid_mod.peekLastGuestId(),
         );
-        st.proposals = @splat(.{});
-        st.proposal_seq = 0;
-        st.last_failed_sig_tick = 0;
+        st.last_voted_proposal_hash = @splat(0);
+        g.last_failed_mission_sig_tick.store(0, .release);
         sc.io.is_sealed = 1;
         sc.io.has_pubkey = 1;
         tally_mod.clearTreeMissionVotes(root);
-        charter.syncCharterHashFromMission(
-            sc.io.charter_hash,
-            charter.rootHasStewardChild(root),
-        );
+        tally_mod.snapshotTreeMissionStake(root);
     }
 
     g.space.copyToGuest(a0, std.mem.asBytes(&sc.io)) catch {
@@ -398,20 +426,11 @@ pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
     };
     defer root.releaseRef();
 
-    const caller_stake = computeRetainedStakePages(g);
-    const tally = blk: {
+    const vote_res = blk: {
         const guard = mission_manager.acquire();
         defer guard.release();
         const st = guard.get();
-        const cur_gid = @max(
-            root.id,
-            guest.quota_mod.vmid_mod.peekLastGuestId(),
-        );
-        const cutoff = tally_mod.getOrRecordProposalCutoff(
-            st,
-            in_args.proposal_hash,
-            cur_gid,
-        );
+        const c_stake = computeEffectiveStakePages(g, st.sealed);
         g.mission_vote_hash = in_args.proposal_hash;
         @atomicStore(
             u8,
@@ -419,22 +438,34 @@ pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
             in_args.decision,
             .release,
         );
-        break :blk tallyTreeMissionVotes(root, in_args.proposal_hash, cutoff);
+        st.last_voted_proposal_hash = in_args.proposal_hash;
+        const t = tallyTreeMissionVotes(
+            root,
+            in_args.proposal_hash,
+            st.sealed_guest_id_floor,
+            st.sealed,
+        );
+        break :blk .{ .caller_stake = c_stake, .tally = t };
     };
 
     const out_args = interface.MissionVoteArgs{
         .proposal_hash = in_args.proposal_hash,
         .decision = in_args.decision,
-        .caller_stake_pages = caller_stake,
-        .eligible_stake_pages = tally.eligible_stake_pages,
-        .approved_stake_pages = tally.approved_stake_pages,
-        .rejected_stake_pages = tally.rejected_stake_pages,
+        .caller_stake_pages = vote_res.caller_stake,
+        .eligible_stake_pages = vote_res.tally.eligible_stake_pages,
+        .approved_stake_pages = vote_res.tally.approved_stake_pages,
+        .rejected_stake_pages = vote_res.tally.rejected_stake_pages,
     };
     g.space.writeGuestStruct(interface.MissionVoteArgs, a0, out_args) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, @intCast(tally.approved_stake_pages));
+    reply(
+        vc,
+        ctx,
+        sbi_core.SBI_SUCCESS,
+        @intCast(vote_res.tally.approved_stake_pages),
+    );
 }
 
 test "mission: tests registered" {

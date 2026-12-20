@@ -69,3 +69,45 @@ pub export fn diosix_delegate_child_irq(
     ) catch |err| return c_abi.mapErr(err);
     return c_abi.OK;
 }
+
+pub export fn diosix_map_child_mem(
+    ctx_raw: ?*anyopaque,
+    target_cid: u64,
+    child_gpa: u64,
+    parent_gpa: u64,
+    size: usize,
+    flags: u64,
+    out_ptr: ?*?*anyopaque,
+) callconv(.c) c_int {
+    const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    defer b.release();
+    const out = out_ptr orelse return c_abi.ERR_INVALID_ARG;
+    const cid = @import("std").math.cast(usize, target_cid) orelse
+        return c_abi.ERR_INVALID_ARG;
+    if (size == 0) return c_abi.ERR_INVALID_ARG;
+    const mapped = b.client.mapChildMemory(
+        cid,
+        child_gpa,
+        parent_gpa,
+        size,
+        flags,
+    ) catch |err| return c_abi.mapErr(err);
+    out.* = @ptrCast(mapped.ptr);
+    return c_abi.OK;
+}
+
+pub export fn diosix_unmap_child_mem(
+    ctx_raw: ?*anyopaque,
+    ptr_raw: ?*anyopaque,
+    size: usize,
+    parent_gpa: u64,
+) callconv(.c) c_int {
+    const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
+    defer b.release();
+    if (size == 0) return c_abi.ERR_INVALID_ARG;
+    const slice = c_abi.sliceMut(ptr_raw, size) orelse
+        return c_abi.ERR_INVALID_ARG;
+    b.client.unmapChildMemory(slice, parent_gpa) catch |err|
+        return c_abi.mapErr(err);
+    return c_abi.OK;
+}

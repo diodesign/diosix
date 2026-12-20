@@ -22,16 +22,6 @@ pub fn translateGpaSpanLocked(
 ) !GpaSpan {
     if (self.mode == .h_paging) {
         const pt = self.paging orelse return error.TranslationFailed;
-        if (pt.root_base_hpa > 0 and
-            pt.root_range_size > 0 and
-            gpa >= pt.root_base_gpa and
-            (gpa - pt.root_base_gpa) < pt.root_range_size)
-        {
-            const off = gpa - pt.root_base_gpa;
-            const hpa = std.math.add(usize, pt.root_base_hpa, off) catch
-                return error.TranslationFailed;
-            return .{ .hpa = hpa, .max_chunk = pt.root_range_size - off };
-        }
         const leaf = pt.walkLeaf(gpa) catch return error.TranslationFailed;
         const pte = leaf.pte;
         const need_rw = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
@@ -221,6 +211,7 @@ test "GuestSpace safe copy and struct transfer across page boundaries" {
         size,
     );
     defer space.deinit();
+    try space.map(base_gpa, base_hpa, size, sv39x4.PTEFlags.leaf_rwx_user);
 
     const TestStruct = extern struct {
         a: u64,
@@ -268,14 +259,57 @@ test "GuestSpace safe copy and struct transfer across page boundaries" {
 
         var dummy_buf: [16]u8 = @splat(0xaa);
         try testing.expectError(
-            error.AccessDenied,
+            error.TranslationFailed,
             poisoned_space.copyToGuest(0x1000, &dummy_buf),
         );
         try testing.expectError(
-            error.AccessDenied,
+            error.TranslationFailed,
             poisoned_space.copyFromGuest(&dummy_buf, 0x1000),
         );
     }
+
+    // DSX-025: Guests with root_base_hpa > 0 must still walk Stage-2 PTEs so
+    // read-only, CoW, and unmapped pages inside [root_base_gpa, +range_size)
+    // cannot be bypassed by arithmetic short-circuiting.
+    var static_space = try vm.GuestSpace.initPaging(
+        testing.allocator,
+        true,
+        base_gpa,
+        base_hpa,
+        3 * physmem.PageSize,
+    );
+    defer static_space.deinit();
+    try static_space.map(
+        base_gpa,
+        base_hpa,
+        physmem.PageSize,
+        sv39x4.PTEFlags.leaf_ro_user,
+    );
+    try static_space.map(
+        base_gpa + physmem.PageSize,
+        base_hpa + physmem.PageSize,
+        physmem.PageSize,
+        sv39x4.PTEFlags.leaf_rw_user | sv39x4.PTEFlags.cow,
+    );
+    var probe_buf: [8]u8 = @splat(0x33);
+    try testing.expectError(
+        error.AccessDenied,
+        static_space.copyToGuest(base_gpa, &probe_buf),
+    );
+    try static_space.copyFromGuest(&probe_buf, base_gpa);
+    try testing.expectError(
+        error.AccessDenied,
+        static_space.copyToGuest(base_gpa + physmem.PageSize, &probe_buf),
+    );
+    // Page 2 is unmapped inside [root_base_gpa, +range_size): must fault.
+    try testing.expectError(
+        error.TranslationFailed,
+        static_space.copyToGuest(base_gpa + 2 * physmem.PageSize, &probe_buf),
+    );
+    try testing.expectError(
+        error.TranslationFailed,
+        static_space.copyFromGuest(&probe_buf, base_gpa + 2 * physmem.PageSize),
+    );
 
     // Verify `copyToGuest` refuses read-only Stage-2 mappings while allowing
     // `copyFromGuest`.

@@ -55,80 +55,87 @@ fn saveChildArchState(
     var run_mask: u8 = 0;
     var any_active = false;
     var idx: usize = 0;
-    var it = child.vcores.start;
-    while (it) |node| : ({
-        it = node.next;
-        idx += 1;
-    }) {
-        if (idx >= snap_abi.MAX_SNAPSHOT_VCPUS) break;
-        const cur_st = @atomicLoad(
-            vcore.VirtualCoreState,
-            &node.contents.state,
-            .acquire,
-        );
-        if (cur_st != .stopped) {
-            run_mask |= @as(u8, 1) << @intCast(idx);
-            any_active = true;
+    {
+        const vs = child.vcores_lock.lock();
+        defer child.vcores_lock.unlock(vs);
+        var it = child.vcores.start;
+        while (it) |node| : ({
+            it = node.next;
+            idx += 1;
+        }) {
+            if (idx >= snap_abi.MAX_SNAPSHOT_VCPUS) break;
+            const cur_st = node.contents.getState();
+            if (cur_st != .stopped) {
+                run_mask |= @as(u8, 1) << @intCast(idx);
+                any_active = true;
+            }
         }
     }
 
     child.stop();
     if (!builtin.is_test) {
-        if (riscv.hasHExtension()) riscv.hfenceGvma() else riscv.sfenceVma();
+        pcore.invalidateRemoteStage2Tlbs();
     }
 
     const arch_st = g.allocator.create(snap_abi.SnapshotArchState) catch
         return sbi_core.SBI_ERR_FAILED;
-    defer g.allocator.destroy(arch_st);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(arch_st));
+        g.allocator.destroy(arch_st);
+    }
     arch_st.* = .{};
     arch_st.initial_entry_point = child.initial_entry_point;
     arch_st.initial_dtb_ptr = child.initial_dtb_ptr;
 
     const now = riscv.readTime();
     idx = 0;
-    it = child.vcores.start;
-    while (it) |node| : ({
-        it = node.next;
-        idx += 1;
-    }) {
-        if (idx >= snap_abi.MAX_SNAPSHOT_VCPUS) break;
-        const cvc = node.contents;
-        const was_runnable = if (any_active)
-            ((run_mask & (@as(u8, 1) << @intCast(idx))) != 0)
-        else
-            (cvc.machine.mepc != 0);
-        arch_st.vcpus[idx] = .{
-            .context = cvc.context,
-            .mepc = cvc.machine.mepc,
-            .mstatus = cvc.machine.mstatus,
-            .hstatus = cvc.machine.hstatus,
-            .hvip = cvc.machine.hvip,
-            .siselect = if (cvc.exec_path == .native)
-                cvc.exec_path.native.siselect
+    {
+        const vs = child.vcores_lock.lock();
+        defer child.vcores_lock.unlock(vs);
+        var it = child.vcores.start;
+        while (it) |node| : ({
+            it = node.next;
+            idx += 1;
+        }) {
+            if (idx >= snap_abi.MAX_SNAPSHOT_VCPUS) break;
+            const cvc = node.contents;
+            const was_runnable = if (any_active)
+                ((run_mask & (@as(u8, 1) << @intCast(idx))) != 0)
             else
-                0,
-            .vsstatus = cvc.guest_state.vsstatus,
-            .vsie = cvc.guest_state.vsie,
-            .vstvec = cvc.guest_state.vstvec,
-            .vsscratch = cvc.guest_state.vsscratch,
-            .vsepc = cvc.guest_state.vsepc,
-            .vscause = cvc.guest_state.vscause,
-            .vstval = cvc.guest_state.vstval,
-            .vsatp = cvc.guest_state.vsatp,
-            .vstimecmp = cvc.guest_state.vstimecmp,
-            .vsenvcfg = cvc.guest_state.vsenvcfg,
-            .fregs = cvc.fp_state.fregs,
-            .fcsr = cvc.fp_state.fcsr,
-            .vregs = cvc.vec_state.vregs,
-            .vl = cvc.vec_state.vl,
-            .vtype = cvc.vec_state.vtype,
-            .vcsr = cvc.vec_state.vcsr,
-            .vstart = cvc.vec_state.vstart,
-            .timer_delta = cvc.timer_target -| now,
-            .virtual_time = cvc.virtual_time,
-            .timer_scheduled = if (cvc.timer_scheduled) 1 else 0,
-            .is_runnable = if (was_runnable) 1 else 0,
-        };
+                (cvc.machine.mepc != 0);
+            arch_st.vcpus[idx] = .{
+                .context = cvc.context,
+                .mepc = cvc.machine.mepc,
+                .mstatus = cvc.machine.mstatus,
+                .hstatus = cvc.machine.hstatus,
+                .hvip = cvc.machine.hvip,
+                .siselect = if (cvc.exec_path == .native)
+                    cvc.exec_path.native.siselect
+                else
+                    0,
+                .vsstatus = cvc.guest_state.vsstatus,
+                .vsie = cvc.guest_state.vsie,
+                .vstvec = cvc.guest_state.vstvec,
+                .vsscratch = cvc.guest_state.vsscratch,
+                .vsepc = cvc.guest_state.vsepc,
+                .vscause = cvc.guest_state.vscause,
+                .vstval = cvc.guest_state.vstval,
+                .vsatp = cvc.guest_state.vsatp,
+                .vstimecmp = cvc.guest_state.vstimecmp,
+                .vsenvcfg = cvc.guest_state.vsenvcfg,
+                .fregs = cvc.fp_state.fregs,
+                .fcsr = cvc.fp_state.fcsr,
+                .vregs = cvc.vec_state.vregs,
+                .vl = cvc.vec_state.vl,
+                .vtype = cvc.vec_state.vtype,
+                .vcsr = cvc.vec_state.vcsr,
+                .vstart = cvc.vec_state.vstart,
+                .timer_delta = cvc.timer_target -| now,
+                .virtual_time = cvc.virtual_time,
+                .timer_scheduled = if (cvc.timer_scheduled) 1 else 0,
+                .is_runnable = if (was_runnable) 1 else 0,
+            };
+        }
     }
     arch_st.vcpu_count = @intCast(idx);
     devices.saveDevices(child, arch_st);
@@ -138,7 +145,7 @@ fn saveChildArchState(
     return sbi_core.SBI_SUCCESS;
 }
 
-fn restoreChildArchState(
+pub fn restoreChildArchState(
     g: *Guest,
     child: *Guest,
     data_ptr: u64,
@@ -149,19 +156,33 @@ fn restoreChildArchState(
     }
     const arch_st = g.allocator.create(snap_abi.SnapshotArchState) catch
         return sbi_core.SBI_ERR_FAILED;
-    defer g.allocator.destroy(arch_st);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(arch_st));
+        g.allocator.destroy(arch_st);
+    }
 
     g.space.copyFromGuest(std.mem.asBytes(arch_st), @intCast(data_ptr)) catch
         return sbi_core.SBI_ERR_INVALID_ADDRESS;
     if (arch_st.magic != snap_abi.SNAPSHOT_ARCH_MAGIC or
         arch_st.version != snap_abi.SNAPSHOT_ARCH_VERSION or
-        arch_st.vcpu_count != child.vcores.count())
+        arch_st.vcpu_count != child.getVcoreCount() or
+        !devices.validateDevices(child, arch_st))
     {
         return sbi_core.SBI_ERR_INVALID_PARAM;
     }
 
     child.stop();
-    child.state = .valid;
+    if (!builtin.is_test) {
+        pcore.invalidateRemoteStage2Tlbs();
+    }
+
+    const ls = child.lifecycle_lock.lock();
+    defer child.lifecycle_lock.unlock(ls);
+    if (child.loadState() != .valid) return sbi_core.SBI_ERR_DENIED;
+    if (arch_st.vcpu_count != child.getVcoreCount()) {
+        return sbi_core.SBI_ERR_INVALID_PARAM;
+    }
+
     child.initial_entry_point = @intCast(arch_st.initial_entry_point);
     child.initial_dtb_ptr = @intCast(arch_st.initial_dtb_ptr);
 
@@ -170,6 +191,10 @@ fn restoreChildArchState(
     else
         0;
     const now = riscv.readTime();
+    devices.restoreDevices(child, arch_st);
+
+    const vs = child.vcores_lock.lock();
+    defer child.vcores_lock.unlock(vs);
     var idx: usize = 0;
     var it = child.vcores.start;
     while (it) |node| : ({
@@ -220,41 +245,28 @@ fn restoreChildArchState(
         @atomicStore(bool, &cvc.pending_ipi, false, .seq_cst);
         const st: vcore.VirtualCoreState =
             if (sv.is_runnable != 0 and sv.mepc != 0) .ready else .stopped;
-        @atomicStore(vcore.VirtualCoreState, &cvc.state, st, .seq_cst);
-    }
-
-    devices.restoreDevices(child, arch_st);
-    if (!builtin.is_test) {
-        pcore.invalidateRemoteStage2Tlbs();
-        if (riscv.hasHExtension()) {
-            riscv.hfenceGvmaVmid(child.vmid);
-        } else {
-            riscv.sfenceVma();
-        }
-    }
-    it = child.vcores.start;
-    while (it) |node| : (it = node.next) {
-        const cvc = node.contents;
-        if (@atomicLoad(vcore.VirtualCoreState, &cvc.state, .acquire) ==
-            .ready)
-        {
-            scheduler.queue(cvc);
-        }
+        cvc.setState(st);
+        if (st == .ready) scheduler.queue(cvc);
     }
     return sbi_core.SBI_SUCCESS;
 }
 
-fn resumeChildVcpus(child: *Guest) void {
-    child.state = .valid;
+pub fn resumeChildVcpus(child: *Guest) isize {
+    const ls = child.lifecycle_lock.lock();
+    defer child.lifecycle_lock.unlock(ls);
+    if (child.loadState() != .valid) return sbi_core.SBI_ERR_DENIED;
+    const vs = child.vcores_lock.lock();
+    defer child.vcores_lock.unlock(vs);
     var it = child.vcores.start;
     while (it) |node| : (it = node.next) {
         const cvc = node.contents;
         if (cvc.machine.mepc != 0) {
             @atomicStore(bool, &cvc.wfi_blocked, false, .seq_cst);
-            @atomicStore(vcore.VirtualCoreState, &cvc.state, .ready, .seq_cst);
+            cvc.setState(.ready);
             scheduler.queue(cvc);
         }
     }
+    return sbi_core.SBI_SUCCESS;
 }
 
 pub fn handleSnapshot(
@@ -297,7 +309,7 @@ pub fn handleSnapshot(
     {
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
-    const vcnt = child.vcores.count();
+    const vcnt = child.getVcoreCount();
     if (child.target_arch != .riscv64 or vcnt == 0 or
         vcnt > snap_abi.MAX_SNAPSHOT_VCPUS)
     {
@@ -310,8 +322,7 @@ pub fn handleSnapshot(
             reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
         },
         .resume_guest => {
-            resumeChildVcpus(child);
-            reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
+            reply(vc, ctx, resumeChildVcpus(child), 0);
         },
         .save_arch => {
             const rc = saveChildArchState(
@@ -354,6 +365,7 @@ test "sbi/snapshot: round-trip save, jail block, & privilege sanitization" {
     cvc.context[@backingInt(arch.Register.sp)] = 0xe00f_ff00;
     cvc.state = .ready;
     child.net_dev.queues[0].num = 64;
+    child.net_dev.queues[0].desc_gpa = 0xe000_8000;
     child.net_dev.queues[0].driver_gpa = 0xe001_0000;
     child.net_dev.queues[0].device_gpa = 0xe002_0000;
     child.net_dev.queues[0].ready = true;
@@ -442,5 +454,5 @@ test "sbi/snapshot: round-trip save, jail block, & privilege sanitization" {
     ctx[a0i] = 0x8000_0000;
     sbi_core.handle(&vc, &ctx);
     try t.expectEqual(@as(usize, 0), ctx[a0i]);
-    child.containment_mode = 0;
+    _ = devices;
 }

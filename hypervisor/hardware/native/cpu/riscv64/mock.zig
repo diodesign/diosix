@@ -106,6 +106,8 @@ pub fn initMockHardware() void {
     csr.resetMockCsrs();
     guest_csr.mock_vsstatus = 0;
     guest_csr.mock_sstatus = 0;
+    guest_csr.mock_senvcfg = 0;
+    riscv.riscv_supports_senvcfg = false;
     mock_hw_fp_state = .{};
     mock_hw_vec_state = .{};
     @memset(&test_heap, 0);

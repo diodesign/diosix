@@ -17,6 +17,8 @@ pub const VirtualCoreID = usize;
 pub const NO_CPU: usize = std.math.maxInt(usize);
 pub const MAX_DEINIT_SPINS: usize = 100_000;
 pub var time_offset: u64 = 0;
+pub var test_hfence_vvma_count: usize = 0;
+pub var test_fence_i_count: usize = 0;
 
 pub const Priority = enum { high, normal };
 pub const VirtualCoreState = enum {
@@ -91,6 +93,9 @@ pub const VirtualCore = struct {
     running_cpu_id: usize = NO_CPU,
     wfi_blocked: bool = false,
     pending_ipi: bool = false,
+    pending_vfence: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    pending_fence_i: std.atomic.Value(bool) =
+        std.atomic.Value(bool).init(false),
     is_queued: bool = false,
     in_run_tree: bool = false,
     queued_cpu_id: usize = NO_CPU,
@@ -249,6 +254,8 @@ pub const VirtualCore = struct {
     pub fn reset(self: *VirtualCore, entry: usize, dtb: usize) void {
         @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
         @atomicStore(bool, &self.wfi_blocked, false, .seq_cst);
+        self.pending_vfence.store(false, .release);
+        self.pending_fence_i.store(false, .release);
         @atomicStore(bool, &self.is_queued, false, .release);
         self.setInRunTree(false);
         @atomicStore(usize, &self.queued_cpu_id, NO_CPU, .release);
@@ -289,11 +296,13 @@ pub const VirtualCore = struct {
             var spins: usize = 0;
             while (self.getRunningCpu()) |run_cpu| {
                 if (run_cpu == my_cpu) break;
+                pcore.serviceLocalStage2Shootdown();
                 if ((spins % 1024) == 0) pcore.sendIpiToCpu(run_cpu);
                 spins +%= 1;
                 std.atomic.spinLoopHint();
             }
             while (@atomicLoad(bool, &self.is_queued, .acquire)) {
+                pcore.serviceLocalStage2Shootdown();
                 std.atomic.spinLoopHint();
             }
         }
@@ -307,6 +316,12 @@ pub const VirtualCore = struct {
             },
             else => {},
         }
+        // DSX-073: Scrub guest registers, FPU, vector, and CSR state.
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.context));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.machine));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.guest_state));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.fp_state));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.vec_state));
     }
 
     pub fn requiredExtensions(self: *const VirtualCore) usize {
@@ -329,6 +344,34 @@ pub const VirtualCore = struct {
     }
     pub fn getGuest(self: *VirtualCore) *guest.Guest {
         return self.guest;
+    }
+
+    /// Executes any queued VS-stage TLB (`hfence.vvma`/`sfence.vma`) or
+    /// instruction-cache (`fence.i`) fence for this vCore (DSX-074).
+    pub fn servicePendingGuestFences(self: *VirtualCore) void {
+        const need_vvma = self.pending_vfence.swap(false, .acq_rel);
+        const need_fi = self.pending_fence_i.swap(false, .acq_rel);
+        if (!need_vvma and !need_fi) return;
+        if (self.exec_path == .emulated) {
+            if (self.exec_path.emulated.engine) |eng| eng.tlb.flush();
+            return;
+        }
+        if (need_vvma) {
+            if (builtin.is_test) {
+                test_hfence_vvma_count += 1;
+            } else if (riscv.hasHExtension()) {
+                asm volatile ("hfence.vvma");
+            } else {
+                riscv.sfenceVma();
+            }
+        }
+        if (need_fi) {
+            if (builtin.is_test) {
+                test_fence_i_count += 1;
+            } else {
+                riscv.csr.flushIcache();
+            }
+        }
     }
     pub fn tryWake(self: *VirtualCore) bool {
         const old = @cmpxchgStrong(
@@ -416,6 +459,23 @@ test "virtual core initialization and emulated state cleanup" {
     const pri = Priority.normal;
     var emu_vc = try VirtualCore.initChecked(0, emu_guest, 0x8000, 0x9000, pri);
     try testing.expectEqual(free_before, physmem.getFreeRamBytes());
+    // DSX-073: VirtualCore.deinit() zeroes all register & FP/vec state.
+    emu_vc.context[5] = 0xfeed_face_dead_beef;
+    emu_vc.fp_state.fregs[0] = 0x1122_3344_5566_7788;
+    @memset(&emu_vc.vec_state.vregs, 0xaa);
+    emu_vc.guest_state.vsscratch = 0x9988_7766;
     emu_vc.deinit();
     try testing.expectEqual(free_before, physmem.getFreeRamBytes());
+    try testing.expect(
+        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.context), 0),
+    );
+    try testing.expect(
+        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.fp_state), 0),
+    );
+    try testing.expect(
+        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.vec_state), 0),
+    );
+    try testing.expect(
+        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.guest_state), 0),
+    );
 }

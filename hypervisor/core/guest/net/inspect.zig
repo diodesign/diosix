@@ -97,14 +97,14 @@ fn trapUpwardProbe(g: *guest_mod.Guest, port: u16) void {
     );
 }
 
-/// Evaluates gateway-bound IPv4 frames for SYN probes to `:22`/`:8486` and
-/// tiny/overlapping TCP fragmentation evasion.
-fn checkGatewayTcpAndFrag(
+/// Evaluates gateway-bound IPv4 frames against the parent-configured allowed
+/// gateway TCP/UDP port allowlist and tiny/overlapping TCP fragment evasion.
+fn checkGatewayTransportAndFrag(
     g: *const guest_mod.Guest,
     raw: []const u8,
     ihl: usize,
-) enum { allow, drop_frag, trap_syn } {
-    if (raw[IPV4_PROTO_OFFSET] != IP_PROTO_TCP) return .allow;
+) struct { action: enum { allow, drop_frag, trap_probe }, port: u16 } {
+    const proto = raw[IPV4_PROTO_OFFSET];
     const dst = raw[IPV4_DST_OFFSET..IPV4_DST_END];
     const is_gw = isConfiguredGateway(g, dst);
 
@@ -112,23 +112,45 @@ fn checkGatewayTcpAndFrag(
     const frag_off = frag_word & IPV4_FRAG_OFF_MASK;
     const more_frags = (frag_word & IPV4_MF_BIT) != 0;
 
-    if (frag_off == 1) return if (is_gw) .trap_syn else .drop_frag;
-    if (frag_off > 0) return .allow;
-    if (more_frags and raw.len < ETH_HEADER_LEN + ihl + TCP_MIN_SCAN_LEN) {
-        return if (is_gw) .trap_syn else .drop_frag;
+    if (proto == IP_PROTO_TCP) {
+        if (frag_off == 1) {
+            return .{
+                .action = if (is_gw) .trap_probe else .drop_frag,
+                .port = 0,
+            };
+        }
+        if (frag_off > 0) return .{ .action = .allow, .port = 0 };
+        const tcp_off = ETH_HEADER_LEN + ihl;
+        if (more_frags and raw.len < tcp_off + TCP_MIN_SCAN_LEN) {
+            return .{
+                .action = if (is_gw) .trap_probe else .drop_frag,
+                .port = 0,
+            };
+        }
+        if (!is_gw) return .{ .action = .allow, .port = 0 };
+        if (raw.len < tcp_off + TCP_DST_PORT_OFFSET + 2) {
+            return .{ .action = .trap_probe, .port = 0 };
+        }
+        const dst_port = readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET);
+        if (!g.isNetGatewayPortAllowed(dst_port)) {
+            return .{ .action = .trap_probe, .port = dst_port };
+        }
+        return .{ .action = .allow, .port = dst_port };
     }
-    if (!is_gw or raw.len < ETH_HEADER_LEN + ihl + TCP_MIN_SCAN_LEN) {
-        return .allow;
+    if (!is_gw) return .{ .action = .allow, .port = 0 };
+    if (frag_off > 0) return .{ .action = .trap_probe, .port = 0 };
+    if (proto == IP_PROTO_UDP) {
+        const udp_off = ETH_HEADER_LEN + ihl;
+        if (raw.len < udp_off + UDP_MIN_LEN) {
+            return .{ .action = .trap_probe, .port = 0 };
+        }
+        const dst_port = readBeU16(raw, udp_off + 2);
+        if (!g.isNetGatewayPortAllowed(dst_port)) {
+            return .{ .action = .trap_probe, .port = dst_port };
+        }
+        return .{ .action = .allow, .port = dst_port };
     }
-
-    const tcp_off = ETH_HEADER_LEN + ihl;
-    const tcp_flags = raw[tcp_off + TCP_FLAGS_OFFSET];
-    if ((tcp_flags & (TCP_SYN_BIT | TCP_ACK_BIT)) != TCP_SYN_BIT) {
-        return .allow;
-    }
-    const dst_port = readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET);
-    if (dst_port == PORT_SSH or dst_port == PORT_SWARM) return .trap_syn;
-    return .allow;
+    return .{ .action = .trap_probe, .port = proto };
 }
 
 /// Backward-compatible wrapper preserving forbidden gateway port detection.
@@ -173,11 +195,41 @@ fn isSiblingSubnetPeer(
     dst_ip: []const u8,
 ) ?usize {
     if (g.isNetRouter()) return null;
+    const dst_be = readBeU32(dst_ip, 0);
+    if (dst_be == 0 or dst_be == 0xffff_ffff) return null;
+    if (dst_be == g.getNetAssignedIpv4()) return null;
+    if (isConfiguredGateway(g, dst_ip)) return null;
+
+    // 1. Direct sibling IP match across all parent children (supports
+    // CID >= 255 and arbitrary subnet layouts without /24 aliasing).
+    if (g.acquireParent()) |p| {
+        defer p.releaseRef();
+        const s = p.tree_lock.lock();
+        defer p.tree_lock.unlock(s);
+        var it = p.children.start;
+        while (it) |node| : (it = node.next) {
+            const sib = node.contents;
+            if (sib == g or sib.loadState() != .valid) continue;
+            const sib_ip = sib.getNetAssignedIpv4();
+            if (sib_ip != 0 and sib_ip == dst_be) {
+                if (sib.local_cid == g.getNetUpstreamCid() or
+                    sib.getNetUpstreamCid() == g.local_cid)
+                {
+                    return null;
+                }
+                return sib.local_cid;
+            }
+        }
+    }
+
+    // 2. Fallback: same bridge subnet probe aimed at an unassigned peer IP.
     if (!isSameBridgeSubnet(g, dst_ip)) return null;
+    if (dst_ip[3] == 255) return null;
     const cand_cid: usize = dst_ip[3];
-    if (cand_cid < guest_mod.CID_FIRST_CHILD or cand_cid >= 255) return null;
-    if (cand_cid == g.local_cid) return null;
-    if (cand_cid == g.getNetUpstreamCid()) return null;
+    if (cand_cid < guest_mod.CID_FIRST_CHILD) return null;
+    if (cand_cid == g.local_cid or cand_cid == g.getNetUpstreamCid()) {
+        return null;
+    }
     if (g.acquireParent()) |p| {
         defer p.releaseRef();
         if (p.acquireGuestByCid(cand_cid)) |peer| {
@@ -189,7 +241,7 @@ fn isSiblingSubnetPeer(
 }
 
 /// Returns the unauthorized target sibling CID if `raw` is a child ARP request
-/// or same-subnet IPv4 probe aimed at a non-router sibling on `diosix0`.
+/// or reply, or same-subnet IPv4 probe aimed at a non-router sibling.
 pub fn detectUnauthorizedLateralCid(
     g: *guest_mod.Guest,
     raw: []const u8,
@@ -198,7 +250,7 @@ pub fn detectUnauthorizedLateralCid(
     const eth_type = readBeU16(raw, ETH_TYPE_OFFSET);
     if (eth_type == ETH_TYPE_ARP and raw.len >= ARP_FULL_LEN) {
         const oper = readBeU16(raw, ARP_OPER_OFFSET);
-        if (oper != ARP_OPER_REQUEST) return null;
+        if (oper != ARP_OPER_REQUEST and oper != ARP_OPER_REPLY) return null;
         return isSiblingSubnetPeer(
             g,
             raw[ARP_TPA_OFFSET .. ARP_TPA_OFFSET + 4],
@@ -237,11 +289,13 @@ fn validateChildArp(g: *guest_mod.Guest, raw: []const u8) bool {
         trapSpoof(g, ETH_TYPE_ARP, oper);
         return false;
     }
-    const assigned = g.getNetAssignedIpv4();
-    if (assigned != 0 and !g.isNetRouter()) {
+    if (!g.isNetRouter()) {
+        const assigned = g.getNetAssignedIpv4();
         const spa = readBeU32(raw, ARP_SPA_OFFSET);
         const dad_ok = (oper == ARP_OPER_REQUEST and spa == 0);
-        if (spa != assigned and !dad_ok) {
+        if ((assigned == 0 and !dad_ok) or
+            (assigned != 0 and spa != assigned and !dad_ok))
+        {
             trapSpoof(g, ETH_TYPE_ARP, spa);
             return false;
         }
@@ -262,36 +316,33 @@ fn validateChildIpv4(g: *guest_mod.Guest, raw: []const u8) bool {
         return false;
     }
     const tot_len = readBeU16(raw, IPV4_TOTLEN_OFFSET);
-    if (tot_len != 0 and
-        (tot_len < ihl or ETH_HEADER_LEN + tot_len > raw.len))
-    {
+    if (tot_len < ihl or ETH_HEADER_LEN + tot_len > raw.len) {
         trapSpoof(g, ETH_TYPE_IPV4, tot_len);
         return false;
     }
-    const assigned = g.getNetAssignedIpv4();
-    if (assigned != 0 and !g.isNetRouter()) {
-        const src_ip = readBeU32(raw, IPV4_SRC_OFFSET);
-        const dst_ip = readBeU32(raw, IPV4_DST_OFFSET);
+    const eff_raw = raw[0..@min(raw.len, ETH_HEADER_LEN + tot_len)];
+    if (!g.isNetRouter()) {
+        const assigned = g.getNetAssignedIpv4();
+        const src_ip = readBeU32(eff_raw, IPV4_SRC_OFFSET);
+        const dst_ip = readBeU32(eff_raw, IPV4_DST_OFFSET);
         const dhcp_ok = src_ip == 0 and dst_ip == 0xffff_ffff and
-            isDhcpClientRequest(raw, ihl);
-        if (src_ip != assigned and !dhcp_ok) {
+            isDhcpClientRequest(eff_raw, ihl);
+        if ((assigned == 0 and !dhcp_ok) or
+            (assigned != 0 and src_ip != assigned and !dhcp_ok))
+        {
             trapSpoof(g, ETH_TYPE_IPV4, src_ip);
             return false;
         }
     }
-    switch (checkGatewayTcpAndFrag(g, raw, ihl)) {
+    const chk = checkGatewayTransportAndFrag(g, eff_raw, ihl);
+    switch (chk.action) {
         .allow => {},
         .drop_frag => {
             guest_mod.tripwire_mod.recordSpoofDrop(g);
             return false;
         },
-        .trap_syn => {
-            const tcp_off = ETH_HEADER_LEN + ihl;
-            const port: u16 = if (raw.len >= tcp_off + TCP_DST_PORT_OFFSET + 2)
-                readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET)
-            else
-                PORT_SSH;
-            trapUpwardProbe(g, port);
+        .trap_probe => {
+            trapUpwardProbe(g, chk.port);
             return false;
         },
     }

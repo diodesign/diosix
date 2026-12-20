@@ -79,9 +79,10 @@
 .equ MSTATUS_FS_DIRTY,       (3 << 13)  # Floating-point extension dirty state
 .equ MSTATUS_TW,             (1 << 21)  # Timeout Wait (trap WFI in VS-mode)
 
-# henvcfg bits.
+# henvcfg / senvcfg bits.
 .equ HENVCFG_CBO_MASK,       0xf0       # CBZE, CBCFE, CBIE (bits 4..7)
 .equ HENVCFG_STCE_BIT,       63         # STCE enable bit
+.equ SENVCFG_GUEST_SAFE_MASK, 0xf1      # FIOM | CBIE | CBCFE | CBZE
 
 # PMP entry constants.
 .equ PMP_R,                  (1 << 0)

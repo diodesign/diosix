@@ -14,11 +14,20 @@ const interface = @import("interface").sbi;
 const sbi_core = @import("sbi.zig");
 const ipc = @import("sbi/ipc.zig");
 
+pub const iommu = @import("passthrough/iommu.zig");
 pub const plic = @import("passthrough/plic.zig");
 pub const handleDelegateChildIrq = plic.handleDelegateChildIrq;
 pub const handleMachineExternalIrq = plic.handleMachineExternalIrq;
 pub const maybeNotifyGuestPlicWrite = plic.maybeNotifyGuestPlicWrite;
 pub const hasActiveDelegatedIrqs = plic.hasActiveDelegatedIrqs;
+pub const hostHasHardwareIommu = iommu.hostHasHardwareIommu;
+pub const isDmaPassthroughPermitted = iommu.isDmaPassthroughPermitted;
+pub const hasUnisolatedDmaGuest = iommu.hasUnisolatedDmaGuest;
+pub const registerHostForbiddenMmio = iommu.registerHostForbiddenMmio;
+pub const registerAssignableMmio = iommu.registerAssignableMmio;
+pub const activateFdtAllowlist = iommu.activateFdtAllowlist;
+pub const registerHardwareIommu = iommu.registerHardwareIommu;
+pub const initHardwareIommu = iommu.initHardwareIommu;
 
 pub const MAX_MAPPED_MMIO_REGIONS: usize = 64;
 const HOST_PLIC_PROTECT_BYTES: usize = VIRT_PLIC_SIZE;
@@ -46,6 +55,7 @@ const MappedMmioRegion = struct {
 var mmio_regions: [MAX_MAPPED_MMIO_REGIONS]MappedMmioRegion = @splat(.{});
 
 pub fn resetForTest() void {
+    iommu.resetForTest();
     plic.resetForTest();
     const s = mmio_lock.lock();
     defer mmio_lock.unlock(s);
@@ -87,14 +97,18 @@ fn overlapsHostForbidden(
         )) return true;
     }
     if (riscv.clint_base) |b| {
-        if (rangesOverlap(host_pa, size, b, HOST_CLINT_PROTECT_BYTES)) {
-            return true;
-        }
+        const clint_sz = if (riscv.clint_size > 0)
+            riscv.clint_size
+        else
+            HOST_CLINT_PROTECT_BYTES;
+        if (rangesOverlap(host_pa, size, b, clint_sz)) return true;
     }
     if (riscv.plic_base) |b| {
-        if (rangesOverlap(host_pa, size, b, HOST_PLIC_PROTECT_BYTES)) {
-            return true;
-        }
+        const plic_sz = if (riscv.plic_size > 0)
+            riscv.plic_size
+        else
+            HOST_PLIC_PROTECT_BYTES;
+        if (rangesOverlap(host_pa, size, b, plic_sz)) return true;
     }
     if (plic.getTestPlicBase()) |b| {
         if (rangesOverlap(host_pa, size, b, HOST_PLIC_PROTECT_BYTES)) {
@@ -102,11 +116,15 @@ fn overlapsHostForbidden(
         }
     }
     if (riscv.uart_base) |b| {
-        if (rangesOverlap(host_pa, size, b, physmem.PageSize)) return true;
+        const up = std.mem.alignBackward(usize, b, physmem.PageSize);
+        if (rangesOverlap(host_pa, size, up, physmem.PageSize)) return true;
     }
     if (riscv.test_device_base) |b| {
-        if (rangesOverlap(host_pa, size, b, physmem.PageSize)) return true;
+        const tp = std.mem.alignBackward(usize, b, physmem.PageSize);
+        if (rangesOverlap(host_pa, size, tp, physmem.PageSize)) return true;
     }
+    if (iommu.overlapsRegisteredForbidden(host_pa, size)) return true;
+    if (!iommu.isAllowedByFdtAllowlist(host_pa, size)) return true;
     return false;
 }
 
@@ -133,8 +151,8 @@ fn overlapsChildForbidden(
     return false;
 }
 
-fn hostHasHardwareIommu() bool {
-    return false;
+fn canParentDelegate(parent: *const guest_mod.Guest) bool {
+    return parent.loadTrusted() and parent.loadCanDelegatePassthrough();
 }
 
 pub fn handleMapChildMmio(
@@ -165,10 +183,8 @@ pub fn handleMapChildMmio(
     if ((args.flags & ~F.VALID_MASK) != 0) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
-    const parent_trusted = parent.loadTrusted();
-    if ((args.flags & F.QUERY_RAM) == 0 and
-        !parent_trusted and !parent.has_host_passthrough)
-    {
+    const can_delegate = canParentDelegate(parent);
+    if (!can_delegate) {
         guest_mod.tripwire_mod.recordUntrustedSbiViolation(
             parent,
             interface.DIOSIX.MAP_CHILD_MMIO,
@@ -210,7 +226,7 @@ pub fn handleMapChildMmio(
                 0,
             );
         }
-        const can_hpa = (parent_trusted or parent.has_host_passthrough) and
+        const can_hpa = can_delegate and
             child.is_dma_trusted and child.space.is_ram_allocated;
         args.child_gpa = child.space.base_gpa;
         args.size = child.space.range_size;
@@ -250,10 +266,15 @@ pub fn handleMapChildMmio(
 
     const is_ro = (args.flags & F.READ_ONLY) != 0;
     const flag_dma = (args.flags & F.DMA_TRUSTED) != 0;
-    if (!is_ro and !hostHasHardwareIommu() and
-        !(child.is_dma_trusted and flag_dma))
-    {
-        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    if (!hostHasHardwareIommu()) {
+        if (!isDmaPassthroughPermitted(parent)) {
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        }
+        // DSX-005: Require `child.is_dma_trusted` on BOTH writable and
+        // READ_ONLY host MMIO to prevent clear-on-read register side effects.
+        if (!child.is_dma_trusted or (!is_ro and !flag_dma)) {
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        }
     }
     if (overlapsHostForbidden(parent, args.host_pa, args.size) or
         overlapsChildForbidden(child, args.child_gpa, args.size))
@@ -355,6 +376,7 @@ pub fn releaseAllForGuest(g: *guest_mod.Guest) void {
 }
 
 test "passthrough module declarations" {
+    _ = iommu;
     _ = plic;
     _ = @import("passthrough/tests.zig");
     std.testing.refAllDecls(@This());

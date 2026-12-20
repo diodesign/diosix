@@ -273,7 +273,7 @@ pub fn accountRuntime(
     const actual_time = recordActiveRuntime(vc);
     const base_weight: u64 = if (vc.weight > 0) vc.weight else NICE_0_WEIGHT;
     const share_bp = effectiveSelfShareBp(vc.guest);
-    const vcore_cnt: u64 = @max(@as(u64, 1), vc.guest.vcores.count());
+    const vcore_cnt: u64 = @max(@as(u64, 1), vc.guest.getVcoreCount());
     const eff_weight: u64 = @max(
         @as(u64, 1),
         (base_weight * share_bp) / (FULL_SHARE_BP * vcore_cnt),

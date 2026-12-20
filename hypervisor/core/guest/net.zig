@@ -16,16 +16,23 @@ pub const ETH_HEADER_LEN = inspect.ETH_HEADER_LEN;
 pub const VIRTIO_NET_IRQ: u32 = 5;
 const ETH_TYPE_OFFSET = inspect.ETH_TYPE_OFFSET;
 const ETH_TYPE_ARP = inspect.ETH_TYPE_ARP;
-const IP_PROTO_TCP = inspect.IP_PROTO_TCP;
-const PORT_SSH = inspect.PORT_SSH;
-const PORT_LLM_PROXY = inspect.PORT_LLM_PROXY;
-const TCP_SYN_BIT = inspect.TCP_SYN_BIT;
 const ARP_THA_OFFSET = inspect.ARP_THA_OFFSET;
 const ARP_THA_END = inspect.ARP_THA_END;
 const LOCAL_ADMIN_MAC_PREFIX = inspect.LOCAL_ADMIN_MAC_PREFIX;
 const BYTE_MASK = inspect.BYTE_MASK;
 
 pub const NetPort = enum { downstream_switch, upstream_nic };
+const BROADCAST_BATCH_CAP: usize = 64;
+
+fn deliverBroadcastBatch(
+    targets: []*guest_mod.Guest,
+    pkt_buf: []const u8,
+) void {
+    for (targets) |t| {
+        defer t.releaseRef();
+        if (t.loadState() == .valid) deliverToChildUpstream(t, pkt_buf);
+    }
+}
 
 pub fn deliverToChildUpstream(
     target: *guest_mod.Guest,
@@ -42,20 +49,24 @@ pub fn deliverToChildUpstream(
         }
         if (rx.delivered and rx.notify) {
             target.pic.setPending(VIRTIO_NET_IRQ);
-            var it = target.vcores.start;
-            while (it) |node| : (it = node.next) {
-                const vc = node.contents;
-                if (vc.exec_path == .native) {
-                    _ = @atomicRmw(
-                        usize,
-                        &vc.getNativeMachine().hvip,
-                        .Or,
-                        riscv.HVIP.VSEIP,
-                        .acq_rel,
-                    );
-                    if (!builtin.is_test) {
-                        if (vc.getRunningCpu()) |cpu| {
-                            pcore.sendIpiToCpu(cpu);
+            {
+                const vs = target.vcores_lock.lock();
+                defer target.vcores_lock.unlock(vs);
+                var it = target.vcores.start;
+                while (it) |node| : (it = node.next) {
+                    const vc = node.contents;
+                    if (vc.exec_path == .native) {
+                        _ = @atomicRmw(
+                            usize,
+                            &vc.getNativeMachine().hvip,
+                            .Or,
+                            riscv.HVIP.VSEIP,
+                            .acq_rel,
+                        );
+                        if (!builtin.is_test) {
+                            if (vc.getRunningCpu()) |cpu| {
+                                pcore.sendIpiToCpu(cpu);
+                            }
                         }
                     }
                 }
@@ -123,17 +134,41 @@ pub fn routeEthernetFrameOnPort(
             }
         }
         if (port == .downstream_switch) {
-            const s = g.tree_lock.lock();
-            defer g.tree_lock.unlock(s);
-            var it = g.children.start;
-            while (it) |node| : (it = node.next) {
-                const ch = node.contents;
-                if (ch.loadState() == .valid and !ch.isNetIsolated() and
-                    ch.getNetUpstreamCid() == 0 and
-                    cmod.effectiveContainmentMode(ch) != .jail)
+            var skip: usize = 0;
+            while (true) {
+                var batch: [BROADCAST_BATCH_CAP]*guest_mod.Guest = undefined;
+                var cnt: usize = 0;
+                var more = false;
                 {
-                    deliverToChildUpstream(ch, pkt_buf);
+                    const s = g.tree_lock.lock();
+                    defer g.tree_lock.unlock(s);
+                    var it = g.children.start;
+                    var seen: usize = 0;
+                    while (it) |node| : (it = node.next) {
+                        if (seen < skip) {
+                            seen += 1;
+                            continue;
+                        }
+                        seen += 1;
+                        const ch = node.contents;
+                        if (ch.loadState() == .valid and !ch.isNetIsolated() and
+                            ch.getNetUpstreamCid() == 0 and
+                            cmod.effectiveContainmentMode(ch) != .jail)
+                        {
+                            if (cnt == BROADCAST_BATCH_CAP) {
+                                more = true;
+                                break;
+                            }
+                            if (ch.tryAcquireRef()) {
+                                batch[cnt] = ch;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    skip = seen;
                 }
+                deliverBroadcastBatch(batch[0..cnt], pkt_buf);
+                if (!more) break;
             }
         }
         if (allow_up) {
@@ -144,19 +179,44 @@ pub fn routeEthernetFrameOnPort(
                 {
                     deliverToParentDownstream(p, pkt_buf);
                 }
-                const ps = p.tree_lock.lock();
-                defer p.tree_lock.unlock(ps);
-                var pit = p.children.start;
-                while (pit) |node| : (pit = node.next) {
-                    const sib = node.contents;
-                    if (sib != g and sib.loadState() == .valid and
-                        !sib.isNetIsolated() and
-                        cmod.effectiveContainmentMode(sib) != .jail and
-                        (sib.local_cid == self_upstream or
-                            sib.getNetUpstreamCid() == g.local_cid))
+                var skip: usize = 0;
+                while (true) {
+                    var batch: [BROADCAST_BATCH_CAP]*guest_mod.Guest =
+                        undefined;
+                    var cnt: usize = 0;
+                    var more = false;
                     {
-                        deliverToChildUpstream(sib, pkt_buf);
+                        const ps = p.tree_lock.lock();
+                        defer p.tree_lock.unlock(ps);
+                        var pit = p.children.start;
+                        var seen: usize = 0;
+                        while (pit) |node| : (pit = node.next) {
+                            if (seen < skip) {
+                                seen += 1;
+                                continue;
+                            }
+                            seen += 1;
+                            const sib = node.contents;
+                            if (sib != g and sib.loadState() == .valid and
+                                !sib.isNetIsolated() and
+                                cmod.effectiveContainmentMode(sib) != .jail and
+                                (sib.local_cid == self_upstream or
+                                    sib.getNetUpstreamCid() == g.local_cid))
+                            {
+                                if (cnt == BROADCAST_BATCH_CAP) {
+                                    more = true;
+                                    break;
+                                }
+                                if (sib.tryAcquireRef()) {
+                                    batch[cnt] = sib;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        skip = seen;
                     }
+                    deliverBroadcastBatch(batch[0..cnt], pkt_buf);
+                    if (!more) break;
                 }
             }
         }
@@ -234,15 +294,27 @@ pub fn onVirtioNetTx(ctx: *anyopaque, frame: []const u8) void {
     if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
         return;
     }
+    // DSX-075: Allow dst_cid == 0 broadcast ONLY for exact ff:ff:ff:ff:ff:ff.
+    // Drop unrecognized unicast or non-broadcast multicast MACs rather than
+    // falling back to broadcast delivery.
+    var dst_cid: usize = 0;
+    const is_bcast = std.mem.allEqual(u8, frame[0..6], 0xff);
+    if (!is_bcast) {
+        const is_diosix_mac = (frame[0] & 1) == 0 and
+            frame[0] == LOCAL_ADMIN_MAC_PREFIX and
+            frame[1] == 0 and frame[2] == 0 and frame[3] == 0;
+        if (!is_diosix_mac) {
+            guest_mod.tripwire_mod.recordSpoofDrop(g);
+            return;
+        }
+        dst_cid = (@as(usize, frame[4]) << 8) | frame[5];
+        if (dst_cid == 0) {
+            guest_mod.tripwire_mod.recordSpoofDrop(g);
+            return;
+        }
+    }
     var scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
     @memcpy(scratch[0..frame.len], frame);
-    var dst_cid: usize = 0;
-    if (frame.len >= ETH_HEADER_LEN and (frame[0] & 1) == 0 and
-        frame[0] == LOCAL_ADMIN_MAC_PREFIX and
-        frame[1] == 0 and frame[2] == 0 and frame[3] == 0)
-    {
-        dst_cid = (@as(usize, frame[4]) << 8) | frame[5];
-    }
     _ = routeEthernetFrameOnPort(
         g,
         scratch[0..frame.len],
@@ -292,151 +364,78 @@ pub fn routeVsockPacket(
     return tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
 }
 
-test "guest/net: jail isolation, MAC/ARP stamp, IPv6 drop, & probes" {
+fn parseIpv4Be(raw: []const u8) ?u32 {
+    const s = std.mem.trim(u8, raw, " \t\r");
+    var it = std.mem.splitScalar(u8, s, '.');
+    var val: u32 = 0;
+    for (0..4) |_| {
+        const tok = it.next() orelse return null;
+        const oct = std.fmt.parseInt(u8, tok, 10) catch return null;
+        val = (val << 8) | oct;
+    }
+    if (it.next() != null) return null;
+    return val;
+}
+
+fn parseGwPorts(
+    raw: []const u8,
+    out: *[guest_mod.MAX_ALLOWED_GW_PORTS]u16,
+) usize {
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |tok| {
+        if (count >= out.len) break;
+        const s = std.mem.trim(u8, tok, " \t\r");
+        if (s.len == 0) continue;
+        const p = std.fmt.parseInt(u16, s, 10) catch continue;
+        if (p != 0) {
+            out[count] = p;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+pub fn syncNetPolicyFromManifest(
+    self: *guest_mod.Guest,
+    data: []const u8,
+) void {
+    var net_ip: u32 = 0;
+    var net_gw: u32 = 0;
+    var net_router = false;
+    var gw_ports: [guest_mod.MAX_ALLOWED_GW_PORTS]u16 = @splat(0);
+    var gw_port_cnt: usize = 0;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, t, "# diosix-net-ip:")) {
+            if (parseIpv4Be(t["# diosix-net-ip:".len..])) |ip| net_ip = ip;
+        } else if (std.mem.startsWith(u8, t, "# diosix-net-gateway:")) {
+            if (parseIpv4Be(t["# diosix-net-gateway:".len..])) |gw| {
+                net_gw = gw;
+            }
+        } else if (std.mem.startsWith(u8, t, "# diosix-net-mode:")) {
+            const m = std.mem.trim(
+                u8,
+                t["# diosix-net-mode:".len..],
+                " \t\r",
+            );
+            net_router = std.mem.eql(u8, m, "router");
+        } else if (std.mem.startsWith(u8, t, "# diosix-net-gw-ports:")) {
+            gw_port_cnt = parseGwPorts(
+                t["# diosix-net-gw-ports:".len..],
+                &gw_ports,
+            );
+        }
+    }
+    self.setNetAssignedIpv4(net_ip);
+    self.setNetGatewayIpv4(net_gw);
+    self.setNetRouter(net_router);
+    self.setNetAllowedGatewayPorts(gw_ports[0..gw_port_cnt]);
+}
+
+test "guest/net module tests" {
     _ = inspect;
+    _ = @import("net/tests.zig");
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const physmem = @import("../physmem.zig");
-    const quota_mod = @import("quota.zig");
-    const scheduler = @import("../scheduler.zig");
-    scheduler.init();
-    scheduler.initCpu();
-    quota_mod.resetGuestManagerForTest();
-    var phys = try physmem.initForTest(testing.allocator, 256);
-    defer phys.deinit();
-
-    const parent = try guest_mod.createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer parent.deinit();
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-
-    var arp: [42]u8 = @splat(0);
-    @memset(arp[0..6], 0xff);
-    @memcpy(arp[6..12], &[_]u8{ 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 });
-    arp[12] = 0x08;
-    arp[13] = 0x06;
-    arp[15] = 1;
-    arp[16] = 0x08;
-    arp[18] = 6;
-    arp[19] = 4;
-    arp[21] = 1;
-    @memcpy(arp[22..28], &[_]u8{ 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee });
-    try testing.expect(routeEthernetFrame(child, &arp, 0));
-
-    var rx: [64]u8 = @splat(0);
-    const n = parent.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 42), n);
-    try testing.expectEqual(@as(u8, 0x02), rx[6]);
-    try testing.expectEqual(@as(u8, @truncate(child.local_cid)), rx[11]);
-    try testing.expectEqualSlices(u8, rx[6..12], rx[22..28]);
-
-    var vlan: [32]u8 = @splat(0);
-    vlan[12] = 0x81;
-    vlan[13] = 0x00;
-    try testing.expect(!routeEthernetFrame(child, &vlan, 0));
-    var runt: [13]u8 = @splat(0);
-    try testing.expect(!routeEthernetFrame(parent, &runt, child.local_cid));
-    onVirtioNetTx(parent, &runt);
-    try testing.expectEqual(@as(usize, 0), child.net_rx.getCount());
-
-    var hdr = emulation.VirtioVsockHdr{
-        .src_cid = 999,
-        .dst_cid = child.local_cid,
-        .src_port = 100,
-        .dst_port = 200,
-        .len = 2,
-        .type = 1,
-        .op = 5,
-        .flags = 0,
-        .buf_alloc = 4096,
-        .fwd_cnt = 0,
-    };
-    const peer = try parent.createChild(false, .riscv64, 1);
-    defer peer.deinit();
-    child.setNetUpstreamCid(peer.local_cid);
-    hdr.dst_cid = peer.local_cid;
-    try testing.expect(!routeVsockPacket(&child.vsock, &hdr, "no"));
-
-    child.setNetUpstreamCid(0);
-    hdr.dst_cid = sbi.CID_PARENT;
-    _ = routeVsockPacket(&child.vsock, &hdr, "up");
-    hdr.dst_cid = child.local_cid;
-    _ = routeVsockPacket(&parent.vsock, &hdr, "dn");
-
-    const chi: u8 = @intCast((child.local_cid >> 8) & BYTE_MASK);
-    const clo: u8 = @intCast(child.local_cid & BYTE_MASK);
-    const ch_mac = [_]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, chi, clo };
-    const self_lo: u8 = @intCast(guest_mod.CID_SELF & BYTE_MASK);
-    const self_mac = [_]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, 0, self_lo };
-    var uni_arp: [42]u8 = @splat(0);
-    @memcpy(uni_arp[0..6], &ch_mac);
-    @memcpy(uni_arp[6..12], &self_mac);
-    uni_arp[12] = 0x08;
-    uni_arp[13] = 0x06;
-    uni_arp[15] = 1;
-    uni_arp[16] = 0x08;
-    uni_arp[18] = 6;
-    uni_arp[19] = 4;
-    uni_arp[21] = 1;
-    @memcpy(uni_arp[ARP_THA_OFFSET..ARP_THA_END], &ch_mac);
-    deliverToChildUpstream(child, &uni_arp);
-    const un = child.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 42), un);
-    try testing.expectEqualSlices(u8, &self_mac, rx[0..6]);
-    try testing.expectEqualSlices(
-        u8,
-        &self_mac,
-        rx[ARP_THA_OFFSET..ARP_THA_END],
-    );
-
-    @memset(uni_arp[0..6], 0xff);
-    deliverToChildUpstream(child, &uni_arp);
-    const bn = child.net_rx.pop(&rx) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 42), bn);
-    try testing.expectEqualSlices(
-        u8,
-        &[_]u8{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-        rx[0..6],
-    );
-
-    var syn_pkt: [54]u8 = @splat(0);
-    syn_pkt[12] = 0x08;
-    syn_pkt[13] = 0x00;
-    syn_pkt[14] = 0x45;
-    syn_pkt[23] = IP_PROTO_TCP;
-    @memcpy(syn_pkt[26..30], &[_]u8{ 10, 0, 3, 2 });
-    @memcpy(syn_pkt[30..34], &[_]u8{ 10, 0, 3, 1 });
-    syn_pkt[36] = 0;
-    syn_pkt[37] = PORT_SSH;
-    syn_pkt[47] = TCP_SYN_BIT;
-    try testing.expect(!routeEthernetFrame(child, &syn_pkt, 0));
-    try testing.expectEqual(
-        @as(u16, 2),
-        guest_mod.tripwire_mod.loadSecurityTrapCount(child),
-    );
-    syn_pkt[36] = @intCast(PORT_LLM_PROXY >> 8);
-    syn_pkt[37] = @intCast(PORT_LLM_PROXY & 0xff);
-    try testing.expect(routeEthernetFrame(child, &syn_pkt, 0));
-    @memcpy(syn_pkt[30..34], &[_]u8{ 140, 82, 113, 4 });
-    syn_pkt[36] = 0;
-    syn_pkt[37] = PORT_SSH;
-    try testing.expect(routeEthernetFrame(child, &syn_pkt, 0));
-
-    // Jailed children are completely cut off from L2 upward and vsock.
-    guest_mod.containment_mod.setGuestContainmentMode(child, .jail);
-    try testing.expect(!routeEthernetFrame(child, &arp, 0));
-    try testing.expect(!routeEthernetFrame(child, &syn_pkt, 0));
-    hdr.dst_cid = sbi.CID_PARENT;
-    try testing.expect(!routeVsockPacket(&child.vsock, &hdr, "no"));
-    hdr.dst_cid = child.local_cid;
-    try testing.expect(!routeVsockPacket(&parent.vsock, &hdr, "no"));
 }

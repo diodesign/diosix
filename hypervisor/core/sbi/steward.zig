@@ -198,10 +198,19 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             return;
         }
         charter.clearStewardVote(target_cid);
-        target.resetSteward(override_entry);
-        if (target.vcores.start) |vc_node| {
-            scheduler.queue(vc_node.contents);
-            sbi_core.broadcastPhysicalIPI();
+        target.resetSteward(override_entry) catch {
+            reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+            return;
+        };
+        {
+            const vs = target.vcores_lock.lock();
+            defer target.vcores_lock.unlock(vs);
+            if (target.vcores.start) |vc_node| {
+                if (target.loadState() == .valid) {
+                    scheduler.queue(vc_node.contents);
+                    sbi_core.broadcastPhysicalIPI();
+                }
+            }
         }
         const resets = @atomicLoad(
             usize,
@@ -270,15 +279,10 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
                 return;
             };
         }
-        const found = old_root.findStandbyRoot() orelse {
+        break :blk old_root.acquireStandbyRoot() orelse {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
             return;
         };
-        if (!found.tryAcquireRef()) {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
-        }
-        break :blk found;
     };
     defer standby.releaseRef();
 

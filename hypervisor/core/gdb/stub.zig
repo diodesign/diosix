@@ -19,9 +19,14 @@ pub const stub = if (config.enable_gdb and @import("builtin").mode == .debug)
     @import("rsp.zig")
 else
     struct {
-        pub var active_vc: ?*anyopaque = null;
         pub var gdb_connected: bool = false;
         pub inline fn init() void {}
+        pub inline fn setActiveVcore(vc: anytype) void {
+            _ = vc;
+        }
+        pub inline fn clearTargetGuest(g: anytype) void {
+            _ = g;
+        }
         pub inline fn handleSerialByte(byte: u8) void {
             _ = byte;
         }

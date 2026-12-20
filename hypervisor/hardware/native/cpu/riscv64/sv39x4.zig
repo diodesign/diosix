@@ -10,6 +10,14 @@ const std = @import("std");
 const physmem = @import("../../../../core/physmem.zig");
 pub const megapage = @import("sv39x4/megapage.zig");
 pub const fault = @import("sv39x4/fault.zig");
+pub const policy = fault;
+
+pub const MmioRegion = fault.MmioRegion;
+pub const isHostClint = fault.isHostClint;
+pub const isHostTestFinisher = fault.isHostTestFinisher;
+pub const isHostIommu = fault.isHostIommu;
+pub const isHostPlicMModeContext = fault.isHostPlicMModeContext;
+pub const isHostCriticalMmio = fault.isHostCriticalMmio;
 
 pub const MEGAPAGE_ORDER = megapage.MEGAPAGE_ORDER;
 pub const MEGAPAGE_PAGES = megapage.MEGAPAGE_PAGES;
@@ -182,10 +190,11 @@ pub const PageTable = struct {
             return SV39x4Error.InvalidAlignment;
         }
 
-        // Security shields: prevent mapping hypervisor memory, and prevent
-        // untrusted guests from directly mapping host physical MMIO.
+        // Unconditional security shields: prevent mapping hypervisor memory
+        // or host-critical MMIO (UART, CLINT, test finisher, IOMMU, PLIC
+        // M-mode contexts) regardless of `is_trusted`.
         if (physmem.isHypervisorMemory(hpa, physmem.PageSize) or
-            physmem.isHostUart(hpa, physmem.PageSize))
+            policy.isHostCriticalMmio(hpa, physmem.PageSize))
         {
             return error.AccessDenied;
         }
@@ -300,6 +309,7 @@ pub const PageTable = struct {
 
     /// Resolves a Stage-2 page fault, preferring a 2 MiB anonymous megapage
     /// when `allow_megapage` is true, and returns mapped 4 KiB page count.
+    /// Defaults `has_host_passthrough = false` (fail-closed for MMIO faults).
     pub fn resolveFaultPages(
         self: *PageTable,
         gpa: usize,
@@ -311,6 +321,27 @@ pub const PageTable = struct {
             self,
             gpa,
             is_trusted,
+            req_perm,
+            allow_megapage,
+        );
+    }
+
+    /// Resolves a Stage-2 page fault with explicit host passthrough policy.
+    /// Only passthrough-enabled trusted guests may fault-map FDT-allowlisted
+    /// non-critical host peripherals; critical host MMIO is always denied.
+    pub fn resolveFaultPagesWithPolicy(
+        self: *PageTable,
+        gpa: usize,
+        is_trusted: bool,
+        has_host_passthrough: bool,
+        req_perm: u64,
+        allow_megapage: bool,
+    ) !usize {
+        return fault.resolveFaultPagesWithPolicy(
+            self,
+            gpa,
+            is_trusted,
+            has_host_passthrough,
             req_perm,
             allow_megapage,
         );

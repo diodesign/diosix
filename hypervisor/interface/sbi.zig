@@ -397,6 +397,17 @@ pub const DBCN = struct {
     pub const CONSOLE_WRITE_BYTE = 2;
 };
 
+// RFENCE extension function IDs (RISC-V SBI v2.0).
+pub const RFENCE = struct {
+    pub const REMOTE_FENCE_I = 0;
+    pub const REMOTE_SFENCE_VMA = 1;
+    pub const REMOTE_SFENCE_VMA_ASID = 2;
+    pub const REMOTE_HFENCE_GVMA_VMID = 3;
+    pub const REMOTE_HFENCE_GVMA = 4;
+    pub const REMOTE_HFENCE_VVMA_ASID = 5;
+    pub const REMOTE_HFENCE_VVMA = 6;
+};
+
 // HSM extension function IDs and hart status codes.
 pub const HSM = struct {
     pub const HART_START = 0;

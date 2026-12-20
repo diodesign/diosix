@@ -142,7 +142,7 @@ pub fn mapMegapage(
     }
 
     if (physmem.isHypervisorMemory(hpa, MEGAPAGE_SIZE) or
-        physmem.isHostUart(hpa, MEGAPAGE_SIZE))
+        sv.policy.isHostCriticalMmio(hpa, MEGAPAGE_SIZE))
     {
         return error.AccessDenied;
     }

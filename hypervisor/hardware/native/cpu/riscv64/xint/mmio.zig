@@ -75,24 +75,22 @@ fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
     if (opcode == OPCODE_LOAD) {
         const rd = (instr >> riscv.Instr.RD_SHIFT) & riscv.Instr.RD_MASK;
         const imm = signExtend12(instr >> riscv.Instr.CSR_SHIFT);
-        const width: u8 = switch (funct3) {
+        const w: u8 = switch (funct3) {
             FUNCT3_LB, FUNCT3_LBU => 1,
             FUNCT3_LH, FUNCT3_LHU => 2,
             FUNCT3_LW, FUNCT3_LWU => 4,
             FUNCT3_LD => 8,
             else => return null,
         };
-        const unsigned = switch (funct3) {
-            FUNCT3_LBU, FUNCT3_LHU, FUNCT3_LWU => true,
-            else => false,
-        };
+        const u = (funct3 == FUNCT3_LBU or funct3 == FUNCT3_LHU or
+            funct3 == FUNCT3_LWU);
         return .{
             .kind = .load,
             .reg = rd,
             .rs1 = rs1,
             .imm = imm,
-            .width = width,
-            .unsigned = unsigned,
+            .width = w,
+            .unsigned = u,
             .insn_len = riscv.Instr.INSN_SIZE_BYTES,
         };
     }
@@ -101,8 +99,7 @@ fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
         const rs2 = (instr >> riscv.Instr.RS2_SHIFT) & riscv.Instr.REG_MASK;
         const imm_lo = (instr >> riscv.Instr.RD_SHIFT) & riscv.Instr.RD_MASK;
         const imm_hi = (instr >> 25) & 0x7f;
-        const imm = signExtend12((imm_hi << 5) | imm_lo);
-        const width: u8 = switch (funct3) {
+        const w: u8 = switch (funct3) {
             FUNCT3_SB => 1,
             FUNCT3_SH => 2,
             FUNCT3_SW => 4,
@@ -113,8 +110,8 @@ fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
             .kind = .store,
             .reg = rs2,
             .rs1 = rs1,
-            .imm = imm,
-            .width = width,
+            .imm = signExtend12((imm_hi << 5) | imm_lo),
+            .width = w,
             .unsigned = true,
             .insn_len = riscv.Instr.INSN_SIZE_BYTES,
         };
@@ -123,40 +120,48 @@ fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
     return null;
 }
 
+fn rvcOp(
+    kind: AccessKind,
+    reg: usize,
+    rs1: usize,
+    uimm: usize,
+    width: u8,
+) DecodedMemOp {
+    return .{
+        .kind = kind,
+        .reg = reg,
+        .rs1 = rs1,
+        .imm = @intCast(uimm),
+        .width = width,
+        .unsigned = (kind == .store and width == 4),
+        .insn_len = RVC_INSN_BYTES,
+    };
+}
+
 fn decodeCompressedMemOp(c_insn: usize) ?DecodedMemOp {
     const quad = c_insn & RVC_QUAD_MASK;
     const funct3 = (c_insn >> RVC_FUNCT3_SHIFT) & RVC_FUNCT3_MASK;
 
     if (quad == RVC_QUAD_0) {
         const rs1 = RVC_PRIME_REG_BASE + ((c_insn >> 7) & RVC_PRIME_REG_MASK);
-        const r_d_s2 = RVC_PRIME_REG_BASE +
-            ((c_insn >> 2) & RVC_PRIME_REG_MASK);
+        const rd2 = RVC_PRIME_REG_BASE + ((c_insn >> 2) & RVC_PRIME_REG_MASK);
         if (funct3 == RVC_FUNCT3_LW or funct3 == RVC_FUNCT3_SW) {
             const uimm = (((c_insn >> 6) & 0x1) << 2) |
-                (((c_insn >> 10) & 0x7) << 3) |
-                (((c_insn >> 5) & 0x1) << 6);
-            return .{
-                .kind = if (funct3 == RVC_FUNCT3_LW) .load else .store,
-                .reg = r_d_s2,
-                .rs1 = rs1,
-                .imm = @intCast(uimm),
-                .width = 4,
-                .unsigned = false,
-                .insn_len = RVC_INSN_BYTES,
-            };
+                (((c_insn >> 10) & 0x7) << 3) | (((c_insn >> 5) & 0x1) << 6);
+            const k: AccessKind = if (funct3 == RVC_FUNCT3_LW)
+                .load
+            else
+                .store;
+            return rvcOp(k, rd2, rs1, uimm, 4);
         }
         if (funct3 == RVC_FUNCT3_LD or funct3 == RVC_FUNCT3_SD) {
             const uimm = (((c_insn >> 10) & 0x7) << 3) |
                 (((c_insn >> 5) & 0x3) << 6);
-            return .{
-                .kind = if (funct3 == RVC_FUNCT3_LD) .load else .store,
-                .reg = r_d_s2,
-                .rs1 = rs1,
-                .imm = @intCast(uimm),
-                .width = 8,
-                .unsigned = false,
-                .insn_len = RVC_INSN_BYTES,
-            };
+            const k: AccessKind = if (funct3 == RVC_FUNCT3_LD)
+                .load
+            else
+                .store;
+            return rvcOp(k, rd2, rs1, uimm, 8);
         }
     } else if (quad == RVC_QUAD_2) {
         const sp_reg = @backingInt(riscv.Register.sp);
@@ -164,61 +169,27 @@ fn decodeCompressedMemOp(c_insn: usize) ?DecodedMemOp {
             const rd = (c_insn >> 7) & riscv.Instr.REG_MASK;
             if (rd == 0) return null;
             const uimm = (((c_insn >> 4) & 0x7) << 2) |
-                (((c_insn >> 12) & 0x1) << 5) |
-                (((c_insn >> 2) & 0x3) << 6);
-            return .{
-                .kind = .load,
-                .reg = rd,
-                .rs1 = sp_reg,
-                .imm = @intCast(uimm),
-                .width = 4,
-                .unsigned = false,
-                .insn_len = RVC_INSN_BYTES,
-            };
+                (((c_insn >> 12) & 0x1) << 5) | (((c_insn >> 2) & 0x3) << 6);
+            return rvcOp(.load, rd, sp_reg, uimm, 4);
         }
         if (funct3 == RVC_FUNCT3_LD) {
             const rd = (c_insn >> 7) & riscv.Instr.REG_MASK;
             if (rd == 0) return null;
             const uimm = (((c_insn >> 5) & 0x3) << 3) |
-                (((c_insn >> 12) & 0x1) << 5) |
-                (((c_insn >> 2) & 0x7) << 6);
-            return .{
-                .kind = .load,
-                .reg = rd,
-                .rs1 = sp_reg,
-                .imm = @intCast(uimm),
-                .width = 8,
-                .unsigned = false,
-                .insn_len = RVC_INSN_BYTES,
-            };
+                (((c_insn >> 12) & 0x1) << 5) | (((c_insn >> 2) & 0x7) << 6);
+            return rvcOp(.load, rd, sp_reg, uimm, 8);
         }
         if (funct3 == RVC_FUNCT3_SW) {
             const rs2 = (c_insn >> 2) & riscv.Instr.REG_MASK;
             const uimm = (((c_insn >> 9) & 0xf) << 2) |
                 (((c_insn >> 7) & 0x3) << 6);
-            return .{
-                .kind = .store,
-                .reg = rs2,
-                .rs1 = sp_reg,
-                .imm = @intCast(uimm),
-                .width = 4,
-                .unsigned = true,
-                .insn_len = RVC_INSN_BYTES,
-            };
+            return rvcOp(.store, rs2, sp_reg, uimm, 4);
         }
         if (funct3 == RVC_FUNCT3_SD) {
             const rs2 = (c_insn >> 2) & riscv.Instr.REG_MASK;
             const uimm = (((c_insn >> 10) & 0x7) << 3) |
                 (((c_insn >> 7) & 0x7) << 6);
-            return .{
-                .kind = .store,
-                .reg = rs2,
-                .rs1 = sp_reg,
-                .imm = @intCast(uimm),
-                .width = 8,
-                .unsigned = true,
-                .insn_len = RVC_INSN_BYTES,
-            };
+            return rvcOp(.store, rs2, sp_reg, uimm, 8);
         }
     }
     return null;
@@ -306,24 +277,21 @@ pub fn emulateStage2MmioFault(
         const result: usize = switch (op.width) {
             1 => blk: {
                 const b: u8 = @truncate(bus.read(gpa32, 1));
-                break :blk if (op.unsigned)
-                    @as(usize, b)
-                else
-                    @bitCast(@as(isize, @as(i8, @bitCast(b))));
+                break :blk if (op.unsigned) @as(usize, b) else @bitCast(
+                    @as(isize, @as(i8, @bitCast(b))),
+                );
             },
             2 => blk: {
                 const h: u16 = @truncate(bus.read(gpa32, 2));
-                break :blk if (op.unsigned)
-                    @as(usize, h)
-                else
-                    @bitCast(@as(isize, @as(i16, @bitCast(h))));
+                break :blk if (op.unsigned) @as(usize, h) else @bitCast(
+                    @as(isize, @as(i16, @bitCast(h))),
+                );
             },
             4 => blk: {
                 const w: u32 = bus.read(gpa32, 4);
-                break :blk if (op.unsigned)
-                    @as(usize, w)
-                else
-                    @bitCast(@as(isize, @as(i32, @bitCast(w))));
+                break :blk if (op.unsigned) @as(usize, w) else @bitCast(
+                    @as(isize, @as(i32, @bitCast(w))),
+                );
             },
             8 => blk: {
                 const lo: u64 = bus.read(gpa32, 4);
@@ -334,28 +302,29 @@ pub fn emulateStage2MmioFault(
         };
         if (op.reg != 0) {
             context[op.reg] = result;
-            if (vc.exec_path == .native) {
-                vc.getNativeContext()[op.reg] = result;
-            }
+            if (vc.exec_path == .native) vc.getNativeContext()[op.reg] = result;
         }
     } else {
         const val: u64 = if (op.reg == 0) 0 else context[op.reg];
         switch (op.width) {
             1 => bus.write(gpa32, @as(u8, @truncate(val)), 1),
             2 => bus.write(gpa32, @as(u16, @truncate(val)), 2),
-            4 => bus.write(gpa32, @truncate(val), 4),
+            4 => {
+                const w: u32 = @truncate(val);
+                bus.write(gpa32, w, 4);
+                passthrough.maybeNotifyGuestPlicWrite(g, gpa32, w);
+            },
             8 => {
-                bus.write(gpa32, @truncate(val & LOW_WORD_MASK), 4);
-                bus.write(
-                    gpa32 +| 4,
-                    @truncate(val >> HIGH_WORD_SHIFT),
-                    4,
-                );
+                const lo: u32 = @truncate(val & LOW_WORD_MASK);
+                const hi: u32 = @truncate(val >> HIGH_WORD_SHIFT);
+                bus.write(gpa32, lo, 4);
+                passthrough.maybeNotifyGuestPlicWrite(g, gpa32, lo);
+                if (std.math.add(u32, gpa32, 4)) |hi_gpa| {
+                    bus.write(hi_gpa, hi, 4);
+                    passthrough.maybeNotifyGuestPlicWrite(g, hi_gpa, hi);
+                } else |_| {}
             },
             else => return false,
-        }
-        if (op.width == 4) {
-            passthrough.maybeNotifyGuestPlicWrite(g, gpa32, @truncate(val));
         }
     }
 
@@ -409,45 +378,26 @@ test "Stage-2 MMIO trap-and-emulate decodes RV64/RVC loads and stores" {
         .val = 0x1000_4000,
     };
 
-    // U-mode faults must not be emulated as privileged MMIO.
     var user_irq = load_irq;
     user_irq.privilege_mode = .user;
-    try testing.expect(!emulateStage2MmioFault(
-        &vc,
-        user_irq,
-        0x1000_4000,
-        &ctx,
-        lw_a0_0_a1,
-    ));
-
-    try testing.expect(emulateStage2MmioFault(
-        &vc,
-        load_irq,
-        0x1000_4000,
-        &ctx,
-        lw_a0_0_a1,
-    ));
-    try testing.expectEqual(@as(usize, 0x7472_6976), ctx[10]);
-    try testing.expectEqual(
-        @as(u64, 0x8000_0104),
-        vc.getNativeMachine().mepc,
+    try testing.expect(
+        !emulateStage2MmioFault(&vc, user_irq, 0x1000_4000, &ctx, lw_a0_0_a1),
     );
+    try testing.expect(
+        emulateStage2MmioFault(&vc, load_irq, 0x1000_4000, &ctx, lw_a0_0_a1),
+    );
+    try testing.expectEqual(@as(usize, 0x7472_6976), ctx[10]);
+    try testing.expectEqual(@as(u64, 0x8000_0104), vc.getNativeMachine().mepc);
 
-    // 2. LBU a0 (x10), 5(a1 (x11)) reading UART LSR at 0x10000005 when
-    // mtval2<<2 gives 4-byte aligned 0x10000004.
+    // 2. LBU a0 (x10), 5(a1 (x11)) reading UART LSR at 0x10000005.
     ctx[11] = 0x1000_0000;
     const lbu_a0_5_a1: usize = (5 << riscv.Instr.CSR_SHIFT) |
         (11 << riscv.Instr.RS1_SHIFT) |
         (FUNCT3_LBU << riscv.Instr.FUNCT3_SHIFT) |
-        (10 << riscv.Instr.RD_SHIFT) |
-        OPCODE_LOAD;
-    try testing.expect(emulateStage2MmioFault(
-        &vc,
-        load_irq,
-        0x1000_0004,
-        &ctx,
-        lbu_a0_5_a1,
-    ));
+        (10 << riscv.Instr.RD_SHIFT) | OPCODE_LOAD;
+    try testing.expect(
+        emulateStage2MmioFault(&vc, load_irq, 0x1000_0004, &ctx, lbu_a0_5_a1),
+    );
     try testing.expectEqual(@as(usize, 0x60), ctx[10]);
 
     // 3. SB a2 (x12), 0(a1 (x11)) writing 'Z' to UART THR at 0x10000000.
@@ -466,12 +416,64 @@ test "Stage-2 MMIO trap-and-emulate decodes RV64/RVC loads and stores" {
         .sp = 0x8000_9000,
         .val = 0x1000_0000,
     };
-    try testing.expect(emulateStage2MmioFault(
-        &vc,
-        store_irq,
-        0x1000_0000,
-        &ctx,
-        sb_a2_0_a1,
-    ));
+    try testing.expect(
+        emulateStage2MmioFault(&vc, store_irq, 0x1000_0000, &ctx, sb_a2_0_a1),
+    );
     try testing.expectEqual(@as(?u8, 'Z'), g.console_tx.popByte());
+
+    // 4. 8-byte SD store to PLIC S-mode context (0x0c20_1000) writes claim/
+    // complete in the high 32-bit half and notifies physical PLIC EOI.
+    passthrough.plic.resetForTest();
+    defer passthrough.plic.resetForTest();
+    const plic_mem = try testing.allocator.alignedAlloc(u8, .@"4", 0x21_0000);
+    defer testing.allocator.free(plic_mem);
+    @memset(plic_mem, 0);
+    const p_base = @intFromPtr(plic_mem.ptr);
+    passthrough.plic.setTestPlicBase(p_base);
+    const parent = try guest_mod.createGuest(
+        testing.allocator,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer parent.deinit();
+    const p_pg = try physmem.allocPage();
+    try parent.space.map(0x8000_0000, p_pg, physmem.PageSize, 0x17);
+    physmem.decrementPageRef(p_pg);
+    var pvc = vcore.VirtualCore.init(0, parent, 0x8000_0000, 0, .normal);
+    var pctx: riscv.ThreadContext = @splat(0);
+    const child = try parent.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    const c_vc = child.findVcore(0).?;
+    c_vc.setState(.ready);
+    try parent.space.writeGuestStruct(
+        @import("interface").sbi.DelegateChildIrqArgs,
+        0x8000_0000,
+        .{ .child_id = child.local_cid, .phys_irq = 32, .virt_irq = 32 },
+    );
+    passthrough.handleDelegateChildIrq(&pvc, &pctx, 0x8000_0000);
+    const claim = passthrough.plic.plicRegPtrForTest(
+        p_base,
+        passthrough.plic.plicClaimOffForTest(0),
+    );
+    claim.* = 32;
+    _ = passthrough.handleMachineExternalIrq(riscv.getCPUContext());
+    claim.* = 0;
+
+    // SD a2 (x12), 0(a1 (x11)) with a1=0x0c20_1000, high word = 32.
+    ctx[11] = 0x0c20_1000;
+    ctx[12] = @as(u64, 32) << HIGH_WORD_SHIFT;
+    const sd: usize = (12 << riscv.Instr.RS2_SHIFT) |
+        (11 << riscv.Instr.RS1_SHIFT) |
+        (FUNCT3_SD << riscv.Instr.FUNCT3_SHIFT) | OPCODE_STORE;
+    var plic_irq = store_irq;
+    plic_irq.val = 0x0c20_1000;
+    try testing.expect(
+        emulateStage2MmioFault(c_vc, plic_irq, 0x0c20_1000, &ctx, sd),
+    );
+    try testing.expectEqual(@as(u32, 32), claim.*);
 }

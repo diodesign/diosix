@@ -33,6 +33,19 @@ var charter_manager = atomic.LockPayload(CharterState).init(
     "M-mode Constitutional Charter state",
     .{},
 );
+var sealing_in_progress = std.atomic.Value(u32).init(0);
+
+pub fn beginSealBarrier() void {
+    _ = sealing_in_progress.fetchAdd(1, .acq_rel);
+}
+
+pub fn endSealBarrier() void {
+    _ = sealing_in_progress.fetchSub(1, .acq_rel);
+}
+
+pub fn isSealingInProgress() bool {
+    return sealing_in_progress.load(.acquire) > 0;
+}
 
 pub const SealError = error{
     NotRootBeforeSeal,
@@ -47,6 +60,7 @@ pub fn resetCharterForTest() void {
     const guard = charter_manager.acquire();
     defer guard.release();
     guard.get().* = .{};
+    sealing_in_progress.store(0, .seq_cst);
 }
 
 pub fn isCharterSealed() bool {
@@ -75,12 +89,20 @@ pub fn rootHasStewardChild(root: *guest.Guest) bool {
 pub fn syncCharterHashFromMission(
     hash: [interface.CHARTER_HASH_LEN]u8,
     has_stewards: bool,
-) void {
+    mission_already_sealed: bool,
+    caller_is_steward: bool,
+) SealError!void {
     const guard = charter_manager.acquire();
     defer guard.release();
     const st = guard.get();
+    if (st.sealed and !mission_already_sealed) {
+        if (!caller_is_steward) return error.RootDeniedAfterSeal;
+        if (!consumeQuorumOpLocked(st, guest.CID_SELF, .amend_charter, 0)) {
+            return error.NeedQuorum;
+        }
+    }
     st.sealed = true;
-    st.steward_sealed = has_stewards;
+    st.steward_sealed = st.steward_sealed or has_stewards;
     st.charter_hash = hash;
 }
 
@@ -158,6 +180,25 @@ fn consumeQuorumOpLocked(
         return true;
     }
     return false;
+}
+
+/// Non-consuming check whether Steward quorum currently holds for
+/// `(target_cid, expected_op)`. Used before expensive ML-DSA-87 verification.
+pub fn hasQuorumOp(
+    target_cid: usize,
+    expected_op: interface.CharterRatifyOp,
+) bool {
+    const guard = charter_manager.acquire();
+    defer guard.release();
+    const st = guard.get();
+    if (!st.sealed) return true;
+    const votes = countVotesForOpLocked(
+        st,
+        @intCast(target_cid),
+        expected_op,
+        0,
+    );
+    return votes >= st.quorum_required;
 }
 
 /// Checks and atomically consumes a Steward quorum for a specific

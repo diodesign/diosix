@@ -13,6 +13,8 @@ const physmem = @import("../../physmem.zig");
 const loader = @import("../../loader.zig");
 const sbi_core = @import("../../sbi.zig");
 const charter = @import("../charter.zig");
+const ipc = @import("../ipc.zig");
+const pcore = @import("../../pcore.zig");
 const interface = @import("interface").sbi;
 
 const VCore = vcore.VirtualCore;
@@ -21,6 +23,35 @@ const Guest = guest.Guest;
 
 inline fn reply(vc: *VCore, ctx: *ThreadCtx, err: isize, val: usize) void {
     sbi_core.setResult(vc, ctx, err, val);
+}
+
+fn launchPreparedChild(
+    vc: *VCore,
+    ctx: *ThreadCtx,
+    parent: *Guest,
+    child: *Guest,
+    entry: usize,
+    dtb: usize,
+) void {
+    const rev = child.is_confidential or child.is_steward or
+        child.is_standby_root;
+    if (rev) {
+        child.confidential_locking.store(true, .seq_cst);
+        ipc.revokeParentForeignMaps(parent, child);
+    }
+    if (child.is_steward) {
+        guest.golden_mod.captureStewardGolden(child, entry, dtb, false) catch {
+            if (rev) child.confidential_locking.store(false, .release);
+            reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+            return;
+        };
+    }
+    if (!child.tryResetAndQueuePrimary(entry, dtb)) {
+        if (rev) child.confidential_locking.store(false, .release);
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    reply(vc, ctx, sbi_core.SBI_SUCCESS, child.local_cid);
 }
 
 pub fn handleTerminate(
@@ -92,8 +123,9 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     const sealed = charter.isCharterSealed();
     const steward_sealed = charter.isStewardCharterSealed();
     const g_trusted = g.loadTrusted();
+    const g_can_delegate = g.loadCanDelegatePassthrough();
     if ((want_trusted and !g_trusted) or
-        (want_dma_trusted and !g_trusted and !g.has_host_passthrough) or
+        (want_dma_trusted and !(g_trusted and g_can_delegate)) or
         (want_steward and (g.hasParent() or sealed)) or
         (want_standby and (g.hasParent() or sealed)) or
         (want_stake and !want_steward and
@@ -109,33 +141,39 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
+    // DSX-005: Disallow DMA_TRUSTED alongside Sealed Charters or Confidential
+    // VMs when hardware IOMMU isolation is absent (fail closed).
+    const want_conf_role = want_steward or want_standby or
+        ((args.flags & interface.RunFlags.CONFIDENTIAL) != 0);
+    if ((want_dma_trusted and
+        (want_conf_role or !passthrough.isDmaPassthroughPermitted(g))) or
+        (want_conf_role and passthrough.hasUnisolatedDmaGuest(g)))
+    {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.RUN,
+            args.flags,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
 
-    const elf_ptr = std.math.cast(usize, args.elf_ptr) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    const elf_sz = std.math.cast(usize, args.elf_size) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
+    const elf_ptr = std.math.cast(usize, args.elf_ptr) orelse
+        return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    const elf_sz = std.math.cast(usize, args.elf_size) orelse
+        return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     if (elf_sz > sbi_core.MAX_FOREIGN_MAP_SIZE_BYTES) {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
+        return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
     if (elf_sz > 0) {
-        _ = std.math.add(usize, elf_ptr, elf_sz) catch {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            return;
-        };
+        _ = std.math.add(usize, elf_ptr, elf_sz) catch
+            return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
     }
-
     const req_arch = std.enums.fromInt(
         guest.TargetArch,
         args.target_arch,
-    ) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
+    ) orelse
+        return reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     const detected_arch: ?guest.TargetArch = if (elf_sz > 0)
         loader.Loader.detectArchFromGuest(&g.space, elf_ptr, elf_sz) catch |e| {
             const code = if (e == loader.LoaderError.TranslationFailed)
@@ -161,14 +199,19 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     };
     const child = (if (req_cid >= guest.CID_FIRST_CHILD)
         g.acquireGuestByCid(req_cid)
-    else if (created_new)
-        g.createChild(want_trusted, eff_arch, 1) catch null
-    else
-        null) orelse {
+    else if (created_new) blk: {
+        const c = g.createChild(want_trusted, eff_arch, 1) catch
+            break :blk null;
+        if (!c.tryAcquireRef()) {
+            c.deinit();
+            break :blk null;
+        }
+        break :blk c;
+    } else null) orelse {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     };
-    defer if (!created_new) child.releaseRef();
+    defer child.releaseRef();
 
     if (created_new) {
         @atomicStore(bool, &child.auto_reap_on_cascade, true, .release);
@@ -241,11 +284,21 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         child.setNetUpstreamCid(req_upstream);
     }
 
-    if (riscv.hasHExtension()) {
-        riscv.hfenceGvmaVmid(child.vmid);
-    } else {
-        riscv.sfenceVma();
+    if (child.space.mode == .pmp_fallback and !child.space.is_trusted and
+        elf_sz > 0 and
+        (child.space.base_hpa == 0 or child.space.range_size == 0 or
+            child.space.pmp_config == null))
+    {
+        if (created_new) {
+            @atomicStore(bool, &child.auto_reap_on_cascade, false, .release);
+            child.terminate();
+            child.deinit();
+        }
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
     }
+
+    pcore.invalidateRemoteStage2Tlbs();
 
     if (elf_sz == 0) {
         reply(vc, ctx, sbi_core.SBI_SUCCESS, child.local_cid);
@@ -272,9 +325,7 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         return;
     };
 
-    child.resetForRun(entry_point, @intCast(args.dtb_ptr));
-    if (child.vcores.start) |vc_node| scheduler.queue(vc_node.contents);
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, child.local_cid);
+    launchPreparedChild(vc, ctx, g, child, entry_point, @intCast(args.dtb_ptr));
 }
 
 fn isShrinkingQuota(target: *const Guest, qargs: interface.QuotaArgs) bool {
@@ -344,9 +395,18 @@ pub fn handleSetQuota(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
             return;
         };
         defer child.releaseRef();
-        if (sealed and
-            (child.is_steward or child.is_standby_root) and
-            isShrinkingQuota(child, qargs) and
+        const cur_ram = @atomicLoad(
+            usize,
+            &child.quotas.max_ram_pages,
+            .acquire,
+        );
+        const chg_stake_ram = child.has_voting_stake and
+            qargs.max_ram_pages > 0 and qargs.max_ram_pages != cur_ram and
+            (child.has_sealed_stake.load(.acquire) or cur_ram > 0);
+        const need_quorum = sealed and
+            (((child.is_steward or child.is_standby_root) and
+                isShrinkingQuota(child, qargs)) or chg_stake_ram);
+        if (need_quorum and
             !charter.checkAndConsumeQuorumOp(t_cid, .root_quota_steward))
         {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -414,12 +474,15 @@ pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    child.stop();
-    if (riscv.hasHExtension()) {
-        riscv.hfenceGvmaVmid(child.vmid);
-    } else {
-        riscv.sfenceVma();
+    if (child.space.mode == .pmp_fallback and !child.space.is_trusted and
+        (child.space.base_hpa == 0 or child.space.range_size == 0 or
+            child.space.pmp_config == null))
+    {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
     }
+    child.stop();
+    pcore.invalidateRemoteStage2Tlbs();
     const entry: usize = if (sargs.entry_point != 0)
         @intCast(sargs.entry_point)
     else
@@ -428,9 +491,5 @@ pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         @intCast(sargs.dtb_ptr)
     else
         child.initial_dtb_ptr;
-    child.resetForRun(entry, dtb);
-    if (child.vcores.start) |vc_node| {
-        scheduler.queue(vc_node.contents);
-    }
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, child.local_cid);
+    launchPreparedChild(vc, ctx, g, child, entry, dtb);
 }

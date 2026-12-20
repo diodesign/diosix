@@ -65,7 +65,7 @@ fn montReduceLe2Q(x: u64) u32 {
 
 fn le2Q(x: u32) u32 {
     const x1 = x >> 23;
-    const x2 = x & 0x7FFFFF;
+    const x2 = x & 0x7fffff;
     return x2 +% (x1 << 13) -% x1;
 }
 

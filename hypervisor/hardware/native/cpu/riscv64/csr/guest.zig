@@ -12,6 +12,8 @@ const is_test = builtin.is_test;
 
 pub var mock_vsstatus: u64 = 0;
 pub var mock_sstatus: u64 = 0;
+pub var mock_senvcfg: u64 = 0;
+pub var test_sfence_vma_count = std.atomic.Value(usize).init(0);
 
 // ---- VS-mode (Guest Supervisor) CSRs ----
 // Note: The RISC-V H-extension does not define a separate 0x20a CSR; guest
@@ -304,14 +306,17 @@ pub inline fn writeStimecmp(val: u64) void {
 }
 
 pub inline fn readSenvcfg() u64 {
-    if (is_test) return 0;
+    if (is_test) return mock_senvcfg;
     return asm volatile ("csrr %[ret], 0x10a"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeSenvcfg(val: u64) void {
-    if (is_test) return;
+    if (is_test) {
+        mock_senvcfg = val;
+        return;
+    }
     asm volatile ("csrw 0x10a, %[val]"
         :
         : [val] "r" (val),
@@ -319,7 +324,10 @@ pub inline fn writeSenvcfg(val: u64) void {
 }
 
 pub inline fn sfenceVma() void {
-    if (is_test) return;
+    if (is_test) {
+        _ = test_sfence_vma_count.fetchAdd(1, .acq_rel);
+        return;
+    }
     asm volatile ("sfence.vma");
 }
 
@@ -336,7 +344,9 @@ pub fn saveVsState(gs: *riscv.GuestState) void {
     gs.vsatp = readVsatp();
     if (!config.legacy_cpu) {
         if (riscv.riscv_supports_sstc) gs.vstimecmp = readVstimecmp();
-        if (riscv.riscv_supports_smstateen) gs.vsenvcfg = readVsenvcfg();
+        if (riscv.riscv_supports_senvcfg) {
+            gs.vsenvcfg = riscv.sanitizeVsenvcfg(readVsenvcfg());
+        }
     }
 }
 
@@ -354,7 +364,9 @@ pub fn restoreVsState(gs: *const riscv.GuestState) void {
         if (riscv.riscv_supports_sstc) henvcfg_val |= riscv.ENVCFG.STCE;
         riscv.writeHenvcfg(henvcfg_val);
         if (riscv.riscv_supports_sstc) writeVstimecmp(gs.vstimecmp);
-        if (riscv.riscv_supports_smstateen) writeVsenvcfg(gs.vsenvcfg);
+        if (riscv.riscv_supports_senvcfg) {
+            writeVsenvcfg(riscv.sanitizeVsenvcfg(gs.vsenvcfg));
+        }
     }
 }
 
@@ -369,7 +381,9 @@ pub fn saveSState(gs: *riscv.GuestState) void {
     gs.vsatp = readSatp();
     if (!config.legacy_cpu) {
         if (riscv.riscv_supports_sstc) gs.vstimecmp = readStimecmp();
-        if (riscv.riscv_supports_smstateen) gs.vsenvcfg = readSenvcfg();
+        if (riscv.riscv_supports_senvcfg) {
+            gs.vsenvcfg = riscv.sanitizeVsenvcfg(readSenvcfg());
+        }
     }
 }
 
@@ -384,7 +398,9 @@ pub fn restoreSState(gs: *const riscv.GuestState) void {
     writeSatp(gs.vsatp);
     if (!config.legacy_cpu) {
         if (riscv.riscv_supports_sstc) writeStimecmp(gs.vstimecmp);
-        if (riscv.riscv_supports_smstateen) writeSenvcfg(gs.vsenvcfg);
+        if (riscv.riscv_supports_senvcfg) {
+            writeSenvcfg(riscv.sanitizeVsenvcfg(gs.vsenvcfg));
+        }
     }
 }
 
@@ -392,23 +408,49 @@ test "guest CSR save/restore helpers in test mode" {
     std.testing.refAllDecls(@This());
     mock_vsstatus = 0;
     mock_sstatus = 0;
+    mock_senvcfg = 0;
+    const saved_sm = riscv.riscv_supports_smstateen;
+    const saved_se = riscv.riscv_supports_senvcfg;
     defer {
         mock_vsstatus = 0;
         mock_sstatus = 0;
+        mock_senvcfg = 0;
+        riscv.riscv_supports_smstateen = saved_sm;
+        riscv.riscv_supports_senvcfg = saved_se;
     }
 
     var gs: riscv.GuestState = std.mem.zeroes(riscv.GuestState);
     gs.vsstatus = 0xdead_beef;
+    gs.vsenvcfg = 0xffff_ffff_ffff_ffff;
+    // Switch senvcfg independently of Smstateen and sanitize unsafe bits.
+    riscv.riscv_supports_smstateen = false;
+    riscv.riscv_supports_senvcfg = true;
     restoreVsState(&gs);
     try std.testing.expectEqual(@as(u64, 0xdead_beef), mock_vsstatus);
+    if (!config.legacy_cpu) {
+        try std.testing.expectEqual(
+            riscv.VSENVCFG_GUEST_SAFE_MASK,
+            mock_senvcfg,
+        );
+    }
 
     var saved_vs: riscv.GuestState = std.mem.zeroes(riscv.GuestState);
     saveVsState(&saved_vs);
     try std.testing.expectEqual(@as(u64, 0xdead_beef), saved_vs.vsstatus);
+    if (!config.legacy_cpu) {
+        try std.testing.expectEqual(
+            riscv.VSENVCFG_GUEST_SAFE_MASK,
+            saved_vs.vsenvcfg,
+        );
+    }
 
+    // When senvcfg is unsupported, hardware mock_senvcfg is left untouched.
+    mock_senvcfg = 0;
+    riscv.riscv_supports_senvcfg = false;
     gs.vsstatus = 0xcafe_babe;
     restoreSState(&gs);
     try std.testing.expectEqual(@as(u64, 0xcafe_babe), mock_sstatus);
+    try std.testing.expectEqual(@as(u64, 0), mock_senvcfg);
 
     var saved_s: riscv.GuestState = std.mem.zeroes(riscv.GuestState);
     saveSState(&saved_s);

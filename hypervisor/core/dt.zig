@@ -162,12 +162,25 @@ pub const DeviceTree = struct {
         self.reserved_count += 1;
     }
 
+    /// Component-wise FDT path ordering treating `'/'` lower than all other
+    /// bytes so `/a` and `/a/child` stay contiguous before `/a-b` (DSX-114).
+    pub fn comparePaths(a: []const u8, b: []const u8) std.math.Order {
+        const n: usize = @min(a.len, b.len);
+        for (0..n) |i| {
+            if (a[i] == b[i]) continue;
+            if (a[i] == '/') return .lt;
+            if (b[i] == '/') return .gt;
+            return std.math.order(a[i], b[i]);
+        }
+        return std.math.order(a.len, b.len);
+    }
+
     fn findNodeIndex(self: *const DeviceTree, path: []const u8) ?usize {
         var low: usize = 0;
         var high: usize = self.node_count;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            switch (std.mem.order(u8, self.nodes[mid].path, path)) {
+            switch (comparePaths(self.nodes[mid].path, path)) {
                 .eq => return mid,
                 .lt => low = mid + 1,
                 .gt => high = mid,
@@ -181,7 +194,7 @@ pub const DeviceTree = struct {
         var high: usize = self.node_count;
         while (low < high) {
             const mid = low + (high - low) / 2;
-            switch (std.mem.order(u8, self.nodes[mid].path, path)) {
+            switch (comparePaths(self.nodes[mid].path, path)) {
                 .lt => low = mid + 1,
                 else => high = mid,
             }

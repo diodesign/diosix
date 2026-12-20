@@ -19,8 +19,6 @@ extern const project_version: [*:0]const u8;
 extern const git_branch: [*:0]const u8;
 extern const git_revision: [*:0]const u8;
 extern const build_date: [*:0]const u8;
-extern const build_user: [*:0]const u8;
-extern const build_hostname: [*:0]const u8;
 extern const zig_version: [*:0]const u8;
 extern const cpu_arch: [*:0]const u8;
 
@@ -108,25 +106,29 @@ pub fn handleGetInfo(
         defer tg.tree_lock.unlock(s);
         break :blk tg.children.count();
     };
-    const vcpus = tg.vcores.count();
+    const vcpus = tg.getVcoreCount();
     const now = if (builtin.is_test) 0 else riscv.readTime();
     var active_ticks: u64 = 0;
     var wait_ticks: u64 = 0;
-    var vc_it = tg.vcores.start;
-    while (vc_it) |node| : (vc_it = node.next) {
-        const tvc = node.contents;
-        active_ticks +|= @atomicLoad(u64, &tvc.active_ticks, .monotonic);
-        wait_ticks +|= @atomicLoad(u64, &tvc.wait_ticks, .monotonic);
-        const last_disp = @atomicLoad(
-            u64,
-            &tvc.last_dispatched_time,
-            .monotonic,
-        );
-        if (tvc.getRunningCpu() != null and
-            !@atomicLoad(bool, &tvc.wfi_blocked, .acquire) and
-            last_disp > 0 and now > last_disp)
-        {
-            active_ticks +|= now -| last_disp;
+    {
+        const vs = tg.vcores_lock.lock();
+        defer tg.vcores_lock.unlock(vs);
+        var vc_it = tg.vcores.start;
+        while (vc_it) |node| : (vc_it = node.next) {
+            const tvc = node.contents;
+            active_ticks +|= @atomicLoad(u64, &tvc.active_ticks, .monotonic);
+            wait_ticks +|= @atomicLoad(u64, &tvc.wait_ticks, .monotonic);
+            const last_disp = @atomicLoad(
+                u64,
+                &tvc.last_dispatched_time,
+                .monotonic,
+            );
+            if (tvc.getRunningCpu() != null and
+                !@atomicLoad(bool, &tvc.wfi_blocked, .acquire) and
+                last_disp > 0 and now > last_disp)
+            {
+                active_ticks +|= now -| last_disp;
+            }
         }
     }
     const max_u32: u64 = std.math.maxInt(u32);
@@ -231,11 +233,22 @@ pub fn handleGetHvInfo(
     buf_gpa: usize,
     buf_len: usize,
 ) void {
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.GET_HV_INFO,
+            0,
+        );
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     if (buf_len < @sizeOf(interface.HypervisorInfo)) {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     }
     var info = interface.HypervisorInfo{};
+    const is_root = !g.hasParent();
+    const can_see_charter = is_root or g.is_steward or g.has_voting_stake;
 
     const ver_str = std.mem.trim(u8, std.mem.span(project_version), " \t\r\n");
     const parsed_ver = sbi_core.parseVersionString(ver_str);
@@ -252,7 +265,7 @@ pub fn handleGetHvInfo(
     info.features = interface.HypervisorFeature.DYNAREC |
         interface.HypervisorFeature.VIRTIO_VSOCK;
     if (is_stable) info.features |= interface.HypervisorFeature.RELEASE_STABLE;
-    if (charter.isCharterSealed()) {
+    if (can_see_charter and charter.isCharterSealed()) {
         info.features |= interface.HypervisorFeature.CHARTER_SEALED;
     }
     if (!builtin.is_test and riscv.hasHExtension()) {
@@ -262,10 +275,14 @@ pub fn handleGetHvInfo(
 
     info.host_physical_cores = riscv.getOnlineCpuCount();
     info.host_timer_freq_hz = interface.HOST_TIMER_FREQ_HZ;
-    info.host_total_ram_kb = @intCast(physmem.getTotalRamBytes() / 1024);
-    info.host_free_ram_kb = @intCast(physmem.getFreeRamBytes() / 1024);
-    info.hv_reserved_bytes = @intCast(physmem.getHvRegion().size);
-    info.hv_heap_free_bytes = @intCast(pcore.getTotalFreeHeapBytes());
+    // DSX-073: Restrict live host RAM/heap metrics strictly to top-level Root
+    // VM to eliminate cross-sibling memory-delta covert channels.
+    if (is_root) {
+        info.host_total_ram_kb = @intCast(physmem.getTotalRamBytes() / 1024);
+        info.host_free_ram_kb = @intCast(physmem.getFreeRamBytes() / 1024);
+        info.hv_reserved_bytes = @intCast(physmem.getHvRegion().size);
+        info.hv_heap_free_bytes = @intCast(pcore.getTotalFreeHeapBytes());
+    }
 
     appendSegmentsTruncated(info.build_desc[0 .. info.build_desc.len - 1], &.{
         "Version ",
@@ -278,10 +295,6 @@ pub fn handleGetHvInfo(
         rev_str,
         " ",
         std.mem.span(build_date),
-        " ",
-        std.mem.span(build_user),
-        "@",
-        std.mem.span(build_hostname),
         " (Zig ",
         std.mem.span(zig_version),
         " ",
@@ -396,4 +409,77 @@ test "GET_INFO enforces relative CID 1 and strict child subtree opacity" {
     );
     try testing.expectEqual(@as(u8, 0), r_self.has_parent);
     try testing.expectEqual(interface.NO_PARENT_CID, r_self.parent_id);
+}
+
+test "DSX-073: GET_HV_INFO & SEAL_CHARTER(0) close covert channels" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
+    guest.quota_mod.resetGuestManagerForTest();
+    charter.resetCharterForTest();
+    defer charter.resetCharterForTest();
+    var phys = try physmem.initForTest(alloc, 128);
+    defer phys.deinit();
+
+    const rw = sv39x4.PTEFlags.leaf_rw_user;
+    const root = try guest.createGuest(
+        alloc,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer root.deinit();
+    const child = try root.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    const pr = try physmem.allocPage();
+    try root.space.map(0x8000_0000, pr, physmem.PageSize, rw);
+    physmem.decrementPageRef(pr);
+    const pc = try physmem.allocPage();
+    try child.space.map(0xe000_0000, pc, physmem.PageSize, rw);
+    physmem.decrementPageRef(pc);
+
+    var r_vc = vcore.VirtualCore.init(0, root, 0x8000_0000, 0, .normal);
+    var c_vc = vcore.VirtualCore.init(0, child, 0xe000_0000, 0, .normal);
+    var ctx: riscv.ThreadContext = @splat(0);
+    const a0_i = @backingInt(arch.Register.a0);
+    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+    const hv_sz = @sizeOf(interface.HypervisorInfo);
+
+    // Root sees host RAM metrics; build_desc never leaks user@hostname.
+    handleGetHvInfo(&r_vc, &ctx, root, 0x8000_0000, hv_sz);
+    try t.expectEqual(@as(usize, 0), ctx[a0_i]);
+    const r_hv = try root.space.readGuestStruct(
+        interface.HypervisorInfo,
+        0x8000_0000,
+    );
+    try t.expect(r_hv.host_total_ram_kb > 0 and r_hv.host_free_ram_kb > 0);
+    try t.expect(std.mem.indexOfScalar(u8, &r_hv.build_desc, '@') == null);
+
+    // Child leaf sees 0 for all host RAM/heap covert channels.
+    handleGetHvInfo(&c_vc, &ctx, child, 0xe000_0000, hv_sz);
+    try t.expectEqual(@as(usize, 0), ctx[a0_i]);
+    const c_hv = try child.space.readGuestStruct(
+        interface.HypervisorInfo,
+        0xe000_0000,
+    );
+    try t.expectEqual(@as(u64, 0), c_hv.host_total_ram_kb);
+    try t.expectEqual(@as(u64, 0), c_hv.host_free_ram_kb);
+    try t.expectEqual(@as(u64, 0), c_hv.hv_reserved_bytes);
+    try t.expectEqual(@as(u64, 0), c_hv.hv_heap_free_bytes);
+
+    // Unprivileged leaf denied SEAL_CHARTER(a1=0) query.
+    charter.handleSealCharter(&c_vc, &ctx, 0xe000_0000, 0);
+    try t.expectEqual(denied, ctx[a0_i]);
+
+    // Jailed Root denied both GET_HV_INFO and SEAL_CHARTER(a1=0).
+    guest.containment_mod.setGuestContainmentMode(root, .jail);
+    defer guest.containment_mod.setGuestContainmentMode(root, .normal);
+    handleGetHvInfo(&r_vc, &ctx, root, 0x8000_0000, hv_sz);
+    try t.expectEqual(denied, ctx[a0_i]);
+    charter.handleSealCharter(&r_vc, &ctx, 0x8000_0000, 0);
+    try t.expectEqual(denied, ctx[a0_i]);
 }

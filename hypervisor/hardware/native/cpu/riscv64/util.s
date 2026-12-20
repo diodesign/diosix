@@ -77,10 +77,11 @@ hw_run_vcore:
   ld t0, GS_VSTIMECMP_OFFSET(a2)
   csrw CSR_VSTIMECMP, t0
 2:
-  la t0, riscv_supports_smstateen
+  la t0, riscv_supports_senvcfg
   lbu t0, 0(t0)
   beqz t0, 3f
   ld t0, GS_VSENVCFG_OFFSET(a2)
+  andi t0, t0, SENVCFG_GUEST_SAFE_MASK
   csrw CSR_SENVCFG, t0
 3:
   .endif
@@ -114,10 +115,11 @@ hw_run_vcore_no_h:
   ld t0, GS_VSTIMECMP_OFFSET(a2)
   csrw CSR_STIMECMP, t0
 4:
-  la t0, riscv_supports_smstateen
+  la t0, riscv_supports_senvcfg
   lbu t0, 0(t0)
   beqz t0, 5f
   ld t0, GS_VSENVCFG_OFFSET(a2)
+  andi t0, t0, SENVCFG_GUEST_SAFE_MASK
   csrw CSR_SENVCFG, t0
 5:
   .endif

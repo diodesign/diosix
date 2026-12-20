@@ -39,7 +39,7 @@ pub const DEFAULT_CHILD_RAM_BYTES: usize =
 pub const MAX_FOREIGN_MAP_SIZE_BYTES: usize = 512 * 1024 * 1024;
 pub const DIOSIX_CHILD_MEM_BASE: usize = 0x200000000;
 pub const DIOSIX_CHILD_MEM_MAX_SIZE: usize = 256 * 1024 * 1024;
-pub const MAX_MANIFEST_SIZE_BYTES: usize = 1024 * 1024;
+pub const MAX_MANIFEST_SIZE_BYTES: usize = guest.MAX_MANIFEST_SIZE_BYTES;
 pub const MAX_USER_CID_DISCRIMINATOR: usize =
     guest.CID_FIRST_CHILD + guest.MAX_CHILD_HANDLES;
 pub const DEFAULT_VERSION_MAJOR: u16 = interface.DEFAULT_VERSION_MAJOR;
@@ -117,9 +117,13 @@ pub fn handle(
                 _ = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
             } else {
                 vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSSIP);
-                riscv.writeHvip(vc.getNativeMachine().hvip);
-                const hid = riscv.getCPUContext().hardware_hart_id;
-                if (riscv.CLINT.msip(hid)) |ptr| ptr.* = 0;
+                if (riscv.hasHExtension()) {
+                    riscv.writeHvip(vc.getNativeMachine().hvip);
+                } else {
+                    riscv.writeMip(
+                        riscv.readMip() & ~@as(usize, riscv.MIP.SSIP),
+                    );
+                }
                 _ = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
             }
             setResult(vc, context, SBI_SUCCESS, 0);
@@ -128,20 +132,7 @@ pub fn handle(
         E.LEGACY_REMOTE_FENCE_I,
         E.LEGACY_REMOTE_SFENCE_VMA,
         E.LEGACY_REMOTE_SFENCE_VMA_ASID,
-        => {
-            if (vc.exec_path == .emulated) {
-                if (vc.exec_path.emulated.engine) |eng| eng.tlb.flush();
-            } else {
-                if (riscv.hasHExtension()) {
-                    riscv.hfenceGvma();
-                } else {
-                    riscv.sfenceVma();
-                }
-                _ = riscv.getCPUContext().takeGstageDirty();
-                broadcastPhysicalIPI();
-            }
-            setResult(vc, context, SBI_SUCCESS, 0);
-        },
+        => standard.handleLegacyRFENCE(vc, context, extension),
         E.LEGACY_SHUTDOWN => {
             debug.printf(
                 "SBI: Guest {} requested legacy shutdown\n",
@@ -307,7 +298,8 @@ pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
             charter.checkAndConsumeQuorumOp(0, .host_shutdown));
 
     if (is_root and !shutdown_ok) {
-        if (g.findStandbyRoot()) |standby| {
+        if (g.acquireStandbyRoot()) |standby| {
+            defer standby.releaseRef();
             if (guest.Guest.promoteStandbyRoot(g, standby)) |_| {
                 _ = charter.incrementFailoverEpoch();
                 @import("passthrough.zig").releaseAllForGuest(g);
@@ -434,4 +426,24 @@ test "parseVersionString and SBI Base extension dispatch" {
     handle(&vc, &ctx);
     const not_sup: usize = @bitCast(SBI_ERR_NOT_SUPPORTED);
     try testing.expectEqual(not_sup, ctx[A0_REG]);
+
+    // DSX-006: LEGACY_CLEAR_IPI clears virtual VSSIP and pending_ipi without
+    // touching physical CLINT.msip.
+    var fake_clint: [16]u32 align(4) = @splat(0);
+    const saved_clint = riscv.clint_base;
+    defer riscv.clint_base = saved_clint;
+    riscv.clint_base = @intFromPtr(&fake_clint);
+    const hid = riscv.getCPUContext().hardware_hart_id;
+    if (riscv.CLINT.msip(hid)) |msip_ptr| msip_ptr.* = 1;
+    vc.getNativeMachine().hvip = riscv.HVIP.VSSIP;
+    @atomicStore(bool, &vc.pending_ipi, true, .release);
+    ctx[A7_REG] = interface.EXT.LEGACY_CLEAR_IPI;
+    ctx[A6_REG] = 0;
+    handle(&vc, &ctx);
+    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
+    try testing.expectEqual(@as(u64, 0), vc.getNativeMachine().hvip);
+    try testing.expect(!@atomicLoad(bool, &vc.pending_ipi, .acquire));
+    if (riscv.CLINT.msip(hid)) |msip_ptr| {
+        try testing.expectEqual(@as(u32, 1), msip_ptr.*);
+    }
 }

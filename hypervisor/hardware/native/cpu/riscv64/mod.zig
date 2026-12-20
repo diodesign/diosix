@@ -145,12 +145,18 @@ pub const saveSState = guest_csr.saveSState;
 pub const restoreSState = guest_csr.restoreSState;
 
 pub var clint_base: ?usize = null;
+pub var clint_size: usize = 0x1_0000;
 pub var uart_base: ?usize = null;
+pub var uart_size: usize = 0x1000;
 pub var uart_reg_shift: u3 = 0;
 pub var uart_reg_io_width: u8 = 1;
 pub var uart_is_sifive: bool = false;
 pub var test_device_base: ?usize = null;
+pub var test_device_size: usize = 0x1000;
 pub var plic_base: ?usize = null;
+pub var plic_size: usize = 0x0400_0000;
+pub var iommu_base: ?usize = null;
+pub var iommu_size: usize = 0x1000;
 
 pub const CLINT = @import("../../drivers/clint.zig");
 
@@ -186,6 +192,20 @@ pub var test_time: u64 = 0;
 
 pub export var riscv_supports_sstc: bool = false;
 pub export var riscv_supports_smstateen: bool = false;
+pub export var riscv_supports_senvcfg: bool = false;
+
+pub const VSENVCFG_GUEST_SAFE_MASK: u64 = ENVCFG.FIOM | ENVCFG.CACHE_OPS_ALL;
+const ENVCFG_CBIE_RESERVED: u64 = @as(u64, 0b10) << ENVCFG.CBIE_SHIFT;
+
+/// Masks `vsenvcfg`/`senvcfg` to guest-safe bits (`FIOM | CBIE | CBCFE | CBZE`)
+/// and clears the reserved `CBIE == 0b10` encoding per RISC-V WARL rules.
+pub fn sanitizeVsenvcfg(val: u64) u64 {
+    var masked = val & VSENVCFG_GUEST_SAFE_MASK;
+    if ((masked & ENVCFG.CBIE_MASK) == ENVCFG_CBIE_RESERVED) {
+        masked &= ~@as(u64, ENVCFG.CBIE_MASK);
+    }
+    return masked;
+}
 
 extern fn hw_private_variables() *CpuContext;
 extern fn hw_heap_base() usize;
@@ -329,11 +349,16 @@ pub fn auditCpuFeatures() !void {
 
     const pcpu = getCPUContext();
     if (!config.legacy_cpu) {
-        // Probe Smstateen (0x30c) and Sstc (0x14d).
+        // Probe Smstateen (0x30c), senvcfg (0x10a), and Sstc (0x14d).
         pcpu.probing_active = true;
         pcpu.probe_failed = false;
         _ = readMstateen0();
         riscv_supports_smstateen = !pcpu.probe_failed;
+
+        pcpu.probing_active = true;
+        pcpu.probe_failed = false;
+        _ = readSenvcfg();
+        riscv_supports_senvcfg = !pcpu.probe_failed;
 
         pcpu.probing_active = true;
         pcpu.probe_failed = false;

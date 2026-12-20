@@ -17,54 +17,130 @@ pub const ERR_HYPERCALL: c_int = -7;
 
 const MAX_CONTEXTS: usize = 64;
 
-const CTX_FREE: u8 = 0;
-const CTX_INIT: u8 = 1;
-const CTX_READY: u8 = 2;
-const CTX_CLOSING: u8 = 3;
+const CTX_FREE: u2 = 0;
+const CTX_INIT: u2 = 1;
+const CTX_READY: u2 = 2;
+const CTX_CLOSING: u2 = 3;
+
+const CTRL_STATE_MASK: usize = 0x3;
+const CTRL_INFLIGHT_SHIFT: u5 = 2;
+const CTRL_INFLIGHT_MAX: u14 = std.math.maxInt(u14);
+const CTRL_INFLIGHT_MASK: usize =
+    @as(usize, CTRL_INFLIGHT_MAX) << CTRL_INFLIGHT_SHIFT;
+const CTRL_GEN_SHIFT: u5 = 16;
+const GEN_MAX: u16 = std.math.maxInt(u16);
+
+const HANDLE_ALIGN_BITS: u5 = 3;
+const HANDLE_IDX_MASK: usize = MAX_CONTEXTS - 1;
+const HANDLE_GEN_SHIFT: u5 = 9;
+const HANDLE_TAG32_SHIFT: u5 = 25;
+const HANDLE_TAG32: usize = 0x5a;
+const HANDLE_TAG64: usize = 0x4453_5843;
+
+fn packCtrl(state: u2, in_flight: u14, gen: u16) usize {
+    return (@as(usize, gen) << CTRL_GEN_SHIFT) |
+        (@as(usize, in_flight) << CTRL_INFLIGHT_SHIFT) |
+        @as(usize, state);
+}
+
+fn ctrlState(v: usize) u2 {
+    return @truncate(v & CTRL_STATE_MASK);
+}
+
+fn ctrlInFlight(v: usize) u14 {
+    return @truncate((v & CTRL_INFLIGHT_MASK) >> CTRL_INFLIGHT_SHIFT);
+}
+
+fn ctrlGen(v: usize) u16 {
+    return @truncate((v >> CTRL_GEN_SHIFT) & GEN_MAX);
+}
+
+fn nextGen(gen: u16) u16 {
+    return if (gen >= GEN_MAX) 1 else gen + 1;
+}
 
 const CtxSlot = struct {
-    state: std.atomic.Value(u8) = .init(CTX_FREE),
-    in_flight: std.atomic.Value(u32) = .init(0),
+    ctrl: std.atomic.Value(usize) = .init(packCtrl(CTX_FREE, 0, 1)),
     client: lib.DiosixClient = undefined,
 };
+
+const DecodedHandle = struct { slot: *CtxSlot, gen: u16 };
+const AllocResult = struct { idx: usize, slot: *CtxSlot, gen: u16 };
 
 pub const Borrow = struct {
     slot: *CtxSlot,
     client: *lib.DiosixClient,
 
     pub fn release(self: Borrow) void {
-        _ = self.slot.in_flight.fetchSub(1, .acq_rel);
+        var cur = self.slot.ctrl.load(.acquire);
+        while (true) {
+            const inflight = ctrlInFlight(cur);
+            std.debug.assert(inflight > 0);
+            const want = packCtrl(ctrlState(cur), inflight - 1, ctrlGen(cur));
+            if (self.slot.ctrl.cmpxchgWeak(
+                cur,
+                want,
+                .acq_rel,
+                .acquire,
+            )) |obs| {
+                cur = obs;
+            } else return;
+        }
     }
 };
 
 var ctx_pool: [MAX_CONTEXTS]CtxSlot = @splat(.{});
 
-fn allocSlot() ?*CtxSlot {
-    for (&ctx_pool) |*slot| {
-        if (slot.state.cmpxchgStrong(
-            CTX_FREE,
-            CTX_INIT,
-            .acq_rel,
-            .acquire,
-        ) == null) return slot;
+fn encodeHandle(idx: usize, gen: u16) *anyopaque {
+    var bits: usize = (HANDLE_TAG32 << HANDLE_TAG32_SHIFT) |
+        (@as(usize, gen) << HANDLE_GEN_SHIFT) |
+        (idx << HANDLE_ALIGN_BITS);
+    if (comptime @bitSizeOf(usize) == 64) {
+        bits |= HANDLE_TAG64 << 32;
+    }
+    return @ptrFromInt(bits);
+}
+
+fn decodeHandle(ctx_raw: ?*anyopaque) ?DecodedHandle {
+    const raw = ctx_raw orelse return null;
+    const bits = @intFromPtr(raw);
+    if ((bits & 0x7) != 0) return null;
+    if (comptime @bitSizeOf(usize) == 64) {
+        if ((bits >> 32) != HANDLE_TAG64) return null;
+    }
+    if (((bits >> HANDLE_TAG32_SHIFT) & 0x7f) != HANDLE_TAG32) return null;
+    const idx = (bits >> HANDLE_ALIGN_BITS) & HANDLE_IDX_MASK;
+    const gen: u16 = @truncate((bits >> HANDLE_GEN_SHIFT) & GEN_MAX);
+    if (gen == 0 or idx >= MAX_CONTEXTS) return null;
+    return .{ .slot = &ctx_pool[idx], .gen = gen };
+}
+
+fn allocSlot() ?AllocResult {
+    for (&ctx_pool, 0..) |*slot, idx| {
+        var cur = slot.ctrl.load(.acquire);
+        while (ctrlState(cur) == CTX_FREE and ctrlInFlight(cur) == 0) {
+            const gen = nextGen(ctrlGen(cur));
+            const want = packCtrl(CTX_INIT, 0, gen);
+            if (slot.ctrl.cmpxchgWeak(cur, want, .acq_rel, .acquire)) |obs| {
+                cur = obs;
+            } else return .{ .idx = idx, .slot = slot, .gen = gen };
+        }
     }
     return null;
 }
 
 pub fn acquireClient(ctx_raw: ?*anyopaque) ?Borrow {
-    const raw = ctx_raw orelse return null;
-    const addr = @intFromPtr(raw);
-    const base = @intFromPtr(&ctx_pool[0]);
-    const end = base + @sizeOf(@TypeOf(ctx_pool));
-    if (addr < base or addr >= end) return null;
-    if ((addr - base) % @sizeOf(CtxSlot) != 0) return null;
-    const slot: *CtxSlot = @ptrCast(@alignCast(raw));
-    _ = slot.in_flight.fetchAdd(1, .acq_rel);
-    if (slot.state.load(.acquire) != CTX_READY) {
-        _ = slot.in_flight.fetchSub(1, .acq_rel);
-        return null;
+    const dec = decodeHandle(ctx_raw) orelse return null;
+    var cur = dec.slot.ctrl.load(.acquire);
+    while (true) {
+        if (ctrlState(cur) != CTX_READY or ctrlGen(cur) != dec.gen) return null;
+        const inflight = ctrlInFlight(cur);
+        if (inflight >= CTRL_INFLIGHT_MAX) return null;
+        const want = packCtrl(CTX_READY, inflight + 1, dec.gen);
+        if (dec.slot.ctrl.cmpxchgWeak(cur, want, .acq_rel, .acquire)) |obs| {
+            cur = obs;
+        } else return .{ .slot = dec.slot, .client = &dec.slot.client };
     }
-    return .{ .slot = slot, .client = &slot.client };
 }
 
 pub fn sliceMut(raw: ?*anyopaque, len: usize) ?[]u8 {
@@ -119,14 +195,21 @@ pub export fn diosix_open_status(
         client.deinit();
         return mapErr(err);
     };
-    const slot = allocSlot() orelse {
+    const alloc = allocSlot() orelse {
         client.deinit();
         return ERR_NO_MEMORY;
     };
-    slot.client = client;
-    slot.in_flight.store(0, .release);
-    slot.state.store(CTX_READY, .release);
-    out.* = @ptrCast(slot);
+    alloc.slot.client = client;
+    const expected = packCtrl(CTX_INIT, 0, alloc.gen);
+    const ready = packCtrl(CTX_READY, 0, alloc.gen);
+    const prev = alloc.slot.ctrl.cmpxchgStrong(
+        expected,
+        ready,
+        .acq_rel,
+        .acquire,
+    );
+    std.debug.assert(prev == null);
+    out.* = encodeHandle(alloc.idx, alloc.gen);
     return OK;
 }
 
@@ -141,22 +224,20 @@ pub export fn diosix_open() callconv(.c) ?*anyopaque {
 }
 
 pub export fn diosix_close(ctx_raw: ?*anyopaque) callconv(.c) void {
-    const raw = ctx_raw orelse return;
-    const addr = @intFromPtr(raw);
-    const base = @intFromPtr(&ctx_pool[0]);
-    const end = base + @sizeOf(@TypeOf(ctx_pool));
-    if (addr < base or addr >= end) return;
-    if ((addr - base) % @sizeOf(CtxSlot) != 0) return;
-    const slot: *CtxSlot = @ptrCast(@alignCast(raw));
-    if (slot.state.cmpxchgStrong(
-        CTX_READY,
-        CTX_CLOSING,
-        .acq_rel,
-        .acquire,
-    ) != null) return;
-    while (slot.in_flight.load(.acquire) != 0) std.atomic.spinLoopHint();
-    slot.client.deinit();
-    slot.state.store(CTX_FREE, .release);
+    const dec = decodeHandle(ctx_raw) orelse return;
+    var cur = dec.slot.ctrl.load(.acquire);
+    while (true) {
+        if (ctrlState(cur) != CTX_READY or ctrlGen(cur) != dec.gen) return;
+        const want = packCtrl(CTX_CLOSING, ctrlInFlight(cur), dec.gen);
+        if (dec.slot.ctrl.cmpxchgWeak(cur, want, .acq_rel, .acquire)) |obs| {
+            cur = obs;
+        } else break;
+    }
+    while (ctrlInFlight(dec.slot.ctrl.load(.acquire)) != 0) {
+        std.atomic.spinLoopHint();
+    }
+    dec.slot.client.deinit();
+    dec.slot.ctrl.store(packCtrl(CTX_FREE, 0, nextGen(dec.gen)), .release);
 }
 
 pub export fn diosix_fd(ctx_raw: ?*const anyopaque) callconv(.c) c_int {
@@ -220,6 +301,13 @@ pub export fn diosix_wait_event(
     return OK;
 }
 
+fn sliceFromU64(ptr: u64, len: u64) ?[]const u8 {
+    if (len == 0) return &.{};
+    const addr = std.math.cast(usize, ptr) orelse return null;
+    const sz = std.math.cast(usize, len) orelse return null;
+    return sliceConst(@ptrFromInt(addr), sz);
+}
+
 pub export fn diosix_run_guest(
     ctx_raw: ?*anyopaque,
     args_opt: ?*const lib.RunArgs,
@@ -229,31 +317,16 @@ pub export fn diosix_run_guest(
     defer b.release();
     const a = args_opt orelse return ERR_INVALID_ARG;
     if ((a.elf_size > 0 and a.elf_ptr == 0) or
-        (a.elf_size == 0 and a.elf_ptr != 0))
-    {
-        return ERR_INVALID_ARG;
-    }
+        (a.elf_size == 0 and a.elf_ptr != 0)) return ERR_INVALID_ARG;
     if (a.dtb_size > 0 and a.dtb_ptr == 0) return ERR_INVALID_ARG;
     const cid_in = std.math.cast(usize, a.child_id) orelse
         return ERR_INVALID_ARG;
     const arch_in = std.math.cast(usize, a.target_arch) orelse
         return ERR_INVALID_ARG;
-    const elf_slice: []const u8 = if (a.elf_size > 0) blk: {
-        const elf_addr = std.math.cast(usize, a.elf_ptr) orelse
-            return ERR_INVALID_ARG;
-        const elf_len = std.math.cast(usize, a.elf_size) orelse
-            return ERR_INVALID_ARG;
-        break :blk sliceConst(@ptrFromInt(elf_addr), elf_len) orelse
-            return ERR_INVALID_ARG;
-    } else &.{};
-    const dtb_slice: []const u8 = if (a.dtb_size > 0) blk: {
-        const d_addr = std.math.cast(usize, a.dtb_ptr) orelse
-            return ERR_INVALID_ARG;
-        const d_len = std.math.cast(usize, a.dtb_size) orelse
-            return ERR_INVALID_ARG;
-        break :blk sliceConst(@ptrFromInt(d_addr), d_len) orelse
-            return ERR_INVALID_ARG;
-    } else &.{};
+    const elf_slice = sliceFromU64(a.elf_ptr, a.elf_size) orelse
+        return ERR_INVALID_ARG;
+    const dtb_slice = sliceFromU64(a.dtb_ptr, a.dtb_size) orelse
+        return ERR_INVALID_ARG;
     const cid = b.client.run(
         cid_in,
         elf_slice,
@@ -392,50 +465,15 @@ pub export fn diosix_set_net_policy(
     return OK;
 }
 
-pub export fn diosix_map_child_mem(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    child_gpa: u64,
-    parent_gpa: u64,
-    size: usize,
-    flags: u64,
-    out_ptr: ?*?*anyopaque,
-) callconv(.c) c_int {
-    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    defer b.release();
-    const out = out_ptr orelse return ERR_INVALID_ARG;
-    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    if (size == 0) return ERR_INVALID_ARG;
-    const mapped = b.client.mapChildMemory(
-        cid,
-        child_gpa,
-        parent_gpa,
-        size,
-        flags,
-    ) catch |err| return mapErr(err);
-    out.* = @ptrCast(mapped.ptr);
-    return OK;
-}
-
-pub export fn diosix_unmap_child_mem(
-    ctx_raw: ?*anyopaque,
-    ptr_raw: ?*anyopaque,
-    size: usize,
-    parent_gpa: u64,
-) callconv(.c) c_int {
-    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    defer b.release();
-    if (size == 0) return ERR_INVALID_ARG;
-    const slice = sliceMut(ptr_raw, size) orelse return ERR_INVALID_ARG;
-    b.client.unmapChildMemory(slice, parent_gpa) catch |err| return mapErr(err);
-    return OK;
-}
-
 pub const pt = @import("c_abi_passthrough.zig");
 pub const ct = @import("c_abi/containment.zig");
 pub const gov = @import("c_abi/governance.zig");
 pub const snap = @import("c_abi/snapshot.zig");
+pub const diosix_map_child_mem = pt.diosix_map_child_mem;
+pub const diosix_unmap_child_mem = pt.diosix_unmap_child_mem;
 comptime {
+    _ = &pt.diosix_map_child_mem;
+    _ = &pt.diosix_unmap_child_mem;
     _ = &pt.diosix_map_child_mmio;
     _ = &pt.diosix_query_child_ram;
     _ = &pt.diosix_delegate_child_irq;

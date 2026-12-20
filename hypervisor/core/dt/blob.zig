@@ -169,6 +169,14 @@ pub const DeviceTreeBlob = struct {
                         return DeviceTreeError.ReachedUnexpectedEnd;
                     }
                     offset = prop.alignToNextU32(offset);
+                    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+                        return DeviceTreeError.BadToken;
+                    }
+                    if ((path_depth == 0 and name.len != 0) or
+                        (path_depth > 0 and name.len == 0))
+                    {
+                        return DeviceTreeError.BadToken;
+                    }
                     if (path_depth >= max_path_depth) {
                         return DeviceTreeError.ReachedUnexpectedEnd;
                     }
@@ -176,9 +184,11 @@ pub const DeviceTreeBlob = struct {
                     path_depth += 1;
                 },
                 prop.FdtEndNode => {
-                    if (path_depth > 0) path_depth -= 1;
+                    if (path_depth == 0) return DeviceTreeError.BadToken;
+                    path_depth -= 1;
                 },
                 prop.FdtProp => {
+                    if (path_depth == 0) return DeviceTreeError.BadToken;
                     const end_hdr = std.math.add(usize, offset, 8) catch
                         return DeviceTreeError.ReachedUnexpectedEnd;
                     if (end_hdr > struct_end) {
@@ -311,4 +321,85 @@ test "round-trip: build tree, serialize to blob, parse back, and reserved mem" {
     const cpus_cells = parsed.getAddressSizeCells("/cpus");
     try std.testing.expectEqual(@as(usize, 1), cpus_cells.address);
     try std.testing.expectEqual(@as(usize, 0), cpus_cells.size);
+}
+
+test "DSX-114: FDT rejects '/' node names & depth-0 props; sorts siblings" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const P = DeviceTreeProperty;
+
+    // 1. Component-wise sort keeps /a and /a/child contiguous before /a-b.
+    const tree = try DeviceTree.init(alloc);
+    defer tree.deinit();
+    try tree.editProperty("/a-b", "v", try P.fromU32(alloc, 1));
+    try tree.editProperty("/a/child", "v", try P.fromU32(alloc, 2));
+    try tree.editProperty("/a", "v", try P.fromU32(alloc, 3));
+    try t.expectEqualStrings("/a", tree.nodes[0].path);
+    try t.expectEqualStrings("/a/child", tree.nodes[1].path);
+    try t.expectEqualStrings("/a-b", tree.nodes[2].path);
+
+    const raw = try tree.toBlob();
+    defer alloc.free(raw);
+    const dtb = try DeviceTreeBlob.init(alloc, raw.ptr);
+    defer dtb.deinit();
+
+    // Verify FDT struct emitted node "a" exactly once (not split by "a-b").
+    var off: usize = dtb.off_dt_struct;
+    const end: usize = off + dtb.size_dt_struct;
+    var a_count: usize = 0;
+    while (off + 4 <= end) {
+        const tok = prop.readBeU32(dtb.blob[off..][0..4]);
+        off += 4;
+        if (tok == prop.FdtBeginNode) {
+            const s = off;
+            while (off < end and dtb.blob[off] != 0) : (off += 1) {}
+            if (std.mem.eql(u8, dtb.blob[s..off], "a")) a_count += 1;
+            off = prop.alignToNextU32(off);
+        } else if (tok == prop.FdtProp) {
+            const plen = prop.readBeU32(dtb.blob[off..][0..4]);
+            off = prop.alignUpU32(off + 8 + plen);
+        } else if (tok == prop.FdtEnd) break;
+    }
+    try t.expectEqual(@as(usize, 1), a_count);
+
+    // 2. Reject node name containing '/'.
+    var bad_slash = try alloc.dupe(u8, raw);
+    defer alloc.free(bad_slash);
+    const idx_ab = std.mem.indexOf(u8, bad_slash, "a-b\x00").?;
+    bad_slash[idx_ab + 1] = '/';
+    const dtb_slash = try DeviceTreeBlob.init(alloc, bad_slash.ptr);
+    defer dtb_slash.deinit();
+    try t.expectError(DeviceTreeError.BadToken, dtb_slash.parse());
+
+    // 3. Reject FdtProp at path_depth == 0 (before root FdtBeginNode).
+    var bad_prop = try ByteWriter.init(alloc);
+    defer bad_prop.deinit();
+    const rsv_off: u32 = FDT_HEADER_SIZE;
+    const str_start: u32 = rsv_off + 16;
+    const struct_bytes: u32 = 16; // FdtProp(len=0, off=0) + FdtEnd
+    const strings_off: u32 = str_start + struct_bytes;
+    const total_sz: u32 = strings_off + 4;
+    try bad_prop.addU32(prop.DtbMagic);
+    try bad_prop.addU32(total_sz);
+    try bad_prop.addU32(str_start);
+    try bad_prop.addU32(strings_off);
+    try bad_prop.addU32(rsv_off);
+    try bad_prop.addU32(prop.DtbVersion);
+    try bad_prop.addU32(prop.LastSupportedVersion);
+    try bad_prop.addU32(0);
+    try bad_prop.addU32(4);
+    try bad_prop.addU32(struct_bytes);
+    try bad_prop.addU64(0);
+    try bad_prop.addU64(0);
+    try bad_prop.addU32(prop.FdtProp);
+    try bad_prop.addU32(0);
+    try bad_prop.addU32(0);
+    try bad_prop.addU32(prop.FdtEnd);
+    try bad_prop.addNullTermString("x");
+    try bad_prop.padToU32();
+    const bad_slice = try bad_prop.toOwnedSlice();
+    defer alloc.free(bad_slice);
+    const dtb_prop = try DeviceTreeBlob.init(alloc, bad_slice.ptr);
+    defer dtb_prop.deinit();
+    try t.expectError(DeviceTreeError.BadToken, dtb_prop.parse());
 }

@@ -214,3 +214,86 @@ test "libdiosix: C ABI error guards and strerror" {
         @as(u64, c.DIOSIX_SNAPSHOT_OP_SAVE_ARCH),
     );
 }
+
+test "libdiosix: generation-tagged handles prevent stale ABA reuse" {
+    var h1: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        c_abi.OK,
+        c_abi.diosix_open_status("/dev/null", &h1),
+    );
+    try std.testing.expect(h1 != null);
+    try std.testing.expect(c_abi.diosix_fd(h1) >= 0);
+
+    c_abi.diosix_close(h1);
+    // Double close and stale handle use must fail cleanly.
+    c_abi.diosix_close(h1);
+    try std.testing.expectEqual(c_abi.ERR_INVALID_ARG, c_abi.diosix_fd(h1));
+
+    // Reopen reuses the same pool slot with a new generation.
+    var h2: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        c_abi.OK,
+        c_abi.diosix_open_status("/dev/null", &h2),
+    );
+    defer c_abi.diosix_close(h2);
+    try std.testing.expect(h2 != null);
+    try std.testing.expect(h2 != h1);
+    // Stale handle h1 must neither borrow nor close h2!
+    try std.testing.expectEqual(c_abi.ERR_INVALID_ARG, c_abi.diosix_fd(h1));
+    c_abi.diosix_close(h1);
+    try std.testing.expect(c_abi.diosix_fd(h2) >= 0);
+}
+
+test "libdiosix: concurrent open/close/borrow stress has no race or livelock" {
+    const Shared = struct {
+        handle: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+    };
+    var shared: Shared = .{};
+
+    const Worker = struct {
+        fn reader(s: *Shared) void {
+            while (!s.stop.load(.acquire)) {
+                const raw = s.handle.load(.acquire);
+                if (raw != 0) {
+                    const ctx: ?*anyopaque = @ptrFromInt(raw);
+                    const fd = c_abi.diosix_fd(ctx);
+                    // Must either succeed with valid fd or reject cleanly.
+                    std.debug.assert(fd >= 0 or fd == c_abi.ERR_INVALID_ARG);
+                }
+            }
+        }
+    };
+
+    var threads: [3]std.Thread = undefined;
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, Worker.reader, .{&shared});
+    }
+
+    for (0..400) |_| {
+        var ctx: ?*anyopaque = null;
+        try std.testing.expectEqual(
+            c_abi.OK,
+            c_abi.diosix_open_status("/dev/null", &ctx),
+        );
+        shared.handle.store(@intFromPtr(ctx.?), .release);
+        std.atomic.spinLoopHint();
+        c_abi.diosix_close(ctx);
+        // Closing again after drain must be a safe no-op.
+        c_abi.diosix_close(ctx);
+    }
+
+    shared.stop.store(true, .release);
+    for (threads) |th| th.join();
+    shared.handle.store(0, .release);
+
+    // Verify all pool slots drained cleanly to CTX_FREE.
+    var slots: [64]?*anyopaque = @splat(null);
+    for (&slots) |*s| {
+        try std.testing.expectEqual(
+            c_abi.OK,
+            c_abi.diosix_open_status("/dev/null", s),
+        );
+    }
+    for (slots) |s| c_abi.diosix_close(s);
+}

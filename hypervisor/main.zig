@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const xint = @import("hardware/native/cpu/riscv64/xint.zig");
 const debug = @import("core/debug.zig");
+const alloc_mod = @import("core/alloc.zig");
 const riscv = @import("hardware/native/cpu/riscv64/mod.zig");
 const dt = @import("core/dt.zig");
 const physmem = @import("core/physmem.zig");
@@ -47,6 +48,11 @@ comptime {
 }
 
 pub var global_root_vm: ?*guest.Guest = null;
+var dyn_slab_heap = alloc_mod.HeapAllocator{
+    .first = undefined,
+    .free_size = 0,
+    .inuse_size = 0,
+};
 
 /// Thread-safe entry point for the hypervisor.
 /// cpu_core_id: Sequential internal CPU ID (0..N-1) assigned in entry.s.
@@ -112,8 +118,18 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
             return;
         };
 
-        // Enable dynamic slab/heap allocation for cores >= 32 and release all.
-        pcore.setDynamicHeapReady(allocator);
+        // Enable dynamic slab/heap allocation for cores >= 32 inside the
+        // PMP-denied M-mode carveout (or CPU 0's static slab) and release all.
+        const dyn_reg = physmem.getDynSlabRegion();
+        if (dyn_reg.size > 0) {
+            if (dyn_slab_heap.init(dyn_reg.base, dyn_reg.size)) {
+                pcore.setDynamicHeapReady(dyn_slab_heap.allocator());
+            } else |_| {
+                pcore.setDynamicHeapReady(allocator);
+            }
+        } else {
+            pcore.setDynamicHeapReady(allocator);
+        }
         @atomicStore(u32, &boot_prep_done, 1, .release);
     }
 
@@ -175,6 +191,8 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
                     if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
                         ptr.* = 0;
                     }
+                    pcore.serviceLocalStage2Shootdown();
+                    vc.servicePendingGuestFences();
                     xint.state.restoreFpAndVectorState(vc);
                     pcore.this().in_m_mode = false;
                     pcore.hw_run_vcore(
@@ -192,16 +210,14 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
         } else {
             status.maybeEmit(riscv.readTime());
             riscv.setTimer(status.clampTimer(riscv.TIMER_INFINITY));
-            gdb_stub.stub.pollSerialInput();
+            if (pcore.this().cpu_core_id == 0) {
+                gdb_stub.stub.pollSerialInput();
+            }
             riscv.pause(); // WFI — sleep only when no active vcore.
             if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
-                if (ptr.* != 0) {
-                    if (pcore.this().takeGstageDirty()) {
-                        if (riscv.hasHExtension()) riscv.hfenceGvma();
-                    }
-                    ptr.* = 0;
-                }
+                if (ptr.* != 0) ptr.* = 0;
             }
+            pcore.serviceLocalStage2Shootdown();
         }
     }
 }

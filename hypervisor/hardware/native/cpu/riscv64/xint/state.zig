@@ -70,10 +70,8 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
             if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
                 ptr.* = 0;
             }
-            if (riscv.hasHExtension()) {
-                if (pcpu.takeGstageDirty()) riscv.hfenceGvma();
-            }
         }
+        pcore.serviceLocalStage2Shootdown();
         if ((mip_now & riscv.MIP.MEIP) != 0 and
             passthrough.hasActiveDelegatedIrqs())
         {
@@ -263,11 +261,10 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
         riscv.writeHideleg(ms.hideleg);
         riscv.writeHcounteren(riscv.MCOUNTEREN.DEFAULT_COUNTERS);
         riscv.restoreVsState(gs);
-        const pcpu = pcore.this();
-        const dirty = pcpu.takeGstageDirty();
         const vmid_isolated =
             vc.guest.vmid != 0 and riscv.csr.hgatp_vmid_max > 0;
-        if (dirty or (ms.hgatp != old_hgatp and !vmid_isolated)) {
+        const flushed = pcore.serviceLocalStage2ShootdownChecked();
+        if (!flushed and ms.hgatp != old_hgatp and !vmid_isolated) {
             riscv.hfenceGvma();
         }
     } else {
@@ -294,7 +291,9 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
 
         riscv.writeMip(mip_val);
         riscv.restoreSState(gs);
-        riscv.sfenceVma();
+        if (!pcore.serviceLocalStage2ShootdownChecked()) {
+            riscv.sfenceVma();
+        }
     }
 }
 
@@ -414,4 +413,14 @@ test "state: save and restore hstatus, FP, and Vector registers per vCore" {
     riscv.csr.hgatp_vmid_max = 0;
     syncGuestStateToHardware(&vc0);
     try testing.expectEqual(@as(usize, 2), all_cnt.*);
+
+    // Non-H-extension syncGuestStateToHardware must advance tlb_ack_gen.
+    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    defer riscv.csr.resetMockCsrs();
+    const non_h_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
+    syncGuestStateToHardware(&vc0);
+    try testing.expectEqual(
+        non_h_gen,
+        pcore.getTlbAckGen(pcore.this()).load(.acquire),
+    );
 }

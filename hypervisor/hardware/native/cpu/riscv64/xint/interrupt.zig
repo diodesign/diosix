@@ -211,9 +211,7 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
     if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
         ptr.* = 0;
     }
-    if (pcpu.takeGstageDirty()) {
-        if (riscv.hasHExtension()) riscv.hfenceGvma();
-    }
+    pcore.serviceLocalStage2Shootdown();
 
     var woke_blocked = false;
     const b_swi_prev = pcpu.blocked_lock.lock();
@@ -287,6 +285,7 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
                 riscv.writeMip(riscv.readMip() | ssip_bit);
             }
         }
+        active_vc.servicePendingGuestFences();
         const now = riscv.readTime();
         const elapsed = now -% active_vc.last_dispatched_time;
         const local_waiting =
@@ -305,7 +304,79 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
     }
 }
 
-test {
+test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     std.testing.refAllDecls(@This());
     _ = external;
+    const testing = std.testing;
+    const physmem = @import("../../../../../core/physmem.zig");
+    const guest_mod = @import("../../../../../core/guest.zig");
+
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    scheduler.init();
+    scheduler.initCpu();
+    defer {
+        pcore.this().active_vcore = null;
+        riscv.initMockHardware();
+        pcore.resetForTest();
+    }
+
+    var phys_test = try physmem.initForTest(testing.allocator, 256);
+    defer phys_test.deinit();
+
+    const g = try guest_mod.createGuest(
+        testing.allocator,
+        false,
+        false,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer g.deinit();
+
+    var vc = vcore.VirtualCore.init(0, g, 0x8000_0000, 0x8000_1000, .normal);
+    vc.state = .running;
+    vc.last_dispatched_time = 100;
+    riscv.test_time = 100;
+    const pcpu = pcore.this();
+    pcore.registerStaticCore(0, 0, pcpu);
+    pcpu.active_vcore = &vc;
+    pcpu.run_queue_count = 0;
+
+    // Simultaneous pending_ipi + pending_vfence + pending_fence_i must
+    // execute both fences even when got_guest_ipi short-circuits scheduling.
+    vc.pending_ipi = true;
+    vc.pending_vfence.store(true, .release);
+    vc.pending_fence_i.store(true, .release);
+    vcore.test_hfence_vvma_count = 0;
+    vcore.test_fence_i_count = 0;
+    riscv.csr.test_hfence_gvma_all_count = 0;
+    const next_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
+    pcpu.markGstageDirty();
+
+    handleSoftwareInterrupt(pcpu);
+
+    try testing.expect((vc.getNativeMachine().hvip & riscv.HVIP.VSSIP) != 0);
+    try testing.expect(!vc.pending_vfence.load(.acquire));
+    try testing.expect(!vc.pending_fence_i.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), vcore.test_hfence_vvma_count);
+    try testing.expectEqual(@as(usize, 1), vcore.test_fence_i_count);
+    try testing.expectEqual(
+        @as(usize, 1),
+        riscv.csr.test_hfence_gvma_all_count,
+    );
+    try testing.expectEqual(next_gen, pcore.getTlbAckGen(pcpu).load(.acquire));
+
+    // Non-H-extension MSIP must also advance tlb_ack_gen and execute sfence.
+    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    const sf_before = riscv.guest_csr.test_sfence_vma_count.load(.acquire);
+    const non_h_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
+    pcpu.markGstageDirty();
+    handleSoftwareInterrupt(pcpu);
+    try testing.expectEqual(non_h_gen, pcore.getTlbAckGen(pcpu).load(.acquire));
+    try testing.expect(
+        riscv.guest_csr.test_sfence_vma_count.load(.acquire) > sf_before,
+    );
 }

@@ -45,6 +45,15 @@ pub fn handleConsoleRead(
     g: *guest.Guest,
     a0: usize,
 ) void {
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONSOLE_READ,
+            0,
+        );
+        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     var cargs = g.space.readGuestStruct(interface.ConsoleArgs, a0) catch {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
@@ -132,6 +141,15 @@ pub fn handleConsoleWrite(
     g: *guest.Guest,
     a0: usize,
 ) void {
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        guest.tripwire_mod.recordUntrustedSbiViolation(
+            g,
+            interface.DIOSIX.CONSOLE_WRITE,
+            0,
+        );
+        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     var cargs = g.space.readGuestStruct(interface.ConsoleArgs, a0) catch {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
@@ -190,6 +208,8 @@ pub fn handleConsoleWrite(
         target.pic.setPending(emulation.IRQ_UART0);
         if (!builtin.is_test) {
             const my_cpu = pcore.this().cpu_core_id;
+            const vs = target.vcores_lock.lock();
+            defer target.vcores_lock.unlock(vs);
             var it = target.vcores.start;
             while (it) |node| : (it = node.next) {
                 if (node.contents.getRunningCpu()) |cpu| {

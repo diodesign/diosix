@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const atomic = @import("../atomic.zig");
+const dt = @import("../dt.zig");
 const guest_mod = @import("../guest.zig");
 const vcore = @import("../vcore.zig");
 const pcore = @import("../pcore.zig");
@@ -16,11 +17,17 @@ const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const interface = @import("interface").sbi;
 const sbi_core = @import("../sbi.zig");
 const ipc = @import("../sbi/ipc.zig");
+pub const fdt_ctx = @import("plic/fdt.zig");
 
 pub const MAX_DELEGATED_IRQS: usize = interface.MAX_DELEGATED_IRQS;
 pub const PLIC_MAX_PHYS_IRQS: u32 = 1024;
 pub const PLIC_MAX_VIRT_IRQS: u32 = 128;
 pub const MIN_DELEGATABLE_VIRT_IRQ: u32 = 16;
+pub const MAX_PLIC_HARTS: usize = fdt_ctx.MAX_PLIC_HARTS;
+pub const MAX_PLIC_S_CTXS: usize = fdt_ctx.MAX_PLIC_S_CTXS;
+pub const PlicContextMap = fdt_ctx.PlicContextMap;
+
+var plic_ctx_map = PlicContextMap{};
 
 const PLIC_PRIORITY_BASE: usize = 0x000000;
 const PLIC_ENABLE_BASE: usize = 0x002000;
@@ -67,8 +74,39 @@ pub fn resetForTest() void {
     const s = plic_lock.lock();
     defer plic_lock.unlock(s);
     delegated_irqs = @splat(.{});
+    plic_ctx_map = .{};
     active_count.store(0, .release);
     test_plic_base = null;
+    sv39x4.policy.resetHostPlicContextMap();
+}
+
+/// Parses PLIC `interrupts-extended` from host FDT so asymmetric RISC-V SoCs
+/// (such as FU740 / JH7110 where hart 0 has only an M-mode context) map each
+/// `hardware_hart_id` to its exact M-mode and S-mode PLIC context indices.
+pub fn parsePlicInterruptsExtended(
+    device_tree: *const dt.DeviceTree,
+    plic_path: []const u8,
+) void {
+    const parsed = fdt_ctx.parseFromDeviceTree(device_tree, plic_path) orelse
+        return;
+    {
+        const s = plic_lock.lock();
+        defer plic_lock.unlock(s);
+        plic_ctx_map = parsed;
+    }
+    sv39x4.policy.setHostPlicSContexts(parsed.sContexts());
+}
+
+/// Resolves the M-mode PLIC context index for `hart_id` using FDT
+/// `interrupts-extended` when available, falling back to `2 * hart_id`.
+pub fn resolveMContextForHart(hart_id: usize) ?u32 {
+    const s = plic_lock.lock();
+    defer plic_lock.unlock(s);
+    return resolveMContextLocked(hart_id);
+}
+
+fn resolveMContextLocked(hart_id: usize) ?u32 {
+    return plic_ctx_map.resolveMContext(hart_id);
 }
 
 pub fn getTestPlicBase() ?usize {
@@ -112,14 +150,23 @@ fn configurePlicIrqLocked(base: usize, m_ctx: u32, phys_irq: u32) void {
     if (prio_ptr.* == 0) prio_ptr.* = 1;
 
     // Ensure Root VM S-mode PLIC contexts cannot double-claim this IRQ.
-    const max_s_ctx: u32 = 64;
-    const cpu_cnt: u32 = std.math.cast(u32, riscv.getOnlineCpuCount()) orelse
-        max_s_ctx;
-    const s_limit: u32 = @min(max_s_ctx, cpu_cnt *| 2 +| 2);
-    var s_ctx: u32 = 1;
-    while (s_ctx < s_limit) : (s_ctx += 2) {
-        const s_en = plicRegPtr(base, plicEnableOff(s_ctx, phys_irq));
-        s_en.* &= ~mask;
+    if (plic_ctx_map.has_fdt_map) {
+        for (plic_ctx_map.s_contexts[0..plic_ctx_map.s_ctx_count]) |s_ctx| {
+            const s_en = plicRegPtr(base, plicEnableOff(s_ctx, phys_irq));
+            s_en.* &= ~mask;
+        }
+    } else {
+        const max_s_ctx: u32 = 64;
+        const cpu_cnt: u32 = std.math.cast(
+            u32,
+            riscv.getOnlineCpuCount(),
+        ) orelse max_s_ctx;
+        const s_limit: u32 = @min(max_s_ctx, cpu_cnt *| 2 +| 2);
+        var s_ctx: u32 = 1;
+        while (s_ctx < s_limit) : (s_ctx += 2) {
+            const s_en = plicRegPtr(base, plicEnableOff(s_ctx, phys_irq));
+            s_en.* &= ~mask;
+        }
     }
 
     const thresh_off = PLIC_CONTEXT_BASE +
@@ -161,7 +208,7 @@ pub fn handleDelegateChildIrq(
     args_gpa: usize,
 ) void {
     const parent = vc.getGuest();
-    if ((!parent.loadTrusted() and !parent.has_host_passthrough) or
+    if (!(parent.loadTrusted() and parent.loadCanDelegatePassthrough()) or
         guest_mod.containment_mod.effectiveContainmentMode(parent) == .jail)
     {
         guest_mod.tripwire_mod.recordUntrustedSbiViolation(
@@ -280,10 +327,13 @@ pub fn handleDelegateChildIrq(
         );
     };
 
-    const m_ctx: u32 = @truncate(getHandlerBootHartId() * 2);
     {
         const s = plic_lock.lock();
         defer plic_lock.unlock(s);
+        const m_ctx = resolveMContextLocked(getHandlerBootHartId()) orelse {
+            delegated_irqs[slot_idx] = .{};
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+        };
         if (child.loadState() != .valid) {
             delegated_irqs[slot_idx] = .{};
             return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -300,32 +350,36 @@ pub fn handleDelegateChildIrq(
 
 fn injectGuestExternalIrq(pcpu: *riscv.CpuContext, g: *guest_mod.Guest) bool {
     var woke = false;
-    var it = g.vcores.start;
-    while (it) |node| : (it = node.next) {
-        const tvc = node.contents;
-        if (tvc.getState() == .stopped) continue;
-        if (!g.pic.hasDeliverableIrqForHart(tvc.id)) continue;
+    {
+        const vs = g.vcores_lock.lock();
+        defer g.vcores_lock.unlock(vs);
+        var it = g.vcores.start;
+        while (it) |node| : (it = node.next) {
+            const tvc = node.contents;
+            if (tvc.getState() == .stopped) continue;
+            if (!g.pic.hasDeliverableIrqForHart(tvc.id)) continue;
 
-        const new_hvip = @atomicRmw(
-            usize,
-            &tvc.getNativeMachine().hvip,
-            .Or,
-            riscv.HVIP.VSEIP,
-            .acq_rel,
-        ) | riscv.HVIP.VSEIP;
-        if (pcpu.active_vcore) |opaque_vc| {
-            const active_vc: *vcore.VirtualCore =
-                @ptrCast(@alignCast(opaque_vc));
-            if (active_vc == tvc and riscv.hasHExtension()) {
-                riscv.writeHvip(new_hvip);
+            const new_hvip = @atomicRmw(
+                usize,
+                &tvc.getNativeMachine().hvip,
+                .Or,
+                riscv.HVIP.VSEIP,
+                .acq_rel,
+            ) | riscv.HVIP.VSEIP;
+            if (pcpu.active_vcore) |opaque_vc| {
+                const active_vc: *vcore.VirtualCore =
+                    @ptrCast(@alignCast(opaque_vc));
+                if (active_vc == tvc and riscv.hasHExtension()) {
+                    riscv.writeHvip(new_hvip);
+                }
             }
-        }
-        if (tvc.tryWake()) {
-            tvc.setBlockedCpu(null);
-            scheduler.queue(tvc);
-            woke = true;
-        } else if (tvc.getRunningCpu()) |cpu| {
-            if (cpu != pcpu.cpu_core_id) pcore.sendIpiToCpu(cpu);
+            if (tvc.tryWake()) {
+                tvc.setBlockedCpu(null);
+                scheduler.queue(tvc);
+                woke = true;
+            } else if (tvc.getRunningCpu()) |cpu| {
+                if (cpu != pcpu.cpu_core_id) pcore.sendIpiToCpu(cpu);
+            }
         }
     }
     if (woke and !builtin.is_test) pcore.wakeIdleCores();
@@ -338,7 +392,8 @@ pub fn handleMachineExternalIrq(pcpu: *riscv.CpuContext) ExtIrqResult {
     if (!hasActiveDelegatedIrqs())
         return .{ .handled = false, .woke_child = false };
 
-    const m_ctx: u32 = @truncate(pcpu.hardware_hart_id * 2);
+    const m_ctx = resolveMContextForHart(pcpu.hardware_hart_id) orelse
+        return .{ .handled = false, .woke_child = false };
     var handled = false;
     var woke_child = false;
 
@@ -430,5 +485,6 @@ pub fn plicClaimOffForTest(ctx: u32) usize {
 }
 
 test "passthrough plic declarations" {
+    _ = fdt_ctx;
     std.testing.refAllDecls(@This());
 }

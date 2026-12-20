@@ -16,6 +16,7 @@ const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
 const pmp = @import("../hardware/native/cpu/riscv64/pmp.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 pub const mapping = @import("vm/mapping.zig");
+pub const pmp_policy = @import("vm/pmp.zig");
 pub const transfer = @import("vm/transfer.zig");
 
 pub const ALL_PHYSICAL_MEMORY: usize = std.math.maxInt(usize);
@@ -31,6 +32,8 @@ pub const GuestSpace = struct {
     range_size: usize,
     is_ram_allocated: bool,
     allocated_pages: usize = 0,
+    ram_reconfig_busy: std.atomic.Value(bool) =
+        std.atomic.Value(bool).init(false),
     allocator: std.mem.Allocator,
 
     pub fn init(
@@ -89,32 +92,12 @@ pub const GuestSpace = struct {
         base_hpa: usize,
         range_size: usize,
     ) !GuestSpace {
-        var pmp_config = try pmp.PMPConfig.init(allocator);
-        errdefer pmp_config.deinit();
-
-        // 1. Deny access to the hypervisor's private DRAM region.
-        const hv = physmem.getHvRegion();
-        if (hv.size > 0) {
-            try pmp_config.addRegion(hv.base, hv.size, pmp.PMPAccess.none);
-        }
-        if (riscv.uart_base) |uart| {
-            const uart_page = std.mem.alignBackward(
-                usize,
-                uart,
-                physmem.PageSize,
-            );
-            try pmp_config.addRegion(
-                uart_page,
-                physmem.PageSize,
-                pmp.PMPAccess.none,
-            );
-        }
-
-        // 2. Allow access to the rest of the 64-bit physical address space.
-        // Under PMP check ordering, the hypervisor range denial is matched
-        // first, enabling guest S-mode/U-mode access to RAM and MMIO.
-        try pmp_config.addRegion(0, ALL_PHYSICAL_MEMORY, pmp.PMPAccess.rwx);
-
+        const pmp_config = try pmp_policy.buildPmpFallbackConfig(
+            allocator,
+            is_trusted,
+            base_hpa,
+            range_size,
+        );
         return GuestSpace{
             .mode = .pmp_fallback,
             .paging = null,
@@ -129,30 +112,38 @@ pub const GuestSpace = struct {
     }
 
     pub fn deinit(self: *GuestSpace) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        if (self.mode == .h_paging) {
-            if (self.paging) |*p| {
-                p.deinit();
+        var saved_paging: ?sv39x4.PageTable = null;
+        var saved_pmp: ?pmp.PMPConfig = null;
+        var saved_hpa: usize = 0;
+        var saved_pages: usize = 0;
+        const is_h = (self.mode == .h_paging);
+        {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            if (is_h) {
+                saved_paging = self.paging;
                 self.paging = null;
+            } else {
+                saved_pmp = self.pmp_config;
+                self.pmp_config = null;
             }
             if (self.is_ram_allocated and self.allocated_pages > 0) {
-                for (0..self.allocated_pages) |i| {
-                    physmem.decrementPageRef(
-                        self.base_hpa + (i * physmem.PageSize),
-                    );
-                }
+                saved_hpa = self.base_hpa;
+                saved_pages = self.allocated_pages;
                 self.allocated_pages = 0;
                 self.is_ram_allocated = false;
             }
-        } else {
-            if (self.pmp_config) |*p| {
-                p.deinit();
-                self.pmp_config = null;
-            }
-            if (self.is_ram_allocated and self.range_size > 0) {
-                physmem.freePage(self.base_hpa);
-                self.is_ram_allocated = false;
+        }
+        // Synchronously flush Stage-2 TLBs across all harts BEFORE returning
+        // any page tables or backing guest RAM pages to `physmem`.
+        if (saved_paging != null or saved_pages > 0) {
+            pcore.invalidateRemoteStage2Tlbs();
+        }
+        if (saved_paging) |*p| p.deinit();
+        if (saved_pmp) |*p| p.deinit();
+        if (saved_pages > 0) {
+            for (0..saved_pages) |i| {
+                physmem.decrementPageRef(saved_hpa + (i * physmem.PageSize));
             }
         }
     }
@@ -167,9 +158,37 @@ pub const GuestSpace = struct {
         return mapping.configureIdentityRam(self, base_hpa, num_pages);
     }
 
-    /// Unmaps and releases a contiguous identity RAM allocation prior to boot.
-    pub fn releaseIdentityRam(self: *GuestSpace) void {
-        mapping.releaseIdentityRam(self);
+    /// Configures contiguous RAM and strict PMP allowlist in `.pmp_fallback`.
+    pub fn configurePmpRam(
+        self: *GuestSpace,
+        base_hpa: usize,
+        num_pages: usize,
+    ) !void {
+        return pmp_policy.configurePmpRam(self, base_hpa, num_pages);
+    }
+
+    /// Serializes contiguous RAM resize/release across concurrent SET_QUOTA
+    /// callers without holding IRQ-disabling spinlocks across TLB shootdowns.
+    pub fn acquireRamReconfig(self: *GuestSpace) void {
+        while (self.ram_reconfig_busy.cmpxchgWeak(
+            false,
+            true,
+            .acq_rel,
+            .acquire,
+        ) != null) {
+            pcore.serviceLocalStage2Shootdown();
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn releaseRamReconfig(self: *GuestSpace) void {
+        self.ram_reconfig_busy.store(false, .release);
+    }
+
+    /// Unmaps and releases a contiguous identity RAM allocation prior to boot,
+    /// returning the exact page count atomically claimed and freed.
+    pub fn releaseIdentityRam(self: *GuestSpace) usize {
+        return mapping.releaseIdentityRam(self);
     }
 
     /// Maps an explicit host physical MMIO window `[host_pa, host_pa + size)`
@@ -223,42 +242,24 @@ pub const GuestSpace = struct {
                 return error.NotSupported;
             }
         } else {
-            // If this region falls within our pre-allocated guest RAM region,
-            // no additional PMP entry is needed.
-            if (hpa >= self.base_hpa and
+            if (self.base_hpa != 0 and
+                hpa >= self.base_hpa and
                 (hpa - self.base_hpa) + size <= self.range_size)
             {
                 return;
             }
+            if (!self.is_trusted) return error.AccessDenied;
         }
     }
 
-    fn unmapLocked(
-        self: *GuestSpace,
-        gpa: usize,
-        size: usize,
-        mark_all_dirty: bool,
-    ) void {
-        if (size == 0) return;
-        const gpa_end = std.math.add(usize, gpa, size) catch return;
-        if (self.mode == .h_paging and gpa_end > sv39x4.MAX_GPA) return;
-
-        if (self.mode == .h_paging) {
-            if (self.paging) |*pt| {
-                mapping.unmapRangeLocked(pt, gpa, size);
-                if (mark_all_dirty) pcore.invalidateRemoteStage2Tlbs();
-            }
-        }
-    }
-
-    /// Unmaps physical memory from the guest address space.
+    /// Unmaps physical memory from the guest address space with synchronous
+    /// remote Stage-2 TLB shootdown before page reclamation.
     pub fn unmap(self: *GuestSpace, gpa: usize, size: usize) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        self.unmapLocked(gpa, size, true);
+        mapping.unmapRangeSafe(self, gpa, size, null, true);
     }
 
-    /// Unmaps physical memory for a known `vmid`, scoping TLB invalidation.
+    /// Unmaps physical memory for a known `vmid`, performing synchronous
+    /// remote shootdown on SMP hosts prior to returning pages to `physmem`.
     pub fn unmapForGuest(
         self: *GuestSpace,
         gpa: usize,
@@ -266,31 +267,26 @@ pub const GuestSpace = struct {
         vmid: u16,
         multi_vcpu: bool,
     ) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        self.unmapLocked(gpa, size, multi_vcpu);
-        if (self.mode != .h_paging) return;
-        if (riscv.hasHExtension()) {
-            riscv.hfenceGvmaVmid(vmid);
-        } else {
-            riscv.sfenceVma();
-        }
+        mapping.unmapRangeSafe(self, gpa, size, vmid, multi_vcpu);
     }
 
-    /// Revokes Stage-2 trust and unmaps any non-RAM or host MMIO leaf PTEs.
+    /// Revokes Stage-2/PMP trust and unmaps any non-RAM or host MMIO windows.
     pub fn dropTrustUnmapMmio(self: *GuestSpace) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        self.is_trusted = false;
-        if (self.mode != .h_paging) return;
-        if (self.paging) |*pt| {
-            pt.unmapNonRamPages(pt.root_phys, 2);
-            if (riscv.hasHExtension())
-                riscv.hfenceGvma()
-            else
-                riscv.sfenceVma();
-            pcore.invalidateRemoteStage2Tlbs();
+        var need_pmp_shootdown = false;
+        {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            self.is_trusted = false;
+            if (self.mode == .pmp_fallback) {
+                pmp_policy.rebuildUntrustedLocked(self);
+                need_pmp_shootdown = true;
+            }
         }
+        if (need_pmp_shootdown) {
+            pcore.invalidateRemoteStage2Tlbs();
+            return;
+        }
+        mapping.unmapNonRamSafe(self);
     }
 
     /// Updates the guest range size and underlying page table limits.
@@ -312,13 +308,14 @@ pub const GuestSpace = struct {
         return pt.isMegapageSlotEmpty(gpa);
     }
 
-    /// Resolves a Stage-2 fault, preferring a 2 MiB megapage if allowed.
-    /// Returns mapped 4 KiB page count (0 if already resolved concurrently).
+    /// Resolves a Stage-2 fault, preferring a 2 MiB megapage if allowed,
+    /// enforcing `has_host_passthrough` policy (DSX-010 cross-layer hook).
     pub fn handleFaultPages(
         self: *GuestSpace,
         gpa: usize,
         req_perm: u64,
         allow_megapage: bool,
+        has_host_passthrough: bool,
     ) !usize {
         const s = self.lock.lock();
         defer self.lock.unlock(s);
@@ -332,12 +329,22 @@ pub const GuestSpace = struct {
                 return 0;
             }
         } else |_| {}
-        return pt.resolveFaultPages(
+        return pt.resolveFaultPagesWithPolicy(
             gpa,
             self.is_trusted,
+            has_host_passthrough,
             req_perm,
             allow_megapage,
         );
+    }
+
+    /// Re-applies PMP registers under `self.lock` if this space uses
+    /// `.pmp_fallback`, ensuring remote harts observe updated trust/RAM rules.
+    pub fn applyPmpIfFallback(self: *GuestSpace) void {
+        if (self.mode != .pmp_fallback) return;
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
+        if (self.pmp_config) |*p| p.apply();
     }
 
     /// Loads `hgatp` for Stage-2 paging or applies PMP registers for fallback.
@@ -351,7 +358,7 @@ pub const GuestSpace = struct {
                 }
             }
         } else {
-            if (self.pmp_config) |*p| p.apply();
+            self.applyPmpIfFallback();
         }
     }
 
@@ -390,8 +397,9 @@ pub const GuestSpace = struct {
     pub const writeGuestStruct = transfer.writeGuestStruct;
 };
 
-test "GuestSpace GPA to HPA translation and PMP fallback shielding" {
+test "GuestSpace translation, PMP fallback shielding, and deinit shootdown" {
     _ = mapping;
+    _ = pmp_policy;
     _ = transfer;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
@@ -400,8 +408,8 @@ test "GuestSpace GPA to HPA translation and PMP fallback shielding" {
     defer phys_test.deinit();
 
     const base_gpa: usize = 0x80000000;
-    const base_hpa: usize = 0x80200000;
-    const size: usize = 1024 * 1024;
+    const base_hpa = physmem.getRamBase() + 8 * physmem.PageSize;
+    const size: usize = 4 * physmem.PageSize;
 
     var space = try GuestSpace.init(
         testing.allocator,
@@ -410,10 +418,10 @@ test "GuestSpace GPA to HPA translation and PMP fallback shielding" {
         base_hpa,
         size,
     );
-    defer space.deinit();
+    try space.map(base_gpa, base_hpa, size, sv39x4.PTEFlags.leaf_rwx_user);
 
-    const hpa = try space.translateGPA(0x80001000);
-    try testing.expectEqual(@as(usize, 0x80201000), hpa);
+    const hpa = try space.translateGPA(base_gpa + physmem.PageSize);
+    try testing.expectEqual(base_hpa + physmem.PageSize, hpa);
     try testing.expectError(
         error.TranslationFailed,
         space.translateGPA(0x7fffffff),
@@ -423,7 +431,14 @@ test "GuestSpace GPA to HPA translation and PMP fallback shielding" {
         space.translateGPA(base_gpa + size),
     );
 
-    // Verify PMP fallback initialization does not underflow when base_hpa == 0.
+    // DSX-006: GuestSpace.deinit() must advance shootdown generation before
+    // freeing page tables and pages.
+    const gen_before = pcore.tlb_shootdown_gen.load(.acquire);
+    space.deinit();
+    try testing.expect(pcore.tlb_shootdown_gen.load(.acquire) > gen_before);
+
+    // Verify PMP fallback initialization does not underflow when base_hpa == 0
+    // and installs zero ALL_PHYSICAL_MEMORY allow entries for untrusted guests.
     var pmp_space = try GuestSpace.initPmpFallback(
         testing.allocator,
         false,
@@ -433,4 +448,7 @@ test "GuestSpace GPA to HPA translation and PMP fallback shielding" {
     );
     defer pmp_space.deinit();
     try testing.expectEqual(.pmp_fallback, pmp_space.mode);
+    for (pmp_space.pmp_config.?.regions.items) |r| {
+        try testing.expect(r.size != ALL_PHYSICAL_MEMORY);
+    }
 }

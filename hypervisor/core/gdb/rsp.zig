@@ -1,14 +1,19 @@
 // Embedded Multi-Target GDB Remote Serial Protocol (RSP) debugging engine.
 //
-// Provides interactive, multi-context debugging across the hypervisor core,
-// native RISC-V guests, and emulated non-native guests (x86_64, AArch64, RV32).
+// Provides interactive debugging for non-protected emulated guests in Debug
+// builds when explicitly enabled (`-Dgdb=true`), while forbidding raw physical
+// RAM access and disabling all debug hooks once a Charter or Mission seals.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const atomic = @import("../atomic.zig");
+const guest_mod = @import("../guest.zig");
+const pcore = @import("../pcore.zig");
 const vcore = @import("../vcore.zig");
-const physmem = @import("../physmem.zig");
+const charter = @import("../sbi/charter.zig");
 const bp_mod = @import("breakpoints.zig");
 pub const packets = @import("packets.zig");
 
@@ -42,41 +47,96 @@ pub const parseHexAddr = packets.parseHexAddr;
 pub const parseHexByte = packets.parseHexByte;
 pub const parseAddrLen = packets.parseAddrLen;
 pub const parseAddrAndLen = packets.parseAddrAndLen;
-
-pub var active_thread: usize = 1;
-pub var active_vc: ?*vcore.VirtualCore = null;
-pub var gdb_connected: bool = false;
-
 pub const readX86_64Registers = packets.readX86_64Registers;
 
-pub fn readRV64Registers(buf: []u8) usize {
-    return packets.readRV64RegistersForVcore(active_vc, buf);
+var rsp_lock = atomic.SpinLock.init();
+pub var active_thread: usize = 1;
+pub var gdb_connected: bool = false;
+var active_guest: ?*guest_mod.Guest = null;
+var active_vcore_id: vcore.VirtualCoreID = 0;
+
+var pkt_state: PacketState = .idle;
+var payload_buf: [RSP_MAX_PACKET_BYTES]u8 = undefined;
+var payload_len: usize = 0;
+var checksum_hi: u8 = 0;
+
+const TargetRef = struct {
+    g: *guest_mod.Guest,
+    vc: *vcore.VirtualCore,
+};
+
+/// GDB is unconditionally disabled once a Charter or Mission is sealed.
+pub fn isGdbDisabled() bool {
+    return charter.isCharterSealed();
 }
 
-fn handleMonitorCommand(cmd: []const u8) void {
-    if (std.mem.startsWith(u8, cmd, "targets")) {
-        sendOutputPacket(
-            "Active Targets:\n" ++
-                "  Thread 1: Hypervisor Core (RV64)\n" ++
-                "  Thread 3: Emulated Guest (Native Dynarec)\n",
-        );
-    } else if (std.mem.startsWith(u8, cmd, "zero_page")) {
-        if (active_vc) |vc| switch (vc.exec_path) {
-            .emulated => |emu| {
-                if (emu.vcpu != null) {
-                    sendOutputPacket("Native Dynarec VCpu active\n");
+/// Binds a refcounted guest + vCore ID as the active GDB debug target.
+pub fn setActiveVcore(vc_opt: ?*vcore.VirtualCore) void {
+    var old_g: ?*guest_mod.Guest = null;
+    {
+        const s = rsp_lock.lock();
+        defer rsp_lock.unlock(s);
+        old_g = active_guest;
+        active_guest = null;
+        active_vcore_id = 0;
+        if (!isGdbDisabled()) {
+            if (vc_opt) |vc| {
+                if (!bp_mod.isProtectedGuest(vc) and vc.guest.tryAcquireRef()) {
+                    active_guest = vc.guest;
+                    active_vcore_id = vc.id;
                 }
-            },
-            .native => {},
-        };
-    } else {
-        sendOutputPacket(
-            "Unknown monitor command. Available: targets, zero_page\n",
-        );
+            }
+        }
     }
+    if (old_g) |g| g.releaseRef();
 }
 
-fn handleMemoryRead(payload: []const u8) void {
+/// Drops any held GDB reference to `target` during guest teardown.
+pub fn clearTargetGuest(target: *guest_mod.Guest) void {
+    var drop_g: ?*guest_mod.Guest = null;
+    {
+        const s = rsp_lock.lock();
+        defer rsp_lock.unlock(s);
+        if (active_guest == target) {
+            drop_g = active_guest;
+            active_guest = null;
+            active_vcore_id = 0;
+        }
+    }
+    if (drop_g) |g| g.releaseRef();
+}
+
+fn acquireActiveTargetLocked() ?TargetRef {
+    if (isGdbDisabled()) return null;
+    const g = active_guest orelse return null;
+    if (!g.tryAcquireRef()) return null;
+    const vc = g.findVcore(active_vcore_id) orelse {
+        g.releaseRef();
+        return null;
+    };
+    if (bp_mod.isProtectedGuest(vc)) {
+        g.releaseRef();
+        return null;
+    }
+    return .{ .g = g, .vc = vc };
+}
+
+pub fn readRV64Registers(buf: []u8) usize {
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
+    const t = acquireActiveTargetLocked() orelse
+        return packets.readRV64RegistersForVcore(null, buf);
+    defer t.g.releaseRef();
+    return packets.readRV64RegistersForVcore(t.vc, buf);
+}
+
+fn handleMemoryReadLocked(payload: []const u8) void {
+    // DSX-030: Forbid GDB after Charter/Mission seal and disable raw physical
+    // RAM reads on thread 1 to protect Confidential, Steward, & M-mode memory.
+    if (isGdbDisabled() or active_thread == 1) {
+        sendPacket("E01");
+        return;
+    }
     const parsed = parseAddrLen(payload[1..]) orelse {
         sendPacket("E01");
         return;
@@ -85,34 +145,14 @@ fn handleMemoryRead(payload: []const u8) void {
     var hex_res: [RSP_MAX_MEM_READ_BYTES * 2]u8 = undefined;
     const read_len: usize = @min(parsed.len, mem_buf.len);
 
-    if (active_thread == 1) {
-        const host_addr = std.math.cast(usize, parsed.addr) orelse {
-            sendPacket("E01");
-            return;
-        };
-        if (!physmem.isRam(host_addr, read_len) or
-            physmem.isHypervisorMemory(host_addr, read_len))
-        {
-            sendPacket("E01");
-            return;
-        }
-        const host_ptr = @as([*]const u8, @ptrFromInt(host_addr));
-        const hex_len = encodeHexBytes(host_ptr[0..read_len], &hex_res);
-        sendPacket(hex_res[0..hex_len]);
-        return;
-    }
-
-    if (active_vc) |vc| {
-        if (bp_mod.isProtectedGuest(vc)) {
-            sendPacket("E01");
-            return;
-        }
+    if (acquireActiveTargetLocked()) |t| {
+        defer t.g.releaseRef();
         const gpa = std.math.cast(usize, parsed.addr) orelse {
             sendPacket("E01");
             return;
         };
         const dst = mem_buf[0..read_len];
-        if (vc.guest.space.copyFromGuest(dst, gpa)) |_| {
+        if (t.g.space.copyFromGuest(dst, gpa)) |_| {
             const hex_len = encodeHexBytes(dst, &hex_res);
             sendPacket(hex_res[0..hex_len]);
             return;
@@ -121,7 +161,13 @@ fn handleMemoryRead(payload: []const u8) void {
     sendPacket("E01");
 }
 
-fn handleMemoryWrite(payload: []const u8) void {
+fn handleMemoryWriteLocked(payload: []const u8) void {
+    // DSX-030: Forbid GDB after Charter/Mission seal and disable raw physical
+    // RAM writes on thread 1 to protect Confidential, Steward, & M-mode RAM.
+    if (isGdbDisabled() or active_thread == 1) {
+        sendPacket("E01");
+        return;
+    }
     const colon_idx = std.mem.indexOfScalar(u8, payload[1..], ':') orelse {
         sendPacket("E01");
         return;
@@ -143,34 +189,14 @@ fn handleMemoryWrite(payload: []const u8) void {
         return;
     }
 
-    if (active_thread == 1) {
-        const host_addr = std.math.cast(usize, parsed.addr) orelse {
-            sendPacket("E01");
-            return;
-        };
-        if (!physmem.isRam(host_addr, write_len) or
-            physmem.isHypervisorMemory(host_addr, write_len))
-        {
-            sendPacket("E01");
-            return;
-        }
-        const host_ptr = @as([*]u8, @ptrFromInt(host_addr));
-        @memcpy(host_ptr[0..write_len], write_buf[0..write_len]);
-        sendPacket("OK");
-        return;
-    }
-
-    if (active_vc) |vc| {
-        if (bp_mod.isProtectedGuest(vc)) {
-            sendPacket("E01");
-            return;
-        }
+    if (acquireActiveTargetLocked()) |t| {
+        defer t.g.releaseRef();
         const gpa = std.math.cast(usize, parsed.addr) orelse {
             sendPacket("E01");
             return;
         };
         const src = write_buf[0..write_len];
-        if (vc.guest.space.copyToGuest(gpa, src)) |_| {
+        if (t.g.space.copyToGuest(gpa, src)) |_| {
             sendPacket("OK");
             return;
         } else |_| {}
@@ -178,74 +204,56 @@ fn handleMemoryWrite(payload: []const u8) void {
     sendPacket("E01");
 }
 
-fn handleQuery(payload: []const u8) void {
-    if (std.mem.startsWith(u8, payload, "qSupported")) {
-        sendPacket("PacketSize=1000;qXfer:features:read+");
-    } else if (std.mem.startsWith(u8, payload, "qXfer:")) {
-        if (std.mem.startsWith(u8, payload, "qXfer:features:read:target.xml")) {
-            sendPacket("l" ++ X86_64_TARGET_XML);
-        } else {
-            sendPacket("");
-        }
-    } else if (std.mem.startsWith(u8, payload, "qfThreadInfo")) {
-        sendPacket("m1,3");
-    } else if (std.mem.startsWith(u8, payload, "qsThreadInfo")) {
-        sendPacket("l");
-    } else if (std.mem.startsWith(u8, payload, "qAttached")) {
-        sendPacket("1");
-    } else if (std.mem.startsWith(u8, payload, "qOffsets")) {
-        sendPacket("Text=0;Data=0;Bss=0");
-    } else if (std.mem.startsWith(u8, payload, "qC")) {
-        sendPacket("QC1");
-    } else if (std.mem.startsWith(u8, payload, "qRcmd,")) {
-        const hex_in = payload[6..];
-        var cmd_buf: [RSP_MAX_MEM_READ_BYTES]u8 = undefined;
-        var cmd_len: usize = 0;
-        var idx: usize = 0;
-        while (idx + 1 < hex_in.len and cmd_len < cmd_buf.len) : (idx += 2) {
-            if (parseHexByte(hex_in[idx .. idx + 2])) |b| {
-                cmd_buf[cmd_len] = b;
-                cmd_len += 1;
-            }
-        }
-        handleMonitorCommand(cmd_buf[0..cmd_len]);
+fn handleQueryLocked(payload: []const u8) void {
+    if (isGdbDisabled()) {
+        sendPacket("E01");
+        return;
+    }
+    if (acquireActiveTargetLocked()) |t| {
+        defer t.g.releaseRef();
+        packets.handleQueryPacket(t.vc, payload);
     } else {
-        sendPacket("");
+        packets.handleQueryPacket(null, payload);
     }
 }
 
-/// Dispatch incoming RSP packet payload.
-pub fn handlePacketPayload(payload: []const u8) void {
+fn handlePacketPayloadLocked(payload: []const u8) void {
     if (payload.len == 0) return;
+    if (isGdbDisabled() and payload[0] != 'D') {
+        sendPacket("E01");
+        return;
+    }
 
     switch (payload[0]) {
         '?' => sendPacket("S05"),
         'g' => {
             var reg_buf: [RSP_REG_HEX_BUF_LEN]u8 = undefined;
+            const t = acquireActiveTargetLocked() orelse {
+                sendPacket("E01");
+                return;
+            };
+            defer t.g.releaseRef();
             if (active_thread == 1) {
-                const len = readRV64Registers(&reg_buf);
+                const len = packets.readRV64RegistersForVcore(t.vc, &reg_buf);
                 sendPacket(reg_buf[0..len]);
                 return;
             }
-            if (active_vc) |vc| {
-                if (bp_mod.isProtectedGuest(vc)) {
-                    sendPacket("E01");
-                    return;
-                }
-                switch (vc.exec_path) {
-                    .emulated => |emu| {
-                        if (emu.vcpu) |vcpu| {
-                            const len = readX86_64Registers(vcpu, &reg_buf);
-                            sendPacket(reg_buf[0..len]);
-                            return;
-                        }
-                    },
-                    .native => {
-                        const len = readRV64Registers(&reg_buf);
+            switch (t.vc.exec_path) {
+                .emulated => |emu| {
+                    if (emu.vcpu) |vcpu| {
+                        const len = readX86_64Registers(vcpu, &reg_buf);
                         sendPacket(reg_buf[0..len]);
                         return;
-                    },
-                }
+                    }
+                },
+                .native => {
+                    const len = packets.readRV64RegistersForVcore(
+                        t.vc,
+                        &reg_buf,
+                    );
+                    sendPacket(reg_buf[0..len]);
+                    return;
+                },
             }
             sendPacket("E01");
         },
@@ -260,34 +268,35 @@ pub fn handlePacketPayload(payload: []const u8) void {
                 sendPacket("E01");
                 return;
             };
-            if (active_vc) |vc| {
-                if (bp_mod.isProtectedGuest(vc)) {
-                    sendPacket("E01");
-                    return;
-                }
-                switch (vc.exec_path) {
-                    .emulated => |emu| if (reg_num == 16) {
-                        if (emu.vcpu) |vcpu| {
-                            var bytes: [8]u8 = @splat(0);
-                            const max_bytes: usize =
-                                @min(bytes.len, val_str.len / 2);
-                            _ = decodeHexBytes(val_str, bytes[0..max_bytes]);
-                            const raw_pc =
-                                std.mem.readInt(u64, &bytes, .little);
-                            vcpu.pc = @truncate(raw_pc);
-                        }
-                    },
-                    .native => {},
-                }
+            const t = acquireActiveTargetLocked() orelse {
+                sendPacket("E01");
+                return;
+            };
+            defer t.g.releaseRef();
+            switch (t.vc.exec_path) {
+                .emulated => |emu| if (reg_num == 16) {
+                    if (emu.vcpu) |vcpu| {
+                        var bytes: [8]u8 = @splat(0);
+                        const max_bytes: usize =
+                            @min(bytes.len, val_str.len / 2);
+                        _ = decodeHexBytes(val_str, bytes[0..max_bytes]);
+                        const raw_pc = std.mem.readInt(u64, &bytes, .little);
+                        vcpu.pc = @truncate(raw_pc);
+                    }
+                },
+                .native => {},
             }
             sendPacket("OK");
         },
-        'm' => handleMemoryRead(payload),
-        'M' => handleMemoryWrite(payload),
-        'q' => handleQuery(payload),
+        'm' => handleMemoryReadLocked(payload),
+        'M' => handleMemoryWriteLocked(payload),
+        'q' => handleQueryLocked(payload),
         'v' => sendPacket(""),
         'D' => {
-            removeAllBreakpoints();
+            if (acquireActiveTargetLocked()) |t| {
+                defer t.g.releaseRef();
+                bp_mod.removeAllBreakpoints(t.vc);
+            }
             gdb_connected = false;
             sendPacket("OK");
         },
@@ -303,10 +312,15 @@ pub fn handlePacketPayload(payload: []const u8) void {
         'Z', 'z' => {
             if (payload.len > 3 and payload[1] == '0' and payload[2] == ',') {
                 if (parseHexAddr(payload[3..])) |addr| {
+                    const t = acquireActiveTargetLocked() orelse {
+                        sendPacket("E01");
+                        return;
+                    };
+                    defer t.g.releaseRef();
                     const ok = if (payload[0] == 'Z')
-                        bp_mod.insertSwBreakpoint(active_vc, addr)
+                        bp_mod.insertSwBreakpoint(t.vc, addr)
                     else
-                        bp_mod.removeSwBreakpoint(active_vc, addr);
+                        bp_mod.removeSwBreakpoint(t.vc, addr);
                     sendPacket(if (ok) "OK" else "E01");
                 } else {
                     sendPacket("E01");
@@ -316,19 +330,18 @@ pub fn handlePacketPayload(payload: []const u8) void {
             }
         },
         's' => {
-            if (active_vc) |vc| {
-                if (bp_mod.isProtectedGuest(vc)) {
-                    sendPacket("E01");
-                    return;
-                }
-                switch (vc.exec_path) {
-                    .emulated => |emu| {
-                        if (emu.vcpu != null) {
-                            if (emu.engine) |eng| _ = eng.step();
-                        }
-                    },
-                    .native => {},
-                }
+            const t = acquireActiveTargetLocked() orelse {
+                sendPacket("E01");
+                return;
+            };
+            defer t.g.releaseRef();
+            switch (t.vc.exec_path) {
+                .emulated => |emu| {
+                    if (emu.vcpu != null) {
+                        if (emu.engine) |eng| _ = eng.step();
+                    }
+                },
+                .native => {},
             }
             sendPacket("S05");
         },
@@ -336,52 +349,76 @@ pub fn handlePacketPayload(payload: []const u8) void {
     }
 }
 
+/// Dispatch incoming RSP packet payload under `rsp_lock`.
+pub fn handlePacketPayload(payload: []const u8) void {
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
+    handlePacketPayloadLocked(payload);
+}
+
 pub fn removeAllBreakpoints() void {
-    bp_mod.removeAllBreakpoints(active_vc);
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
+    if (acquireActiveTargetLocked()) |t| {
+        defer t.g.releaseRef();
+        bp_mod.removeAllBreakpoints(t.vc);
+    }
 }
 
 pub fn notifyTrap(sig: u8) void {
-    if (!gdb_connected) return;
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
+    if (!gdb_connected or isGdbDisabled()) return;
     var buf: [RSP_STOP_PACKET_LEN]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "T{x:0>2}thread:3;", .{sig}) catch
         "T05thread:3;";
     sendPacket(msg);
 }
 
-var pkt_state: PacketState = .idle;
-var payload_buf: [RSP_MAX_PACKET_BYTES]u8 = undefined;
-var payload_len: usize = 0;
-var checksum_hi: u8 = 0;
-
 pub fn init() void {
-    pkt_state = .idle;
-    payload_len = 0;
-    bp_mod.sw_breakpoints.reset();
+    var old_g: ?*guest_mod.Guest = null;
+    {
+        const s = rsp_lock.lock();
+        defer rsp_lock.unlock(s);
+        pkt_state = .idle;
+        payload_len = 0;
+        active_thread = 1;
+        gdb_connected = false;
+        old_g = active_guest;
+        active_guest = null;
+        active_vcore_id = 0;
+        bp_mod.sw_breakpoints.reset();
+    }
+    if (old_g) |g| g.releaseRef();
 }
 
 pub fn handleSerialByte(ch: u8) void {
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
+    if (isGdbDisabled()) {
+        pkt_state = .idle;
+        payload_len = 0;
+        if (ch == 0x03) sendPacket("E01");
+        return;
+    }
     gdb_connected = true;
-    if (active_vc) |vc| {
-        if (!bp_mod.isProtectedGuest(vc)) {
-            @atomicStore(bool, &vc.wfi_blocked, false, .release);
-        }
+    if (acquireActiveTargetLocked()) |t| {
+        defer t.g.releaseRef();
+        @atomicStore(bool, &t.vc.wfi_blocked, false, .release);
     }
 
     if (ch == 0x03) {
-        if (active_vc) |vc| {
-            if (!bp_mod.isProtectedGuest(vc)) {
-                switch (vc.exec_path) {
-                    .emulated => |emu| {
-                        if (emu.vcpu) |vcpu| vcpu.running = false;
-                    },
-                    .native => {},
-                }
-                sendPacket("S02");
-            } else {
-                sendPacket("E01");
+        if (acquireActiveTargetLocked()) |t| {
+            defer t.g.releaseRef();
+            switch (t.vc.exec_path) {
+                .emulated => |emu| {
+                    if (emu.vcpu) |vcpu| vcpu.running = false;
+                },
+                .native => {},
             }
-        } else {
             sendPacket("S02");
+        } else {
+            sendPacket("E01");
         }
         pkt_state = .idle;
         return;
@@ -419,7 +456,7 @@ pub fn handleSerialByte(ch: u8) void {
             const payload_slice = payload_buf[0..payload_len];
             if (received_sum == computeChecksum(payload_slice)) {
                 sendAck(true);
-                handlePacketPayload(payload_slice);
+                handlePacketPayloadLocked(payload_slice);
             } else {
                 sendAck(false);
             }
@@ -428,6 +465,11 @@ pub fn handleSerialByte(ch: u8) void {
 }
 
 pub fn pollSerialInput() void {
+    if (!builtin.is_test and pcore.this().cpu_core_id != 0) return;
+    if (isGdbDisabled()) {
+        setActiveVcore(null);
+        return;
+    }
     while (true) {
         const ch = readSerialByte();
         if (ch < 0) break;
@@ -442,6 +484,7 @@ pub inline fn onException(context: anytype) void {
 test "RSP checksum, hex encoding, and address parsing" {
     _ = bp_mod;
     _ = packets;
+    _ = @import("tests.zig");
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     try testing.expectEqual(@as(u8, 'O' + 'K'), calcChecksum("OK"));

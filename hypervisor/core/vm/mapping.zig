@@ -6,15 +6,21 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const physmem = @import("../physmem.zig");
+const pcore = @import("../pcore.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vm = @import("../vm.zig");
+pub const reclaim = @import("reclaim.zig");
 
 const GuestSpace = vm.GuestSpace;
+const PTE = sv39x4.PTE;
+const PTEFlags = sv39x4.PTEFlags;
+
+pub const unmapRangeSafe = reclaim.unmapRangeSafe;
+pub const unmapNonRamSafe = reclaim.unmapNonRamSafe;
 
 /// Maps `[gpa, gpa + size)` to `[hpa, hpa + size)` using 2 MiB Stage-2
-/// megapages wherever both GPA and HPA align cleanly, falling back to 4 KiB
-/// pages at unaligned edges or partial shield/overlap boundaries.
+/// megapages wherever aligned, falling back to 4 KiB pages at boundaries.
 pub fn mapRangeLocked(
     pt: *sv39x4.PageTable,
     gpa: usize,
@@ -39,9 +45,7 @@ pub fn mapRangeLocked(
                     err == sv39x4.SV39x4Error.MappingOverlap)
                 {
                     fallback = true;
-                } else {
-                    return err;
-                }
+                } else return err;
             };
             if (!fallback) {
                 offset += sv39x4.MEGAPAGE_SIZE;
@@ -83,9 +87,7 @@ pub fn configureIdentityRam(
         return error.InvalidAddress;
     const end = std.math.add(usize, base_hpa, size) catch
         return error.InvalidAddress;
-    if (!builtin.is_test and end > sv39x4.MAX_GPA) {
-        return error.InvalidAddress;
-    }
+    if (!builtin.is_test and end > sv39x4.MAX_GPA) return error.InvalidAddress;
     const gpa_base: usize = if (builtin.is_test and end > sv39x4.MAX_GPA)
         0x8000_0000
     else
@@ -117,30 +119,54 @@ pub fn configureIdentityRam(
         self.base_hpa = 0;
     }
 
-    const rwx = sv39x4.PTEFlags.leaf_rwx_user;
-    try mapRangeLocked(p, gpa_base, base_hpa, size, rwx, false);
+    try mapRangeLocked(
+        p,
+        gpa_base,
+        base_hpa,
+        size,
+        PTEFlags.leaf_rwx_user,
+        false,
+    );
     if (riscv.hasHExtension()) riscv.hfenceGvma();
 }
 
-pub fn releaseIdentityRam(self: *GuestSpace) void {
-    const s = self.lock.lock();
-    defer self.lock.unlock(s);
-    if (self.mode != .h_paging or !self.is_ram_allocated) return;
-    if (self.paging) |*p| {
-        const size = self.allocated_pages * physmem.PageSize;
-        unmapRangeLocked(p, self.base_gpa, size);
-        p.root_base_gpa = 0;
-        p.root_base_hpa = 0;
-        p.root_range_size = 0;
+pub fn releaseIdentityRam(self: *GuestSpace) usize {
+    var saved_gpa: usize = 0;
+    var saved_hpa: usize = 0;
+    var saved_pages: usize = 0;
+    var is_h_paging = false;
+    {
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
+        if (!self.is_ram_allocated or self.allocated_pages == 0) return 0;
+        is_h_paging = (self.mode == .h_paging);
+        saved_gpa = self.base_gpa;
+        saved_hpa = self.base_hpa;
+        saved_pages = self.allocated_pages;
+        if (is_h_paging) {
+            if (self.paging) |*p| {
+                p.root_base_gpa = 0;
+                p.root_base_hpa = 0;
+                p.root_range_size = 0;
+            }
+        }
+        self.allocated_pages = 0;
+        self.is_ram_allocated = false;
+        self.range_size = 0;
+        self.base_hpa = 0;
     }
-    for (0..self.allocated_pages) |i| {
-        physmem.decrementPageRef(self.base_hpa + (i * physmem.PageSize));
+    if (is_h_paging) {
+        unmapRangeSafe(
+            self,
+            saved_gpa,
+            saved_pages * physmem.PageSize,
+            null,
+            true,
+        );
     }
-    self.allocated_pages = 0;
-    self.is_ram_allocated = false;
-    self.range_size = 0;
-    self.base_hpa = 0;
-    if (riscv.hasHExtension()) riscv.hfenceGvma();
+    pcore.invalidateRemoteStage2Tlbs();
+    releaseBlockPages(saved_hpa, saved_pages);
+    return saved_pages;
 }
 
 pub fn mapPassthroughMmio(
@@ -150,16 +176,15 @@ pub fn mapPassthroughMmio(
     size: usize,
     read_only: bool,
 ) !void {
-    if (size == 0 or (child_gpa & (physmem.PageSize - 1)) != 0 or
-        (host_pa & (physmem.PageSize - 1)) != 0 or
-        (size & (physmem.PageSize - 1)) != 0)
+    const pg_mask = physmem.PageSize - 1;
+    if (size == 0 or (child_gpa & pg_mask) != 0 or
+        (host_pa & pg_mask) != 0 or (size & pg_mask) != 0)
     {
         return error.InvalidAddress;
     }
     const gpa_end = std.math.add(usize, child_gpa, size) catch
         return error.InvalidAddress;
-    _ = std.math.add(usize, host_pa, size) catch
-        return error.InvalidAddress;
+    _ = std.math.add(usize, host_pa, size) catch return error.InvalidAddress;
     if (gpa_end > sv39x4.MAX_GPA) return error.InvalidAddress;
 
     const s = self.lock.lock();
@@ -169,18 +194,12 @@ pub fn mapPassthroughMmio(
     }
 
     const flags = if (read_only)
-        sv39x4.PTEFlags.leaf_ro_user
+        PTEFlags.leaf_ro_user
     else
-        sv39x4.PTEFlags.leaf_rw_user;
+        PTEFlags.leaf_rw_user;
     const p = &self.paging.?;
-
     var mapped: usize = 0;
-    errdefer {
-        var r: usize = 0;
-        while (r < mapped) : (r += physmem.PageSize) {
-            p.unmapPage(child_gpa + r);
-        }
-    }
+    errdefer unmapRangeLocked(p, child_gpa, mapped);
     while (mapped < size) : (mapped += physmem.PageSize) {
         try p.mapPage(child_gpa + mapped, host_pa + mapped, flags, true);
     }
@@ -188,11 +207,8 @@ pub fn mapPassthroughMmio(
 }
 
 pub fn leafPteAttr(rwx: u64) u64 {
-    const dirty = if ((rwx & sv39x4.PTEFlags.write) != 0)
-        sv39x4.PTEFlags.dirty
-    else
-        0;
-    return rwx | sv39x4.PTEFlags.valid | sv39x4.PTEFlags.accessed | dirty;
+    const dirty = if ((rwx & PTEFlags.write) != 0) PTEFlags.dirty else 0;
+    return rwx | PTEFlags.valid | PTEFlags.accessed | dirty;
 }
 
 pub fn areMirrorMegapageSlotsEmpty(
@@ -223,8 +239,8 @@ pub fn releaseBlockPages(block_hpa: usize, count: usize) void {
 pub fn rollbackMirrorSliceLocked(
     p_pt: *const sv39x4.PageTable,
     c_pt: *const sv39x4.PageTable,
-    parent_l0: [*]sv39x4.PTE,
-    child_l0: [*]sv39x4.PTE,
+    parent_l0: [*]PTE,
+    child_l0: [*]PTE,
     p_vpn0: usize,
     c_vpn0: usize,
     page_idx: usize,
@@ -234,7 +250,7 @@ pub fn rollbackMirrorSliceLocked(
     var released: usize = 0;
     for (0..done) |k| {
         const p_pte = parent_l0[p_vpn0 + k];
-        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
+        if ((p_pte & PTEFlags.valid) != 0) {
             const phpa = sv39x4.pteToHpa(p_pte);
             parent_l0[p_vpn0 + k] = 0;
             if (!p_pt.isStaticRootHpa(phpa) and isManagedRamPage(phpa)) {
@@ -246,7 +262,7 @@ pub fn rollbackMirrorSliceLocked(
         if ((alloc_bits[bit_i >> 6] & mask) != 0) {
             alloc_bits[bit_i >> 6] &= ~mask;
             const c_pte = child_l0[c_vpn0 + k];
-            if ((c_pte & sv39x4.PTEFlags.valid) != 0) {
+            if ((c_pte & PTEFlags.valid) != 0) {
                 const chpa = sv39x4.pteToHpa(c_pte);
                 child_l0[c_vpn0 + k] = 0;
                 if (!c_pt.isStaticRootHpa(chpa) and isManagedRamPage(chpa)) {
@@ -280,4 +296,9 @@ pub fn installMirrorMegapageLocked(
         return false;
     };
     return true;
+}
+
+test "mapping module declarations" {
+    _ = reclaim;
+    std.testing.refAllDecls(@This());
 }

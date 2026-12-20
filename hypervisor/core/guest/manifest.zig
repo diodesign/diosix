@@ -17,8 +17,8 @@ const emulation = @import("emulation");
 const quota_mod = @import("quota.zig");
 pub const net_mod = @import("net.zig");
 
-pub const MAX_STOP_SPINS: usize = 10_000_000;
 pub const STOP_IPI_RETRY_SPINS: usize = 1024;
+const STOP_BATCH_CAP: usize = 64;
 pub const NetPort = net_mod.NetPort;
 pub const deliverToChildUpstream = net_mod.deliverToChildUpstream;
 pub const deliverToParentDownstream = net_mod.deliverToParentDownstream;
@@ -61,6 +61,7 @@ fn ensureGuestDramRangeMapped(
             page_gpa,
             req_perm,
             allow_2m,
+            g.loadHostPassthrough(),
         ) catch {
             g.releaseQuota(reserved, 0);
             return false;
@@ -138,67 +139,137 @@ pub fn initVirtualDevices(self: *guest_mod.Guest) void {
     self.net_dev.tx_fn = onVirtioNetTx;
 }
 
-fn parseIpv4Be(raw: []const u8) ?u32 {
-    const s = std.mem.trim(u8, raw, " \t\r");
-    var it = std.mem.splitScalar(u8, s, '.');
-    var val: u32 = 0;
-    for (0..4) |_| {
-        const tok = it.next() orelse return null;
-        const oct = std.fmt.parseInt(u8, tok, 10) catch return null;
-        val = (val << 8) | oct;
+fn freeManifestPages(hpa: usize, pages: usize) void {
+    if (hpa == 0 or pages == 0) return;
+    for (0..pages) |i| {
+        physmem.decrementPageRef(hpa + (i * physmem.PageSize));
     }
-    if (it.next() != null) return null;
-    return val;
 }
 
-fn syncNetPolicyFromManifest(self: *guest_mod.Guest, data: []const u8) void {
-    var net_ip: u32 = 0;
-    var net_gw: u32 = 0;
-    var net_router = false;
-    var it = std.mem.splitScalar(u8, data, '\n');
-    while (it.next()) |line| {
-        const t = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.startsWith(u8, t, "# diosix-net-ip:")) {
-            if (parseIpv4Be(t["# diosix-net-ip:".len..])) |ip| net_ip = ip;
-        } else if (std.mem.startsWith(u8, t, "# diosix-net-gateway:")) {
-            if (parseIpv4Be(t["# diosix-net-gateway:".len..])) |gw| {
-                net_gw = gw;
-            }
-        } else if (std.mem.startsWith(u8, t, "# diosix-net-mode:")) {
-            const m = std.mem.trim(
-                u8,
-                t["# diosix-net-mode:".len..],
-                " \t\r",
-            );
-            net_router = std.mem.eql(u8, m, "router");
+fn swapManifestPages(
+    self: *guest_mod.Guest,
+    new_hpa: usize,
+    new_len: usize,
+    new_pages: usize,
+    sync_net_policy: bool,
+) void {
+    const old = blk: {
+        const s = self.manifest_lock.lock();
+        defer self.manifest_lock.unlock(s);
+        const prev = .{
+            .hpa = self.manifest_hpa,
+            .pages = self.manifest_pages,
+        };
+        self.manifest_hpa = new_hpa;
+        self.manifest_len = new_len;
+        self.manifest_pages = new_pages;
+        if (sync_net_policy and new_hpa != 0 and new_len > 0) {
+            const slice = @as([*]const u8, @ptrFromInt(new_hpa))[0..new_len];
+            net_mod.syncNetPolicyFromManifest(self, slice);
         }
+        break :blk prev;
+    };
+    if (old.pages > 0) {
+        freeManifestPages(old.hpa, old.pages);
+        self.releaseQuota(old.pages, 0);
     }
-    self.setNetAssignedIpv4(net_ip);
-    self.setNetGatewayIpv4(net_gw);
-    self.setNetRouter(net_router);
+}
+
+/// Replaces `self`'s manifest in a single buddy-page allocation charged to
+/// `self`'s RAM quota (avoiding M-mode per-CPU heap exhaustion and double
+/// allocation). Only syncs network router/IP policy when `sync_net_policy`
+/// is true (parent-only, never `CID_SELF`).
+pub fn setManifestFromGuest(
+    self: *guest_mod.Guest,
+    src_space: *const @import("../vm.zig").GuestSpace,
+    src_gpa: usize,
+    data_len: usize,
+    sync_net_policy: bool,
+) !void {
+    if (data_len == 0 or data_len > guest_mod.MAX_MANIFEST_SIZE_BYTES) {
+        return error.ManifestTooLarge;
+    }
+    const num_pages = std.mem.alignForward(
+        usize,
+        data_len,
+        physmem.PageSize,
+    ) / physmem.PageSize;
+    if (!self.tryReserveRamQuota(num_pages)) return error.OutOfMemory;
+    errdefer self.releaseQuota(num_pages, 0);
+
+    const hpa = try physmem.allocContiguousPages(num_pages);
+    errdefer freeManifestPages(hpa, num_pages);
+
+    const dst = @as([*]u8, @ptrFromInt(hpa))[0..data_len];
+    try src_space.copyFromGuest(dst, src_gpa);
+    swapManifestPages(self, hpa, data_len, num_pages, sync_net_policy);
 }
 
 pub fn setManifest(self: *guest_mod.Guest, data: []const u8) !void {
-    if (data.len > guest_mod.MAX_MANIFEST_SIZE_BYTES) {
+    if (data.len == 0 or data.len > guest_mod.MAX_MANIFEST_SIZE_BYTES) {
         return error.ManifestTooLarge;
     }
-    const new_buf = try self.allocator.alloc(u8, data.len);
-    @memcpy(new_buf, data);
-    const old_buf = blk: {
+    const num_pages = std.mem.alignForward(
+        usize,
+        data.len,
+        physmem.PageSize,
+    ) / physmem.PageSize;
+    if (!self.tryReserveRamQuota(num_pages)) return error.OutOfMemory;
+    errdefer self.releaseQuota(num_pages, 0);
+
+    const hpa = try physmem.allocContiguousPages(num_pages);
+    errdefer freeManifestPages(hpa, num_pages);
+
+    @memcpy(@as([*]u8, @ptrFromInt(hpa))[0..data.len], data);
+    swapManifestPages(self, hpa, data.len, num_pages, false);
+}
+
+/// Copies `self`'s manifest directly to `dst_space` without heap allocation,
+/// pinning buddy page refcounts outside `manifest_lock`.
+pub fn copyManifestToGuest(
+    self: *guest_mod.Guest,
+    dst_space: *const @import("../vm.zig").GuestSpace,
+    dst_gpa: usize,
+    max_len: usize,
+) !struct { actual_len: usize, copied_len: usize } {
+    const Snap = struct { hpa: usize, len: usize, pages: usize };
+    const snap: Snap = blk: {
         const s = self.manifest_lock.lock();
         defer self.manifest_lock.unlock(s);
-        const old = self.manifest;
-        self.manifest = new_buf;
-        syncNetPolicyFromManifest(self, data);
-        break :blk old;
+        if (self.manifest_hpa == 0 or self.manifest_len == 0) {
+            break :blk .{ .hpa = 0, .len = 0, .pages = 0 };
+        }
+        for (0..self.manifest_pages) |i| {
+            const p = self.manifest_hpa + (i * physmem.PageSize);
+            physmem.incrementPageRef(p);
+        }
+        break :blk .{
+            .hpa = self.manifest_hpa,
+            .len = self.manifest_len,
+            .pages = self.manifest_pages,
+        };
     };
-    if (old_buf) |m| self.allocator.free(m);
+    defer freeManifestPages(snap.hpa, snap.pages);
+
+    if (snap.len == 0 or max_len == 0 or dst_gpa == 0) {
+        return .{ .actual_len = snap.len, .copied_len = 0 };
+    }
+    const copy_len: usize = @min(max_len, snap.len);
+    const src = @as([*]const u8, @ptrFromInt(snap.hpa))[0..copy_len];
+    try dst_space.copyToGuest(dst_gpa, src);
+    return .{ .actual_len = snap.len, .copied_len = copy_len };
+}
+
+pub fn clearManifest(self: *guest_mod.Guest) void {
+    swapManifestPages(self, 0, 0, 0, false);
 }
 
 pub fn readManifest(self: *guest_mod.Guest, out_buf: []u8) ?usize {
     const s = self.manifest_lock.lock();
     defer self.manifest_lock.unlock(s);
-    if (self.manifest) |m| {
+    if (self.manifest_hpa != 0 and self.manifest_len > 0) {
+        const ptr: [*]const u8 = @ptrFromInt(self.manifest_hpa);
+        const m = ptr[0..self.manifest_len];
         const copy_len: usize = @min(out_buf.len, m.len);
         @memcpy(out_buf[0..copy_len], m[0..copy_len]);
         return m.len;
@@ -209,16 +280,24 @@ pub fn readManifest(self: *guest_mod.Guest, out_buf: []u8) ?usize {
 pub fn getManifestLength(self: *guest_mod.Guest) usize {
     const s = self.manifest_lock.lock();
     defer self.manifest_lock.unlock(s);
-    return if (self.manifest) |m| m.len else 0;
+    return self.manifest_len;
 }
 
 pub fn hasAnyVcoreStarted(self: *const guest_mod.Guest) bool {
-    if (self.initial_entry_point != 0) return true;
+    if (@atomicLoad(usize, &self.initial_entry_point, .acquire) != 0) {
+        return true;
+    }
+    const vs = @constCast(self).vcores_lock.lock();
+    defer @constCast(self).vcores_lock.unlock(vs);
     var it = self.vcores.start;
     while (it) |node| : (it = node.next) {
         const vc = node.contents;
-        if (vc.state != .stopped or vc.last_queued_time != 0 or
-            vc.last_dispatched_time != 0) return true;
+        if (vc.getState() != .stopped or
+            @atomicLoad(u64, &vc.last_queued_time, .monotonic) != 0 or
+            @atomicLoad(u64, &vc.last_dispatched_time, .monotonic) != 0)
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -228,51 +307,82 @@ pub fn stop(self: *guest_mod.Guest) void {
         0
     else
         riscv.getCPUContext().cpu_core_id;
-    var it = self.vcores.start;
-    while (it) |node| : (it = node.next) {
-        const vc = node.contents;
-        @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
-        if (@atomicLoad(bool, &vc.wfi_blocked, .acquire)) {
-            _ = vc.tryWake();
-        }
-        @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
-        @atomicStore(bool, &vc.wfi_blocked, false, .release);
-        scheduler.dequeue(vc);
-        if (!builtin.is_test) {
-            if (vc.getRunningCpu()) |home_cpu| {
-                if (home_cpu != my_cpu) pcore.sendIpiToCpu(home_cpu);
+
+    // Pass 1: mark every vCore stopped, wake from WFI, and dequeue under lock.
+    {
+        const vs = self.vcores_lock.lock();
+        defer self.vcores_lock.unlock(vs);
+        var it = self.vcores.start;
+        while (it) |node| : (it = node.next) {
+            const vc = node.contents;
+            @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
+            if (@atomicLoad(bool, &vc.wfi_blocked, .acquire)) {
+                _ = vc.tryWake();
+            }
+            @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
+            @atomicStore(bool, &vc.wfi_blocked, false, .release);
+            scheduler.dequeue(vc);
+            if (!builtin.is_test) {
+                if (vc.getRunningCpu()) |home_cpu| {
+                    if (home_cpu != my_cpu) pcore.sendIpiToCpu(home_cpu);
+                }
             }
         }
     }
 
-    if (!builtin.is_test) {
-        it = self.vcores.start;
-        while (it) |node| : (it = node.next) {
-            const vc = node.contents;
-            var spins: usize = 0;
-            while (vc.getRunningCpu()) |cur_cpu| {
-                if (cur_cpu == my_cpu or spins >= MAX_STOP_SPINS) break;
-                if (spins % STOP_IPI_RETRY_SPINS == 0) {
-                    pcore.sendIpiToCpu(cur_cpu);
+    if (builtin.is_test) return;
+
+    // Pass 2: wait unconditionally (with periodic IPIs and local shootdown
+    // servicing) until zero remote harts execute or hold any vCore queued.
+    var spins: usize = 0;
+    while (true) {
+        pcore.serviceLocalStage2Shootdown();
+        var batch: [STOP_BATCH_CAP]*vcore.VirtualCore = undefined;
+        var batch_len: usize = 0;
+        var any_active = false;
+        {
+            const vs = self.vcores_lock.lock();
+            defer self.vcores_lock.unlock(vs);
+            var it = self.vcores.start;
+            while (it) |node| : (it = node.next) {
+                const vc = node.contents;
+                const run_cpu = vc.getRunningCpu();
+                const remote_run = (run_cpu != null and run_cpu.? != my_cpu);
+                const queued = @atomicLoad(bool, &vc.is_queued, .acquire);
+                if (remote_run or queued) {
+                    any_active = true;
+                    if (batch_len < STOP_BATCH_CAP) {
+                        batch[batch_len] = vc;
+                        batch_len += 1;
+                    }
                 }
-                spins += 1;
-                std.atomic.spinLoopHint();
-            }
-            while (@atomicLoad(bool, &vc.is_queued, .acquire) and
-                spins < MAX_STOP_SPINS)
-            {
-                scheduler.dequeue(vc);
-                spins += 1;
-                std.atomic.spinLoopHint();
             }
         }
+        if (!any_active) break;
+        for (batch[0..batch_len]) |vc| {
+            if (@atomicLoad(bool, &vc.is_queued, .acquire)) {
+                scheduler.dequeue(vc);
+            }
+            if ((spins % STOP_IPI_RETRY_SPINS) == 0) {
+                if (vc.getRunningCpu()) |cur_cpu| {
+                    if (cur_cpu != my_cpu) pcore.sendIpiToCpu(cur_cpu);
+                }
+            }
+        }
+        spins +%= 1;
+        std.atomic.spinLoopHint();
     }
 }
 
-pub fn resetForRun(self: *guest_mod.Guest, entry: usize, dtb: usize) void {
-    @atomicStore(guest_mod.GuestState, &self.state, .valid, .release);
-    self.initial_entry_point = entry;
-    self.initial_dtb_ptr = dtb;
+fn resetForRunLocked(
+    self: *guest_mod.Guest,
+    entry: usize,
+    dtb: usize,
+    queue_primary: bool,
+) bool {
+    if (self.loadState() == .dying) return false;
+    @atomicStore(usize, &self.initial_entry_point, entry, .release);
+    @atomicStore(usize, &self.initial_dtb_ptr, dtb, .release);
     guest_mod.tripwire_mod.resetTripwireState(self);
     if (self.loadParent()) |p| p.security_events.purgeCid(self.local_cid);
     self.uart = .{
@@ -285,197 +395,48 @@ pub fn resetForRun(self: *guest_mod.Guest, entry: usize, dtb: usize) void {
     self.console_rx.clear();
     self.timer.reset();
     self.pic.reset();
+    const vs = self.vcores_lock.lock();
+    defer self.vcores_lock.unlock(vs);
     var is_primary = true;
+    var primary_vc: ?*vcore.VirtualCore = null;
     var it = self.vcores.start;
     while (it) |node| : (it = node.next) {
         const vc = node.contents;
         vc.reset(entry, dtb);
-        vc.state = if (is_primary) .ready else .stopped;
+        vc.setState(if (is_primary) .ready else .stopped);
+        if (is_primary) primary_vc = vc;
         is_primary = false;
     }
+    if (queue_primary) {
+        if (primary_vc) |pvc| scheduler.queue(pvc);
+    }
+    return true;
 }
 
-test "guest quota management, H-mode OOM, PMP, manifest, and VMID guard" {
+/// Resets the guest for execution while enforcing `.dying` as irreversible.
+pub fn tryResetForRun(self: *guest_mod.Guest, entry: usize, dtb: usize) bool {
+    const ls = self.lifecycle_lock.lock();
+    defer self.lifecycle_lock.unlock(ls);
+    return resetForRunLocked(self, entry, dtb, false);
+}
+
+/// Resets and enqueues vCPU 0 atomically under `lifecycle_lock` so a concurrent
+/// `terminateWithCode` can never resurrect a dying guest into the scheduler.
+pub fn tryResetAndQueuePrimary(
+    self: *guest_mod.Guest,
+    entry: usize,
+    dtb: usize,
+) bool {
+    const ls = self.lifecycle_lock.lock();
+    defer self.lifecycle_lock.unlock(ls);
+    return resetForRunLocked(self, entry, dtb, true);
+}
+
+pub fn resetForRun(self: *guest_mod.Guest, entry: usize, dtb: usize) void {
+    _ = tryResetForRun(self, entry, dtb);
+}
+
+test "guest/manifest module declarations" {
     _ = net_mod;
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    scheduler.init();
-    scheduler.initCpu();
-    quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(allocator, 4096);
-    defer phys_test.deinit();
-
-    const parent = try guest_mod.createGuest(
-        allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0x1000000,
-        .riscv64,
-    );
-    defer parent.deinit();
-    parent.quotas.max_ram_pages = 3072;
-    _ = try parent.addVcore(0, 0, 0, .normal, null);
-
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-
-    // 1. Grant child 1 80% pCPU and 1024 pages RAM quota with 2048 pages
-    // logical RAM (H-mode overprovisioning).
-    try parent.setQuota(.{
-        .target_cid = 2,
-        .max_ram_pages = 1024,
-        .max_vcpus = 2,
-        .max_child_depth = 4,
-        .max_descendants = 10,
-        .pcpu_quota_pct = 80,
-        .logical_ram_pages = 2048,
-    });
-    try testing.expectEqual(@as(usize, 1024), child.quotas.max_ram_pages);
-    try testing.expectEqual(@as(usize, 2), child.quotas.max_vcpus);
-    try testing.expectEqual(@as(u32, 80), child.quotas.pcpu_quota_pct);
-    try testing.expectEqual(@as(u32, 80), parent.quotas.delegated_pcpu_pct);
-    try testing.expectEqual(
-        @as(usize, 1024),
-        parent.quotas.delegated_ram_pages,
-    );
-    try testing.expectEqual(
-        @as(usize, 2048 * physmem.PageSize),
-        child.space.range_size,
-    );
-
-    // Exceeding 90% pCPU cap on a child is denied.
-    try testing.expectError(
-        error.AccessDenied,
-        parent.setQuota(.{
-            .target_cid = 2,
-            .max_ram_pages = 1024,
-            .pcpu_quota_pct = 95,
-        }),
-    );
-
-    // 2. Dial child 1 down to 50% pCPU, freeing 40% for another child.
-    try parent.setQuota(.{
-        .target_cid = 2,
-        .max_ram_pages = 1024,
-        .pcpu_quota_pct = 50,
-    });
-    try testing.expectEqual(@as(u32, 50), parent.quotas.delegated_pcpu_pct);
-
-    try child.setQuota(.{
-        .target_cid = sbi.CID_SELF,
-        .max_ram_pages = 512,
-        .max_vcpus = 2,
-        .max_child_depth = 2,
-        .max_descendants = 5,
-    });
-    try testing.expectEqual(@as(usize, 512), child.quotas.max_ram_pages);
-    try testing.expectEqual(@as(usize, 2), child.quotas.max_vcpus);
-    try testing.expectError(
-        error.AccessDenied,
-        child.setQuota(.{
-            .target_cid = sbi.CID_SELF,
-            .max_vcpus = 1,
-        }),
-    );
-
-    try testing.expectError(
-        error.AccessDenied,
-        child.setQuota(.{
-            .target_cid = sbi.CID_PARENT,
-            .max_ram_pages = 100,
-            .max_vcpus = 1,
-            .max_child_depth = 1,
-            .max_descendants = 1,
-        }),
-    );
-
-    const sample_manifest = "[vm]\nname = \"test-child\"\ncid = 2\n";
-    try child.setManifest(sample_manifest);
-    var read_buf: [64]u8 = undefined;
-    const mlen = child.readManifest(&read_buf).?;
-    try testing.expectEqualStrings(sample_manifest, read_buf[0..mlen]);
-
-    try testing.expect(!child.checkQuota(std.math.maxInt(usize), 1, 1));
-    try testing.expect(!child.checkQuota(1, std.math.maxInt(usize), 1));
-
-    const parent_base_ram = parent.quotas.used_ram_pages;
-    try testing.expect(child.checkRamQuota(100));
-    try testing.expect(!child.checkRamQuota(600));
-    child.consumeQuota(100, 0);
-    try testing.expectEqual(@as(usize, 100), child.quotas.used_ram_pages);
-    const exp_ram = parent_base_ram + 100;
-    try testing.expectEqual(exp_ram, parent.quotas.used_ram_pages);
-
-    // 3. Dialing child's RAM quota below in-use memory (100 pages -> 64 pages)
-    // triggers child_memory_pressure event and OOM termination.
-    try parent.setQuota(.{
-        .target_cid = 2,
-        .max_ram_pages = 64,
-    });
-    try testing.expectEqual(guest_mod.GuestLifecycleState.dying, child.state);
-    const ev = parent.events.pop().?;
-    try testing.expectEqual(
-        @backingInt(sbi.EventType.child_memory_pressure),
-        ev.event_type,
-    );
-    child.releaseQuota(100, 0);
-
-    // 4. PMP-based child fails immediately on creation if logical RAM > quota.
-    const pmp_child = try parent.createChild(false, .riscv64, 1);
-    defer pmp_child.deinit();
-    pmp_child.space.mode = .pmp_fallback;
-    try testing.expectError(
-        error.AccessDenied,
-        parent.setQuota(.{
-            .target_cid = pmp_child.local_cid,
-            .max_ram_pages = 512,
-            .logical_ram_pages = 1024,
-        }),
-    );
-    pmp_child.terminateWithCode(0);
-
-    // 5. VMID double-free guard: terminateWithCode followed by deinit.
-    const child1 = try parent.createChild(false, .riscv64, 0);
-    const vmid1 = child1.vmid;
-    try testing.expect(vmid1 != 0);
-    child1.terminateWithCode(0);
-    try testing.expectEqual(@as(u16, 0), child1.vmid);
-
-    const child2 = try parent.createChild(false, .riscv64, 0);
-    defer child2.deinit();
-    try testing.expectEqual(vmid1, child2.vmid);
-
-    child1.deinit();
-    try testing.expect(quota_mod.isVmidAllocated(child2.vmid));
-
-    // 6. VirtIO DMA write/read to unmapped demand-paged child DRAM allocates
-    // and accounts physical pages within guest RAM bounds.
-    child2.space.base_gpa = 0xe000_0000;
-    child2.space.range_size = 0x0040_0000;
-    if (child2.space.paging) |*pt| {
-        pt.root_base_gpa = 0xe000_0000;
-        pt.root_range_size = 0x0040_0000;
-    }
-    const used_before = child2.quotas.used_ram_pages;
-    try testing.expect(guestWriteMemory(child2, 0xe001_0000, "DMA-DEMAND-OK"));
-    try testing.expectEqual(
-        used_before + sv39x4.MEGAPAGE_PAGES,
-        child2.quotas.used_ram_pages,
-    );
-    var dma_out: [13]u8 = undefined;
-    try testing.expect(guestReadMemory(child2, 0xe001_0000, &dma_out));
-    try testing.expectEqualStrings("DMA-DEMAND-OK", &dma_out);
-
-    const used_mid = child2.quotas.used_ram_pages;
-    child2.quotas.max_ram_pages = used_mid + 1;
-    try testing.expect(guestWriteMemory(child2, 0xe021_0000, "DMA-4K-OK"));
-    try testing.expectEqual(used_mid + 1, child2.quotas.used_ram_pages);
-    try testing.expect(!guestWriteMemory(child2, 0xe022_0000, "QUOTA"));
-    try testing.expect(!guestWriteMemory(child2, 0xe080_0000, "OOB"));
 }

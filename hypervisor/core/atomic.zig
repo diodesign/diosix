@@ -29,7 +29,7 @@ comptime {
 // This prevents deadlock when a timer interrupt fires while holding a lock.
 // Only effective in M-mode — from S-mode, M-mode interrupts cannot be
 // controlled, so we return 0 (no-op on restore).
-inline fn disableInterrupts() usize {
+pub inline fn disableInterrupts() usize {
     if (builtin.is_test) return 0;
     return asm volatile ("csrrci %[ret], mstatus, 0x8"
         : [ret] "=r" (-> usize),
@@ -37,7 +37,7 @@ inline fn disableInterrupts() usize {
 }
 
 // Restore mstatus.MIE to its previous value.
-inline fn restoreInterrupts(prev: usize) void {
+pub inline fn restoreInterrupts(prev: usize) void {
     if (builtin.is_test) return;
     if (prev & MSTATUS_MIE != 0) {
         // MIE was set before — re-enable it.
@@ -66,6 +66,17 @@ pub const SpinLock = struct {
             std.atomic.spinLoopHint();
         }
         return prev_mstatus;
+    }
+
+    // Attempt to acquire the lock without spinning. Returns previous mstatus
+    // on success, or null (with interrupts restored) if already locked.
+    pub fn tryLock(self: *SpinLock) ?usize {
+        const prev_mstatus = disableInterrupts();
+        if (self.lock_value.swap(1, AtomicOrder.acq_rel) == 0) {
+            return prev_mstatus;
+        }
+        restoreInterrupts(prev_mstatus);
+        return null;
     }
 
     // Release the lock and restore interrupt state.

@@ -109,11 +109,24 @@ fn readEmulatedCsr(vc: *vcore.VirtualCore, csr: usize) usize {
     return 0;
 }
 
+fn isValidCsrFunct3(funct3: usize) bool {
+    return switch (funct3) {
+        riscv.Instr.FUNCT3_CSRRW,
+        riscv.Instr.FUNCT3_CSRRS,
+        riscv.Instr.FUNCT3_CSRRC,
+        riscv.Instr.FUNCT3_CSRRWI,
+        riscv.Instr.FUNCT3_CSRRSI,
+        riscv.Instr.FUNCT3_CSRRCI,
+        => true,
+        else => false,
+    };
+}
+
 fn writeEmulatedCsr(vc: *vcore.VirtualCore, csr: usize, new_val: usize) void {
     if (isSiselectCsr(csr)) {
         vc.getNativeSiselect().* = new_val;
     } else if (isEnvcfgCsr(csr)) {
-        vc.getNativeGuestState().vsenvcfg = new_val;
+        vc.getNativeGuestState().vsenvcfg = riscv.sanitizeVsenvcfg(new_val);
     } else if (csr == riscv.CSR.STIMECMP) {
         vc.getNativeGuestState().vstimecmp = new_val;
         vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSTIP);
@@ -285,8 +298,13 @@ pub fn emulateInstruction(
 ) EmulationOutcome {
     const opcode = instr & riscv.Instr.OPCODE_MASK;
     const csr = (instr >> riscv.Instr.CSR_SHIFT) & riscv.Instr.CSR_MASK;
+    const funct3 = (instr >> riscv.Instr.FUNCT3_SHIFT) &
+        riscv.Instr.FUNCT3_MASK;
 
-    if (opcode == riscv.Instr.OPCODE_SYSTEM and isEmulatedCsr(csr)) {
+    if (opcode == riscv.Instr.OPCODE_SYSTEM and
+        isValidCsrFunct3(funct3) and
+        isEmulatedCsr(csr))
+    {
         if (privilege_mode == .user) return .not_handled;
         emulateCsrAccess(vc, instr, context);
         return .handled;
@@ -339,8 +357,6 @@ pub fn emulateInstruction(
     }
 
     // Emulate FENCE encodings that trap from VS-mode.
-    const funct3 = (instr >> riscv.Instr.FUNCT3_SHIFT) &
-        riscv.Instr.FUNCT3_MASK;
     if (opcode == riscv.Instr.OPCODE_MISC_MEM and
         funct3 == riscv.Instr.FUNCT3_FENCE)
     {
@@ -433,5 +449,50 @@ test "csr_emu: isEmulatedCsr and emulateInstruction" {
     try std.testing.expectEqual(
         @as(u64, 0x80000004),
         vc.getNativeMachine().mepc,
+    );
+
+    // Invalid funct3 == 4 or funct3 == 0 on emulated CSRs must not be handled.
+    const bad_f3_4: usize =
+        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
+        (11 << riscv.Instr.RS1_SHIFT) |
+        (4 << riscv.Instr.FUNCT3_SHIFT) |
+        (10 << riscv.Instr.RD_SHIFT) |
+        riscv.Instr.OPCODE_SYSTEM;
+    try std.testing.expectEqual(
+        EmulationOutcome.not_handled,
+        emulateInstruction(&vc, bad_f3_4, &ctx, .supervisor),
+    );
+    const bad_f3_0: usize =
+        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
+        riscv.Instr.OPCODE_SYSTEM;
+    try std.testing.expectEqual(
+        EmulationOutcome.not_handled,
+        emulateInstruction(&vc, bad_f3_0, &ctx, .supervisor),
+    );
+
+    // vsenvcfg writes must be masked to guest-safe bits and clear CBIE=0b10.
+    ctx[11] = 0xffff_ffff_ffff_ffff;
+    const csrrw_senvcfg: usize =
+        (riscv.CSR.SENVCFG << riscv.Instr.CSR_SHIFT) |
+        (11 << riscv.Instr.RS1_SHIFT) |
+        (riscv.Instr.FUNCT3_CSRRW << riscv.Instr.FUNCT3_SHIFT) |
+        (10 << riscv.Instr.RD_SHIFT) |
+        riscv.Instr.OPCODE_SYSTEM;
+    try std.testing.expectEqual(
+        EmulationOutcome.handled,
+        emulateInstruction(&vc, csrrw_senvcfg, &ctx, .supervisor),
+    );
+    try std.testing.expectEqual(
+        riscv.VSENVCFG_GUEST_SAFE_MASK,
+        vc.getNativeGuestState().vsenvcfg,
+    );
+    ctx[11] = (@as(u64, 0b10) << riscv.ENVCFG.CBIE_SHIFT) | riscv.ENVCFG.FIOM;
+    try std.testing.expectEqual(
+        EmulationOutcome.handled,
+        emulateInstruction(&vc, csrrw_senvcfg, &ctx, .supervisor),
+    );
+    try std.testing.expectEqual(
+        @as(u64, riscv.ENVCFG.FIOM),
+        vc.getNativeGuestState().vsenvcfg,
     );
 }

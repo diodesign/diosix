@@ -108,11 +108,14 @@ pub const ELF32_P_OFFSET_OFFSET: usize = interface.elf.PHDR32.OFFSET;
 pub const ELF32_P_VADDR_OFFSET: usize = interface.elf.PHDR32.VADDR;
 pub const ELF32_P_FILESZ_OFFSET: usize = interface.elf.PHDR32.FILESZ;
 pub const ELF32_P_MEMSZ_OFFSET: usize = interface.elf.PHDR32.MEMSZ;
+pub const ELF32_P_FLAGS_OFFSET: usize = interface.elf.PHDR32.FLAGS;
 pub const ELF64_P_OFFSET_OFFSET: usize = interface.elf.PHDR.OFFSET;
 pub const ELF64_P_VADDR_OFFSET: usize = interface.elf.PHDR.VADDR;
 pub const ELF64_P_FILESZ_OFFSET: usize = interface.elf.PHDR.FILESZ;
 pub const ELF64_P_MEMSZ_OFFSET: usize = interface.elf.PHDR.MEMSZ;
+pub const ELF64_P_FLAGS_OFFSET: usize = interface.elf.PHDR.FLAGS;
 pub const PT_LOAD: u32 = interface.elf.PT_LOAD;
+pub const PF_X: u32 = interface.elf.PF_X;
 pub const MAX_ELF_PHDRS: u16 = 128;
 
 // RISC-V Linux / BSD flat Image header constants.
@@ -146,6 +149,7 @@ pub const BootLoaderError = error{
     SegmentOutOfBounds,
     DestinationOutOfBounds,
     NoLoadableSegments,
+    NonExecutableEntry,
     InvalidRiscvImageHeader,
     InvalidPeHeader,
     UnsupportedPeMachine,
@@ -226,19 +230,47 @@ pub fn detectKernelFormat(data: []const u8) KernelFormat {
     return .unknown;
 }
 
-/// Loads an ELF32 or ELF64 kernel image into `dest_buf`, zeroing BSS segments.
+const ElfPhdr = struct {
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+};
+
+fn readElfPhdr(elf_data: []const u8, off: usize, class: u8) ElfPhdr {
+    if (class == ELF_CLASS_32) return .{
+        .flags = readU32Le(elf_data, off + ELF32_P_FLAGS_OFFSET),
+        .offset = readU32Le(elf_data, off + ELF32_P_OFFSET_OFFSET),
+        .vaddr = readU32Le(elf_data, off + ELF32_P_VADDR_OFFSET),
+        .filesz = readU32Le(elf_data, off + ELF32_P_FILESZ_OFFSET),
+        .memsz = readU32Le(elf_data, off + ELF32_P_MEMSZ_OFFSET),
+    };
+    return .{
+        .flags = readU32Le(elf_data, off + ELF64_P_FLAGS_OFFSET),
+        .offset = readU64Le(elf_data, off + ELF64_P_OFFSET_OFFSET),
+        .vaddr = readU64Le(elf_data, off + ELF64_P_VADDR_OFFSET),
+        .filesz = readU64Le(elf_data, off + ELF64_P_FILESZ_OFFSET),
+        .memsz = readU64Le(elf_data, off + ELF64_P_MEMSZ_OFFSET),
+    };
+}
+
+/// Loads an ELF32 or ELF64 kernel into `dest_buf`, zeroing the full span
+/// (including inter-segment gaps and BSS) and requiring a `PF_X` entry.
 pub fn loadElfKernel(
     elf_data: []const u8,
     dest_buf: []u8,
 ) BootLoaderError!KernelLoadResult {
-    if (elf_data.len < ELF32_EHDR_SIZE) return error.InvalidElfHeader;
-    if (!std.mem.eql(u8, elf_data[0..ELF_MAGIC.len], ELF_MAGIC)) {
+    if (elf_data.len < ELF32_EHDR_SIZE or
+        !std.mem.eql(u8, elf_data[0..ELF_MAGIC.len], ELF_MAGIC))
+    {
         return error.InvalidElfHeader;
     }
 
     const class = elf_data[ELF_EI_CLASS];
-    const endian = elf_data[ELF_EI_DATA];
-    if (endian != ELF_DATA_LSB) return error.UnsupportedElfEndian;
+    if (elf_data[ELF_EI_DATA] != ELF_DATA_LSB) {
+        return error.UnsupportedElfEndian;
+    }
 
     var entry_point: u64 = 0;
     var ph_off: usize = 0;
@@ -256,45 +288,46 @@ pub fn loadElfKernel(
     } else if (class == ELF_CLASS_64) {
         if (elf_data.len < ELF64_EHDR_SIZE) return error.InvalidElfHeader;
         fmt = .elf64;
-        const raw_ph_off = readU64Le(elf_data, ELF64_E_PHOFF_OFFSET);
-        ph_off = std.math.cast(
-            usize,
-            raw_ph_off,
-        ) orelse return error.SegmentOutOfBounds;
+        const raw_ph = readU64Le(elf_data, ELF64_E_PHOFF_OFFSET);
+        ph_off = std.math.cast(usize, raw_ph) orelse
+            return error.SegmentOutOfBounds;
         entry_point = readU64Le(elf_data, ELF64_E_ENTRY_OFFSET);
         ph_size = readU16Le(elf_data, ELF64_E_PHENTSIZE_OFFSET);
         ph_num = readU16Le(elf_data, ELF64_E_PHNUM_OFFSET);
         if (ph_size < ELF64_PHDR_SIZE) return error.InvalidElfHeader;
-    } else {
-        return error.UnsupportedElfClass;
-    }
+    } else return error.UnsupportedElfClass;
 
     if (ph_num == 0 or ph_num > MAX_ELF_PHDRS) return error.InvalidElfHeader;
-    const ph_table_bytes = std.math.mul(
-        usize,
-        ph_size,
-        ph_num,
-    ) catch return error.SegmentOutOfBounds;
-    const ph_table_end = std.math.add(
-        usize,
-        ph_off,
-        ph_table_bytes,
-    ) catch return error.SegmentOutOfBounds;
-    if (ph_table_end > elf_data.len) return error.SegmentOutOfBounds;
+    const ph_bytes = std.math.mul(usize, ph_size, ph_num) catch
+        return error.SegmentOutOfBounds;
+    const ph_end = std.math.add(usize, ph_off, ph_bytes) catch
+        return error.SegmentOutOfBounds;
+    if (ph_end > elf_data.len) return error.SegmentOutOfBounds;
 
     var min_vaddr: u64 = std.math.maxInt(u64);
     var loadable_count: usize = 0;
+    var entry_in_exec = false;
 
-    var i: usize = 0;
-    while (i < ph_num) : (i += 1) {
+    for (0..ph_num) |i| {
         const off = ph_off + i * ph_size;
         if (readU32Le(elf_data, off) != PT_LOAD) continue;
-        const p_vaddr = if (class == ELF_CLASS_32)
-            @as(u64, readU32Le(elf_data, off + ELF32_P_VADDR_OFFSET))
-        else
-            readU64Le(elf_data, off + ELF64_P_VADDR_OFFSET);
-
-        if (p_vaddr < min_vaddr) min_vaddr = p_vaddr;
+        const ph = readElfPhdr(elf_data, off, class);
+        if (ph.filesz > ph.memsz) return error.SegmentOutOfBounds;
+        const p_off = std.math.cast(usize, ph.offset) orelse
+            return error.SegmentOutOfBounds;
+        const p_fsz = std.math.cast(usize, ph.filesz) orelse
+            return error.SegmentOutOfBounds;
+        const src_end = std.math.add(usize, p_off, p_fsz) catch
+            return error.SegmentOutOfBounds;
+        if (src_end > elf_data.len) return error.SegmentOutOfBounds;
+        const va_end = std.math.add(u64, ph.vaddr, ph.memsz) catch
+            return error.SegmentOutOfBounds;
+        if (ph.vaddr < min_vaddr) min_vaddr = ph.vaddr;
+        if ((ph.flags & PF_X) != 0 and
+            entry_point >= ph.vaddr and entry_point < va_end)
+        {
+            entry_in_exec = true;
+        }
         loadable_count += 1;
     }
 
@@ -303,82 +336,41 @@ pub fn loadElfKernel(
     }
 
     var max_seg_end: usize = 0;
-    i = 0;
-    while (i < ph_num) : (i += 1) {
+    for (0..ph_num) |i| {
         const off = ph_off + i * ph_size;
         if (readU32Le(elf_data, off) != PT_LOAD) continue;
-
-        const p_offset_u64 = if (class == ELF_CLASS_32)
-            @as(u64, readU32Le(elf_data, off + ELF32_P_OFFSET_OFFSET))
-        else
-            readU64Le(elf_data, off + ELF64_P_OFFSET_OFFSET);
-
-        const p_vaddr = if (class == ELF_CLASS_32)
-            @as(u64, readU32Le(elf_data, off + ELF32_P_VADDR_OFFSET))
-        else
-            readU64Le(elf_data, off + ELF64_P_VADDR_OFFSET);
-
-        const p_filesz_u64 = if (class == ELF_CLASS_32)
-            @as(u64, readU32Le(elf_data, off + ELF32_P_FILESZ_OFFSET))
-        else
-            readU64Le(elf_data, off + ELF64_P_FILESZ_OFFSET);
-
-        const p_memsz_u64 = if (class == ELF_CLASS_32)
-            @as(u64, readU32Le(elf_data, off + ELF32_P_MEMSZ_OFFSET))
-        else
-            readU64Le(elf_data, off + ELF64_P_MEMSZ_OFFSET);
-
-        if (p_filesz_u64 > p_memsz_u64) return error.SegmentOutOfBounds;
-
-        const p_offset = std.math.cast(
-            usize,
-            p_offset_u64,
-        ) orelse return error.SegmentOutOfBounds;
-        const p_filesz = std.math.cast(
-            usize,
-            p_filesz_u64,
-        ) orelse return error.SegmentOutOfBounds;
-        const p_memsz = std.math.cast(
-            usize,
-            p_memsz_u64,
-        ) orelse return error.SegmentOutOfBounds;
-        const seg_dest_off = std.math.cast(
-            usize,
-            p_vaddr - min_vaddr,
-        ) orelse return error.DestinationOutOfBounds;
-
-        const src_end = std.math.add(
-            usize,
-            p_offset,
-            p_filesz,
-        ) catch return error.SegmentOutOfBounds;
-        if (src_end > elf_data.len) return error.SegmentOutOfBounds;
-
-        const dst_mem_end = std.math.add(
-            usize,
-            seg_dest_off,
-            p_memsz,
-        ) catch return error.DestinationOutOfBounds;
-        if (dst_mem_end > dest_buf.len) return error.DestinationOutOfBounds;
-
-        if (p_filesz > 0) {
-            @memcpy(
-                dest_buf[seg_dest_off .. seg_dest_off + p_filesz],
-                elf_data[p_offset..src_end],
-            );
-        }
-        if (p_memsz > p_filesz) {
-            @memset(dest_buf[seg_dest_off + p_filesz .. dst_mem_end], 0);
-        }
-
-        if (dst_mem_end > max_seg_end) max_seg_end = dst_mem_end;
+        const ph = readElfPhdr(elf_data, off, class);
+        const p_msz = std.math.cast(usize, ph.memsz) orelse
+            return error.SegmentOutOfBounds;
+        const seg_off = std.math.cast(usize, ph.vaddr - min_vaddr) orelse
+            return error.DestinationOutOfBounds;
+        const dst_end = std.math.add(usize, seg_off, p_msz) catch
+            return error.DestinationOutOfBounds;
+        if (dst_end > dest_buf.len) return error.DestinationOutOfBounds;
+        if (dst_end > max_seg_end) max_seg_end = dst_end;
     }
 
-    const entry_off = std.math.cast(
-        usize,
-        entry_point - min_vaddr,
-    ) orelse return error.DestinationOutOfBounds;
+    if (!entry_in_exec) return error.NonExecutableEntry;
+    const entry_off = std.math.cast(usize, entry_point - min_vaddr) orelse
+        return error.DestinationOutOfBounds;
     if (entry_off >= max_seg_end) return error.InvalidElfHeader;
+
+    // Zero entire loaded span up front (clears inter-segment gaps and BSS).
+    @memset(dest_buf[0..max_seg_end], 0);
+    for (0..ph_num) |i| {
+        const off = ph_off + i * ph_size;
+        if (readU32Le(elf_data, off) != PT_LOAD) continue;
+        const ph = readElfPhdr(elf_data, off, class);
+        const p_off: usize = @intCast(ph.offset);
+        const p_fsz: usize = @intCast(ph.filesz);
+        const seg_off: usize = @intCast(ph.vaddr - min_vaddr);
+        if (p_fsz > 0) {
+            @memcpy(
+                dest_buf[seg_off .. seg_off + p_fsz],
+                elf_data[p_off .. p_off + p_fsz],
+            );
+        }
+    }
 
     return KernelLoadResult{
         .format = fmt,

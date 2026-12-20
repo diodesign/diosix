@@ -22,6 +22,7 @@ pub const DynamicCoreNode = struct {
     hart_id: usize,
     run_lock: atomic.SpinLock = atomic.SpinLock.init(),
     run_tree: vcore.SchedulerTree = .{},
+    tlb_ack_gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     heap_mem: []u8,
     next: ?*DynamicCoreNode = null,
 };
@@ -52,6 +53,10 @@ pub var static_contexts: [TABLE_ROWS]riscv.CpuContext = undefined;
 pub var static_run_locks: [TABLE_ROWS]atomic.SpinLock =
     @splat(atomic.SpinLock.init());
 pub var static_run_trees: [TABLE_ROWS]vcore.SchedulerTree = @splat(.{});
+pub var static_tlb_ack_gen: [TABLE_ROWS]std.atomic.Value(u64) =
+    @splat(std.atomic.Value(u64).init(0));
+pub var tlb_shootdown_gen: std.atomic.Value(u64) =
+    std.atomic.Value(u64).init(0);
 pub var online_core_count: std.atomic.Value(usize) =
     std.atomic.Value(usize).init(0);
 pub var dynamic_heap_ready: std.atomic.Value(bool) =
@@ -78,6 +83,14 @@ pub fn getRunTree(ctx: *riscv.CpuContext) *vcore.SchedulerTree {
     return &node.run_tree;
 }
 
+pub fn getTlbAckGen(ctx: *riscv.CpuContext) *std.atomic.Value(u64) {
+    if (ctx.cpu_core_id < TABLE_ROWS) {
+        return &static_tlb_ack_gen[ctx.cpu_core_id];
+    }
+    const node: *DynamicCoreNode = @fieldParentPtr("context", ctx);
+    return &node.tlb_ack_gen;
+}
+
 pub fn setDynamicHeapReady(allocator: std.mem.Allocator) void {
     global_allocator = allocator;
     dynamic_heap_ready.store(true, .release);
@@ -98,6 +111,7 @@ pub fn registerStaticCore(
     ctx.is_parked = false;
     static_run_locks[id] = atomic.SpinLock.init();
     static_run_trees[id].init();
+    static_tlb_ack_gen[id].store(tlb_shootdown_gen.load(.acquire), .release);
     const was_null = (core_table[id].static_ptr == null);
     core_table[id].static_ptr = ctx;
     if (was_null) _ = online_core_count.fetchAdd(1, .release);
@@ -121,6 +135,7 @@ pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
     node.hart_id = hart_id;
     node.run_lock = atomic.SpinLock.init();
     node.run_tree.init();
+    node.tlb_ack_gen.store(tlb_shootdown_gen.load(.acquire), .release);
     node.heap_mem = heap_mem;
 
     node.context.cpu_core_id = id;
@@ -250,6 +265,11 @@ pub const current = this;
 pub const sendIpiToCpu = dispatch.sendIpiToCpu;
 pub const broadcastIpi = dispatch.broadcastIpi;
 pub const invalidateRemoteStage2Tlbs = dispatch.invalidateRemoteStage2Tlbs;
+pub const serviceLocalStage2Shootdown = dispatch.serviceLocalStage2Shootdown;
+pub const serviceLocalStage2ShootdownChecked =
+    dispatch.serviceLocalStage2ShootdownChecked;
+pub const acknowledgeCoreShootdown = dispatch.acknowledgeCoreShootdown;
+pub const buildHModePmpShield = dispatch.buildHModePmpShield;
 pub const hasIdleOtherCore = dispatch.hasIdleOtherCore;
 pub const wakeIdleCores = dispatch.wakeIdleCores;
 pub const parkOtherCores = dispatch.parkOtherCores;
@@ -279,6 +299,8 @@ pub fn resetForTest() void {
     deinitDynamicCores();
     core_table = initCoreTable();
     static_run_trees = @splat(.{});
+    static_tlb_ack_gen = @splat(std.atomic.Value(u64).init(0));
+    tlb_shootdown_gen.store(0, .seq_cst);
     online_core_count.store(0, .seq_cst);
     dynamic_heap_ready.store(false, .seq_cst);
     host_stopping.store(false, .seq_cst);
@@ -397,4 +419,59 @@ test "physical CPU: isHostTp, sendIpiToCpu, duplicates, and parkOtherCores" {
     dyn_ctx.is_parked = true;
     parkOtherCores();
     try testing.expect(host_stopping.load(.acquire));
+}
+
+test "DSX-006: non-H shootdown advances tlb_ack_gen and rejects raw dirty" {
+    const testing = std.testing;
+    riscv.initMockHardware();
+    resetForTest();
+    defer {
+        riscv.initMockHardware();
+        resetForTest();
+    }
+
+    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    try testing.expect(!riscv.hasHExtension());
+
+    registerStaticCore(0, 0, riscv.getCPUContext());
+    @memset(std.mem.asBytes(&static_contexts[1]), 0);
+    registerStaticCore(1, 1, &static_contexts[1]);
+
+    const Shared = struct {
+        gen_before: u64,
+        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        sf_before: usize,
+        acked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    };
+    var shared = Shared{
+        .gen_before = tlb_shootdown_gen.load(.acquire),
+        .sf_before = riscv.guest_csr.test_sfence_vma_count.load(.acquire),
+    };
+    const Worker = struct {
+        fn run(st: *Shared) void {
+            while (tlb_shootdown_gen.load(.acquire) <= st.gen_before) {
+                std.atomic.spinLoopHint();
+            }
+            // Clearing gstage_dirty prematurely must NOT release the barrier
+            // before tlb_ack_gen is updated after the fence retires.
+            _ = static_contexts[1].takeGstageDirty();
+            for (0..500) |_| std.atomic.spinLoopHint();
+            std.debug.assert(!st.returned.load(.acquire));
+            acknowledgeCoreShootdown(&static_contexts[1]);
+            st.acked.store(true, .release);
+        }
+    };
+    const thr = try std.Thread.spawn(.{}, Worker.run, .{&shared});
+    invalidateRemoteStage2Tlbs();
+    shared.returned.store(true, .release);
+    thr.join();
+
+    try testing.expect(shared.acked.load(.acquire));
+    try testing.expect(
+        riscv.guest_csr.test_sfence_vma_count.load(.acquire) > shared.sf_before,
+    );
+    try testing.expectEqual(
+        tlb_shootdown_gen.load(.acquire),
+        getTlbAckGen(&static_contexts[1]).load(.acquire),
+    );
 }

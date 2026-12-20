@@ -171,6 +171,12 @@ pub const HeapAllocator = struct {
         const required_size =
             std.math.add(usize, overhead, new_len) catch return false;
         if (required_size <= block.max_size) {
+            if (new_len < block.payload_active_size) {
+                std.crypto.secureZero(
+                    u8,
+                    memory[new_len..block.payload_active_size],
+                );
+            }
             block.payload_active_size = new_len;
             return true;
         }
@@ -205,9 +211,15 @@ pub const HeapAllocator = struct {
         if (victim.state != .in_use) return;
         if (memory.len != victim.payload_active_size) return;
 
+        // DSX-073: Securely zero freed payload bytes before releasing block.
+        const overhead = victim.padding_size + @sizeOf(HeapBlock);
+        const payload_cap = victim.max_size -| overhead;
+        std.crypto.secureZero(u8, victim.getPayloadPtr()[0..payload_cap]);
+
         victim.state = .free;
         self.inuse_size -= victim.max_size;
         self.free_size += victim.max_size;
+        victim.payload_active_size = 0;
         victim.owner = null;
     }
 
@@ -274,7 +286,7 @@ pub const HeapAllocator = struct {
             .payload_active_size = len,
             .padding_size = padding,
             .alignment = alignment,
-            .owner = @as(*anyopaque, @ptrFromInt(ret_addr)),
+            .owner = if (ret_addr != 0) @ptrFromInt(ret_addr) else null,
         };
 
         if (prev) |p| p.next = inuse_block else self.first = inuse_block;
@@ -397,4 +409,19 @@ test "heap allocator resize, fragmentation, merging, and out of memory" {
 
     const oom = allocator.alloc(u8, heap_memory.len);
     try testing.expectError(error.OutOfMemory, oom);
+
+    // Null ret_addr must succeed without UB and store a null owner pointer.
+    const raw_ptr = HeapAllocator.alloc(
+        &heap,
+        64,
+        Alignment.fromByteUnits(8),
+        0,
+    ) orelse return error.TestUnexpectedResult;
+    const raw_hdr: *HeapBlock =
+        @ptrCast(@alignCast(raw_ptr - @sizeOf(HeapBlock)));
+    try testing.expectEqual(@as(?*anyopaque, null), raw_hdr.owner);
+    @memset(raw_ptr[0..64], 0x5a);
+    HeapAllocator.free(&heap, raw_ptr[0..64], Alignment.fromByteUnits(8), 0);
+    try testing.expect(std.mem.allEqual(u8, raw_ptr[0..64], 0));
+    try testing.expectEqual(@as(usize, 0), heap.inuse_size);
 }

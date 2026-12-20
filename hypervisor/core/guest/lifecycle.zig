@@ -48,10 +48,7 @@ pub fn casGlobalRootVm(expected: ?*Guest, replacement: ?*Guest) bool {
     ) == null;
 }
 
-pub fn tryAcquireRef(self: *Guest) bool {
-    if (@atomicLoad(GuestState, &self.state, .acquire) != .valid) {
-        return false;
-    }
+pub fn tryAcquireRefAllowDying(self: *Guest) bool {
     var cur = self.refcount.load(.acquire);
     while (cur > 0) {
         if (self.refcount.cmpxchgWeak(
@@ -68,6 +65,13 @@ pub fn tryAcquireRef(self: *Guest) bool {
     return false;
 }
 
+pub fn tryAcquireRef(self: *Guest) bool {
+    if (@atomicLoad(GuestState, &self.state, .acquire) != .valid) {
+        return false;
+    }
+    return tryAcquireRefAllowDying(self);
+}
+
 pub fn releaseRef(self: *Guest) void {
     if (self.refcount.fetchSub(1, .acq_rel) == 1) {
         destroyStorage(self);
@@ -80,6 +84,16 @@ pub fn acquireParent(self: *const Guest) ?*Guest {
         const p = @atomicLoad(?*Guest, &self.parent, .acquire) orelse
             return null;
         if (tryAcquireRef(p)) return p;
+    }
+    return null;
+}
+
+pub fn acquireParentAllowDying(self: *const Guest) ?*Guest {
+    var attempts: usize = 0;
+    while (attempts < 4) : (attempts += 1) {
+        const p = @atomicLoad(?*Guest, &self.parent, .acquire) orelse
+            return null;
+        if (tryAcquireRefAllowDying(p)) return p;
     }
     return null;
 }
@@ -143,6 +157,7 @@ pub fn initGuest(
         .state = .valid,
         .is_trusted = is_trusted,
         .has_host_passthrough = has_host_passthrough,
+        .can_delegate_passthrough = is_trusted and has_host_passthrough,
         .target_arch = target_arch,
         .quotas = if (parent) |p| p.quotas else .{
             .max_ram_pages = std.math.maxInt(usize),
@@ -178,9 +193,9 @@ pub fn initGuest(
         {
             const s = p.tree_lock.lock();
             p.children.pushEnd(node);
+            self.child_node = node;
             p.tree_lock.unlock(s);
         }
-        self.child_node = node;
         self.quotas.current_depth = p.quotas.current_depth + 1;
         var p_anc: ?*Guest = p;
         while (p_anc) |anc| : (p_anc = anc.loadParent()) {
@@ -201,26 +216,22 @@ fn releaseActiveCount(self: *Guest) void {
 
 pub fn unregisterResources(self: *Guest) void {
     releaseActiveCount(self);
-    const old_manifest = blk: {
-        const s = self.manifest_lock.lock();
-        defer self.manifest_lock.unlock(s);
-        const m = self.manifest;
-        self.manifest = null;
-        break :blk m;
-    };
-    if (old_manifest) |m| self.allocator.free(m);
+    self.clearManifest();
 
     _ = casGlobalRootVm(self, null);
     if (self.is_steward) {
         @import("../sbi/charter.zig").clearStewardVote(self.local_cid);
     }
     emulation.global_vsock_router.unregisterDevice(&self.vsock);
-    const vmid = @atomicRmw(u16, &self.vmid, .Xchg, 0, .acq_rel);
-    if (vmid != 0) quota_mod.freeVmid(vmid);
 }
 
 pub fn destroyStorage(self: *Guest) void {
+    // At refcount == 0 no external handle remains; ensure all vCPUs are
+    // stopped and torn down before releasing Stage-2 space and VMID.
+    @atomicStore(GuestState, &self.state, .dying, .seq_cst);
+    self.stop();
     releaseActiveCount(self);
+
     var it_vcore = self.vcores.start;
     while (it_vcore) |node| {
         const next = node.next;
@@ -231,30 +242,42 @@ pub fn destroyStorage(self: *Guest) void {
     }
     self.vcores.start = null;
     self.vcores.end = null;
+    self.vcore_count.store(0, .release);
     self.vcore_static = @splat(null);
     self.vcore_dynamic_buckets = @splat(null);
     self.child_static_handles = @splat(null);
     self.child_dynamic_buckets = @splat(null);
+
     passthrough.releaseAllForGuest(self);
+    self.golden_image.deinit();
     self.space.deinit();
 
-    var it_child = self.children.start;
-    while (it_child) |node| {
-        const next = node.next;
-        const ch = node.contents;
-        @atomicStore(?*Guest, &ch.parent, null, .release);
-        ch.child_node = null;
-        self.allocator.destroy(node);
+    const vmid = @atomicRmw(u16, &self.vmid, .Xchg, 0, .acq_rel);
+    if (vmid != 0) quota_mod.freeVmid(vmid);
+
+    while (true) {
+        var next_ch: ?*Guest = null;
+        {
+            const s = self.tree_lock.lock();
+            defer self.tree_lock.unlock(s);
+            if (self.children.popStart()) |node| {
+                const ch = node.contents;
+                @atomicStore(?*Guest, &ch.parent, null, .release);
+                ch.child_node = null;
+                self.allocator.destroy(node);
+                if (tryAcquireRefAllowDying(ch)) next_ch = ch;
+            }
+        }
+        const ch = next_ch orelse break;
+        defer releaseRef(ch);
         if (@atomicLoad(bool, &ch.auto_reap_on_cascade, .acquire)) {
             ch.terminateWithCode(1);
             ch.deinit();
         }
-        it_child = next;
     }
-    self.children.start = null;
-    self.children.end = null;
 
-    if (self.loadParent()) |p| {
+    if (acquireParentAllowDying(self)) |p| {
+        defer releaseRef(p);
         quota_mod.atomicSubSatU32(
             &p.quotas.delegated_pcpu_pct,
             self.quotas.pcpu_quota_pct,
@@ -264,13 +287,17 @@ pub fn destroyStorage(self: *Guest) void {
             self.quotas.committed_ram_pages,
         );
         p.freeChildHandle(self);
-        if (self.child_node) |node| {
+        var detached: ?*dsa.LinkedList(*Guest).Node = null;
+        {
             const s = p.tree_lock.lock();
-            p.children.remove(node);
-            p.tree_lock.unlock(s);
-            self.allocator.destroy(node);
-            self.child_node = null;
+            defer p.tree_lock.unlock(s);
+            if (self.child_node) |node| {
+                p.children.remove(node);
+                self.child_node = null;
+                detached = node;
+            }
         }
+        if (detached) |node| p.allocator.destroy(node);
     }
     unregisterResources(self);
     self.allocator.destroy(self);
@@ -314,10 +341,20 @@ pub fn addVcore(
     }
     const VcNode = dsa.LinkedList(*vcore.VirtualCore).Node;
     const node = try self.allocator.create(VcNode);
+    errdefer self.allocator.destroy(node);
     node.* = .{ .next = null, .previous = null, .contents = vc };
-    self.vcores.pushEnd(node);
-    _ = @atomicRmw(usize, &self.quotas.used_vcpus, .Add, 1, .monotonic);
-    guest_mod.lineage_mod.registerVcoreLookup(self, vid, vc);
+
+    {
+        const vs = self.vcores_lock.lock();
+        defer self.vcores_lock.unlock(vs);
+        if (guest_mod.lineage_mod.findVcoreLocked(self, vid) != null) {
+            return error.DuplicateVcore;
+        }
+        self.vcores.pushEnd(node);
+        _ = self.vcore_count.fetchAdd(1, .release);
+        _ = @atomicRmw(usize, &self.quotas.used_vcpus, .Add, 1, .monotonic);
+        guest_mod.lineage_mod.registerVcoreLookupLocked(self, vid, vc);
+    }
     if (sched_queue) |q| q(vc);
     return vc;
 }
@@ -346,7 +383,7 @@ pub fn createGuest(
     );
 }
 
-test "guest/lifecycle: refcount prevents UAF across terminate and deinit" {
+test "DSX-003: refcount keeps space & VMID alive until destroyStorage" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const physmem = @import("../physmem.zig");
@@ -361,6 +398,7 @@ test "guest/lifecycle: refcount prevents UAF across terminate and deinit" {
     const p = try createGuest(t.allocator, true, true, null, 0, 0, 0, .riscv64);
     defer p.deinit();
     const ch = try p.createChild(false, .riscv64, 1);
+    const orig_vmid = ch.vmid;
     const held = p.acquireGuestByCid(ch.local_cid).?;
     try t.expectEqual(ch, held);
     try t.expectEqual(@as(u32, 2), ch.refcount.load(.acquire));
@@ -369,6 +407,72 @@ test "guest/lifecycle: refcount prevents UAF across terminate and deinit" {
     ch.deinit();
     try t.expectEqual(@as(u32, 1), held.refcount.load(.acquire));
     try t.expectEqual(GuestState.dying, held.loadState());
+    try t.expect(held.space.paging != null);
+    try t.expect(quota_mod.isVmidAllocated(orig_vmid));
     try t.expect(p.acquireGuestByCid(held.local_cid) == null);
+
+    // Dying state is irreversible: tryResetForRun must refuse resurrection.
+    try t.expect(!held.tryResetForRun(0x8020_0000, 0));
+    try t.expectEqual(GuestState.dying, held.loadState());
+
     held.releaseRef();
+    try t.expect(!quota_mod.isVmidAllocated(orig_vmid));
+}
+
+test "DSX-003: SMP race between tryResetAndQueuePrimary & terminateWithCode" {
+    const t = std.testing;
+    const physmem = @import("../physmem.zig");
+    const scheduler = @import("../scheduler.zig");
+    scheduler.init();
+    scheduler.initCpu();
+    quota_mod.resetGuestManagerForTest();
+
+    var phys = try physmem.initForTest(t.allocator, 256);
+    defer phys.deinit();
+
+    const p = try createGuest(t.allocator, true, true, null, 0, 0, 0, .riscv64);
+    defer p.deinit();
+
+    var iter: usize = 0;
+    while (iter < 16) : (iter += 1) {
+        const ch = try p.createChild(false, .riscv64, 1);
+        const orig_vmid = ch.vmid;
+        const r1 = p.acquireGuestByCid(ch.local_cid).?;
+        const r2 = p.acquireGuestByCid(ch.local_cid).?;
+
+        const Race = struct {
+            go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            child: *Guest,
+        };
+        var race = Race{ .child = ch };
+        const Starter = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                _ = r.child.tryResetAndQueuePrimary(0x8020_0000, 0);
+            }
+        };
+        const Killer = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                r.child.terminateWithCode(9);
+            }
+        };
+        const th1 = try std.Thread.spawn(.{}, Starter.run, .{&race});
+        const th2 = try std.Thread.spawn(.{}, Killer.run, .{&race});
+        race.go.store(true, .release);
+        th1.join();
+        th2.join();
+
+        try t.expectEqual(GuestState.dying, ch.loadState());
+        try t.expect(!ch.tryResetAndQueuePrimary(0x8020_0000, 0));
+        // If starter won before killer, killer's stop() dequeued vCPU 0.
+        if (ch.findVcore(0)) |vc0| {
+            try t.expect(!@atomicLoad(bool, &vc0.is_queued, .acquire));
+        }
+        try t.expect(quota_mod.isVmidAllocated(orig_vmid));
+        r1.releaseRef();
+        r2.releaseRef();
+        ch.deinit();
+        try t.expect(!quota_mod.isVmidAllocated(orig_vmid));
+    }
 }

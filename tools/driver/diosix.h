@@ -379,6 +379,8 @@ _Static_assert(sizeof(struct guest_info) == 120, "guest_info ABI size");
 struct file;
 struct vm_area_struct;
 
+int diosix_child_mem_init(void);
+void diosix_child_mem_exit(void);
 int diosix_child_mem_mmap(struct file *file, struct vm_area_struct *vma);
 void diosix_child_mem_release(struct file *file);
 long diosix_handle_map_child_mem(struct file *file, unsigned long arg);

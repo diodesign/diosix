@@ -144,6 +144,33 @@ fn requiredStage2Perm(cause: riscv.Cause) u64 {
     };
 }
 
+fn resolveGuestSpaceFault(
+    g: *guest_mod.Guest,
+    gpa: usize,
+    req_perm: u64,
+    allow_megapage: bool,
+) !usize {
+    const s = g.space.lock.lock();
+    defer g.space.lock.unlock(s);
+    if (g.space.mode != .h_paging) return error.NotSupported;
+    const pt = &(g.space.paging orelse return error.NotSupported);
+    if (pt.walkLeaf(gpa)) |leaf| {
+        if ((leaf.pte & sv39x4.PTEFlags.valid) != 0) {
+            if (req_perm != 0 and (leaf.pte & req_perm) != req_perm) {
+                return error.AccessDenied;
+            }
+            return 0;
+        }
+    } else |_| {}
+    return pt.resolveFaultPagesWithPolicy(
+        gpa,
+        g.space.is_trusted,
+        g.has_host_passthrough,
+        req_perm,
+        allow_megapage,
+    );
+}
+
 fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     const pcpu = pcore.this();
     const vc_raw = pcpu.active_vcore orelse return;
@@ -209,7 +236,8 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
 
     const req_perm = requiredStage2Perm(irq.cause);
     const allow_2m = (reserved == sv39x4.MEGAPAGE_PAGES);
-    const mapped_pages = g.space.handleFaultPages(
+    const mapped_pages = resolveGuestSpaceFault(
+        g,
         gpa,
         req_perm,
         allow_2m,

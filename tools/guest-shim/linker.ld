@@ -36,7 +36,7 @@ SECTIONS
 
     . = ALIGN(4096);
     __stack_bottom = .;
-    . += 0x20000; /* 128 KiB S-mode shim stack */
+    . += 0x80000; /* 512 KiB S-mode shim stack (supports ML-DSA-87 verify) */
     __stack_top = .;
     __shim_end = .;
 

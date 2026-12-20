@@ -13,13 +13,6 @@ const Guest = guest.Guest;
 
 pub const MAX_MISSION_TREE_DEPTH: usize = 64;
 const MAX_MISSION_TREE_NODES: usize = 256;
-pub const MAX_PROPOSAL_SLOTS: usize = 4;
-
-pub const ProposalSlot = struct {
-    hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0),
-    cutoff_guest_id: usize = 0,
-    seq: u64 = 0,
-};
 
 pub const MissionState = struct {
     sealed: bool = false,
@@ -32,9 +25,7 @@ pub const MissionState = struct {
     stake_quorum_pct: u8 = 67,
     max_stepdown_pct: u8 = 33,
     sealed_guest_id_floor: usize = 0,
-    proposals: [MAX_PROPOSAL_SLOTS]ProposalSlot = @splat(.{}),
-    proposal_seq: u64 = 0,
-    last_failed_sig_tick: u64 = 0,
+    last_voted_proposal_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0),
 };
 
 pub const TallyResult = struct {
@@ -52,66 +43,6 @@ const StackNode = struct {
 
 pub fn isZeroBytes(bytes: []const u8) bool {
     return std.mem.allEqual(u8, bytes, 0);
-}
-
-pub fn getOrRecordProposalCutoff(
-    st: *MissionState,
-    proposal_hash: [interface.CHARTER_HASH_LEN]u8,
-    cur_guest_id: usize,
-) usize {
-    for (&st.proposals) |*slot| {
-        if (!isZeroBytes(&slot.hash) and
-            std.mem.eql(u8, &slot.hash, &proposal_hash))
-        {
-            st.proposal_seq +%= 1;
-            slot.seq = st.proposal_seq;
-            return slot.cutoff_guest_id;
-        }
-    }
-    var pick: usize = 0;
-    for (st.proposals, 0..) |slot, i| {
-        if (isZeroBytes(&slot.hash)) {
-            pick = i;
-            break;
-        }
-        if (slot.seq < st.proposals[pick].seq) pick = i;
-    }
-    st.proposal_seq +%= 1;
-    const cutoff = if (st.sealed_guest_id_floor != 0)
-        @max(cur_guest_id, st.sealed_guest_id_floor)
-    else
-        cur_guest_id;
-    st.proposals[pick] = .{
-        .hash = proposal_hash,
-        .cutoff_guest_id = cutoff,
-        .seq = st.proposal_seq,
-    };
-    return cutoff;
-}
-
-pub fn lookupProposalCutoff(
-    st: *const MissionState,
-    proposal_hash: *const [interface.CHARTER_HASH_LEN]u8,
-) usize {
-    for (st.proposals) |slot| {
-        if (!isZeroBytes(&slot.hash) and
-            std.mem.eql(u8, &slot.hash, proposal_hash))
-        {
-            return slot.cutoff_guest_id;
-        }
-    }
-    return st.sealed_guest_id_floor;
-}
-
-pub fn latestProposalHash(
-    st: *const MissionState,
-) ?[interface.CHARTER_HASH_LEN]u8 {
-    var best: ?ProposalSlot = null;
-    for (st.proposals) |slot| {
-        if (isZeroBytes(&slot.hash)) continue;
-        if (best == null or slot.seq >= best.?.seq) best = slot;
-    }
-    return if (best) |b| b.hash else null;
 }
 
 /// Walks ancestors with atomic refcounting to return a referenced tree root.
@@ -198,11 +129,35 @@ fn visitStakeTree(
     return truncated;
 }
 
+/// Effective voting weight: uses the immutable seal-time snapshot once a
+/// Mission is sealed so upward `SET_QUOTA` cannot inflate voter weight.
+pub fn computeEffectiveStakePages(g: *Guest, use_sealed_stake: bool) u64 {
+    if (!g.hasParent() or !g.has_voting_stake) return 0;
+    if (use_sealed_stake) {
+        if (!g.has_sealed_stake.load(.acquire)) return 0;
+        return g.sealed_stake_pages.load(.acquire);
+    }
+    return computeRetainedStakePages(g);
+}
+
+fn snapshotStakeVisitor(node: *Guest, root: *Guest) void {
+    if (node == root or !node.has_voting_stake) return;
+    const stake = computeRetainedStakePages(node);
+    node.sealed_stake_pages.store(stake, .release);
+    node.has_sealed_stake.store(true, .release);
+}
+
+/// Captures each valid stakeholder's conserved retained RAM stake at seal time.
+pub fn snapshotTreeMissionStake(root: *Guest) void {
+    _ = visitStakeTree(root, root, snapshotStakeVisitor);
+}
+
 const TallyCtx = struct {
     root: *Guest,
     target_hash: [interface.CHARTER_HASH_LEN]u8,
     want_hash: bool,
     cutoff_id: usize,
+    use_sealed_stake: bool,
     result: *TallyResult,
 };
 
@@ -210,7 +165,7 @@ fn tallyVisitor(node: *Guest, ctx: TallyCtx) void {
     if (node == ctx.root or !node.has_voting_stake) return;
     if (ctx.cutoff_id != 0 and node.id > ctx.cutoff_id) return;
 
-    const stake = computeRetainedStakePages(node);
+    const stake = computeEffectiveStakePages(node, ctx.use_sealed_stake);
     ctx.result.eligible_stake_pages +|= stake;
     if (ctx.want_hash and std.mem.eql(
         u8,
@@ -234,6 +189,7 @@ pub fn tallyTreeMissionVotes(
     root: *Guest,
     target_hash: [interface.CHARTER_HASH_LEN]u8,
     cutoff_id: usize,
+    use_sealed_stake: bool,
 ) TallyResult {
     var result: TallyResult = .{};
     const ctx = TallyCtx{
@@ -241,6 +197,7 @@ pub fn tallyTreeMissionVotes(
         .target_hash = target_hash,
         .want_hash = !isZeroBytes(&target_hash),
         .cutoff_id = cutoff_id,
+        .use_sealed_stake = use_sealed_stake,
         .result = &result,
     };
     result.truncated = visitStakeTree(root, ctx, tallyVisitor);
@@ -310,4 +267,76 @@ pub fn passesRansomwareGuard(
 test "mission/tally module declarations" {
     _ = mldsa87;
     std.testing.refAllDecls(@This());
+}
+
+test "DSX-001: SEAL_MISSION synchronously revokes pre-boot MAP_CHILD_MEM" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const riscv = @import("../../../hardware/native/cpu/riscv64/mod.zig");
+    const vcore = @import("../../vcore.zig");
+    const scheduler = @import("../../scheduler.zig");
+    const physmem = @import("../../physmem.zig");
+    const sbi_core = @import("../../sbi.zig");
+    const charter = @import("../charter.zig");
+    const mission = @import("../mission.zig");
+    const ipc = @import("../ipc.zig");
+    const mtests = @import("tests.zig");
+    const arch = @import("interface").riscv;
+
+    riscv.initMockHardware();
+    scheduler.init();
+    scheduler.initCpu();
+    guest.quota_mod.resetGuestManagerForTest();
+    charter.resetCharterForTest();
+    mission.resetMissionForTest();
+    defer charter.resetCharterForTest();
+    defer mission.resetMissionForTest();
+
+    var phys = try physmem.initForTest(alloc, 256);
+    defer phys.deinit();
+
+    const root = try mtests.spawnTestMissionGuest(alloc, true, null, 128);
+    defer root.deinit();
+    guest.storeGlobalRootVm(root);
+    defer guest.storeGlobalRootVm(null);
+
+    const stw = try root.createChild(false, .riscv64, 1);
+    defer stw.deinit();
+    stw.is_steward = true;
+    stw.space.setRangeSize(16 * physmem.PageSize);
+    stw.quotas.max_ram_pages = 16;
+
+    var rvc = vcore.VirtualCore.init(0, root, 0x8000_0000, 0, .normal);
+    var ctx: riscv.ThreadContext = @splat(0);
+    const a0i = @backingInt(arch.Register.a0);
+    const map_gpa = sbi_core.DIOSIX_CHILD_MEM_BASE;
+
+    try root.space.writeGuestStruct(interface.MapChildMemArgs, 0x8000_0000, .{
+        .child_id = stw.local_cid,
+        .child_gpa = stw.space.base_gpa,
+        .parent_gpa = map_gpa,
+        .size = physmem.PageSize,
+        .flags = 0,
+    });
+    ipc.handleMapChildMem(&rvc, &ctx, root, 0x8000_0000);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
+    _ = try root.space.translateGPAWritable(map_gpa);
+
+    const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+    const kp = try MLDSA87.KeyPair.generateDeterministic(@splat(0x42));
+    var margs = interface.MissionArgs{
+        .stake_quorum_pct = 51,
+        .max_stepdown_pct = 34,
+        .min_total_replicas = 1,
+    };
+    @memset(&margs.charter_hash, 0xab);
+    try mtests.signTestMission(&kp, &margs);
+    try mtests.writeTestMission(root, &margs);
+
+    mission.handleSealMission(&rvc, &ctx, 0x8000_0000, 1);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
+    try t.expectError(
+        error.TranslationFailed,
+        root.space.translateGPA(map_gpa),
+    );
 }

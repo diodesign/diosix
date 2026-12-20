@@ -27,6 +27,7 @@ pub const lineage_mod = @import("guest/lineage.zig");
 pub const manifest_mod = @import("guest/manifest.zig");
 pub const containment_mod = @import("guest/containment.zig");
 pub const tripwire_mod = @import("guest/tripwire.zig");
+pub const golden_mod = @import("guest/golden.zig");
 
 pub const GuestID = usize;
 pub const GuestState = enum(u8) {
@@ -57,7 +58,8 @@ pub const STATIC_VCORES: usize = lineage_mod.STATIC_VCORES;
 pub const VCORE_HASH_BUCKETS: usize = lineage_mod.VCORE_HASH_BUCKETS;
 
 pub const DEFAULT_ROOT_MAX_VCPUS: usize = max_vcores;
-pub const MAX_MANIFEST_SIZE_BYTES: usize = 1024 * 1024;
+pub const MAX_MANIFEST_SIZE_BYTES: usize = 64 * 1024;
+pub const MAX_ALLOWED_GW_PORTS: usize = 8;
 pub const CHILD_RV_BASE_GPA: usize = 0xe0000000;
 
 pub const EventQueue = queues_mod.EventQueue;
@@ -76,16 +78,35 @@ pub const Guest = struct {
     auto_reap_on_cascade: bool = false,
     is_trusted: bool,
     has_host_passthrough: bool = false,
+    can_delegate_passthrough: bool = false,
     is_dma_trusted: bool = false,
     is_steward: bool = false,
     is_standby_root: bool = false,
     is_confidential: bool = false,
+    confidential_locking: std.atomic.Value(bool) =
+        std.atomic.Value(bool).init(false),
+    foreign_mapped_pages: std.atomic.Value(usize) =
+        std.atomic.Value(usize).init(0),
+    active_foreign_maps: std.atomic.Value(usize) =
+        std.atomic.Value(usize).init(0),
+    in_flight_foreign_maps: std.atomic.Value(u32) =
+        std.atomic.Value(u32).init(0),
+    foreign_revoke_in_progress: std.atomic.Value(u32) =
+        std.atomic.Value(u32).init(0),
     has_voting_stake: bool = false,
+    sealed_stake_pages: std.atomic.Value(u64) =
+        std.atomic.Value(u64).init(0),
+    has_sealed_stake: std.atomic.Value(bool) =
+        std.atomic.Value(bool).init(false),
+    last_failed_mission_sig_tick: std.atomic.Value(u64) =
+        std.atomic.Value(u64).init(0),
     net_isolated: bool = false,
     net_is_router: bool = false,
     net_upstream_cid: usize = 0,
     net_assigned_ipv4: u32 = 0,
     net_gateway_ipv4: u32 = 0,
+    net_allowed_gw_ports: [MAX_ALLOWED_GW_PORTS]u16 = @splat(0),
+    net_allowed_gw_port_count: u8 = 0,
     containment_mode: u8 = 0,
     security_traps: u32 = 0,
     security_trap_flags: u32 = 0,
@@ -110,18 +131,26 @@ pub const Guest = struct {
     initial_entry_point: usize = 0,
     initial_dtb_ptr: usize = 0,
     steward_reset_count: usize = 0,
+    golden_busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    golden_image: golden_mod.GoldenImage = .{},
     mission_vote_hash: [sbi.CHARTER_HASH_LEN]u8 = @splat(0),
     mission_vote_decision: u8 = 0,
     exit_code: usize = 0,
     vcores: dsa.LinkedList(*vcore.VirtualCore),
+    vcore_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     space: vm_space.GuestSpace,
     vmid: u16,
     vcore_static: [STATIC_VCORES]?*vcore.VirtualCore = @splat(null),
     vcore_dynamic_buckets: [VCORE_HASH_BUCKETS]?*vcore.VirtualCore =
         @splat(null),
-    manifest: ?[]u8 = null,
+    manifest_hpa: usize = 0,
+    manifest_len: usize = 0,
+    manifest_pages: usize = 0,
     manifest_lock: atomic.SpinLock = atomic.SpinLock.init(),
     tree_lock: atomic.SpinLock = atomic.SpinLock.init(),
+    lifecycle_lock: atomic.SpinLock = atomic.SpinLock.init(),
+    quota_lock: atomic.SpinLock = atomic.SpinLock.init(),
+    vcores_lock: atomic.SpinLock = atomic.SpinLock.init(),
     vsock: emulation.VirtioVsock = .{},
     blk: emulation.VirtioBlk = .{},
     net_dev: emulation.VirtioNet = .{},
@@ -151,6 +180,26 @@ pub const Guest = struct {
         @atomicStore(bool, &self.is_trusted, trusted, .release);
     }
 
+    pub inline fn loadHostPassthrough(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.has_host_passthrough, .acquire);
+    }
+
+    pub inline fn storeHostPassthrough(self: *Guest, enabled: bool) void {
+        @atomicStore(bool, &self.has_host_passthrough, enabled, .release);
+    }
+
+    pub inline fn loadCanDelegatePassthrough(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.can_delegate_passthrough, .acquire);
+    }
+
+    pub inline fn storeCanDelegatePassthrough(self: *Guest, ok: bool) void {
+        @atomicStore(bool, &self.can_delegate_passthrough, ok, .release);
+    }
+
+    pub inline fn getVcoreCount(self: *const Guest) usize {
+        return self.vcore_count.load(.acquire);
+    }
+
     pub inline fn getNetAssignedIpv4(self: *const Guest) u32 {
         return @atomicLoad(u32, &self.net_assigned_ipv4, .acquire);
     }
@@ -165,6 +214,34 @@ pub const Guest = struct {
 
     pub inline fn setNetGatewayIpv4(self: *Guest, ipv4_be: u32) void {
         @atomicStore(u32, &self.net_gateway_ipv4, ipv4_be, .release);
+    }
+
+    pub fn setNetAllowedGatewayPorts(self: *Guest, ports: []const u16) void {
+        const count: usize = @min(ports.len, MAX_ALLOWED_GW_PORTS);
+        for (0..MAX_ALLOWED_GW_PORTS) |i| {
+            const v: u16 = if (i < count) ports[i] else 0;
+            @atomicStore(u16, &self.net_allowed_gw_ports[i], v, .release);
+        }
+        @atomicStore(
+            u8,
+            &self.net_allowed_gw_port_count,
+            @intCast(count),
+            .release,
+        );
+    }
+
+    pub fn isNetGatewayPortAllowed(self: *const Guest, port: u16) bool {
+        const cnt = @atomicLoad(u8, &self.net_allowed_gw_port_count, .acquire);
+        if (cnt == 0) {
+            return port == manifest_mod.net_mod.inspect.PORT_BOOTP_SERVER or
+                port == manifest_mod.net_mod.inspect.PORT_LLM_PROXY;
+        }
+        const n: usize = @min(cnt, MAX_ALLOWED_GW_PORTS);
+        for (0..n) |i| {
+            const p = @atomicLoad(u16, &self.net_allowed_gw_ports[i], .acquire);
+            if (p == port) return true;
+        }
+        return false;
     }
 
     pub inline fn isNetRouter(self: *const Guest) bool {
@@ -193,8 +270,10 @@ pub const Guest = struct {
 
     pub const init = lifecycle_mod.initGuest;
     pub const tryAcquireRef = lifecycle_mod.tryAcquireRef;
+    pub const tryAcquireRefAllowDying = lifecycle_mod.tryAcquireRefAllowDying;
     pub const releaseRef = lifecycle_mod.releaseRef;
     pub const acquireParent = lifecycle_mod.acquireParent;
+    pub const acquireParentAllowDying = lifecycle_mod.acquireParentAllowDying;
     pub const acquireGuestByCid = lifecycle_mod.acquireGuestByCid;
     pub const unregisterResources = lifecycle_mod.unregisterResources;
     pub const deinit = lifecycle_mod.deinitGuest;
@@ -208,7 +287,7 @@ pub const Guest = struct {
     pub const createChild = lineage_mod.createChild;
     pub const terminateWithCode = lineage_mod.terminateWithCode;
     pub const resetSteward = lineage_mod.resetSteward;
-    pub const findStandbyRoot = lineage_mod.findStandbyRoot;
+    pub const acquireStandbyRoot = lineage_mod.acquireStandbyRoot;
     pub const promoteStandbyRoot = lineage_mod.promoteStandbyRoot;
 
     pub const setQuota = quota_mod.setQuota;
@@ -220,10 +299,15 @@ pub const Guest = struct {
     pub const tryReserveRamQuota = quota_mod.tryReserveRamQuota;
 
     pub const setManifest = manifest_mod.setManifest;
+    pub const setManifestFromGuest = manifest_mod.setManifestFromGuest;
+    pub const copyManifestToGuest = manifest_mod.copyManifestToGuest;
+    pub const clearManifest = manifest_mod.clearManifest;
     pub const readManifest = manifest_mod.readManifest;
     pub const getManifestLength = manifest_mod.getManifestLength;
     pub const stop = manifest_mod.stop;
     pub const resetForRun = manifest_mod.resetForRun;
+    pub const tryResetForRun = manifest_mod.tryResetForRun;
+    pub const tryResetAndQueuePrimary = manifest_mod.tryResetAndQueuePrimary;
     pub const hasAnyVcoreStarted = manifest_mod.hasAnyVcoreStarted;
     pub const checkVcpuQuota = quota_mod.checkVcpuQuota;
 
@@ -252,17 +336,22 @@ pub const Guest = struct {
 
     pub fn dropTrust(self: *Guest) void {
         self.storeTrusted(false);
+        self.storeCanDelegatePassthrough(false);
         passthrough.releaseAllForGuest(self);
         self.space.dropTrustUnmapMmio();
     }
 
     pub fn wakeBlockedVcores(self: *Guest) void {
         var woke = false;
-        var it = self.vcores.start;
-        while (it) |node| : (it = node.next) {
-            if (node.contents.tryWake()) {
-                scheduler.queue(node.contents);
-                woke = true;
+        {
+            const vs = self.vcores_lock.lock();
+            defer self.vcores_lock.unlock(vs);
+            var it = self.vcores.start;
+            while (it) |node| : (it = node.next) {
+                if (node.contents.tryWake()) {
+                    scheduler.queue(node.contents);
+                    woke = true;
+                }
             }
         }
         if (woke) pcore.wakeIdleCores();
@@ -279,6 +368,7 @@ test "guest lifecycle, cascading termination, and multicore reset" {
     _ = lineage_mod;
     _ = containment_mod;
     _ = tripwire_mod;
+    _ = golden_mod;
     _ = @import("guest/failover.zig");
     _ = @import("guest/dtb.zig");
     std.testing.refAllDecls(@This());

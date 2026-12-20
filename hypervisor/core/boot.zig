@@ -21,6 +21,7 @@ const sbi_iface = @import("interface").sbi;
 const elf_spec = @import("interface").elf;
 const emulation = @import("emulation.zig");
 const drivers = @import("drivers.zig");
+const passthrough = @import("passthrough.zig");
 const status = @import("status.zig");
 const config = @import("config");
 
@@ -142,6 +143,7 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
 
     if (!builtin.is_test) {
         try physmem.init(device_tree, rootvm_region);
+        passthrough.initHardwareIommu();
     }
     debug.printf(
         "Hardware: {} pCPU(s), {} MB RAM, H={}, Smstateen={}, Sstc={}\n",

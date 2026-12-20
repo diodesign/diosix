@@ -81,6 +81,15 @@ pub fn handleDiosix(
         D.START => lifecycle.handleStart(vc, ctx, g, a0),
         D.NET_SEND => ipc.handleNetSend(vc, ctx, g, a0, a1, a2),
         D.NET_RECV => {
+            if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+                guest.tripwire_mod.recordUntrustedSbiViolation(
+                    g,
+                    D.NET_RECV,
+                    0,
+                );
+                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                return;
+            }
             const max_len: usize = @min(a1, guest.MAX_PACKET_LEN);
             if (g.net_rx.popToGuest(&g.space, a0, max_len)) |copy_len| {
                 reply(vc, ctx, sbi_core.SBI_SUCCESS, copy_len);
@@ -88,7 +97,13 @@ pub fn handleDiosix(
                 reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
             }
         },
-        D.NET_POLL => reply(vc, ctx, sbi_core.SBI_SUCCESS, g.net_rx.getCount()),
+        D.NET_POLL => {
+            if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                return;
+            }
+            reply(vc, ctx, sbi_core.SBI_SUCCESS, g.net_rx.getCount());
+        },
         D.SEAL_CHARTER => charter.handleSealCharter(vc, ctx, a0, a1),
         D.RATIFY_CHARTER => charter.handleRatifyCharter(vc, ctx, a0),
         D.WHISPER_SEND => charter.handleWhisperSend(vc, ctx, a0, a1, a2),

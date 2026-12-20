@@ -5,8 +5,11 @@
 
 const std = @import("std");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const dt = @import("../dt.zig");
 const boot = @import("../boot.zig");
+const physmem = @import("../physmem.zig");
+const passthrough = @import("../passthrough.zig");
 
 /// Computes Root VM RAM allocation from total host physical RAM.
 pub fn computeRootVmRamBytes(total_host_ram_bytes: usize) usize {
@@ -109,21 +112,53 @@ fn resolveStdoutPath(
     return buf[0..path.len];
 }
 
+fn hasNonEmptyCompat(compat_raw: []const u8) bool {
+    var it = std.mem.splitScalar(u8, compat_raw, 0);
+    while (it.next()) |elem| {
+        if (elem.len > 0) return true;
+    }
+    return false;
+}
+
+fn compatListContains(compat_raw: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, compat_raw, 0);
+    while (it.next()) |elem| {
+        if (elem.len == 0) continue;
+        if (std.mem.indexOf(u8, elem, needle) != null) return true;
+    }
+    return false;
+}
+
+fn compatListContainsAny(
+    compat_raw: []const u8,
+    needles: []const []const u8,
+) bool {
+    var it = std.mem.splitScalar(u8, compat_raw, 0);
+    while (it.next()) |elem| {
+        if (elem.len == 0) continue;
+        for (needles) |needle| {
+            if (std.mem.indexOf(u8, elem, needle) != null) return true;
+        }
+    }
+    return false;
+}
+
 fn applyUartNode(
     device_tree: *const dt.DeviceTree,
     path: []const u8,
-    compat_text: []const u8,
+    compat_raw: []const u8,
 ) !bool {
     const addr = (try device_tree.readAddress(path)) orelse return false;
     if (addr == 0) return false;
     riscv.uart_base = addr;
-    if (std.mem.indexOf(u8, compat_text, "sifive,uart0") != null) {
+    if (compatListContains(compat_raw, "sifive,uart0")) {
         riscv.uart_is_sifive = true;
         riscv.uart_reg_shift = 0;
         riscv.uart_reg_io_width = 4;
-    } else if (std.mem.indexOf(u8, compat_text, "snps,dw-apb-uart") != null or
-        std.mem.indexOf(u8, compat_text, "mrvl,pxa-uart") != null)
-    {
+    } else if (compatListContainsAny(
+        compat_raw,
+        &.{ "snps,dw-apb-uart", "mrvl,pxa-uart" },
+    )) {
         riscv.uart_is_sifive = false;
         riscv.uart_reg_shift = 2;
         riscv.uart_reg_io_width = 4;
@@ -147,15 +182,122 @@ fn applyUartNode(
     return true;
 }
 
+fn readRegRange(
+    device_tree: *const dt.DeviceTree,
+    path: []const u8,
+) ?struct { base: u64, size: u64 } {
+    const reg_prop = device_tree.getProperty(path, "reg") catch return null;
+    const data = reg_prop.data orelse return null;
+    const parent = dt.getParent(device_tree.allocator, path) catch return null;
+    defer device_tree.allocator.free(parent);
+    const cells = device_tree.getAddressSizeCells(parent);
+    const need = (cells.address + cells.size) * @sizeOf(u32);
+    if (data.len < need) return null;
+    const base = physmem.readCells(data, cells.address) catch return null;
+    const size = physmem.readCells(
+        data[cells.address * @sizeOf(u32) ..],
+        cells.size,
+    ) catch return null;
+    if (size == 0) return null;
+    return .{ .base = base, .size = size };
+}
+
+fn isCriticalForbiddenCompat(compat: []const u8) bool {
+    const needles = [_][]const u8{
+        "clint",
+        "plic",
+        "riscv,aplic",
+        "riscv,imsics",
+        "riscv,iommu",
+        "riscv,iopmp",
+        "pci-host-ecam",
+        "pci-host-cam",
+        "pcie",
+        "tpm",
+        "syscon",
+        "sifive,test",
+        "reboot",
+        "poweroff",
+        "watchdog",
+        "wdt",
+        "uart",
+        "ns16550",
+        "serial",
+        "clock-controller",
+        "reset-controller",
+    };
+    return compatListContainsAny(compat, &needles);
+}
+
+fn isStage2ExcludedCompat(compat: []const u8) bool {
+    const needles = [_][]const u8{
+        "riscv,iopmp",
+        "syscon",
+        "reboot",
+        "poweroff",
+        "watchdog",
+        "wdt",
+        "tpm",
+    };
+    return compatListContainsAny(compat, &needles);
+}
+
+fn isMemoryOrCpuNode(device_tree: *const dt.DeviceTree, path: []const u8) bool {
+    if (std.mem.startsWith(u8, path, "/cpus") or
+        std.mem.startsWith(u8, path, "/memory") or
+        std.mem.startsWith(u8, path, "/reserved-memory"))
+    {
+        return true;
+    }
+    const prop = device_tree.getProperty(path, "device_type") catch
+        return false;
+    const raw = prop.asText() catch return false;
+    const t = std.mem.trim(u8, raw, " \t\r\n\x00");
+    return std.mem.eql(u8, t, "memory") or std.mem.eql(u8, t, "cpu");
+}
+
+fn registerPciMmioRanges(
+    device_tree: *const dt.DeviceTree,
+    path: []const u8,
+) void {
+    const prop = device_tree.getProperty(path, "ranges") catch return;
+    const data = prop.data orelse return;
+    const parent = dt.getParent(device_tree.allocator, path) catch return;
+    defer device_tree.allocator.free(parent);
+    const p_cells = device_tree.getAddressSizeCells(parent);
+    const c_cells = device_tree.getAddressSizeCells(path);
+    if (c_cells.address != 3 or p_cells.address == 0 or c_cells.size == 0) {
+        return;
+    }
+    const stride = (3 + p_cells.address + c_cells.size) * @sizeOf(u32);
+    var off: usize = 0;
+    while (off + stride <= data.len) : (off += stride) {
+        const flags = std.mem.readInt(u32, data[off..][0..4], .big);
+        const space_code = (flags >> 24) & 3;
+        if (space_code != 2 and space_code != 3) continue;
+        const cpu_off = off + 3 * @sizeOf(u32);
+        const sz_off = cpu_off + p_cells.address * @sizeOf(u32);
+        const base = physmem.readCells(data[cpu_off..], p_cells.address) catch
+            continue;
+        const size = physmem.readCells(data[sz_off..], c_cells.size) catch
+            continue;
+        if (base != 0 and size != 0) {
+            passthrough.registerAssignableMmio(base, size);
+        }
+    }
+}
+
 pub fn discoverHostPeripherals(device_tree: *const dt.DeviceTree) !void {
+    defer passthrough.activateFdtAllowlist();
+
     var uart_found = false;
     var stdout_buf: [128]u8 = undefined;
     if (resolveStdoutPath(device_tree, &stdout_buf)) |sp| {
         if (isNodeEnabled(device_tree, sp)) {
             if (device_tree.getProperty(sp, "compatible")) |cp| {
-                if (cp.asText()) |ct| {
+                if (cp.data) |ct| {
                     uart_found = try applyUartNode(device_tree, sp, ct);
-                } else |_| {}
+                }
             } else |_| {}
         }
     }
@@ -163,39 +305,92 @@ pub fn discoverHostPeripherals(device_tree: *const dt.DeviceTree) !void {
     var dt_it = device_tree.iter("/", boot.MAX_DT_DISCOVERY_DEPTH);
     while (dt_it.next()) |path| {
         if (!isNodeEnabled(device_tree, path)) continue;
+        if (isMemoryOrCpuNode(device_tree, path)) continue;
         const compat_prop = device_tree.getProperty(path, "compatible") catch
             continue;
-        const compat_text = compat_prop.asText() catch continue;
+        const compat_raw = compat_prop.data orelse continue;
+        if (!hasNonEmptyCompat(compat_raw)) continue;
 
-        if (std.mem.indexOf(u8, compat_text, "clint") != null or
-            std.mem.indexOf(u8, compat_text, "sifive,clint0") != null)
-        {
-            if (try device_tree.readAddress(path)) |addr| {
+        if (compatListContains(compat_raw, "riscv,iommu")) {
+            if (readRegRange(device_tree, path)) |r| {
+                riscv.iommu_base = @intCast(r.base);
+                riscv.iommu_size = @intCast(r.size);
+                passthrough.registerHardwareIommu(
+                    @intCast(r.base),
+                    @intCast(r.size),
+                );
+            }
+            continue;
+        }
+
+        const is_crit = isCriticalForbiddenCompat(compat_raw);
+        if (is_crit) {
+            if (readRegRange(device_tree, path)) |r| {
+                passthrough.registerHostForbiddenMmio(r.base, r.size);
+                if (isStage2ExcludedCompat(compat_raw)) {
+                    sv39x4.policy.addHostDeniedMmio(
+                        @intCast(r.base),
+                        @intCast(r.size),
+                    );
+                }
+            }
+            if (compatListContainsAny(
+                compat_raw,
+                &.{ "pci-host-ecam", "pci-host-cam", "pcie" },
+            )) {
+                registerPciMmioRanges(device_tree, path);
+            }
+        } else if (readRegRange(device_tree, path)) |r| {
+            passthrough.registerAssignableMmio(r.base, r.size);
+        }
+
+        if (compatListContainsAny(compat_raw, &.{ "clint", "sifive,clint0" })) {
+            if (readRegRange(device_tree, path)) |r| {
+                riscv.clint_base = @intCast(r.base);
+                riscv.clint_size = @intCast(r.size);
+            } else if (try device_tree.readAddress(path)) |addr| {
                 riscv.clint_base = addr;
             }
-        } else if (!uart_found and
-            (std.mem.indexOf(u8, compat_text, "sifive,uart0") != null or
-                std.mem.indexOf(u8, compat_text, "snps,dw-apb-uart") != null or
-                std.mem.indexOf(u8, compat_text, "mrvl,pxa-uart") != null or
-                std.mem.indexOf(u8, compat_text, "ns16550a") != null or
-                std.mem.indexOf(u8, compat_text, "uart") != null))
-        {
-            uart_found = try applyUartNode(device_tree, path, compat_text);
-        } else if (std.mem.indexOf(u8, compat_text, "sifive,test") != null) {
-            if (try device_tree.readAddress(path)) |addr| {
+        } else if (!uart_found and compatListContainsAny(
+            compat_raw,
+            &.{
+                "sifive,uart0",
+                "snps,dw-apb-uart",
+                "mrvl,pxa-uart",
+                "ns16550a",
+                "uart",
+            },
+        )) {
+            uart_found = try applyUartNode(device_tree, path, compat_raw);
+            if (uart_found) {
+                if (readRegRange(device_tree, path)) |r| {
+                    riscv.uart_size = @intCast(r.size);
+                }
+            }
+        } else if (compatListContains(compat_raw, "sifive,test")) {
+            if (readRegRange(device_tree, path)) |r| {
+                riscv.test_device_base = @intCast(r.base);
+                riscv.test_device_size = @intCast(r.size);
+            } else if (try device_tree.readAddress(path)) |addr| {
                 riscv.test_device_base = addr;
             }
-        } else if (std.mem.indexOf(u8, compat_text, "plic") != null or
-            std.mem.indexOf(u8, compat_text, "sifive,plic") != null)
-        {
-            if (try device_tree.readAddress(path)) |addr| {
+        } else if (compatListContainsAny(
+            compat_raw,
+            &.{ "plic", "sifive,plic" },
+        )) {
+            if (readRegRange(device_tree, path)) |r| {
+                riscv.plic_base = @intCast(r.base);
+                riscv.plic_size = @intCast(r.size);
+            } else if (try device_tree.readAddress(path)) |addr| {
                 riscv.plic_base = addr;
             }
+            passthrough.plic.parsePlicInterruptsExtended(device_tree, path);
         }
     }
 }
 
 test "boot policy RAM scaling, vCPU clamping, and bootargs sanitization" {
+    _ = @import("tests.zig");
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const saved_u = riscv.uart_base;
@@ -207,6 +402,8 @@ test "boot policy RAM scaling, vCPU clamping, and bootargs sanitization" {
         riscv.uart_reg_shift = saved_sh;
         riscv.uart_reg_io_width = saved_w;
         riscv.uart_is_sifive = saved_sf;
+        passthrough.resetForTest();
+        sv39x4.policy.resetHostMmioDenylist();
     }
 
     const a = testing.allocator;
@@ -296,4 +493,6 @@ test "boot policy RAM scaling, vCPU clamping, and bootargs sanitization" {
     try testing.expectEqual(@as(usize, 1), computeRootVmVcpuCount(1));
     try testing.expectEqual(@as(usize, 2), computeRootVmVcpuCount(2));
     try testing.expectEqual(@as(usize, 4), computeRootVmVcpuCount(64));
+    try testing.expect(isCriticalForbiddenCompat("jh7110-crg\x00syscon\x00"));
+    try testing.expect(!isCriticalForbiddenCompat("foo,sys\x00con,bar\x00"));
 }

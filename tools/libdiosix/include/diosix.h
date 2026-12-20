@@ -35,7 +35,7 @@ extern "C" {
 
 #define DIOSIX_QUOTA_ZERO_SENTINEL UINT64_MAX
 #define DIOSIX_WAIT_FLAG_NONBLOCK  (1ULL << 0)
-/* Pass in `flags` of diosix_wait_event() (or legacy target_cid) for traps. */
+/* Pass in `flags` of diosix_wait_event() to poll security traps. */
 #define DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG 0x40000000ULL
 
 #define DIOSIX_ARCH_RISCV64 0

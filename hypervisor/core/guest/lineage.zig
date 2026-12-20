@@ -144,13 +144,18 @@ pub fn isActiveRoot(self: *const guest_mod.Guest) bool {
     return !self.hasParent();
 }
 
-pub fn registerVcoreLookup(
+pub fn registerVcoreLookupLocked(
     self: *guest_mod.Guest,
     vid: vcore.VirtualCoreID,
     vc: *vcore.VirtualCore,
 ) void {
     if (vid < STATIC_VCORES) {
-        self.vcore_static[vid] = vc;
+        @atomicStore(
+            ?*vcore.VirtualCore,
+            &self.vcore_static[vid],
+            vc,
+            .release,
+        );
     } else {
         const bucket = vid % VCORE_HASH_BUCKETS;
         vc.lookup_next = self.vcore_dynamic_buckets[bucket];
@@ -158,12 +163,26 @@ pub fn registerVcoreLookup(
     }
 }
 
-pub fn findVcore(
+pub fn registerVcoreLookup(
+    self: *guest_mod.Guest,
+    vid: vcore.VirtualCoreID,
+    vc: *vcore.VirtualCore,
+) void {
+    const s = self.vcores_lock.lock();
+    defer self.vcores_lock.unlock(s);
+    registerVcoreLookupLocked(self, vid, vc);
+}
+
+pub fn findVcoreLocked(
     self: *const guest_mod.Guest,
     vid: vcore.VirtualCoreID,
 ) ?*vcore.VirtualCore {
     if (vid < STATIC_VCORES) {
-        return self.vcore_static[vid];
+        return @atomicLoad(
+            ?*vcore.VirtualCore,
+            &self.vcore_static[vid],
+            .acquire,
+        );
     }
     const bucket = vid % VCORE_HASH_BUCKETS;
     var curr = self.vcore_dynamic_buckets[bucket];
@@ -172,6 +191,22 @@ pub fn findVcore(
         curr = c.lookup_next;
     }
     return null;
+}
+
+pub fn findVcore(
+    self: *const guest_mod.Guest,
+    vid: vcore.VirtualCoreID,
+) ?*vcore.VirtualCore {
+    if (vid < STATIC_VCORES) {
+        return @atomicLoad(
+            ?*vcore.VirtualCore,
+            &self.vcore_static[vid],
+            .acquire,
+        );
+    }
+    const s = @constCast(self).vcores_lock.lock();
+    defer @constCast(self).vcores_lock.unlock(s);
+    return findVcoreLocked(self, vid);
 }
 
 pub fn createChild(
@@ -262,38 +297,47 @@ pub fn createChild(
 }
 
 pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
-    if (@cmpxchgStrong(
-        guest_mod.GuestLifecycleState,
-        &self.state,
-        .active,
-        .dying,
-        .acq_rel,
-        .acquire,
-    ) != null) return;
-    self.exit_code = exit_code;
+    {
+        const ls = self.lifecycle_lock.lock();
+        defer self.lifecycle_lock.unlock(ls);
+        if (self.loadState() == .dying) return;
+        @atomicStore(
+            guest_mod.GuestLifecycleState,
+            &self.state,
+            .dying,
+            .seq_cst,
+        );
+        self.exit_code = exit_code;
+    }
 
-    while (blk: {
-        const s = self.tree_lock.lock();
-        const n = self.children.popStart();
-        self.tree_lock.unlock(s);
-        break :blk n;
-    }) |node| {
-        const child = node.contents;
-        child.child_node = null;
+    while (true) {
+        var next_child: ?*guest_mod.Guest = null;
+        {
+            const s = self.tree_lock.lock();
+            defer self.tree_lock.unlock(s);
+            if (self.children.popStart()) |node| {
+                const ch = node.contents;
+                ch.child_node = null;
+                self.allocator.destroy(node);
+                if (ch.tryAcquireRefAllowDying()) next_child = ch;
+            }
+        }
+        const child = next_child orelse break;
+        defer child.releaseRef();
         child.terminateWithCode(exit_code);
-        self.allocator.destroy(node);
         if (@atomicLoad(bool, &child.auto_reap_on_cascade, .acquire)) {
             child.deinit();
         }
     }
 
     self.stop();
+    @import("../gdb/stub.zig").stub.clearTargetGuest(self);
     passthrough.releaseAllForGuest(self);
-    self.space.deinit();
     pcore.broadcastIpi();
 
-    const parent = self.loadParent();
-    if (parent) |p| {
+    const parent_ref = self.acquireParentAllowDying();
+    defer if (parent_ref) |p| p.releaseRef();
+    if (parent_ref) |p| {
         quota_mod.atomicSubSatU32(
             &p.quotas.delegated_pcpu_pct,
             self.quotas.pcpu_quota_pct,
@@ -311,18 +355,28 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
             .exit_code = @truncate(exit_code),
         });
         p.freeChildHandle(self);
-        if (self.child_node) |node| {
+        const ChildNode =
+            @import("../dsa.zig").LinkedList(*guest_mod.Guest).Node;
+        var detached: ?*ChildNode = null;
+        {
             const s = p.tree_lock.lock();
-            p.children.remove(node);
-            p.tree_lock.unlock(s);
-            p.allocator.destroy(node);
-            self.child_node = null;
+            defer p.tree_lock.unlock(s);
+            if (self.child_node) |node| {
+                p.children.remove(node);
+                self.child_node = null;
+                detached = node;
+            }
         }
+        if (detached) |node| p.allocator.destroy(node);
     }
 
-    const ram_reclaim = self.quotas.used_ram_pages;
-    const vcpus_reclaim = self.quotas.used_vcpus;
-    var p_opt = parent;
+    const ram_reclaim = @atomicLoad(
+        usize,
+        &self.quotas.used_ram_pages,
+        .acquire,
+    );
+    const vcpus_reclaim = @atomicLoad(usize, &self.quotas.used_vcpus, .acquire);
+    var p_opt: ?*guest_mod.Guest = parent_ref;
     while (p_opt) |p| : (p_opt = p.loadParent()) {
         quota_mod.atomicSubSatUsize(&p.quotas.used_ram_pages, ram_reclaim);
         quota_mod.atomicSubSatUsize(&p.quotas.used_vcpus, vcpus_reclaim);
@@ -335,7 +389,7 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
 
 pub const failover_mod = @import("failover.zig");
 pub const resetSteward = failover_mod.resetSteward;
-pub const findStandbyRoot = failover_mod.findStandbyRoot;
+pub const acquireStandbyRoot = failover_mod.acquireStandbyRoot;
 pub const promoteStandbyRoot = failover_mod.promoteStandbyRoot;
 
 test "Two-column virtual core and child handle lookup tables" {
@@ -347,6 +401,7 @@ test "Two-column virtual core and child handle lookup tables" {
     var g: guest_mod.Guest = undefined;
     g.vcore_static = @splat(null);
     g.vcore_dynamic_buckets = @splat(null);
+    g.vcores_lock = @import("../atomic.zig").SpinLock.init();
     g.vcores.init();
 
     var vcs: [4]vcore.VirtualCore = undefined;

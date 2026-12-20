@@ -67,8 +67,8 @@ static long handle_get_manifest(unsigned long arg)
     );
 
     if (ret.error) {
-        kfree(kbuf);
-        kfree(sbi_margs);
+        kfree_sensitive(kbuf);
+        kfree_sensitive(sbi_margs);
         return diosix_sbi_to_errno(ret.error);
     }
 
@@ -78,20 +78,20 @@ static long handle_get_manifest(unsigned long arg)
         void __user *uptr = NULL;
         if (diosix_u64_to_user_ptr(args.data_ptr, &uptr) ||
             copy_to_user(uptr, kbuf, copy_len)) {
-            kfree(kbuf);
-            kfree(sbi_margs);
+            kfree_sensitive(kbuf);
+            kfree_sensitive(sbi_margs);
             return -EFAULT;
         }
     }
 
     if (copy_to_user((void __user *)arg, &args, sizeof(args))) {
-        kfree(kbuf);
-        kfree(sbi_margs);
+        kfree_sensitive(kbuf);
+        kfree_sensitive(sbi_margs);
         return -EFAULT;
     }
 
-    kfree(kbuf);
-    kfree(sbi_margs);
+    kfree_sensitive(kbuf);
+    kfree_sensitive(sbi_margs);
     return 0;
 }
 
@@ -124,8 +124,8 @@ static long handle_set_manifest(unsigned long arg)
         return -ENOMEM;
     }
     if (copy_from_user(kbuf, uptr, args.max_len)) {
-        kfree(kbuf);
-        kfree(sbi_margs);
+        kfree_sensitive(kbuf);
+        kfree_sensitive(sbi_margs);
         return -EFAULT;
     }
     kbuf_pa = virt_to_phys(kbuf);
@@ -146,8 +146,8 @@ static long handle_set_manifest(unsigned long arg)
         0
     );
 
-    kfree(kbuf);
-    kfree(sbi_margs);
+    kfree_sensitive(kbuf);
+    kfree_sensitive(sbi_margs);
 
     if (ret.error)
         return diosix_sbi_to_errno(ret.error);
@@ -203,7 +203,7 @@ static long handle_charter(unsigned int cmd, unsigned long arg)
 
     if (cmd == IOCTL_SEAL_CHARTER) {
         if (copy_from_user(kargs, (void __user *)arg, sizeof(*kargs))) {
-            kfree(kargs);
+            kfree_sensitive(kargs);
             return -EFAULT;
         }
     }
@@ -220,18 +220,18 @@ static long handle_charter(unsigned int cmd, unsigned long arg)
         0
     );
     if (ret.error) {
-        kfree(kargs);
+        kfree_sensitive(kargs);
         return diosix_sbi_to_errno(ret.error);
     }
 
     if (cmd == IOCTL_GET_CHARTER) {
         if (copy_to_user((void __user *)arg, kargs, sizeof(*kargs))) {
-            kfree(kargs);
+            kfree_sensitive(kargs);
             return -EFAULT;
         }
     }
 
-    kfree(kargs);
+    kfree_sensitive(kargs);
     return ret.value;
 }
 
@@ -265,8 +265,8 @@ static long handle_console_io(unsigned int cmd, unsigned long arg)
             return -ENOMEM;
         }
         if (is_write && copy_from_user(kbuf, uptr, args.max_len)) {
-            kfree(kbuf);
-            kfree(sbi_cargs);
+            kfree_sensitive(kbuf);
+            kfree_sensitive(sbi_cargs);
             return -EFAULT;
         }
     }
@@ -291,8 +291,8 @@ static long handle_console_io(unsigned int cmd, unsigned long arg)
     if (copy_to_user((void __user *)arg, &args, sizeof(args)))
         rc = -EFAULT;
 out:
-    kfree(kbuf);
-    kfree(sbi_cargs);
+    kfree_sensitive(kbuf);
+    kfree_sensitive(sbi_cargs);
     return rc;
 }
 

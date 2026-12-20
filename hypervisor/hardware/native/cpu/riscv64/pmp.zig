@@ -15,6 +15,9 @@ const riscv = @import("mod.zig");
 
 const is_test = builtin.is_test;
 
+pub var test_apply_count = std.atomic.Value(usize).init(0);
+pub var test_last_applied_had_all_mem = std.atomic.Value(bool).init(false);
+
 pub const PMPError = error{
     TooManyRegions,
     InvalidAlignment,
@@ -34,6 +37,8 @@ pub const PMPAccess = struct {
 };
 
 pub const PMP_ADDR_SHIFT: u6 = 2;
+pub const PMP_GRANULE_BYTES: usize = 1 << PMP_ADDR_SHIFT;
+pub const PMP_ALIGN_MASK: usize = PMP_GRANULE_BYTES - 1;
 pub const ENTRIES_PER_PMPCFG: usize = 8;
 pub const PMPCFG_ENTRY_BITS: usize = 8;
 pub const PMPCFG_ENTRY_MASK: usize = 0xff;
@@ -72,9 +77,18 @@ pub const PMPConfig = struct {
         if (self.regions.items.len >= MAX_REGIONS) {
             return PMPError.TooManyRegions;
         }
-        _ = std.math.add(usize, base, size) catch {
-            return PMPError.InvalidAlignment;
-        };
+        const is_full_space = (base == 0 and size == ~@as(usize, 0));
+        if (!is_full_space) {
+            if (size == 0 or
+                (base & PMP_ALIGN_MASK) != 0 or
+                (size & PMP_ALIGN_MASK) != 0)
+            {
+                return PMPError.InvalidAlignment;
+            }
+            _ = std.math.add(usize, base, size) catch {
+                return PMPError.InvalidAlignment;
+            };
+        }
         try self.regions.append(self.allocator, .{
             .base = base,
             .size = size,
@@ -88,7 +102,20 @@ pub const PMPConfig = struct {
     /// TOR mode: pmpaddrN = base >> 2, pmpaddrN+1 = (base + size) >> 2,
     /// pmpcfgN+1 = TOR | perms.
     pub fn apply(self: *PMPConfig) void {
-        if (is_test) return;
+        if (is_test) {
+            var has_all = false;
+            for (self.regions.items) |reg| {
+                if (reg.base == 0 and reg.size == ~@as(usize, 0) and
+                    (reg.flags & PMPAccess.rwx_mask) != 0)
+                {
+                    has_all = true;
+                    break;
+                }
+            }
+            test_last_applied_had_all_mem.store(has_all, .release);
+            _ = test_apply_count.fetchAdd(1, .acq_rel);
+            return;
+        }
 
         clearAllPmp();
 
@@ -282,4 +309,27 @@ test "PMP configuration regions and capacity limits" {
     try testing.expectEqual(@as(usize, 0x80000000), reg0.base);
     try testing.expectEqual(@as(usize, 0x100000), reg0.size);
     try testing.expectEqual(PMPAccess.rwx, reg0.flags);
+
+    // Enforce 4-byte PMP granularity on base and size, while permitting the
+    // full-address-space NAPOT sentinel (0, maxInt(usize)).
+    var align_cfg = try PMPConfig.init(testing.allocator);
+    defer align_cfg.deinit();
+    try testing.expectError(
+        PMPError.InvalidAlignment,
+        align_cfg.addRegion(0x8000_0001, 0x1000, PMPAccess.rwx),
+    );
+    try testing.expectError(
+        PMPError.InvalidAlignment,
+        align_cfg.addRegion(0x8000_0000, 0x1002, PMPAccess.rwx),
+    );
+    try testing.expectError(
+        PMPError.InvalidAlignment,
+        align_cfg.addRegion(0x8000_0000, 0, PMPAccess.rwx),
+    );
+    try testing.expectError(
+        PMPError.InvalidAlignment,
+        align_cfg.addRegion(std.math.maxInt(usize) - 3, 8, PMPAccess.rwx),
+    );
+    try align_cfg.addRegion(0, std.math.maxInt(usize), PMPAccess.rwx);
+    try testing.expectEqual(@as(usize, 1), align_cfg.regions.items.len);
 }

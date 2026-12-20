@@ -323,13 +323,9 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                     xint.parkStoppingCore(pcpu);
                 }
                 if (riscv.CLINT.msip(pcpu.hardware_hart_id)) |ptr| {
-                    if (ptr.* != 0) {
-                        if (pcpu.takeGstageDirty()) {
-                            if (riscv.hasHExtension()) riscv.hfenceGvma();
-                        }
-                        ptr.* = 0;
-                    }
+                    if (ptr.* != 0) ptr.* = 0;
                 }
+                pcore.serviceLocalStage2Shootdown();
                 if (pcore.this().active_vcore) |act| {
                     const act_vc: *vcore.VirtualCore =
                         @ptrCast(@alignCast(act));
@@ -363,7 +359,7 @@ pub fn run(vc: *vcore.VirtualCore) bool {
     em.preempt_pending = false;
 
     vc.virtual_time = riscv.readTime();
-    gdb_stub.stub.active_vc = vc;
+    gdb_stub.stub.setActiveVcore(vc);
 
     if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
         vcpu_ptr.setMipBit(sbi.MIP_SSIP_BIT);

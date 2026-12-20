@@ -23,6 +23,8 @@
 #include <linux/jiffies.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/string.h>
+#include <linux/u64_stats_sync.h>
 #include <asm/sbi.h>
 
 #include "diosix.h"
@@ -33,10 +35,59 @@ struct diosix_net_priv {
     void *rx_buf;
     void *tx_buf;
     unsigned long self_cid;
-    struct net_device_stats stats;
+    struct u64_stats_sync tx_syncp;
+    u64 tx_packets;
+    u64 tx_bytes;
+    u64 tx_errors;
+    u64 tx_dropped;
+    struct u64_stats_sync rx_syncp;
+    u64 rx_packets;
+    u64 rx_bytes;
+    u64 rx_dropped;
+    u64 rx_frame_errors;
 };
 
 static struct net_device *diosix_netdev;
+
+static void diosix_net_free_bufs(struct diosix_net_priv *priv)
+{
+    if (priv->rx_buf) {
+        memzero_explicit(priv->rx_buf, PAGE_SIZE);
+        free_page((unsigned long)priv->rx_buf);
+        priv->rx_buf = NULL;
+    }
+    if (priv->tx_buf) {
+        memzero_explicit(priv->tx_buf, PAGE_SIZE);
+        free_page((unsigned long)priv->tx_buf);
+        priv->tx_buf = NULL;
+    }
+}
+
+static unsigned long diosix_net_query_self_cid(void)
+{
+    struct guest_info *kinfo = kzalloc(sizeof(*kinfo), GFP_KERNEL);
+    unsigned long cid = DIOSIX_CID_SELF;
+    struct sbiret ret;
+
+    if (!kinfo)
+        return DIOSIX_CID_SELF;
+
+    ret = sbi_ecall(
+        EXT_DIOSIX,
+        DIOSIX_FUNC_GET_INFO,
+        DIOSIX_CID_SELF,
+        (unsigned long)virt_to_phys(kinfo),
+        sizeof(*kinfo),
+        0,
+        0,
+        0
+    );
+    if (!ret.error && kinfo->assigned_cid != 0)
+        cid = (unsigned long)kinfo->assigned_cid;
+
+    kfree_sensitive(kinfo);
+    return cid;
+}
 
 static int diosix_net_open(struct net_device *dev)
 {
@@ -60,7 +111,9 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
 
     if (skb->len == 0 || skb->len > DIOSIX_NET_MAX_FRAME_SIZE) {
         dev_kfree_skb(skb);
-        priv->stats.tx_dropped++;
+        u64_stats_update_begin(&priv->tx_syncp);
+        priv->tx_dropped++;
+        u64_stats_update_end(&priv->tx_syncp);
         return NETDEV_TX_OK;
     }
 
@@ -88,7 +141,9 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
     } else {
         if (skb_copy_bits(skb, 0, priv->tx_buf, skb->len) != 0) {
             dev_kfree_skb(skb);
-            priv->stats.tx_dropped++;
+            u64_stats_update_begin(&priv->tx_syncp);
+            priv->tx_dropped++;
+            u64_stats_update_end(&priv->tx_syncp);
             return NETDEV_TX_OK;
         }
         pa = virt_to_phys(priv->tx_buf);
@@ -105,28 +160,49 @@ static netdev_tx_t diosix_net_xmit(struct sk_buff *skb, struct net_device *dev)
         0
     );
 
+    u64_stats_update_begin(&priv->tx_syncp);
     if (ret.error == 0) {
-        priv->stats.tx_packets++;
-        priv->stats.tx_bytes += skb->len;
+        priv->tx_packets++;
+        priv->tx_bytes += skb->len;
     } else {
-        priv->stats.tx_errors++;
+        priv->tx_errors++;
     }
+    u64_stats_update_end(&priv->tx_syncp);
 
     dev_kfree_skb(skb);
     return NETDEV_TX_OK;
 }
 
-static struct net_device_stats *diosix_net_get_stats(struct net_device *dev)
+static void diosix_net_get_stats64(
+    struct net_device *dev,
+    struct rtnl_link_stats64 *stats
+)
 {
     struct diosix_net_priv *priv = netdev_priv(dev);
-    return &priv->stats;
+    unsigned int start;
+
+    do {
+        start = u64_stats_fetch_begin(&priv->tx_syncp);
+        stats->tx_packets = priv->tx_packets;
+        stats->tx_bytes = priv->tx_bytes;
+        stats->tx_errors = priv->tx_errors;
+        stats->tx_dropped = priv->tx_dropped;
+    } while (u64_stats_fetch_retry(&priv->tx_syncp, start));
+
+    do {
+        start = u64_stats_fetch_begin(&priv->rx_syncp);
+        stats->rx_packets = priv->rx_packets;
+        stats->rx_bytes = priv->rx_bytes;
+        stats->rx_dropped = priv->rx_dropped;
+        stats->rx_frame_errors = priv->rx_frame_errors;
+    } while (u64_stats_fetch_retry(&priv->rx_syncp, start));
 }
 
 static const struct net_device_ops diosix_netdev_ops = {
-    .ndo_open       = diosix_net_open,
-    .ndo_stop       = diosix_net_stop,
-    .ndo_start_xmit = diosix_net_xmit,
-    .ndo_get_stats  = diosix_net_get_stats,
+    .ndo_open        = diosix_net_open,
+    .ndo_stop        = diosix_net_stop,
+    .ndo_start_xmit  = diosix_net_xmit,
+    .ndo_get_stats64 = diosix_net_get_stats64,
 };
 
 static int diosix_net_rx_worker(void *data)
@@ -163,7 +239,9 @@ static int diosix_net_rx_worker(void *data)
             unsigned long pkt_len = ret.value;
             struct sk_buff *skb;
             if (pkt_len < ETH_HLEN || pkt_len > DIOSIX_NET_MAX_FRAME_SIZE) {
-                priv->stats.rx_frame_errors++;
+                u64_stats_update_begin(&priv->rx_syncp);
+                priv->rx_frame_errors++;
+                u64_stats_update_end(&priv->rx_syncp);
             } else {
                 skb = netdev_alloc_skb(dev, pkt_len + NET_IP_ALIGN);
                 if (skb) {
@@ -171,10 +249,14 @@ static int diosix_net_rx_worker(void *data)
                     memcpy(skb_put(skb, pkt_len), rx_buf, pkt_len);
                     skb->protocol = eth_type_trans(skb, dev);
                     netif_rx(skb);
-                    priv->stats.rx_packets++;
-                    priv->stats.rx_bytes += pkt_len;
+                    u64_stats_update_begin(&priv->rx_syncp);
+                    priv->rx_packets++;
+                    priv->rx_bytes += pkt_len;
+                    u64_stats_update_end(&priv->rx_syncp);
                 } else {
-                    priv->stats.rx_dropped++;
+                    u64_stats_update_begin(&priv->rx_syncp);
+                    priv->rx_dropped++;
+                    u64_stats_update_end(&priv->rx_syncp);
                 }
             }
             active_until = jiffies + 2;
@@ -203,7 +285,7 @@ int init_diosix_net(void)
 {
     struct net_device *dev;
     struct diosix_net_priv *priv;
-    unsigned long self_cid = DIOSIX_CID_SELF;
+    unsigned long self_cid;
     u8 mac_addr[ETH_ALEN];
     int err;
 
@@ -211,6 +293,7 @@ int init_diosix_net(void)
     if (!dev)
         return -ENOMEM;
 
+    self_cid = diosix_net_query_self_cid();
     strscpy(dev->name, "diosix0", IFNAMSIZ);
     dev->netdev_ops = &diosix_netdev_ops;
     dev->flags |= IFF_BROADCAST | IFF_MULTICAST;
@@ -226,19 +309,24 @@ int init_diosix_net(void)
     priv = netdev_priv(dev);
     priv->netdev = dev;
     priv->self_cid = self_cid;
-    priv->rx_buf = kmalloc(DIOSIX_NET_MAX_FRAME_SIZE, GFP_KERNEL);
-    priv->tx_buf = kmalloc(DIOSIX_NET_MAX_FRAME_SIZE, GFP_KERNEL);
+    u64_stats_init(&priv->tx_syncp);
+    u64_stats_init(&priv->rx_syncp);
+
+    /*
+     * Allocate page-aligned single pages rather than kmalloc() so rx_buf and
+     * tx_buf never straddle a physical page boundary even under slub_debug.
+     */
+    priv->rx_buf = (void *)get_zeroed_page(GFP_KERNEL);
+    priv->tx_buf = (void *)get_zeroed_page(GFP_KERNEL);
     if (!priv->rx_buf || !priv->tx_buf) {
-        kfree(priv->rx_buf);
-        kfree(priv->tx_buf);
+        diosix_net_free_bufs(priv);
         free_netdev(dev);
         return -ENOMEM;
     }
 
     err = register_netdev(dev);
     if (err) {
-        kfree(priv->rx_buf);
-        kfree(priv->tx_buf);
+        diosix_net_free_bufs(priv);
         free_netdev(dev);
         return err;
     }
@@ -249,8 +337,7 @@ int init_diosix_net(void)
         err = PTR_ERR(priv->rx_kthread);
         priv->rx_kthread = NULL;
         unregister_netdev(dev);
-        kfree(priv->rx_buf);
-        kfree(priv->tx_buf);
+        diosix_net_free_bufs(priv);
         free_netdev(dev);
         diosix_netdev = NULL;
         return err;
@@ -280,8 +367,7 @@ void cleanup_diosix_net(void)
             priv->rx_kthread = NULL;
         }
         unregister_netdev(diosix_netdev);
-        kfree(priv->rx_buf);
-        kfree(priv->tx_buf);
+        diosix_net_free_bufs(priv);
         free_netdev(diosix_netdev);
         diosix_netdev = NULL;
     }
