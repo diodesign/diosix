@@ -139,8 +139,9 @@
         },
         .summary =
         \\Per-core slab heap, interrupt-safe spinlocks, physical buddy page
-        \\allocator, stage-2 Sv39x4 page tables, PMP fallback isolation,
-        \\and checked guest-memory transfer helpers.
+        \\allocator, stage-2 Sv39x4 page tables with synchronous TLB shootdowns,
+        \\fail-closed per-guest PMP fallback allowlists with contiguous M-mode
+        \\carveout, and checked guest-memory transfer helpers.
         ,
         .activated_by = .{
             "mmode-main-loop",
@@ -306,9 +307,10 @@
             "hypervisor/core/sbi/steward.zig",
         },
         .summary =
-        \\Standard RISC-V SBI v2.0 and legacy v0.1 extensions alongside
-        \\Diosix hypercall handlers covering VM lifecycle, networking,
-        \\consoles, and charter quorum gates.
+        \\Standard RISC-V SBI v2.0 and legacy v0.1 extensions alongside Diosix
+        \\hypercall handlers covering VM lifecycle, networking, consoles,
+        \\charter quorum gates, SHA-384 DRBG entropy (FID 37), and direct child
+        \\enumeration (FID 38).
         ,
         .activated_by = .{
             "mmode-cpu-traps",
@@ -327,7 +329,7 @@
         .id = "mmode-device-passthrough",
         .name = "Scoped MMIO passthrough, DMA-trust gate, & PLIC delegation",
         .layer = .m_mode,
-        .status = .active,
+        .status = .partial,
         .files = .{
             "hypervisor/core/passthrough.zig",
             "hypervisor/core/passthrough/iommu.zig",
@@ -336,9 +338,11 @@
             "hypervisor/core/passthrough/tests.zig",
         },
         .summary =
-        \\Scoped Stage-2 MMIO window mapping with non-IOMMU DMA-trust gating,
-        \\contiguous identity-mapped DMA RAM, and physical PLIC IRQ claiming
-        \\and EOI forwarding for direct device passthrough guests.
+        \\Scoped Stage-2 MMIO window mapping with FDT allowlist/denylist,
+        \\contiguous identity-mapped DMA RAM, and asymmetric PLIC IRQ
+        \\delegation; per-stream-ID RISC-V IOMMU DMA translation is not yet
+        \\enabled (hostHasHardwareIommu fails closed; DMA_TRUSTED is mutually
+        \\excluded with confidential, steward, standby VMs and sealed charters).
         ,
         .activated_by = .{
             "mmode-cpu-traps",

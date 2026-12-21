@@ -37,12 +37,12 @@ on Linux (or inside the provided Docker build containers).
    ```bash
    tar -xf diosix-26.1-swarm-riscv64.tar.xz
    cd diosix-26.1-swarm-riscv64
-   sha256sum -c SHA256SUMS
+   sha384sum -c SHA384SUMS
 
-   # Run QEMU (M-mode serial -> ./serial.log) and attach over SSH
+   # Run QEMU (M-mode serial -> ./serial.log) and attach over 127.0.0.1 SSH
    ./run-diosix.sh
 
-   # Or attach over SSH directly into the interactive cli-guest RISC-V VM
+   # Or attach to cli-guest's serial console via root-VM SSH (dsx console)
    ./run-diosix.sh --cli
 
    # Or flash the 640 MiB hybrid GPT live image to a USB drive or SD card
@@ -111,9 +111,12 @@ See [Diosix editions](docs/editions.md) and
 
 ### First commands to try inside Diosix
 
-When QEMU finishes booting in Emulated (`dev`) mode, log in to the root VM as
-`root` (or connect via `ssh -p 2222 root@127.0.0.1` with your staged host SSH
-key) and inspect the tree with `dsx`:
+When QEMU finishes booting in emulated (`dev`) mode, QEMU forwards SSH strictly
+on `127.0.0.1:2222` (with `qemu-gdb-port=0` and `DIOSIX_RC_MODE=off` by
+default). Connect to the root VM via `ssh -p 2222 root@127.0.0.1` with your
+staged host SSH key and inspect the tree with `dsx` (inner VMs run zero SSH
+daemons and are controlled via signed startup scripts, `dsx board`, `dsx ctrl`,
+and `dsx console`):
 
 ```bash
 # 1. Inspect host hardware and running hypervisor state
@@ -123,18 +126,20 @@ dsx host info
 dsx run diosix-node --name worker --vcpus 2 --ram 256M --packages doas
 dsx list
 
-# 3. Post to the parent board and install a permitted package over SSH
+# 3. Post to the parent board and query the child over typed vsock RPC
 dsx board post "begin task" --to worker --topic ops
-dsx ssh worker -- apk add doas
+dsx ctrl worker status
+dsx console worker --dump
 
-# 4. Save an in-memory RAM checkpoint of the child VM
+# 4. Save an ML-DSA-87 + SHA-384 authenticated RAM checkpoint of the child VM
 dsx snapshot save worker clean-boot
 
-# 5. Browse SHA-256-verified guest images in the catalog
+# 5. Browse SHA-256/SHA-384-verified guest images in the catalog
 dsx image catalog
 
-# 6. Inspect autonomous agent and multi-host swarm tools
+# 6. Inspect autonomous agent, PQC posture, and multi-host swarm tools
 dsx agent status
+dsx host pqc
 dsx swarm status
 ```
 
@@ -166,63 +171,97 @@ M-mode Hypervisor (Stage-2 / PMP isolation, quotas, L2 virtual switch)
       `-- Child VM (CID 3 to parent -> sees self as CID 1, parent as CID 0)
 ```
 
-* Every VM boots from the same unified Alpine-based `diosix-node.elf` image with
-  identical hypervisor application binary interfaces (ABIs) and `dsx` tooling,
-  partitioning full system physical memory protection (PMP) or Stage-2 quotas
-  and layer-2 (L2) virtual switching down the hierarchy.
-* Machine mode (M-mode) blocks lateral sibling network frames, sockets, and
-  whispers, so autonomous agents coordinate strictly along parent-child edges
-  through parent-moderated `dsx board` message boards.
-* Child VMs start without internet access by default and install Alpine
-  packages recursively from their immediate parent via `dsx pkg`, attenuated
-  monotonically by manifest allow and deny lists.
+* Every VM boots from the same unified Alpine-based `diosix-node.elf` image
+  with identical hypervisor application binary interfaces (ABIs) and `dsx`
+  tooling. Machine mode (M-mode) enforces Stage-2 Sv39x4 paging with
+  synchronous translation lookaside buffer (TLB) shootdowns and strict
+  acknowledgment generations—or fail-closed per-guest physical memory
+  protection (PMP) fallback allowlists with a contiguous M-mode carveout—along
+  with synchronous foreign child-RAM unmapping on child start and charter
+  sealing, permanent hardware-passthrough revocation on `DROP_TRUST`,
+  flattened device tree (FDT) MMIO allowlists/denylists with asymmetric
+  platform-level interrupt controller (PLIC) context mapping, and vector
+  length (`VLEN <= 256`) gating.
+* M-mode blocks lateral sibling network frames, sockets, and whispers, so
+  autonomous agents coordinate strictly along parent-child edges through
+  parent-moderated `dsx board` message boards.
+* Child VMs start without internet access (`ip6tables` drop and IPv6 disabled,
+  with `conntrack -D` flush on WAN revocation) and install Alpine packages
+  recursively from their immediate parent via `dsx pkg`, attenuated
+  monotonically by manifest allow and deny lists and checked with bounded
+  decompression, Stream-3 `datahash`, and `.SIGN.*` verification.
 * Native 64-bit RISC-V guests boot from ELF kernels, flat kernel images,
-  installer ISOs, or seeded virtual disks, while single-core 32-bit RISC-V
-  guests execute via dynamic binary recompilation.
+  installer ISOs, or seeded virtual disks via a `guest-shim` loader supporting
+  SHA-384 `/chosen` verified boot, while single-core 32-bit RISC-V guests
+  execute via hardened dynamic binary recompilation with Sv32 bounds clamping.
 * **Diosix Core** (`-Dedition=core`), **Diosix Swarm** (`-Dedition=swarm`), and
   **Diosix Personal** (`-Dedition=personal`) share a headless M-mode core
-  managed over SSH alongside the C99 and Zig `libdiosix` software development
-  kit (SDK). Guest VMs—including the root VM—never access host serial: Release
-  builds emit zero serial bytes while Debug builds stream only the boot summary,
-  a 5-minute status line, and M-mode diagnostics. Personal adds scoped host
-  hardware passthrough with contiguous direct memory access (DMA) allocation
-  and physical interrupt forwarding gated on explicit DMA trust when no
-  input-output memory management unit (IOMMU) is present; the legacy
-  `diosix-gui` compositor lives on the `gui` branch.
-* Each parent runs an isolated `diosix0` virtual switch (`10.0.3.x`, `10.0.4.x`,
-  and upward) with passwordless SSH key distribution, private-key isolation,
-  and parent-gated firewall policies.
+  alongside the thread-safe C99 and Zig `libdiosix` software development kit
+  (SDK). Guest VMs—including the root VM—never access host serial: release
+  builds emit zero serial bytes while debug builds stream only the boot
+  summary, a 5-minute status line, and M-mode diagnostics. Personal adds scoped
+  host hardware passthrough with contiguous direct memory access (DMA)
+  allocation and physical interrupt forwarding; because per-stream-ID RISC-V
+  input-output memory management unit (IOMMU) DMA translation is not yet
+  enabled (`hostHasHardwareIommu()` fails closed), `DMA_TRUSTED` passthrough is
+  mutually excluded alongside confidential, steward, or standby VMs and sealed
+  charters or missions. The legacy `diosix-gui` compositor lives on the `gui`
+  branch.
+* Dropbear SSH runs strictly on the root VM with all TCP, agent, and X11
+  forwarding disabled at compile time and explicit non-wildcard interface
+  binds. Inner VMs (`HAS_PARENT=1`) disable Dropbear completely (zero inner-VM
+  SSH) and are controlled through M-mode-verified startup scripts, `dsx board`,
+  `dsx console`, and typed zero-shell `AF_VSOCK` `dsx ctrl` remote procedure
+  calls (RPCs). Root images lock `root:!:` in `/etc/shadow` and gate `hvc0`
+  serial login strictly to `diosix.mode=dev`.
 * Operators seal `charter.toml` files or zero-TOCTOU directory mission bundles
   (`--bundle <dir>` with instructions, rules, bilateral `[contract.*]`
   obligations, and `agentskills.io` `SKILL.md` bundles) with Commercial
   National Security Algorithm Suite 2.0 (CNSA 2.0) module-lattice digital
-  signature algorithm (`ML-DSA-87`) principal keys and `SHA-384` digests.
-  Runtime amendments require both a valid principal signature and conserved
+  signature algorithm (`ML-DSA-87`) principal keys and SHA-384 digests. Runtime
+  amendments require both a valid principal signature and conserved
   physical-RAM quota-stake supermajority approval, while M-mode and node agents
   veto ransomware transitions such as zero-replica step-downs or unratified
   volume encryption.
-* Nodes run multi-turn `dsx agent` loops against a generic thinking gateway
-  (`POST /v1/infer` on `diosix0:8081`) with interactive operator chat (`dsx
-  agent chat`), keeping API keys strictly on the root VM while parents enforce
-  conserved token/USD budgets, attenuated `:8080` `/v1/mission/` distribution,
-  and deterministic `principal_contract_breach` checks.
+* Nodes run multi-turn `dsx agent` loops against a parent thinking gateway
+  (`POST /v1/infer` on `diosix0:8081` and `SO_PEERCRED` Unix domain sockets
+  under `/run/diosix/`) with interactive operator chat (`dsx agent chat`).
+  In-guest agents default to unprivileged `non-sudoer` mode (`UID 1000` with
+  checked `PR_SET_NO_NEW_PRIVS`), API keys remain root-only on the root VM,
+  pinned models fail closed unless `allow_auto_fallback = true` is explicitly
+  enabled, and parents enforce conserved token/USD budgets, verified `:8080`
+  `/v1/mission/` distribution, and deterministic `principal_contract_breach`
+  checks.
 * Separate hosts collaborate over transmission control protocol (TCP) port
   `8486` (`dsx swarm`) with `ML-DSA-87` peer identities, module-lattice key
   encapsulation mechanism (`ML-KEM-1024`) + `AES-256-GCM` proposal envelopes,
   fleet-wide mission dissemination, stake tallying, and deterministic replica
-  sharding, while SSH transport enforces post-quantum `mlkem768x25519-sha256`
-  key exchange exclusively.
+  sharding. System TLS 1.3 enforces CNSA 2.0 Level-5 (`TLS_AES_256_GCM_SHA384`,
+  `SecP384r1MLKEM1024:MLKEM1024`, `mldsa87`), while root-VM Dropbear SSH uses
+  hybrid Level-3 `mlkem768x25519-sha256` key exchange with CNSA 1.0 P-384 keys
+  (and legacy Alpine APK RSA/SHA-256 compatibility) during transition; `dsx
+  host pqc` reports `cnsa_2_0_transition_ready` separately from strict
+  `cnsa_2_0_ready`.
+* Supply-chain verification enforces mandatory SHA-256/SHA-384 checks on `dsx
+  image pull`/`verify` and cached ISOs, immutable catalog URLs, mandatory
+  `diosix.sums_digest` on diskless netboots, digest-pinned Dockerfiles, and
+  Supply-chain Levels for Software Artifacts (SLSA) provenance alongside
+  `SHA384SUMS` on GitHub Releases.
 * Zero-authority honeytoken tripwires (`sk-dsx-maint-v1-*` tokens,
-  `169.254.169.254` instance metadata service (IMDS) decoys, and M-mode
-  escape/port-probe/lateral-scan traps) trigger an out-of-guest forensic Andon
-  cord (automatic jailing, RAM checkpoints, `SHA-384` hash-chained
-  `events.jsonl` logs, and security information and event management (SIEM)
-  export to Open Cybersecurity Schema Framework (OCSF), RFC 5424 syslog,
-  Common Event Format (CEF), and HMAC-SHA256 webhooks), while `dsx tripwire`
-  and `dsx dns` enforce intrusion detection system (IDS) flow/heartbeat checks,
-  router-chained decoy VMs, boot `SHA-384` file integrity monitoring (FIM), and
-  `diosix0:53` Domain Name System (DNS) allowlists, canary domains, and
-  covert tunneling guards.
+  `169.254.169.254` instance metadata service (IMDS) decoys, streaming HTTP
+  data loss prevention (DLP), and M-mode escape/port-probe/lateral-scan traps)
+  are monitored by a dedicated non-network `diosix-watchdog` process and
+  trigger an out-of-guest forensic Andon cord (automatic jailing, ML-DSA-87 +
+  SHA-384 authenticated RAM checkpoints, HMAC-SHA384-authenticated
+  `events.jsonl` logs with `.1`..`.8` rotation anchors, and TLS-enforced
+  security information and event management (SIEM) export to Open Cybersecurity
+  Schema Framework (OCSF), RFC 5425 TLS syslog, Common Event Format (CEF), and
+  HMAC-SHA384 webhooks), while `dsx tripwire` and `dsx dns` enforce intrusion
+  detection system (IDS) flow/heartbeat checks (alert-only on protected and
+  steward VMs), router-chained decoy VMs, fail-closed boot SHA-384 file
+  integrity monitoring (FIM), and hardened `diosix0:53` Domain Name System
+  (DNS) allowlists, rebinding/PTR filters, canary domains, and covert tunneling
+  guards.
 
 ---
 

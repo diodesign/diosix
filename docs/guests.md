@@ -50,10 +50,14 @@ proxying at `http://diosix-parent:8081`.
 
 ### How to run them
 
+Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); manage running child nodes via
+`dsx console`, `dsx board`, signed startup scripts, and typed zero-shell
+`AF_VSOCK` `dsx ctrl` remote procedure calls (RPCs):
+
 ```bash
 # Launch a unified node child with package ceiling 'doas' and stake
 dsx run diosix-node --name work --vcpus 2 --ram 256M --packages doas \
-    --delegate-stake --tokens 100000 --budget-usd 1.00
+    --agent-mode non-sudoer --delegate-stake --tokens 100000 --budget-usd 1.00
 
 # Launch an externally contained leaf workload VM (no children, no stake)
 dsx run diosix-node --name web-leaf --ram 256M --leaf
@@ -61,51 +65,55 @@ dsx run diosix-node --name web-leaf --ram 256M --leaf
 # View running VMs and their private IP addresses
 dsx list
 
-# Optionally start the unprivileged in-guest agent daemon on a child node
-dsx ssh work -- /usr/sbin/diosix-agent-start --mode non-sudoer --interval 5
-
-# Install a permitted package inside the child via the parent proxy
-dsx ssh work -- apk update
-dsx ssh work -- apk add doas
+# Inspect child health over typed vsock RPC or attach to its serial console
+dsx ctrl work status
+dsx console work
 ```
 
 Passing `--disk 128M` (with `--ram 512M` or larger so the staged disk fits
-inside the upper half of child RAM) formats an ext4 volume under
-`/var/lib/diosix/disks/`, seeds your management SSH public key and default
-guest kernel onto it, and exposes an in-RAM copy to the guest as `/dev/vda`.
+inside the upper half of child RAM) formats an ext4 file under
+`/var/lib/diosix/disks/`, seeds your host metadata and default guest kernel
+onto it, and stages a **volatile in-RAM copy** to the guest as `/dev/vda`.
+Child `VirtioBlk` writes stay in volatile guest RAM for the lifetime of that VM
+run and do **not** write back to the host file on `dsx stop`; persistent
+storage on the host lives on the root VM's `DIOSIX_DATA` volume
+(`/var/lib/diosix/`).
 
 ---
 
 ## Booting an ISO9660 image
 
 ### Why use it
-When booting a 64-bit RISC-V live or installer ISO (up to 2 GiB) that contains
-a gzip-compressed, ELF, or flat Linux kernel and an initial RAM disk, Diosix
-stages the ISO near the top of child RAM, marks it reserved in the child device
-tree, and boots it through a freestanding supervisor-mode (S-mode) bootloader
-shim. Inside the guest, the ISO appears as a read-only VirtIO block device
-alongside VirtIO networking, a virtual serial port, and VirtIO-GPU and
-VirtIO-Input desktop devices, allowing you to view graphical installers or
-Wayland desktops from the parent VM GUI's **Open guest display** button.
+When booting a 64-bit RISC-V live or installer ISO (up to 2 GiB, bounded by the
+RAM assigned to the child VM) that contains a gzip-compressed, ELF, or flat
+Linux kernel and an initial RAM disk, Diosix stages the ISO near the top of
+child RAM, marks it reserved in the child device tree, and boots it through a
+freestanding supervisor-mode (S-mode) bootloader shim. The shim enforces
+optional SHA-384 `/chosen` (`diosix,kernel-sha384`) verified boot and exposes
+the ISO as a read-only VirtIO block device alongside VirtIO networking,
+VirtIO-vsock, and a virtual serial console (`dsx console`). Mainline Diosix
+omits VirtIO-GPU and VirtIO-Input emulation; graphical guest displays live on
+the `gui` branch.
 
 > [!NOTE]
 > Each child VM stages a single ISO or disk payload (up to 2 GiB, bounded by
 > the RAM assigned to the child VM) into volatile guest RAM. Writes to a
-> virtual disk persist in RAM for the lifetime of that VM run, and the
-> bootloader shim boots gzip-compressed, ELF, and flat RISC-V kernels or
-> self-contained EFI stubs (full UEFI boot-services loaders are not yet
-> supported).
+> `VirtioBlk` virtual disk persist only in volatile RAM for the lifetime of
+> that VM run with no automatic host writeback on `dsx stop`. The bootloader
+> shim boots gzip-compressed, ELF, and flat RISC-V kernels or self-contained
+> EFI stubs (full UEFI boot-services loaders are not yet supported).
 
 ### How to run it
 
-1. View configured catalog entries and their pinned SHA-256 digests:
+1. View configured catalog entries and their pinned SHA-256/SHA-384 digests:
 
    ```bash
    dsx image catalog
    ```
 
-2. Pull a catalog ISO (or import a local 64-bit RISC-V ISO) and launch it with
-   enough child RAM to hold both the guest OS and the staged ISO:
+2. Pull a catalog ISO (or import a local 64-bit RISC-V ISO with an explicit
+   digest) and launch it with enough child RAM to hold both the guest OS and
+   the staged ISO:
 
    ```bash
    dsx image pull alpine-riscv64
@@ -120,31 +128,19 @@ Wayland desktops from the parent VM GUI's **Open guest display** button.
    dsx console alpine-live
    ```
 
-### Launching external workloads automatically
-
-From your build machine, you can stage the verified Alpine Linux RISC-V ISO,
-boot Diosix in a graphical QEMU window, and provision both a headless web
-server guest and a graphical Wayland desktop guest without manual copy-pasting:
-
-```bash
-python3 scripts/demo_external_guests.py
-```
-
-Once both guests are running, click **Guests**, select **alpine-desktop**, and
-click **Open guest display** inside the QEMU window to interact with the live
-Wayland desktop, or pass `--headless-verify` to run the end-to-end check
-non-interactively.
-
 ---
 
 ## Seeding and booting disk images
 
 ### Why use it
-Pre-built ext4 root filesystems (up to 2 GiB) need SSH public keys, a
-hostname, and network settings before first boot. Seeding an unattached disk
-image writes root SSH authorized keys, hostname and network configuration
-files, and NoCloud cloud-init seed files automatically. Only the parent VM's
-public key is written to the disk—private keys never leave the parent.
+Pre-built ext4 root filesystems (up to 2 GiB, bounded by assigned child RAM)
+need hostname, network settings, and optional NoCloud cloud-init files before
+first boot. `dsx disk seed` updates unattached ext4 images in userland via
+`debugfs` (avoiding host loop mounts) with `O_NOFOLLOW` confinement and strict
+YAML validation. Only public metadata is written—private keys never leave the
+parent. Because `VirtioBlk` operates on a volatile in-RAM copy during a child
+run, modifications made inside the running child VM do not persist back to the
+backing `.img` file after `dsx stop`.
 
 ### How to run it
 
@@ -162,11 +158,12 @@ public key is written to the disk—private keys never leave the parent.
    ```
 
 3. Boot a kernel with the seeded disk staged in RAM (`--ram 512M` leaves room
-   for both guest memory and the 128 MiB in-RAM disk):
+   for both guest memory and the 128 MiB in-RAM disk) and attach over serial
+   console:
 
    ```bash
-   dsx run linux-guest --name web-01 --disk app-disk --vcpus 2 --ram 512M
-   dsx ssh web-01
+   dsx run diosix-node --name web-01 --disk app-disk --vcpus 2 --ram 512M
+   dsx console web-01
    ```
 
 ---
@@ -184,13 +181,12 @@ RISC-V.
 
 Pass `--initrd` to stage an external initial RAM disk and `--cmdline` to set
 kernel boot arguments (`console=hvc0` enables interactive supervisor binary
-interface (SBI) console input and output; `console=tty0` routes console output
-to the VirtIO-GPU display):
+interface (SBI) console input and output):
 
 ```bash
 dsx run /var/lib/diosix/images/Image \
     --initrd /var/lib/diosix/images/initramfs.cpio.gz \
-    --cmdline "root=/dev/vda rw console=tty0 console=hvc0" \
+    --cmdline "root=/dev/vda rw console=hvc0" \
     --disk app-disk \
     --vcpus 2 \
     --ram 512M \
@@ -247,27 +243,38 @@ dsx quota self --retained-pcpu 25
 ### Why use it
 For live experiments or fast sandbox cloning on `riscv64` child VMs (`<= 8`
 vCPUs), `dsx snapshot` saves quiescent physical RAM pages (`.mem`) alongside an
-architectural CPU and virtual device state file (`.arch`). On restore, M-mode
-denies `.jail`-contained targets, scrubs dirty zero pages across guest RAM,
-clamps restored vCPU privilege bits inside the target stage-2 space, and
+architectural CPU and virtual device state file (`.arch`) inside a root-only
+`0700` directory with `0600` files. Every snapshot manifest (`.snap`) records
+SHA-384 digests of `.mem` and `.arch` signed with the host's module-lattice
+digital signature algorithm (ML-DSA-87) node key, and `dsx snapshot restore`
+and `dsx run --init-from` verify the signature and digests fail-closed before
+writing any guest memory. Snapshots are authenticated and protected by host
+file permissions, **not** encrypted at rest; store `/var/lib/diosix/snapshots/`
+on encrypted host storage if checkpoint confidentiality at rest is required.
+
+On restore, M-mode denies `.jail`-contained, confidential, DMA-trusted, and
+sealed steward or standby-root targets, scrubs dirty zero pages across guest
+RAM, clamps restored vCPU privilege bits inside the target stage-2 space, and
 re-intersects network and package policies against current parent ceilings so
 snapshots never resurrect revoked capabilities. Launching a new VM with
 `--init-from` forks live state directly into the child and stamps a unique
-`# diosix-clone-id:` header so `/usr/sbin/diosix-clone-watch` immediately
-reseeds guest entropy, rotates Dropbear SSH host keys, and updates the clone's
-media access control (MAC) and Internet Protocol (IP) identity before SSH
-accepts connections.
+`# diosix-clone-id:` and `# diosix-clone-seed:` header so
+`/usr/sbin/diosix-clone-watch` (polling every 20 milliseconds) immediately
+quarantines interfaces, reseeds guest kernel entropy via `dsx reseed-entropy`
+(`RNDADDENTROPY` and `RNDRESEEDCRNG`), purges inherited credentials and per-node
+state across 101 path patterns, rotates post-quantum swarm keys, and updates
+the clone's media access control (MAC) and Internet Protocol (IP) identity.
 
 ### How to use it
 
 ```bash
-# Save an in-memory RAM checkpoint of running VM 'work'
+# Save an authenticated RAM checkpoint of running VM 'work'
 dsx snapshot save work before-test
 
 # List saved snapshots
 dsx snapshot list
 
-# Write saved RAM pages back into child VM 'work'
+# Verify and write saved RAM pages back into child VM 'work'
 dsx snapshot restore work before-test
 
 # Fork a zero-stake leaf VM initialized from a verified snapshot

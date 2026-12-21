@@ -46,7 +46,9 @@ sudo dnf install -y \
 ### Containerized builds with Docker
 
 If you want a self-contained build environment without installing packages on
-your build machine, use the Dockerfiles in `dockerfiles/`:
+your build machine, use the digest-pinned (`@sha256:`) Dockerfiles in
+`dockerfiles/`, which verify the Zig 0.17.0 toolchain with SHA-256 and build as
+non-root `USER builder`:
 
 ```bash
 # Build the Ubuntu 26.04 LTS or Fedora 44 container image
@@ -60,6 +62,19 @@ docker run -it --rm diosix-ubuntu ./scripts/build.sh
 docker run -it --rm diosix-ubuntu ./scripts/build.sh test --summary all
 ```
 
+### Reproducible metadata and userland hardening
+
+`./scripts/build.sh` scrubs local usernames and hostnames from build metadata
+by default (set `DIOSIX_INCLUDE_BUILD_HOST=1` to opt in) and honors
+`SOURCE_DATE_EPOCH` (falling back to the Git commit timestamp) for
+deterministic build timestamps. Cross-compiled userland binaries (`diosix-ctl`
+and `libdiosix`) compile with position-independent executables (PIE), full
+relocation read-only (Full RELRO), non-executable stacks, and stack protectors,
+while release workflows generate `SHA384SUMS`, `SHA256SUMS`, and Supply-chain
+Levels for Software Artifacts (SLSA) provenance attestations. Note that apt/dnf
+OS package layers inside Dockerfiles remain governed by upstream distribution
+repositories unless mirrored privately.
+
 ### Build wrapper targets
 
 Run builds through `./scripts/build.sh` so Git commit metadata, calendar
@@ -68,18 +83,18 @@ Zig:
 
 | Command | Description |
 | :--- | :--- |
-| `./scripts/build.sh` | Compiles `libdiosix`, userland tools, the guest shim, the unified Alpine `diosix-node.elf` image, and the M-mode hypervisor binary (pass `-Dedition=core|swarm|personal` to pick an edition, or `-Dextra-guests=true` for optional `linux-cli.elf`). |
+| `./scripts/build.sh` | Compiles `libdiosix`, userland tools, the guest shim, the unified Alpine `diosix-node.elf` image, and the M-mode hypervisor binary (pass `-Dedition` set to `core`, `swarm`, or `personal` to pick an edition, or `-Dextra-guests=true` for optional `linux-cli.elf`). |
 | `./scripts/build.sh sdk` | Cross-compiles `libdiosix.a`, `libdiosix.so`, `diosix.h`, and `diosix.pc` into `zig-out/sdk-riscv64/`. |
 | `./scripts/build.sh test --summary all` | Runs all host-native unit test suites and verifies the feature graph, Markdown links, and support matrix. |
 | `./scripts/build.sh features` | Verifies the feature graph and Markdown links and regenerates `docs/support-matrix.md`. |
 | `./scripts/build.sh test-integration` | Builds the system and runs the live 4-hart QEMU integration suite. |
 | `./scripts/build.sh run` | Builds and boots Diosix headless (`zig-out/serial.log`), waits for SSH on `2222`, and attaches automatically. |
 | `./scripts/build.sh run-personal` | Builds and boots **Diosix Personal** headless with storage volume, `zig-out/serial.log`, and SSH auto-attach on `2222`. |
-| `./scripts/build.sh run-cli` | Builds, boots `cli-guest`, logs M-mode serial to `zig-out/serial.log`, and attaches into `cli-guest` over SSH. |
-| `./scripts/build.sh run-tpm` | Builds and boots Diosix headless with an emulated trusted platform module (TPM) 2.0, `zig-out/serial.log`, and SSH auto-attach. |
+| `./scripts/build.sh run-cli` | Builds, boots `cli-guest`, logs M-mode serial to `zig-out/serial.log`, connects to the root VM over `127.0.0.1` SSH, and attaches to `cli-guest`'s serial console via `dsx console cli-guest`. |
+| `./scripts/build.sh run-tpm` | Builds and boots Diosix headless with an emulated trusted platform module (TPM) 2.0 (`/dev/tpmrm0` for `TPM2_GetRandom` and Owner-SRK `DSXTPM1` key sealing; M-mode PCR measured boot and `TPM2_Quote` attestation are not yet implemented), `zig-out/serial.log`, and SSH auto-attach. |
 | `./scripts/build.sh live-image` | Builds the 640 MiB hybrid GPT live disk image, flat M-mode binary, U-Boot image source, and SSH-first `zig-out/run-qemu.sh`. |
-| `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image headless (`zig-out/serial.log`) and attaches via SSH on port `2222`. |
-| `./scripts/build.sh release` | Packages edition and `libdiosix` SDK release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA256SUMS`. |
+| `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image headless (`zig-out/serial.log`) and attaches via SSH on `127.0.0.1:2222`. |
+| `./scripts/build.sh release` | Packages edition and `libdiosix` SDK release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA384SUMS` and `SHA256SUMS`. |
 | `./scripts/build.sh host-ctl` | Builds the host-native `zig-out/bin/diosix-ctl` binary used to sign and validate swarm appliance bundles. |
 | `./scripts/build.sh swarm-image -Dswarm=swarms/<name>` | Packages a declarative `swarms/<name>/` directory into a bootable hybrid GPT image (`zig-out/<name>-riscv64.img`) and `zig-out/run-<name>.sh` without rebuilding Buildroot. |
 | `./scripts/build.sh -h` | Lists all build targets and build-time `-D` options. |
@@ -242,20 +257,30 @@ protocol (TFTP) and HTTP:
 | Board | Build flags | Notes |
 | :--- | :--- | :--- |
 | SpacemiT K3 | Default | H-extension and `Sstc` enabled; `mrvl,pxa-uart` at default `0x80000000`. |
-| HiFive Unleashed | `-Dpmp=true -Dlegacy-cpu=true` | E51 monitor hart parks via `misa.S`; `sifive,uart0`. |
-| PolarFire ICICLE | `-Dpmp=true -Dlegacy-cpu=true` | E51 monitor hart parks via `misa.S`; PMP isolation. |
-| PineTab-V (JH7110) | `-Dpmp=true -Dlegacy-cpu=true` | U74 PMP isolation, `snps,dw-apb-uart`, USB-Ethernet (`usb0`). |
-| ClockworkPi R-01 | `-Dram-base=0x40200000 -Dpmp=true -Dlegacy-cpu=true` | Allwinner D1 DRAM above SPL (`0x40200000`), `/memory` DT, USB-Ethernet. |
+| HiFive Unleashed | `-Dpmp=true -Dlegacy-cpu=true` | E51 monitor hart parks via `misa.S`; `sifive,uart0`; fail-closed per-guest PMP fallback allowlist. |
+| PolarFire ICICLE | `-Dpmp=true -Dlegacy-cpu=true` | E51 monitor hart parks via `misa.S`; fail-closed per-guest PMP fallback allowlist. |
+| PineTab-V (JH7110) | `-Dpmp=true -Dlegacy-cpu=true` | U74 fail-closed per-guest PMP fallback allowlist, `snps,dw-apb-uart`, USB-Ethernet (`usb0`). |
+| ClockworkPi R-01 | `-Dram-base=0x40200000 -Dpmp=true -Dlegacy-cpu=true` | Allwinner D1 DRAM above SPL (`0x40200000`), `/memory` DT, fail-closed per-guest PMP fallback allowlist, USB-Ethernet. |
+
+> [!NOTE]
+> `-Dpmp=true` activates fail-closed per-guest PMP allowlists with a contiguous
+> M-mode carveout (untrusted guests access only their own contiguous RAM block,
+> never `ALL_PHYSICAL_MEMORY`). Non-H boards lack Stage-2 demand paging (guest
+> RAM is allocated contiguously up front) and lack a hardware IOMMU; because
+> `hostHasHardwareIommu()` fails closed today across all targets, `DMA_TRUSTED`
+> passthrough is mutually excluded alongside confidential, steward, or standby
+> VMs and sealed charters or missions.
 
 The root VM kernel config enables common USB-Ethernet adapters (`rtl8152`,
 `ax88179_178a`, `cdc_ether`, `cdc_ncm`, `smsc95xx`) alongside `usb*` interfaces
 in the network startup script. On boards whose resident U-Boot boots in S-mode
 on OpenSBI, compile the OpenSBI `mexec` domain helper in
-[`scripts/hil/uboot_mexec.c`](../scripts/hil/uboot_mexec.c) alongside the
-boot script in [`scripts/hil/boot.cmd`](../scripts/hil/boot.cmd) so the loader
-fetches `vmdiosix.bin` over TFTP, jumps back to M-mode with `(hartid, dtb_pa)`,
-and lets Diosix pull its userland payloads in RAM from
-[`scripts/hil/boot_server.py`](../scripts/hil/boot_server.py).
+[`uboot_mexec.c`](../scripts/hil/uboot_mexec.c) alongside the verified chained
+boot script in [`boot.cmd`](../scripts/hil/boot.cmd) (which parks secondary
+harts before verifying `vmdiosix.bin`) so the loader fetches `vmdiosix.bin`
+over TFTP, jumps back to M-mode with `(hartid, dtb_pa)`, and lets Diosix pull
+its digest-pinned userland payloads in RAM (`diosix.sums_digest=` required)
+from [`boot_server.py`](../scripts/hil/boot_server.py).
 
 ---
 
@@ -266,14 +291,17 @@ freestanding GDB remote serial protocol (RSP) stub compiled into M-mode.
 
 ### Debugging in QEMU over TCP
 
-Pass `--debug` to `./scripts/build.sh run` to compile with debug symbols and
-wait for a GDB connection on `localhost:1234`:
+QEMU's GDB server is **disabled by default** (`-Dqemu-gdb-port=0`) so normal
+builds never open a debugger port. Pass `--debug` (or an explicit
+`-Dqemu-gdb-port=1234`) to `./scripts/build.sh run` to compile with debug
+symbols and bind QEMU's GDB server strictly to `127.0.0.1:1234`:
 
 ```bash
-# Start QEMU with unoptimized symbols and GDB listening on localhost:1234
+# Start QEMU with unoptimized symbols and GDB bound strictly to 127.0.0.1:1234
 ./scripts/build.sh run --debug
 
-# Or combine with PMP fallback or a minimal 32-bit guest profile
+# Or opt in on a custom loopback port, PMP fallback, or 32-bit guest profile
+./scripts/build.sh run -Dqemu-gdb-port=1234
 ./scripts/build.sh run -Dpmp=true --debug
 ./scripts/build.sh run -Dguest-arch=riscv32 -Dguest-profile=minimal --debug
 ```
@@ -282,7 +310,7 @@ In a second terminal, attach `gdb` using `vmdiosix` for M-mode hypervisor
 symbols or `diosix-node.elf` for Linux node VM symbols:
 
 ```bash
-gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote localhost:1234"
+gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote 127.0.0.1:1234"
 ```
 
 ### Debugging over serial RSP
@@ -290,7 +318,9 @@ gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote localhost:1234"
 When compiled in Debug mode with `-Dgdb=true` (automatically compiled out in
 Release builds, which keep serial silent), the M-mode serial stub frames debug
 output as RSP packets and polls the physical UART for incoming debugger
-commands:
+commands. The RSP stub disables thread-1 raw physical RAM reads and writes,
+blocks inspection of confidential or steward guests, and locks out automatically
+once a charter or mission is sealed in M-mode:
 
 ```bash
 gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote /dev/ttyUSB0"

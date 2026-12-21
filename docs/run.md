@@ -2,9 +2,11 @@
 
 When Diosix boots, the machine-mode (M-mode) hypervisor sets up hardware memory
 and CPU isolation and starts a privileged Linux virtual machine (VM) called the
-root VM. From the root VM, you launch and manage isolated child VMs strictly
-over Secure Shell (SSH) (while guests needing user interfaces serve web or
-network services over the virtual switch). Guests never mirror output to the
+root VM. Operators connect to the root VM over Secure Shell (SSH), while inner
+VMs disable Dropbear SSH (`HAS_PARENT=1`) and are controlled via signed startup
+scripts, `dsx board`, `dsx console`, and typed zero-shell `AF_VSOCK` `dsx ctrl`
+remote procedure calls (RPCs). Guests needing user interfaces serve web or
+network services over the virtual switch, and guests never mirror output to the
 physical host serial port.
 
 This guide walks through booting Diosix in QEMU, connecting over SSH, and
@@ -36,12 +38,12 @@ compiler or Buildroot packages:
 ```bash
 tar -xf diosix-26.1-swarm-riscv64.tar.xz
 cd diosix-26.1-swarm-riscv64
-sha256sum -c SHA256SUMS
+sha384sum -c SHA384SUMS
 
-# Boot QEMU headless (serial -> ./serial.log) and attach over SSH
+# Boot QEMU headless (serial -> ./serial.log) and attach over 127.0.0.1 SSH
 ./run-diosix.sh
 
-# Or attach over SSH straight into the cli-guest RISC-V VM
+# Or connect to the root VM over SSH and attach to cli-guest's console
 ./run-diosix.sh --cli
 ```
 
@@ -62,7 +64,7 @@ logged to `zig-out/serial.log`, and attach over SSH automatically:
 # Boot two networked QEMU hosts for multi-host swarm collaboration
 ./scripts/build.sh run-swarm
 
-# Build, boot cli-guest automatically, and attach over SSH
+# Build, boot cli-guest, and attach to its console via root-VM SSH
 ./scripts/build.sh run-cli
 ```
 
@@ -73,8 +75,8 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_pubkey=` launcher key) and mounts `zig-out/storage.img` read-write for immediate QEMU SSH access on port `2222`. |
-| **Live** | `diosix.mode=live` | Mounts a 256 MiB writable `tmpfs` at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` (copying into 768 MiB `tmpfs` and unmounting media during install or `ephemeral` staging) so you can run `dsx host install`. |
+| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_pubkey=` launcher key), gates `hvc0` getty strictly to `dev` mode (with locked `root:!:` in `/etc/shadow`), and mounts root-owned `zig-out/storage.img` read-write for `127.0.0.1:2222` QEMU SSH access. |
+| **Live** | `diosix.mode=live` | Mounts a writable `tmpfs` (`size=50%`) at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` (copying into 768 MiB `tmpfs` and unmounting media during install or `ephemeral` staging) so you can run `dsx host install`. |
 | **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
 | **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a Trivial File Transfer Protocol (TFTP) or HTTP boot server without touching local storage. |
 
@@ -124,21 +126,33 @@ Status: vms=1 | vcpus=4 (1 run, 0 wait, 3 sleep) |
 tail -f zig-out/serial.log
 ```
 
-The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`)
-control credential loading via `DIOSIX_RC_MODE` (`local`, `search`, `defer`, or
-`off`) and `--rc-mode <mode>` (default `local`, checking `./.diosixrc`). Pass
-`--load-rc` (`--rc-mode search`) to walk upward from `$PWD` to `/` (then
-`~/.diosixrc` and `~/.config/diosix/diosixrc`), `--rc-file <path>` to load a
-specific file, `--defer-rc` (`--rc-mode defer`, `run_qemu_ssh.sh` only) to stage
-`/run/diosix/host.diosixrc` without activating it yet, or `--no-rc` (`--rc-mode
-off`) to skip credentials altogether. When found, `run_qemu_ssh.sh` stages the
-file at `/run/diosix/host.diosixrc` (`0600`) over SSH (pinning the session host
-key in `known_hosts`) and runs `dsx agent set-key --key-file
-/run/diosix/host.diosixrc`, while standalone `run-qemu.sh` and `run-diosix.sh`
-pipe it directly to `dsx agent set-key --stdin`
-(`/var/lib/diosix/keys/llm.secret`, mode `0600`). This works identically for
-cloud OpenRouter keys and keyless local LLM servers (Ollama, `llama.cpp`, vLLM,
-or LM Studio over `10.0.2.2`); see
+The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) bind
+SSH port forwarding strictly to `127.0.0.1` and keep QEMU GDB disabled by
+default (`qemu-gdb-port=0`, opt-in bound strictly to `127.0.0.1`). For
+ephemeral QEMU boots without `--known-hosts <path>` (`DIOSIX_KNOWN_HOSTS`),
+each launcher clears any stale port entry, records the new boot's host key in a
+session `known_hosts` file on the initial readiness probe
+(`StrictHostKeyChecking=accept-new`), and enforces `StrictHostKeyChecking=yes`
+for all subsequent commands in that session. Passing `--known-hosts <path>`
+(`DIOSIX_KNOWN_HOSTS`) enforces strict pre-pinned `StrictHostKeyChecking=yes`
+from the very first probe.
+
+Credential loading is controlled by `DIOSIX_RC_MODE` (`off`, `local`, `search`,
+or `defer`) and `--rc-mode <mode>`, defaulting to **`off`** so launchers never
+silently push `.diosixrc` secrets into a VM. Opt in explicitly with
+`--rc-mode local` (checks `./.diosixrc`), `--load-rc` (`--rc-mode search`,
+walks upward from `$PWD` to `/`, then `~/.diosixrc` and
+`~/.config/diosix/diosixrc`), `--rc-file <path>`, or `--defer-rc`
+(`--rc-mode defer`, `run_qemu_ssh.sh` only). In all active opt-in modes
+(`--rc-mode local`, `--rc-mode search`, and `--rc-file <path>`), all launchers
+(`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) pipe `.diosixrc`
+directly over SSH to `dsx agent set-key --stdin`
+(`/var/lib/diosix/keys/llm.secret`, mode `0600`), and `run_qemu_ssh.sh` also
+removes any `/run/diosix/host.diosixrc`. Only `--defer-rc` (`--rc-mode defer`,
+`run_qemu_ssh.sh` only) writes `/run/diosix/host.diosixrc` (`0600`) without
+running `dsx agent set-key`. This works identically for cloud OpenRouter keys
+and keyless local LLM servers (Ollama, `llama.cpp`, vLLM, or LM Studio over
+`10.0.2.2`); see
 [Using local LLMs](cli.md#using-local-llms-ollama-llamacpp-vllm-and-lm-studio).
 
 Type `exit` to close the SSH shell, or run `dsx host poweroff` inside the root
@@ -149,7 +163,9 @@ VM to shut down QEMU cleanly with exit status `0`.
 ## Managing hosts and guests over SSH
 
 Mainline Diosix runs headless so the hypervisor and root VM expose only a
-minimal control surface:
+minimal control surface. SSH connects to the **root VM** only; inner VMs run
+zero SSH daemons and respond to `dsx ctrl` (typed `AF_VSOCK` RPCs), `dsx
+board`, and `dsx console`:
 
 ```bash
 # Connect from your host machine once QEMU boots in developer mode
@@ -159,8 +175,9 @@ ssh -p 2222 root@127.0.0.1
 dsx host info
 dsx run diosix-node --name worker --vcpus 2 --ram 256M
 
-# Jump into the child over SSH or run a single remote command
-dsx ssh worker -- apk info
+# Inspect child health via typed vsock RPC or attach to its serial console
+dsx ctrl worker status
+dsx console worker --dump
 ```
 
 Any guest VM requiring a user interface can bind a web server or remote service
@@ -209,10 +226,15 @@ kernel command-line parameters from the bootloader or flattened device tree
 
 * `diosix.mode=diskless`: Mounts `/var/lib/diosix` purely on `tmpfs` without
   formatting or touching local block devices.
-* `diosix.boot_server=http://<host>:8090`: Instructs
-  `/usr/sbin/diosix-stage-storage` to download `SHA256SUMS`, strictly verify
-  payload digests, and stage `images/diosix-node.elf` into RAM before booting
-  children or serving upstream Alpine packages from `${BOOT_SERVER}/apk`.
+* `diosix.boot_server=https://<host>:8090` (or `http://` on isolated labs):
+  Instructs `/usr/sbin/diosix-stage-storage` to download `SHA256SUMS`, verify
+  it against the mandatory `diosix.sums_digest=` pin, strictly verify payload
+  digests, and stage `images/diosix-node.elf` into RAM before booting children
+  or serving verified Alpine packages from `${BOOT_SERVER}/apk`.
+* `diosix.sums_digest=sha256:<hex>` (or `sha384:<hex>`): Mandatory integrity
+  anchor for diskless network staging; `diosix-stage-storage` fails closed and
+  aborts staging if this parameter is missing, malformed, or does not match the
+  fetched manifest.
 * `diosix.dev_keys=1`: Opts in to staging development Secure Shell (SSH) keys
   (`keys/dev_authorized_keys`) from the boot server for unattended test runs.
 
@@ -254,7 +276,9 @@ Six built-in bundles ship under `swarms/`:
 * `swarms/ha-service-mesh`: three-Steward high-availability web service mesh.
 * `swarms/secops-sentinel`: continuous security operations monitoring triad.
 * `swarms/hello-web`: delegated Hello World web server (`hello-leaf:8088`).
-* `swarms/personal-todo`: `ext4`-persisted Todo web app (`todo-leaf:8088`).
+* `swarms/personal-todo`: Todo web app (`todo-leaf:8088`) backed by a loopback
+  `ext4` image created inside volatile child RAM initramfs (data survives
+  service restarts within a VM run, not host reboots).
 * `swarms/sec-sibling-ctf`: lateral isolation benchmark between siblings.
 * `swarms/sec-nist-beacon`: external egress lockdown test targeting NIST Beacon.
 
@@ -285,8 +309,11 @@ initializes, Root and every child virtual machine (VM) verify each startup
 script against M-mode-sealed Module-Lattice Digital Signature Algorithm
 (ML-DSA-87) and Secure Hash Algorithm 384 (SHA-384) Charter state.
 
-Large language model (LLM) credentials stay off disk images by default so
-built images remain shareable. Provide credentials at runtime over Secure Shell
+Large language model (LLM) credentials stay off disk images by default so built
+images remain shareable. `scripts/compile_swarm.py` refuses symlinks across all
+bundle paths, creates `--key-dir` with mode `0700`, and writes any opt-in
+`--embed-llm-key` payload with mode `0600` (all `DIOSIX_DATA` files are
+packaged root-owned `0:0`). Provide credentials at runtime over Secure Shell
 (SSH) or opt into `--embed-llm-key` only on trusted hosts:
 
 ```bash

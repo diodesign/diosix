@@ -35,13 +35,18 @@ a parent VM's state returns a permission error.
 Each child VM receives a private IP address and defaults to local-only
 networking:
 
-* The parent VM can reach its direct children over SSH for management.
+* Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); parents control direct
+  children through M-mode-verified startup scripts, `dsx board`, `dsx console`,
+  and typed zero-shell `AF_VSOCK` `dsx ctrl` remote procedure calls (RPCs).
 * The M-mode layer-2 (L2) switch stamps each child VM's assigned media access
   control (MAC) address onto outgoing Ethernet frames and drops frames
   addressed to sibling VMs unless a router link is configured.
-* The parent VM's layer-3 (L3) firewall blocks wide area network (WAN)
-  forwarding from child VMs until you explicitly grant internet or router
-  access.
+* The parent VM's layer-3 (L3) firewall enforces MAC-to-IP anti-spoofing,
+  disables IPv6 (`disable_ipv6=1` and `ip6tables` DROP), blocks RFC 1918 and
+  wide area network (WAN) forwarding until explicitly granted, flushes active
+  flows with `conntrack -D` on revocation or isolation, drops inner-VM TCP
+  ports `22` and `8486`, and binds decoy rules strictly to downstream bridge
+  interfaces.
 
 ### Choosing a network mode
 
@@ -102,27 +107,48 @@ network ceiling, and runtime network policy updates persist in `guests.toml`.
 
 ## SSH passkeys and downward management
 
-### Why Diosix disables SSH passwords and keeps private keys out of guests
+### Root-only SSH and zero inner-VM SSH
 
-* Dropbear SSH disables password logins, root password auth, and local/remote
-  TCP port forwarding (`-s -g -j -k`) across all VMs, authenticating remote
-  operators strictly against enrolled public keys while keeping guest systems
-  and the root VM completely decoupled from the physical host serial port.
-* On first boot and whenever `# diosix-clone-id:` changes (or during live clone
-  detection via `diosix-clone-watch`), a guest purges inherited SSH host keys,
-  PQC swarm keys (`swarm_mldsa87`, `swarm_mlkem1024`), `tripwire.secret`,
-  `llm.secret`, staged `.parent_recovery.env` and decoy keys, `fim.sha384`,
-  and passkey files before regenerating fresh keys, re-initializing tripwires
-  and FIM, and reloading `/etc/iptables.conf`. When creating a child VM or
-  seeding an ext4 image via `dsx disk seed` (mounted `loop,nosuid,nodev,noexec`
-  with `O_NOFOLLOW` path confinement), only public keys are staged on state
-  disks.
+* Dropbear SSH runs **strictly on the root VM** (`HAS_PARENT=0`) with explicit
+  non-wildcard interface binds, password and root-password auth disabled, and
+  all local/remote TCP, agent, and X11 forwarding compiled out
+  (`DROPBEAR_*FWD = 0` in [`dropbear-localoptions.h`][db-opts]). Root images
+  lock `root:!:` in `/etc/shadow` and gate `hvc0` serial login strictly to
+  `diosix.mode=dev`, keeping guests completely decoupled from the physical host
+  serial port.
+* Inner VMs (`HAS_PARENT=1`, including child workloads, stewards, and standby
+  root VMs) disable Dropbear completely (`S50dropbear` exits without starting)
+  and omit `dbclient`. `dsx ssh` refuses child VM targets; parents manage inner
+  VMs through M-mode-verified startup scripts (`startup/units/*.sh`),
+  `dsx board`, `dsx console` (with stateful ANSI/OSC sanitization on `--dump`),
+  and typed zero-shell `AF_VSOCK` `dsx ctrl` RPCs.
+* On first boot and whenever `# diosix-clone-id:` changes (polled every 20 ms
+  by `diosix-clone-watch`), a guest quarantines interfaces, reseeds Linux
+  kernel entropy via `dsx reseed-entropy` (`RNDADDENTROPY` + `RNDRESEEDCRNG`),
+  purges inherited secrets and per-node state across 101 path
+  patterns—including PQC swarm keys
+  (`swarm_mldsa87`, `swarm_mlkem1024`), `tripwire.secret`, `llm.secret`,
+  `.parent_recovery.env`, decoy keys, `fim.sha384`, and passkey files—before
+  regenerating fresh keys, re-initializing tripwires and FIM, and reloading
+  `/etc/iptables.conf`. When seeding an ext4 disk via `dsx disk seed`, `dsx`
+  operates in userland via `debugfs` (no host loop mount) with `O_NOFOLLOW`
+  confinement and YAML validation, writing only public metadata.
 * Launching a VM as a steward, confidential guest, or standby root skips parent
-  SSH key injection altogether so the parent VM never stages root SSH access
-  inside the guest, and `dsx ssh` refuses connections to confidential, steward,
-  and standby root targets.
+  control key staging altogether, and both `dsx ctrl` and `dsx snapshot` refuse
+  confidential, air-gapped, and `.jail`-contained targets.
+
+[db-opts]: ../boot/dropbear-localoptions.h
 
 ### Enrolling and verifying keys
+
+`dsx auth enroll --tpm` communicates with `/dev/tpmrm0` using a retrying
+`TPM2_GetRandom` loop and Owner-SRK `TPM2_Create`/`TPM2_Load`/`TPM2_Unseal`
+sealing to protect `passkey_mldsa87` as a `DSXTPM1` sealed blob (failing closed
+when `/dev/tpmrm0` is unavailable). `dsx auth enroll --fido2` enforces
+`verify-required` user verification (`UP|UV`) and monotonic signature counters
+with unique per-enrollment key paths. Note that M-mode platform configuration
+register (PCR) measured boot and `TPM2_Quote` remote swarm attestation are
+**not yet implemented**.
 
 ```bash
 # View authentication status, boot mode, and detected hardware tokens
@@ -137,7 +163,7 @@ dsx auth enroll --pqc --label laptop-pqc
 # Enroll an SSH ECDSA P-384, FIDO2, or Ed25519 public key from a file
 dsx auth enroll --file /root/operator.pub --label laptop-key
 
-# Generate a local TPM 2.0 or FIDO2 hardware-seeded operator key
+# Seal an ML-DSA-87 passkey inside /dev/tpmrm0 or enroll a FIDO2 token
 dsx auth enroll --tpm --label tablet-key
 dsx auth enroll --fido2 --label usb-key
 
@@ -185,25 +211,42 @@ To enforce M-mode governance rules on running VMs, launch your steward VMs with
 `--steward` and an optional standby root VM with `--standby-root`, then seal
 the charter into M-mode:
 
+* M-mode enforces Stage-2 Sv39x4 isolation with synchronous translation
+  lookaside buffer (TLB) shootdowns and strict `tlb_ack_gen` generation checks
+  on H-extension hosts, and fail-closed per-guest physical memory protection
+  (PMP) allowlists with a contiguous M-mode carveout on non-H boards (untrusted
+  PMP guests receive access strictly to their own contiguous RAM block, never
+  `ALL_PHYSICAL_MEMORY`). On 64-bit hosts, vector state is gated to
+  `VLEN <= 256` (`zv*` multi-letter extensions scrubbed when unsupported), and
+  single-core 32-bit RISC-V guests run under hardened dynamic binary
+  recompilation with Sv32 bounds clamping.
 * M-mode blocks parent console, graphical scanout, virtual input, MMIO/IRQ
   passthrough, and network policy overrides against steward VMs and sealed
-  standby root VMs, and once a charter hash is sealed, also blocks foreign
-  memory mapping and denies termination, restarts, containment changes, or
-  quota reductions unless a steward quorum ratifies the action. Once sealed,
+  standby root VMs. When `START` starts any confidential vCPU—or when
+  `SEAL_CHARTER` / `SEAL_MISSION` seals a charter—M-mode synchronously unmaps
+  any pre-boot foreign `DIOSIX_CHILD_MEM_BASE` mappings across all parent harts
+  with TLB shootdowns before denying future foreign mappings. Once sealed,
+  M-mode denies termination, restarts, containment changes, or quota reductions
+  on protected VMs unless a steward quorum ratifies the action, and
   `RESET_STEWARD` only accepts a steward caller with a zero override entry.
+* Calling `DROP_TRUST` permanently revokes both hardware MMIO access and
+  `can_delegate_passthrough` (and rebuilds PMP rules on non-H hosts to remove
+  `ALL_PHYSICAL_MEMORY` RWX).
 * M-mode allows initial pre-boot memory loading for confidential VMs while
-  virtual CPUs remain stopped, then permanently blocks parent console,
-  graphical scanout, virtual input, and foreign memory mapping once any virtual
-  CPU starts, regardless of charter seal state. `dsx ssh` and `dsx snapshot`
-  also reject confidential targets immediately.
+  virtual CPUs remain stopped, then synchronously unmaps foreign parent
+  mappings and permanently blocks parent console, virtual input, and foreign
+  memory mapping once any virtual CPU starts, regardless of charter seal state.
+  `dsx ctrl` and `dsx snapshot` also reject confidential targets immediately.
 * If the active root VM crashes or a quorum of stewards ratifies failover,
   M-mode promotes a warm standby root VM and reparents surviving child VMs
   without rebooting the host. The promoted standby VM's `diosix-clone-watch`
-  daemon detects the transition (`has_parent: false`), configures the top-level
-  external interface, binds the `diosix0` gateway (including `169.254.169.254`),
-  applies router sysctls and root firewall rules, rebinds standby daemons
-  (`:8080`, `:8081`, `:8485`, `:8486`, `:53`), and resets `/etc/resolv.conf` and
-  `/etc/hosts`.
+  daemon detects the transition (`has_parent: false`), invokes `dsx swarm
+  failover-promote` (verifying any signcrypted `ML-KEM-1024` + `ML-DSA-87`
+  state bundle and reconstructing `/run/diosix/guests.toml` from M-mode),
+  configures the top-level external interface, binds the `diosix0` gateway
+  (including `169.254.169.254`), applies router sysctls and root firewall
+  rules, rebinds standby daemons (`:8080`, `:8081`, `:8485`, `:8486`, `:53`,
+  and `diosix-watchdog`), and resets `/etc/resolv.conf` and `/etc/hosts`.
 
 ```bash
 # View charter status, quorum thresholds, and M-mode seal state
@@ -228,18 +271,25 @@ enforces monotonic allowlists (`# diosix-pkg-allow:`) and denylists
 
 * Only packages permitted by both the parent's own ceiling and the child's
   manifest—along with their transitive dependencies not on any denylist—are
-  served (`200 OK`); disallowed requests receive `403 Forbidden`.
+  served (`200 OK`); disallowed requests receive `403 Forbidden`. The proxy
+  caps gzip decompression at 32 MiB to stop gzip bombs, verifies APK Stream-3
+  `datahash` digests and `.SIGN.*` signatures (note: upstream Alpine APK
+  signatures still use RSA/SHA-256 during ecosystem transition), and enforces
+  bounded LRU cache sizes and HTTPS `BOOT_SERVER` fetches.
 * Restricting a child at spawn with `dsx run --packages <list>` or updating it
   at runtime with `dsx pkg allow` / `dsx pkg deny` blocks the child from
   delegating broader package permissions to grandchildren.
 * Only the top-level VM reaches upstream Alpine mirrors when WAN networking is
-  available, while offline boots serve signed packages from the built-in local
-  seed repository (`/var/lib/diosix/apk/`).
-* On `:8080`, `dsx pkg serve` also exposes attenuated `/v1/mission/` endpoints
-  (`manifest.json`, `instructions.md`, `rules.md`, and `skills/<name>/...`)
-  scoped strictly to the caller VM's MAC-bound unit allowlist (`skills` CSV)
-  while reserving the `diosix-*` namespace (eight built-in platform skills plus
-  `references/action-schemas.md`) under `/usr/share/diosix/skills/`.
+  available, while offline boots serve verified packages from the built-in
+  local seed repository (`/var/lib/diosix/apk/`).
+* On `:8080` (and `/run/diosix/pkg.sock` for local `SO_PEERCRED` callers),
+  `dsx pkg serve` exposes attenuated `/v1/mission/` endpoints (`manifest.json`,
+  `instructions.md`, `rules.md`, and `skills/<name>/...`) scoped strictly to
+  the caller VM's MAC-bound unit allowlist (`skills` CSV) while reserving the
+  `diosix-*` namespace (eight built-in platform skills plus
+  `references/action-schemas.md`) under `/usr/share/diosix/skills/`. Child
+  mission sync verifies Charter SHA-384 hashes and pinned `principal_pubkey`
+  digests over every synced file before staging.
 
 ---
 
@@ -248,25 +298,34 @@ enforces monotonic allowlists (`# diosix-pkg-allow:`) and denylists
 Machine mode blocks lateral child-to-child Ethernet frames, VirtIO-vsock
 streams, and Whisper rings unless explicitly chained as a router. To coordinate
 autonomous workloads without covert peer collusion, every parent VM hosts a
-local message board on `diosix0:8485` managed via `dsx board`:
+local message board on `diosix0:8485` (for MAC-authenticated children via
+`ATF_COM|ATF_PERM` ARP entries) and `/run/diosix/board.sock` (for local
+`SO_PEERCRED`-authenticated callers, replacing `127.0.0.1` loopback trust)
+managed via `dsx board`:
 
-* Each incoming post authenticates the sender's CID from its kernel-bound
-  media access control (MAC) address (`02:00:00:00:HI:LO`) on `diosix0`.
+* Each incoming child post authenticates the sender's CID from its kernel-bound
+  media access control (MAC) address (`02:00:00:00:HI:LO`) on `diosix0`, while
+  local processes connect over `/run/diosix/board.sock` where the kernel
+  enforces `SO_PEERCRED` UID attribution.
 * The server rejects child posts targeting any non-zero sibling CID
   (`target_cid != 0`) or parent-only control topics (`task`, `charter`,
   `contract`) with `403 Forbidden` and unknown JSON fields or raw
   control/ANSI escape bytes with `400 Bad Request`; children can only post to
   the parent board (`target_cid = 0`), while the parent can address private
   directives downward to specific children (`dsx board post --to <cid>`).
-* Each message appends to a SHA-256 hash-chained log (`/run/diosix/board.jsonl`,
-  retaining 768 of 1,024 entries on compaction with persisted per-child burst
-  and sliding-window quotas) alongside optional `--inputs` provenance links
-  forming a time-respecting directed acyclic graph (DAG) for `dsx board trace`,
-  while CLI views scrub control characters before terminal output.
-* Children querying `/v1/messages` see only their own upward posts, direct
-  messages from their parent, and genuine downward parent broadcasts; sibling
-  posts (`target_cid = 0` from another child) and peer `charter_vote` entries
-  stay hidden to close covert broadcast channels and voting herd effects.
+* Each message appends to a hash-chained log (`/run/diosix/board.jsonl`) with
+  file-locked reads and writes alongside caller-visible `--inputs` provenance
+  links forming a time-respecting directed acyclic graph (DAG) for `dsx board
+  trace`, while CLI views scrub control characters before terminal output. On
+  compaction, rotated history segments archive to `.1`..`.8` and active chain
+  anchors (`# board-anchor`) are authenticated with keyed **HMAC-SHA384**
+  (`/run/diosix/board.key`) rather than silently discarding history.
+* `/v1/status` and `/v1/messages` are strictly scoped to the caller: children
+  see only their own upward posts, direct messages from their parent, genuine
+  downward parent broadcasts, and per-child `vis_seq`/`vis_prev` cursors;
+  sibling posts (`target_cid = 0` from another child) and peer `charter_vote`
+  entries stay hidden to close covert broadcast channels and voting herd
+  effects.
 * File-locked quarantine holds (`dsx agent hold` and `dsx agent release`)
   record monotonic `fence_seq` watermarks, enforce `.jail` isolation in M-mode,
   reject inference admission and settlement with HTTP `423`, and require
@@ -335,55 +394,76 @@ attack that drops database replicas from three to zero and encrypts storage).
   stamping, 802.1Q virtual local area network (VLAN) tag rejection, and Stage-2
   read-only aperture write guards.
 * The unified `diosix-node.elf` image provides an unprivileged `agent`
-  (`uid=1000`) account and `/usr/sbin/diosix-agent-start` supporting `root`,
-  `sudoer` (`/etc/doas.d/agent.conf`), and `non-sudoer` (`su` plus `setpriv
-  `--nnp` and SUID stripping on `/usr/bin/doas`) modes while
-  `/run/diosix/node-env` and `state.lock` keep root-owned `/run/diosix/agent`
-  protected.
+  (`uid=1000`) account and `/usr/sbin/diosix-agent-start` defaulting to
+  **`non-sudoer`** mode (with optional `sudoer` and `root` modes). Before
+  dropping privileges, the root launcher verifies mission files against the
+  M-mode Charter SHA-384 digest and pinned principal key, prepares
+  `/var/lib/diosix/agent` using `O_NOFOLLOW` `fchown`/`fchmod` (keeping
+  `DIOSIX_DATA` root-owned `0:0`, `/var/lib/diosix/cache/resolved_models.toml`
+  `0644 root:root`, and `/var/lib/diosix/cache/harness_overlay.json`
+  `0640 root:agent`), writes narrowed read-only `/etc/doas.d/agent.conf` rules
+  in `sudoer` mode (blocking `apk`, `rc-service`, and raw `dsx`; omitting
+  `PR_SET_NO_NEW_PRIVS` so SUID `doas` can run) or removes `doas` SUID and
+  enforces checked `prctl(PR_SET_NO_NEW_PRIVS, 1)` (aborting on failure) in
+  `non-sudoer` mode, closes `/dev/diosix`, and switches via
+  `setgroups`/`setresgid`/`setresuid`. Local daemon calls authenticate over
+  `SO_PEERCRED` Unix domain sockets (`/run/diosix/{llm,board,pkg}.sock`)
+  rather than trusting `127.0.0.1` loopback.
 * Children send prompts and thinking tiers (`minimal`, `low`, `medium`, `high`)
   to `POST http://diosix-parent:8081/v1/infer` (authenticated by kernel ARP MAC
   binding), keeping API keys in `/var/lib/diosix/keys/llm.secret` on the root
   VM. Unconfigured children default to zero tokens and zero USD (`429
   quota_exceeded`), while `dsx agent grant` transfers conserved quotas with
   two-phase reservation, tier clamping, per-minute rate limits (`rpm`, `tpm`),
-  and deterministic `steward_models` rotation by caller CID.
+  and deterministic `steward_models` rotation by caller CID. Pinned models and
+  `steward_models` diversity fail closed on upstream errors (because
+  `allow_auto_fallback` defaults to `false`); set `allow_auto_fallback = true`
+  in `/etc/diosix/agent.toml` only when explicitly opting in to
+  `openrouter/auto` fallback routing.
 * Upward child alerts pass through deterministic Observer redaction that strips
   prompt-injection directives, blocks non-self alerts targeting live siblings,
   and constrains repairs under `AlertActionCeiling` (`hold_vm`, `stop_vm`,
-  zero-budget leaf `spawn_vm`, `ssh_child`, and shell-free `sync_http` on ports
-  `>= 1024`), excluding protected VMs. `processBoardTasks` scopes `task` items
-  to matching `target_cid` boundaries so child stewards never re-execute root
-  tasks.
+  zero-budget leaf `spawn_vm`, typed `AF_VSOCK` `dsx ctrl` RPCs, and shell-free
+  `sync_http` on ports `>= 1024`), excluding protected VMs. `processBoardTasks`
+  scopes `task` items to matching `target_cid` boundaries so child stewards
+  never re-execute root tasks.
 * Autonomous action execution bans shell interpreters and runs explicit `argv`
-  vectors against configured `allowed_exec_bins`. Gateway HTTP parsing rejects
+  vectors against configured `allowed_exec_bins` (with `O_NOFOLLOW` file ops
+  and Charter `install_pkg` allowlists). Gateway HTTP parsing rejects
   `Transfer-Encoding`, duplicate `Content-Length`, oversized headers, and CRLF
   header injection; planner and vote parsers coerce or reject untrusted LLM JSON
   safely inside bounded arenas; custom model overrides price at conservative
-  tier ceilings; and `ssh_child` enforces variable and assignment allowlists.
+  tier ceilings; and inner-VM control uses typed zero-shell `AF_VSOCK` RPCs
+  (`dsx ctrl`) and native `kv_service` instead of shell-over-SSH.
 * Root ownership (`0:0`, mode `0755`) on `/run/diosix/agent` isolates daemon
-  controls from `/run/diosix/agent/state`, while checkpoint restores reject
-  `.jail` targets and keep `--init-from` clone vCPUs stopped until RAM pages,
-  cloned identities, and re-intersected Invariant I1 policies are applied.
+  controls from `/run/diosix/agent/state`. Checkpoint saves and restores store
+  `0700`/`0600` files authenticated with `ML-DSA-87` + `SHA-384` (verified
+  fail-closed on `dsx snapshot restore` and `--init-from`, though snapshots are
+  not encrypted at rest unless stored on encrypted host media), reject `.jail`
+  targets, and keep `--init-from` clone vCPUs stopped until RAM pages, cloned
+  identities, and re-intersected Invariant I1 policies are applied.
 * Swarm peer records and failover epochs synchronize under `flock`, separating
   signed sender timestamps (`last_seen_ts`) from receiver-local timestamps
-  (`local_seen_ts`) so ML-DSA-87 signatures remain valid on disk, wrapping
-  fleet proposals in authenticated ML-KEM-1024 + AES-256-GCM envelopes, and
-  allowing zero-stake unsealed hosts to bootstrap `dsx swarm join` while
-  enforcing `principal_pubkey` matching on fleet proposals and stake tallies.
+  (`local_seen_ts`) so ML-DSA-87 signatures remain valid on disk, verifying
+  responder enrollment signatures and `expected_node_pubkey` pinning on join,
+  wrapping fleet proposals in authenticated ML-KEM-1024 + AES-256-GCM envelopes
+  with canonical lowercase hex nonce replay caches, and enforcing
+  `principal_pubkey` matching on fleet proposals and signed v3 stake tallies.
 * Continual Recursive Self-Improvement (CRSI) keeps adaptive agent memory and
   harness state subordinate to the hypervisor trusted computing base (TCB).
-  `dsx agent` stores Self-Improvement Memory (SIM, `sim.json`), overlay knobs
-  (`harness_overlay.json`), and execution traces (`evolve_traces.jsonl`) under
-  `UID 1000` `/var/lib/diosix/agent/` while excluding those paths (and path
-  variants like `//` or `/./`) from autonomous `write_file` mutations. Only
-  `dsx agent sim` and `evolve` modify the overlay after TCB safety checks on
-  instruction text, hard bounds on `ExecutionGatingInterlock` retries
-  (`max_rejections <= 3`) and observation budgets, and trusted trace replay
-  verification. Quarantined `AlertActionCeiling` alert-healing turns never log
-  to `evolve_traces.jsonl`, read-only `dsx_inspect` blocks `sim evolve` and
-  `sim reset`, `carried_from` tracks model/domain shifts deterministically,
-  and `dsx agent release --wipe-agent-state` scrubs SIM, overlay, and traces
-  on `self` and quarantined children.
+  `dsx agent` stores Self-Improvement Memory (SIM, `sim.json`) and execution
+  traces (`evolve_traces.jsonl`) under `UID 1000` `/var/lib/diosix/agent/`
+  while keeping `harness_overlay.json` root-owned (`0640 root:agent`) inside
+  root-owned `/var/lib/diosix/cache/` so `UID 1000` cannot tamper with or
+  unlink it. `sim` validates problem IDs against `^P[1-9][0-9]*$`, escapes XML
+  prompt tags, enforces monotonic `ExecutionGatingInterlock` floors
+  (`max_rejections <= 3`), requires `O_NOFOLLOW` and fail-closed `flock`, and
+  verifies trusted trace replay before committing overlay edits. Quarantined
+  `AlertActionCeiling` alert-healing turns never log to `evolve_traces.jsonl`,
+  read-only `dsx_inspect` blocks `sim evolve` and `sim reset`, `carried_from`
+  tracks model/domain shifts deterministically, and `dsx agent release
+  --wipe-agent-state` scrubs SIM, overlay, and traces on `self` and quarantined
+  children.
 
 ---
 
@@ -400,46 +480,56 @@ lifecycle swaps over SSH.
 Direct hardware delegation carries a critical architectural boundary around
 direct memory access (DMA):
 
-* When M-mode programs a RISC-V input-output memory management unit (IOMMU) page
-  table for a passed-through device, DMA writes initiated by that device stay
-  confined to the desktop VM's Stage-2 physical RAM ranges.
-* Many first-generation 64-bit RISC-V boards—including PineTab-V (StarFive
-  JH7110), HiFive Unleashed (SiFive FU540), PolarFire SoC Icicle, and
-  ClockworkPi DevTerm R-01 (Allwinner D1)—lack a hardware IOMMU protecting
-  platform DMA masters in M-mode. On that silicon, a guest kernel with direct
-  register access to a GPU, display engine, or bus-mastering USB controller can
-  program DMA transfers into arbitrary physical RAM, bypassing Stage-2 page
-  tables and physical memory protection (PMP).
-* Without an IOMMU, treat any VM holding direct DMA device access
-  (`dma_trusted = true` in `/etc/diosix/personal.toml`) as part of the host's
-  trusted hardware perimeter. Swapping desktop VMs from the management VM
-  provides clean crash recovery and environment separation, not hardware
-  security containment against a malicious desktop kernel.
+* **Current hardware IOMMU status:** Full per-stream-ID RISC-V input-output
+  memory management unit (IOMMU) DMA page-table translation is **not yet
+  enabled**. Even when early flattened device tree (FDT) discovery locates a
+  RISC-V IOMMU block, M-mode marks its registers forbidden to guests, programs
+  a fail-closed zeroed 1-level device directory table (DDT), and keeps
+  `hostHasHardwareIommu()` returning `false`.
+* Because `hostHasHardwareIommu()` fails closed today—and because first-
+  generation 64-bit RISC-V boards such as PineTab-V (StarFive JH7110), HiFive
+  Unleashed (SiFive FU540), PolarFire SoC Icicle, and ClockworkPi DevTerm R-01
+  (Allwinner D1) lack a hardware IOMMU—a guest kernel with writable register
+  access to a bus-mastering GPU, display engine, or USB controller can program
+  DMA transfers into arbitrary physical RAM, bypassing Stage-2 page tables and
+  PMP.
+* To remain fail-closed without hardware IOMMU DMA translation, M-mode
+  **mutually excludes** `DMA_TRUSTED` passthrough guests alongside confidential
+  VMs, steward VMs, standby root VMs, and sealed charters or missions. Treat
+  any VM holding `dma_trusted = true` in `/etc/diosix/personal.toml` as part
+  of the host's trusted hardware perimeter.
 * **Diosix Core** and **Diosix Swarm** never assign display or bus-mastering GPU
   hardware to guests and keep VirtIO-GPU emulation disabled by default,
   preserving strict Stage-2 and PMP isolation across untrusted child workloads.
 
 ### Machine-mode passthrough safeguards
 When delegating host memory-mapped input/output (MMIO) controllers or
-interrupts to a child VM, M-mode enforces five containment and teardown rules:
+interrupts to a child VM, M-mode enforces six containment and teardown rules:
 
-* Without an IOMMU, writable host MMIO mappings fail with `SBI_ERR_DENIED`
-  unless the caller creates the child with DMA trust enabled and also passes the
-  per-mapping DMA-trust flag. Read-only MMIO mappings remain permitted without
-  DMA trust for inspect-only hardware windows.
+* Without an active hardware IOMMU (`hostHasHardwareIommu() == false`),
+  writable host MMIO mappings fail with `SBI_ERR_DENIED` unless the caller
+  holds hardware passthrough capability (not revoked by `DROP_TRUST`), no
+  confidential, steward, or standby VM or sealed charter is active, the child
+  was created with `RUN_FLAG_DMA_TRUSTED`, and the call passes
+  `MMIO_PASS_DMA_TRUSTED`. Read-only MMIO mappings remain permitted without DMA
+  trust for inspect-only hardware windows.
 * DMA-trusted child VMs allocate a single contiguous block mapped at matching
   guest physical addresses (GPAs) and host physical addresses (HPAs) so
   scatter-gather DMA descriptors target valid guest RAM directly.
-* M-mode rejects MMIO passthrough requests overlapping hypervisor code or data,
-  physical system RAM, root VM RAM, core local interruptor (CLINT),
-  platform-level interrupt controller (PLIC), UART, the test/poweroff device,
-  child RAM, or virtual child bus windows.
+* M-mode enforces an FDT-derived assignable peripheral allowlist paired with a
+  strict denylist rejecting hypervisor code or data, physical system RAM, root
+  VM RAM, core local interruptor (CLINT), platform-level interrupt controller
+  (PLIC), UART, the test/poweroff finisher, TPM 2.0 TIS (`0xfed40000`), RISC-V
+  IOMMU registers, child RAM, or virtual child bus windows.
 * Only one VM may hold any writable host MMIO window or physical PLIC interrupt
   request (IRQ) at a time.
-* M-mode claims delegated physical IRQs, injects external interrupts into the
-  child's virtual PLIC, forwards the child's end-of-interrupt (EOI) write back
-  to the physical PLIC, and automatically unmaps MMIO windows, masks or
-  completes IRQs, and frees identity RAM when the child exits.
+* M-mode discovers asymmetric M/S PLIC contexts from the host FDT, claims
+  delegated physical IRQs, injects external interrupts into the child's virtual
+  PLIC, forwards the child's end-of-interrupt (EOI) write back to the physical
+  PLIC, and automatically unmaps MMIO windows, masks or completes IRQs, and
+  frees identity RAM when the child exits.
+* Calling `DROP_TRUST` permanently revokes `can_delegate_passthrough` so the
+  caller can no longer map host MMIO or delegate physical IRQs.
 
 ---
 
@@ -474,113 +564,141 @@ safeguards:
 
 ## Post-quantum cryptography and CNSA 2.0 posture
 
-Diosix aligns hypervisor, guest transport, and fleet post-quantum cryptography
-(PQC) with the National Security Agency (NSA) cybersecurity advisory
-`PP-26-4956` (*Immediate Actions to Push Toward Post-Quantum*, December 2026)
-and Commercial National Security Algorithm Suite 2.0 (CNSA 2.0), using National
-Institute of Standards and Technology (NIST) Federal Information Processing
-Standards (FIPS) 203, 204, 180-4, and 197 primitives.
+Diosix targets the National Security Agency (NSA) Commercial National Security
+Algorithm Suite 2.0 (CNSA 2.0) and cybersecurity advisory `PP-26-4956` using
+National Institute of Standards and Technology (NIST) Federal Information
+Processing Standards (FIPS) 203, 204, 180-4, and 197 primitives. Where
+upstream protocols have not yet standardized Level-5 post-quantum suites (root
+VM SSH and upstream Alpine APK repositories), Diosix operates in an explicitly
+audited **CNSA 2.0 transition** profile and never misreports strict readiness.
 
-| Subsystem | Algorithms enforced | Notes and legacy exclusions |
+| Subsystem | Algorithms enforced | Notes and transition status |
 | :--- | :--- | :--- |
-| SSH key exchange (KEX) and ciphers | `mlkem768x25519-sha256` KEX; `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com`, `aes256-ctr`; `hmac-sha2-512` / `hmac-sha2-256` | Compiled into Dropbear via [`dropbear-localoptions.h`](../boot/dropbear-localoptions.h) and enforced by OpenSSH clients; disables `sntrup761`, classical `curve25519`, `ecdh-*`, Diffie-Hellman (DH) groups, 128-bit ciphers, SHA-1, RSA, and DSS. |
-| SSH host and downward keys | CNSA 1.0 `ecdsa-sha2-nistp384` (NIST P-384); FIDO2 `sk-*` and operator `ssh-ed25519` remain accepted for client login | `S50dropbear`, `S50diosix`, and host launchers provision P-384 keys while waiting for Internet Engineering Task Force (IETF) SSH authentication standardization of `ssh-mldsa87`. |
-| TLS 1.3 and key encapsulation mechanism (KEM) groups | TLS 1.3 minimum; `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`; `SecP384r1MLKEM1024`, `X25519MLKEM768`, `MLKEM1024` | Enforced system-wide via [`openssl.cnf`](../tools/overlay-common/etc/ssl/openssl.cnf) (pure PQC/hybrid TLS 1.3 KEM groups only); legacy ciphers (`SSL3`, RC4, DES, 3DES, MD4, IDEA) are compiled out of OpenSSL 3.6.2. |
-| M-mode Charter and Mission root of trust | FIPS 204 `ML-DSA-87` (`2,592`-byte pubkey, `4,627`-byte sig) and FIPS 180-4 `SHA-384` (`48`-byte digest) | Verified inside M-mode `SEAL_MISSION` over the `2,680`-byte canonical preimage (`diosix-mission-mldsa87-v2:`). |
-| Multi-host Swarm mesh (`:8486`) | `ML-DSA-87` peer identities and record signatures; FIPS 203 `ML-KEM-1024` + HMAC-based key derivation function (HKDF) with SHA-384 + FIPS 197 `AES-256-GCM` envelopes | Every `POST /v1/swarm/propose` payload encrypts and authenticates the amended Charter to the target peer's `ML-KEM-1024` public key. |
-| Operator passkey challenge auth | CNSA 2.0 `ssh-mldsa87@diosix.org` and CNSA 1.0 `ecdsa-sha2-nistp384` alongside FIDO2 `sk-*` | Managed by `dsx auth enroll --pqc`, `dsx auth sign`, and `dsx auth verify` (verifiable offline over serial consoles). |
+| TLS 1.3 and key encapsulation mechanism (KEM) groups | TLS 1.3 minimum; `TLS_AES_256_GCM_SHA384`; `SecP384r1MLKEM1024:MLKEM1024`; `mldsa87:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha384` | Enforced system-wide via [`openssl.cnf`](../tools/overlay-common/etc/ssl/openssl.cnf) (strict CNSA 2.0 Level-5; ChaCha20, Level-3 `X25519MLKEM768`, `mldsa65`, P-256, Ed25519, and RSA-SHA-256 are excluded by default). |
+| M-mode Charter, Mission, snapshots, and `guest-shim` | FIPS 204 `ML-DSA-87` (`2,592`-byte pubkey, `4,627`-byte sig) and FIPS 180-4 `SHA-384` (`48`-byte digest) | Verified inside M-mode `SEAL_MISSION` (`diosix-mission-mldsa87-v2:`), snapshot restore (`diosix-snapshot-mldsa87-v1:`), and `guest-shim` `/chosen` `diosix,kernel-sha384` verified boot. |
+| Multi-host Swarm mesh (`:8486`) | `ML-DSA-87` peer identities, v3 stake tallies, and record signatures; FIPS 203 `ML-KEM-1024` + HMAC-based key derivation function (`HKDF-SHA-384`) + FIPS 197 `AES-256-GCM` envelopes | Every `POST /v1/swarm/propose` payload and `failover-sync` bundle encrypts and authenticates under `ML-KEM-1024` + `ML-DSA-87` with canonical hex replay caches. |
+| Tripwire ledger, board archives, and SIEM webhooks | Keyed `HMAC-SHA384` (`X-Diosix-Signature-384`), `SHA-384` FIM, and TLS 1.3 (`https://` / `tls://`) | Tripwire ledger rows, `.1`..`.8` rotation anchors, archived board `# board-anchor` records, and SIEM webhooks all authenticate with `HMAC-SHA384`. |
+| Operator passkey challenge auth | CNSA 2.0 hedged `ML-DSA-87` (`ssh-mldsa87@diosix.org`, domain-separated) with encrypted or TPM-sealed seeds, CNSA 1.0 P-384, and FIDO2 `sk-*` (`UP\|UV` + counter) | Managed by `dsx auth enroll` (`--pqc`, `--tpm`, `--fido2`), `dsx auth sign`, and `dsx auth verify`. |
+| Root-VM Dropbear SSH (transition) | `mlkem768x25519-sha256` KEX; `aes256-gcm@openssh.com`, `aes256-ctr`; `hmac-sha2-512`; CNSA 1.0 P-384 host keys (FIDO2 `sk-*` and `ssh-ed25519` accepted for client login) | Root VM only (inner-VM SSH removed); compiled via [`dropbear-localoptions.h`](../boot/dropbear-localoptions.h) with all forwarding, ChaCha20, `hmac-sha2-256`, classical KEX, RSA, and DSS disabled. Uses Level-3 hybrid KEX and P-384 host auth pending IETF Level-5 SSH standardization. |
+| Alpine APK package indexes (transition) | Bounded gzip + Stream-3 `datahash` + `.SIGN.*` verification | Upstream Alpine Linux APK repositories sign `.SIGN.RSA.*` metadata with classical RSA/SHA-256; Diosix enforces catalog pinning and `.SIGN.*` verification while tracking upstream ecosystem transition. |
 
 Run `dsx host pqc --json` inside any Diosix guest to audit live binary,
-configuration, key-on-disk, and M-mode PQC posture:
+configuration, key-on-disk, and M-mode PQC posture. `dsx host pqc` reports
+`cnsa_2_0_transition_ready` separately from strict `cnsa_2_0_ready` (which
+remains `false` while Level-3 SSH KEX or classical residual keys remain
+active):
 
 ```bash
-# Audit live CNSA 2.0 readiness and plan of action and milestones (POA&M) gaps
+# Audit live CNSA 2.0 transition vs. strict readiness and POA&M gaps
 dsx host pqc --json
 ```
 
-Two residual Action 6 plan of action and milestones (POA&M) items remain by
-design and appear in `dsx host pqc --json`:
+Three residual Action 6 plan of action and milestones (POA&M) items appear in
+`dsx host pqc --json`:
 
 | POA&M identifier | Status and technical rationale |
 | :--- | :--- |
-| `ietf_ssh_auth_pending_mldsa87` | Wire SSH host authentication uses CNSA 1.0 Curve P-384 until the IETF finalizes `ssh-mldsa87` user and host authentication in OpenSSH and Dropbear, while SSH KEX enforces `mlkem768x25519-sha256` exclusively and `dsx auth` already uses `ML-DSA-87`. |
+| `ssh_kex_level3_mlkem768x25519` | Root-VM Dropbear SSH enforces hybrid `mlkem768x25519-sha256` (NIST Level 3) with no classical fallback until Dropbear and OpenSSH adopt Level-5 `ML-KEM-1024` KEX; inner VMs run zero SSH daemons. |
+| `ietf_ssh_auth_pending_mldsa87` | Root-VM wire SSH host authentication uses CNSA 1.0 Curve P-384 until the IETF finalizes `ssh-mldsa87` user and host authentication, while `dsx auth`, M-mode missions, snapshots, and Swarm already use `ML-DSA-87`. |
 | `linux_kernel_monolithic_no_mod_sig` | Guest Linux kernels build `/dev/diosix` statically inside the M-mode-measured `vmdiosix` binary rather than loading external kernel modules at runtime, eliminating unsigned out-of-tree module loading surface. |
 
 ---
 
 ## Honeytoken tripwires, M-mode escape traps, and self-defense
 
-Diosix pairs deterministic M-mode hardware traps, zero-authority parent
-honeytokens, and cooperative in-guest file integrity monitoring (FIM) so
-escape attempts and lateral probing trigger immediate containment without
-altering the hierarchical parent-child VM tree:
+Diosix pairs deterministic M-mode hardware traps, a dedicated non-network
+`diosix-watchdog` process, zero-authority parent honeytokens, and cooperative
+in-guest file integrity monitoring (FIM) so escape attempts and lateral probing
+trigger immediate containment without altering the hierarchical parent-child VM
+tree:
 
+* **Dedicated non-network watchdog (`diosix-watchdog`):** `dsx watchdog` runs
+  as an isolated non-network supervisor process polling M-mode security traps
+  every 250 ms and IDS flow/heartbeat telemetry every 2 seconds, decoupling
+  containment from HTTP/DNS/decoy network daemons so traffic floods or slow
+  clients cannot blind trap draining.
 * **Zero-authority honeytokens:** Parent VMs keep a 256-bit secret in
   `/var/lib/diosix/keys/tripwire.secret`, mint per-child hash-based message
   authentication code (HMAC) SHA-384 tokens (`HMAC-SHA-384`, truncated to 16
   bytes / 32 hex chars, with per-VM nonce binding as
   `sk-dsx-maint-v1-<cid4hex>-<hmac32hex>`), and stage them with unenrolled
-  Curve P-384 decoy OpenSSH keys at
-  `/etc/diosix/.parent_recovery.env` and `/root/.ssh/id_ecdsa_parent_maint`.
-  Choke points (`:8080`, `:8081`, `:8485`, `:8486`) return HTTP `403`
-  before credential lookup, quota reservation, board writes, or upstream LLM
-  calls, and verify per-VM nonces so clones or siblings cannot frame a source
-  VM.
+  Curve P-384 decoy keys at `/etc/diosix/.parent_recovery.env` and
+  `/root/.ssh/id_ecdsa_parent_maint`. Choke points (`:8080`, `:8081`, `:8485`,
+  `:8486`) return HTTP `403` before credential lookup, quota reservation, board
+  writes, or upstream LLM calls, and verify per-VM nonces so clones or siblings
+  cannot frame a source VM.
 * **M-mode escape and port-probe traps:** M-mode pushes
   `EventType.child_security_trap` (`5`) to a dedicated `SecurityEventQueue`
   (`WAIT_EVENT_SECURITY_TRAP_FLAG = 0x4000_0000`) when an untrusted child
   invokes denied privileged supervisor binary interface (SBI) calls
   (`SEAL_CHARTER`, `SEAL_MISSION`, `RESET_STEWARD`, `REQUEST_ROOT_FAILOVER`,
   `MAP_CHILD_MMIO`, `DELEGATE_CHILD_IRQ`, `TERMINATE(CID_PARENT)`, `RUN`
-  escalation flags, or unknown function IDs), faults outside mapped
-  `sv39x4` Stage-2 RAM, sends 802.1Q VLAN or spoofed ARP frames, or sends
-  TCP synchronize (`SYN`) packets to parent ports `:22` or `:8486`.
-  Non-steward children auto-enter `.jail` at three traps or immediately on a
-  Stage-2 guard fault.
-* **Choke-point decoys and vigilant gateways:** `dsx pkg serve` binds
-  cloud instance metadata service (IMDS) IP `169.254.169.254:80` on
-  `diosix0`. All parent HTTP listeners trap `/v1/admin/keys`, `/debug/env`,
-  `/.env`, and `/.git/config`; `:8080` flags denied offensive package
-  queries (`nmap`, `ncat`, `socat`, `tcpdump`, `gdb`, `strace`, `masscan`,
-  `hydra`); and `:8081` scans `POST /v1/infer` prompts for canary leaks.
-* **Epistemic Andon cord:** Confirmed tripwires capture an out-of-guest
-  forensic checkpoint under `/var/lib/diosix/snapshots/`
-  (`<vm>_forensic-c<cid>.snap`, `.snap.mem`, and `.snap.arch`), jail
-  non-steward children, record a fence hold, post `tripwire_fired` on `ops`,
-  and append a `SHA-384` hash-chained record (`source_tier`: `mmode`,
-  `parent_bridge`, `service_vm`, or `guest_self`) to
-  `/var/lib/diosix/tripwire/events.jsonl`.
-* **Cooperative self-defense and zero-trust parents:** `dsx tripwire` builds
-  a boot `SHA-384` FIM baseline in `/var/lib/diosix/tripwire/fim.sha384`,
-  audits `/proc/net/tcp` listeners, posts upward `security_consult` alerts on
-  `topic = "alert"` before `--self-act` or `--self-jail`, and provides the
-  `diosix-self-defense` skill. `AlertActionCeiling` binds every alert to
-  its MAC-authenticated `author_name` so rogue children cannot frame
-  siblings.
+  escalation flags, or unknown function IDs), faults outside mapped `sv39x4`
+  Stage-2 RAM, sends 802.1Q VLAN or spoofed ARP frames, or sends TCP
+  synchronize (`SYN`) packets to parent ports `:22` or `:8486`. Non-steward
+  children auto-enter `.jail` at three traps or immediately on a Stage-2 guard
+  fault.
+* **Choke-point decoys and streaming HTTP DLP:** `dsx pkg serve` binds cloud
+  instance metadata service (IMDS) IP `169.254.169.254:80` on `diosix0`. All
+  parent HTTP listeners trap `/v1/admin/keys`, `/debug/env`, `/.env`, and
+  `/.git/config` with per-CID connection and rate limits; `:8080` flags denied
+  offensive package queries (`nmap`, `ncat`, `socat`, `tcpdump`, `gdb`,
+  `strace`, `masscan`, `hydra`); and `:8081` runs streaming JSON data loss
+  prevention (DLP) without a 256 KiB scan cutoff (failing closed on OOM) to
+  catch canary and secret exfiltration.
+* **Epistemic Andon cord and HMAC-SHA384 ledger:** Confirmed tripwires capture
+  an `ML-DSA-87` + `SHA-384` authenticated out-of-guest forensic checkpoint
+  under `/var/lib/diosix/snapshots/` (bounded by `fstatfs` disk headroom
+  reserves), jail non-steward children, record a fence hold, post
+  `tripwire_fired` on `ops`, and append a keyed **HMAC-SHA384** authenticated
+  record (`source_tier`: `mmode`, `parent_bridge`, `service_vm`, or
+  `guest_self`) to `/var/lib/diosix/tripwire/events.jsonl` with `.1`..`.8`
+  rotation anchors authenticated under `tripwire.secret`. Note the trust
+  boundary: `mmode` and `parent_bridge` rows are out-of-guest relative to the
+  monitored child, whereas `guest_self` FIM/port checks are cooperative
+  in-guest telemetry corroborated by parent/M-mode evidence.
+* **Fail-closed guest FIM and zero-trust parents:** `dsx tripwire` builds a
+  boot SHA-384 FIM baseline in `/var/lib/diosix/tripwire/fim.sha384` covering
+  `/usr/sbin/dsx`, `/usr/sbin/dropbear`, `/etc/passwd`, `/etc/shadow`,
+  `/etc/group`, `/root/.ssh/authorized_keys`, `authorized_passkeys`,
+  `/etc/diosix/*.toml` (including `tripwire.toml`), `/etc/iptables.conf`,
+  `/etc/ssl/openssl.cnf`, `/etc/init.d/*`, and `/etc/doas.d/*`. `dsx tripwire
+  check` fails closed if the baseline is missing or any watched file is deleted
+  or unreadable, audits role-scoped `/proc/net/tcp` listeners, posts upward
+  `security_consult` alerts on `topic = "alert"` before `--self-act` or
+  `--self-jail`, and provides the `diosix-self-defense` skill.
+  `AlertActionCeiling` binds every alert to its MAC-authenticated `author_name`
+  so rogue children cannot frame siblings.
 * **Enterprise SIEM export:** `dsx tripwire siem` streams events tracked via
   `/var/lib/diosix/tripwire/siem.cursor` into Open Cybersecurity Schema
   Framework (OCSF) v1.3.0 `Detection Finding` JSONL, Request for Comments
-  (RFC) 5424 syslog over UDP/TCP, Common Event Format (CEF), and
-  HMAC-SHA256-signed webhook batches (`X-Diosix-Signature-256`) tagged with
-  `source_tier`, MITRE ATT&CK, and MITRE ATLAS metadata.
+  (RFC) 5425 TLS syslog (`tls://` port `6514` by default), Common Event Format
+  (CEF), and **HMAC-SHA384**-signed HTTPS webhook batches
+  (`X-Diosix-Signature-384`) with hostname/IP certificate verification,
+  canonical IPv6 SSRF blocking, stdin secret input, and MITRE ATT&CK / ATLAS
+  metadata.
 * **M-mode flow and heartbeat intrusion detection system (IDS):** `dsx
   tripwire ids` reads `IOCTL_GET_FLOW_STATS` atomic TX/RX counters, flags
   distinct sibling probing (`>= 3` peers as `east_west_lateral_scan`), detects
   rolling 60s `egress_spike_kb` bursts, and tracks child agent `/v1/heartbeat`
-  loss while ignoring stopped or unpulsed VMs.
+  loss while ignoring stopped or unpulsed VMs. IDS runs **alert-only** on
+  protected and steward VMs so telemetry spikes cannot trigger automated denial
+  of governance stewards.
 * **Router-chained decoy service VMs:** `dsx tripwire decoy deploy` launches an
   inert `--net router` VM (`diosix.decoy=1`) serving decoy SSH (`:2222`),
-  Redis (`:6379`), and Vault (`:8088`). Parents enforce a topology ceiling on
-  `POST /v1/tripwire/decoy-report` so a decoy VM can trigger containment only
-  against children chained through it (`upstream_cid == decoy_cid`), returning
-  `403` `decoy_ceiling_denied` for unchained siblings.
+  Redis (`:6379`), and Vault (`:8088`) bound strictly to the downstream bridge
+  interface. Parents enforce a topology ceiling and parent-side evidence
+  corroboration on `POST /v1/tripwire/decoy-report` so a decoy VM can trigger
+  containment only against children chained through it (`upstream_cid ==
+  decoy_cid`), returning `403` `decoy_ceiling_denied` for unchained siblings.
 * **Parent and router DNS canary and exfiltration guard (`diosix0:53`):** Boot
   defaults turn off IPv6 across guest kernels (`CONFIG_IPV6=n`,
-  `ipv6.disable=1`), Dropbear (`-p 0.0.0.0:22`), and M-mode switch inspection
-  (`0x86dd` drops), point child `/etc/resolv.conf` nameservers at
-  `dsx dns serve` on port 53, enforce MAC-IP anti-spoofing, and drop direct
-  `FORWARD` port 53 traffic and sibling L3 hairpinning on routers. Each query
-  undergoes four checks before canonical single-question upstream resolution:
+  `ipv6.disable=1`), `ip6tables` DROP policies, and M-mode switch inspection
+  (`0x86dd` drops), point child `/etc/resolv.conf` nameservers at `dsx dns
+  serve` on port 53 (strictly interface-bound with bounded worker pools and
+  deadlines), enforce MAC-IP anti-spoofing, and drop direct `FORWARD` port 53
+  traffic and sibling L3 hairpinning on routers. Each query undergoes four
+  checks before canonical single-question upstream resolution:
   1. Canary domain suffixes (`canary.diosix.internal`,
      `parent-vault.diosix.internal`, `steward-keys.diosix.internal`, cloud IMDS
      domains, per-child `DIOSIX_RECOVERY_VAULT_HOST`, and custom
@@ -589,16 +707,19 @@ altering the hierarchical parent-child VM tree:
   2. Base32/hex/raw secret-in-QNAME inspection scans sliding windows for
      tripwire and LLM gateway secret prefixes (`T1048.003` / `AML.T0057`),
      firing `.dns_secret_exfil` before any query reaches upstream DNS.
-  3. High-entropy labels, oversized subdomains (`dns_max_label_len`,
+  3. DNS rebinding filters block private/link-local answers on external queries,
+     `.ip6.arpa` PTR and `_acme-challenge` probes undergo heuristic inspection,
+     and high-entropy labels, oversized subdomains (`dns_max_label_len`,
      `dns_max_sub_bytes`), elevated distinct-subdomain rates
      (`dns_max_distinct_subs_per_min`), and `NULL`/`TXT` tunneling triggers
      raise `.dns_tunneling_detected` (`T1071.004`). By default,
      `auto_jail_dns_tunnel` is `false` and escalates to jail after three
      sustained tunneling detections to prevent single-query false positives.
-  4. Per-child `dsx dns allow` allowlists refuse unapproved external domains
-     (`REFUSED`, `.dns_policy_violation`). Router VMs forward detections via
-     `POST /v1/tripwire/dns-report` under the zero-trust ceiling
-     (`upstream_cid == caller_cid`), returning `403` `dns_ceiling_denied`.
+  4. Per-child `dsx dns allow` allowlists fail closed when `"*"` is absent and
+     refuse unapproved external domains (`REFUSED`, `.dns_policy_violation`).
+     Router VMs forward detections via `POST /v1/tripwire/dns-report` under the
+     zero-trust ceiling (`upstream_cid == caller_cid`), returning `403`
+     `dns_ceiling_denied`.
   Note the `--net wan` boundary: blocking direct port 53 stops standard UDP and
   TCP DNS bypasses, but VMs granted `--net wan` can still reach external DNS
   over HTTPS (`:443`), DNS over TLS (`:853`), DNS over QUIC, or raw IP

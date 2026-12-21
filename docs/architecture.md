@@ -68,10 +68,12 @@ This structure gives the hypervisor three properties:
   and `jail`) with lock-free ancestor walks, halting child creation and
   filtering L2, virtual socket, passthrough, governance, and failover actions
   across contained subtrees without freezing sibling branches.
-* Parents can pre-populate a stopped child's RAM from a verified checkpoint
-  snapshot (`--init-from`), re-attenuate network and package policies, stamp a
-  fresh clone identifier before starting vCPUs, and save arbitrary-RAM
-  checkpoints anchored to the guest base GPA.
+* Parents can pre-populate a stopped child's RAM from an ML-DSA-87 + SHA-384
+  authenticated checkpoint snapshot (`--init-from`; snapshots are authenticated
+  with `0700`/`0600` permissions rather than encrypted at rest), re-attenuate
+  network and package policies, stamp a fresh clone identifier and entropy seed
+  before starting vCPUs, and save arbitrary-RAM checkpoints anchored to the
+  guest base GPA.
 
 ### Single hypervisor binary and guest shim
 External bootloaders add large pre-boot codebases and board-specific
@@ -102,8 +104,8 @@ emulated guests through one dispatch path:
 | Aspect | Native H-extension guest (64-bit) | Native PMP fallback (64-bit) | Recompiled guest (32-bit) |
 | :--- | :--- | :--- | :--- |
 | Execution mode | Runs directly in virtual supervisor and virtual user modes. | Runs directly in host S-mode and user mode (U-mode). | Just-in-time (JIT) 64-bit RISC-V blocks with a fallback interpreter. |
-| Memory isolation | Second-stage Sv39x4 paging (2 MiB megapages and 4 KiB demand pages with hardware VMID-tagged TLBs). | M-mode PMP bounds shielding hypervisor memory. | 4,096-entry software translation lookaside buffer (TLB) walking Sv32 page tables within guest RAM. |
-| Memory-mapped input/output (MMIO) | Stage-2 guest page-fault trap and emulate in M-mode. | Direct physical MMIO outside hypervisor memory. | Routed by software TLB load and store helpers to the virtual bus. |
+| Memory isolation | Second-stage Sv39x4 paging (2 MiB megapages and 4 KiB demand pages with hardware VMID-tagged TLBs and synchronous `tlb_ack_gen` shootdowns). | Fail-closed per-guest PMP allowlist isolating each untrusted guest strictly to its contiguous RAM block while denying the contiguous M-mode carveout, host UART, and reserved memory. | 4,096-entry software translation lookaside buffer (TLB) walking Sv32 page tables with 4 MiB superpage and bare direct-map RAM clamping. |
+| Memory-mapped input/output (MMIO) | Stage-2 guest page-fault trap and emulate in M-mode; FDT-derived MMIO allowlist/denylist and asymmetric PLIC contexts for passthrough. | Direct physical MMIO for trusted root only (revoked on `DROP_TRUST`); untrusted guests denied host MMIO via NAPOT catch-all. | Routed by software TLB load and store helpers to the virtual bus. |
 | Interrupt delivery | Hardware virtual external, timer, and software interrupt injection. | Delegated S-mode interrupts. | Checked at block boundaries via virtual CLINT and PLIC state. |
 
 ### Stage-2 megapages and contiguous transfers
@@ -114,8 +116,17 @@ To minimize Stage-2 translation walk depth and page-fault traps:
   and anonymous Stage-2 demand faults whenever RAM quotas permit, falling back
   to 4 KiB pages on partial ranges or fragmented regions.
 * Guest ELF loading and host-to-guest memory copies resolve contiguous Stage-2
-  spans up to 2 MiB per translation while enforcing RAM and hypervisor-shield
-  bounds across every byte touched.
+  spans up to 2 MiB per translation while enforcing Stage-2 read-only/unmapped
+  PTE permissions and hypervisor-shield bounds across every byte touched.
+* When `START` starts a confidential vCPU or `SEAL_CHARTER`/`SEAL_MISSION`
+  seals a charter, M-mode synchronously unmaps any pre-boot parent foreign
+  `DIOSIX_CHILD_MEM_BASE` mappings across all parent harts with Stage-2 TLB
+  shootdowns. Vector context switching gates guest `VS` state to `VLEN <= 256`
+  and scrubs unsupported `zv*` multi-letter extensions from guest DTBs.
+* Per-stream-ID RISC-V input-output memory management unit (IOMMU) DMA
+  translation is not yet enabled (`hostHasHardwareIommu()` fails closed), so
+  M-mode mutually excludes `DMA_TRUSTED` passthrough guests alongside
+  confidential, steward, or standby VMs and sealed charters or missions.
 
 ### Stage-2 MMIO trap-and-emulate
 Mainline Linux and BSD kernels expect standard RISC-V virtual machine
@@ -145,24 +156,31 @@ software interpreter:
 * The translator compiles blocks of up to 64 32-bit instructions into native
   64-bit instructions inside an 8 MiB per-slot code cache, mapping guest
   registers 1:1 onto host general-purpose registers using 32-bit sign-extending
-  instructions and instruction-fence flushes.
+  instructions, wrapping 32-bit PC arithmetic, strict `OP-FP`/`FMA`/`rm==7`
+  decoder traps, and instruction-fence flushes.
 * Guest virtual addresses (GVAs) resolve through a 4,096-entry direct-mapped
-  software TLB backed by a two-level Sv32 page-table walker restricted to the
-  guest's physical RAM pages.
-* Privileged and control and status register (CSR) instructions, cross-page or
-  MMIO memory accesses, and debugger single-steps exit the translated block
-  cleanly into the software interpreter.
+  software TLB backed by a two-level Sv32 page-table walker that clamps both
+  4 MiB superpages and bare direct-mapped accesses to the guest's physical RAM
+  pages, backed by a per-guest load-reserved/store-conditional (LR/SC)
+  reservation table.
+* Privileged and control and status register (CSR) instructions (including
+  virtualized `CYCLE`/`TIME`/`INSTRET` counters and JIT cache flushes on
+  `sfence.vma`, `satp`, `sstatus`, self-`RFENCE`, and vCPU reset), cross-page
+  or MMIO memory accesses, monotonic instruction-slice deadlines, and debugger
+  single-steps exit the translated block cleanly into the software interpreter.
 
 ### Freestanding S-mode guest bootloader shim
 When launching an ISO9660 installer, seeded disk image, or EFI stub (up to
-256 MiB) in a 64-bit child VM, the management tool stages the media into the
-upper half of child RAM alongside a small descriptor header and boots the
-freestanding S-mode shim:
+2 GiB, bounded by assigned child RAM) in a 64-bit child VM, the management tool
+stages the media into the upper half of child RAM alongside a small descriptor
+header and boots the freestanding S-mode shim:
 
-* For ISO9660, FAT32, and ext volumes, the shim locates an ELF or flat RISC-V
-  kernel and optional initial RAM disk, patches the ramdisk bounds and command
-  line into the child device tree blob (DTB), and jumps to the guest kernel in
-  S-mode.
+* For ISO9660, FAT32, and ext4 volumes, the shim performs structured filesystem
+  parsing (no raw-sector kernel scanning), locates an ELF (`PF_X` checked) or
+  flat RISC-V kernel and optional initial RAM disk, verifies any `/chosen`
+  `diosix,kernel-sha384` digest pin fail-closed, patches the ramdisk bounds and
+  command line into the child device tree blob (DTB), and jumps to the guest
+  kernel in S-mode.
 * For self-contained portable executable (PE32+) EFI binaries, the shim maps
   each section and passes a minimal EFI system table header (full UEFI boot
   services callbacks are not yet populated).
@@ -191,17 +209,24 @@ is configured as the other's upstream router VM. Likewise, both VirtIO socket
 tree edges so autonomous child agents cannot establish covert lateral channels.
 
 Any parent VM serves as a local gateway over `diosix0` (`10.0.3.1/24` at depth
-0, stepping to `10.0.<3+depth>.1/24` in nested subtrees), hosting a DNS canary
+0, stepping to `10.0.<3+depth>.1/24` in nested subtrees) and local `SO_PEERCRED`
+Unix domain sockets (`/run/diosix/{llm,board,pkg}.sock`), hosting a DNS canary
 guard (`diosix0:53`), a cloud metadata decoy trap (`169.254.169.254:80`), an
 attenuating `apk` package proxy (`diosix0:8080`), a large language model (LLM)
-inference proxy (`diosix0:8081`), and a hash-chained message board
-(`diosix0:8485`) for its direct children.
+inference proxy (`diosix0:8081`), a hash-chained message board (`diosix0:8485`),
+and an isolated non-network `diosix-watchdog` process for its direct children.
+Inner VMs disable Dropbear SSH (`HAS_PARENT=1`) and accept parent control only
+via typed zero-shell `AF_VSOCK` `dsx ctrl` RPCs and signed startup scripts.
 
 ### VirtIO storage and socket devices
-* The VirtIO block device exposes a RAM-backed virtual disk attached to the
-  guest's staged disk image (read-write in guest RAM) or ISO image (read-only).
+* The VirtIO block device exposes a **volatile RAM-backed** virtual disk
+  attached to the guest's staged disk image (read-write in volatile guest RAM
+  with **no automatic writeback** to host files on `dsx stop`) or ISO image
+  (read-only). Persistent host storage lives on the root VM's `DIOSIX_DATA`
+  volume (`/var/lib/diosix/`).
 * The VirtIO socket device routes strictly parent-child stream packets with
-  hypervisor-verified source CID headers.
+  hypervisor-verified source CID headers (`reset_gen` checked across resets),
+  backing typed zero-shell `dsx ctrl` RPCs.
 * Mainline M-mode omits VirtIO-GPU and VirtIO-Input emulation so hosts stay
   minimal and SSH-first; the legacy zero-copy scanout bridge lives on the `gui`
   branch while userland tools link directly against `libdiosix`.
@@ -307,10 +332,13 @@ flowchart LR
   against persisted per-peer epochs (`swarm-epochs.txt`), and remote stake
   totals clamp to constitutional per-host caps (`max_host_stake_pages`).
 * Parent boards record an append-only, time-respecting provenance directed
-  acyclic graph (DAG) via `--inputs` references and work alongside
-  file-locked quarantine holds that fence both admission and gateway
-  settlement; `dsx agent release <child> --wipe-agent-state` stamps a
-  child-manifest wipe directive consumed by the child agent on its next tick.
+  acyclic graph (DAG) via caller-visible `--inputs` references, archive
+  compacted segments to `.1`..`.8` with keyed **HMAC-SHA384** `# board-anchor`
+  verification, and work alongside file-locked quarantine holds that fence both
+  admission and gateway settlement; `dsx agent release <child>
+  --wipe-agent-state` stamps a child-manifest wipe directive consumed by the
+  child agent on its next tick. Pinned `steward_models` and tier models fail
+  closed unless `allow_auto_fallback = true` is explicitly configured.
 
 ---
 

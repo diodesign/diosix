@@ -22,13 +22,15 @@ configuration files, see [Build system, porting, and debugging](build.md).
 | `/etc/diosix/diosix.toml` | `0644` | Default child VM sizing and runtime policy paths. |
 | `/etc/diosix/edition` | `0644` | Selected edition identifier (`core`, `swarm`, or `personal`). |
 | `/etc/diosix/personal.toml` | `0644` | Desktop guest profile template included in Diosix Personal (`-Dedition=personal`). |
-| `/etc/diosix/catalog.toml` | `0644` | Guest OS and steward VM repository catalog with pinned 64-character SHA-256 digests. |
+| `/etc/diosix/catalog.toml` | `0644` | Guest OS and steward VM repository catalog with pinned 64-character SHA-256 (or 96-character SHA-384) digests. |
 | `/etc/diosix/install.toml` | `0644` | Default disk installation profile for expert provisioning. |
 | `/etc/diosix/charter.toml` | `0644` | Charter defining steward quorum thresholds, workload units, and isolation rules. |
 | `/etc/diosix/agent.toml` | `0644` | Default provider, model, polling interval, and local proxy port for `dsx agent`. |
 | `/etc/diosix/constitution.md` | `0644` | Human- and steward-readable charter rules and operating invariants. |
 | `/etc/diosix/system.toml` | `0644` | Declarative multi-domain topology and service routing policy. |
-| `/var/lib/diosix/keys/` | `0700` | Enrolled operator passkeys and internal management keys (files stored with mode 0600). |
+| `/var/lib/diosix/keys/` | `0700` | Root-owned (`0:0`) enrolled operator passkeys and internal management keys (files stored with mode `0600`; all `DIOSIX_DATA` image files ship root-owned `0:0`). |
+| `/var/lib/diosix/cache/` | `0755` | Root-owned (`0:0`) cache holding `resolved_models.toml` (`0644 root:root`) and CRSI `harness_overlay.json` (`0640 root:agent`) isolated from `UID 1000` mutations. |
+| `/run/diosix/{llm,board,pkg}.sock` | `0660` | Local `SO_PEERCRED` Unix domain sockets authenticating same-host callers by kernel UID (replacing `127.0.0.1` loopback trust). |
 
 ---
 
@@ -109,12 +111,16 @@ dsx host <info [--json]|pqc [--json]|install [options]|reboot|poweroff|shutdown>
   instruction set architecture (ISA), host RAM totals, hypervisor memory
   footprint, and active capability flags. Pass `--json` (`-j`) for JSON output.
 * `host pqc [--json]`: Audits live Commercial National Security Algorithm Suite
-  2.0 (CNSA 2.0) and post-quantum cryptography (PQC) posture across the Dropbear
-  binary (`mlkem768x25519-sha256` key exchange without classical fallbacks),
-  CNSA 1.0 NIST P-384 SSH host and management keys, `/etc/ssl/openssl.cnf` TLS
-  1.3 hybrid groups, M-mode `ML-DSA-87` + `SHA-384` Mission ABI/seal state,
-  Swarm `ML-DSA-87` + `ML-KEM-1024` node keys, enrolled key inventory, and
-  Action 6 plan of action and milestones (POA&M) gaps.
+  2.0 (CNSA 2.0) and post-quantum cryptography (PQC) posture across the root-VM
+  Dropbear binary (`mlkem768x25519-sha256` Level-3 hybrid KEX without classical
+  fallbacks), CNSA 1.0 NIST P-384 SSH host and management keys,
+  `/etc/ssl/openssl.cnf` strict Level-5 TLS 1.3 (`TLS_AES_256_GCM_SHA384`,
+  `SecP384r1MLKEM1024:MLKEM1024`, `mldsa87`), M-mode `ML-DSA-87` + `SHA-384`
+  Mission ABI/seal state, Swarm `ML-DSA-87` + `ML-KEM-1024` node keys, enrolled
+  key inventory, and Action 6 plan of action and milestones (POA&M) gaps
+  (`ssh_kex_level3_mlkem768x25519`, `ietf_ssh_auth_pending_mldsa87`, and
+  `linux_kernel_monolithic_no_mod_sig`). Reports `cnsa_2_0_transition_ready`
+  separately from strict `cnsa_2_0_ready`.
 * `host install [options]`: Partitions an NVMe, VirtIO, or SATA disk with GPT
   boot, state, and data partitions, initializes `/var/lib/diosix` on the data
   partition, and writes `/var/lib/diosix/install.receipt`.
@@ -173,9 +179,9 @@ Capabilities     :
 ---
 
 ### `dsx run`
-Launches an isolated child VM in the background with private SSH networking,
-device tree blob (DTB) generation, and optional manifest staging (alias:
-`dsx create`).
+Launches an isolated child VM in the background with private virtual
+networking, device tree blob (DTB) generation, and optional manifest staging
+(alias: `dsx create`).
 
 ```bash
 dsx run <image|name> [options]
@@ -200,12 +206,14 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
   subtree (defaults to `--ram`, clamped to at least `--ram`).
 * `--disk <name|size>`, `-d <name|size>`: Stages an existing virtual disk by
   name (such as `--disk user-data`), or creates and formats a new ext4 disk up
-  to 256 MiB staged into the upper half of child RAM as `/dev/vda`. Newly
-  created disks are pre-seeded with the default guest kernel, management SSH
-  public key, and NoCloud cloud-init files.
+  to 2 GiB (bounded by assigned child RAM) staged as a **volatile in-RAM copy**
+  into the upper half of child RAM as `/dev/vda` (no automatic writeback to the
+  host file on `dsx stop`). Newly created disks are pre-seeded with the default
+  guest kernel and NoCloud cloud-init files.
 * `--cdrom <iso|path>` (or `--iso <path>`, `--media <path>`): Stages a
-  read-only ISO image of up to 256 MiB into child RAM (mutually exclusive with
-  `--disk` on a single boot).
+  read-only ISO image of up to 2 GiB (bounded by assigned child RAM) into child
+  RAM. Each child boot has a single staged in-RAM media slot; if both `--cdrom`
+  and `--disk` are passed, `--cdrom` takes precedence as the staged payload.
 * `--initrd <path>` (or `--initramfs <path>`): Stages an external initial RAM
   disk into child guest RAM and records its bounds in the child DTB.
 * `--cmdline <args>` (or `--append <args>`, `--bootargs <args>`): Appends
@@ -217,8 +225,8 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
   to `local`, or inferred from `--domain` capabilities):
   * `none`: Air-gaps the VM in M-mode so all network transmission and reception
     is rejected.
-  * `local`: Enables a host-only management link to the parent VM while
-    blocking sibling traffic and wide area network (WAN) internet forwarding.
+  * `local`: Enables a host-only parent link while blocking sibling traffic and
+    wide area network (WAN) internet forwarding.
   * `wan`: Enables outbound WAN network address translation (NAT) forwarding
     through the parent router.
   * `router`: Configures the VM as a layer-3 (L3) routing, filtering, and
@@ -227,8 +235,9 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
 * `--net-via <vm|cid>`: Routes all traffic from this child VM through a
   designated sibling router VM, permitting layer-2 (L2) frames between the two
   VMs while blocking direct WAN bypass and other sibling traffic.
-* `--init-from <snap_id>`: Stages a child's physical RAM pages from a verified
-  snapshot checkpoint while vCPUs remain stopped, re-seeds `# diosix-clone-id:`,
+* `--init-from <snap_id>`: Verifies the snapshot's `ML-DSA-87` + `SHA-384`
+  authenticity fail-closed, stages the child's physical RAM pages while vCPUs
+  remain stopped, re-seeds `# diosix-clone-id:` and `# diosix-clone-seed:`,
   re-attenuates capabilities against parent policy, and starts the VM.
 * `--packages <*|none|pkg1,pkg2>`: Restricts Alpine `apk` packages permitted to
   the child VM (`*` for parent's full ceiling, `none`, or a comma-separated
@@ -244,7 +253,8 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
   conserved child inference allowance and maximum thinking tier (`minimal`,
   `low`, `medium`, or `high`) in the parent's gateway ledger (`0` by default).
 * `--agent-mode <off|root|sudoer|non-sudoer>`: Stamps `# diosix-agent-mode:`
-  into the child's M-mode manifest for `/usr/sbin/diosix-agent-start --auto`.
+  into the child's M-mode manifest for `/usr/sbin/diosix-agent-start --auto`
+  (defaults to `non-sudoer`).
 * `--domain <name>`: Loads settings and policies for `<name>` from
   `/etc/diosix/system.toml`.
 * `--manifest <path>`, `-m <path>`: Path to `system.toml`.
@@ -253,7 +263,10 @@ dsx run --manifest <system.toml> --domain <domain_name> [options]
   (untrusted by default).
 * `--dma-trusted`: Allocates contiguous identity-mapped child RAM for DMA-safe
   hardware passthrough and authorizes writable device mappings when no
-  input-output memory management unit (IOMMU) is present.
+  input-output memory management unit (IOMMU) is present. Because
+  `hostHasHardwareIommu()` fails closed today, M-mode denies `--dma-trusted`
+  whenever any confidential, steward, or standby VM or sealed charter/mission
+  is active.
 * `--mmio <hpa:size[:ro|rw]>`: Maps a page-aligned host memory-mapped
   input/output (MMIO) window into the child VM (`rw` by default; writable
   ranges require `--dma-trusted` unless an IOMMU is active).
@@ -319,7 +332,7 @@ dsx net route <vm|cid> --via <router-vm|cid|root>
   default) or router role to a running child VM (clamped to the parent's own
   network ceiling) and persists the mode to `guests.toml`.
 * `revoke <vm|cid>`: Revokes WAN access from `<vm|cid>`, returning it to
-  `local` (parent SSH only).
+  `local` (parent-child link only).
 * `isolate <vm|cid>`: Air-gaps `<vm|cid>` in M-mode, blocking all packet
   transmission and reception.
 * `route <vm|cid> --via <router-vm|cid|root>`: Chains `<vm|cid>`'s network
@@ -353,37 +366,46 @@ Note: child subtrees are opaque; only direct children are visible.
 ---
 
 ### `dsx ssh`
-Opens an interactive shell or runs a command inside a child VM over SSH using
-the parent's CNSA 1.0 ECDSA P-384 (`ecdsa-sha2-nistp384`) management keypair
-and strict `mlkem768x25519-sha256` key exchange, with only the public key
-staged inside the child (aliases: `dsx login`, `dsx exec`).
+**Inner-VM SSH has been removed.** Dropbear SSH runs strictly on the root VM
+(`HAS_PARENT=0`) for operator login with all forwarding disabled and explicit
+non-wildcard binds; inner VMs (`HAS_PARENT=1`) disable Dropbear completely and
+omit `dbclient`. Invoking `dsx ssh` against any child VM target fails closed
+and directs you to `dsx ctrl` (typed zero-shell `AF_VSOCK` RPCs) or `dsx
+console` (aliases: `dsx login`, `dsx exec`).
 
 ```bash
-dsx ssh [user@]<name|cid> [-- [command...]]
-dsx ssh [--user <username>] <name|cid> [-- [command...]]
+dsx ssh [user@]<self|root> [-- [command...]]
 ```
 
-* `[user@]target`: Remote username (defaults to `root`) and target child VM
-  name or CID.
-* `--user <username>`, `-u <username>`: Specifies the SSH login account.
-* `-- [command...]`: Command to run non-interactively.
+---
 
-Note: `dsx ssh` immediately rejects `confidential`, air-gapped (`--net none`),
-and M-mode `.jail`-contained child VMs before attempting a TCP port 22 login.
+### `dsx ctrl`
+Controls direct child VMs over typed, zero-shell VirtIO-vsock (`AF_VSOCK`)
+remote procedure calls (RPCs) authenticated by M-mode `routeVsockPacket`
+(`src_cid = 0` for the immediate parent). Arbitrary shell commands (`cmd`,
+`argv`, and unknown JSON fields) are unconditionally rejected, and confidential,
+air-gapped (`--net none`), and `.jail`-contained targets are denied.
+
+```bash
+dsx ctrl serve [--daemon]
+dsx ctrl <vm|cid> <health|status|kv_start|kv_stop|reload_unit <unit>>
+```
+
+* `serve [--daemon]`: Runs the child-side `AF_VSOCK` control RPC daemon.
+* `health` / `status`: Queries child liveness and runtime status.
+* `kv_start` / `kv_stop`: Starts or stops the native zero-shell `kv_service`
+  daemon inside the target child VM.
+* `reload_unit <unit>`: Reloads a validated unit identifier without invoking a
+  shell (`route_sync` is managed internally by `dsx net`).
 
 Examples:
 ```bash
-# Open an interactive root shell on child VM 'user'
-dsx ssh user
+# Query health and status of child VM 'worker' over AF_VSOCK
+dsx ctrl worker health
+dsx ctrl worker status
 
-# Log in as 'debian' on child VM 'user'
-dsx ssh debian@user
-
-# Run a command non-interactively
-dsx ssh debian@user -- uname -a
-
-# Connect to child VM 2 by CID
-dsx ssh root@2 -- cat /etc/os-release
+# Reload a specific workload unit inside child CID 2
+dsx ctrl 2 reload_unit edge-http
 ```
 
 ---
@@ -392,16 +414,16 @@ dsx ssh root@2 -- cat /etc/os-release
 Attaches to a child VM's hypervisor serial console, streaming buffered boot
 logs and bidirectional supervisor binary interface (SBI) console input/output
 (I/O) alongside transmit output from the emulated 16550A universal asynchronous
-receiver-transmitter (UART), even when a guest has no network interface or SSH
-server.
+receiver-transmitter (UART), even when a guest has no network interface.
 
 ```bash
 dsx console <name|cid> [--dump|-d]
 ```
 
 * `<name|cid>`: Friendly name or CID (2 or higher) of a direct child VM.
-* `--dump`, `-d`: Prints all buffered output from the child VM's 8 KiB M-mode
-  transmit ring and exits without opening an interactive session.
+* `--dump`, `-d`: Applies stateful ANSI/CSI/OSC/C1 escape sanitization to all
+  buffered output from the child VM's 8 KiB M-mode transmit ring, prints it,
+  and exits without opening an interactive session.
 
 In interactive mode, press `Ctrl+]` to detach and return to the parent shell
 without stopping the child VM.
@@ -522,7 +544,10 @@ Subcommands:
   child manifest containing only the routes `<name>` is allowed to require.
 * `resolve <service_alias> [--manifest <file.toml>]` (or `dsx resolve`):
   Resolves a service alias to its target CID and transport route.
-* `set <cid> <file.toml>`: Stages a manifest in hypervisor memory for `<cid>`.
+* `set <cid> <file.toml>`: Validates `# diosix-*` directives, child `[vm]` TOML
+  syntax, and monotonic parent network, package, and leaf ceilings (failing
+  closed on malformed or privilege-escalating manifests) before staging the
+  manifest in hypervisor memory for `<cid>`.
 
 Examples:
 ```bash
@@ -542,9 +567,12 @@ dsx resolve gui.display -m /tmp/user-child.toml
 ---
 
 ### `dsx disk`
-Manages persistent virtual disk images in `/var/lib/diosix/disks/` (alias:
-`dsx storage`). When passed to `dsx run --disk`, disks up to 256 MiB are staged
-into the upper half of child RAM and exposed as `/dev/vda`.
+Manages virtual disk image files in `/var/lib/diosix/disks/` on the host
+`DIOSIX_DATA` volume (alias: `dsx storage`). When passed to `dsx run --disk`,
+disks up to 2 GiB (bounded by assigned child RAM) are staged as a **volatile
+in-RAM copy** into the upper half of child RAM and exposed as `/dev/vda`;
+writes inside a running child VM do **not** write back to the host `.img` file
+on `dsx stop`.
 
 ```bash
 dsx disk <subcmd> [options]
@@ -552,13 +580,13 @@ dsx disk <subcmd> [options]
 
 Subcommands:
 * `create <name> [--size <size>]`: Creates an ext4 virtual disk image (defaults
-  to `1GiB`) and seeds the default guest kernel, management SSH public key, and
+  to `1GiB`) in userland (`mkfs.ext4`) and seeds the default guest kernel and
   NoCloud cloud-init files.
 * `seed <name> [--hostname <name>] [--ip <ip>] [--pubkey <file>]` (alias:
-  `provision`): Mounts an unattached virtual disk image and writes
-  `/root/.ssh/authorized_keys`, `/etc/hostname`, `/etc/network/interfaces`, and
-  NoCloud cloud-init seed files so distribution images boot ready for
-  `dsx ssh`.
+  `provision`): Updates an unattached ext4 virtual disk image in userland via
+  `debugfs` (no host loop mount, with `O_NOFOLLOW` confinement and YAML
+  validation) to write `/etc/hostname`, `/etc/network/interfaces`, and NoCloud
+  cloud-init seed files.
 * `list` (or `ls`): Lists virtual disks with their size, format, attached VM,
   and file path.
 * `info <name>`: Shows format, capacity, path, and attachment state for a disk.
@@ -571,7 +599,7 @@ Examples:
 # Create a 128 MiB ext4 virtual disk ready for dsx run --disk
 dsx disk create user-data --size 128M
 
-# Seed SSH keys, hostname, static IP, and cloud-init onto a guest disk
+# Seed hostname, static IP, and cloud-init onto a guest disk
 dsx disk seed debian-root --hostname debian-vm --ip 10.0.3.2
 
 # List virtual disks and attached VMs
@@ -591,19 +619,29 @@ dsx disk delete user-data
 
 ### `dsx snapshot`
 Saves, lists, restores, and deletes live child RAM checkpoints and quota
-metadata (including `base_gpa`) in `/var/lib/diosix/snapshots/`.
+metadata (including `base_gpa`) inside `/var/lib/diosix/snapshots/` (`0700`
+directory, `0600` `.snap`, `.snap.mem`, and `.snap.arch` files). Every snapshot
+computes streaming SHA-384 digests of `.mem` and `.arch` signed with the host's
+`ML-DSA-87` node key (`diosix-snapshot-mldsa87-v1:`) and verifies them
+fail-closed on `restore` and `dsx run --init-from`. Snapshots are authenticated
+and host-permission-protected, **not** encrypted at rest; place
+`/var/lib/diosix/snapshots/` on encrypted host storage if at-rest encryption is
+required.
 
 ```bash
 dsx snapshot <subcmd> [options]
 ```
 
 Subcommands:
-* `save <name|cid> [snap_id]` (alias: `create`): Saves a running child VM's
-  RAM pages, `base_gpa`, and quota metadata.
+* `save <name|cid> [snap_id]` (alias: `create`): Checks `fstatfs` free disk
+  headroom (preserving a 64 MiB reserve), saves a running child VM's RAM pages,
+  architectural state, `base_gpa`, and quota metadata with `0600` permissions,
+  and writes an `ML-DSA-87` + `SHA-384` authenticated `.snap` manifest.
 * `list [--json]` (or `ls`): Lists saved snapshots and their target VMs.
-* `restore [vm] <snap_id>`: Restores saved RAM pages and quota limits onto the
-  matching child VM; rejects `.jail` targets and re-attenuates network and
-  package policies against current parent ceilings.
+* `restore [vm] <snap_id>`: Verifies the `.snap` `ML-DSA-87` signature and
+  `SHA-384` digests fail-closed, rejects `.jail` targets, restores saved RAM
+  pages and quota limits onto the matching child VM, and re-attenuates network
+  and package policies against current parent ceilings.
 * `delete [vm] <snap_id>` (or `rm`): Deletes `<snap_id>` and its saved memory
   image.
 
@@ -630,18 +668,22 @@ Subcommands:
   and ISOs with their tier, OS family, and format. Pass `--remote` (`-r`) to
   include remote catalog entries.
 * `catalog [--json]`: Lists entries from `/etc/diosix/catalog.toml` (or the
-  built-in catalog if absent), including distribution ISOs and the steward VM
-  image. You can add custom mirror entries to `/etc/diosix/catalog.toml`.
-* `pull <catalog-id|url> [--name <name>] [--sha256 <hex>]`
+  built-in catalog if absent), including immutable versioned distribution ISOs
+  (rolling mutable URLs such as NetBSD daily snapshots are rejected) and the
+  steward VM image. You can add custom HTTPS or `file://` mirror entries with
+  pinned `sha256` or `sha384` digests to `/etc/diosix/catalog.toml`.
+* `pull <catalog-id|url> [--name <name>] [--sha256 <hex>|--sha384 <hex>]`
   `[--allow-unverified] [--json]` (or `fetch`): Downloads an image by catalog
-  ID or from an `https://`, `http://`, or `file://` URL. Catalog pulls verify
-  the downloaded file against the pinned SHA-256 digest in
-  `/etc/diosix/catalog.toml` and reject mismatches; direct URL pulls require
-  `--sha256 <hex>` unless `--allow-unverified` is passed explicitly.
+  ID or from an immutable `https://` (`--max-redirect=0`) or `file://` URL.
+  Catalog pulls—including local built-in ELFs—verify the file against the
+  pinned SHA-256 or SHA-384 digest in `/etc/diosix/catalog.toml` and exit
+  non-zero on mismatch; direct URL pulls require `--sha256` or `--sha384`
+  unless `--allow-unverified` is passed explicitly.
 * `import <file> [--name <name>]` (or `add`): Copies a local ISO or kernel into
   the image repository.
-* `verify <name> [--sha256 <hex>] [--json]`: Computes the SHA-256 digest of a
-  local image or ISO and verifies it against `--sha256` or its catalog entry.
+* `verify <name> [--sha256 <hex>|--sha384 <hex>] [--json]`: Computes the
+  SHA-256 or SHA-384 digest of a local image or ISO, verifies it against the
+  requested flag or its catalog entry, and exits non-zero on mismatch.
 * `delete <name>` (or `rm`): Removes an image or ISO from the repository.
 
 Examples:
@@ -655,44 +697,53 @@ dsx image pull steward
 # Pull the FreeBSD RISC-V installer ISO
 dsx image pull freebsd-riscv64
 
-# Pull from a custom URL with SHA-256 verification
+# Pull from a custom HTTPS URL with SHA-256 verification
 dsx image pull https://mirror.example.org/diosix/custom-kernel.elf \
     --name custom.elf \
     --sha256 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
 # Import and verify a local ISO
-dsx image import debian-12.0-riscv64-netinst.iso --name debian-12.iso
-dsx image verify debian-12.iso
+dsx image import debian-13.7.0-riscv64-netinst.iso --name debian-13.iso
+dsx image verify debian-13.iso
 
 # List and delete local images
 dsx image list
-dsx image delete debian-12.iso
+dsx image delete debian-13.iso
 ```
 
 ---
 
 ### `dsx install-guest`
-Downloads and verifies an installer ISO (up to 256 MiB), creates a virtual disk
-in `/var/lib/diosix/disks/`, and boots the OS installer in RAM through the
-supervisor-mode (S-mode) guest bootloader shim.
+Downloads and verifies an installer ISO (up to 2 GiB, bounded by assigned child
+RAM), verifies any pre-existing cached ISO fail-closed via `O_NOFOLLOW` against
+its pinned catalog digest (or explicit `--sha256`/`--sha384`), provisions a
+virtual disk file in `/var/lib/diosix/disks/`, and launches the guest through
+the supervisor-mode (S-mode) guest bootloader shim.
 
 ```bash
 dsx install-guest <os-name|iso> [--name <vm>] [--disk <disk>] \
-    [--size <size>] [--vcpus <N>] [--ram <size>]
+    [--size <size>] [--vcpus <N>] [--ram <size>] \
+    [--sha256 <hex>|--sha384 <hex>] [--allow-unverified]
 ```
 
-* `os-name|iso`: Catalog ID or alias (such as `alpine-riscv64` or `freebsd`) or
-  path/name of an `.iso` image up to 256 MiB.
+* `os-name|iso`: Catalog ID, alias (such as `alpine-riscv64`, `debian`, or
+  `freebsd`), or path/name of an `.iso` image up to 2 GiB.
 * `--name <vm>`: Friendly name for the guest VM.
 * `--disk <disk>`: Target disk name in `/var/lib/diosix/disks/` (created if
   absent).
 * `--size <size>`: Target disk size (defaults to catalog size or `4GiB`).
 * `--vcpus <N>`: vCPU count (defaults to catalog count or 2).
 * `--ram <size>`: Logical RAM size (defaults to catalog size or `1024M`).
+* `--sha256 <hex>` / `--sha384 <hex>`: Explicit expected digest for local ISOs
+  not matched in `/etc/diosix/catalog.toml` (required unless
+  `--allow-unverified` is explicitly supplied).
 
-Because each boot stages a single 256 MiB media slot in child RAM, stop the
-installer VM after installation (`dsx stop <vm>`) and launch the installed disk
-directly with `dsx run guest-shim --name <vm> --disk <disk>`.
+> [!NOTE]
+> Each child VM boot stages a single volatile in-RAM media slot (`--cdrom`
+> takes precedence over `--disk` when both are supplied), and child `VirtioBlk`
+> writes do not write back to host files on `dsx stop`. For repeatable
+> host-stored rootfs images, prepare and seed a disk image with `dsx disk seed`
+> and launch it via `dsx run guest-shim --name <vm> --disk <disk>`.
 
 Examples:
 ```bash
@@ -705,7 +756,7 @@ dsx run guest-shim --name alpine --disk alpine-root --ram 512M
 
 ### `dsx auth`
 Manages passkey login, fast identity online 2 (FIDO2) and trusted platform
-module (TPM) 2.0 hardware-seeded keys, QR WebAuthn pairing URIs, and serial
+module (TPM) 2.0 hardware-backed keys, QR WebAuthn pairing URIs, and serial
 challenge-response verification (alias: `dsx passkey`).
 
 ```bash
@@ -721,16 +772,22 @@ Subcommands:
   fingerprint, and label.
 * `enroll [--pqc] [--key-out <path>] [--comment <str>]`
   `[--key <pubkey>|--file <path>|--tpm|--fido2|--qr] [--label <name>] [--json]`:
-  * `--pqc`: Generates a CNSA 2.0 `ML-DSA-87` keypair
-    (`ssh-mldsa87@diosix.org`), saves its 32-byte private seed to `--key-out`
-    (default `/var/lib/diosix/keys/passkey_mldsa87`, mode 0600), and enrolls
-    the public key in `authorized_passkeys` and `/root/.ssh/authorized_keys`.
+  * `--pqc`: Generates a CNSA 2.0 hedged `ML-DSA-87` keypair
+    (`ssh-mldsa87@diosix.org`), saves its private seed to `--key-out` (default
+    `/var/lib/diosix/keys/passkey_mldsa87`, mode `0600`), and enrolls the
+    public key in `authorized_passkeys` and `/root/.ssh/authorized_keys`.
   * `--key` / `--file`: Enrolls an OpenSSH, `ssh-mldsa87@diosix.org`, ECDSA
     P-384, or FIDO2 public key into `authorized_passkeys` and
     `/root/.ssh/authorized_keys`.
-  * `--tpm` / `--fido2`: Generates a local passkey seeded from `/dev/tpmrm0` or
-    `/dev/hidraw*`, saves the private key in `/var/lib/diosix/keys/` with mode
-    0600, and enrolls the public key.
+  * `--tpm`: Mixes `/dev/tpmrm0` `TPM2_GetRandom` retry output into a fresh
+    `ML-DSA-87` seed and seals it under the TPM Owner-SRK via
+    `TPM2_Create`/`TPM2_Load`/`TPM2_Unseal` as a `DSXTPM1` blob in
+    `/var/lib/diosix/keys/passkey_mldsa87` (failing closed if `/dev/tpmrm0` is
+    unavailable). M-mode PCR measured boot and `TPM2_Quote` remote swarm
+    attestation are not yet implemented.
+  * `--fido2`: Invokes `ssh-keygen -t ed25519-sk -O verify-required` with a
+    unique per-enrollment key filename (`UP|UV` user verification and monotonic
+    signature counters enforced) and enrolls the public key.
   * `--qr`: Prints a WebAuthn QR pairing URI containing a fresh 256-bit nonce.
 * `revoke <id|fingerprint|label> [--json]` (aliases: `remove`, `rm`): Removes a
   passkey by 1-based index, SHA-256 prefix, or label from both
@@ -878,9 +935,12 @@ Subcommands:
 * `sync [--branch v3.24] [--repo main] [--arch riscv64] [--port P]`: Fetches
   a fresh `APKINDEX.tar.gz` from `BOOT_SERVER` (on diskless nodes), the
   upstream parent proxy, or the Alpine CDN into `/var/cache/diosix/pkg/`.
-* `serve [--port P] [--daemon]`: Starts the attenuating APK proxy server, which
-  also serves `GET /v1/images/diosix-node.elf` to non-leaf child stewards
-  (`403 Forbidden` when `LEAF_NO_CHILDREN` is set) and per-workload attenuated
+* `serve [--port P] [--daemon]`: Starts the attenuating APK proxy server on
+  `diosix0:8080` and `/run/diosix/pkg.sock` (`SO_PEERCRED`), enforcing a 32 MiB
+  gzip decompression cap, Stream-3 `datahash` + `.SIGN.*` verification, bounded
+  LRU caching, and HTTPS `BOOT_SERVER` upstream fetches. Also serves
+  `GET /v1/images/diosix-node.elf` to non-leaf child stewards (`403 Forbidden`
+  when `LEAF_NO_CHILDREN` is set) and per-workload attenuated, SHA-384-verified
   mission endpoints under `/v1/mission/` (`manifest.json`, `instructions.md`,
   `rules.md`, `skills/<name>/SKILL.md`, and `skills/<name>/<subpath>`).
 
@@ -894,10 +954,13 @@ dsx pkg deny child-sup chrony
 ---
 
 ### `dsx board`
-Posts to and reads from the parent-moderated, SHA-256 hash-chained message
-board (`diosix0:8485`). Child VMs can only post to `target_cid = 0` (`all` or
-`parent`); any attempt by a child VM to message a sibling (`target_cid >= 2`)
-fails with HTTP `403 Forbidden`.
+Posts to and reads from the parent-moderated, hash-chained message board
+(`diosix0:8485` for MAC-authenticated children and `/run/diosix/board.sock` for
+local `SO_PEERCRED` callers). Compaction archives rotated segments to `.1`..`.8`
+with keyed **HMAC-SHA384** `# board-anchor` verification. Child VMs can only
+post to `target_cid = 0` (`all` or `parent`) and see scoped `/v1/status` and
+per-child `vis_seq`/`vis_prev` cursors; any attempt by a child VM to message a
+sibling (`target_cid >= 2`) fails with HTTP `403 Forbidden`.
 
 ```bash
 dsx board <post|list|trace|status|policy|serve> [options]
@@ -934,14 +997,15 @@ dsx board list --topic ops --json
 
 ### `dsx agent`
 Runs and inspects the autonomous node agent and its generic thinking gateway
-(`diosix0:8081` and `127.0.0.1:8081`). Provider configuration reads
-`/etc/diosix/agent.toml`, root-only secrets (`/var/lib/diosix/keys/llm.secret`),
-and environment overrides (`DIOSIX_LLM_PROVIDER`, `DIOSIX_LLM_MODEL`,
-`DIOSIX_LLM_BASE_URL`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`,
-`OPENCODE_BASE_URL`), resolving to OpenRouter, OpenCode, a local server, the
-parent gateway (`http://diosix-parent:8081/v1/infer`), or a deterministic policy
-brain while conserving tokens and micro-USD (`cost_micros_usd`). Guests can also
-launch the daemon with in-guest user hygiene via `/usr/sbin/diosix-agent-start`.
+(`diosix0:8081` for MAC-bound children and `/run/diosix/llm.sock` for local
+`SO_PEERCRED` callers, replacing `127.0.0.1` loopback trust). Provider
+configuration reads `/etc/diosix/agent.toml`, root-only secrets
+(`/var/lib/diosix/keys/llm.secret`), and environment overrides (when permitted
+by `allow_secrets`), resolving to OpenRouter, OpenCode, a local server, the
+parent gateway (`http://diosix-parent:8081/v1/infer`), or a deterministic
+policy brain while conserving tokens and micro-USD (`cost_micros_usd`). Guests
+default to unprivileged `non-sudoer` mode (`UID 1000` with checked
+`prctl(PR_SET_NO_NEW_PRIVS)`) via `/usr/sbin/diosix-agent-start`.
 
 ```bash
 dsx agent <status|ask|chat|skills|skill|set-key|clear-key|models> [options]
@@ -971,9 +1035,9 @@ Subcommands:
   or require `--yes` with `--once`). Supports Up/Down prompt history, Tab
   completion, slash commands (`/help`, `/status`, `/models`, `/skills`,
   `/skill <name> [ref]`, `/contract`, `/board [topic]`, `/thinking [tier]`,
-  `/sim [status|show|evolve|reset]`, `/set-key [key]`, `/clear-key`,
-  `/compact`, `/clear`), a BYOM model/reason usage footer, and exiting via
-  `quit`, `exit`, `:q`, or `Ctrl-D`. In offline
+  `/sim [status|show|evolve|reset]`, `/set-key`, `/clear-key`, `/compact`,
+  `/clear`), a BYOM model/reason usage footer, and exiting via `quit`, `exit`,
+  `:q`, or `Ctrl-D`. In offline
   `policy` mode, `chat` prints a concise supervisor status card without
   exposing raw prompt markup.
 * `skills [--json]`: Lists all eight built-in `diosix-*` platform skills under
@@ -983,27 +1047,26 @@ Subcommands:
   body or a specific safe sub-document (such as `references/action-schemas.md`
   on `diosix-workload-provisioning`) opened with `openat(O_NOFOLLOW)` +
   `statx(AT.EMPTY_PATH)`.
-* `set-key [--provider <P>] [--key-file <path> | --stdin | --key <secret>]`
-  `[--endpoint <url>] [--model <id>] [--thinking <tier>] [--no-probe] [--json]`:
+* `set-key [--provider <P>] [--key-file <path> | --stdin]`
+  `[--endpoint <url>] [--allow-local-endpoint] [--model <id>]`
+  `[--thinking <tier>] [--no-probe] [--json]`:
   Stores upstream provider credentials atomically (`0600`) on a root VM at
-  `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. When invoked with
-  no input flags, auto-discovers piped stdin, `.diosixrc` upward from the
-  working directory, `/root/.diosixrc`, `/etc/diosix/diosixrc`, or
-  `/run/diosix/host.diosixrc`, or prompts interactively with terminal echo off.
-  Parses `.diosixrc` (`OPENROUTER_API_KEY=...`, `PROVIDER=...`,
-  `DIOSIX_LLM_BASE_URL=...`, `DIOSIX_LLM_API_KEY=...`, `LOCAL_LLM_API_KEY=...`,
-  `MODEL=...`, `MINIMAL_MODEL=...`, `LOW_MODEL=...`, `MEDIUM_MODEL=...`,
-  `HIGH_MODEL=...`, `THINKING=...`) or raw key files without exposing secrets
-  in command arguments. Unless `--no-probe` is passed, queries
-  `GET /api/v1/models/user` (OpenRouter) or `GET .../models` (`local` endpoints
-  such as Ollama, `llama.cpp`, or vLLM), caches discovered tier models and
-  pricing at `/var/lib/diosix/agent/resolved_models.toml` (keyed by a SHA-256
-  `key_fp` fingerprint without writing any raw key), and logs `[byom]`
+  `/var/lib/diosix/keys/llm.secret`; rejected on child VMs. Passing `--key/-k`
+  on the command line is explicitly forbidden so secrets never appear in
+  `/proc/<pid>/cmdline`. When invoked with no input flags, auto-discovers piped
+  stdin, trusted `.diosixrc` files, `/root/.diosixrc`, `/etc/diosix/diosixrc`,
+  or `/run/diosix/host.diosixrc`, or prompts interactively with terminal echo
+  off. Unless `--no-probe` is passed, queries `GET /api/v1/models/user`
+  (OpenRouter) or `GET .../models` (`local` endpoints such as Ollama,
+  `llama.cpp`, or vLLM), caches discovered tier models and pricing at root-owned
+  `/var/lib/diosix/cache/resolved_models.toml` (`0644 root:root`, keyed by a
+  SHA-256 `key_fp` fingerprint without writing any raw key), and logs `[byom]`
   decisions to `/var/log/diosix-agent.log`. On `local` providers, probe
   failures warn rather than fail `set-key`.
-* `clear-key [--json]` (alias: `unset-key`): Deletes `/var/lib/diosix/keys/`
-  `llm.secret` and `/var/lib/diosix/agent/resolved_models.toml` on a root VM
-  without removing any staged `/run/diosix/host.diosixrc`.
+* `clear-key [--json]` (alias: `unset-key`): Securely scrubs and deletes
+  `/var/lib/diosix/keys/llm.secret` and
+  `/var/lib/diosix/cache/resolved_models.toml` on a root VM without removing
+  any staged `/run/diosix/host.diosixrc`.
 * `models [--refresh] [--json]`: Shows the active BYOM tier models, pricing
   tier selection reasons (`default tier`, `configured tier override`, `MODEL`
   `override`, `only model allowed by API key`, `remapped to key allowlist`,
@@ -1011,22 +1074,21 @@ Subcommands:
   `parent :8081`, or `offline deterministic policy`), and cached upstream
   catalog preview. Pass `--refresh` on a root VM with an OpenRouter API key or
   `local` provider to re-query `GET /api/v1/models/user` or `GET .../models`
-  and update `/var/lib/diosix/agent/resolved_models.toml`. OpenRouter calls also
-  pass `openrouter/auto` as a secondary route (`"models"` array, or honor
-  `@preset/<slug>`), retry transient upstream HTTP or empty/null completion
-  responses with an `openrouter/auto fallback` within a `240s` local gateway
-  socket budget, settle exact upstream `usage.cost` into micro-USD quotas, and
-  audit every call under `[infer]` in `/var/log/diosix-agent.log`. `local`
-  calls send clean OpenAI-compatible payloads without OpenRouter-only fields
-  and settle at `0` micro-USD (`$0`).
+  and update `/var/lib/diosix/cache/resolved_models.toml`. By default,
+  `allow_auto_fallback = false` so pinned models and `steward_models` fail
+  closed on upstream errors; set `allow_auto_fallback = true` in
+  `/etc/diosix/agent.toml` to opt in to secondary `openrouter/auto` fallback
+  routing within the `240s` gateway budget. `local` calls send clean
+  OpenAI-compatible payloads without OpenRouter-only fields and settle at `0`
+  micro-USD (`$0`).
 * `quota [<vm|cid|self>] [--json]`: Displays resolved provider, conserved
   token, micro-USD, thinking-tier, and per-minute rate limits (`rpm`, `tpm`)
   from `GET /v1/quota` or the gateway ledger.
 * `grant <vm|cid> [--tokens N|+N] [--budget-usd USD|+USD] [--max-thinking T]`
   `[--rpm N] [--tpm N] [--json]`: Delegates or tops up a direct child VM's token
   and USD budget within the caller's available ceiling and syncs child manifest
-  directives (`--tokens` alone suffices when the parent uses a `local`
-  provider).
+  directives (`--rpm 0` and `--tpm 0` are rejected; `--tokens` alone suffices
+  when the parent uses a `local` provider).
 * `hold <vm|cid> [--mode restricted|jail] [--json]`: Applies M-mode subtree
   containment and records a monotonic `fence_seq` quarantine hold enforced at
   gateway admission and settlement (`HTTP 423`).
@@ -1037,48 +1099,63 @@ Subcommands:
   clears its state files before restoring `.normal` mode.
 * `proxy [--port P] [--daemon]`: Starts the HTTP thinking gateway (`POST
   /v1/infer` with optional `"stream": true` SSE, `GET /v1/quota`, and legacy
-  `POST /v1/chat/completions`) on `127.0.0.1` and `diosix0`, binding direct
-  children via kernel MAC ARP state (`240s` socket timeout).
-* `step [--mode sudoer|non-sudoer|root] [--as-root] [--json]`: Runs one
-  reconciliation tick (automatically dropping from `UID 0` to `UID 1000` unless
-  `--mode root` or `--as-root` is given): audits bilateral `[contract.*]`
-  clauses (`principal_contract_breach` on `contract` topic), reconciles bare and
-  skill-driven `[[units]]` drift (including optional `health_port` and
-  `health_expect` HTTP probes under `[contract.agent_delivers]`), syncs
-  attenuated mission files from parent `:8080` `/v1/mission/` on child VMs,
-  polls charter proposals (`VOTE_MISSION` after deterministic checks and live
-  semantic LLM goal/contract review), executes up to 6 Observe-Act-Verify turns
-  scoped by parent vs. child `target_cid` matching with structured
-  `messages[]` tool history, progressive `agentskills.io` disclosure
-  (`read_skill`, `read_skill_ref`), `<harness_adaptations>` prompt injection,
+  `POST /v1/chat/completions`) on `diosix0` (MAC-bound via `ATF_COM|ATF_PERM`)
+  and `/run/diosix/llm.sock` (`SO_PEERCRED`), with `240s` socket timeouts and
+  streaming JSON DLP.
+* `step [--mode non-sudoer|sudoer|root] [--as-root] [--json]`: Runs one
+  reconciliation tick (defaulting to `non-sudoer`, dropping from `UID 0` to
+  `UID 1000` unless `--mode root` or `--as-root` is given, and enforcing
+  checked `prctl(PR_SET_NO_NEW_PRIVS, 1)` strictly in `non-sudoer` mode—omitted
+  in `sudoer` mode so narrowed SUID `doas` rules can run): audits bilateral
+  `[contract.*]` clauses (`principal_contract_breach` on `contract` topic),
+  reconciles bare and skill-driven `[[units]]` drift (including optional
+  `health_port` and `health_expect` HTTP probes under
+  `[contract.agent_delivers]`), syncs Charter SHA-384-verified attenuated
+  mission files from parent `:8080` `/v1/mission/` on child VMs, polls charter
+  proposals (`VOTE_MISSION` after deterministic checks and live semantic LLM
+  goal/contract review), executes up to 6 Observe-Act-Verify turns scoped by
+  parent vs. child `target_cid` matching with structured `messages[]` tool
+  history, progressive `agentskills.io` disclosure (`read_skill`,
+  `read_skill_ref`), `<harness_adaptations>` prompt injection,
   `ExecutionGatingInterlock` verification gates (skipped on offline `policy`
   fallback), bounded output capture + observation masking (`ObsLog` sized by
-  harness overlay budgets), confined `read_file` checks, grounded `topic=task`
-  actions (`spawn_vm`, `hold_vm`, `ssh_child`, `grant_quota`, `report_board`,
-  `delegate_task`), heals unread child `topic=alert` events (blocking
-  cross-sibling spoof alerts and constraining repairs via `AlertActionCeiling`
-  into `repair_receipt`), logs trusted execution traces (`evolve_traces.jsonl`,
-  excluding quarantined alert heals) with SIM outcome backfilling, seals
-  amendments on top-level VMs, and optionally runs `sim_auto_evolve` when tasks
-  complete.
+  harness overlay budgets), confined `O_NOFOLLOW` `read_file` checks, grounded
+  `topic=task` actions (`spawn_vm`, `hold_vm`, `dsx ctrl` vsock RPCs,
+  `grant_quota`, `report_board`, `delegate_task`), heals unread child
+  `topic=alert` events (blocking cross-sibling spoof alerts and constraining
+  repairs via `AlertActionCeiling` into `repair_receipt`), logs trusted
+  execution traces (`evolve_traces.jsonl`, excluding quarantined alert heals)
+  with SIM outcome backfilling, seals amendments on top-level VMs, and
+  optionally runs `sim_auto_evolve` when tasks complete.
 * `sim [status|show|evolve|reset] [options]` (and top-level alias `evolve`):
   Manages Continual Recursive Self-Improvement (CRSI) using SIM (`sim.json`),
-  the trusted computing base (TCB) harness overlay (`harness_overlay.json`),
-  and execution traces (`evolve_traces.jsonl`). `status` reports current gates,
-  observation budgets, active model/domain, and `carried_from` environment
-  transfers; `show [--problem P]` prints tracked problem histories, aliases,
-  and active adaptations; `evolve [--problem P] [--candidates K]
-  [--thinking T] [--dry-run]` proposes up to `K` (1-4, default 2) overlay edits,
-  verifies TCB safety invariants and trusted trace replay before committing;
-  `reset [--keep-memory]` clears overlay and traces (plus `sim.json` unless
-  `--keep-memory` is given). All subcommands accept `--json` (`-j`).
-* `start [--mode sudoer|non-sudoer|root] [--interval S] [--json]` (alias:
-  `restart`): Prepares `/var/lib/diosix/agent` ownership (`1000:1000`, keeping
-  `resolved_models.toml` `0644 root:root`), applies `doas` policy in `sudoer`
-  mode, and launches the background agent daemon cleanly under `UID 1000`.
+  the root-owned trusted computing base (TCB) harness overlay
+  (`/var/lib/diosix/cache/harness_overlay.json`, `0640 root:agent`), and
+  execution traces (`evolve_traces.jsonl`). Enforces `^P[1-9][0-9]*$` problem
+  IDs, XML prompt escaping, monotonic `ExecutionGatingInterlock` floors
+  (`max_rejections <= 3`), `O_NOFOLLOW`, and fail-closed `flock`. `status`
+  reports current gates, observation budgets, active model/domain, and
+  `carried_from` environment transfers; `show [--problem P]` prints tracked
+  problem histories, aliases, and active adaptations; `evolve [--problem P]
+  [--candidates K] [--thinking T] [--dry-run]` proposes up to `K` (1-4, default
+  2) overlay edits, verifying TCB safety invariants and trusted trace replay
+  before committing; `reset [--keep-memory]` clears overlay and traces (plus
+  `sim.json` unless `--keep-memory` is given). All subcommands accept `--json`
+  (`-j`).
+* `start [--mode non-sudoer|sudoer|root] [--interval S] [--json]` (alias:
+  `restart`): Prepares `/var/lib/diosix/agent` ownership (`1000:1000`, using
+  `O_NOFOLLOW` `fchown`/`fchmod`, while keeping
+  `/var/lib/diosix/cache/resolved_models.toml` `0644 root:root` and
+  `/var/lib/diosix/cache/harness_overlay.json` `0640 root:agent`), writes
+  narrowed read-only `/etc/doas.d/agent.conf` rules in `sudoer` mode (blocking
+  `apk`, `rc-service`, and raw `dsx`; omitting `PR_SET_NO_NEW_PRIVS` so SUID
+  `doas` can run) or removes `doas` SUID and enforces checked
+  `prctl(PR_SET_NO_NEW_PRIVS, 1)` in `non-sudoer` mode, and launches the
+  background agent daemon cleanly under `UID 1000` (defaulting to
+  `non-sudoer`).
 * `stop [--json]`: Stops any running background agent daemon cleanly and removes
   `/run/diosix/agent/agent.pid`.
-* `run [--mode sudoer|non-sudoer|root] [--interval S] [--daemon]`: Runs `step`
+* `run [--mode non-sudoer|sudoer|root] [--interval S] [--daemon]`: Runs `step`
   continuously every `S` seconds (default `5`) with automatic `UID 1000`
   privilege drop.
 
@@ -1097,7 +1174,7 @@ Examples:
 dsx agent set-key
 dsx agent set-key --stdin < .diosixrc
 dsx agent clear-key
-dsx agent start --mode sudoer --interval 5
+dsx agent start --mode non-sudoer --interval 5
 dsx agent stop
 dsx agent skills --json
 dsx agent chat
@@ -1139,18 +1216,19 @@ Diosix natively supports local OpenAI-compatible inference servers (`provider =`
        --endpoint http://10.0.2.2:8080/v1/chat/completions \
        --model qwen3:8b
 
-   # Token-protected local endpoint (adds Authorization: Bearer <token>)
-   dsx agent set-key --provider local \
+   # Token-protected local endpoint (pass bearer token over --stdin)
+   printf 'DIOSIX_LLM_API_KEY=local-secret-token\n' | \
+       dsx agent set-key --provider local \
        --endpoint http://10.0.2.2:8000/v1/chat/completions \
-       --key local-secret-token --model qwen3:8b
+       --stdin --model qwen3:8b
    ```
 
-   You can also store local settings in `~/.diosixrc` on your host so QEMU
-   launchers stage them automatically into `/run/diosix/host.diosixrc`, or set
-   per-tier models permanently in `/etc/diosix/agent.toml`:
+   You can also store local settings in `~/.diosixrc` on your host and opt in
+   to staging them with `--rc-mode search` (or `--rc-file`), or set per-tier
+   models permanently in `/etc/diosix/agent.toml`:
 
    ```toml
-   # Host ~/.diosixrc (staged automatically by ./scripts/build.sh run)
+   # Host ~/.diosixrc (opt-in via --rc-mode search or --rc-file)
    DIOSIX_LLM_PROVIDER=local
    DIOSIX_LLM_BASE_URL=http://10.0.2.2:11434/v1/chat/completions
    # Omit DIOSIX_LLM_MODEL to map minimal/low/medium/high from /v1/models
@@ -1170,8 +1248,8 @@ Diosix natively supports local OpenAI-compatible inference servers (`provider =`
    # Delegate token-only budgets to isolated child VMs (no --budget-usd needed)
    dsx run diosix-node --name local-worker --ram 128M --leaf
    dsx agent grant local-worker --tokens 50000
-   dsx ssh local-worker -- dsx agent ask "Check local disk usage" --json
    dsx agent quota local-worker --json
+   dsx ctrl local-worker status
    ```
 
    Child VMs keep calling the parent thinking gateway at
@@ -1199,7 +1277,8 @@ access to port `8486` over `diosix0` to preserve strict tree isolation).
 
 ```bash
 dsx swarm <status|serve|join|enroll-peer|allow-peer|propose|sync|
-  bootstrap|guest-init|resources|validate-appliance> [options]
+  failover-sync|failover-promote|bootstrap|guest-init|resources|
+  validate-appliance> [options]
 ```
 
 Subcommands:
@@ -1229,6 +1308,16 @@ Subcommands:
   an authenticated `ML-KEM-1024` + HKDF-SHA-384 + AES-256-GCM envelope signed
   by the sender's `ML-DSA-87` identity key.
 * `sync [--json]`: Refreshes peer liveness and state across the local peer list.
+* `failover-sync --standby-kem <hex|file> [--out P] [--json]`: Seals critical
+  root state under `/var/lib/diosix/` into an authenticated `ML-KEM-1024` +
+  `ML-DSA-87` signcrypted bundle (`/var/lib/diosix/failover/standby-bundle.pqc`
+  by default) encrypted to the standby root VM's `ML-KEM-1024` public key.
+* `failover-promote [--bundle P] [--root-pub P] [--kem-key P]`
+  `[--state-dir D] [--guests-out P] [--json]`: Reconstructs
+  `/run/diosix/guests.toml` authoritatively from M-mode for all reparented
+  direct children and verifies and restores any present signcrypted failover
+  state bundle fail-closed (succeeding cleanly if no bundle was staged, and
+  failing closed if a staged bundle is tampered or corrupt).
 * `bootstrap [--json]`: Bootstraps a Swarm Appliance on Root by syncing
   `swarm.toml` LLM settings, executing verified `startup/root.sh`, spawning
   Stewards with proportional quotas, and sealing the Charter and bundle in
@@ -1293,10 +1382,11 @@ dsx personal switch workstation
 
 ### `dsx tripwire`
 Manages per-child inert honeytokens, drains M-mode security trap events,
-verifies the `SHA-384` tripwire ledger, exports alerts to security information
-and event management (SIEM) sinks, inspects M-mode intrusion detection system
-(IDS) flow telemetry, and manages in-VM file integrity monitoring (FIM) and
-router-chained decoy VMs.
+verifies the keyed **HMAC-SHA384** tripwire ledger (with `.1`..`.8` rotation
+anchors), exports alerts to TLS-enforced security information and event
+management (SIEM) sinks, inspects M-mode intrusion detection system (IDS) flow
+telemetry (alert-only on protected and steward VMs), and manages fail-closed
+in-VM file integrity monitoring (FIM) and router-chained decoy VMs.
 
 ```bash
 dsx tripwire <subcommand> [options]
@@ -1304,7 +1394,7 @@ dsx tripwire <subcommand> [options]
 
 Subcommands:
 * `status [--json]`: Displays tripwire HMAC secret status, FIM baseline
-  presence, `SHA-384` ledger chain validity, self `security_traps`, and
+  presence, HMAC-SHA384 ledger chain validity, self `security_traps`, and
   per-child M-mode containment modes and trap counts.
 * `seed <vm|cid> [--json]`: Mints and stages an inert `sk-dsx-maint-v1-*`
   honeytoken header inside the target child VM's hypervisor manifest.
@@ -1313,31 +1403,39 @@ Subcommands:
   without printing secret key material.
 * `init-guest [--json]`: Materializes staged guest recovery bait files and
   initializes `/var/lib/diosix/tripwire/fim.sha384` at guest boot.
-* `fim <--init|--check> [--json]`: Initializes or checks the local `SHA-384`
-  baseline covering `/usr/sbin/dsx`, `/etc/passwd`, `/etc/group`,
+* `fim <--init|--check> [--json]`: Initializes or checks the fail-closed local
+  SHA-384 baseline covering `/usr/sbin/dsx`, `/usr/sbin/dropbear`,
+  `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/root/.ssh/authorized_keys`,
+  `authorized_passkeys`, `/etc/diosix/*.toml` (including `tripwire.toml`),
   `/etc/iptables.conf`, `/etc/ssl/openssl.cnf`, `/etc/init.d/*`, and
   `/etc/doas.d/*`.
-* `check [--self-act] [--self-jail] [--json]`: Audits local FIM hashes,
-  unexpected `TCP_LISTEN` ports in `/proc/net/tcp`, and canary file integrity.
+* `check [--self-act] [--self-jail] [--json]`: Audits fail-closed local FIM
+  hashes (missing baselines or deleted/unreadable files fail closed),
+  role-scoped `TCP_LISTEN` ports in `/proc/net/tcp`, and canary file integrity.
   With `--self-act`, logs a `guest_self` event, posts a `security_consult`
   alert upward to `diosix-parent:8485`, and sets self containment to
   `restricted` (or `jail` with `--self-jail`).
 * `poll [--json]`: Drains queued M-mode `child_security_trap` events and runs
   the forensic Andon cord on offending children.
-* `events [--json]`: Verifies the `SHA-384` hash chain of
-  `/var/lib/diosix/tripwire/events.jsonl` and lists recorded tripwire events.
+* `events [--json]`: Verifies the keyed HMAC-SHA384 chain (and `.1`..`.8`
+  rotation anchors) of `/var/lib/diosix/tripwire/events.jsonl` and lists
+  recorded tripwire events.
 * `siem [--flush|--status|--format <ocsf|syslog|cef>] [--json]`: Exports
   events beyond `/var/lib/diosix/tripwire/siem.cursor` as Open Cybersecurity
   Schema Framework (OCSF) v1.3.0 `Detection Finding` (`class_uid = 2004`)
-  JSONL, RFC 5424 syslog (`[diosix@59321 ...]`), Common Event Format (CEF), or
-  HMAC-SHA256-signed HTTP(S) webhook batches configured in
-  `/etc/diosix/tripwire.toml`.
+  JSONL, RFC 5425 TLS syslog (`tls://` port `6514` by default), Common Event
+  Format (CEF), or **HMAC-SHA384**-signed HTTPS webhook batches
+  (`X-Diosix-Signature-384`) configured in `/etc/diosix/tripwire.toml` with
+  certificate hostname/IP verification, canonical IPv6 SSRF blocking, and
+  stdin secret loading.
 * `ids [--scan] [--json]`: Queries M-mode `FlowStatsArgs` TX/RX counters,
   sibling lateral-probe bitmasks, and child `/v1/heartbeat` ages, optionally
-  running an immediate rolling-window egress spike and heartbeat-timeout scan.
+  running an immediate rolling-window egress spike and heartbeat-timeout scan
+  (alert-only on protected and steward VMs).
 * `decoy <deploy|serve|status> [options]`: Deploys a router-chained decoy
   service VM (`--net router --cmdline diosix.decoy=1`), runs inert listeners
-  (`:2222`, `:6379`, `:8088`), or displays registered decoy VM status.
+  (`:2222`, `:6379`, `:8088`) bound strictly to the downstream bridge interface,
+  or displays registered decoy VM status.
 * `dns <subcommand> [options]`: Alias for `dsx dns`, managing the parent and
   router Domain Name System (DNS) canary and exfiltration guard on port 53.
 
@@ -1352,6 +1450,50 @@ dsx tripwire ids --scan --json
 dsx tripwire decoy deploy --name decoy-gw --json
 dsx dns status --json
 ```
+
+---
+
+### `dsx watchdog`
+Runs and inspects the isolated non-network security watchdog process
+(`diosix-watchdog`, alias `dsx diosix-watchdog`). The watchdog drains M-mode
+`child_security_trap` queues every 250 ms and runs IDS flow/heartbeat scans
+every 2 seconds in a dedicated process decoupled from HTTP, DNS, and decoy
+network daemons so traffic floods or slow clients cannot blind containment.
+
+```bash
+dsx watchdog <serve [--daemon]|--daemon|--once|status> [--json]
+```
+
+* `serve [--daemon]` / `--daemon`: Starts the non-network watchdog loop
+  (recording `/run/diosix/watchdog.pid` and logging to
+  `/var/log/diosix-watchdog.log`).
+* `--once [--json]`: Executes a single trap-drain and IDS scan tick and prints
+  event counts.
+* `status [--json]`: Reports whether `diosix-watchdog` is running, its PID, and
+  configured polling intervals.
+
+---
+
+### `dsx reseed-entropy`
+Reseeds the guest Linux kernel cryptographic random pool from M-mode
+`/chosen/rng-seed` and clone manifest entropy (`RNDADDENTROPY` and
+`RNDRESEEDCRNG`), or runs the fast 20 ms clone and failover watcher used by
+`/usr/sbin/diosix-clone-watch`.
+
+```bash
+dsx reseed-entropy [--strict]
+dsx reseed-entropy --watch <prev_clone_id>
+dsx reseed-entropy --validate-hostname <host>
+dsx reseed-entropy --validate-ipv4 <ip>
+```
+
+* `--strict`: Fails non-zero unless an independent hardware or M-mode entropy
+  source contributes to the reseed.
+* `--watch <prev_clone_id>`: Polls M-mode parent status and `# diosix-clone-id:`
+  every 20 ms, quarantining network interfaces and signaling daemons immediately
+  upon snapshot clone detection or standby root failover promotion.
+* `--validate-hostname <host>` / `--validate-ipv4 <ip>`: Validates an RFC 1123
+  hostname or IPv4 literal for shell init scripts.
 
 ---
 
@@ -1370,16 +1512,18 @@ dsx dns canary [--list] [--add <domain>] [--remove <domain>] [--json]
 dsx dns query <domain> [--server <ip>] [--type <qtype>] [--tcp] [--json]
 ```
 
-* `serve`: Binds both UDP and TCP sockets on `<bind>:<port>` (defaulting to
-  `0.0.0.0` bound to `diosix0`, `127.0.0.1` on `lo` when `diosix0` is absent
-  on non-routers, or `0.0.0.0` on router VMs; pass `--dev <if>` to bind a
-  specific interface with `SO_BINDTODEVICE`), answers `/etc/hosts` entries
+* `serve`: Binds both UDP and TCP sockets on `<bind>:<port>` (strictly
+  interface-bound via `SO_BINDTODEVICE`, defaulting to `diosix0`, `lo` when
+  `diosix0` is absent on non-routers, or `--dev <if>` on router VMs, with
+  bounded worker pools and socket deadlines), answers `/etc/hosts` entries
   locally (returning `NOERROR` with `0` answers on `AAAA` queries so clients do
-  not leak internal names upstream), canonically re-serializes single-question
-  queries to `[dns]` `dns_upstream` in `/etc/diosix/tripwire.toml` (or host
-  `/etc/resolv.conf` nameservers), and forwards router-VM detections to the
-  parent `POST /v1/tripwire/dns-report` endpoint. `auto_jail_dns_tunnel`
-  defaults to `false`, escalating to jail after three sustained detections.
+  not leak internal names upstream), filters DNS rebinding responses, inspects
+  `.ip6.arpa` PTR and `_acme-challenge` probes, fails closed when `"*"` is
+  absent, canonically re-serializes single-question queries to `[dns]`
+  `dns_upstream` in `/etc/diosix/tripwire.toml` (or host `/etc/resolv.conf`
+  nameservers), and forwards router-VM detections to the parent
+  `POST /v1/tripwire/dns-report` endpoint. `auto_jail_dns_tunnel` defaults to
+  `false`, escalating to jail after three sustained detections.
 * `status [--json]`: Shows daemon running state, active upstream resolver,
   query totals, local hits, forwarded replies, policy refusals, tripwires fired,
   and configured canary rule count.
@@ -1412,8 +1556,9 @@ dsx dns query dl-cdn.alpinelinux.org --server 10.0.3.1 --json
 ---
 
 ### `dsx drop-trust`
-Permanently drops hardware trust for the calling VM, unmapping host physical
-MMIO pages and disabling direct hardware interrupt routing.
+Permanently drops hardware trust and `can_delegate_passthrough` for the calling
+VM, unmapping host physical MMIO pages, disabling direct hardware interrupt
+routing, and removing `ALL_PHYSICAL_MEMORY` RWX on PMP fallback hosts.
 
 ```bash
 dsx drop-trust

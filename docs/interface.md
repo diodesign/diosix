@@ -118,6 +118,8 @@ for the optional `gui` branch and return `SBI_ERR_NOT_SUPPORTED` on mainline.
 | `DELEGATE_CHILD_IRQ` | `34` | Delegate or release a physical PLIC IRQ to a child VM |
 | `CONTAINMENT` | `35` | Query or update bidirectional subtree containment mode |
 | `SNAPSHOT` | `36` | Pause, resume, save, or restore child vCPU and device state |
+| `GET_ENTROPY` | `37` | Read fresh cryptographic bytes from M-mode SHA-384 DRBG |
+| `LIST_CHILDREN` | `38` | Enumerate active direct child VMs in paginated batches |
 
 ---
 
@@ -135,9 +137,11 @@ under a sealed charter without steward quorum ratification.
 #### `YIELD` (`FID 1`) and `DROP_TRUST` (`FID 3`)
 * `YIELD`: Gives up the current vCPU's remaining time slice so other runnable
   vCPUs can execute. Returns `SBI_SUCCESS`.
-* `DROP_TRUST`: Permanently revokes hardware trust for the calling VM,
-  unmapping host physical MMIO and disabling direct hardware interrupt routing.
-  Returns `SBI_SUCCESS`.
+* `DROP_TRUST`: Permanently revokes hardware trust and
+  `can_delegate_passthrough` for the calling VM, unmapping host physical MMIO,
+  disabling direct hardware interrupt routing, and—on PMP fallback hosts—
+  rebuilding PMP rules to remove `ALL_PHYSICAL_MEMORY` RWX and confine the VM
+  to its own contiguous RAM block. Returns `SBI_SUCCESS`.
 
 #### `RUN` (`FID 4`)
 Loads an ELF image into a child VM and resets its primary vCPU to the entry
@@ -245,7 +249,11 @@ GPA space for image loading or shared-memory inter-process communication (IPC):
   (`MapChildMemArgs`), mapping writable pages inside the child's RAM bounds
   while excluding read-only Stage-2 apertures such as `SCANOUT_MAP_GPA_BASE`.
   Returns `SBI_SUCCESS` and mapped byte count in `a1`, or `SBI_ERR_DENIED` if
-  the child is confidential (with any started vCPU) or targets read-only pages.
+  the child is confidential (with any started vCPU), a sealed steward/standby
+  root, or targets read-only pages. When `START` starts a confidential vCPU or
+  `SEAL_CHARTER`/`SEAL_MISSION` seals a charter, M-mode synchronously unmaps
+  all pre-boot parent `DIOSIX_CHILD_MEM_BASE` foreign mappings across all
+  parent harts with Stage-2 TLB shootdowns (`tlb_ack_gen`).
 * `UNMAP_CHILD_MEM`: `a0` points to `struct unmap_child_mem_args`
   (`UnmapChildMemArgs`). Returns `SBI_SUCCESS` on success.
 
@@ -330,11 +338,15 @@ M-mode ring buffers connecting parents with direct child stewards:
   running stake totals in the descriptor and returns `SBI_SUCCESS`.
 
 #### Device passthrough hypercalls
-Only callers holding physical hardware trust (`is_trusted` or
-`has_host_passthrough`) may invoke `MAP_CHILD_MMIO` or `DELEGATE_CHILD_IRQ` on
-direct `riscv64` H-paging child VMs (other callers receive `SBI_ERR_DENIED`).
-M-mode automatically unmaps delegated MMIO and releases delegated interrupt
-requests (IRQs) when a child VM exits or is terminated.
+Only callers holding physical hardware trust and unrevoked
+`can_delegate_passthrough` (`DROP_TRUST` revokes both permanently) may invoke
+`MAP_CHILD_MMIO` or `DELEGATE_CHILD_IRQ` on direct `riscv64` H-paging child VMs
+(other callers receive `SBI_ERR_DENIED`). Because full per-stream-ID RISC-V
+IOMMU DMA translation is not yet enabled (`hostHasHardwareIommu()` fails closed
+to `false` today), M-mode mutually excludes `DMA_TRUSTED` creation and writable
+passthrough alongside confidential, steward, or standby VMs and sealed charters
+or missions. M-mode automatically unmaps delegated MMIO and releases delegated
+interrupt requests (IRQs) when a child VM exits or is terminated.
 * `MAP_CHILD_MMIO` (`FID 33`): Reads a 40-byte `MapChildMmioArgs` descriptor at
   GPA `a0` and executes one of two modes based on `flags`:
   * `MMIO_PASS_QUERY_RAM` (`1 << 2`): Writes the child's base GPA (`child_gpa`),
@@ -345,19 +357,22 @@ requests (IRQs) when a child VM exits or is terminated.
     maximum 256 MiB) at `child_gpa` inside the child's stage-2 page table. When
     `MMIO_PASS_READ_ONLY` (`1 << 0`) is clear and no hardware IOMMU is active,
     M-mode requires both `RUN_FLAG_DMA_TRUSTED` on the child and
-    `MMIO_PASS_DMA_TRUSTED` (`1 << 1`) on the call. M-mode blocks mappings
-    overlapping hypervisor code or data, system RAM, root VM RAM, physical core
-    local interruptor (CLINT), platform-level interrupt controller (PLIC), UART,
-    test/poweroff device, or virtual child bus windows, and enforces exclusive
-    ownership across guests for writable regions.
+    `MMIO_PASS_DMA_TRUSTED` (`1 << 1`) on the call. M-mode enforces an
+    FDT-derived assignable peripheral allowlist paired with a strict denylist
+    blocking hypervisor code or data, system RAM, root VM RAM, physical core
+    local interruptor (CLINT), platform-level interrupt controller (PLIC),
+    UART, test/poweroff finisher, TPM 2.0 TIS (`0xfed40000`), RISC-V IOMMU
+    registers, or virtual child bus windows, and enforces exclusive ownership
+    across guests for writable regions.
 * `DELEGATE_CHILD_IRQ` (`FID 34`): Reads a 24-byte `DelegateChildIrqArgs`
   descriptor at GPA `a0` (physical PLIC source `1..1023`, virtual PLIC source
   `16..127` with `0` defaulting to `phys_irq`).
   * Without `IRQ_PASS_RELEASE` (`1 << 0`), reserves `phys_irq` exclusively,
-    masks it in root S-mode PLIC contexts, enables it in M-mode, and routes
-    claimed M-mode interrupts to the child's virtual PLIC via `HVIP.VSEIP`,
-    completing physical PLIC end-of-interrupt (EOI) when the child writes EOI
-    to its virtual PLIC. Returns the assigned virtual IRQ in `a1`.
+    masks it across asymmetric FDT-discovered root S-mode PLIC contexts,
+    enables it in M-mode, and routes claimed M-mode interrupts to the child's
+    virtual PLIC via `HVIP.VSEIP`, completing physical PLIC end-of-interrupt
+    (EOI) when the child writes EOI to its virtual PLIC. Returns the assigned
+    virtual IRQ in `a1`.
   * With `IRQ_PASS_RELEASE` (`1 << 0`), disables M-mode routing and releases the
     delegation entry.
 
@@ -397,6 +412,24 @@ GPA pointer to `struct snapshot_args` in `a0`):
 * M-mode denies `SNAPSHOT` (`SBI_ERR_DENIED`) for `.jail`-contained,
   confidential, DMA-trusted, or sealed-charter steward and standby-root
   children.
+
+#### Entropy and direct child enumeration
+* `GET_ENTROPY` (`FID 37`): Writes `a1` (`1..256`, `MAX_ENTROPY_BYTES`) fresh
+  cryptographic bytes to destination GPA `a0` from M-mode's CNSA 2.0 SHA-384
+  ratcheting deterministic random bit generator (DRBG). M-mode seeds the pool
+  strictly from hardware RISC-V `Zkr` `seed` CSR samples and/or the host FDT
+  `/chosen/rng-seed` (scrubbed after ingestion) and never synthesizes entropy
+  from `rdtime` or predictable counters. Returns `SBI_SUCCESS` and the byte
+  count in `a1`, `SBI_ERR_INVALID_PARAM` if `a1` is `0` or `> 256`,
+  `SBI_ERR_INVALID_ADDRESS` on an unmapped GPA, or `SBI_ERR_FAILED` if no
+  hardware entropy source has seeded the pool.
+* `LIST_CHILDREN` (`FID 38`): Reads a 32-byte `ListChildrenArgs` descriptor at
+  GPA `a0` and writes up to `min(max_entries, 64)` (`MAX_LIST_CHILDREN_BATCH`)
+  48-byte `ChildSummary` records starting at `start_index` into `entries_ptr`,
+  updating `returned_count` and `total_count`. Used by promoted standby root
+  VMs and non-jailed parents to enumerate active direct children authoritatively
+  from M-mode. Returns `SBI_ERR_DENIED` if the caller is `.jail`-contained, or
+  `SBI_ERR_INVALID_ADDRESS` on an unmapped descriptor or output buffer.
 
 ---
 
@@ -462,7 +495,9 @@ struct hypervisor_info {
 * `CAP_DYNAREC` (`1 << 2`): Just-in-time (JIT) dynamic recompilation available.
 * `CAP_VIRTIO_VSOCK` (`1 << 3`): In-hypervisor VirtIO-vsock active.
 * `CAP_IOMMU` (`1 << 4`): Hardware stage-2 direct memory access (DMA) and
-  input/output memory management unit (IOMMU) protection active.
+  input/output memory management unit (IOMMU) protection active (currently
+  clear because `hostHasHardwareIommu()` fails closed until per-stream-ID DMA
+  translation is wired).
 * `CAP_RELEASE_STABLE` (`1 << 5`): Stable channel build
   (`version_minor % 2 == 0`); clear on beta builds.
 * `CAP_CHARTER_SEALED` (`1 << 6`): Charter hash sealed in M-mode.
@@ -681,6 +716,28 @@ struct snapshot_args {
     uint64_t data_ptr;   /* User VA (ioctl) or GPA (SBI) to arch buffer */
     uint64_t data_len;   /* Must equal sizeof(SnapshotArchState) = 15,360 */
 };
+
+struct child_summary {
+    uint64_t cid;              /* Direct child relative CID (>= 2) */
+    uint64_t vcpus;            /* Configured virtual CPUs */
+    uint64_t ram_pages;        /* Effective 4 KB RAM pages */
+    uint64_t upstream_cid;     /* Sibling router CID (>= 2) or 0 */
+    uint32_t pcpu_quota_pct;   /* Granted physical CPU percentage */
+    uint32_t flags;            /* ChildSummaryFlags bitmask */
+    uint32_t assigned_ipv4;    /* Assigned network-order IPv4 address */
+    uint8_t  target_arch;      /* TargetArch enum (0=rv64, 1=rv32) */
+    uint8_t  containment_mode; /* Own ContainmentMode (0..2) */
+    uint8_t  _reserved[2];
+};
+
+struct list_children_args {
+    uint64_t entries_ptr;    /* GPA pointer to child_summary array */
+    uint32_t max_entries;    /* Capacity in entries (clamped to 64) */
+    uint32_t start_index;    /* Zero-based pagination cursor */
+    uint32_t returned_count; /* Output: entries written in this call */
+    uint32_t total_count;    /* Output: total active direct children */
+    uint64_t _reserved;
+};
 ```
 
 ---
@@ -740,6 +797,22 @@ header ([`diosix.h`](../tools/libdiosix/include/diosix.h)), static and shared
 libraries (`libdiosix.a` and `libdiosix.so`), a `pkg-config` manifest
 (`diosix.pc`), and a reusable Zig module (`DiosixClient`).
 
+### Thread safety and handle lifecycle
+`libdiosix` uses generation-tagged opaque handles (`diosix_ctx_t *`) backed by
+a fixed 64-slot pool with packed atomic state (`CTX_FREE`, `CTX_INIT`,
+`CTX_READY`, `CTX_CLOSING`), in-flight borrow counters, and 16-bit slot
+generations:
+
+* Concurrent calls sharing a live `diosix_ctx_t *` borrow the slot atomically
+  and are safe across threads.
+* `diosix_close()` transitions the slot to `CTX_CLOSING`, waits for all
+  in-flight borrows on that handle to release, closes the underlying file
+  descriptor, and increments the slot generation before returning the slot to
+  `CTX_FREE`.
+* Double-close, stale handles from prior generations, or invalid pointers
+  fail cleanly with `DIOSIX_ERR_INVALID_ARG` (or a no-op in `diosix_close()`)
+  without use-after-free or ABA handle confusion.
+
 Key C API functions:
 
 | Category | Functions |
@@ -782,5 +855,5 @@ VirtIO slots 1, 2, and 5–7 return `0` for `DEVICE_ID`):
 | `0x10001000` | `0x1000` | `1` | `VirtioVsock` | VirtIO 1.1 socket device (`VIRTIO_ID_VSOCK = 19`) |
 | `0x10002000` | `0x1000` | `2` | Reserved | Reserved slot (`VirtioGpu` on `gui` branch) |
 | `0x10003000` | `0x1000` | `3` | Reserved | Reserved slot (`VirtioInput` on `gui` branch) |
-| `0x10004000` | `0x1000` | `4` | `VirtioBlk` | VirtIO 1.1 RAM-backed block device (`VIRTIO_ID_BLK = 2`) |
+| `0x10004000` | `0x1000` | `4` | `VirtioBlk` | VirtIO 1.1 volatile RAM-backed block device (`VIRTIO_ID_BLK = 2`; no host file writeback on stop) |
 | `0x10005000` | `0x1000` | `5` | `VirtioNet` | VirtIO 1.1 Ethernet NIC (`VIRTIO_ID_NET = 1`) |

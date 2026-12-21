@@ -9,23 +9,29 @@ services required for its deployment model.
 
 ## SSH-first interaction model
 
-Mainline Diosix uses Secure Shell (SSH) as its sole operator and administrative
-interface across hosts and guest virtual machines (VMs):
+Mainline Diosix uses Secure Shell (SSH) as its operator interface on the root
+virtual machine (VM) while removing SSH entirely from inner VMs:
 
-* Every host and child VM boots headless with key-only SSH access, avoiding
-  heavyweight graphical display stacks in the root VM. Neither the root VM nor
-  any child guest reads or writes the physical host universal asynchronous
-  receiver-transmitter (UART).
+* The root VM (`HAS_PARENT=0`) boots headless with key-only Dropbear SSH bound
+  to explicit non-wildcard interface addresses and all TCP, agent, and X11
+  forwarding disabled at compile time. Inner VMs (`HAS_PARENT=1`, including
+  child workloads, stewards, and standby root VMs) disable Dropbear completely
+  and are controlled through M-mode-verified startup scripts, `dsx board`,
+  `dsx console`, and typed zero-shell `AF_VSOCK` `dsx ctrl` remote procedure
+  calls (RPCs). Neither the root VM nor any child guest reads or writes the
+  physical host universal asynchronous receiver-transmitter (UART).
 * Release hypervisor builds emit zero bytes on the physical host serial port.
   Debug builds stream only the boot banner and version, detected hardware
   summary, embedded root VM summary and start confirmation, a tunable 5-minute
   (`STATUS_INTERVAL_SEC`) one-line telemetry update (`Status: vms=1 | vcpus=4`
   `... | vm_ram=... | hv_ram=...`), and M-mode crash or diagnostic messages
   directly to serial without log buffering.
-* QEMU launchers (`run_qemu_ssh.sh`, `run-diosix.sh`, and `run-qemu.sh`) direct
-  serial output to `zig-out/serial.log` (or `./serial.log`) for `tail -f`
-  monitoring, inject any discovered `.diosixrc` credentials over SSH stdin into
-  `/var/lib/diosix/keys/llm.secret`, and exit cleanly on `dsx host poweroff`.
+* QEMU launchers (`run_qemu_ssh.sh`, `run-diosix.sh`, and `run-qemu.sh`) bind
+  SSH port forwarding strictly to `127.0.0.1`, keep QEMU GDB disabled by
+  default (`qemu-gdb-port=0`), direct serial output to `zig-out/serial.log` (or
+  `./serial.log`) for `tail -f` monitoring, default to `DIOSIX_RC_MODE=off`
+  (never auto-pushing `.diosixrc` secrets unless you opt in with `--rc-mode` or
+  `--rc-file`), and exit cleanly on `dsx host poweroff`.
 * Workloads requiring graphical or browser interfaces serve web apps or remote
   network protocols over their isolated virtual network. The legacy native
   desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU scanout bridge remain
@@ -37,7 +43,7 @@ interface across hosts and guest virtual machines (VMs):
 
 | Edition | Build flag | Included overlays | Startup services | Primary use case |
 | :--- | :--- | :--- | :--- | :--- |
-| **Diosix Core** | `-Dedition=core` | `tools/overlay-common/` | Key-only SSH, `diosix0` switch, `dsx pkg serve` | Single-host sandboxes, embedded appliances, and non-agent infrastructure VMs. |
+| **Diosix Core** | `-Dedition=core` | `tools/overlay-common/` | Root-only key-only SSH, `diosix0` switch, `dsx pkg serve`, `diosix-watchdog` | Single-host sandboxes, embedded appliances, and non-agent infrastructure VMs. |
 | **Diosix Swarm** | `-Dedition=swarm` (default) | `tools/overlay-common/` + `tools/overlay-swarm/` | Core services plus `dsx agent proxy`, `dsx board serve`, `dsx swarm`, and `diosix-agent-start` | Headless multi-VM and multi-host self-orchestrating autonomous agent fleets. |
 | **Diosix Personal** | `-Dedition=personal` | `tools/overlay-common/` + `tools/overlay-personal/` | Core services plus `/etc/diosix/personal.toml` desktop template | Personal workstation or tablet hardware (such as PineTab-V) running a small management VM and a dedicated desktop guest VM. |
 
@@ -136,10 +142,12 @@ All four Diosix boot modes support the edition model:
    validate physical board passthrough without writing to local flash.
 
 Direct device passthrough for graphics, USB, or input peripherals changes the
-hardware isolation boundary on processors lacking an input-output memory
-management unit (IOMMU). Before delegating hardware controllers to a desktop
-guest VM using direct memory access (DMA, enabled by `dma_trusted = true` in
-`/etc/diosix/personal.toml`), review the
+hardware isolation boundary because per-stream-ID RISC-V input-output memory
+management unit (IOMMU) direct memory access (DMA) translation is not yet
+enabled (`hostHasHardwareIommu()` fails closed). Today, M-mode mutually
+excludes `dma_trusted = true` desktop guests alongside confidential, steward,
+or standby VMs and sealed charters or missions. Before delegating hardware
+controllers in `/etc/diosix/personal.toml`, review the
 [direct device passthrough and DMA security][pt-sec] threat model.
 
 [pt-sec]: security.md#direct-device-passthrough-and-dma-security

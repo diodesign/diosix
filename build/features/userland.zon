@@ -203,6 +203,7 @@
             "docs/cli.md#dsx-restart",
             "docs/cli.md#dsx-quota",
             "docs/cli.md#dsx-install-guest",
+            "docs/cli.md#dsx-reseed-entropy",
             "docs/cli.md#dsx-drop-trust",
             "docs/guests.md#built-in-risc-v-guest-images",
             "docs/guests.md#booting-an-iso9660-image",
@@ -228,9 +229,9 @@
             "tools/diosix-ctl/src/ssh/sync.zig",
         },
         .summary =
-        \\Per-VM network isolation and router-VM chaining, firewall NAT and
-        \\forwarding rule synchronization, and downward PQC-hybrid SSH shell
-        \\and command execution.
+        \\Per-VM network isolation, IPv6 drop, conntrack revoke flush,
+        \\SO_PEERCRED Unix sockets, and root-VM SSH utilities (inner-VM SSH
+        \\removed in favor of typed AF_VSOCK dsx ctrl RPCs).
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -266,8 +267,9 @@
             "tools/diosix-ctl/src/snapshot/restore.zig",
         },
         .summary =
-        \\Virtual disk creation and NoCloud seeding, SHA-256-verified
-        \\catalog and ISO management, and live child RAM checkpointing.
+        \\Userland virtual disk creation and debugfs seeding (volatile in-RAM
+        \\child VirtioBlk copies), SHA-256/SHA-384-verified catalog management,
+        \\and ML-DSA-87 + SHA-384 authenticated RAM checkpoints.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -285,7 +287,7 @@
         .id = "cli-governance-auth-charter",
         .name = "Passkey enrollment, manifest pruning, and charter commands",
         .layer = .u_mode_cli,
-        .status = .active,
+        .status = .partial,
         .files = .{
             "tools/diosix-ctl/src/governance.zig",
             "tools/diosix-ctl/src/auth.zig",
@@ -325,9 +327,10 @@
             "tools/diosix-ctl/src/whisper.zig",
         },
         .summary =
-        \\Passkey and TPM 2.0 or FIDO2 hardware-seeded key enrollment,
-        \\capability manifest pruning and service lookup, and charter
-        \\sealing, steward voting, whisper frames, resets, and failover.
+        \\Passkey, FIDO2 verify-required, and /dev/tpmrm0 Owner-SRK sealed
+        \\ML-DSA-87 enrollment (M-mode PCR measured boot and TPM2_Quote remote
+        \\attestation not yet implemented), validated manifest staging, and
+        \\charter sealing, steward voting, whisper frames, resets, and failover.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -389,9 +392,9 @@
             "tools/diosix-ctl/src/board/visibility.zig",
         },
         .summary =
-        \\Append-only SHA-256 hash-chained message board hosted by each
-        \\parent VM with MAC-authenticated child identity, visibility
-        \\filtering, and hard rejection of lateral child-to-child messages.
+        \\Append-only hash-chained message board with SO_PEERCRED Unix sockets,
+        \\MAC-authenticated child identity, scoped visibility, archived .1..8
+        \\HMAC-SHA384 anchors, and hard rejection of lateral child messages.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -484,9 +487,9 @@
             "tools/diosix-ctl/src/agent/vsock_ctrl/server.zig",
         },
         .summary =
-        \\Autonomous VM reconciliation loop supporting OpenRouter, OpenCode,
-        \\local OpenAI-compatible endpoints, MAC-bound parent inference proxy
-        \\routing, deterministic policy fallback, and anti-ransomware vetoes.
+        \\Autonomous VM reconciliation loop defaulting to non-sudoer UID 1000,
+        \\typed zero-shell AF_VSOCK dsx ctrl RPCs, fail-closed pinned model
+        \\routing, SO_PEERCRED parent proxy, and anti-ransomware vetoes.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -495,6 +498,7 @@
         },
         .docs = .{
             "docs/cli.md#dsx-agent",
+            "docs/cli.md#dsx-ctrl",
             "docs/cli.md#using-local-llms-ollama-llamacpp-vllm-and-lm-studio",
             "docs/security.md#autonomous-node-agents-and-mission-consensus",
             "docs/security.md#academic-security-references",
@@ -583,10 +587,10 @@
             "tools/diosix-ctl/src/tripwire/watchdog.zig",
         },
         .summary =
-        \\Zero-authority per-child honeytokens, HTTP/IMDS and LLM gateway
-        \\tripwires, SHA-384 event ledger, forensic Andon-cord containment,
-        \\OCSF/RFC 5424/CEF/HMAC-webhook SIEM export, M-mode flow and heartbeat
-        \\IDS, zero-trust router-chained decoy VMs, and cooperative guest FIM.
+        \\Zero-authority per-child honeytokens, streaming HTTP DLP, isolated
+        \\non-network diosix-watchdog, HMAC-SHA384 ledger & rotation anchors,
+        \\TLS-enforced OCSF/RFC 5425/CEF/HMAC-SHA384 SIEM, alert-only steward
+        \\IDS, router-chained decoys, and fail-closed guest FIM.
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -596,6 +600,7 @@
         },
         .docs = .{
             "docs/cli.md#dsx-tripwire",
+            "docs/cli.md#dsx-watchdog",
             "docs/security.md#honeytoken-tripwires-m-mode-escape-traps-and-self-defense",
         },
     },
