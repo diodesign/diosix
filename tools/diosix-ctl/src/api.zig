@@ -42,6 +42,7 @@ pub const hashMissionProposal = lib.hashMissionProposal;
 pub const NetPolicyFlags = lib.NetPolicyFlags;
 pub const MAX_CHILD_MMIO_SIZE_BYTES = lib.MAX_CHILD_MMIO_SIZE_BYTES;
 pub const MmioPassFlags = lib.MmioPassFlags;
+pub const MapChildMemFlags = lib.MapChildMemFlags;
 pub const ContainmentMode = lib.ContainmentMode;
 pub const ContainmentFlags = lib.ContainmentFlags;
 pub const ContainmentArgs = lib.ContainmentArgs;

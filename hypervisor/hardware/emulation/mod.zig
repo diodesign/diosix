@@ -20,6 +20,7 @@ pub const TranslationBlock =
     @import("engine/dynarec/block.zig").TranslationBlock;
 pub const Bus = @import("devices/bus.zig").Bus;
 pub const IRQ_UART0 = @import("devices/bus.zig").IRQ_UART0;
+pub const IRQ_VIRTIO_VSOCK = @import("devices/bus.zig").IRQ_VIRTIO_VSOCK;
 pub const VirtualUart = @import("devices/vuart.zig").VirtualUart;
 pub const VirtualTimer = @import("devices/vtimer.zig").VirtualTimer;
 pub const VirtualPlic = @import("devices/vpic.zig").VirtualPlic;

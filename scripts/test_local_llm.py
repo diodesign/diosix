@@ -21,6 +21,10 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+from lib.child_console import (  # noqa: E402
+    run_child_console,
+    wait_child_ctrl,
+)
 from lib.swarm_harness import (  # noqa: E402
     ensure_host_ssh_key,
     pick_free_port,
@@ -393,16 +397,12 @@ class LocalTestVm:
             time.sleep(1)
         self.ssh("dsx agent stop || true")
 
-    def wait_child_ssh(self, name, timeout=90):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            r = self.ssh(
-                f"dsx ssh {shlex.quote(name)} -- true", timeout=20
-            )
-            if r.returncode == 0:
-                return
-            time.sleep(1)
-        raise TimeoutError(f"Timed out waiting for child {name} SSH")
+    def wait_child_ctrl(self, name, timeout=90):
+        wait_child_ctrl(self.ssh, name, timeout=timeout)
+
+    def run_child(self, name, remote_cmd, timeout=90):
+        prefix = ["ssh", *self.ssh_opts, "root@127.0.0.1"]
+        return run_child_console(prefix, name, remote_cmd, timeout=timeout)
 
     def close(self):
         if self.proc.poll() is None:
@@ -517,11 +517,12 @@ def run_suite(live_url=None):
         assert gr_j["max_tokens"] == 4096, gr_j
         assert gr_j["max_cost_micros"] == 0, gr_j
 
-        vm.wait_child_ssh("local-worker")
-        r_ca = vm.must_ssh(
-            "Child VM queries parent gateway -> local LLM",
-            'dsx ssh local-worker -- dsx agent ask "Hello child" --json',
+        vm.wait_child_ctrl("local-worker")
+        r_ca = vm.run_child(
+            "local-worker",
+            'dsx agent ask "Hello child" --json',
         )
+        assert r_ca.returncode == 0, f"{r_ca.stdout} {r_ca.stderr}"
         ca_j = parse_json_line(r_ca.stdout)
         assert ca_j["provider"] == "parent", ca_j
         assert ca_j["usage"]["cost_micros_usd"] == 0, ca_j
@@ -543,10 +544,10 @@ def run_suite(live_url=None):
             "Grant tiny token quota (32 tokens)",
             "dsx agent grant local-tight --tokens 32 --json",
         )
-        vm.wait_child_ssh("local-tight")
-        r_fail = vm.ssh(
-            "dsx ssh local-tight -- "
-            'dsx agent ask "Must exceed 32-token budget" --max-tokens 128'
+        vm.wait_child_ctrl("local-tight")
+        r_fail = vm.run_child(
+            "local-tight",
+            'dsx agent ask "Must exceed 32-token budget" --max-tokens 128',
         )
         assert r_fail.returncode != 0, (
             f"Expected quota failure: {r_fail.stdout}"

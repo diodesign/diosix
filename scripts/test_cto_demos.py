@@ -19,6 +19,7 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+from lib.child_console import run_child_console  # noqa: E402
 from lib.swarm_harness import (  # noqa: E402
     FrameSwitch,
     ensure_host_ssh_key,
@@ -246,8 +247,17 @@ class HostVm:
         return self.run(label, " ".join(parts), timeout=timeout)
 
     def run_child(self, label, vm_name, remote_cmd, timeout=90):
-        c = f"dsx ssh {shlex.quote(vm_name)} -- {shlex.quote(remote_cmd)}"
-        return self.run(label, c, timeout=timeout)
+        print(f"\n=== [{self.tag}] {label} ===", flush=True)
+        prefix = ["ssh", "-o", "BatchMode=yes", *self.ssh_opts, "root@127.0.0.1"]
+        r = run_child_console(prefix, vm_name, remote_cmd, timeout=timeout)
+        assert_no_secrets(r.stdout, self.secrets, f"{self.tag} stdout")
+        assert_no_secrets(r.stderr, self.secrets, f"{self.tag} stderr")
+        if r.stdout.strip():
+            print(r.stdout.strip(), flush=True)
+        if r.stderr.strip():
+            print(f"[stderr] {r.stderr.strip()}", flush=True)
+        print(f"[rc={r.returncode}]", flush=True)
+        return r
 
     def wait_child_ctrl(self, name, timeout=90):
         deadline = time.time() + timeout

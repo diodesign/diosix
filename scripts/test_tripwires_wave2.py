@@ -22,6 +22,10 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+from lib.child_console import (  # noqa: E402
+    run_child_console,
+    wait_child_ctrl,
+)
 from lib.swarm_harness import (  # noqa: E402
     ensure_host_ssh_key,
     pick_free_port,
@@ -229,14 +233,20 @@ class VmRunner:
         else:
             raise TimeoutError("Timed out waiting for QEMU SSH")
 
-    def wait_child_ssh(self, vm_name, timeout=120):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            r = self.ssh(f"dsx ssh {vm_name} true", timeout=15)
-            if r.returncode == 0:
-                return
-            time.sleep(2)
-        raise TimeoutError(f"Child VM {vm_name} SSH not ready in {timeout}s")
+    def wait_child_ctrl(self, vm_name, timeout=120):
+        wait_child_ctrl(self.ssh, vm_name, timeout=timeout)
+
+    def run_child(self, vm_name, remote_cmd, timeout=60):
+        prefix = ["ssh", *self.ssh_opts, "root@127.0.0.1"]
+        return run_child_console(prefix, vm_name, remote_cmd, timeout=timeout)
+
+    def must_child(self, label, vm_name, remote_cmd, timeout=60):
+        r = self.run_child(vm_name, remote_cmd, timeout=timeout)
+        if r.returncode != 0:
+            raise AssertionError(
+                f"{label} failed (rc={r.returncode}): {r.stdout} {r.stderr}"
+            )
+        return r
 
     def child_map(self):
         st = parse_json_any(
@@ -315,7 +325,7 @@ def run_suite():
             "spawn siem-child",
             "dsx run diosix-node --name siem-child --ram 128M --leaf",
         )
-        vm.wait_child_ssh("siem-child", timeout=120)
+        vm.wait_child_ctrl("siem-child", timeout=120)
         sc_cid = vm.child_map()["siem-child"]["cid"]
 
         imds_req = (
@@ -323,10 +333,7 @@ def run_suite():
             "Host: 169.254.169.254\r\nConnection: close\r\n\r\n"
         )
         imds_bg = b64_nc_http_cmd("169.254.169.254", 80, imds_req, bg=True)
-        vm.must_ssh(
-            "trigger IMDS tripwire",
-            f"dsx ssh siem-child {subprocess.list2cmdline([imds_bg])}",
-        )
+        vm.must_child("trigger IMDS tripwire", "siem-child", imds_bg)
         ev1, _ = wait_for_event(vm, "imds_probe", sc_cid, timeout=20)
         assert ev1["contained"] and ev1["source_tier"] == "parent_bridge"
 
@@ -385,17 +392,17 @@ def run_suite():
                 f"dsx run diosix-node --name {nm} --ram 128M --leaf",
             )
         for nm in ("sib-a", "sib-b", "sib-c", "scan-rogue"):
-            vm.wait_child_ssh(nm, timeout=120)
+            vm.wait_child_ctrl(nm, timeout=120)
         cmap = vm.child_map()
         ca = cmap["sib-a"]["cid"]
         cb = cmap["sib-b"]["cid"]
         cc = cmap["sib-c"]["cid"]
         scan_cid = cmap["scan-rogue"]["cid"]
 
-        vm.must_ssh(
+        vm.must_child(
             "scan-rogue 1-peer probe",
-            f"dsx ssh scan-rogue 'busybox nc -w 1 10.0.3.{ca} 22 </dev/null "
-            ">/dev/null 2>&1 || true'",
+            "scan-rogue",
+            f"busybox nc -w 1 10.0.3.{ca} 22 </dev/null >/dev/null 2>&1 || true",
         )
         time.sleep(1)
         vm.must_ssh("poll after 1-peer", "dsx tripwire poll --json")
@@ -411,10 +418,7 @@ def run_suite():
             f"2>&1 || true; busybox nc -w 1 10.0.3.{cc} 22 </dev/null "
             ">/dev/null 2>&1 || true) >/dev/null 2>&1 </dev/null &"
         )
-        vm.must_ssh(
-            "scan-rogue 3-peer trigger",
-            f"dsx ssh scan-rogue {subprocess.list2cmdline([scan_bg])}",
-        )
+        vm.must_child("scan-rogue 3-peer trigger", "scan-rogue", scan_bg)
         ev2, _ = wait_for_event(
             vm, "east_west_lateral_scan", scan_cid, timeout=20
         )
@@ -430,10 +434,7 @@ def run_suite():
             "dd if=/dev/zero bs=1024 count=10 2>/dev/null | tr '\\0' 'A') | "
             "busybox nc -w 1 diosix-parent 8080 >/dev/null 2>&1 || true; done"
         )
-        vm.must_ssh(
-            "sib-a 100KB egress burst",
-            f"dsx ssh sib-a {subprocess.list2cmdline([burst_cmd])}",
-        )
+        vm.must_child("sib-a 100KB egress burst", "sib-a", burst_cmd)
         ev3, _ = wait_for_event(vm, "egress_volume_spike", ca, timeout=15)
         assert ev3["source_tier"] == "parent_bridge" and not ev3["contained"]
 
@@ -453,10 +454,7 @@ def run_suite():
         )
         for nm in ("sib-a", "sib-b"):
             hb_cmd = b64_nc_http_cmd("diosix-parent", 8080, hb_req)
-            vm.must_ssh(
-                f"heartbeat from {nm}",
-                f"dsx ssh {nm} {subprocess.list2cmdline([hb_cmd])}",
-            )
+            vm.must_child(f"heartbeat from {nm}", nm, hb_cmd)
         vm.must_ssh("stop sib-b before timeout", "dsx stop sib-b")
         time.sleep(10)
         ev4, full4 = wait_for_event(
@@ -492,21 +490,20 @@ def run_suite():
         )
         assert dep["ok"] and dep["net"] == "router"
         dec_cid = dep["cid"]
-        vm.wait_child_ssh("decoy-gw", timeout=120)
+        vm.wait_child_ctrl("decoy-gw", timeout=120)
         deadline = time.time() + 30
         while time.time() < deadline:
-            r = vm.ssh(
-                "dsx ssh decoy-gw 'grep -q 18EB /proc/net/tcp'", timeout=10
-            )
+            r = vm.run_child("decoy-gw", "grep -q 18EB /proc/net/tcp", timeout=10)
             if r.returncode == 0:
                 break
             time.sleep(1)
         else:
             raise AssertionError("decoy-gw :6379 trap did not open in time")
         fim_decoy = parse_json_any(
-            vm.must_ssh(
+            vm.must_child(
                 "verify decoy-gw FIM clean with decoy ports listening",
-                "dsx ssh decoy-gw 'dsx tripwire fim --check --json'",
+                "decoy-gw",
+                "dsx tripwire fim --check --json",
             ).stdout
         )
         assert fim_decoy["clean"] is True, fim_decoy
@@ -520,8 +517,8 @@ def run_suite():
             "spawn benign-sib",
             "dsx run diosix-node --name benign-sib --ram 128M --leaf",
         )
-        vm.wait_child_ssh("chained-rogue", timeout=120)
-        vm.wait_child_ssh("benign-sib", timeout=120)
+        vm.wait_child_ctrl("chained-rogue", timeout=120)
+        vm.wait_child_ctrl("benign-sib", timeout=120)
         vm.must_ssh(
             "chain rogue via decoy-gw",
             "dsx net route chained-rogue --via decoy-gw",
@@ -546,10 +543,7 @@ def run_suite():
             f"{forged}"
         )
         forge_cmd = b64_nc_http_cmd("diosix-parent", 8080, forge_req)
-        fr = vm.must_ssh(
-            "forged decoy framing attempt",
-            f"dsx ssh decoy-gw {subprocess.list2cmdline([forge_cmd])}",
-        )
+        fr = vm.must_child("forged decoy framing attempt", "decoy-gw", forge_cmd)
         assert "403" in fr.stdout and "decoy_ceiling_denied" in fr.stdout
         assert vm.child_map()["benign-sib"]["mode"] == "normal"
 
@@ -558,10 +552,7 @@ def run_suite():
             f"busybox nc -w 2 10.0.3.{dec_cid} 6379) >/dev/null "
             "2>&1 </dev/null &"
         )
-        vm.must_ssh(
-            "chained-rogue hits decoy :6379",
-            f"dsx ssh chained-rogue {subprocess.list2cmdline([trap_bg])}",
-        )
+        vm.must_child("chained-rogue hits decoy :6379", "chained-rogue", trap_bg)
         ev5, final_ev = wait_for_event(
             vm, "decoy_vm_interaction", ch_cid, timeout=20
         )

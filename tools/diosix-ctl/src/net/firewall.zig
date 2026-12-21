@@ -173,11 +173,16 @@ pub fn updateManifestNetHeaders(
     const up_str = try allocator.print("{d}", .{upstream_cid});
     defer allocator.free(up_str);
 
+    const gw_ports: ?[]const u8 = if (mode == .none)
+        null
+    else
+        "53,67,8080,8081,8485";
     try manifest.upsertManifestHeaders(allocator, client, cid, &.{
         .{ .prefix = "# diosix-net-mode:", .value = mode.asStr() },
         .{ .prefix = "# diosix-net-ip:", .value = eff_ip },
         .{ .prefix = "# diosix-net-gateway:", .value = gw_str },
         .{ .prefix = "# diosix-net-upstream-cid:", .value = up_str },
+        .{ .prefix = "# diosix-net-gw-ports:", .value = gw_ports },
     });
 }
 
@@ -187,7 +192,7 @@ pub const RouteSyncOrder = enum {
     after_policy,
 };
 
-/// Determines whether live `route_sync` vsock RPC runs before or after
+/// Determines whether live `route_sync` ctrl RPC runs before or after
 /// `setNetPolicy` so M-mode `routeVsockPacket` does not drop packets when
 /// `child.net_upstream_cid != 0` (DSX-016).
 pub fn planRouteSyncOrder(
@@ -246,6 +251,7 @@ pub fn transitionGuestRoute(
         fn sendRouteSync(self: @This()) void {
             _ = vsock_ctrl.sendRouteSyncRpc(
                 self.allocator,
+                self.client,
                 self.cid,
                 self.prefix,
                 self.prev_upstream_cid,

@@ -8,6 +8,13 @@ const std = @import("std");
 pub const MAX_CHILD_MMIO_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_DELEGATED_IRQS: usize = 64;
 
+pub const MapChildMemFlags = struct {
+    pub const READ: u64 = 1 << 0;
+    pub const WRITE: u64 = 1 << 1;
+    pub const READ_ONLY_NO_ALLOC: u64 = 1 << 2;
+    pub const VALID_MASK: u64 = READ | WRITE | READ_ONLY_NO_ALLOC;
+};
+
 pub const MmioPassFlags = struct {
     pub const READ_ONLY: u64 = 1 << 0;
     pub const DMA_TRUSTED: u64 = 1 << 1;
@@ -50,4 +57,10 @@ test "SBI passthrough ABI layout and flag constants" {
     try std.testing.expectEqual(@as(u64, 1 << 1), MmioPassFlags.DMA_TRUSTED);
     try std.testing.expectEqual(@as(u64, 1 << 2), MmioPassFlags.QUERY_RAM);
     try std.testing.expectEqual(@as(u64, 1 << 0), IrqPassFlags.RELEASE);
+    try std.testing.expectEqual(@as(u64, 1 << 0), MapChildMemFlags.READ);
+    try std.testing.expectEqual(@as(u64, 1 << 1), MapChildMemFlags.WRITE);
+    try std.testing.expectEqual(
+        @as(u64, 1 << 2),
+        MapChildMemFlags.READ_ONLY_NO_ALLOC,
+    );
 }

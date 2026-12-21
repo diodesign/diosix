@@ -361,7 +361,35 @@ pub fn routeVsockPacket(
     var authentic_hdr = hdr.*;
     authentic_hdr.src_cid = auth_src_cid;
     authentic_hdr.len = @truncate(payload.len);
-    return tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
+    const delivered = tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
+    if (delivered) {
+        const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
+        tgt.pic.setPending(emulation.IRQ_VIRTIO_VSOCK);
+        {
+            const vs = tgt.vcores_lock.lock();
+            defer tgt.vcores_lock.unlock(vs);
+            var it = tgt.vcores.start;
+            while (it) |node| : (it = node.next) {
+                const vc = node.contents;
+                if (vc.exec_path == .native) {
+                    _ = @atomicRmw(
+                        usize,
+                        &vc.getNativeMachine().hvip,
+                        .Or,
+                        riscv.HVIP.VSEIP,
+                        .acq_rel,
+                    );
+                    if (!builtin.is_test) {
+                        if (vc.getRunningCpu()) |cpu| {
+                            pcore.sendIpiToCpu(cpu);
+                        }
+                    }
+                }
+            }
+        }
+        tgt.wakeBlockedVcores();
+    }
+    return delivered;
 }
 
 fn parseIpv4Be(raw: []const u8) ?u32 {

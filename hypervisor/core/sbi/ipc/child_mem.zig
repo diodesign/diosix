@@ -186,7 +186,22 @@ pub fn handleMapChildMem(
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
 
-    const parent_rwx = sv39x4.PTEFlags.leaf_rw_user;
+    const ro_no_alloc =
+        (margs.flags & interface.MapChildMemFlags.READ_ONLY_NO_ALLOC) != 0;
+    if ((margs.flags & ~interface.MapChildMemFlags.VALID_MASK) != 0 or
+        (ro_no_alloc and (margs.flags & interface.MapChildMemFlags.WRITE) != 0))
+    {
+        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    }
+    const zero_hpa: usize = if (ro_no_alloc)
+        physmem.getSharedZeroPage() catch
+            return reply(vc, context, sbi_core.SBI_ERR_FAILED, 0)
+    else
+        0;
+    const parent_rwx = if (ro_no_alloc)
+        sv39x4.PTEFlags.leaf_ro_user
+    else
+        sv39x4.PTEFlags.leaf_rw_user;
     const child_rwx = sv39x4.PTEFlags.leaf_rwx_user;
     const num_pages = sz / physmem.PageSize;
     const bitmap_words = (num_pages + 63) / 64;
@@ -203,6 +218,35 @@ pub fn handleMapChildMem(
         const rem = sz - offset;
 
         if (g.space.mode == .h_paging and child.space.mode == .h_paging) {
+            if (ro_no_alloc) {
+                const batch = pages.mapBatch4kReadOnlyNoAlloc(
+                    g,
+                    child,
+                    cur_p,
+                    cur_c,
+                    rem / physmem.PageSize,
+                    parent_rwx,
+                    zero_hpa,
+                ) catch |err| {
+                    pages.rollbackChildMap(
+                        g,
+                        child,
+                        p_gpa,
+                        offset,
+                        c_gpa,
+                        page_idx,
+                        alloc_bits,
+                    );
+                    const code = switch (err) {
+                        error.InvalidParam => sbi_core.SBI_ERR_INVALID_PARAM,
+                        else => sbi_core.SBI_ERR_FAILED,
+                    };
+                    return reply(vc, context, code, 0);
+                };
+                offset += batch * physmem.PageSize;
+                page_idx += batch;
+                continue;
+            }
             if ((cur_c % sv39x4.MEGAPAGE_SIZE) == 0 and
                 (cur_p % sv39x4.MEGAPAGE_SIZE) == 0 and
                 rem >= sv39x4.MEGAPAGE_SIZE and
@@ -261,6 +305,8 @@ pub fn handleMapChildMem(
             cur_c,
             parent_rwx,
             child_rwx,
+            ro_no_alloc,
+            zero_hpa,
             page_idx,
             alloc_bits,
         )) |err_code| {

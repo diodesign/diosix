@@ -268,6 +268,7 @@ pub fn applyKernelEntropyReseed(pool: *RandPoolInfo) !void {
 pub const BootargsOptions = struct {
     vcpus: usize = 1,
     is_shim_boot: bool = false,
+    propagate_dev_mode: bool = false,
     custom_cmdline: ?[]const u8 = null,
     ip_autoconfig: ?[]const u8 = null,
 };
@@ -348,47 +349,56 @@ pub fn formatBootargs(
         const sanitized = try stripIpv6DisableTokensAlloc(allocator, custom);
         defer allocator.free(sanitized);
         if (sanitized.len > 0) {
-            if (std.mem.indexOf(u8, sanitized, "console=") != null) {
-                return std.fmt.allocPrint(
-                    allocator,
-                    "{s} ipv6.disable=1",
-                    .{sanitized},
-                );
+            const has_con = std.mem.indexOf(u8, sanitized, "console=") != null;
+            const add_rfs = !opts.is_shim_boot and
+                std.mem.indexOf(u8, sanitized, "root=") == null and
+                std.mem.indexOf(u8, sanitized, "rootfstype=") == null;
+            const add_cma = !opts.is_shim_boot and
+                std.mem.indexOf(u8, sanitized, "cma=") == null;
+            const add_no4 = !opts.is_shim_boot and
+                std.mem.indexOf(u8, sanitized, "no4lvl") == null;
+            const add_dev = opts.propagate_dev_mode and !opts.is_shim_boot and
+                std.mem.indexOf(u8, sanitized, "diosix.mode=") == null;
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            if (!has_con) {
+                try out.appendSlice(allocator, default_console);
+                try out.print(allocator, " maxcpus={d}", .{base_vcpus});
             }
-            return std.fmt.allocPrint(
-                allocator,
-                "{s} maxcpus={d} {s} ipv6.disable=1",
-                .{ default_console, base_vcpus, sanitized },
-            );
+            if (add_rfs) try out.appendSlice(allocator, " rootfstype=ramfs");
+            if (add_cma) try out.appendSlice(allocator, " cma=0M");
+            if (add_no4) try out.appendSlice(allocator, " no4lvl");
+            if (out.items.len > 0) try out.append(allocator, ' ');
+            try out.appendSlice(allocator, sanitized);
+            if (add_dev) try out.appendSlice(allocator, " diosix.mode=dev");
+            try out.appendSlice(allocator, " ipv6.disable=1");
+            return out.toOwnedSlice(allocator);
         }
     }
 
     if (opts.is_shim_boot) {
-        if (opts.ip_autoconfig) |ip_arg| {
-            if (ip_arg.len > 0) {
-                return std.fmt.allocPrint(
-                    allocator,
-                    "{s} maxcpus={d} modules={s} ipv6.disable=1 ip={s}",
-                    .{
-                        default_console,
-                        base_vcpus,
-                        SHIM_DEFAULT_MODULES,
-                        ip_arg,
-                    },
-                );
-            }
-        }
+        if (opts.ip_autoconfig) |ip_arg| if (ip_arg.len > 0) {
+            return std.fmt.allocPrint(
+                allocator,
+                "{s} maxcpus={d} modules={s} ipv6.disable=1 ip={s}",
+                .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES, ip_arg },
+            );
+        };
         return std.fmt.allocPrint(
             allocator,
             "{s} maxcpus={d} modules={s} ipv6.disable=1",
             .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES },
         );
     }
-
+    const dev_sfx: []const u8 = if (opts.propagate_dev_mode)
+        " diosix.mode=dev"
+    else
+        "";
     return std.fmt.allocPrint(
         allocator,
-        "{s} rootfstype=ramfs cma=0M no4lvl maxcpus={d} " ++ ELF_BOOTARGS_TAIL,
-        .{ default_console, base_vcpus },
+        "{s} rootfstype=ramfs cma=0M no4lvl maxcpus={d} " ++
+            ELF_BOOTARGS_TAIL ++ "{s}",
+        .{ default_console, base_vcpus, dev_sfx },
     );
 }
 
@@ -472,4 +482,17 @@ test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=0") == null);
     try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=1") != null);
     try testing.expect(std.mem.indexOf(u8, locked, "root=/dev/vda rw") != null);
+    try testing.expect(std.mem.indexOf(u8, locked, "rootfstype=ramfs") == null);
+    const dev_elf = try formatBootargs(alloc, .{
+        .vcpus = 1,
+        .propagate_dev_mode = true,
+        .custom_cmdline = "diosix.decoy=1",
+    });
+    defer alloc.free(dev_elf);
+    try testing.expect(
+        std.mem.indexOf(u8, dev_elf, "rootfstype=ramfs") != null,
+    );
+    try testing.expect(std.mem.indexOf(u8, dev_elf, "cma=0M no4lvl") != null);
+    try testing.expect(std.mem.indexOf(u8, dev_elf, "diosix.mode=dev") != null);
+    try testing.expect(std.mem.indexOf(u8, dev_elf, "diosix.decoy=1") != null);
 }

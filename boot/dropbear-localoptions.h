@@ -4,10 +4,11 @@
  * off whenever HAS_PARENT=1). On the Root VM, this profile enforces hybrid
  * post-quantum KEX (mlkem768x25519-sha256, NIST Level-3 transition profile
  * pending IETF/Dropbear ML-KEM-1024 + ML-DSA-87 standardization), 256-bit
- * AES-GCM/CTR ciphers, SHA-2 512 HMAC, and CNSA 1.0 ECDSA-384/521 plus
- * Ed25519/FIDO2 operator keys, while disabling all classical KEX, sntrup761,
- * 128-bit/CBC/3DES/ChaCha20, SHA-1/SHA-256 HMACs, RSA/DSS, password auth,
- * compression, and all TCP/agent/X11 forwarding at compile time.
+ * AES-GCM/CTR ciphers, SHA-2 512 HMAC, and CNSA 1.0 ECDSA-384/521 host and
+ * user keys only, while disabling all classical KEX, sntrup761, 128-bit/CBC/
+ * 3DES/ChaCha20, SHA-1/SHA-256 HMACs, P-256, Ed25519, FIDO2 sk-* SSH keys,
+ * RSA/DSS, password auth, compression, and all TCP/Unix-stream/agent/X11
+ * forwarding at compile time.
  */
 #ifndef DIOSIX_DROPBEAR_LOCALOPTIONS_H
 #define DIOSIX_DROPBEAR_LOCALOPTIONS_H
@@ -45,22 +46,26 @@
 #define DROPBEAR_SHA2_256_HMAC 0
 #define DROPBEAR_SHA2_512_HMAC 1
 
-/* Host / user public keys: CNSA 1.0 ECDSA (P-384/P-521) plus operator
- * Ed25519 and FIDO2 sk-* transition keys; disable 2048-bit RSA and DSS.
+/* Host / user public keys: CNSA 1.0 ECDSA (P-384/P-521) only; disable P-256,
+ * Ed25519, FIDO2 sk-* SSH keys, RSA, and DSS at compile time.
  */
 #define DROPBEAR_ECDSA 1
 #define DROPBEAR_ECC_256 0
-#define DROPBEAR_ED25519 1
-#define DROPBEAR_SK_KEYS 1
+#define DROPBEAR_ED25519 0
+#define DROPBEAR_SK_KEYS 0
+#define DROPBEAR_SK_ECDSA 0
+#define DROPBEAR_SK_ED25519 0
 #define DROPBEAR_RSA 0
 #define DROPBEAR_RSA_SHA1 0
 #define DROPBEAR_DSS 0
 
-/* Forwarding: disable all local/remote TCP, agent, and X11 forwarding at
- * compile time so Dropbear can never act as a pivot tunnel.
+/* Forwarding: disable all local/remote TCP, Unix stream, agent, and X11
+ * forwarding at compile time so Dropbear can never act as a pivot tunnel.
  */
 #define DROPBEAR_SVR_LOCALTCPFWD 0
 #define DROPBEAR_SVR_REMOTETCPFWD 0
+#define DROPBEAR_SVR_LOCALSTREAMFWD 0
+#define DROPBEAR_SVR_REMOTESTREAMFWD 0
 #define DROPBEAR_CLI_LOCALTCPFWD 0
 #define DROPBEAR_CLI_REMOTETCPFWD 0
 #define DROPBEAR_SVR_AGENTFWD 0

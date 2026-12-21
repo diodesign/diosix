@@ -1,9 +1,11 @@
-// Typed, Non-Shell Child VM Control RPC over M-Mode VirtIO-vsock (AF_VSOCK).
+// Typed, Non-Shell Child VM Control RPC over M-Mode Hypervisor Control Queue.
 //
 // Replaces inner-VM SSH (`ssh_child`, `dsx ssh <child>`, and route-sync SSH)
 // with an explicit enum-dispatched control protocol authenticated by M-mode
-// `routeVsockPacket` (`src_cid = 0` for direct parent). Arbitrary shell
-// command strings and `argv` fields are unconditionally rejected.
+// `DIOSIX.CTRL_SEND` / `CTRL_RECV` (`src_cid = 0` for direct parent). Works
+// identically from Root VM (passthrough) and nested parents on QEMU and
+// bare metal across all child CIDs. Arbitrary shell command strings and
+// `argv` fields are unconditionally rejected.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -18,26 +20,15 @@ const sysconfig = @import("../sysconfig.zig");
 const sysconfig_parser = @import("../sysconfig/parser.zig");
 pub const server = @import("vsock_ctrl/server.zig");
 
-pub const AF_VSOCK: u16 = 40;
-pub const VMADDR_CID_ANY: u32 = 0xffff_ffff;
-pub const MAX_CTRL_FRAME_BYTES: usize = 4096;
+pub const MAX_CTRL_FRAME_BYTES: usize = 1536;
+const CTRL_TIMEOUT_MS: i64 = 5000;
+const CTRL_POLL_NS: isize = 10 * 1_000_000;
+const CTRL_MAX_STALE_DRAIN: usize = 32;
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const handleCtrlConnection = server.handleCtrlConnection;
+pub const handleCtrlRequestAlloc = server.handleCtrlRequestAlloc;
 pub const runCtrlServer = server.runCtrlServer;
-
-pub const SockaddrVm = extern struct {
-    family: u16 = AF_VSOCK,
-    reserved1: u16 = 0,
-    port: u32 = 0,
-    cid: u32 = 0,
-    flags: u8 = 0,
-    zero: [3]u8 = @splat(0),
-};
-
-comptime {
-    std.debug.assert(@sizeOf(SockaddrVm) == 16);
-}
 
 pub const CtrlOp = enum {
     health,
@@ -50,6 +41,7 @@ pub const CtrlOp = enum {
 
 pub const CtrlRequest = struct {
     op: []const u8,
+    req_id: u64 = 0,
     unit: []const u8 = "",
     subnet_prefix: []const u8 = "",
     prev_upstream_cid: u32 = 0,
@@ -58,6 +50,7 @@ pub const CtrlRequest = struct {
 
 pub const ValidatedCtrlReq = struct {
     op: CtrlOp,
+    req_id: u64 = 0,
     unit: []const u8 = "",
     subnet_prefix: []const u8 = "",
     prev_upstream_cid: u32 = 0,
@@ -113,6 +106,7 @@ pub fn parseAndValidateCtrlRequest(
         .parsed = parsed,
         .req = .{
             .op = op,
+            .req_id = r.req_id,
             .unit = r.unit,
             .subnet_prefix = r.subnet_prefix,
             .prev_upstream_cid = r.prev_upstream_cid,
@@ -165,20 +159,69 @@ pub fn formatCtrlRequestJsonAlloc(
     req: ValidatedCtrlReq,
 ) ![]u8 {
     return switch (req.op) {
-        .health, .status, .kv_start, .kv_stop => allocator.print(
-            "{{\"op\":\"{s}\"}}\n",
-            .{@tagName(req.op)},
-        ),
-        .reload_unit => allocator.print(
-            "{{\"op\":\"reload_unit\",\"unit\":\"{s}\"}}\n",
-            .{req.unit},
-        ),
-        .route_sync => allocator.print(
-            "{{\"op\":\"route_sync\",\"subnet_prefix\":\"{s}\"," ++
-                "\"prev_upstream_cid\":{d},\"upstream_cid\":{d}}}\n",
-            .{ req.subnet_prefix, req.prev_upstream_cid, req.upstream_cid },
-        ),
+        .health, .status, .kv_start, .kv_stop => if (req.req_id != 0)
+            allocator.print(
+                "{{\"op\":\"{s}\",\"req_id\":{d}}}\n",
+                .{ @tagName(req.op), req.req_id },
+            )
+        else
+            allocator.print("{{\"op\":\"{s}\"}}\n", .{@tagName(req.op)}),
+        .reload_unit => if (req.req_id != 0)
+            allocator.print(
+                "{{\"op\":\"reload_unit\",\"req_id\":{d},\"unit\":\"{s}\"}}\n",
+                .{ req.req_id, req.unit },
+            )
+        else
+            allocator.print(
+                "{{\"op\":\"reload_unit\",\"unit\":\"{s}\"}}\n",
+                .{req.unit},
+            ),
+        .route_sync => if (req.req_id != 0)
+            allocator.print(
+                "{{\"op\":\"route_sync\",\"req_id\":{d}," ++
+                    "\"subnet_prefix\":\"{s}\"," ++
+                    "\"prev_upstream_cid\":{d},\"upstream_cid\":{d}}}\n",
+                .{
+                    req.req_id,
+                    req.subnet_prefix,
+                    req.prev_upstream_cid,
+                    req.upstream_cid,
+                },
+            )
+        else
+            allocator.print(
+                "{{\"op\":\"route_sync\",\"subnet_prefix\":\"{s}\"," ++
+                    "\"prev_upstream_cid\":{d},\"upstream_cid\":{d}}}\n",
+                .{ req.subnet_prefix, req.prev_upstream_cid, req.upstream_cid },
+            ),
     };
+}
+
+fn allocNonZeroReqId() u64 {
+    var b: [8]u8 = @splat(0);
+    common.generateEntropyBytes(&b) catch {
+        const ts: u64 = @bitCast(common.nowMonotonicMs());
+        return if (ts == 0) 1 else ts;
+    };
+    const v = std.mem.readInt(u64, &b, .little) & 0x001f_ffff_ffff_ffff;
+    return if (v == 0) 1 else v;
+}
+
+pub fn responseMatchesReqId(
+    allocator: std.mem.Allocator,
+    resp: []const u8,
+    want_id: u64,
+) bool {
+    if (want_id == 0) return true;
+    const RespId = struct { req_id: u64 = 0 };
+    const p = std.json.parseFromSlice(
+        RespId,
+        allocator,
+        common.trimWhitespace(resp),
+        .{ .ignore_unknown_fields = true },
+    ) catch return false;
+    defer p.deinit();
+    return p.value.req_id == want_id;
 }
 
 pub fn readLineBoundedAlloc(
@@ -207,36 +250,51 @@ pub fn readLineBoundedAlloc(
 
 pub fn sendChildCtrlRpcToCid(
     allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
     cid: usize,
     req: ValidatedCtrlReq,
 ) ![]u8 {
     if (cid < common.CID_FIRST_CHILD or cid > std.math.maxInt(u32)) {
         return error.InvalidChildCid;
     }
-    const payload = try formatCtrlRequestJsonAlloc(allocator, req);
+    common.ensurePrivateParentDir(sysconfig.CTRL_LOCK_PATH);
+    var lk = common.FileLock.acquireExclusive(sysconfig.CTRL_LOCK_PATH) catch
+        null;
+    defer if (lk) |*l| l.release();
+
+    var rx_buf: [MAX_CTRL_FRAME_BYTES]u8 = undefined;
+    var drained: usize = 0;
+    while (drained < CTRL_MAX_STALE_DRAIN) : (drained += 1) {
+        const n = client.ctrlRecv(cid, &rx_buf) catch break;
+        if (n == 0) break;
+    }
+
+    var tagged = req;
+    if (tagged.req_id == 0) tagged.req_id = allocNonZeroReqId();
+    const payload = try formatCtrlRequestJsonAlloc(allocator, tagged);
     defer allocator.free(payload);
 
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const fd_s: isize = @bitCast(linux.socket(AF_VSOCK, stype, 0));
-    if (fd_s < 0) return error.VsockUnavailable;
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-    net_http.setSocketTimeouts(fd, 5);
+    _ = try client.ctrlSend(cid, payload);
 
-    var addr = SockaddrVm{
-        .port = sysconfig.VSOCK_CTRL_PORT,
-        .cid = @intCast(cid),
-    };
-    const rc: isize = @bitCast(
-        linux.connect(fd, @ptrCast(&addr), @sizeOf(SockaddrVm)),
-    );
-    if (rc < 0) return error.VsockConnectFailed;
-    try net_http.writeAllFd(fd, payload);
-    return readLineBoundedAlloc(allocator, fd);
+    const deadline = common.nowMonotonicMs() + CTRL_TIMEOUT_MS;
+    const sleep_ts = linux.timespec{ .sec = 0, .nsec = CTRL_POLL_NS };
+    while (common.nowMonotonicMs() < deadline) {
+        const n = try client.ctrlRecv(cid, &rx_buf);
+        if (n > 0) {
+            const msg = rx_buf[0..n];
+            if (responseMatchesReqId(allocator, msg, tagged.req_id)) {
+                return allocator.dupe(u8, msg);
+            }
+            continue;
+        }
+        _ = linux.nanosleep(&sleep_ts, null);
+    }
+    return error.CtrlTimeout;
 }
 
 pub fn sendRouteSyncRpc(
     allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
     cid: usize,
     prefix: []const u8,
     prev_upstream_cid: usize,
@@ -245,7 +303,7 @@ pub fn sendRouteSyncRpc(
     if (@import("builtin").is_test) return false;
     if (!sysconfig_parser.isValidSubnetPrefix(prefix)) return false;
     if (prev_upstream_cid > 65535 or upstream_cid > 65535) return false;
-    const resp = sendChildCtrlRpcToCid(allocator, cid, .{
+    const resp = sendChildCtrlRpcToCid(allocator, client, cid, .{
         .op = .route_sync,
         .subnet_prefix = prefix,
         .prev_upstream_cid = @intCast(prev_upstream_cid),
@@ -272,8 +330,8 @@ pub fn cmdCtrl(
         const daemon = args.len >= 2 and
             (std.mem.eql(u8, std.mem.span(args[1]), "--daemon") or
                 std.mem.eql(u8, std.mem.span(args[1]), "-d"));
-        runCtrlServer(daemon) catch |e| {
-            common.printApiError("Start vsock control server", e);
+        runCtrlServer(client, daemon) catch |e| {
+            common.printApiError("Start hypervisor control server", e);
             common.failExit();
         };
         return;
@@ -315,8 +373,8 @@ pub fn cmdCtrl(
         common.failExit();
         return;
     };
-    const resp = sendChildCtrlRpcToCid(allocator, cid, req) catch |e| {
-        common.printApiError("Send vsock control RPC", e);
+    const resp = sendChildCtrlRpcToCid(allocator, client, cid, req) catch |e| {
+        common.printApiError("Send control RPC", e);
         common.failExit();
         return;
     };

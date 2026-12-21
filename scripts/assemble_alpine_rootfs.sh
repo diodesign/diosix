@@ -78,6 +78,16 @@ if copy_tool "xtables-legacy-multi" "$STAGE/usr/local/sbin"; then
                 iptables-legacy iptables-legacy-save iptables-legacy-restore; do
         ln -sf "xtables-legacy-multi" "$STAGE/usr/local/sbin/${link}"
     done
+    if [ -e "$TARGET_DIR/usr/sbin/ip6tables" ] || \
+       [ -L "$TARGET_DIR/usr/sbin/ip6tables" ] || \
+       [ -e "$TARGET_DIR/sbin/ip6tables" ] || \
+       [ -L "$TARGET_DIR/sbin/ip6tables" ]; then
+        for link in ip6tables ip6tables-save ip6tables-restore \
+                    ip6tables-legacy ip6tables-legacy-save \
+                    ip6tables-legacy-restore; do
+            ln -sf "xtables-legacy-multi" "$STAGE/usr/local/sbin/${link}"
+        done
+    fi
 else
     for tool in iptables iptables-save iptables-restore; do
         copy_tool "$tool" "$STAGE/usr/local/sbin" || true
@@ -122,6 +132,17 @@ tar -xzpf "$ALPINE_TAR" -C "$TARGET_DIR"
 mkdir -p "$TARGET_DIR/dev" "$TARGET_DIR/usr/local/sbin" \
     "$TARGET_DIR/usr/local/bin" "$TARGET_DIR/usr/local/lib"
 cp -a "$STAGE/usr/local/." "$TARGET_DIR/usr/local/"
+mkdir -p "$TARGET_DIR/usr/sbin"
+for tool in iptables iptables-save iptables-restore \
+            ip6tables ip6tables-save ip6tables-restore ip; do
+    if [ -e "$TARGET_DIR/usr/local/sbin/${tool}" ] || \
+       [ -L "$TARGET_DIR/usr/local/sbin/${tool}" ]; then
+        if [ ! -e "$TARGET_DIR/usr/sbin/${tool}" ] && \
+           [ ! -L "$TARGET_DIR/usr/sbin/${tool}" ]; then
+            ln -sf "../local/sbin/${tool}" "$TARGET_DIR/usr/sbin/${tool}"
+        fi
+    fi
+done
 rm -f "$TARGET_DIR"/usr/lib/ossl-modules/legacy.so \
     "$TARGET_DIR"/lib/ossl-modules/legacy.so
 
@@ -161,9 +182,15 @@ EOF
 
 # DSX-102: Gate hvc0 console getty strictly behind diosix.mode=dev so
 # production/live/swarm images never spawn an interactive serial login prompt.
+# Root VM (HAS_PARENT=0) always uses locked getty; only dev-mode child VMs
+# (accessed exclusively via parent-scoped SBI DBCN) get a direct shell.
 cat <<'EOF' > "$TARGET_DIR/usr/local/sbin/diosix-console-getty"
 #!/bin/sh
 if grep -qE '(^|[[:space:]])diosix\.mode=dev([[:space:]]|$)' /proc/cmdline 2>/dev/null; then
+    if [ -r /run/diosix/node-env ] && \
+       grep -q '^HAS_PARENT=1$' /run/diosix/node-env 2>/dev/null; then
+        exec /sbin/getty -n -l /bin/sh -L hvc0 0 vt100
+    fi
     exec /sbin/getty -L hvc0 0 vt100
 fi
 while :; do

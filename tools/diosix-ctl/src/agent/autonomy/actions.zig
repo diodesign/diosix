@@ -222,10 +222,10 @@ fn runChildCtrl(
     }
     const cid = vsock_ctrl.resolvePermittedChildCid(client, tgt) catch
         return failRes(allocator, "ctrl target denied");
-    const resp = vsock_ctrl.sendChildCtrlRpcToCid(allocator, cid, .{
+    const resp = vsock_ctrl.sendChildCtrlRpcToCid(allocator, client, cid, .{
         .op = op,
         .unit = if (op == .reload_unit) a.unit else "",
-    }) catch return failRes(allocator, "vsock ctrl rpc failed");
+    }) catch return failRes(allocator, "ctrl rpc failed");
     defer allocator.free(resp);
     const ok = std.mem.indexOf(u8, resp, "\"ok\":true") != null;
     return capture.makeResult(allocator, ok, if (ok) 0 else 1, resp, "");

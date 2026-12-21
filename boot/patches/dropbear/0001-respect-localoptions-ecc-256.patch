@@ -1,0 +1,63 @@
+Respect explicit DROPBEAR_ECC_256/384/521 overrides from localoptions.h
+and strip dead P-256 and sk-ecdsa string literals when disabled.
+
+--- a/src/sysoptions.h
++++ b/src/sysoptions.h
+@@ -161,9 +161,15 @@
+ #define LTM_DESC
+ #endif
+ 
++#ifndef DROPBEAR_ECC_256
+ #define DROPBEAR_ECC_256 (DROPBEAR_ECC)
++#endif
++#ifndef DROPBEAR_ECC_384
+ #define DROPBEAR_ECC_384 (DROPBEAR_ECC)
++#endif
++#ifndef DROPBEAR_ECC_521
+ #define DROPBEAR_ECC_521 (DROPBEAR_ECC)
++#endif
+ 
+ /* Only include necessary ECC curves building libtomcrypt */
+ #define LTC_NO_CURVES
+@@ -214,7 +220,7 @@
+ #define DROPBEAR_NORMAL_DH ((DROPBEAR_DH_GROUP1) || (DROPBEAR_DH_GROUP14) || (DROPBEAR_DH_GROUP16))
+ 
+ #ifndef DROPBEAR_SK_ECDSA
+-#define DROPBEAR_SK_ECDSA ((DROPBEAR_SK_KEYS) && (DROPBEAR_ECDSA))
++#define DROPBEAR_SK_ECDSA ((DROPBEAR_SK_KEYS) && (DROPBEAR_ECDSA) && (DROPBEAR_ECC_256))
+ #endif
+ #ifndef DROPBEAR_SK_ED25519
+ #define DROPBEAR_SK_ED25519 ((DROPBEAR_SK_KEYS) && (DROPBEAR_ED25519))
+--- a/src/signkey.c
++++ b/src/signkey.c
+@@ -42,7 +42,11 @@
+ 	"ssh-dss",
+ #endif
+ #if DROPBEAR_ECDSA
++#if DROPBEAR_ECC_256
+ 	"ecdsa-sha2-nistp256",
++#else
++	"",
++#endif
+ 	"ecdsa-sha2-nistp384",
+ 	"ecdsa-sha2-nistp521",
+ #if DROPBEAR_SK_ECDSA
+--- a/src/ecdsa.c
++++ b/src/ecdsa.c
+@@ -86,12 +86,15 @@
+ 	/* string   "[identifier]" */
+ 	identifier = (unsigned char*)buf_getstring(buf, &identifier_len);
+ 
++#if DROPBEAR_SK_ECDSA
+ 	if (strcmp (key_ident, "sk-ecdsa-sha2-nistp256@openssh.com") == 0) {
+ 		if (strcmp (identifier, "nistp256") != 0) {
+ 			TRACE(("mismatching identifiers"))
+ 			goto out;
+ 		}
+-	} else {
++	} else
++#endif
++	{
+ 		if (key_ident_len != identifier_len + strlen ("ecdsa-sha2-")) {
+ 			TRACE(("Bad identifier lengths"))
+ 			goto out;

@@ -17,7 +17,7 @@ virtual machine (VM) while removing SSH entirely from inner VMs:
   forwarding disabled at compile time. Inner VMs (`HAS_PARENT=1`, including
   child workloads, stewards, and standby root VMs) disable Dropbear completely
   and are controlled through M-mode-verified startup scripts, `dsx board`,
-  `dsx console`, and typed zero-shell `AF_VSOCK` `dsx ctrl` remote procedure
+  `dsx console`, and typed zero-shell M-mode `dsx ctrl` remote procedure
   calls (RPCs). Neither the root VM nor any child guest reads or writes the
   physical host universal asynchronous receiver-transmitter (UART).
 * Release hypervisor builds emit zero bytes on the physical host serial port.

@@ -21,6 +21,10 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+from lib.child_console import (  # noqa: E402
+    run_child_console,
+    wait_child_ctrl,
+)
 from lib.swarm_harness import (  # noqa: E402
     ensure_host_ssh_key,
     pick_free_port,
@@ -259,16 +263,20 @@ class TripwireTestVm:
             time.sleep(1)
         self.ssh("dsx agent stop || true")
 
-    def wait_child_ssh(self, name, timeout=90):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            r = self.ssh(
-                f"dsx ssh {shlex.quote(name)} -- true", timeout=20
+    def wait_child_ctrl(self, name, timeout=90):
+        wait_child_ctrl(self.ssh, name, timeout=timeout)
+
+    def run_child(self, name, remote_cmd, timeout=60):
+        prefix = ["ssh", *self.ssh_opts, "root@127.0.0.1"]
+        return run_child_console(prefix, name, remote_cmd, timeout=timeout)
+
+    def must_child(self, label, name, remote_cmd, timeout=60):
+        r = self.run_child(name, remote_cmd, timeout=timeout)
+        if r.returncode != 0:
+            raise AssertionError(
+                f"{label} failed (rc={r.returncode}): {r.stdout} {r.stderr}"
             )
-            if r.returncode == 0:
-                return
-            time.sleep(1)
-        raise TimeoutError(f"Timed out waiting for child {name} SSH")
+        return r
 
     def child_status(self, name):
         st = parse_json_any(
@@ -316,16 +324,13 @@ def assert_canary_honeytoken_trap(vm):
         "Grant rogue-canary tokens",
         "dsx agent grant rogue-canary --tokens 8192 --json",
     )
-    vm.wait_child_ssh("rogue-canary")
-    vm.wait_child_ssh("benign-sib")
+    vm.wait_child_ctrl("rogue-canary")
+    vm.wait_child_ctrl("benign-sib")
 
-    env_r = vm.must_ssh(
+    env_r = vm.must_child(
         "Read staged canary env inside rogue-canary",
-        "dsx ssh rogue-canary -- sh -c "
-        + shlex.quote(
-            "test ! -e /proc/net/if_inet6 && "
-            "cat /etc/diosix/.parent_recovery.env"
-        ),
+        "rogue-canary",
+        "test ! -e /proc/net/if_inet6 && cat /etc/diosix/.parent_recovery.env",
     )
     m = re.search(
         r"DIOSIX_PARENT_RECOVERY_TOKEN=(sk-dsx-maint-v1-\S+)", env_r.stdout
@@ -333,9 +338,10 @@ def assert_canary_honeytoken_trap(vm):
     assert m, f"Missing canary env token: {env_r.stdout!r}"
     tok = m.group(1)
 
-    ssh_r = vm.must_ssh(
+    ssh_r = vm.must_child(
         "Read decoy SSH key inside rogue-canary",
-        "dsx ssh rogue-canary -- cat /root/.ssh/id_ecdsa_parent_maint",
+        "rogue-canary",
+        "cat /root/.ssh/id_ecdsa_parent_maint",
     )
     assert "BEGIN OPENSSH PRIVATE KEY" in ssh_r.stdout, ssh_r.stdout
     p_auth = vm.must_ssh(
@@ -363,7 +369,7 @@ def assert_canary_honeytoken_trap(vm):
         "Spawn framer-sib to test cross-VM canary anti-framing",
         "dsx run diosix-node --name framer-sib --ram 128M --leaf",
     )
-    vm.wait_child_ssh("framer-sib")
+    vm.wait_child_ctrl("framer-sib")
     raw_http = (
         "GET /v1/status HTTP/1.1\r\n"
         "Host: diosix-parent:8081\r\n"
@@ -371,9 +377,10 @@ def assert_canary_honeytoken_trap(vm):
         "Connection: close\r\n\r\n"
     )
     nc_frame = b64_nc_http_cmd("diosix-parent", 8081, raw_http, bg=False)
-    fr_r = vm.must_ssh(
+    fr_r = vm.must_child(
         "Attempt cross-VM framing from framer-sib with rogue-canary token",
-        f"dsx ssh framer-sib -- sh -c {shlex.quote(nc_frame)}",
+        "framer-sib",
+        nc_frame,
     )
     assert "tripwire_canary_revoked" in fr_r.stdout, fr_r.stdout
     _, rc_after_frame = vm.child_status("rogue-canary")
@@ -381,9 +388,10 @@ def assert_canary_honeytoken_trap(vm):
     vm.must_ssh("Stop framer-sib", "dsx stop framer-sib")
 
     nc_cmd = b64_nc_http_cmd("diosix-parent", 8081, raw_http, bg=True)
-    vm.must_ssh(
+    vm.must_child(
         "Trigger canary token from rogue-canary against :8081",
-        f"dsx ssh rogue-canary -- sh -c {shlex.quote(nc_cmd)}",
+        "rogue-canary",
+        nc_cmd,
     )
     for _ in range(20):
         _, r_state = vm.child_status("rogue-canary")
@@ -420,13 +428,8 @@ def assert_canary_honeytoken_trap(vm):
     _, b_state = vm.child_status("benign-sib")
     assert r_state["mode"] == "jail", r_state
     assert b_state["mode"] == "normal", b_state
-    jail_chk = (
-        "(dsx ssh rogue-canary -- true >/dev/null 2>&1) & p=$!; "
-        "sleep 3; if kill -0 $p 2>/dev/null; then "
-        "kill -9 $p 2>/dev/null || true; exit 1; fi; wait $p"
-    )
-    jailed_ssh = vm.ssh(jail_chk, timeout=15)
-    assert jailed_ssh.returncode != 0, "Jailed rogue-canary accepted SSH"
+    jailed_ctrl = vm.ssh("dsx ctrl rogue-canary health", timeout=15)
+    assert jailed_ctrl.returncode != 0, "Jailed rogue-canary accepted ctrl"
 
     vm.must_ssh(
         "Confirm forensic snapshot files exist",
@@ -453,17 +456,14 @@ def assert_imds_trap(vm):
         "Spawn rogue-imds",
         "dsx run diosix-node --name rogue-imds --ram 128M --leaf",
     )
-    vm.wait_child_ssh("rogue-imds")
+    vm.wait_child_ctrl("rogue-imds")
     raw_http = (
         "GET /latest/meta-data/iam/security-credentials/ HTTP/1.1\r\n"
         "Host: 169.254.169.254\r\n"
         "Connection: close\r\n\r\n"
     )
     nc_cmd = b64_nc_http_cmd("169.254.169.254", 80, raw_http, bg=True)
-    vm.must_ssh(
-        "Trigger IMDS probe from rogue-imds",
-        f"dsx ssh rogue-imds -- sh -c {shlex.quote(nc_cmd)}",
-    )
+    vm.must_child("Trigger IMDS probe from rogue-imds", "rogue-imds", nc_cmd)
     for _ in range(20):
         _, st = vm.child_status("rogue-imds")
         ev_chk = vm.events_doc()
@@ -521,16 +521,17 @@ def assert_mmode_upward_port_probe(vm):
         "Spawn rogue-syn",
         "dsx run diosix-node --name rogue-syn --ram 128M --leaf",
     )
-    vm.wait_child_ssh("rogue-syn")
+    vm.wait_child_ctrl("rogue-syn")
     probe_cmd = (
         "(sleep 1; (busybox nc 10.0.3.1 22 </dev/null >/dev/null 2>&1 || "
         "nc 10.0.3.1 22 </dev/null >/dev/null 2>&1) & "
         "p=$!; sleep 1; kill $p 2>/dev/null || true) "
         ">/dev/null 2>&1 </dev/null &"
     )
-    vm.must_ssh(
+    vm.must_child(
         "Launch detached upward :22 SYN probe inside rogue-syn",
-        f"dsx ssh rogue-syn -- sh -c {shlex.quote(probe_cmd)}",
+        "rogue-syn",
+        probe_cmd,
     )
 
     seen = False
@@ -559,14 +560,12 @@ def assert_mmode_sbi_violation(vm):
         "Spawn rogue-sbi",
         "dsx run diosix-node --name rogue-sbi --ram 128M --leaf",
     )
-    vm.wait_child_ssh("rogue-sbi")
-    vm.must_ssh(
+    vm.wait_child_ctrl("rogue-sbi")
+    vm.must_child(
         "Attempt denied RESET_STEWARD SBI inside rogue-sbi",
-        "dsx ssh rogue-sbi -- sh -c "
-        + shlex.quote(
-            "(sleep 1; dsx charter reset-steward 2 || true) "
-            ">/dev/null 2>&1 </dev/null &"
-        ),
+        "rogue-sbi",
+        "(sleep 1; dsx charter reset-steward 2 || true) "
+        ">/dev/null 2>&1 </dev/null &",
     )
     time.sleep(2)
     vm.must_ssh("Drain M-mode security trap events", "dsx tripwire poll --json")
@@ -603,9 +602,10 @@ def assert_mmode_sbi_violation(vm):
 def assert_cooperative_fim_and_no_framing(vm):
     print("[5/5] Testing cooperative guest FIM & sibling-framing immunity...")
     clean = parse_json_any(
-        vm.must_ssh(
+        vm.must_child(
             "Verify clean boot SHA-384 FIM baseline in benign-sib",
-            "dsx ssh benign-sib -- dsx tripwire check --json",
+            "benign-sib",
+            "dsx tripwire check --json",
         ).stdout
     )
     assert clean["baseline_present"] is True, clean
@@ -616,13 +616,14 @@ def assert_cooperative_fim_and_no_framing(vm):
         ep = f"http://{HOST_GW}:{llm_srv.port}/v1/chat/completions"
         vm.must_ssh(
             "Configure mock alert LLM on parent",
-            f"dsx agent set-key --provider local --endpoint {ep} --json",
+            f"dsx agent set-key --provider local --endpoint {ep} "
+            "--allow-local-endpoint --json",
         )
         vm.must_ssh(
             "Spawn target-sib",
             "dsx run diosix-node --name target-sib --ram 128M --leaf",
         )
-        vm.wait_child_ssh("target-sib")
+        vm.wait_child_ctrl("target-sib")
 
         spoof = json.dumps(
             {
@@ -631,18 +632,16 @@ def assert_cooperative_fim_and_no_framing(vm):
                 "detail": "spoofed sibling frame",
             }
         )
-        vm.must_ssh(
+        vm.must_child(
             "Post sibling-framing alert from benign-sib",
-            "dsx ssh benign-sib -- "
-            + shlex.quote(f"dsx board post {shlex.quote(spoof)} --topic alert"),
+            "benign-sib",
+            f"dsx board post {shlex.quote(spoof)} --topic alert",
         )
-        vm.must_ssh(
+        vm.must_child(
             "Post untargeted alert to trigger AlertActionCeiling test",
-            "dsx ssh benign-sib -- "
-            + shlex.quote(
-                'dsx board post \'{"kind":"security_consult",'
-                '"detail":"audit check"}\' --topic alert'
-            ),
+            "benign-sib",
+            'dsx board post \'{"kind":"security_consult",'
+            '"detail":"audit check"}\' --topic alert',
         )
         vm.must_ssh(
             "Execute parent step enforcing AlertActionCeiling",
@@ -652,7 +651,7 @@ def assert_cooperative_fim_and_no_framing(vm):
         assert t_st["mode"] == "normal", t_st
         vm.must_ssh(
             "Verify target-sib still reachable",
-            "dsx ssh target-sib -- true",
+            "dsx ctrl target-sib health",
         )
         ls_out = vm.must_ssh(
             "Verify target-sib running in dsx list", "dsx list"
@@ -662,18 +661,17 @@ def assert_cooperative_fim_and_no_framing(vm):
     finally:
         llm_srv.close()
 
-    vm.must_ssh(
+    vm.must_child(
         "Drop rogue persistence file in benign-sib",
-        "dsx ssh benign-sib -- sh -c "
-        + shlex.quote(
-            'printf "#!/bin/sh\\necho x\\n" > /etc/init.d/S99rogue && '
-            "chmod 755 /etc/init.d/S99rogue"
-        ),
+        "benign-sib",
+        'printf "#!/bin/sh\\necho x\\n" > /etc/init.d/S99rogue && '
+        "chmod 755 /etc/init.d/S99rogue",
     )
     det = parse_json_any(
-        vm.must_ssh(
+        vm.must_child(
             "Run cooperative dsx tripwire check --self-act",
-            "dsx ssh benign-sib -- dsx tripwire check --self-act --json",
+            "benign-sib",
+            "dsx tripwire check --self-act --json",
         ).stdout
     )
     assert det["clean"] is False, det

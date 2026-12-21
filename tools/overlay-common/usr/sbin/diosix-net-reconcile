@@ -377,9 +377,25 @@ diosix_stop_dsx_daemons() {
 
 diosix_start_dsx_daemons() {
     hp="$1"; ed="$2"; force_swarm="${3:-0}"
+    net_mode="${4:-}"; is_leaf="${5:-}"
     [ -x "$DSX_BIN" ] || return 0
     mkdir -p "$RUN_DIR"
     if [ "$hp" -eq 1 ]; then
+        if [ -z "$net_mode" ] || [ -z "$is_leaf" ]; then
+            mraw=$("$DSX_BIN" manifest show --cid 1 --hv 2>/dev/null) || mraw=""
+            if [ -z "$net_mode" ]; then
+                net_mode=$(printf '%s\n' "$mraw" | \
+                    sed -n 's/^# diosix-net-mode: \([a-z]*\).*/\1/p' | \
+                    head -n 1)
+            fi
+            if [ -z "$is_leaf" ]; then
+                is_leaf=0
+                if printf '%s\n' "$mraw" | grep -Eq \
+                    '^# diosix-leaf:[[:space:]]*(true|1)([[:space:]]|$)'; then
+                    is_leaf=1
+                fi
+            fi
+        fi
         "$DSX_BIN" ctrl serve --daemon >/dev/null 2>&1 || true
         diosix_is_swarm_mode "$ed" && \
             "$DSX_BIN" swarm guest-init >> /var/log/diosix-startup.log 2>&1 || \
@@ -391,11 +407,20 @@ diosix_start_dsx_daemons() {
         [ ! -f "${STATE_DIR}/charter/bundle/swarm.toml" ] && \
             "$DSX_BIN" tripwire fim --init >/dev/null 2>&1 || true
     fi
-    "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
-    "$DSX_BIN" dns serve --daemon >/dev/null 2>&1 || true
+    is_router=0
+    [ "$net_mode" = "router" ] && is_router=1
+    if [ "$hp" -eq 0 ] || { [ "$is_router" -eq 0 ] && [ "$is_leaf" -eq 0 ]; }
+    then
+        "$DSX_BIN" pkg serve --daemon >/dev/null 2>&1 || true
+        "$DSX_BIN" dns serve --daemon >/dev/null 2>&1 || true
+        if diosix_is_swarm_mode "$ed"; then
+            "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
+            "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
+        fi
+    elif [ "$is_router" -eq 1 ]; then
+        "$DSX_BIN" dns serve --daemon >/dev/null 2>&1 || true
+    fi
     if diosix_is_swarm_mode "$ed"; then
-        "$DSX_BIN" agent proxy --daemon >/dev/null 2>&1 || true
-        "$DSX_BIN" board serve --daemon >/dev/null 2>&1 || true
         if [ "$hp" -eq 0 ] && \
            [ -f "${STATE_DIR}/charter/bundle/swarm.toml" ] && \
            [ ! -f "${RUN_DIR}/swarm-bootstrapped" ]; then

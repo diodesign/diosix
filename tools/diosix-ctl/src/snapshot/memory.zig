@@ -240,7 +240,7 @@ pub fn dumpChildRamPages(
             eff_base + chunk_off,
             parent_gpa,
             chunk_sz,
-            loader.MAP_CHILD_RW_FLAGS,
+            loader.MAP_CHILD_RO_NOALLOC_FLAGS,
         );
         defer client.unmapChildMemory(mapped, parent_gpa) catch {};
 
@@ -304,54 +304,85 @@ pub fn restoreChildRamPages(
     const total_bytes = validated.total_bytes;
     const parent_gpa = loader.DEFAULT_PARENT_MAP_GPA;
 
+    const DirtyRun = struct { off: usize, len: usize };
     var chunk_off: usize = 0;
     while (chunk_off < total_bytes) : (chunk_off += CHUNK_BYTES) {
         const chunk_sz: usize = @min(CHUNK_BYTES, total_bytes - chunk_off);
-        const mapped = try client.mapChildMemory(
-            cid,
-            eff_base + chunk_off,
-            parent_gpa,
-            chunk_sz,
-            loader.MAP_CHILD_RW_FLAGS,
-        );
-        defer client.unmapChildMemory(mapped, parent_gpa) catch {};
-        @memset(mapped[0..chunk_sz], 0);
+        var runs: [CHUNK_BYTES / PAGE_BYTES]DirtyRun = undefined;
+        var run_n: usize = 0;
+        {
+            const ro = try client.mapChildMemory(
+                cid,
+                eff_base + chunk_off,
+                parent_gpa,
+                chunk_sz,
+                loader.MAP_CHILD_RO_NOALLOC_FLAGS,
+            );
+            defer client.unmapChildMemory(ro, parent_gpa) catch {};
+            var po: usize = 0;
+            while (po + PAGE_BYTES <= chunk_sz) : (po += PAGE_BYTES) {
+                if (isPageAllZero(ro[po .. po + PAGE_BYTES])) continue;
+                const a_off = chunk_off + po;
+                if (run_n > 0 and
+                    runs[run_n - 1].off + runs[run_n - 1].len == a_off)
+                {
+                    runs[run_n - 1].len += PAGE_BYTES;
+                } else {
+                    runs[run_n] = .{ .off = a_off, .len = PAGE_BYTES };
+                    run_n += 1;
+                }
+            }
+        }
+        for (runs[0..run_n]) |r| {
+            const rw = try client.mapChildMemory(
+                cid,
+                eff_base + r.off,
+                parent_gpa,
+                r.len,
+                loader.MAP_CHILD_RW_FLAGS,
+            );
+            defer client.unmapChildMemory(rw, parent_gpa) catch {};
+            @memset(rw[0..r.len], 0);
+        }
     }
 
     var restored_pages: usize = 0;
     var pos: usize = SNAP_MEM_MAGIC.len;
-    var cur_chunk_base: usize = std.math.maxInt(usize);
-    var cur_mapped: ?[]u8 = null;
-    defer if (cur_mapped) |m| client.unmapChildMemory(m, parent_gpa) catch {};
-
     while (pos + SNAP_RECORD_HDR_LEN <= data.len) {
-        const gpa_off: usize = @intCast(
+        const run_off: usize = @intCast(
             std.mem.readInt(u64, data[pos..][0..8], .little),
         );
-        pos += SNAP_RECORD_HDR_LEN;
-        const rec_chunk = (gpa_off / CHUNK_BYTES) * CHUNK_BYTES;
-        if (rec_chunk != cur_chunk_base) {
-            if (cur_mapped) |m| {
-                client.unmapChildMemory(m, parent_gpa) catch {};
-                cur_mapped = null;
-            }
-            const chunk_sz = @min(CHUNK_BYTES, total_bytes - rec_chunk);
-            cur_mapped = try client.mapChildMemory(
-                cid,
-                eff_base + rec_chunk,
-                parent_gpa,
-                chunk_sz,
-                loader.MAP_CHILD_RW_FLAGS,
+        var run_pages: usize = 1;
+        var look = pos + SNAP_RECORD_HDR_LEN + PAGE_BYTES;
+        while (look + SNAP_RECORD_HDR_LEN <= data.len and
+            run_pages * PAGE_BYTES < CHUNK_BYTES)
+        {
+            const next_off: usize = @intCast(
+                std.mem.readInt(u64, data[look..][0..8], .little),
             );
-            cur_chunk_base = rec_chunk;
+            if (next_off != run_off + run_pages * PAGE_BYTES) break;
+            run_pages += 1;
+            look += SNAP_RECORD_HDR_LEN + PAGE_BYTES;
         }
-        const in_chunk = gpa_off - rec_chunk;
-        @memcpy(
-            cur_mapped.?[in_chunk .. in_chunk + PAGE_BYTES],
-            data[pos .. pos + PAGE_BYTES],
+        const run_len = run_pages * PAGE_BYTES;
+        const rw = try client.mapChildMemory(
+            cid,
+            eff_base + run_off,
+            parent_gpa,
+            run_len,
+            loader.MAP_CHILD_RW_FLAGS,
         );
-        restored_pages += 1;
-        pos += PAGE_BYTES;
+        defer client.unmapChildMemory(rw, parent_gpa) catch {};
+        var k: usize = 0;
+        while (k < run_pages) : (k += 1) {
+            pos += SNAP_RECORD_HDR_LEN;
+            @memcpy(
+                rw[k * PAGE_BYTES .. (k + 1) * PAGE_BYTES],
+                data[pos .. pos + PAGE_BYTES],
+            );
+            restored_pages += 1;
+            pos += PAGE_BYTES;
+        }
     }
     return restored_pages;
 }

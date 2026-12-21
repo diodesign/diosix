@@ -37,7 +37,7 @@ networking:
 
 * Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); parents control direct
   children through M-mode-verified startup scripts, `dsx board`, `dsx console`,
-  and typed zero-shell `AF_VSOCK` `dsx ctrl` remote procedure calls (RPCs).
+  and typed zero-shell M-mode `dsx ctrl` remote procedure calls (RPCs).
 * The M-mode layer-2 (L2) switch stamps each child VM's assigned media access
   control (MAC) address onto outgoing Ethernet frames and drops frames
   addressed to sibling VMs unless a router link is configured.
@@ -121,7 +121,7 @@ network ceiling, and runtime network policy updates persist in `guests.toml`.
   and omit `dbclient`. `dsx ssh` refuses child VM targets; parents manage inner
   VMs through M-mode-verified startup scripts (`startup/units/*.sh`),
   `dsx board`, `dsx console` (with stateful ANSI/OSC sanitization on `--dump`),
-  and typed zero-shell `AF_VSOCK` `dsx ctrl` RPCs.
+  and typed zero-shell M-mode `dsx ctrl` RPCs.
 * On first boot and whenever `# diosix-clone-id:` changes (polled every 20 ms
   by `diosix-clone-watch`), a guest quarantines interfaces, reseeds Linux
   kernel entropy via `dsx reseed-entropy` (`RNDADDENTROPY` + `RNDRESEEDCRNG`),
@@ -423,7 +423,7 @@ attack that drops database replicas from three to zero and encrypts storage).
 * Upward child alerts pass through deterministic Observer redaction that strips
   prompt-injection directives, blocks non-self alerts targeting live siblings,
   and constrains repairs under `AlertActionCeiling` (`hold_vm`, `stop_vm`,
-  zero-budget leaf `spawn_vm`, typed `AF_VSOCK` `dsx ctrl` RPCs, and shell-free
+  zero-budget leaf `spawn_vm`, typed M-mode `dsx ctrl` RPCs, and shell-free
   `sync_http` on ports `>= 1024`), excluding protected VMs. `processBoardTasks`
   scopes `task` items to matching `target_cid` boundaries so child stewards
   never re-execute root tasks.
@@ -579,7 +579,7 @@ audited **CNSA 2.0 transition** profile and never misreports strict readiness.
 | Multi-host Swarm mesh (`:8486`) | `ML-DSA-87` peer identities, v3 stake tallies, and record signatures; FIPS 203 `ML-KEM-1024` + HMAC-based key derivation function (`HKDF-SHA-384`) + FIPS 197 `AES-256-GCM` envelopes | Every `POST /v1/swarm/propose` payload and `failover-sync` bundle encrypts and authenticates under `ML-KEM-1024` + `ML-DSA-87` with canonical hex replay caches. |
 | Tripwire ledger, board archives, and SIEM webhooks | Keyed `HMAC-SHA384` (`X-Diosix-Signature-384`), `SHA-384` FIM, and TLS 1.3 (`https://` / `tls://`) | Tripwire ledger rows, `.1`..`.8` rotation anchors, archived board `# board-anchor` records, and SIEM webhooks all authenticate with `HMAC-SHA384`. |
 | Operator passkey challenge auth | CNSA 2.0 hedged `ML-DSA-87` (`ssh-mldsa87@diosix.org`, domain-separated) with encrypted or TPM-sealed seeds, CNSA 1.0 P-384, and FIDO2 `sk-*` (`UP\|UV` + counter) | Managed by `dsx auth enroll` (`--pqc`, `--tpm`, `--fido2`), `dsx auth sign`, and `dsx auth verify`. |
-| Root-VM Dropbear SSH (transition) | `mlkem768x25519-sha256` KEX; `aes256-gcm@openssh.com`, `aes256-ctr`; `hmac-sha2-512`; CNSA 1.0 P-384 host keys (FIDO2 `sk-*` and `ssh-ed25519` accepted for client login) | Root VM only (inner-VM SSH removed); compiled via [`dropbear-localoptions.h`](../boot/dropbear-localoptions.h) with all forwarding, ChaCha20, `hmac-sha2-256`, classical KEX, RSA, and DSS disabled. Uses Level-3 hybrid KEX and P-384 host auth pending IETF Level-5 SSH standardization. |
+| Root-VM Dropbear SSH (transition) | `mlkem768x25519-sha256` KEX; `aes256-gcm@openssh.com`, `aes256-ctr`; `hmac-sha2-512`; CNSA 1.0 P-384/P-521 host and user keys only | Root VM only (inner-VM SSH removed); compiled via [`dropbear-localoptions.h`](../boot/dropbear-localoptions.h) and [`boot/patches/dropbear/`](../boot/patches/dropbear/) with P-256, `ssh-ed25519`, FIDO2 `sk-*` SSH keys, TCP/Unix-stream/agent/X11 forwarding, ChaCha20, `hmac-sha2-256`, classical KEX, RSA, and DSS disabled. Uses Level-3 hybrid KEX and P-384 host auth pending IETF Level-5 SSH standardization. (`dsx auth --fido2` challenge-response auth inside `diosix-ctl` remains unaffected.) |
 | Alpine APK package indexes (transition) | Bounded gzip + Stream-3 `datahash` + `.SIGN.*` verification | Upstream Alpine Linux APK repositories sign `.SIGN.RSA.*` metadata with classical RSA/SHA-256; Diosix enforces catalog pinning and `.SIGN.*` verification while tracking upstream ecosystem transition. |
 
 Run `dsx host pqc --json` inside any Diosix guest to audit live binary,

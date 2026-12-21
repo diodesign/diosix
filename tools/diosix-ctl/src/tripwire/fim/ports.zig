@@ -16,15 +16,23 @@ const UDP_STATE_UNCONN = "07";
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const VmPortRole = enum {
-    root_or_parent,
+    root,
+    inner_parent,
     router,
     leaf,
 };
 
-pub const LEAF_ALLOWED_TCP_PORTS = [_]u16{22};
+pub const LEAF_ALLOWED_TCP_PORTS = [_]u16{};
 pub const ROUTER_ALLOWED_TCP_PORTS = [_]u16{
-    22,
     sysconfig.DEFAULT_DNS_PORT,
+};
+
+pub const INNER_PARENT_ALLOWED_TCP_PORTS = [_]u16{
+    sysconfig.DEFAULT_DNS_PORT,
+    80,
+    sysconfig.DEFAULT_PKG_PORT,
+    sysconfig.DEFAULT_LLM_PROXY_PORT,
+    sysconfig.DEFAULT_BOARD_PORT,
 };
 
 pub const DEFAULT_ALLOWED_TCP_PORTS = [_]u16{
@@ -39,25 +47,39 @@ pub const DEFAULT_ALLOWED_TCP_PORTS = [_]u16{
 
 pub const DECOY_ALLOWED_PORTS = [_]u16{ 2222, 6379, 8088 };
 
-/// Classifies the local VM's role so leaf VMs never silently allow host daemon
-/// ports (`8080`, `8081`, `8485`, `8486`, `53`, `80`) in port audits.
+/// Classifies VM port policy from parent status and manifest headers.
+/// Checks router mode before leaf so `--net router --leaf` resolves to router.
+pub fn classifyManifestPortRole(
+    has_parent: bool,
+    manifest_txt: []const u8,
+) VmPortRole {
+    if (!has_parent) return .root;
+    if (std.mem.indexOf(
+        u8,
+        manifest_txt,
+        "# diosix-net-mode: router",
+    ) != null) {
+        return .router;
+    }
+    if (std.mem.indexOf(u8, manifest_txt, "# diosix-leaf: true") != null or
+        std.mem.indexOf(u8, manifest_txt, "# diosix-leaf: 1") != null)
+    {
+        return .leaf;
+    }
+    return .inner_parent;
+}
+
+/// Classifies the local VM's role so leaf, router, and inner parent VMs never
+/// silently allow Root-only or unused daemon ports in port audits.
 pub fn detectVmPortRole(client: *api.DiosixClient) VmPortRole {
-    if (builtin.is_test or client.dev_fd == null) return .root_or_parent;
-    if (!net_http.isHasParent(client)) return .root_or_parent;
+    if (builtin.is_test or client.dev_fd == null) return .root;
+    if (!net_http.isHasParent(client)) return .root;
 
     var mbuf: [4096]u8 = undefined;
     if (client.getManifest(common.CID_SELF, &mbuf)) |mlen| {
-        const txt = mbuf[0..mlen];
-        if (std.mem.indexOf(u8, txt, "# diosix-leaf: true") != null or
-            std.mem.indexOf(u8, txt, "# diosix-leaf: 1") != null)
-        {
-            return .leaf;
-        }
-        if (std.mem.indexOf(u8, txt, "# diosix-net-mode: router") != null) {
-            return .router;
-        }
+        return classifyManifestPortRole(true, mbuf[0..mlen]);
     } else |_| {}
-    return .root_or_parent;
+    return .inner_parent;
 }
 
 pub fn loadAllowedPortsForRoleAlloc(
@@ -70,7 +92,8 @@ pub fn loadAllowedPortsForRoleAlloc(
     const base_ports: []const u16 = switch (role) {
         .leaf => &LEAF_ALLOWED_TCP_PORTS,
         .router => &ROUTER_ALLOWED_TCP_PORTS,
-        .root_or_parent => &DEFAULT_ALLOWED_TCP_PORTS,
+        .inner_parent => &INNER_PARENT_ALLOWED_TCP_PORTS,
+        .root => &DEFAULT_ALLOWED_TCP_PORTS,
     };
     for (base_ports) |p| try ports.append(allocator, p);
     if (!builtin.is_test and
@@ -299,7 +322,27 @@ test "tripwire/fim/ports: detects IPv4/IPv6 TCP and UDP LISTEN ports" {
     );
     try std.testing.expectEqualSlices(u16, &[_]u16{ 31337, 4444 }, out.items);
 
-    // DSX-046: Leaf VMs only allow port 22 by default; 8080 triggers an alert.
+    try std.testing.expectEqual(
+        VmPortRole.root,
+        classifyManifestPortRole(false, "# diosix-leaf: true\n"),
+    );
+    try std.testing.expectEqual(
+        VmPortRole.router,
+        classifyManifestPortRole(
+            true,
+            "# diosix-net-mode: router\n# diosix-leaf: true\n",
+        ),
+    );
+    try std.testing.expectEqual(
+        VmPortRole.leaf,
+        classifyManifestPortRole(true, "# diosix-leaf: true\n"),
+    );
+    try std.testing.expectEqual(
+        VmPortRole.inner_parent,
+        classifyManifestPortRole(true, "# diosix-net-mode: local\n"),
+    );
+
+    // DSX-046: Leaf VMs allow zero ports by default; 22 and 8080 alert.
     var leaf_allowed = try loadAllowedPortsForRoleAlloc(
         std.testing.allocator,
         "/nonexistent/tripwire.toml",
@@ -320,5 +363,51 @@ test "tripwire/fim/ports: detects IPv4/IPv6 TCP and UDP LISTEN ports" {
         leaf_allowed.items,
         &leaf_out,
     );
-    try std.testing.expectEqualSlices(u16, &[_]u16{8080}, leaf_out.items);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 22, 8080 }, leaf_out.items);
+
+    var rtr_allowed = try loadAllowedPortsForRoleAlloc(
+        std.testing.allocator,
+        "/nonexistent/tripwire.toml",
+        .router,
+    );
+    defer rtr_allowed.deinit(std.testing.allocator);
+    var rtr_out: std.ArrayList(u16) = .empty;
+    defer rtr_out.deinit(std.testing.allocator);
+    const rtr_tcp =
+        "  sl  local_address rem_address st\n" ++
+        "   0: 00000000:0035 00000000:0000 0A\n" ++
+        "   1: 00000000:0016 00000000:0000 0A\n" ++
+        "   2: 00000000:1f90 00000000:0000 0A\n";
+    try scanProcNetText(
+        std.testing.allocator,
+        rtr_tcp,
+        TCP_STATE_LISTEN,
+        false,
+        rtr_allowed.items,
+        &rtr_out,
+    );
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 22, 8080 }, rtr_out.items);
+
+    var ip_allowed = try loadAllowedPortsForRoleAlloc(
+        std.testing.allocator,
+        "/nonexistent/tripwire.toml",
+        .inner_parent,
+    );
+    defer ip_allowed.deinit(std.testing.allocator);
+    var ip_out: std.ArrayList(u16) = .empty;
+    defer ip_out.deinit(std.testing.allocator);
+    const ip_tcp =
+        "  sl  local_address rem_address st\n" ++
+        "   0: 00000000:1f90 00000000:0000 0A\n" ++
+        "   1: 00000000:0016 00000000:0000 0A\n" ++
+        "   2: 00000000:2126 00000000:0000 0A\n";
+    try scanProcNetText(
+        std.testing.allocator,
+        ip_tcp,
+        TCP_STATE_LISTEN,
+        false,
+        ip_allowed.items,
+        &ip_out,
+    );
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 22, 8486 }, ip_out.items);
 }

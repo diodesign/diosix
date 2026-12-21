@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
+from lib.child_console import wait_child_ctrl  # noqa: E402
 from lib.swarm_harness import (  # noqa: E402
     ensure_host_ssh_key,
     pick_free_port,
@@ -183,6 +184,35 @@ def assert_ssh_pqc_policy(vm):
             ],
             "aes128-ctr",
         ),
+        (
+            [
+                "-o",
+                "KexAlgorithms=mlkem768x25519-sha256",
+                "-o",
+                "HostKeyAlgorithms=ssh-ed25519",
+            ],
+            "hostkey-ssh-ed25519",
+        ),
+        (
+            [
+                "-o",
+                "KexAlgorithms=mlkem768x25519-sha256",
+                "-o",
+                "HostKeyAlgorithms=ecdsa-sha2-nistp256",
+            ],
+            "hostkey-nistp256",
+        ),
+        (
+            [
+                "-o",
+                "KexAlgorithms=mlkem768x25519-sha256",
+                "-o",
+                "Ciphers=aes256-ctr",
+                "-o",
+                "MACs=hmac-sha2-256",
+            ],
+            "hmac-sha2-256",
+        ),
     ]
     for opts, label in bad_cases:
         res = vm.raw_ssh(["-o", "LogLevel=ERROR", *opts])
@@ -330,7 +360,7 @@ def assert_openssl_pqc(vm):
     assert cnf.returncode == 0, cnf.stderr
     assert "MinProtocol = TLSv1.3" in cnf.stdout
     assert "TLS_AES_256_GCM_SHA384" in cnf.stdout
-    assert "SecP384r1MLKEM1024:X25519MLKEM768:MLKEM1024" in cnf.stdout
+    assert "Groups = SecP384r1MLKEM1024:MLKEM1024" in cnf.stdout
 
     sym = vm.ssh(
         "grep -qaF 'ML-KEM-768' /usr/lib/libcrypto.so.3 && "
@@ -466,7 +496,7 @@ def assert_swarm_and_host_pqc(vm):
     assert hp.returncode == 0, hp.stderr
     doc = parse_json_line(hp.stdout)
     for field in (
-        "cnsa_2_0_ready",
+        "cnsa_2_0_transition_ready",
         "ssh_kex_pqc_only",
         "ssh_host_key_p384",
         "ssh_mgmt_key_p384",
@@ -477,32 +507,32 @@ def assert_swarm_and_host_pqc(vm):
         "swarm_mlkem1024_present",
     ):
         assert doc[field] is True, f"Expected {field}=true in {doc}"
+    assert doc["cnsa_2_0_ready"] is False, (
+        f"Expected honest cnsa_2_0_ready=false in {doc}"
+    )
+    assert doc["classical_residual_keys"] == 0, (
+        f"Expected zero classical residual keys in {doc}"
+    )
+    assert isinstance(doc.get("poam_gaps"), list) and len(doc["poam_gaps"]) >= 2, (
+        f"Expected non-empty poam_gaps in {doc}"
+    )
     assert doc["cnsa_enrolled_keys"] >= 1, f"Expected enrolled CNSA key: {doc}"
-    print("  OK: dsx host pqc reports full CNSA 2.0 readiness.")
+    print(
+        "  OK: dsx host pqc reports CNSA 2.0 transition readiness "
+        "& honest POA&M gaps."
+    )
 
 
 def assert_child_and_swarm_negatives(vm):
-    print("[7/7] Checking child Dropbear KEXINIT & live Swarm :8486 PQC...")
+    print("[7/7] Checking child SSH removal, ctrl RPC & :8486 PQC...")
     sp = vm.ssh("dsx run diosix-node --name pqc-child --ram 128M --leaf")
     assert sp.returncode == 0, f"Spawn pqc-child failed: {sp.stderr}"
     try:
-        deadline = time.time() + 90
-        while time.time() < deadline:
-            if vm.ssh("dsx ssh pqc-child -- true", timeout=15).returncode == 0:
-                break
-            time.sleep(1)
-        else:
-            raise AssertionError("Timed out waiting for pqc-child SSH")
-
-        kex_probe = vm.ssh(
-            "(printf 'SSH-2.0-probe\\r\\n'; sleep 1) | "
-            "busybox nc -w 2 10.0.3.2 22 | tr -dc ' -~'"
-        )
-        assert "mlkem768x25519-sha256" in kex_probe.stdout, (
-            f"Child Dropbear missing ML-KEM KEX: {kex_probe.stdout!r}"
-        )
-        assert "ecdh-sha2-nistp256" not in kex_probe.stdout, kex_probe.stdout
-        assert "curve25519-sha256" not in kex_probe.stdout, kex_probe.stdout
+        wait_child_ctrl(vm.ssh, "pqc-child", timeout=90)
+        denied = vm.ssh("dsx ssh pqc-child -- true", timeout=15)
+        assert denied.returncode != 0, "Inner-VM dsx ssh should be denied"
+        p22 = vm.ssh("busybox nc -z -w 2 10.0.3.2 22", timeout=15)
+        assert p22.returncode != 0, "Inner-VM TCP/22 should be closed"
     finally:
         vm.ssh("dsx stop pqc-child >/dev/null 2>&1 || true")
 
@@ -522,7 +552,10 @@ def assert_child_and_swarm_negatives(vm):
     assert "403" in pr.stdout and "pqc_envelope_required" in pr.stdout, (
         pr.stdout
     )
-    print("  OK: Child Dropbear enforces ML-KEM; :8486 rejects plaintext.")
+    print(
+        "  OK: Inner-VM SSH disabled (port 22 closed), dsx ctrl live, "
+        ":8486 rejects plaintext."
+    )
 
 
 def main():

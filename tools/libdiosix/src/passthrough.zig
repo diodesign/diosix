@@ -75,10 +75,11 @@ pub fn mapChildMemory(
         linux.ioctl(fd, api.IOCTL_MAP_CHILD_MEM, @intFromPtr(&args)),
     );
 
+    const is_ro = (flags & api.MapChildMemFlags.READ_ONLY_NO_ALLOC) != 0;
     const mmap_res = linux.mmap(
         null,
         size,
-        .{ .READ = true, .WRITE = true },
+        .{ .READ = true, .WRITE = !is_ro },
         .{ .TYPE = .SHARED },
         fd,
         @intCast(args.parent_gpa),

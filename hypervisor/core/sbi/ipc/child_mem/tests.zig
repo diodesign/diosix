@@ -253,3 +253,150 @@ test "DSX-001: concurrent revokeParentForeignMaps(C1) vs MAP_CHILD_MEM(C2)" {
         parent.active_foreign_maps.load(.acquire),
     );
 }
+
+test "MAP_CHILD_MEM READ_ONLY_NO_ALLOC maps RO/COW/zero without quota" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    defer {
+        riscv.initMockHardware();
+        pcore.resetForTest();
+    }
+
+    var phys_test = try physmem.initForTest(alloc, 256);
+    defer phys_test.deinit();
+
+    const my_ctx = riscv.getCPUContext();
+    pcore.registerStaticCore(0, 0, my_ctx);
+
+    const parent = try guest.createGuest(
+        alloc,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer parent.deinit();
+    parent.quotas.max_ram_pages = 128;
+
+    const p_pg = try physmem.allocPage();
+    try parent.space.map(
+        0x8000_0000,
+        p_pg,
+        physmem.PageSize,
+        sv39x4.PTEFlags.leaf_rw_user,
+    );
+    physmem.decrementPageRef(p_pg);
+
+    const child = try parent.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    const base = child.space.base_gpa;
+    child.space.setRangeSize(4 * physmem.PageSize);
+    child.quotas.max_ram_pages = 2;
+
+    const rw_pg = try physmem.allocPage();
+    try child.space.map(
+        base,
+        rw_pg,
+        physmem.PageSize,
+        sv39x4.PTEFlags.leaf_rw_user,
+    );
+    physmem.decrementPageRef(rw_pg);
+    try child.space.copyToGuest(base, "RW_MAGIC");
+
+    const ro_pg = try physmem.allocPage();
+    try child.space.map(
+        base + physmem.PageSize,
+        ro_pg,
+        physmem.PageSize,
+        sv39x4.PTEFlags.leaf_ro_user | sv39x4.PTEFlags.cow,
+    );
+    physmem.decrementPageRef(ro_pg);
+    @memcpy(@as([*]u8, @ptrFromInt(ro_pg))[0..8], "RO_COW_!");
+    child.consumeQuota(2, 0);
+    const used_before = child.quotas.used_ram_pages;
+    try testing.expectEqual(@as(usize, 2), used_before);
+
+    const map_gpa = sbi_core.DIOSIX_CHILD_MEM_BASE;
+    var vc = vcore.VirtualCore.init(0, parent, 0x8000_0000, 0, .normal);
+    var ctx: riscv.ThreadContext = @splat(0);
+
+    // Conflicting WRITE | READ_ONLY_NO_ALLOC must fail with INVALID_PARAM.
+    try parent.space.writeGuestStruct(
+        interface.MapChildMemArgs,
+        0x8000_0000,
+        .{
+            .child_id = child.local_cid,
+            .child_gpa = base,
+            .parent_gpa = map_gpa,
+            .size = 3 * physmem.PageSize,
+            .flags = interface.MapChildMemFlags.WRITE |
+                interface.MapChildMemFlags.READ_ONLY_NO_ALLOC,
+        },
+    );
+    child_mem.handleMapChildMem(&vc, &ctx, parent, 0x8000_0000);
+    try testing.expectEqual(
+        @as(usize, @bitCast(sbi_core.SBI_ERR_INVALID_PARAM)),
+        ctx[sbi_core.A0_REG],
+    );
+
+    // READ | READ_ONLY_NO_ALLOC across RW + RO/COW + unmapped hole succeeds.
+    try parent.space.writeGuestStruct(
+        interface.MapChildMemArgs,
+        0x8000_0000,
+        .{
+            .child_id = child.local_cid,
+            .child_gpa = base,
+            .parent_gpa = map_gpa,
+            .size = 3 * physmem.PageSize,
+            .flags = interface.MapChildMemFlags.READ |
+                interface.MapChildMemFlags.READ_ONLY_NO_ALLOC,
+        },
+    );
+    child_mem.handleMapChildMem(&vc, &ctx, parent, 0x8000_0000);
+    try testing.expectEqual(@as(usize, 0), ctx[sbi_core.A0_REG]);
+    try testing.expectEqual(used_before, child.quotas.used_ram_pages);
+    try testing.expectError(
+        error.TranslationFailed,
+        child.space.translateGPA(base + 2 * physmem.PageSize),
+    );
+
+    var buf: [8]u8 = undefined;
+    try parent.space.copyFromGuest(&buf, map_gpa);
+    try testing.expectEqualStrings("RW_MAGIC", &buf);
+    try parent.space.copyFromGuest(&buf, map_gpa + physmem.PageSize);
+    try testing.expectEqualStrings("RO_COW_!", &buf);
+    try parent.space.copyFromGuest(&buf, map_gpa + 2 * physmem.PageSize);
+    const zeros: [8]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zeros, &buf);
+    try testing.expectError(
+        error.AccessDenied,
+        parent.space.translateGPAWritable(map_gpa),
+    );
+
+    const zero_hpa = try physmem.getSharedZeroPage();
+    try testing.expectEqual(@as(u32, 2), physmem.getPageRef(zero_hpa));
+
+    try parent.space.writeGuestStruct(
+        interface.UnmapChildMemArgs,
+        0x8000_0100,
+        .{ .parent_gpa = map_gpa, .size = 3 * physmem.PageSize },
+    );
+    child_mem.handleUnmapChildMem(&vc, &ctx, parent, 0x8000_0100);
+    try testing.expectEqual(@as(usize, 0), ctx[sbi_core.A0_REG]);
+    try testing.expectEqual(@as(u32, 1), physmem.getPageRef(zero_hpa));
+
+    // Confidential child (locked at START) must still return SBI_ERR_DENIED.
+    child.is_confidential = true;
+    child.confidential_locking.store(true, .seq_cst);
+    child_mem.handleMapChildMem(&vc, &ctx, parent, 0x8000_0000);
+    try testing.expectEqual(
+        @as(usize, @bitCast(sbi_core.SBI_ERR_DENIED)),
+        ctx[sbi_core.A0_REG],
+    );
+}

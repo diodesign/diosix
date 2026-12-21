@@ -216,7 +216,7 @@ attenuating `apk` package proxy (`diosix0:8080`), a large language model (LLM)
 inference proxy (`diosix0:8081`), a hash-chained message board (`diosix0:8485`),
 and an isolated non-network `diosix-watchdog` process for its direct children.
 Inner VMs disable Dropbear SSH (`HAS_PARENT=1`) and accept parent control only
-via typed zero-shell `AF_VSOCK` `dsx ctrl` RPCs and signed startup scripts.
+via typed zero-shell M-mode `dsx ctrl` RPCs and signed startup scripts.
 
 ### VirtIO storage and socket devices
 * The VirtIO block device exposes a **volatile RAM-backed** virtual disk
@@ -225,8 +225,10 @@ via typed zero-shell `AF_VSOCK` `dsx ctrl` RPCs and signed startup scripts.
   (read-only). Persistent host storage lives on the root VM's `DIOSIX_DATA`
   volume (`/var/lib/diosix/`).
 * The VirtIO socket device routes strictly parent-child stream packets with
-  hypervisor-verified source CID headers (`reset_gen` checked across resets),
-  backing typed zero-shell `dsx ctrl` RPCs.
+  hypervisor-verified source CID headers (`reset_gen` checked across resets).
+  Typed zero-shell `dsx ctrl` RPCs use the dedicated M-mode `CTRL_SEND` /
+  `CTRL_RECV` queues so they work identically from root passthrough and nested
+  parent VMs on QEMU and bare metal.
 * Mainline M-mode omits VirtIO-GPU and VirtIO-Input emulation so hosts stay
   minimal and SSH-first; the legacy zero-copy scanout bridge lives on the `gui`
   branch while userland tools link directly against `libdiosix`.

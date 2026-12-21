@@ -253,7 +253,7 @@ pub fn formatUsage(
         \\{s}: Diosix type-1 hypervisor guest management CLI
         \\
         \\Usage:
-        \\  {s} run <image|name> [options]       Launch child VM with SSH net
+        \\  {s} run <image|name> [options]       Launch child VM
         \\      [--name <name>]                  Assign human-friendly VM name
         \\      [--vcpus <N>]                    Allocate virtual CPUs
         \\      [--ram <size>]                   Allocate RAM limit ('256M')
@@ -278,7 +278,7 @@ pub fn formatUsage(
         \\      [--size <size>]                  Virtual disk capacity (4GiB)
         \\      [--vcpus <N>] [--ram <size>]     Override vCPU and RAM limits
         \\  {s} list / {s} ps                    List active VMs & endpoints
-        \\  {s} ctrl <vm|cid> <op>               Typed vsock child control RPC
+        \\  {s} ctrl <vm|cid> <op>               Typed M-mode child control RPC
         \\  {s} console <name|cid> [--dump]      Attach to guest serial console
         \\  {s} stop <name|cid|self>             Stop and terminate guest VM
         \\  {s} kill <name|cid|self>             Alias for stop

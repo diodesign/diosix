@@ -4,7 +4,7 @@ When Diosix boots, the machine-mode (M-mode) hypervisor sets up hardware memory
 and CPU isolation and starts a privileged Linux virtual machine (VM) called the
 root VM. Operators connect to the root VM over Secure Shell (SSH), while inner
 VMs disable Dropbear SSH (`HAS_PARENT=1`) and are controlled via signed startup
-scripts, `dsx board`, `dsx console`, and typed zero-shell `AF_VSOCK` `dsx ctrl`
+scripts, `dsx board`, `dsx console`, and typed zero-shell M-mode `dsx ctrl`
 remote procedure calls (RPCs). Guests needing user interfaces serve web or
 network services over the virtual switch, and guests never mirror output to the
 physical host serial port.
@@ -164,7 +164,7 @@ VM to shut down QEMU cleanly with exit status `0`.
 
 Mainline Diosix runs headless so the hypervisor and root VM expose only a
 minimal control surface. SSH connects to the **root VM** only; inner VMs run
-zero SSH daemons and respond to `dsx ctrl` (typed `AF_VSOCK` RPCs), `dsx
+zero SSH daemons and respond to `dsx ctrl` (typed M-mode RPCs), `dsx
 board`, and `dsx console`:
 
 ```bash
@@ -175,7 +175,7 @@ ssh -p 2222 root@127.0.0.1
 dsx host info
 dsx run diosix-node --name worker --vcpus 2 --ram 256M
 
-# Inspect child health via typed vsock RPC or attach to its serial console
+# Inspect child health via typed M-mode RPC or attach to its serial console
 dsx ctrl worker status
 dsx console worker --dump
 ```

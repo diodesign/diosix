@@ -233,6 +233,11 @@ static int diosix_net_rx_worker(void *data)
                 0,
                 0
             );
+            if (ret.error == -4) {
+                idle_count = 0;
+                msleep_interruptible(250);
+                break;
+            }
             if (ret.error != 0 || ret.value == 0)
                 break;
 
@@ -439,6 +444,77 @@ long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg)
             (unsigned long)virt_to_phys(kbuf),
             args.max_len,
             0,
+            0,
+            0,
+            0
+        );
+    }
+
+    if (ret.error) {
+        rc = diosix_sbi_to_errno(ret.error);
+        goto out;
+    }
+
+    args.actual_len = ret.value;
+    if (!is_send && args.actual_len > 0) {
+        unsigned long n = min(args.max_len, args.actual_len);
+        if (copy_to_user(uptr, kbuf, n)) {
+            rc = -EFAULT;
+            goto out;
+        }
+    }
+    if (copy_to_user((void __user *)arg, &args, sizeof(args)))
+        rc = -EFAULT;
+out:
+    kfree_sensitive(kbuf);
+    return rc;
+}
+
+long diosix_ioctl_ctrl(unsigned int cmd, unsigned long arg)
+{
+    struct console_args args;
+    char *kbuf;
+    void __user *uptr = NULL;
+    bool is_send = (cmd == IOCTL_CTRL_SEND);
+    struct sbiret ret;
+    long rc = 0;
+
+    if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+        return -EFAULT;
+
+    if (args.max_len == 0 || args.max_len > DIOSIX_NET_MAX_FRAME_SIZE ||
+        !args.data_ptr)
+        return -EINVAL;
+
+    if (diosix_u64_to_user_ptr(args.data_ptr, &uptr))
+        return -EFAULT;
+
+    kbuf = kzalloc(args.max_len, GFP_KERNEL);
+    if (!kbuf)
+        return -ENOMEM;
+
+    if (is_send) {
+        if (copy_from_user(kbuf, uptr, args.max_len)) {
+            rc = -EFAULT;
+            goto out;
+        }
+        ret = sbi_ecall(
+            EXT_DIOSIX,
+            DIOSIX_FUNC_CTRL_SEND,
+            (unsigned long)virt_to_phys(kbuf),
+            args.max_len,
+            args.target_cid,
+            0,
+            0,
+            0
+        );
+    } else {
+        ret = sbi_ecall(
+            EXT_DIOSIX,
+            DIOSIX_FUNC_CTRL_RECV,
+            (unsigned long)virt_to_phys(kbuf),
+            args.max_len,
+            args.target_cid,
             0,
             0,
             0

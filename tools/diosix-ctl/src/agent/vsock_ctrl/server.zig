@@ -1,10 +1,11 @@
-// Inner-VM Typed VirtIO-vsock Control Server & Zero-Shell Handlers.
+// Inner-VM Typed Hypervisor Control Server & Zero-Shell Handlers.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
 const linux = std.os.linux;
+const api = @import("../../api.zig");
 const charter = @import("../../charter.zig");
 const charter_ops = @import("../../charter/ops.zig");
 const common = @import("../../common.zig");
@@ -14,7 +15,24 @@ const skills_loader = @import("../skills/loader.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const ctrl = @import("../vsock_ctrl.zig");
 
-const LISTEN_BACKLOG: u32 = 16;
+const IDLE_POLL_NS: isize = 20 * 1_000_000;
+const JAILED_POLL_NS: isize = 250 * 1_000_000;
+
+var stop_requested = std.atomic.Value(bool).init(false);
+
+fn handleStopSignal(_: linux.SIG) callconv(.c) void {
+    stop_requested.store(true, .release);
+}
+
+fn installStopHandlers() void {
+    const sa: linux.Sigaction = .{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+    _ = linux.sigaction(linux.SIG.INT, &sa, null);
+}
 
 fn applyChildRouteSync(
     allocator: std.mem.Allocator,
@@ -146,65 +164,64 @@ fn reloadVerifiedUnitScript(
     return common.runSubprocess(&argv) == 0;
 }
 
-pub fn handleCtrlConnection(
+fn appendReqIdSuffix(
     allocator: std.mem.Allocator,
-    cfd: i32,
-    peer_cid: u32,
-) void {
-    if (peer_cid != common.CID_PARENT) {
-        net_http.writeAllFd(
-            cfd,
-            "{\"ok\":false,\"error\":\"unauthorized_peer_cid\"}\n",
-        ) catch {};
-        return;
-    }
-    const raw = ctrl.readLineBoundedAlloc(allocator, cfd) catch {
-        net_http.writeAllFd(
-            cfd,
-            "{\"ok\":false,\"error\":\"read_failed\"}\n",
-        ) catch {};
-        return;
-    };
-    defer allocator.free(raw);
+    base_json: []const u8,
+    req_id: u64,
+) ![]u8 {
+    if (req_id == 0) return allocator.dupe(u8, base_json);
+    const trimmed = std.mem.trimEnd(u8, base_json, "}\r\n");
+    return allocator.print("{s},\"req_id\":{d}}}\n", .{ trimmed, req_id });
+}
 
+pub fn handleCtrlRequestAlloc(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    peer_cid: u32,
+) ![]u8 {
+    if (peer_cid != common.CID_PARENT) {
+        return allocator.dupe(
+            u8,
+            "{\"ok\":false,\"error\":\"unauthorized_peer_cid\"}\n",
+        );
+    }
     const v = ctrl.parseAndValidateCtrlRequest(allocator, raw) catch {
-        net_http.writeAllFd(
-            cfd,
+        return allocator.dupe(
+            u8,
             "{\"ok\":false,\"error\":\"invalid_ctrl_request\"}\n",
-        ) catch {};
-        return;
+        );
     };
     defer v.parsed.deinit();
 
-    const resp = switch (v.req.op) {
-        .health => allocator.print(
+    const base = switch (v.req.op) {
+        .health => try allocator.print(
             "{{\"ok\":true,\"op\":\"health\",\"status\":\"healthy\"," ++
                 "\"uptime_sec\":{d}}}\n",
             .{common.nowMonotonicSec()},
-        ) catch return,
-        .status => allocator.print(
+        ),
+        .status => try allocator.print(
             "{{\"ok\":true,\"op\":\"status\",\"kv_running\":{}}}\n",
             .{net_http.isPidFileRunning(sysconfig.KV_PID_PATH) != null},
-        ) catch return,
+        ),
         .kv_start => blk: {
             const started = if (kv_service.startKvServerDaemon(null))
                 true
             else |_|
                 false;
-            break :blk allocator.print(
+            break :blk try allocator.print(
                 "{{\"ok\":{},\"op\":\"kv_start\"}}\n",
                 .{started},
-            ) catch return;
+            );
         },
-        .kv_stop => allocator.print(
+        .kv_stop => try allocator.print(
             "{{\"ok\":true,\"op\":\"kv_stop\",\"was_running\":{}}}\n",
             .{kv_service.stopKvServerDaemon()},
-        ) catch return,
-        .reload_unit => allocator.print(
+        ),
+        .reload_unit => try allocator.print(
             "{{\"ok\":{},\"op\":\"reload_unit\"}}\n",
             .{reloadVerifiedUnitScript(allocator, v.req.unit)},
-        ) catch return,
-        .route_sync => allocator.print(
+        ),
+        .route_sync => try allocator.print(
             "{{\"ok\":{},\"op\":\"route_sync\"}}\n",
             .{applyChildRouteSync(
                 allocator,
@@ -212,58 +229,114 @@ pub fn handleCtrlConnection(
                 v.req.prev_upstream_cid,
                 v.req.upstream_cid,
             )},
-        ) catch return,
+        ),
     };
+    defer allocator.free(base);
+    return appendReqIdSuffix(allocator, base, v.req.req_id);
+}
+
+pub fn handleCtrlConnection(
+    allocator: std.mem.Allocator,
+    cfd: i32,
+    peer_cid: u32,
+) void {
+    const raw = if (peer_cid == common.CID_PARENT)
+        ctrl.readLineBoundedAlloc(allocator, cfd) catch {
+            net_http.writeAllFd(
+                cfd,
+                "{\"ok\":false,\"error\":\"read_failed\"}\n",
+            ) catch {};
+            return;
+        }
+    else
+        "";
+    defer if (peer_cid == common.CID_PARENT) allocator.free(raw);
+    const resp = handleCtrlRequestAlloc(allocator, raw, peer_cid) catch return;
     defer allocator.free(resp);
     net_http.writeAllFd(cfd, resp) catch {};
 }
 
-pub fn runCtrlServer(daemon: bool) !void {
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const lfd_s: isize = @bitCast(linux.socket(ctrl.AF_VSOCK, stype, 0));
-    if (lfd_s < 0) return error.VsockUnavailable;
-    const lfd: i32 = @intCast(lfd_s);
-    errdefer _ = linux.close(lfd);
-
-    var addr = ctrl.SockaddrVm{
-        .port = sysconfig.VSOCK_CTRL_PORT,
-        .cid = ctrl.VMADDR_CID_ANY,
-    };
-    const b_rc: isize = @bitCast(
-        linux.bind(lfd, @ptrCast(&addr), @sizeOf(ctrl.SockaddrVm)),
-    );
-    if (b_rc < 0) return error.BindFailed;
-    const l_rc: isize = @bitCast(linux.listen(lfd, LISTEN_BACKLOG));
-    if (l_rc < 0) return error.ListenFailed;
-
-    if (daemon) {
-        const is_child = net_http.daemonizeServer(
-            lfd,
-            sysconfig.VSOCK_CTRL_PID_PATH,
-            sysconfig.VSOCK_CTRL_LOG_PATH,
-        ) catch |err| {
-            _ = linux.close(lfd);
-            return err;
-        };
-        if (!is_child) return;
+fn daemonizeCtrlServer() !bool {
+    if (net_http.isPidFileRunning(sysconfig.VSOCK_CTRL_PID_PATH) != null) {
+        return false;
     }
-    defer _ = linux.close(lfd);
+    common.ensurePrivateParentDir(sysconfig.VSOCK_CTRL_PID_PATH);
+    common.ensurePrivateParentDir(sysconfig.VSOCK_CTRL_LOG_PATH);
+    const pid_s: isize = @bitCast(linux.fork());
+    if (pid_s < 0) return error.ForkFailed;
+    if (pid_s > 0) {
+        net_http.writePidFile(sysconfig.VSOCK_CTRL_PID_PATH, @intCast(pid_s));
+        return false;
+    }
+    _ = linux.setsid();
+    const nfd_s: isize = @bitCast(linux.open(
+        sysconfig.DEV_NULL_PATH,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    ));
+    if (nfd_s >= 0) {
+        const nfd: i32 = @intCast(nfd_s);
+        _ = linux.dup2(nfd, linux.STDIN_FILENO);
+        if (nfd > 2) _ = linux.close(nfd);
+    }
+    var lbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(sysconfig.VSOCK_CTRL_LOG_PATH, &lbuf)) |lz| {
+        const lfd_s: isize = @bitCast(linux.open(
+            lz.ptr,
+            .{
+                .ACCMODE = .WRONLY,
+                .CREAT = true,
+                .APPEND = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            },
+            common.PRIVATE_FILE_MODE,
+        ));
+        if (lfd_s >= 0) {
+            const lfd: i32 = @intCast(lfd_s);
+            _ = linux.dup2(lfd, linux.STDOUT_FILENO);
+            _ = linux.dup2(lfd, linux.STDERR_FILENO);
+            if (lfd > 2) _ = linux.close(lfd);
+        }
+    }
+    return true;
+}
+
+pub fn runCtrlServer(client: *api.DiosixClient, daemon: bool) !void {
+    if (daemon) {
+        const am_child = try daemonizeCtrlServer();
+        if (!am_child) return;
+    } else {
+        common.ensurePrivateParentDir(sysconfig.VSOCK_CTRL_PID_PATH);
+        net_http.writePidFile(sysconfig.VSOCK_CTRL_PID_PATH, linux.getpid());
+    }
+    stop_requested.store(false, .release);
+    installStopHandlers();
 
     const allocator = std.heap.page_allocator;
-    while (true) {
-        var peer: ctrl.SockaddrVm = .{};
-        var plen: linux.socklen_t = @sizeOf(ctrl.SockaddrVm);
-        const cfd_s: isize = @bitCast(linux.accept4(
-            lfd,
-            @ptrCast(&peer),
-            &plen,
-            linux.SOCK.CLOEXEC,
-        ));
-        if (cfd_s < 0) continue;
-        const cfd: i32 = @intCast(cfd_s);
-        defer _ = linux.close(cfd);
-        net_http.setSocketTimeouts(cfd, 5);
-        handleCtrlConnection(allocator, cfd, peer.cid);
+    const idle_ts = linux.timespec{ .sec = 0, .nsec = IDLE_POLL_NS };
+    const jail_ts = linux.timespec{ .sec = 0, .nsec = JAILED_POLL_NS };
+    var rx_buf: [ctrl.MAX_CTRL_FRAME_BYTES]u8 = undefined;
+
+    while (!stop_requested.load(.acquire)) {
+        const n = client.ctrlRecv(common.CID_PARENT, &rx_buf) catch |err| {
+            _ = linux.nanosleep(
+                if (err == error.PermissionDenied) &jail_ts else &idle_ts,
+                null,
+            );
+            continue;
+        };
+        if (n == 0) {
+            _ = linux.nanosleep(&idle_ts, null);
+            continue;
+        }
+        const resp = handleCtrlRequestAlloc(
+            allocator,
+            rx_buf[0..n],
+            common.CID_PARENT,
+        ) catch continue;
+        defer allocator.free(resp);
+        _ = client.ctrlSend(common.CID_PARENT, resp) catch {};
     }
 }
 
@@ -322,4 +395,13 @@ test "agent/vsock_ctrl/server: rejects non-parent peer_cid and serves health" {
             "\"status\":\"healthy\"",
         ) != null,
     );
+
+    const tagged = try handleCtrlRequestAlloc(
+        t.allocator,
+        "{\"op\":\"health\",\"req_id\":42}\n",
+        common.CID_PARENT,
+    );
+    defer t.allocator.free(tagged);
+    try t.expect(ctrl.responseMatchesReqId(t.allocator, tagged, 42));
+    try t.expect(!ctrl.responseMatchesReqId(t.allocator, tagged, 43));
 }

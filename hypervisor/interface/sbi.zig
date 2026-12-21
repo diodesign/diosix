@@ -96,6 +96,8 @@ pub const DIOSIX = struct {
     pub const SNAPSHOT = snapshot.DIOSIX_FUNC_SNAPSHOT;
     pub const GET_ENTROPY = 37;
     pub const LIST_CHILDREN = children.DIOSIX_FUNC_LIST_CHILDREN;
+    pub const CTRL_SEND = 39;
+    pub const CTRL_RECV = 40;
 };
 pub const MAX_ENTROPY_BYTES: usize = 256;
 pub const CID_PARENT: u64 = 0;
@@ -239,6 +241,7 @@ pub const hashMissionProposal = governance.hashMissionProposal;
 pub const MAX_CHILD_MMIO_SIZE_BYTES = passthrough.MAX_CHILD_MMIO_SIZE_BYTES;
 pub const MAX_DELEGATED_IRQS = passthrough.MAX_DELEGATED_IRQS;
 pub const MmioPassFlags = passthrough.MmioPassFlags;
+pub const MapChildMemFlags = passthrough.MapChildMemFlags;
 pub const MapChildMmioArgs = passthrough.MapChildMmioArgs;
 pub const IrqPassFlags = passthrough.IrqPassFlags;
 pub const DelegateChildIrqArgs = passthrough.DelegateChildIrqArgs;
@@ -486,6 +489,8 @@ test "SBI interface structures and extension IDs" {
     try testing.expectEqual(@as(usize, 34), DIOSIX.DELEGATE_CHILD_IRQ);
     try testing.expectEqual(@as(usize, 37), DIOSIX.GET_ENTROPY);
     try testing.expectEqual(@as(usize, 38), DIOSIX.LIST_CHILDREN);
+    try testing.expectEqual(@as(usize, 39), DIOSIX.CTRL_SEND);
+    try testing.expectEqual(@as(usize, 40), DIOSIX.CTRL_RECV);
     try testing.expectEqual(@as(u64, 1 << 7), RunFlags.DMA_TRUSTED);
     try testing.expectEqual(@as(u64, 1 << 5), HypervisorFeature.RELEASE_STABLE);
     try testing.expectEqual(@as(u64, 1 << 6), HypervisorFeature.CHARTER_SEALED);

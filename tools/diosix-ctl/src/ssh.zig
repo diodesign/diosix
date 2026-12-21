@@ -132,7 +132,7 @@ pub fn cmdSsh(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (args.len == 0) {
         common.printFmt(
             "Error: Inner-VM SSH has been removed. Use '{s} ctrl' " ++
-                "(typed vsock RPC) or '{s} console <name|cid>'.\n",
+                "(typed M-mode RPC) or '{s} console <name|cid>'.\n",
             .{ exe_name, exe_name },
         );
         common.failExit();

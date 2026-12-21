@@ -370,7 +370,7 @@ Note: child subtrees are opaque; only direct children are visible.
 (`HAS_PARENT=0`) for operator login with all forwarding disabled and explicit
 non-wildcard binds; inner VMs (`HAS_PARENT=1`) disable Dropbear completely and
 omit `dbclient`. Invoking `dsx ssh` against any child VM target fails closed
-and directs you to `dsx ctrl` (typed zero-shell `AF_VSOCK` RPCs) or `dsx
+and directs you to `dsx ctrl` (typed zero-shell M-mode RPCs) or `dsx
 console` (aliases: `dsx login`, `dsx exec`).
 
 ```bash
@@ -380,18 +380,19 @@ dsx ssh [user@]<self|root> [-- [command...]]
 ---
 
 ### `dsx ctrl`
-Controls direct child VMs over typed, zero-shell VirtIO-vsock (`AF_VSOCK`)
-remote procedure calls (RPCs) authenticated by M-mode `routeVsockPacket`
-(`src_cid = 0` for the immediate parent). Arbitrary shell commands (`cmd`,
-`argv`, and unknown JSON fields) are unconditionally rejected, and confidential,
-air-gapped (`--net none`), and `.jail`-contained targets are denied.
+Controls direct child VMs over typed, zero-shell M-mode hypervisor control
+remote procedure calls (RPCs) authenticated by `DIOSIX.CTRL_SEND` (`FID 39`) and
+`DIOSIX.CTRL_RECV` (`FID 40`, `src_cid = 0` for the immediate parent). Arbitrary
+shell commands (`cmd`, `argv`, and unknown JSON fields) are unconditionally
+rejected, and confidential, trusted, Steward, standby root, air-gapped
+(`--net none`), and `.jail`-contained targets are denied.
 
 ```bash
 dsx ctrl serve [--daemon]
 dsx ctrl <vm|cid> <health|status|kv_start|kv_stop|reload_unit <unit>>
 ```
 
-* `serve [--daemon]`: Runs the child-side `AF_VSOCK` control RPC daemon.
+* `serve [--daemon]`: Runs the child-side M-mode control RPC daemon.
 * `health` / `status`: Queries child liveness and runtime status.
 * `kv_start` / `kv_stop`: Starts or stops the native zero-shell `kv_service`
   daemon inside the target child VM.
@@ -400,7 +401,7 @@ dsx ctrl <vm|cid> <health|status|kv_start|kv_stop|reload_unit <unit>>
 
 Examples:
 ```bash
-# Query health and status of child VM 'worker' over AF_VSOCK
+# Query health and status of child VM 'worker' over M-mode control RPC
 dsx ctrl worker health
 dsx ctrl worker status
 

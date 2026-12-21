@@ -130,6 +130,11 @@ parse_child_topology() {
             sed -n 's/^# diosix-net-ip: '"$re_ip"'.*/\1/p' | head -n 1)
         M_CLONE=$(printf "%s\n" "$MRAW" | \
             sed -n 's/^# diosix-clone-id: \([0-9a-fA-F]*\).*/\1/p' | head -n 1)
+        IS_LEAF=0
+        if printf '%s\n' "$MRAW" | \
+           grep -Eq '^# diosix-leaf:[[:space:]]*(true|1)([[:space:]]|$)'; then
+            IS_LEAF=1
+        fi
         [ -n "$M_MODE" ] && NET_MODE="$M_MODE"
         [ -n "$M_GW" ] && NET_GW="$M_GW"
         [ -n "$M_IP" ] && NET_IP="$M_IP"
@@ -192,6 +197,7 @@ case "$1" in
 
     ifconfig lo 127.0.0.1 up 2>/dev/null || true
     NET_MODE="wan"
+    IS_LEAF=0
     DOWN_PREFIX="10.0.3"
     GUEST_HOST=""
     MANIFEST_NAME=""
@@ -296,10 +302,10 @@ case "$1" in
 
     sys_toml="${STATE_DIR}/manifests/system.toml"
     [ -f "$sys_toml" ] && [ ! -f "${ETC_DIR}/system.toml" ] && \
-        ln -sf "$sys_toml" "${ETC_DIR}/system.toml" 2>/dev/null || true
+        cp -f "$sys_toml" "${ETC_DIR}/system.toml" 2>/dev/null || true
     cat_toml="${STATE_DIR}/manifests/catalog.toml"
     [ -f "$cat_toml" ] && \
-        ln -sf "$cat_toml" "${ETC_DIR}/catalog.toml" 2>/dev/null || true
+        cp -f "$cat_toml" "${ETC_DIR}/catalog.toml" 2>/dev/null || true
     if [ "$HAS_PARENT" -eq 0 ] && [ -s "${STATE_DIR}/state/hostname" ]; then
         ihost=$(head -n 1 "${STATE_DIR}/state/hostname" | \
             tr -cd 'A-Za-z0-9.-')
@@ -380,7 +386,8 @@ case "$1" in
     fi
 
     if [ -n "$DSX_BIN" ]; then
-        diosix_start_dsx_daemons "$HAS_PARENT" "$EDITION" 0
+        diosix_start_dsx_daemons "$HAS_PARENT" "$EDITION" 0 \
+            "$NET_MODE" "$IS_LEAF"
         if [ "$HAS_PARENT" -eq 0 ] && diosix_cmdline_has "diosix.demo=cli" && \
            [ -f "${STATE_DIR}/images/default.elf" ]; then
             "$DSX_BIN" run "${STATE_DIR}/images/default.elf" \

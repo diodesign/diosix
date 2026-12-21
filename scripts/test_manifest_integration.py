@@ -19,6 +19,8 @@ import sys
 import time
 import pexpect
 
+from lib.child_console import wait_child_ctrl_pexpect  # noqa: E402
+
 from lib.swarm_harness import (  # noqa: E402
     login_host,
     pick_free_port,
@@ -186,7 +188,8 @@ def run_integration_test():
             "dsx help",
             r"dsx: Diosix [tT]ype-1 [hH]ypervisor [gG]uest [mM]anagement CLI",
             r"dsx run <image\|name>",
-            r"dsx ssh \[user@\]<name\|cid>",
+            r"dsx ctrl <vm\|cid> <op>",
+            r"dsx console <name\|cid>",
             r"dsx host info",
             timeout=10,
         )
@@ -300,19 +303,26 @@ def run_integration_test():
         )
         print("✓ Image repository and dual storage verified.")
 
-        # 15. Guest VM SSH Access & Security Isolation (`dsx ssh`).
-        print("\n==> [15/19] Testing VM SSH access & security hardening...")
-        run("dsx ssh root -- uname -a", r"Linux diosix-(?:node|rootvm)")
+        # 15. Inner-VM SSH Removal, M-Mode Control & Firewall Isolation.
+        print("\n==> [15/19] Testing zero inner SSH, dsx ctrl & firewall...")
+        run("uname -a", r"Linux diosix-(?:node|rootvm)")
+        run("dsx ssh 2>&1 || echo SSH_REMOVED", r"removed|Error:")
         run(
             "dsx run linux-guest --name child-sec --vcpus 1 --ram 256M",
             r"Child VM 'child-sec' \(CID \d+, 1 vCPUs, 256 MB RAM, "
             r"IP: 10\.0\.3\.\d+\) started in background\.",
             timeout=60,
         )
-        time.sleep(25)
-        run("dsx ssh root@child-sec -- uname -a", r"Linux", timeout=120)
-        run("dsx ssh root@child-sec -- test ! -f /etc/diosix/keys/id_dropbear")
-        run("dsx ssh root@child-sec -- test -s /root/.ssh/authorized_keys")
+        wait_child_ctrl_pexpect(child, prompt, "child-sec", timeout=120)
+        run("dsx ctrl child-sec status", r'"ok":true')
+        run(
+            "dsx ssh root@child-sec -- uname -a 2>&1 || echo CHILD_SSH_DENIED",
+            r"CHILD_SSH_DENIED",
+        )
+        run(
+            "busybox nc -z -w 2 10.0.3.2 22 || echo PORT22_CLOSED",
+            r"PORT22_CLOSED",
+        )
         run(
             "iptables -S INPUT",
             r"-P INPUT DROP",
@@ -329,7 +339,7 @@ def run_integration_test():
             "dsx stop child-sec",
             r"Child VM 'child-sec' \(CID \d+\) terminated\.",
         )
-        print("✓ Executed command via SSH and verified firewall containment.")
+        print("✓ Verified zero inner SSH, dsx ctrl, and firewall containment.")
 
         # 16. Trusted Guest VM Spawning (`dsx run --trusted`).
         print("\n==> [16/19] Testing trusted guest VM (`dsx run --trusted`)...")

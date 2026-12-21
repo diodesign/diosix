@@ -315,26 +315,72 @@ test "DSX-075: ARP reply/unassigned IP, tot_len=0, CID>=255, MAC & ports" {
     try t.expect(inspect.sanitizeUpwardChildFrame(child, &bad_tot, &scratch) ==
         null);
 
-    // 4. Gateway port allowlist blocks non-SYN TCP scans, UDP probes, & ICMP,
-    // while allowing parent-configured gateway ports!
+    // 4. Default gateway allowlist permits Diosix bridge ports (53/67/8080/
+    // 8081/8485) and blocks non-allowlisted ports (22/2222/8486) including
+    // non-SYN TCP FIN scans.
     var gw_pkt = ip_pkt;
     @memcpy(gw_pkt[30..34], &[_]u8{ 10, 0, 3, 1 });
-    gw_pkt[36] = 0;
-    gw_pkt[37] = 53; // DNS not in default allowlist; TCP FIN (no SYN!).
-    gw_pkt[47] = 0x01;
+    for ([_]u16{ 53, 8080, 8081, 8485 }) |allowed_p| {
+        std.mem.writeInt(u16, gw_pkt[36..38], allowed_p, .big);
+        gw_pkt[47] = TCP_SYN_BIT;
+        try t.expect(inspect.sanitizeUpwardChildFrame(
+            child,
+            &gw_pkt,
+            &scratch,
+        ) != null);
+    }
+    std.mem.writeInt(u16, gw_pkt[36..38], 2222, .big);
+    gw_pkt[47] = 0x01; // TCP FIN (no SYN!).
     try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
         null);
 
-    // Parent explicitly allowlists port 53 -> now permitted!
-    child.setNetAllowedGatewayPorts(&.{ 53, PORT_LLM_PROXY });
+    // TCP replies (SYN-ACK / ACK) to ephemeral port 45000 are permitted, while
+    // bare SYN/FIN scans to 45000 and ACK scans to :22 are trapped.
+    std.mem.writeInt(u16, gw_pkt[36..38], 45000, .big);
+    gw_pkt[47] = inspect.TCP_SYN_BIT | inspect.TCP_ACK_BIT;
     try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) !=
         null);
-    // Still blocks SSH (22) and non-TCP/UDP ICMP probes to gateway.
-    gw_pkt[37] = PORT_SSH;
+    gw_pkt[47] = inspect.TCP_ACK_BIT;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) !=
+        null);
+    gw_pkt[47] = inspect.TCP_SYN_BIT;
     try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
         null);
-    gw_pkt[23] = 1; // ICMP
+    gw_pkt[47] = 0x01;
     try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
+        null);
+    std.mem.writeInt(u16, gw_pkt[36..38], PORT_SSH, .big);
+    gw_pkt[47] = inspect.TCP_ACK_BIT;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
+        null);
+
+    // Explicit parent allowlist overrides default (blocks 8080, permits
+    // 53 and 8081).
+    child.setNetAllowedGatewayPorts(&.{ 53, PORT_LLM_PROXY });
+    std.mem.writeInt(u16, gw_pkt[36..38], inspect.PORT_DNS, .big);
+    gw_pkt[47] = TCP_SYN_BIT;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) !=
+        null);
+    std.mem.writeInt(u16, gw_pkt[36..38], inspect.PORT_PKG_PROXY, .big);
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
+        null);
+    std.mem.writeInt(u16, gw_pkt[36..38], PORT_SSH, .big);
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
+        null);
+
+    // ICMP: allow only Echo Reply (0/0) and Frag Needed (3/4); trap Echo Req.
+    gw_pkt[23] = inspect.IP_PROTO_ICMP;
+    gw_pkt[34] = 8; // Echo Request
+    gw_pkt[35] = 0;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) ==
+        null);
+    gw_pkt[34] = inspect.ICMP_TYPE_ECHO_REPLY;
+    gw_pkt[35] = 0;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) !=
+        null);
+    gw_pkt[34] = inspect.ICMP_TYPE_DEST_UNREACH;
+    gw_pkt[35] = inspect.ICMP_CODE_FRAG_NEEDED;
+    try t.expect(inspect.sanitizeUpwardChildFrame(child, &gw_pkt, &scratch) !=
         null);
 
     // 5. Unknown unicast MAC dropped instead of falling back to broadcast!

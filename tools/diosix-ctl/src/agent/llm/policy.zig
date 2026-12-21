@@ -1,6 +1,6 @@
 // Offline Deterministic Policy Brain & Closed-Loop Task/Repair Planners.
 //
-// Uses typed, non-shell VirtIO-vsock `child_ctrl` RPCs (`kv_start`) rather
+// Uses typed, non-shell M-mode `child_ctrl` RPCs (`kv_start`) rather
 // than inner-VM SSH or shell-based KV scripts (DSX-016 / DSX-054).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>

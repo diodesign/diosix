@@ -228,6 +228,119 @@ pub fn mapBatch4kSlice(
     return batch;
 }
 
+fn rollbackParentSliceLocked(
+    p_pt: *const sv39x4.PageTable,
+    parent_l0: [*]sv39x4.PTE,
+    p_vpn0: usize,
+    done: usize,
+) void {
+    for (0..done) |k| {
+        const p_pte = parent_l0[p_vpn0 + k];
+        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
+            const phpa = sv39x4.pteToHpa(p_pte);
+            parent_l0[p_vpn0 + k] = 0;
+            if (!p_pt.isStaticRootHpa(phpa) and
+                mapping.isManagedRamPage(phpa))
+            {
+                physmem.decrementPageRef(phpa);
+            }
+        }
+    }
+}
+
+pub fn mapBatch4kReadOnlyNoAlloc(
+    g: *guest.Guest,
+    child: *guest.Guest,
+    cur_p: usize,
+    cur_c: usize,
+    rem_pages: usize,
+    parent_rwx: u64,
+    zero_hpa: usize,
+) !usize {
+    const c_vpn0 = (cur_c >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
+    const p_vpn0 = (cur_p >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
+    const batch = @min(
+        rem_pages,
+        @min(sv39x4.LEVEL_ENTRIES - c_vpn0, sv39x4.LEVEL_ENTRIES - p_vpn0),
+    );
+    const p_s = g.space.lock.lock();
+    defer g.space.lock.unlock(p_s);
+    const c_s = child.space.lock.lock();
+    defer child.space.lock.unlock(c_s);
+
+    const p_pt = &(g.space.paging orelse return error.Failed);
+    const c_pt = &(child.space.paging orelse return error.Failed);
+    const parent_l0 = try p_pt.ensureLevel0Table(cur_p);
+    var done: usize = 0;
+    errdefer rollbackParentSliceLocked(p_pt, parent_l0, p_vpn0, done);
+
+    var l1_leaf: sv39x4.PTE = 0;
+    var child_l0: ?[*]const sv39x4.PTE = null;
+    if (c_pt.root_phys != 0) {
+        const root = @as([*]const sv39x4.PTE, @ptrFromInt(c_pt.root_phys));
+        const idx2 = (cur_c >> sv39x4.VPN2_SHIFT) & sv39x4.ROOT_VPN_MASK;
+        const r_pte = root[idx2];
+        if ((r_pte & sv39x4.PTEFlags.valid) != 0 and
+            (r_pte & sv39x4.PTEFlags.rwx) == 0)
+        {
+            const l1 = @as(
+                [*]const sv39x4.PTE,
+                @ptrFromInt(sv39x4.pteToHpa(r_pte)),
+            );
+            const idx1 = (cur_c >> sv39x4.VPN1_SHIFT) & sv39x4.VPN_MASK;
+            const l1_pte = l1[idx1];
+            if ((l1_pte & sv39x4.PTEFlags.valid) != 0) {
+                if ((l1_pte & sv39x4.PTEFlags.rwx) != 0) {
+                    l1_leaf = l1_pte;
+                } else {
+                    child_l0 = @ptrFromInt(sv39x4.pteToHpa(l1_pte));
+                }
+            }
+        }
+    }
+
+    const need_r = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
+    const p_attr = mapping.leafPteAttr(parent_rwx);
+    while (done < batch) : (done += 1) {
+        const c_gpa = cur_c + (done * physmem.PageSize);
+        const p_idx = p_vpn0 + done;
+        const target_hpa: usize = if (l1_leaf != 0) blk: {
+            if ((l1_leaf & need_r) != need_r) return error.Failed;
+            const base = sv39x4.pteToHpa(l1_leaf);
+            break :blk base + (c_gpa & sv39x4.MEGAPAGE_OFFSET_MASK);
+        } else if (child_l0) |l0| blk: {
+            const c_pte = l0[c_vpn0 + done];
+            if ((c_pte & sv39x4.PTEFlags.valid) == 0) break :blk zero_hpa;
+            if ((c_pte & need_r) != need_r) return error.Failed;
+            const hpa = sv39x4.pteToHpa(c_pte);
+            if (hpa == 0) return error.Failed;
+            break :blk hpa;
+        } else zero_hpa;
+
+        if (physmem.isHypervisorMemory(target_hpa, physmem.PageSize) or
+            physmem.isHostUart(target_hpa, physmem.PageSize) or
+            (!g.space.is_trusted and
+                (target_hpa < physmem.getRamBase() or
+                    physmem.isMmio(target_hpa, physmem.PageSize))))
+        {
+            return error.InvalidParam;
+        }
+        const p_pte = parent_l0[p_idx];
+        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
+            if (sv39x4.pteToHpa(p_pte) != target_hpa or
+                (p_pte & sv39x4.PTEFlags.write) != 0) return error.Failed;
+            continue;
+        }
+        parent_l0[p_idx] = sv39x4.hpaToPte(target_hpa) | p_attr;
+        if (!p_pt.isStaticRootHpa(target_hpa) and
+            mapping.isManagedRamPage(target_hpa))
+        {
+            physmem.incrementPageRef(target_hpa);
+        }
+    }
+    return batch;
+}
+
 pub fn mapFallbackSinglePage(
     g: *guest.Guest,
     child: *guest.Guest,
@@ -235,11 +348,19 @@ pub fn mapFallbackSinglePage(
     cur_c: usize,
     parent_rwx: u64,
     child_rwx: u64,
+    ro_no_alloc: bool,
+    zero_hpa: usize,
     page_idx: usize,
     alloc_bits: []u64,
 ) ?isize {
-    const child_hpa = child.space.translateGPAWritable(cur_c) catch |err|
-        blk: {
+    const child_hpa = if (ro_no_alloc)
+        child.space.translateGPA(cur_c) catch |err|
+            if (err == error.TranslationFailed)
+                zero_hpa
+            else
+                return sbi_core.SBI_ERR_DENIED
+    else
+        child.space.translateGPAWritable(cur_c) catch |err| blk: {
             if (err == error.AccessDenied) return sbi_core.SBI_ERR_DENIED;
             if (!child.checkRamQuota(1)) return sbi_core.SBI_ERR_FAILED;
             const new_page = physmem.allocPage() catch
@@ -258,7 +379,12 @@ pub fn mapFallbackSinglePage(
             setAllocBitsRange(alloc_bits, page_idx, 1);
             break :blk new_page;
         };
-    if (physmem.isHypervisorMemory(child_hpa, physmem.PageSize)) {
+    if (physmem.isHypervisorMemory(child_hpa, physmem.PageSize) or
+        physmem.isHostUart(child_hpa, physmem.PageSize) or
+        (!g.space.is_trusted and
+            (child_hpa < physmem.getRamBase() or
+                physmem.isMmio(child_hpa, physmem.PageSize))))
+    {
         return sbi_core.SBI_ERR_INVALID_PARAM;
     }
     g.space.map(cur_p, child_hpa, physmem.PageSize, parent_rwx) catch

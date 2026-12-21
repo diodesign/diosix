@@ -25,7 +25,7 @@ pub fn enforceChildSshAccess(
     _ = target_str;
     common.printFmt(
         "Error: Inner-VM SSH to guest '{s}' has been removed. " ++
-            "Use 'dsx ctrl' (typed vsock RPC) or 'dsx console'.\n",
+            "Use 'dsx ctrl' (typed M-mode RPC) or 'dsx console'.\n",
         .{resolved_name},
     );
     return false;

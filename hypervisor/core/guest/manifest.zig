@@ -384,7 +384,11 @@ fn resetForRunLocked(
     @atomicStore(usize, &self.initial_entry_point, entry, .release);
     @atomicStore(usize, &self.initial_dtb_ptr, dtb, .release);
     guest_mod.tripwire_mod.resetTripwireState(self);
-    if (self.loadParent()) |p| p.security_events.purgeCid(self.local_cid);
+    if (self.loadParent()) |p| {
+        p.security_events.purgeCid(self.local_cid);
+        p.ctrl_rx.purgeCid(self.local_cid);
+    }
+    self.ctrl_rx.clear();
     self.uart = .{
         .guest_id = self.id,
         .out_ctx = self,

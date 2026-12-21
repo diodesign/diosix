@@ -349,6 +349,8 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
         self.quotas.pcpu_quota_pct = 0;
         self.quotas.committed_ram_pages = 0;
         p.security_events.purgeCid(self.local_cid);
+        p.ctrl_rx.purgeCid(self.local_cid);
+        self.ctrl_rx.clear();
         p.events.push(.{
             .cid = self.local_cid,
             .event_type = @backingInt(sbi.EventType.child_terminated),

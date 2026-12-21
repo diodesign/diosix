@@ -68,6 +68,10 @@ CURRENT_HASH=$(
         find tools/driver "$CFG_DIR" -maxdepth 1 -type f \
             \( -name '*.c' -o -name '*.h' -o -name '*.fragment' \) \
             -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+        if [ -d "${CFG_DIR}/patches" ]; then
+            find "${CFG_DIR}/patches" -type f -name '*.patch' -print0 | \
+                LC_ALL=C sort -z | xargs -0 -r sha256sum
+        fi
         sha256sum VERSION LICENSE.md "$CONFIG_FILE" "$0" \
             "${SCRIPT_DIR}/lib/buildroot_common.sh" \
             "${SCRIPT_DIR}/assemble_alpine_rootfs.sh" \
@@ -308,6 +312,11 @@ PATCH_HASH_DIR="$(realpath "$BUILDROOT_DIR")/diosix-patches"
 mkdir -p "${PATCH_HASH_DIR}/linux"
 printf "sha256  %s  %s\n" "$LINUX_SHA256" "$LINUX_TAR" \
     > "${PATCH_HASH_DIR}/linux/linux.hash"
+rm -rf "${PATCH_HASH_DIR}/dropbear"
+if [ -d "${CFG_DIR}/patches/dropbear" ]; then
+    mkdir -p "${PATCH_HASH_DIR}/dropbear"
+    cp "${CFG_DIR}/patches/dropbear"/*.patch "${PATCH_HASH_DIR}/dropbear/"
+fi
 echo "BR2_GLOBAL_PATCH_DIR=\"${PATCH_HASH_DIR}\"" >> "$BUILDROOT_DIR/.config"
 
 USE_ALPINE_NODE=0
@@ -410,12 +419,24 @@ if [ -f "$BUILDROOT_DIR/.config.old" ]; then
     rm -f "$BUILDROOT_DIR/.config.old"
 fi
 DROPBEAR_LOCALOPTS="$(dirname "$CONFIG_FILE")/dropbear-localoptions.h"
+DROPBEAR_PATCH_DIR="$(dirname "$CONFIG_FILE")/patches/dropbear"
 DROPBEAR_STAMP="$BUILDROOT_DIR/.diosix_dropbear.sha256"
-if [ -f "$DROPBEAR_LOCALOPTS" ]; then
-    DB_SHA="$(sha256sum "$DROPBEAR_LOCALOPTS" | awk '{print $1}')"
+if [ -f "$DROPBEAR_LOCALOPTS" ] || [ -d "$DROPBEAR_PATCH_DIR" ]; then
+    DB_SHA="$(
+        {
+            if [ -f "$DROPBEAR_LOCALOPTS" ]; then
+                sha256sum "$DROPBEAR_LOCALOPTS"
+            fi
+            if [ -d "$DROPBEAR_PATCH_DIR" ]; then
+                find "$DROPBEAR_PATCH_DIR" -maxdepth 1 -type f \
+                    -name '*.patch' -print0 | LC_ALL=C sort -z | \
+                    xargs -0 -r sha256sum
+            fi
+        } | sha256sum | awk '{print $1}'
+    )"
     if [ "$(cat "$DROPBEAR_STAMP" 2>/dev/null || true)" != "$DB_SHA" ]; then
         if ls -d "$BUILDROOT_DIR"/output/build/dropbear-* >/dev/null 2>&1; then
-            log_info "Dropbear localoptions changed. Reconfiguring dropbear..."
+            log_info "Dropbear options/patches changed. Reconfiguring..."
             make -C "$BUILDROOT_DIR" dropbear-dirclean >/dev/null 2>&1 || true
         fi
         echo "$DB_SHA" > "$DROPBEAR_STAMP"

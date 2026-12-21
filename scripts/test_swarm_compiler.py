@@ -23,6 +23,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
 import swarm_image  # noqa: E402
+from lib.child_console import wait_child_ctrl  # noqa: E402
 from lib.swarm_harness import pick_free_port  # noqa: E402
 
 CTL_BIN = REPO / "zig-out/bin/diosix-ctl"
@@ -589,21 +590,25 @@ def run_suite():
             raise TimeoutError(f"VMs not running: {ls}")
         vm.must_ssh("All Stewards & edge-http running", "dsx list")
 
+        wait_child_ctrl(vm.ssh, "edge-http-1", timeout=90)
+        assert vm.ssh("dsx ssh edge-http-1 -- true", timeout=15).returncode != 0
         unit_ok = False
         for _ in range(30):
-            ur = vm.ssh(
-                "dsx ssh edge-http-1 -- "
-                "'cat /etc/diosix/appliance-role && "
-                "dsx tripwire fim --check --json'",
-                timeout=20,
-            )
-            if ur.returncode == 0 and "unit:edge-http" in ur.stdout:
-                uj = parse_json_doc(ur.stdout.splitlines()[-1])
-                assert uj.get("clean") is True, uj
-                unit_ok = True
-                break
+            br = vm.ssh("dsx board list --json", timeout=20)
+            if br.returncode == 0 and "UNIT_READY:edge-http:" in br.stdout:
+                entries = parse_json_doc(br.stdout)
+                for e in entries:
+                    body = str(e.get("body", ""))
+                    if "UNIT_READY:edge-http:" in body:
+                        raw_j = body.split("UNIT_READY:edge-http:", 1)[1]
+                        uj = parse_json_doc(raw_j)
+                        assert uj.get("clean") is True, uj
+                        unit_ok = True
+                        break
+                if unit_ok:
+                    break
             time.sleep(2)
-        assert unit_ok, "edge-http-1 failed startup/FIM check"
+        assert unit_ok, "edge-http-1 failed startup/FIM receipt"
         print("✓ edge-http-1 verified startup script + clean FIM", flush=True)
 
         board_ok = False

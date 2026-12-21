@@ -22,7 +22,8 @@ const SELF_ALERT_FLAG = "/run/diosix/tripwire/fim-alerted.flag";
 const PROC_NET_TCP_PATH = "/proc/net/tcp";
 
 pub const WATCHED_FILES = [_][]const u8{
-    "/usr/sbin/dsx",
+    "/usr/sbin/diosix-ctl",
+    "/usr/local/sbin/dropbear",
     "/usr/sbin/dropbear",
     "/etc/passwd",
     "/etc/shadow",
@@ -34,7 +35,7 @@ pub const WATCHED_FILES = [_][]const u8{
     sysconfig.DEFAULT_AGENT_CONFIG_PATH,
     sysconfig.DEFAULT_CHARTER_CONFIG_PATH,
     sysconfig.DEFAULT_CATALOG_CONFIG_PATH,
-    sysconfig.PERSONAL_CONFIG_PATH,
+    sysconfig.PERSONAL_STATE_CONFIG_PATH,
     sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
     "/etc/diosix/system.toml",
     "/etc/iptables.conf",

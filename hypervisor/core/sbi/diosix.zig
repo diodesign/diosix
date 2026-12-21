@@ -15,6 +15,7 @@ const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
 const children_sbi = @import("children.zig");
 const containment = @import("containment.zig");
+const ctrl_sbi = @import("ctrl.zig");
 const lifecycle = @import("diosix/lifecycle.zig");
 const snapshot_sbi = @import("snapshot.zig");
 const entropy = @import("entropy.zig");
@@ -83,12 +84,8 @@ pub fn handleDiosix(
         D.START => lifecycle.handleStart(vc, ctx, g, a0),
         D.NET_SEND => ipc.handleNetSend(vc, ctx, g, a0, a1, a2),
         D.NET_RECV => {
+            // Deny silently when jailed so `diosix_net_rx` does not spam traps.
             if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-                guest.tripwire_mod.recordUntrustedSbiViolation(
-                    g,
-                    D.NET_RECV,
-                    0,
-                );
                 reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                 return;
             }
@@ -131,6 +128,8 @@ pub fn handleDiosix(
         D.SNAPSHOT => snapshot_sbi.handleSnapshot(vc, ctx, g, a0),
         D.GET_ENTROPY => entropy.handleGetEntropy(vc, ctx, g, a0, a1),
         D.LIST_CHILDREN => children_sbi.handleListChildren(vc, ctx, g, a0),
+        D.CTRL_SEND => ctrl_sbi.handleCtrlSend(vc, ctx, g, a0, a1, a2),
+        D.CTRL_RECV => ctrl_sbi.handleCtrlRecv(vc, ctx, g, a0, a1, a2),
         else => {
             guest.tripwire_mod.recordUntrustedSbiViolation(
                 g,
@@ -145,6 +144,7 @@ pub fn handleDiosix(
 test "SBI Diosix hypervisor extension get info and drop trust" {
     _ = children_sbi;
     _ = containment;
+    _ = ctrl_sbi;
     _ = lifecycle;
     _ = snapshot_sbi;
     _ = entropy;
@@ -190,4 +190,21 @@ test "SBI Diosix hypervisor extension get info and drop trust" {
         std.mem.indexOf(u8, build_desc, "(stable)") != null);
     const last_idx = hv_info.build_commit.len - 1;
     try testing.expectEqual(@as(u8, 0), hv_info.build_commit[last_idx]);
+
+    // Jailed child NET_RECV fails closed with SBI_ERR_DENIED and zero traps.
+    const child = try g.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    var vc_c = vcore.VirtualCore.init(0, child, 0x80000000, 0, .normal);
+    guest.containment_mod.setGuestContainmentMode(child, .jail);
+    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.NET_RECV;
+    ctx[a0_idx] = 0x80000000;
+    ctx[@backingInt(arch.Register.a1)] = 64;
+    sbi_core.handle(&vc_c, &ctx);
+    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+    try testing.expectEqual(denied, ctx[a0_idx]);
+    try testing.expectEqual(
+        @as(u16, 0),
+        guest.tripwire_mod.loadSecurityTrapCount(child),
+    );
 }

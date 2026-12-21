@@ -188,11 +188,15 @@ fn cliErr(msg: []const u8) void {
 
 fn parseQTypeArg(raw: []const u8) u16 {
     if (std.ascii.eqlIgnoreCase(raw, "A")) return 1;
-    if (std.ascii.eqlIgnoreCase(raw, "AAAA")) return 28;
-    if (std.ascii.eqlIgnoreCase(raw, "TXT")) return 16;
-    if (std.ascii.eqlIgnoreCase(raw, "NULL")) return 10;
+    if (std.ascii.eqlIgnoreCase(raw, "NS")) return 2;
     if (std.ascii.eqlIgnoreCase(raw, "CNAME")) return 5;
+    if (std.ascii.eqlIgnoreCase(raw, "SOA")) return 6;
+    if (std.ascii.eqlIgnoreCase(raw, "NULL")) return 10;
+    if (std.ascii.eqlIgnoreCase(raw, "PTR")) return 12;
     if (std.ascii.eqlIgnoreCase(raw, "MX")) return 15;
+    if (std.ascii.eqlIgnoreCase(raw, "TXT")) return 16;
+    if (std.ascii.eqlIgnoreCase(raw, "AAAA")) return 28;
+    if (std.ascii.eqlIgnoreCase(raw, "SRV")) return 33;
     return std.fmt.parseInt(u16, raw, 10) catch 1;
 }
 
@@ -415,6 +419,12 @@ test "dns/transport: UDP bind hosts resolve and TXID restore" {
     const cfd: i32 = @intCast(linux.socket(linux.AF.INET, cflags, 0));
     defer _ = linux.close(cfd);
     try std.testing.expect(connectQuerySocket(cfd, &tsa));
+    try std.testing.expectEqual(@as(u16, 12), parseQTypeArg("PTR"));
+    try std.testing.expectEqual(@as(u16, 2), parseQTypeArg("NS"));
+    try std.testing.expectEqual(@as(u16, 6), parseQTypeArg("SOA"));
+    try std.testing.expectEqual(@as(u16, 33), parseQTypeArg("SRV"));
+    try std.testing.expectEqual(@as(u16, 1), parseQTypeArg("a"));
+    try std.testing.expectEqual(@as(u16, 28), parseQTypeArg("28"));
     std.testing.refAllDecls(@This());
 }
 

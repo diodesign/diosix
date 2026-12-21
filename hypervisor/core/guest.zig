@@ -68,6 +68,7 @@ pub const MAX_PACKET_LEN: usize = queues_mod.MAX_PACKET_LEN;
 pub const Packet = queues_mod.Packet;
 pub const PacketQueue = queues_mod.PacketQueue;
 pub const WhisperQueue = queues_mod.WhisperQueue;
+pub const CtrlQueue = queues_mod.CtrlQueue;
 pub const ConsoleTxRing = queues_mod.ConsoleTxRing;
 pub const ConsoleRxRing = queues_mod.ConsoleRxRing;
 
@@ -127,6 +128,7 @@ pub const Guest = struct {
     security_events: queues_mod.SecurityEventQueue = .{},
     net_rx: PacketQueue = .{},
     whisper_rx: WhisperQueue = .{},
+    ctrl_rx: CtrlQueue = .{},
     console_tx: ConsoleTxRing = .{},
     console_rx: ConsoleRxRing = .{},
     initial_entry_point: usize = 0,
@@ -237,8 +239,12 @@ pub const Guest = struct {
     pub fn isNetGatewayPortAllowed(self: *const Guest, port: u16) bool {
         const cnt = @atomicLoad(u8, &self.net_allowed_gw_port_count, .acquire);
         if (cnt == 0) {
-            return port == manifest_mod.net_mod.inspect.PORT_BOOTP_SERVER or
-                port == manifest_mod.net_mod.inspect.PORT_LLM_PROXY;
+            const ins = manifest_mod.net_mod.inspect;
+            return port == ins.PORT_DNS or
+                port == ins.PORT_BOOTP_SERVER or
+                port == ins.PORT_PKG_PROXY or
+                port == ins.PORT_LLM_PROXY or
+                port == ins.PORT_BOARD;
         }
         const n: usize = @min(cnt, MAX_ALLOWED_GW_PORTS);
         for (0..n) |i| {

@@ -37,6 +37,7 @@ pub const MemReserveEntry = struct { address: u64, size: u64 };
 pub const ChosenConfig = struct {
     vcpus: usize = 1,
     is_shim_boot: bool = false,
+    propagate_dev_mode: bool = false,
     custom_cmdline: ?[]const u8 = null,
     ip_autoconfig: ?[]const u8 = null,
     initrd_start: u64 = 0,
@@ -271,6 +272,7 @@ fn injectChosenInternal(
         bootargs_opt = bootargs_mod.formatBootargs(allocator, .{
             .vcpus = cfg.vcpus,
             .is_shim_boot = cfg.is_shim_boot,
+            .propagate_dev_mode = cfg.propagate_dev_mode,
             .custom_cmdline = cfg.custom_cmdline,
             .ip_autoconfig = cfg.ip_autoconfig,
         }) catch return null;

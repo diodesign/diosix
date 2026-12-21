@@ -16,6 +16,7 @@ import pathlib
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -110,16 +111,26 @@ def measure_l2_throughput(vm, child_name, trials=3):
 def run_contention_probe(vm, child_a, child_b):
     spin = "awk 'BEGIN{s=0; for(i=0;i<500000;i++) s+=i; print s}'"
     pair = f"({spin} >/dev/null 2>&1) & ({spin} >/dev/null 2>&1); wait"
-    cmd = (
-        f"(dsx ssh {child_a} -- {json.dumps(pair)}) >/dev/null 2>&1 & p1=$!; "
-        f"(dsx ssh {child_b} -- {json.dumps(pair)}) >/dev/null 2>&1 & p2=$!; "
-        f"{pair}; wait $p1 $p2"
-    )
+    errs = []
+
+    def _run_in(name):
+        res = vm.run_child(f"contention {name}", name, pair, timeout=90)
+        if res.returncode != 0:
+            errs.append((name, res.returncode, res.stderr))
+
     t0 = time.monotonic()
-    r = vm.ssh(cmd, timeout=90)
+    ta = threading.Thread(target=_run_in, args=(child_a,))
+    tb = threading.Thread(target=_run_in, args=(child_b,))
+    ta.start()
+    tb.start()
+    r = vm.ssh(pair, timeout=90)
+    ta.join()
+    tb.join()
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    if r.returncode != 0:
-        raise RuntimeError(f"contention probe failed: {r.stderr}")
+    if r.returncode != 0 or errs:
+        raise RuntimeError(
+            f"contention probe failed: root_rc={r.returncode} errs={errs}"
+        )
     return {
         "elapsed_ms": round(elapsed_ms, 1),
         "root": ssh_json(vm, "dsx info --json"),

@@ -43,6 +43,7 @@ pub const GuestBootExtras = struct {
     kernel_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
     initrd_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
     start_vcpus: bool = true,
+    propagate_dev_mode: bool = false,
 };
 
 pub const GuestBootResult = struct {
@@ -368,6 +369,7 @@ pub fn finalizeChildBootState(
         const need_inject = !bootargs_patched or
             extras.is_shim_boot or
             extras.cmdline != null or
+            extras.propagate_dev_mode or
             initrd_start_gpa != 0 or
             shim_digs.kernel_sha384 != null or
             shim_digs.initrd_sha384 != null or
@@ -379,6 +381,7 @@ pub fn finalizeChildBootState(
                 .{
                     .vcpus = vcpus,
                     .is_shim_boot = extras.is_shim_boot,
+                    .propagate_dev_mode = extras.propagate_dev_mode,
                     .custom_cmdline = extras.cmdline,
                     .ip_autoconfig = extras.ip_autoconfig,
                     .initrd_start = initrd_start_gpa,

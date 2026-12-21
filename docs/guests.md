@@ -52,7 +52,7 @@ proxying at `http://diosix-parent:8081`.
 
 Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); manage running child nodes via
 `dsx console`, `dsx board`, signed startup scripts, and typed zero-shell
-`AF_VSOCK` `dsx ctrl` remote procedure calls (RPCs):
+M-mode `dsx ctrl` remote procedure calls (RPCs):
 
 ```bash
 # Launch a unified node child with package ceiling 'doas' and stake
@@ -65,7 +65,7 @@ dsx run diosix-node --name web-leaf --ram 256M --leaf
 # View running VMs and their private IP addresses
 dsx list
 
-# Inspect child health over typed vsock RPC or attach to its serial console
+# Inspect child health over typed M-mode RPC or attach to its serial console
 dsx ctrl work status
 dsx console work
 ```

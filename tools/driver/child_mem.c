@@ -32,6 +32,7 @@ static u64 diosix_child_mem_mapped_base;
 static u64 diosix_child_mem_mapped_size;
 static bool diosix_child_mem_mapping_in_progress;
 static bool diosix_child_mem_stale_mapping;
+static bool diosix_child_mem_read_only;
 static struct unmap_child_mem_args *diosix_unmap_arg_buf;
 
 int diosix_child_mem_init(void)
@@ -120,6 +121,7 @@ void diosix_child_mem_release(struct file *file)
             diosix_child_mem_mapped_base = 0;
             diosix_child_mem_mapped_size = 0;
             diosix_child_mem_stale_mapping = false;
+            diosix_child_mem_read_only = false;
         } else {
             /*
              * Retain mapped_base/mapped_size and latch stale_mapping so
@@ -158,6 +160,13 @@ long diosix_handle_map_child_mem(struct file *file, unsigned long arg)
         args.parent_gpa = DIOSIX_CHILD_MEM_BASE;
 
     if (args.size == 0 || args.size > DIOSIX_CHILD_MEM_MAX_SIZE)
+        return -EINVAL;
+
+    if ((args.flags & ~DIOSIX_MAP_CHILD_VALID_MASK) != 0)
+        return -EINVAL;
+
+    if ((args.flags & DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC) &&
+        (args.flags & DIOSIX_MAP_CHILD_WRITE))
         return -EINVAL;
 
     if ((args.parent_gpa & (PAGE_SIZE - 1)) ||
@@ -225,6 +234,8 @@ long diosix_handle_map_child_mem(struct file *file, unsigned long arg)
     if (not_copied == 0) {
         diosix_child_mem_mapped_base = args.parent_gpa;
         diosix_child_mem_mapped_size = args.size;
+        diosix_child_mem_read_only =
+            !!(args.flags & DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC);
         diosix_child_mem_mapping_in_progress = false;
         mutex_unlock(&diosix_child_mem_mutex);
         return 0;
@@ -238,6 +249,7 @@ long diosix_handle_map_child_mem(struct file *file, unsigned long arg)
             diosix_child_mem_mapped_base = 0;
             diosix_child_mem_mapped_size = 0;
             diosix_child_mem_stale_mapping = false;
+            diosix_child_mem_read_only = false;
             diosix_child_mem_owner = NULL;
         } else {
             pr_err(
@@ -306,6 +318,7 @@ long diosix_handle_unmap_child_mem(struct file *file, unsigned long arg)
         diosix_child_mem_mapped_base = 0;
         diosix_child_mem_mapped_size = 0;
         diosix_child_mem_stale_mapping = false;
+        diosix_child_mem_read_only = false;
         diosix_child_mem_owner = NULL;
     }
     mutex_unlock(&diosix_child_mem_mutex);
@@ -366,6 +379,13 @@ int diosix_child_mem_mmap(struct file *file, struct vm_area_struct *vma)
             diosix_child_mem_mapped_base + diosix_child_mem_mapped_size) {
         mutex_unlock(&diosix_child_mem_mutex);
         return -EINVAL;
+    }
+    if (diosix_child_mem_read_only) {
+        if (vma->vm_flags & VM_WRITE) {
+            mutex_unlock(&diosix_child_mem_mutex);
+            return -EPERM;
+        }
+        vm_flags_clear(vma, VM_MAYWRITE);
     }
     if (remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot)) {
         mutex_unlock(&diosix_child_mem_mutex);

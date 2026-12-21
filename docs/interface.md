@@ -120,6 +120,8 @@ for the optional `gui` branch and return `SBI_ERR_NOT_SUPPORTED` on mainline.
 | `SNAPSHOT` | `36` | Pause, resume, save, or restore child vCPU and device state |
 | `GET_ENTROPY` | `37` | Read fresh cryptographic bytes from M-mode SHA-384 DRBG |
 | `LIST_CHILDREN` | `38` | Enumerate active direct child VMs in paginated batches |
+| `CTRL_SEND` | `39` | Send bounded typed control RPC message on parent-child edge |
+| `CTRL_RECV` | `40` | Receive bounded typed control RPC message filtered by source CID |
 
 ---
 
@@ -430,6 +432,15 @@ GPA pointer to `struct snapshot_args` in `a0`):
   VMs and non-jailed parents to enumerate active direct children authoritatively
   from M-mode. Returns `SBI_ERR_DENIED` if the caller is `.jail`-contained, or
   `SBI_ERR_INVALID_ADDRESS` on an unmapped descriptor or output buffer.
+* `CTRL_SEND` (`FID 39`): Reads `a1` bytes (`1..1536`) from GPA `a0` and
+  delivers them to direct edge `a2` (`0` = parent, `>= 2` = direct child) with
+  an unspoofable M-mode-stamped `src_cid`. Enforces per-sender fairness (`2`
+  slots per sender across `16` queue entries) and denies confidential, trusted,
+  Steward, standby root, network-isolated, and `.jail`-contained edges.
+* `CTRL_RECV` (`FID 40`): Dequeues one message matching `filter_cid` (`a2`,
+  `0` = any) into guest buffer `(a0, a1)` (clamped to `1536` bytes), returning
+  the copied length (`0` if empty). Returns `SBI_ERR_DENIED` silently when the
+  caller is `.jail`-contained.
 
 ---
 

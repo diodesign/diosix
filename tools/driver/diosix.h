@@ -47,6 +47,8 @@
 #define DIOSIX_FUNC_VOTE_MISSION          32
 #define DIOSIX_FUNC_MAP_CHILD_MMIO        33
 #define DIOSIX_FUNC_DELEGATE_CHILD_IRQ    34
+#define DIOSIX_FUNC_CTRL_SEND             39
+#define DIOSIX_FUNC_CTRL_RECV             40
 
 #define IOCTL_DROP_TRUST            0x1002
 #define IOCTL_RUN                   0x1003
@@ -76,6 +78,8 @@
 #define IOCTL_VOTE_MISSION          0x1020
 #define IOCTL_MAP_CHILD_MMIO        0x1021
 #define IOCTL_DELEGATE_CHILD_IRQ    0x1022
+#define IOCTL_CTRL_SEND             0x1027
+#define IOCTL_CTRL_RECV             0x1028
 
 #define DIOSIX_CHILD_MEM_BASE       0x200000000ULL
 #define DIOSIX_CHILD_MEM_MAX_SIZE   (256UL * 1024 * 1024)
@@ -95,6 +99,13 @@
 #define DIOSIX_CHARTER_OP_QUERY              0UL
 #define DIOSIX_CHARTER_OP_SEAL         1UL
 #define DIOSIX_MAC_PREFIX_BYTE0        0x02
+
+#define DIOSIX_MAP_CHILD_READ               (1ULL << 0)
+#define DIOSIX_MAP_CHILD_WRITE              (1ULL << 1)
+#define DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC (1ULL << 2)
+#define DIOSIX_MAP_CHILD_VALID_MASK \
+    (DIOSIX_MAP_CHILD_READ | DIOSIX_MAP_CHILD_WRITE | \
+     DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC)
 
 static inline int diosix_u64_to_user_ptr(uint64_t ptr, void __user **out)
 {
@@ -393,6 +404,7 @@ long diosix_ioctl_governance(
 long diosix_ioctl_mission(unsigned int cmd, unsigned long arg);
 long diosix_ioctl_net_policy(unsigned long arg);
 long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg);
+long diosix_ioctl_ctrl(unsigned int cmd, unsigned long arg);
 long diosix_ioctl_passthrough(unsigned int cmd, unsigned long arg);
 int init_diosix_net(void);
 void cleanup_diosix_net(void);

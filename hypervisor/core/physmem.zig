@@ -56,6 +56,7 @@ pub const PhysMemState = struct {
     meta_region: Region = .{ .base = 0, .size = 0 },
     dyn_slab_region: Region = .{ .base = 0, .size = 0 },
     mmode_carveout: Region = .{ .base = 0, .size = 0 },
+    shared_zero_page: usize = 0,
     lock: atomic.NamedSpinLock =
         atomic.NamedSpinLock.init("Physical memory lock"),
 };
@@ -305,6 +306,24 @@ pub fn allocPageSelection(order: u8) !usize {
 
 pub fn allocPage() !usize {
     return try allocPageSelection(0);
+}
+
+pub fn getSharedZeroPage() PhysMemError!usize {
+    const cur = @atomicLoad(usize, &phys_mem_state.shared_zero_page, .acquire);
+    if (cur != 0) return cur;
+    const pg = try allocPage();
+    if (@cmpxchgStrong(
+        usize,
+        &phys_mem_state.shared_zero_page,
+        0,
+        pg,
+        .acq_rel,
+        .acquire,
+    )) |existing| {
+        decrementPageRef(pg);
+        return existing;
+    }
+    return pg;
 }
 
 pub fn freePage(addr: usize) void {

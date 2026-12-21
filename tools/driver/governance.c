@@ -335,6 +335,10 @@ long diosix_ioctl_governance(
     case IOCTL_WHISPER_RECV:
         return diosix_ioctl_whisper(cmd, arg);
 
+    case IOCTL_CTRL_SEND:
+    case IOCTL_CTRL_RECV:
+        return diosix_ioctl_ctrl(cmd, arg);
+
     case IOCTL_RATIFY_CHARTER:
         ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_RATIFY_CHARTER,
                         arg, 0, 0, 0, 0, 0);

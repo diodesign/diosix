@@ -101,26 +101,51 @@ pub fn parseTargetAndSnapArgs(
     return .{ .vm_target = null, .snap_id = first };
 }
 
+pub const SnapSaveArgs = struct {
+    target_name: []const u8,
+    snap_id: []const u8,
+};
+
+pub fn parseSnapSaveArgs(args: []const [*:0]const u8) ?SnapSaveArgs {
+    if (args.len < 2) return null;
+    const target_name = std.mem.span(args[1]);
+    var snap_id: ?[]const u8 = null;
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.mem.eql(u8, s, "--name") or std.mem.eql(u8, s, "-n")) {
+            if (i + 1 >= args.len or snap_id != null) return null;
+            i += 1;
+            snap_id = std.mem.span(args[i]);
+        } else if (std.mem.startsWith(u8, s, "-") or snap_id != null) {
+            return null;
+        } else {
+            snap_id = s;
+        }
+    }
+    const id = snap_id orelse "snap-1";
+    if (id.len == 0 or id[0] == '-') return null;
+    return .{ .target_name = target_name, .snap_id = id };
+}
+
 fn snapSave(
     client: *api.DiosixClient,
     snaps_dir: []const u8,
     args: []const [*:0]const u8,
 ) !void {
-    if (args.len < 2) {
-        common.printStr("Usage: dsx snapshot save <name|cid> [id]\n");
-        return;
-    }
-    const target_name = std.mem.span(args[1]);
-    const snap_id = if (args.len >= 3)
-        std.mem.span(args[2])
-    else
-        "snap-1";
-
+    const parsed = parseSnapSaveArgs(args) orelse {
+        common.printStr(
+            "Usage: dsx snapshot save <name|cid> [id | --name <id>]\n",
+        );
+        return common.failExit();
+    };
+    const target_name = parsed.target_name;
+    const snap_id = parsed.snap_id;
     if (!common.isSafeIdentifier(target_name) or
         !common.isSafeIdentifier(snap_id))
     {
         common.printStr("Error: Invalid VM name or snapshot ID.\n");
-        return;
+        return common.failExit();
     }
 
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
@@ -139,7 +164,7 @@ fn snapSave(
     defer allocator.free(arch_path);
     if (arch_path.len >= common.MAX_PATH_LEN) {
         disk.reportPathTooLong();
-        return;
+        return common.failExit();
     }
 
     var meta = snap_mem.queryTargetVmMeta(client, target_name);
@@ -221,7 +246,7 @@ fn snapSave(
     // DSX-048: write signed manifest with 0o600 + O_NOFOLLOW.
     common.writePrivateFile(snap_path, snap_header) catch {
         common.printStr("Error: Failed to write snapshot file.\n");
-        return;
+        return common.failExit();
     };
 
     common.printFmt(
@@ -315,7 +340,7 @@ fn snapRestore(
 ) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx snapshot restore [vm] <snap_id>\n");
-        return;
+        return common.failExit();
     }
     const parsed = parseTargetAndSnapArgs(args);
     if (!common.isSafeIdentifier(parsed.snap_id) or
@@ -323,7 +348,7 @@ fn snapRestore(
             !common.isSafeIdentifier(parsed.vm_target.?)))
     {
         common.printStr("Error: Invalid snapshot ID.\n");
-        return;
+        return common.failExit();
     }
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const snap_z = findMatchingSnapshotPathZ(
@@ -336,18 +361,18 @@ fn snapRestore(
             "Error: Snapshot '{s}' not found.\n",
             .{parsed.snap_id},
         );
-        return;
+        return common.failExit();
     };
     restore.restoreSnapshotAtPath(client, parsed.snap_id, snap_z) catch |err| {
         common.printApiError("Restore snapshot", err);
-        if (!@import("builtin").is_test) std.process.exit(1);
+        common.failExit();
     };
 }
 
 fn snapDelete(snaps_dir: []const u8, args: []const [*:0]const u8) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx snapshot delete [vm] <snap_id>\n");
-        return;
+        return common.failExit();
     }
     const parsed = parseTargetAndSnapArgs(args);
     if (!common.isSafeIdentifier(parsed.snap_id) or
@@ -355,7 +380,7 @@ fn snapDelete(snaps_dir: []const u8, args: []const [*:0]const u8) void {
             !common.isSafeIdentifier(parsed.vm_target.?)))
     {
         common.printStr("Error: Invalid snapshot ID or path.\n");
-        return;
+        return common.failExit();
     }
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const z_path = findMatchingSnapshotPathZ(
@@ -368,14 +393,14 @@ fn snapDelete(snaps_dir: []const u8, args: []const [*:0]const u8) void {
             "Error: Snapshot '{s}' not found.\n",
             .{parsed.snap_id},
         );
-        return;
+        return common.failExit();
     };
     if (@as(isize, @bitCast(linux.unlink(z_path.ptr))) < 0) {
         common.printFmt(
             "Error: Snapshot '{s}' not found.\n",
             .{parsed.snap_id},
         );
-        return;
+        return common.failExit();
     }
     var mem_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     if (std.mem.printSentinel(&mem_z_buf, "{s}.mem", .{z_path}, 0)) |mz| {
@@ -414,7 +439,7 @@ pub fn cmdSnapshot(
                 "Use '{s} snapshot' for usage.\n",
             .{ subcmd, exe_name },
         );
-        return;
+        return common.failExit();
     };
 
     var json_mode = false;
@@ -449,4 +474,18 @@ test "snapshot: hasSnapSuffix matches only _<id>.snap names" {
     try std.testing.expect(!hasSnapSuffix("web_xsnap-1.snap", "snap-1"));
     try std.testing.expect(!hasSnapSuffix("web_snap-1.bak", "snap-1"));
     try std.testing.expect(!hasSnapSuffix(".snap", "snap-1"));
+}
+
+test "snapshot: parseSnapSaveArgs handles positional and --name" {
+    const t = std.testing;
+    const a_def = [_][*:0]const u8{ "save", "vm1" };
+    try t.expectEqualStrings("snap-1", parseSnapSaveArgs(&a_def).?.snap_id);
+    const a_pos = [_][*:0]const u8{ "save", "vm1", "cp1" };
+    try t.expectEqualStrings("cp1", parseSnapSaveArgs(&a_pos).?.snap_id);
+    const a_nm = [_][*:0]const u8{ "save", "vm1", "--name", "test-snap" };
+    try t.expectEqualStrings("test-snap", parseSnapSaveArgs(&a_nm).?.snap_id);
+    const a_miss = [_][*:0]const u8{ "save", "vm1", "--name" };
+    try t.expect(parseSnapSaveArgs(&a_miss) == null);
+    const a_bad = [_][*:0]const u8{ "save", "vm1", "--unknown" };
+    try t.expect(parseSnapSaveArgs(&a_bad) == null);
 }

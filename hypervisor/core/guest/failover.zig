@@ -218,6 +218,7 @@ pub fn promoteStandbyRoot(
         guest_mod.containment_mod.setGuestContainmentMode(standby, .normal);
         standby.setNetIsolated(false);
         standby.setNetUpstreamCid(0);
+        standby.ctrl_rx.clear();
         emulation.global_vsock_router.unregisterDevice(&standby.vsock);
         standby.local_cid = sbi.CID_SELF;
         standby.vsock.guest_cid = sbi.CID_SELF;
@@ -277,6 +278,7 @@ pub fn promoteStandbyRoot(
                 };
 
             child.local_cid = new_cid;
+            child.ctrl_rx.clear();
             @atomicStore(?*guest_mod.Guest, &child.parent, standby, .release);
             node.next = null;
             node.previous = null;

@@ -37,7 +37,10 @@ pub const MAX_FOREIGN_MAP_BYTES: usize = 256 * 1024 * 1024;
 pub const LOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const PROGRESS_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PARENT_MAP_GPA: usize = 0x2_0000_0000;
-pub const MAP_CHILD_RW_FLAGS: usize = 3;
+pub const MAP_CHILD_RW_FLAGS: u64 =
+    api.MapChildMemFlags.READ | api.MapChildMemFlags.WRITE;
+pub const MAP_CHILD_RO_NOALLOC_FLAGS: u64 =
+    api.MapChildMemFlags.READ | api.MapChildMemFlags.READ_ONLY_NO_ALLOC;
 
 pub const ELF_MAGIC = "\x7fELF";
 pub const ELF_EI_CLASS_OFFSET: usize = 4;

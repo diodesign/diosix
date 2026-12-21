@@ -75,6 +75,7 @@ pub const KV_LOG_PATH = "/var/log/diosix-kv.log";
 pub const KV_TOKEN_PATH = "/run/diosix/kv.token";
 pub const VSOCK_CTRL_PID_PATH = "/run/diosix/vsock-ctrl.pid";
 pub const VSOCK_CTRL_LOG_PATH = "/var/log/diosix-ctrl.log";
+pub const CTRL_LOCK_PATH = "/run/diosix/ctrl.lock";
 pub const VAR_LOG_DIOSIX_PREFIX = "/var/log/diosix";
 pub const VSOCK_CTRL_PORT: u32 = 8490;
 

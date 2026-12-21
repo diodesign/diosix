@@ -23,19 +23,30 @@ pub const IPV4_SRC_OFFSET: usize = ETH_HEADER_LEN + 12;
 pub const IPV4_DST_OFFSET: usize = ETH_HEADER_LEN + 16;
 pub const IPV4_DST_END: usize = IPV4_DST_OFFSET + 4;
 
+pub const IP_PROTO_ICMP: u8 = 1;
 pub const IP_PROTO_TCP: u8 = 6;
 pub const IP_PROTO_UDP: u8 = 17;
+pub const ICMP_MIN_LEN: usize = 8;
+pub const ICMP_TYPE_ECHO_REPLY: u8 = 0;
+pub const ICMP_TYPE_DEST_UNREACH: u8 = 3;
+pub const ICMP_CODE_FRAG_NEEDED: u8 = 4;
 pub const TCP_MIN_SCAN_LEN: usize = 14;
 pub const TCP_DST_PORT_OFFSET: usize = 2;
 pub const TCP_FLAGS_OFFSET: usize = 13;
 pub const TCP_SYN_BIT: u8 = 0x02;
+pub const TCP_RST_BIT: u8 = 0x04;
 pub const TCP_ACK_BIT: u8 = 0x10;
 pub const UDP_MIN_LEN: usize = 8;
 pub const PORT_SSH: u16 = 22;
+pub const PORT_DNS: u16 = 53;
 pub const PORT_BOOTP_SERVER: u16 = 67;
 pub const PORT_BOOTP_CLIENT: u16 = 68;
+pub const PORT_PKG_PROXY: u16 = 8080;
 pub const PORT_LLM_PROXY: u16 = 8081;
+pub const PORT_BOARD: u16 = 8485;
 pub const PORT_SWARM: u16 = 8486;
+pub const EPHEMERAL_PORT_MIN: u16 = 32768;
+pub const EPHEMERAL_PORT_MAX: u16 = 60999;
 
 pub const ARP_HTYPE_OFFSET: usize = 14;
 pub const ARP_PTYPE_OFFSET: usize = 16;
@@ -128,14 +139,21 @@ fn checkGatewayTransportAndFrag(
             };
         }
         if (!is_gw) return .{ .action = .allow, .port = 0 };
-        if (raw.len < tcp_off + TCP_DST_PORT_OFFSET + 2) {
+        if (raw.len < tcp_off + TCP_MIN_SCAN_LEN) {
             return .{ .action = .trap_probe, .port = 0 };
         }
         const dst_port = readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET);
-        if (!g.isNetGatewayPortAllowed(dst_port)) {
-            return .{ .action = .trap_probe, .port = dst_port };
+        if (g.isNetGatewayPortAllowed(dst_port)) {
+            return .{ .action = .allow, .port = dst_port };
         }
-        return .{ .action = .allow, .port = dst_port };
+        const tcp_flags = raw[tcp_off + TCP_FLAGS_OFFSET];
+        const is_reply = (tcp_flags & (TCP_ACK_BIT | TCP_RST_BIT)) != 0;
+        if (is_reply and dst_port >= EPHEMERAL_PORT_MIN and
+            dst_port <= EPHEMERAL_PORT_MAX)
+        {
+            return .{ .action = .allow, .port = dst_port };
+        }
+        return .{ .action = .trap_probe, .port = dst_port };
     }
     if (!is_gw) return .{ .action = .allow, .port = 0 };
     if (frag_off > 0) return .{ .action = .trap_probe, .port = 0 };
@@ -149,6 +167,21 @@ fn checkGatewayTransportAndFrag(
             return .{ .action = .trap_probe, .port = dst_port };
         }
         return .{ .action = .allow, .port = dst_port };
+    }
+    if (proto == IP_PROTO_ICMP) {
+        const icmp_off = ETH_HEADER_LEN + ihl;
+        if (raw.len >= icmp_off + ICMP_MIN_LEN) {
+            const icmp_type = raw[icmp_off];
+            const icmp_code = raw[icmp_off + 1];
+            const is_echo_reply =
+                icmp_type == ICMP_TYPE_ECHO_REPLY and icmp_code == 0;
+            const is_frag_needed = icmp_type == ICMP_TYPE_DEST_UNREACH and
+                icmp_code == ICMP_CODE_FRAG_NEEDED;
+            if (is_echo_reply or is_frag_needed) {
+                return .{ .action = .allow, .port = IP_PROTO_ICMP };
+            }
+        }
+        return .{ .action = .trap_probe, .port = IP_PROTO_ICMP };
     }
     return .{ .action = .trap_probe, .port = proto };
 }

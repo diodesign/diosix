@@ -19,6 +19,10 @@ import sys
 import time
 import pexpect
 
+from lib.child_console import (  # noqa: E402
+    run_child_console_pexpect,
+    wait_child_ctrl_pexpect,
+)
 from lib.swarm_harness import (  # noqa: E402
     login_host,
     pick_free_port,
@@ -45,12 +49,16 @@ def run_expect(child, prompt, cmd, *patterns, timeout=30):
 
 
 def wait_ssh_output(child, prompt, target, remote_cmd, expected, timeout=120):
+    wait_child_ctrl_pexpect(child, prompt, target, timeout=timeout)
+    clean_cmd = remote_cmd.strip()
+    if len(clean_cmd) >= 2 and clean_cmd[0] == "'" and clean_cmd[-1] == "'":
+        clean_cmd = clean_cmd[1:-1]
     deadline = time.time() + timeout
     last_buf = ""
     while time.time() < deadline:
-        child.sendline(f"dsx ssh {target} -- {remote_cmd}")
-        child.expect(prompt, timeout=90)
-        last_buf = child.before or ""
+        _, last_buf = run_child_console_pexpect(
+            child, prompt, target, clean_cmd, timeout=60
+        )
         if expected in last_buf:
             return last_buf
         time.sleep(2)

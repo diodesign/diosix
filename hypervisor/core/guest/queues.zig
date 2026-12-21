@@ -8,11 +8,16 @@ const atomic = @import("../atomic.zig");
 const vm_space = @import("../vm.zig");
 const guest_mod = @import("../guest.zig");
 const sbi = @import("interface").sbi;
+pub const ctrl = @import("queues/ctrl.zig");
 
 pub const max_events: usize = 32;
-pub const MAX_PACKET_LEN: usize = 1536;
+pub const MAX_PACKET_LEN: usize = ctrl.MAX_PACKET_LEN;
 pub const MAX_NET_PACKETS: usize = 192;
 pub const MAX_WHISPER_PACKETS: usize = 32;
+pub const MAX_CTRL_PACKETS: usize = ctrl.MAX_CTRL_PACKETS;
+pub const MAX_CTRL_PER_SENDER: usize = ctrl.MAX_CTRL_PER_SENDER;
+pub const CtrlMessage = ctrl.CtrlMessage;
+pub const CtrlQueue = ctrl.CtrlQueue;
 pub const CONSOLE_TX_CAPACITY: usize = 8192;
 pub const CONSOLE_RX_CAPACITY: usize = 512;
 
@@ -301,6 +306,7 @@ pub const ConsoleTxRing = ConsoleRing(CONSOLE_TX_CAPACITY);
 pub const ConsoleRxRing = ConsoleRing(CONSOLE_RX_CAPACITY);
 
 test "EventQueue filtered polling by CID and PacketQueue FIFO semantics" {
+    _ = ctrl;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
 

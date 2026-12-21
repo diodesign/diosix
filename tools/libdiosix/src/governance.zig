@@ -159,6 +159,46 @@ pub fn whisperRecv(client: *api.DiosixClient, buffer: []u8) !usize {
     return @min(@as(usize, @intCast(args.actual_len)), req_len);
 }
 
+pub fn ctrlSend(
+    client: *api.DiosixClient,
+    target_cid: usize,
+    data: []const u8,
+) !usize {
+    if (data.len == 0) return 0;
+    if (data.len > api.MAX_CTRL_BYTES) return error.InvalidArg;
+    const fd = try client.getFd();
+    var args = api.ConsoleArgs{
+        .target_cid = target_cid,
+        .data_ptr = @intFromPtr(data.ptr),
+        .max_len = data.len,
+        .actual_len = 0,
+    };
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_CTRL_SEND, @intFromPtr(&args)),
+    );
+    return @intCast(args.actual_len);
+}
+
+pub fn ctrlRecv(
+    client: *api.DiosixClient,
+    filter_cid: usize,
+    buffer: []u8,
+) !usize {
+    if (buffer.len == 0) return 0;
+    const fd = try client.getFd();
+    const req_len: usize = @min(buffer.len, api.MAX_CTRL_BYTES);
+    var args = api.ConsoleArgs{
+        .target_cid = filter_cid,
+        .data_ptr = @intFromPtr(buffer.ptr),
+        .max_len = req_len,
+        .actual_len = 0,
+    };
+    _ = try api.checkIoctlRc(
+        linux.ioctl(fd, api.IOCTL_CTRL_RECV, @intFromPtr(&args)),
+    );
+    return @min(@as(usize, @intCast(args.actual_len)), req_len);
+}
+
 pub fn setNetPolicy(
     client: *api.DiosixClient,
     target_cid: usize,
@@ -181,4 +221,6 @@ test "api/governance: mission ioctl constants match ABI offsets" {
     try std.testing.expectEqual(@as(u32, 0x101e), api.IOCTL_SEAL_MISSION);
     try std.testing.expectEqual(@as(u32, 0x101f), api.IOCTL_GET_MISSION);
     try std.testing.expectEqual(@as(u32, 0x1020), api.IOCTL_VOTE_MISSION);
+    try std.testing.expectEqual(@as(u32, 0x1027), api.IOCTL_CTRL_SEND);
+    try std.testing.expectEqual(@as(u32, 0x1028), api.IOCTL_CTRL_RECV);
 }

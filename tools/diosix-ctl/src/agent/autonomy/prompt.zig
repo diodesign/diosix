@@ -51,7 +51,7 @@ pub fn buildSystemPromptWithObsAlloc(
         "Role: Autonomous Diosix VM agent in a hardware-isolated capability " ++
             "tree.\n" ++
             "Topology: CID 0=parent, CID 1=self, CID>=2=direct children. " ++
-            "Use :8485 board & typed vsock ctrl; no inner-VM SSH.\n" ++
+            "Use :8485 board & typed ctrl RPC; no inner-VM SSH.\n" ++
             "Progressive skills: on Turn 1, inspect <available_skills>; if " ++
             "<loaded_skills> lacks needed runbooks or schemas, emit ONLY " ++
             "`read_skill` or `read_skill_ref` actions with NO mutating " ++

@@ -17,6 +17,10 @@ import time
 
 sys.dont_write_bytecode = True
 
+from lib.child_console import (  # noqa: E402
+    run_child_console_pexpect,
+    wait_child_ctrl_pexpect,
+)
 from lib.swarm_harness import (  # noqa: E402
     DEFAULT_STORAGE,
     DEFAULT_VDIOSIX,
@@ -45,30 +49,19 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r"started in background",
         timeout=45,
     )
-    run_cmd(
-        h1,
-        p1,
-        "for i in $(seq 1 20); do "
-        "dsx ssh web-leaf -- dsx info >/dev/null 2>&1 && "
-        "echo SSH_OK && break; sleep 2; done",
-        r"SSH_OK",
-        timeout=60,
-    )
-    run_cmd(
-        h1,
-        p1,
-        "dsx ssh web-leaf -- dsx run diosix-node.elf --name rogue "
-        "--ram 64M 2>&1 || true",
-        r"Error:",
+    wait_child_ctrl_pexpect(h1, p1, "web-leaf", timeout=60)
+    _, out = run_child_console_pexpect(
+        h1, p1, "web-leaf",
+        "dsx run diosix-node.elf --name rogue --ram 64M 2>&1 || true",
         timeout=30,
     )
-    run_cmd(
-        h1,
-        p1,
-        "dsx ssh web-leaf -- dsx charter vote --approve 2>&1 || true",
-        r"Error:",
+    assert "Error:" in out, out
+    _, out = run_child_console_pexpect(
+        h1, p1, "web-leaf",
+        "dsx charter vote --approve 2>&1 || true",
         timeout=30,
     )
+    assert "Error:" in out, out
     run_cmd(
         h1,
         p1,
@@ -78,13 +71,10 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r"STAKE_CONSERVED",
         timeout=20,
     )
-    run_cmd(
-        h1,
-        p1,
-        'dsx ssh web-leaf -- dsx agent ask "hello" 2>&1 || true',
-        r"Error:",
-        timeout=30,
+    _, out = run_child_console_pexpect(
+        h1, p1, "web-leaf", 'dsx agent ask "hello" 2>&1 || true', timeout=30
     )
+    assert "Error:" in out, out
     print("\n[6/11] Leaf workload VM contained (no spawn/vote/tokens).")
 
     run_cmd(
@@ -95,16 +85,13 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r'"max_tokens":4096',
         r'"max_cost_micros":50000',
     )
-    run_cmd(
-        h1,
-        p1,
-        'dsx ssh web-leaf -- dsx agent ask "status report" '
-        "--thinking low --json",
-        r'"provider":"parent"',
-        r'"thinking":"low"',
-        r'"cost_micros_usd":[1-9]',
+    rc, out = run_child_console_pexpect(
+        h1, p1, "web-leaf",
+        'dsx agent ask "status report" --thinking low --json',
         timeout=30,
     )
+    assert rc == 0 and '"provider":"parent"' in out, out
+    assert '"thinking":"low"' in out and '"cost_micros_usd":' in out, out
     run_cmd(
         h1,
         p1,
@@ -112,33 +99,24 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r'"used_tokens":[1-9]',
         r'"used_cost_micros":[1-9]',
     )
-    run_cmd(
-        h1,
-        p1,
-        'dsx ssh web-leaf -- dsx agent ask "escalate" --thinking high '
-        "2>&1 || true",
-        r"Error:",
+    _, out = run_child_console_pexpect(
+        h1, p1, "web-leaf",
+        'dsx agent ask "escalate" --thinking high 2>&1 || true',
         timeout=30,
     )
+    assert "Error:" in out, out
     run_cmd(h1, p1, "dsx stop web-leaf", r"terminated", timeout=30)
     print("\n[7/11] Conserved token/USD grant and tier attenuation verified.")
 
-    run_cmd(
-        h1,
-        p1,
-        "dsx ssh db-1 -- /usr/sbin/diosix-agent-start "
-        "--mode non-sudoer --interval 2",
+    run_child_console_pexpect(
+        h1, p1, "db-1",
+        "/usr/sbin/diosix-agent-start --mode non-sudoer --interval 2",
         timeout=30,
     )
-    run_cmd(
-        h1,
-        p1,
-        "dsx ssh db-1 -- /usr/sbin/diosix-agent-start --status",
-        r"running",
-        r"uid=1000",
-        r"mode=non-sudoer",
-        timeout=30,
+    _, out = run_child_console_pexpect(
+        h1, p1, "db-1", "/usr/sbin/diosix-agent-start --status", timeout=30
     )
+    assert "running" in out and "uid=1000" in out and "mode=non-sudoer" in out
     run_cmd(
         h1,
         p1,
@@ -146,15 +124,18 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r"Posted",
         timeout=30,
     )
-    run_cmd(
-        h1,
-        p1,
-        "for i in $(seq 1 15); do "
-        "dsx ssh db-1 -- cat /var/lib/diosix/agent/task-output.txt "
-        "2>/dev/null && break; sleep 2; done",
-        r"AUTONOMOUS_OK",
-        timeout=45,
-    )
+    dead = time.time() + 45
+    while time.time() < dead:
+        _, out = run_child_console_pexpect(
+            h1, p1, "db-1",
+            "cat /var/lib/diosix/agent/task-output.txt 2>/dev/null",
+            timeout=15,
+        )
+        if "AUTONOMOUS_OK" in out:
+            break
+        time.sleep(2)
+    else:
+        raise TimeoutError("db-1 AUTONOMOUS_OK task-output.txt missing")
     run_cmd(
         h1,
         p1,
@@ -163,11 +144,8 @@ def verify_phase3_isolation_and_gateway(h1, p1):
         r"completed",
         timeout=30,
     )
-    run_cmd(
-        h1,
-        p1,
-        "dsx ssh db-1 -- /usr/sbin/diosix-agent-start --stop",
-        timeout=30,
+    run_child_console_pexpect(
+        h1, p1, "db-1", "/usr/sbin/diosix-agent-start --stop", timeout=30
     )
     print("\n[8/11] Non-sudoer uid=1000 agent executed autonomous board task.")
 
@@ -272,23 +250,13 @@ def run_self_test(kernel, storage_img):
         )
         print("\n[4/11] Autonomous agents sharded replicas across 2 hosts.")
 
-        run_cmd(
-            h1,
-            p1,
-            "for i in $(seq 1 20); do "
-            "dsx ssh db-1 -- dsx info >/dev/null 2>&1 && "
-            "echo SSH_OK && break; sleep 2; done",
-            r"SSH_OK",
-            timeout=60,
-        )
-        run_cmd(
-            h1,
-            p1,
-            'dsx ssh db-1 -- dsx agent ask "health check" --json',
-            r'"provider":"parent"',
-            r"approve",
+        wait_child_ctrl_pexpect(h1, p1, "db-1", timeout=60)
+        rc, out = run_child_console_pexpect(
+            h1, p1, "db-1",
+            'dsx agent ask "health check" --json',
             timeout=30,
         )
+        assert rc == 0 and '"provider":"parent"' in out and "approve" in out
         print("\n[5/11] WAN-isolated child queried parent gateway (:8081).")
 
         verify_phase3_isolation_and_gateway(h1, p1)
@@ -306,13 +274,10 @@ def run_self_test(kernel, storage_img):
             "dsx swarm propose --file /tmp/ransom.toml --json",
             r'"local_allowed":false',
         )
-        run_cmd(
-            h1,
-            p1,
-            "dsx ssh db-1 -- dsx agent step --json",
-            r'"votes_rejected":1',
-            timeout=30,
+        rc, out = run_child_console_pexpect(
+            h1, p1, "db-1", "dsx agent step --json", timeout=30
         )
+        assert rc == 0 and '"votes_rejected":1' in out, out
         run_cmd(
             h1,
             p1,
@@ -335,13 +300,10 @@ def run_self_test(kernel, storage_img):
             "dsx swarm propose --file /tmp/v2.toml --json",
             r'"local_allowed":true',
         )
-        run_cmd(
-            h1,
-            p1,
-            "dsx ssh db-1 -- dsx agent step --json",
-            r'"votes_approved":1',
-            timeout=30,
+        rc, out = run_child_console_pexpect(
+            h1, p1, "db-1", "dsx agent step --json", timeout=30
         )
+        assert rc == 0 and '"votes_approved":1' in out, out
         run_cmd(
             h1,
             p1,

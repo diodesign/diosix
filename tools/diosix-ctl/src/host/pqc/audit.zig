@@ -63,7 +63,10 @@ pub fn checkDropbearBinaryPqcOnly(bin: []const u8) bool {
         "hmac-sha1-96\x00",
         "hmac-sha2-256\x00",
         "ssh-ed25519\x00",
+        "sk-ssh-ed25519@openssh.com\x00",
         "ecdsa-sha2-nistp256\x00",
+        "sk-ecdsa-sha2-nistp256@openssh.com\x00",
+        "streamlocal-forward@openssh.com\x00",
         "ssh-rsa\x00",
         "rsa-sha2-256\x00",
         "rsa-sha2-512\x00",
@@ -302,6 +305,9 @@ test "host/pqc/audit: DSX-085 strict token audit rejects downgrades" {
     ));
     try t.expect(!checkDropbearBinaryPqcOnly(
         "mlkem768x25519-sha256\x00ssh-ed25519\x00",
+    ));
+    try t.expect(!checkDropbearBinaryPqcOnly(
+        "mlkem768x25519-sha256\x00streamlocal-forward@openssh.com\x00",
     ));
 
     var p = PqcPosture{
