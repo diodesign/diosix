@@ -50,6 +50,11 @@
         .example = "tools/libdiosix/examples/vm_info.c",
     },
 
+    .overlays = .{
+        .swarm = "tools/overlay-swarm",
+        .personal = "tools/overlay-personal",
+    },
+
     .rootvm = .{
         .build_script = "scripts/build_rootvm.sh",
         .config_fmt = "boot/{s}-linux-{s}.config",
@@ -62,6 +67,7 @@
             "scripts/assemble_alpine_rootfs.sh",
             "scripts/extract_iso_apks.py",
             "scripts/lib/buildroot_common.sh",
+            "scripts/lib/harden_buildroot_rootfs.sh",
         },
         .input_dirs = .{
             "tools/diosix-ctl/src",
@@ -92,6 +98,10 @@
 
     .qemu = .{
         .system_bin = "qemu-system-riscv64",
+        .runner_script = "scripts/run_qemu_ssh.sh",
+        .serial_log = "zig-out/serial.log",
+        .buildroot_common = "scripts/lib/buildroot_common.sh",
+        .extract_apks_script = "scripts/extract_iso_apks.py",
         .storage_script = "scripts/create_storage_disk.sh",
         .storage_img = "zig-out/storage.img",
         .storage_size = "1024M",
@@ -100,8 +110,9 @@
         .live_img = "zig-out/diosix-live-riscv64.img",
         .live_size_mb = "640",
         .release_script = "scripts/package_release.sh",
+        .swarm_script = "scripts/run_swarm.py",
+        .personal_pt_disk = "zig-out/personal-pt-disk.img",
         .swtpm_script = "scripts/setup_swtpm.sh",
-        .swtpm_socket = "/tmp/diosix-tpm/swtpm-sock",
         .default_smp = 4,
         .default_mem = "2G",
     },
@@ -130,31 +141,43 @@
                 .name = "diosix-ctl-unit-tests",
                 .root = "tools/diosix-ctl/src/main.zig",
                 .with_interface = true,
+                .with_libdiosix = true,
+                .with_c_diosix = false,
             },
             .{
                 .name = "diosix-interface-unit-tests",
                 .root = "hypervisor/interface/lib.zig",
                 .with_interface = false,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
             },
             .{
                 .name = "diosix-emulation-unit-tests",
                 .root = "hypervisor/hardware/emulation/mod.zig",
                 .with_interface = true,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
             },
             .{
                 .name = "libdiosix-unit-tests",
                 .root = "tools/libdiosix/src/tests.zig",
                 .with_interface = true,
+                .with_libdiosix = false,
+                .with_c_diosix = true,
             },
             .{
                 .name = "diosix-guest-shim-unit-tests",
                 .root = "tools/guest-shim/src/main.zig",
                 .with_interface = true,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
             },
             .{
                 .name = "diosix-features-unit-tests",
                 .root = "scripts/features.zig",
                 .with_interface = false,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
             },
         },
     },

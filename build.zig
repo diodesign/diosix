@@ -73,25 +73,19 @@ fn linkMetadataObj(
 
 fn addHostTestStep(
     b: *std.Build,
-    name: []const u8,
-    root_path: []const u8,
-    with_interface: bool,
+    suite: anytype,
     optimize: std.builtin.OptimizeMode,
     iface: *std.Build.Module,
     libdiosix_mod: *std.Build.Module,
 ) *std.Build.Step.Run {
     const mod = b.createModule(.{
-        .root_source_file = b.path(root_path),
+        .root_source_file = b.path(suite.root),
         .optimize = optimize,
         .target = b.graph.host,
     });
-    if (with_interface) {
-        mod.addImport("interface", iface);
-    }
-    if (std.mem.eql(u8, name, "diosix-ctl-unit-tests")) {
-        mod.addImport("libdiosix", libdiosix_mod);
-    }
-    if (std.mem.eql(u8, name, "libdiosix-unit-tests")) {
+    if (suite.with_interface) mod.addImport("interface", iface);
+    if (suite.with_libdiosix) mod.addImport("libdiosix", libdiosix_mod);
+    if (suite.with_c_diosix) {
         const tc = b.addTranslateC(.{
             .root_source_file = b.path(layout.libdiosix.header),
             .target = b.graph.host,
@@ -100,7 +94,9 @@ fn addHostTestStep(
         });
         mod.addImport("c_diosix", tc.createModule());
     }
-    return b.addRunArtifact(b.addTest(.{ .root_module = mod, .name = name }));
+    return b.addRunArtifact(
+        b.addTest(.{ .root_module = mod, .name = suite.name }),
+    );
 }
 
 pub fn build(b: *std.Build) !void {
@@ -153,8 +149,8 @@ pub fn build(b: *std.Build) !void {
     };
     const edition_overlay: []const u8 = switch (edition) {
         .core => "",
-        .swarm => "tools/overlay-swarm",
-        .personal => "tools/overlay-personal",
+        .swarm => layout.overlays.swarm,
+        .personal => layout.overlays.personal,
     };
     const qemu_extra_opt = b.option([]const u8, "qemu-extra", "Extra args");
     const qemu_ssh_port: u16 = @intCast(std.math.clamp(
@@ -418,6 +414,7 @@ pub fn build(b: *std.Build) !void {
         .rootvm_s_file = rootvm_s_file,
         .cli_stamp_file = cli_stamp_opt,
         .rootvm_elf_path = rootvm_elf_path,
+        .guest_arch = guest_arch_opt,
         .edition = @tagName(edition),
         .legacy_cpu = legacy_cpu,
         .pmp_fallback = pmp_fallback,
@@ -451,9 +448,7 @@ pub fn build(b: *std.Build) !void {
     inline for (layout.tests.host_suites) |suite| {
         const run_t = addHostTestStep(
             b,
-            suite.name,
-            suite.root,
-            suite.with_interface,
+            suite,
             optimize,
             interface_module,
             libdiosix_module,

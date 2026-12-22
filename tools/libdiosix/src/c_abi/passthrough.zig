@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
-const c_abi = @import("c_abi.zig");
+const std = @import("std");
+const c_abi = @import("../c_abi.zig");
 
 pub export fn diosix_map_child_mmio(
     ctx_raw: ?*anyopaque,
@@ -15,7 +16,7 @@ pub export fn diosix_map_child_mmio(
 ) callconv(.c) c_int {
     const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
     defer b.release();
-    const cid = @import("std").math.cast(usize, target_cid) orelse
+    const cid = std.math.cast(usize, target_cid) orelse
         return c_abi.ERR_INVALID_ARG;
     if (size == 0) return c_abi.ERR_INVALID_ARG;
     b.client.mapChildMmio(
@@ -40,7 +41,7 @@ pub export fn diosix_query_child_ram(
     if (out_gpa_base == null and out_hpa_base == null and out_size == null) {
         return c_abi.ERR_INVALID_ARG;
     }
-    const cid = @import("std").math.cast(usize, target_cid) orelse
+    const cid = std.math.cast(usize, target_cid) orelse
         return c_abi.ERR_INVALID_ARG;
     const info = b.client.queryChildRam(cid) catch |err|
         return c_abi.mapErr(err);
@@ -56,17 +57,19 @@ pub export fn diosix_delegate_child_irq(
     phys_irq: u32,
     virt_irq: u32,
     flags: u64,
+    out_virt_irq: ?*u32,
 ) callconv(.c) c_int {
     const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
     defer b.release();
-    const cid = @import("std").math.cast(usize, target_cid) orelse
+    const cid = std.math.cast(usize, target_cid) orelse
         return c_abi.ERR_INVALID_ARG;
-    _ = b.client.delegateChildIrq(
+    const assigned = b.client.delegateChildIrq(
         cid,
         phys_irq,
         virt_irq,
         flags,
     ) catch |err| return c_abi.mapErr(err);
+    if (out_virt_irq) |out| out.* = assigned;
     return c_abi.OK;
 }
 
@@ -82,7 +85,7 @@ pub export fn diosix_map_child_mem(
     const b = c_abi.acquireClient(ctx_raw) orelse return c_abi.ERR_INVALID_ARG;
     defer b.release();
     const out = out_ptr orelse return c_abi.ERR_INVALID_ARG;
-    const cid = @import("std").math.cast(usize, target_cid) orelse
+    const cid = std.math.cast(usize, target_cid) orelse
         return c_abi.ERR_INVALID_ARG;
     if (size == 0) return c_abi.ERR_INVALID_ARG;
     const mapped = b.client.mapChildMemory(
@@ -110,4 +113,17 @@ pub export fn diosix_unmap_child_mem(
     b.client.unmapChildMemory(slice, parent_gpa) catch |err|
         return c_abi.mapErr(err);
     return c_abi.OK;
+}
+
+test "libdiosix/c_abi/passthrough: null guardrails" {
+    std.testing.refAllDecls(@This());
+    var out_irq: u32 = 0;
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        diosix_delegate_child_irq(null, 2, 32, 32, 0, &out_irq),
+    );
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        diosix_map_child_mem(null, 2, 0, 0, 4096, 0, null),
+    );
 }

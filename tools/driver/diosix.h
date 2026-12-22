@@ -86,7 +86,7 @@
 #define DIOSIX_MAX_ELF_SIZE         (512UL * 1024 * 1024)
 #define DIOSIX_MAX_EXACT_ALLOC_SIZE (2UL * 1024 * 1024)
 #define DIOSIX_MAX_DTB_SIZE         DIOSIX_MAX_EXACT_ALLOC_SIZE
-#define DIOSIX_MAX_MANIFEST_SIZE    (1024UL * 1024)
+#define DIOSIX_MAX_MANIFEST_SIZE    (64UL * 1024)
 #define DIOSIX_MAX_CONSOLE_IO_SIZE  4096UL
 #define DIOSIX_NET_MAX_FRAME_SIZE   1536UL
 
@@ -167,7 +167,10 @@ struct mission_args {
     uint8_t  max_stepdown_pct;
     uint8_t  is_sealed;
     uint8_t  has_pubkey;
-    uint32_t _pad0;
+    uint8_t  quorum_required;
+    uint8_t  quorum_total;
+    uint8_t  standby_replicas;
+    uint8_t  _pad0;
     uint64_t eligible_stake_pages;
     uint64_t approved_stake_pages;
     uint64_t rejected_stake_pages;
@@ -303,8 +306,10 @@ struct guest_info {
     uint8_t  is_trusted;
     uint8_t  has_parent;
     uint8_t  target_arch;
-    uint8_t  assigned_cid;
+    uint8_t  _pad0;
+    uint32_t assigned_cid;
     uint32_t cpu_khz_ticks;
+    uint32_t _pad1;
     uint64_t vcpus;
     uint64_t self_ram_pages;
     uint64_t used_vcpus;
@@ -330,6 +335,18 @@ _Static_assert(sizeof(struct mission_args) == 7320, "mission_args ABI size");
 _Static_assert(
     offsetof(struct mission_args, version) == 7268,
     "mission_args.version offset"
+);
+_Static_assert(
+    offsetof(struct mission_args, quorum_required) == 7284,
+    "mission_args.quorum_required offset"
+);
+_Static_assert(
+    offsetof(struct mission_args, quorum_total) == 7285,
+    "mission_args.quorum_total offset"
+);
+_Static_assert(
+    offsetof(struct mission_args, standby_replicas) == 7286,
+    "mission_args.standby_replicas offset"
 );
 _Static_assert(
     offsetof(struct mission_args, eligible_stake_pages) == 7288,
@@ -382,7 +399,15 @@ _Static_assert(
     "delegate_child_irq_args ABI size"
 );
 _Static_assert(sizeof(struct terminate_args) == 16, "terminate_args ABI size");
-_Static_assert(sizeof(struct guest_info) == 120, "guest_info ABI size");
+_Static_assert(sizeof(struct guest_info) == 128, "guest_info ABI size");
+_Static_assert(
+    offsetof(struct guest_info, assigned_cid) == 20,
+    "guest_info.assigned_cid offset"
+);
+_Static_assert(
+    offsetof(struct guest_info, vcpus) == 32,
+    "guest_info.vcpus offset"
+);
 
 #include "containment.h"
 #include "snapshot.h"

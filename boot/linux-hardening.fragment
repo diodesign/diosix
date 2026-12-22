@@ -1,0 +1,23 @@
+# Diosix Shared Linux Kernel Security Hardening Fragment
+# Applied across all Root VM and built-in guest kernel builds.
+
+# Disable kernel debugfs and ftrace attack surface
+# CONFIG_DEBUG_FS is not set
+# CONFIG_FTRACE is not set
+
+# Restrict unprivileged BPF (effective whenever CONFIG_BPF_SYSCALL=y)
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+
+# Stack, usercopy, slab, allocator, and compile-time bounds hardening
+CONFIG_SECURITY=y
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_STRICT_KERNEL_RWX=y
+
+# Kernel virtual address space randomization (RV64; ignored on RV32)
+CONFIG_RELOCATABLE=y
+CONFIG_RANDOMIZE_BASE=y

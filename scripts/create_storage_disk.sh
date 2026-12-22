@@ -38,21 +38,35 @@ if [ ! -f "$DEV_KEY" ] && command -v ssh-keygen >/dev/null 2>&1; then
         -C "dev@diosix-host" >/dev/null 2>&1 || true
 fi
 
+stage_cnsa_pubkey_file() {
+    local src="$1" dst="$2" line key_type
+    [ -f "$src" ] && [ -r "$src" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+        key_type="${line%%[[:space:]]*}"
+        case "$key_type" in
+            ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)
+                printf '%s\n' "$line" >> "$dst"
+                ;;
+            *)
+                echo "Warning: Skipping non-CNSA SSH key '${key_type}' in" \
+                    "${src} (Dropbear requires ecdsa-sha2-nistp384 or" \
+                    "ecdsa-sha2-nistp521)." >&2
+                ;;
+        esac
+    done < "$src"
+}
+
 DEV_AUTH="$STAGING_DIR/keys/dev_authorized_keys"
 PASS_AUTH="$STAGING_DIR/keys/authorized_passkeys"
 touch "$DEV_AUTH" "$PASS_AUTH"
-if [ -f "${DEV_KEY}.pub" ] && [ -r "${DEV_KEY}.pub" ]; then
-    cat "${DEV_KEY}.pub" >> "$DEV_AUTH" 2>/dev/null || true
-fi
+stage_cnsa_pubkey_file "${DEV_KEY}.pub" "$DEV_AUTH"
 if [ "${DIOSIX_INCLUDE_HOST_SSH_KEYS:-0}" = "1" ]; then
-    for pubkey in \
-        "$HOME/.ssh/id_ed25519_sk.pub" \
-        "$HOME/.ssh/id_ecdsa_sk.pub" \
-        "$HOME/.ssh/id_ecdsa.pub" \
-        "$HOME/.ssh/id_ed25519.pub"; do
-        if [ -f "$pubkey" ] && [ -r "$pubkey" ]; then
-            cat "$pubkey" >> "$DEV_AUTH" 2>/dev/null || true
-        fi
+    for pubkey in "$HOME/.ssh/"*.pub; do
+        [ -f "$pubkey" ] || continue
+        stage_cnsa_pubkey_file "$pubkey" "$DEV_AUTH"
     done
 fi
 sort -u "$DEV_AUTH" -o "$DEV_AUTH" 2>/dev/null || true

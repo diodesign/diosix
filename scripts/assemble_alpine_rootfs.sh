@@ -97,6 +97,13 @@ fi
 for tool in ip agetty sfdisk fdisk blkid losetup mkfs.vfat resize2fs; do
     copy_tool "$tool" "$STAGE/usr/local/sbin" || true
 done
+for req_tool in debugfs conntrack; do
+    if ! copy_tool "$req_tool" "$STAGE/usr/local/sbin"; then
+        echo "ERROR: required GAP-042 tool '${req_tool}' missing from" \
+            "Buildroot target (${TARGET_DIR})" >&2
+        exit 1
+    fi
+done
 if copy_tool "mke2fs" "$STAGE/usr/local/sbin"; then
     ln -sf "mke2fs" "$STAGE/usr/local/sbin/mkfs.ext4"
 else
@@ -134,7 +141,8 @@ mkdir -p "$TARGET_DIR/dev" "$TARGET_DIR/usr/local/sbin" \
 cp -a "$STAGE/usr/local/." "$TARGET_DIR/usr/local/"
 mkdir -p "$TARGET_DIR/usr/sbin"
 for tool in iptables iptables-save iptables-restore \
-            ip6tables ip6tables-save ip6tables-restore ip; do
+            ip6tables ip6tables-save ip6tables-restore ip \
+            debugfs conntrack; do
     if [ -e "$TARGET_DIR/usr/local/sbin/${tool}" ] || \
        [ -L "$TARGET_DIR/usr/local/sbin/${tool}" ]; then
         if [ ! -e "$TARGET_DIR/usr/sbin/${tool}" ] && \
@@ -257,6 +265,9 @@ if [ -n "$EDITION_OVERLAY" ] && [ -d "$EDITION_OVERLAY" ]; then
     cp -a "${EDITION_OVERLAY}/." "$TARGET_DIR/"
 fi
 cp -a "${DYNAMIC_OVERLAY}/." "$TARGET_DIR/"
+chmod 0755 "$TARGET_DIR/etc/diosix" 2>/dev/null || true
+chmod 0644 "$TARGET_DIR"/etc/diosix/*.toml \
+    "$TARGET_DIR"/etc/diosix/*.md 2>/dev/null || true
 chmod 0700 "$TARGET_DIR/etc/diosix/keys" 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/etc/init.d/S* 2>/dev/null || true
 chmod 0755 "$TARGET_DIR"/usr/sbin/diosix-* 2>/dev/null || true

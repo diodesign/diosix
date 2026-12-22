@@ -220,8 +220,11 @@ stage_builtin_guest_images() {
         local cli_bin="zig-out/buildroot-cli-riscv64/output/host/bin"
         for cand in riscv64-buildroot-linux-gnu-strip \
             riscv64-linux-gnu-strip llvm-strip \
+            "${br_bin}/riscv64-linux-strip" \
+            "${br_bin}/riscv64-buildroot-linux-musl-strip" \
             "${br_bin}/riscv64-buildroot-linux-gnu-strip" \
-            "${cli_bin}/riscv64-linux-strip"; do
+            "${cli_bin}/riscv64-linux-strip" \
+            "${cli_bin}/riscv64-buildroot-linux-gnu-strip"; do
             if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
                 strip_tool="$cand"
                 break

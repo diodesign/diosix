@@ -18,7 +18,12 @@ fi
 dhcp || exit 1
 
 if test "${board_dir}" = ""; then
-    setenv board_dir "${ethaddr}"
+    if setexpr board_dir gsub : - "${ethaddr}"; then
+        echo "Using normalized TFTP board_dir=${board_dir}"
+    else
+        echo "ERROR: Cannot normalize ethaddr; set hyphenated board_dir (e.g. 02-42-00-00-00-11)."
+        exit 1
+    fi
 fi
 if test "${hv_addr}" = ""; then
     setenv hv_addr 0x80000000

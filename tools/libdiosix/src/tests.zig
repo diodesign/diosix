@@ -31,6 +31,56 @@ test "libdiosix: wire submodules" {
     std.testing.refAllDecls(c_abi.snap);
 }
 
+comptime {
+    std.debug.assert(@sizeOf(lib.GuestInfo) == 128);
+    std.debug.assert(@sizeOf(c.diosix_guest_info_t) == 128);
+    std.debug.assert(
+        @offsetOf(lib.GuestInfo, "assigned_cid") ==
+            @offsetOf(c.diosix_guest_info_t, "assigned_cid"),
+    );
+    std.debug.assert(@offsetOf(c.diosix_guest_info_t, "assigned_cid") == 20);
+    std.debug.assert(
+        @offsetOf(lib.GuestInfo, "cpu_khz_ticks") ==
+            @offsetOf(c.diosix_guest_info_t, "cpu_khz_ticks"),
+    );
+    std.debug.assert(@offsetOf(c.diosix_guest_info_t, "cpu_khz_ticks") == 24);
+    std.debug.assert(
+        @offsetOf(lib.GuestInfo, "vcpus") ==
+            @offsetOf(c.diosix_guest_info_t, "vcpus"),
+    );
+    std.debug.assert(@offsetOf(c.diosix_guest_info_t, "vcpus") == 32);
+    std.debug.assert(@sizeOf(lib.MissionArgs) == 7320);
+    std.debug.assert(@sizeOf(c.diosix_mission_args_t) == 7320);
+    std.debug.assert(
+        @offsetOf(lib.MissionArgs, "quorum_required") ==
+            @offsetOf(c.diosix_mission_args_t, "quorum_required"),
+    );
+    std.debug.assert(
+        @offsetOf(c.diosix_mission_args_t, "quorum_required") == 7284,
+    );
+    std.debug.assert(
+        @offsetOf(lib.MissionArgs, "quorum_total") ==
+            @offsetOf(c.diosix_mission_args_t, "quorum_total"),
+    );
+    std.debug.assert(
+        @offsetOf(c.diosix_mission_args_t, "quorum_total") == 7285,
+    );
+    std.debug.assert(
+        @offsetOf(lib.MissionArgs, "standby_replicas") ==
+            @offsetOf(c.diosix_mission_args_t, "standby_replicas"),
+    );
+    std.debug.assert(
+        @offsetOf(c.diosix_mission_args_t, "standby_replicas") == 7286,
+    );
+    std.debug.assert(
+        @as(usize, c.DIOSIX_MISSION_SIGN_MSG_LEN) == lib.MISSION_SIGN_MSG_LEN,
+    );
+    std.debug.assert(
+        @as(usize, c.DIOSIX_SNAPSHOT_ARCH_BYTES) ==
+            @sizeOf(lib.SnapshotArchState),
+    );
+}
+
 test "libdiosix: C header ABI sizes and offsets match Zig ABI" {
     try std.testing.expectEqual(@sizeOf(lib.HypervisorInfo), @sizeOf(
         c.diosix_hv_info_t,
@@ -172,18 +222,127 @@ test "libdiosix: C ABI error guards and strerror" {
         c_abi.ERR_INVALID_ARG,
         c_abi.pt.diosix_query_child_ram(null, 2, null, null, null),
     );
+    var out_irq: u32 = 0;
     try std.testing.expectEqual(
         c_abi.ERR_INVALID_ARG,
-        c_abi.pt.diosix_delegate_child_irq(null, 2, 32, 32, 0),
+        c_abi.pt.diosix_delegate_child_irq(null, 2, 32, 32, 0, &out_irq),
     );
     try std.testing.expectEqual(
         @as(usize, 1536),
         @as(usize, c.DIOSIX_MAX_WHISPER_BYTES),
     );
+    try std.testing.expectEqual(
+        lib.MAX_CTRL_BYTES,
+        @as(usize, c.DIOSIX_MAX_CTRL_BYTES),
+    );
+    try std.testing.expectEqual(
+        lib.MapChildMemFlags.READ,
+        @as(u64, c.DIOSIX_MAP_CHILD_READ),
+    );
+    try std.testing.expectEqual(
+        lib.MapChildMemFlags.WRITE,
+        @as(u64, c.DIOSIX_MAP_CHILD_WRITE),
+    );
+    try std.testing.expectEqual(
+        lib.MapChildMemFlags.READ_ONLY_NO_ALLOC,
+        @as(u64, c.DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.steward_default)),
+        @as(u8, c.DIOSIX_RATIFY_OP_STEWARD_DEFAULT),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.amend_charter)),
+        @as(u8, c.DIOSIX_RATIFY_OP_AMEND_CHARTER),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.root_failover)),
+        @as(u8, c.DIOSIX_RATIFY_OP_ROOT_FAILOVER),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.reset_steward)),
+        @as(u8, c.DIOSIX_RATIFY_OP_RESET_STEWARD),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.root_terminate_steward)),
+        @as(u8, c.DIOSIX_RATIFY_OP_ROOT_TERMINATE_STEWARD),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.root_quota_steward)),
+        @as(u8, c.DIOSIX_RATIFY_OP_ROOT_QUOTA_STEWARD),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.root_contain_steward)),
+        @as(u8, c.DIOSIX_RATIFY_OP_ROOT_CONTAIN_STEWARD),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.root_run_steward)),
+        @as(u8, c.DIOSIX_RATIFY_OP_ROOT_RUN_STEWARD),
+    );
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(lib.CharterRatifyOp.host_shutdown)),
+        @as(u8, c.DIOSIX_RATIFY_OP_HOST_SHUTDOWN),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, c.DIOSIX_ERR_BUSY),
+        c_abi.mapErr(error.Busy),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, c.DIOSIX_ERR_INTERRUPTED),
+        c_abi.mapErr(error.Interrupted),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, c.DIOSIX_ERR_BAD_ADDRESS),
+        c_abi.mapErr(error.BadAddress),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, c.DIOSIX_ERR_ALREADY_EXISTS),
+        c_abi.mapErr(error.AlreadyExists),
+    );
+    try std.testing.expectEqualStrings(
+        "device or resource busy",
+        std.mem.span(c_abi.diosix_strerror(c_abi.ERR_BUSY)),
+    );
+    try std.testing.expectEqualStrings(
+        "already exists",
+        std.mem.span(c_abi.diosix_strerror(c_abi.ERR_ALREADY_EXISTS)),
+    );
     var votes: u64 = 0;
     try std.testing.expectEqual(
         c_abi.ERR_INVALID_ARG,
         c_abi.gov.diosix_ratify_charter(null, 2, &votes),
+    );
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        c_abi.gov.diosix_ratify_charter_op(
+            null,
+            2,
+            c.DIOSIX_RATIFY_OP_AMEND_CHARTER,
+            0,
+            &votes,
+        ),
+    );
+    var ctrl_buf: [16]u8 = @splat(0);
+    var ctrl_len: usize = 0;
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        c_abi.gov.diosix_ctrl_send(
+            null,
+            2,
+            &ctrl_buf,
+            ctrl_buf.len,
+            &ctrl_len,
+        ),
+    );
+    try std.testing.expectEqual(
+        c_abi.ERR_INVALID_ARG,
+        c_abi.gov.diosix_ctrl_recv(
+            null,
+            0,
+            &ctrl_buf,
+            ctrl_buf.len,
+            &ctrl_len,
+        ),
     );
     try std.testing.expectEqual(
         lib.CHARTER_HASH_LEN,
@@ -296,4 +455,29 @@ test "libdiosix: concurrent open/close/borrow stress has no race or livelock" {
         );
     }
     for (slots) |s| c_abi.diosix_close(s);
+}
+
+test "libdiosix: diosix_close waits on futex and wakes when borrow releases" {
+    var ctx: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        c_abi.OK,
+        c_abi.diosix_open_status("/dev/null", &ctx),
+    );
+    const borrow = c_abi.acquireClient(ctx) orelse
+        return error.TestUnexpectedResult;
+    var closed = std.atomic.Value(bool).init(false);
+    const Closer = struct {
+        fn run(h: ?*anyopaque, done: *std.atomic.Value(bool)) void {
+            c_abi.diosix_close(h);
+            done.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Closer.run, .{ ctx, &closed });
+    const ts = std.os.linux.timespec{ .sec = 0, .nsec = 5_000_000 };
+    _ = std.os.linux.nanosleep(&ts, null);
+    try std.testing.expect(!closed.load(.acquire));
+    borrow.release();
+    th.join();
+    try std.testing.expect(closed.load(.acquire));
+    try std.testing.expectEqual(c_abi.ERR_INVALID_ARG, c_abi.diosix_fd(ctx));
 }

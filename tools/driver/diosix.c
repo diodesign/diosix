@@ -310,8 +310,8 @@ static long diosix_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     }
 
     case IOCTL_YIELD:
-        sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_YIELD, 0, 0, 0, 0, 0, 0);
-        return 0;
+        ret = sbi_ecall(EXT_DIOSIX, DIOSIX_FUNC_YIELD, 0, 0, 0, 0, 0, 0);
+        return diosix_sbi_to_errno(ret.error);
 
     case IOCTL_WAIT_EVENT:
         return handle_wait_event(arg);

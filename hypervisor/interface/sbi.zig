@@ -45,7 +45,6 @@ pub const EXT = struct {
     pub const LEGACY_REMOTE_SFENCE_VMA_ASID = 0x7;
     pub const LEGACY_SHUTDOWN = 0x8;
 };
-
 // Base extension function IDs.
 pub const BASE = struct {
     pub const GET_SPEC_VERSION = 0;
@@ -56,7 +55,6 @@ pub const BASE = struct {
     pub const GET_MARCHID = 5;
     pub const GET_MIMPID = 6;
 };
-
 // Diosix extension function IDs.
 pub const DIOSIX = struct {
     pub const TERMINATE = 0;
@@ -161,8 +159,10 @@ pub const GuestInfo = extern struct {
     is_trusted: u8,
     has_parent: u8,
     target_arch: u8, // TargetArch enum value.
-    assigned_cid: u8 = 0,
+    _pad0: u8 = 0,
+    assigned_cid: u32 = 0,
     cpu_khz_ticks: u32 = 0,
+    _pad1: u32 = 0,
     vcpus: u64,
     self_ram_pages: u64,
     used_vcpus: u64,
@@ -406,7 +406,6 @@ pub const DBCN = struct {
     pub const CONSOLE_READ = 1;
     pub const CONSOLE_WRITE_BYTE = 2;
 };
-
 // RFENCE extension function IDs (RISC-V SBI v2.0).
 pub const RFENCE = struct {
     pub const REMOTE_FENCE_I = 0;
@@ -417,25 +416,21 @@ pub const RFENCE = struct {
     pub const REMOTE_HFENCE_VVMA_ASID = 5;
     pub const REMOTE_HFENCE_VVMA = 6;
 };
-
 // HSM extension function IDs and hart status codes.
 pub const HSM = struct {
     pub const HART_START = 0;
     pub const HART_STOP = 1;
     pub const HART_GET_STATUS = 2;
     pub const HART_SUSPEND = 3;
-
     pub const STATUS_STARTED = 0;
     pub const STATUS_STOPPED = 1;
     pub const STATUS_START_PENDING = 2;
     pub const STATUS_STOP_PENDING = 3;
     pub const STATUS_SUSPENDED = 4;
 };
-
 // SRST extension reset types and function IDs.
 pub const SRST = struct {
     pub const SYSTEM_RESET = 0;
-
     pub const TYPE_SHUTDOWN = 0;
     pub const TYPE_COLD_REBOOT = 1;
     pub const TYPE_WARM_REBOOT = 2;
@@ -443,7 +438,10 @@ pub const SRST = struct {
 
 comptime {
     std.debug.assert(@sizeOf(HypervisorInfo) == 304);
-    std.debug.assert(@sizeOf(GuestInfo) == 120);
+    std.debug.assert(@sizeOf(GuestInfo) == 128);
+    std.debug.assert(@offsetOf(GuestInfo, "assigned_cid") == 20);
+    std.debug.assert(@offsetOf(GuestInfo, "cpu_khz_ticks") == 24);
+    std.debug.assert(@offsetOf(GuestInfo, "vcpus") == 32);
     std.debug.assert(@sizeOf(Event) == 24);
     std.debug.assert(@sizeOf(RunArgs) == 56);
     std.debug.assert(@sizeOf(TerminateArgs) == 16);

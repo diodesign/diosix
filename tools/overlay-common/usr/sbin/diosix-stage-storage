@@ -201,6 +201,12 @@ stage_diskless() {
         "${STATE_DIR}/images/diosix-node.elf" \
         0755 "$sha_file" 1 || return 1
 
+    fetch_verified_file \
+        "${boot_srv}/manifests/catalog.toml" \
+        "manifests/catalog.toml" \
+        "${STATE_DIR}/manifests/catalog.toml" \
+        0644 "$sha_file" 0 || return 1
+
     if tr -s '[:space:]' '\n' < /proc/cmdline 2>/dev/null | \
        grep -Eq '^(diosix\.mode=dev|diosix\.dev_keys=1)$'; then
         fetch_verified_file \

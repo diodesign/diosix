@@ -74,6 +74,7 @@ CURRENT_HASH=$(
         fi
         sha256sum VERSION LICENSE.md "$CONFIG_FILE" "$0" \
             "${SCRIPT_DIR}/lib/buildroot_common.sh" \
+            "${SCRIPT_DIR}/lib/harden_buildroot_rootfs.sh" \
             "${SCRIPT_DIR}/assemble_alpine_rootfs.sh" \
             "${SCRIPT_DIR}/extract_iso_apks.py"
     ) | LC_ALL=C sort | sha256sum | cut -d' ' -f1
@@ -227,23 +228,11 @@ if [ -d "tools/overlay-common/etc/diosix/keys" ]; then
     fi
 fi
 
-# Clean lingering private keys from previous target builds and set permissions.
+# Clean lingering private keys from previous target builds. Staged overlay
+# permissions are enforced post-fakeroot inside TARGET_DIR without mutating
+# tracked tools/overlay-* files in the working tree.
 if [ -d "$BUILDROOT_DIR/output/target/etc/diosix/keys" ]; then
     rm -f "$BUILDROOT_DIR"/output/target/etc/diosix/keys/id_*
-fi
-chmod 0755 tools/overlay-common/etc/diosix 2>/dev/null || true
-chmod 0644 tools/overlay-common/etc/diosix/*.toml \
-    tools/overlay-common/etc/diosix/*.md 2>/dev/null || true
-chmod 0755 tools/overlay-common/etc/init.d/S* 2>/dev/null || true
-chmod 0755 tools/overlay-common/usr/sbin/diosix-* 2>/dev/null || true
-if [ -d "tools/overlay-common/etc/diosix/keys" ]; then
-    chmod 0700 tools/overlay-common/etc/diosix/keys 2>/dev/null || true
-fi
-if [ -n "$EXTRA_OVERLAY_DIR" ] && [ -d "$EXTRA_OVERLAY_DIR" ]; then
-    chmod 0755 "$EXTRA_OVERLAY_DIR"/etc/init.d/S* 2>/dev/null || true
-    chmod 0755 "$EXTRA_OVERLAY_DIR"/usr/sbin/diosix-* 2>/dev/null || true
-    chmod 0644 "$EXTRA_OVERLAY_DIR"/etc/diosix/*.toml \
-        "$EXTRA_OVERLAY_DIR"/etc/diosix/*.md 2>/dev/null || true
 fi
 
 # 3. Buildroot Workspace Setup.
@@ -291,7 +280,7 @@ log_step "[3/5] Applying Buildroot and Linux kernel defconfig..."
 ABS_CONFIG=$(realpath "$CONFIG_FILE")
 
 if [ -f "$BUILDROOT_DIR/.config" ]; then
-    cp "$BUILDROOT_DIR/.config" "$BUILDROOT_DIR/.config.old"
+    cp "$BUILDROOT_DIR/.config" "$BUILDROOT_DIR/.diosix_config.prev"
 fi
 
 make -C "$BUILDROOT_DIR" BR2_DEFCONFIG="$ABS_CONFIG" defconfig >/dev/null
@@ -318,6 +307,13 @@ if [ -d "${CFG_DIR}/patches/dropbear" ]; then
     cp "${CFG_DIR}/patches/dropbear"/*.patch "${PATCH_HASH_DIR}/dropbear/"
 fi
 echo "BR2_GLOBAL_PATCH_DIR=\"${PATCH_HASH_DIR}\"" >> "$BUILDROOT_DIR/.config"
+
+GETTY_PORT="hvc0"
+if [ "$GUEST_ARCH" = "aarch64" ]; then
+    GETTY_PORT="ttyAMA0"
+elif [ "$GUEST_ARCH" = "x86_64" ]; then
+    GETTY_PORT="ttyS0"
+fi
 
 USE_ALPINE_NODE=0
 if [ "$(basename "$CONFIG_FILE")" = "riscv64-linux-node.config" ] && \
@@ -356,21 +352,20 @@ if [ "$USE_ALPINE_NODE" -eq 1 ]; then
     echo "BR2_ROOTFS_POST_SCRIPT_ARGS=\"${ARGS_STR}\"" \
         >> "$BUILDROOT_DIR/.config"
 else
+    HARDEN_SH="$(realpath "${SCRIPT_DIR}/lib/harden_buildroot_rootfs.sh")"
     echo "BR2_ROOTFS_OVERLAY=\"$OVERLAY_LIST\"" >> "$BUILDROOT_DIR/.config"
+    echo "BR2_ROOTFS_POST_FAKEROOT_SCRIPT=\"${HARDEN_SH}\"" \
+        >> "$BUILDROOT_DIR/.config"
+    echo "BR2_ROOTFS_POST_SCRIPT_ARGS=\"${GETTY_PORT}\"" \
+        >> "$BUILDROOT_DIR/.config"
 fi
 
-GETTY_PORT="hvc0"
-if [ "$GUEST_ARCH" = "aarch64" ]; then
-    GETTY_PORT="ttyAMA0"
-elif [ "$GUEST_ARCH" = "x86_64" ]; then
-    GETTY_PORT="ttyS0"
-fi
 echo "BR2_TARGET_GENERIC_GETTY_PORT=\"$GETTY_PORT\"" >> "$BUILDROOT_DIR/.config"
 echo "BR2_JLEVEL=0" >> "$BUILDROOT_DIR/.config"
 
-if [ -f "$BUILDROOT_DIR/.config.old" ]; then
+if [ -f "$BUILDROOT_DIR/.diosix_config.prev" ]; then
     OLD_MUSL=$(grep -E 'BR2_TOOLCHAIN_USES_MUSL=y|MUSL_STABLE=y' \
-        "$BUILDROOT_DIR/.config.old" || true)
+        "$BUILDROOT_DIR/.diosix_config.prev" || true)
     NEW_MUSL=$(grep -E 'BR2_TOOLCHAIN_USES_MUSL=y|MUSL_STABLE=y' \
         "$BUILDROOT_DIR/.config" || true)
     if { [ -z "$OLD_MUSL" ] && [ -n "$NEW_MUSL" ]; } || \
@@ -382,9 +377,9 @@ fi
 
 make -C "$BUILDROOT_DIR" olddefconfig >/dev/null
 
-if [ -f "$BUILDROOT_DIR/.config.old" ]; then
+if [ -f "$BUILDROOT_DIR/.diosix_config.prev" ]; then
     OLD_KV=$(grep -E '^BR2_LINUX_KERNEL_VERSION=' \
-        "$BUILDROOT_DIR/.config.old" | cut -d'"' -f2 || true)
+        "$BUILDROOT_DIR/.diosix_config.prev" | cut -d'"' -f2 || true)
     NEW_KV=$(grep -E '^BR2_LINUX_KERNEL_VERSION=' \
         "$BUILDROOT_DIR/.config" | cut -d'"' -f2 || true)
     if [ "$OLD_KV" != "$NEW_KV" ] && [ -n "$OLD_KV" ]; then
@@ -392,31 +387,25 @@ if [ -f "$BUILDROOT_DIR/.config.old" ]; then
         make -C "$BUILDROOT_DIR" \
             linux-dirclean linux-headers-dirclean >/dev/null 2>&1 || true
     fi
-    OLD_WESTON=$(grep -E '^(# )?BR2_PACKAGE_WESTON' \
-        "$BUILDROOT_DIR/.config.old" || true)
-    NEW_WESTON=$(grep -E '^(# )?BR2_PACKAGE_WESTON' \
-        "$BUILDROOT_DIR/.config" || true)
-    if [ "$OLD_WESTON" != "$NEW_WESTON" ] && [ -n "$OLD_WESTON" ]; then
-        log_info "Weston options changed. Reconfiguring weston..."
-        make -C "$BUILDROOT_DIR" weston-dirclean >/dev/null 2>&1 || true
-    fi
-    OLD_SSL=$(grep -E '^(# )?BR2_PACKAGE_LIBOPENSSL' \
-        "$BUILDROOT_DIR/.config.old" || true)
-    NEW_SSL=$(grep -E '^(# )?BR2_PACKAGE_LIBOPENSSL' \
-        "$BUILDROOT_DIR/.config" || true)
-    if [ "$OLD_SSL" != "$NEW_SSL" ] && [ -n "$OLD_SSL" ]; then
-        log_info "OpenSSL options changed. Reconfiguring libopenssl..."
-        make -C "$BUILDROOT_DIR" libopenssl-dirclean >/dev/null 2>&1 || true
-    fi
-    OLD_DROPBEAR=$(grep -E '^(# )?BR2_PACKAGE_DROPBEAR' \
-        "$BUILDROOT_DIR/.config.old" || true)
-    NEW_DROPBEAR=$(grep -E '^(# )?BR2_PACKAGE_DROPBEAR' \
-        "$BUILDROOT_DIR/.config" || true)
-    if [ "$OLD_DROPBEAR" != "$NEW_DROPBEAR" ] && [ -n "$OLD_DROPBEAR" ]; then
-        log_info "Dropbear options changed. Reconfiguring dropbear..."
-        make -C "$BUILDROOT_DIR" dropbear-dirclean >/dev/null 2>&1 || true
-    fi
-    rm -f "$BUILDROOT_DIR/.config.old"
+    for pkg_spec in "WESTON:weston" "LIBOPENSSL:libopenssl" \
+        "DROPBEAR:dropbear" "E2FSPROGS:e2fsprogs"; do
+        sym="BR2_PACKAGE_${pkg_spec%%:*}"
+        pkg="${pkg_spec#*:}"
+        OLD_OPT=$(grep -E "^(# )?${sym}" \
+            "$BUILDROOT_DIR/.diosix_config.prev" || true)
+        NEW_OPT=$(grep -E "^(# )?${sym}" "$BUILDROOT_DIR/.config" || true)
+        if [ "$OLD_OPT" != "$NEW_OPT" ] && [ -n "$OLD_OPT" ]; then
+            log_info "${pkg} options changed. Reconfiguring ${pkg}..."
+            make -C "$BUILDROOT_DIR" "${pkg}-dirclean" >/dev/null 2>&1 || true
+        fi
+    done
+    rm -f "$BUILDROOT_DIR/.diosix_config.prev"
+fi
+if grep -q '^BR2_PACKAGE_E2FSPROGS_DEBUGFS=y$' "$BUILDROOT_DIR/.config" && \
+   [ ! -x "$BUILDROOT_DIR/output/target/sbin/debugfs" ] && \
+   [ ! -x "$BUILDROOT_DIR/output/target/usr/sbin/debugfs" ]; then
+    log_info "e2fsprogs debugfs missing from target. Rebuilding e2fsprogs..."
+    make -C "$BUILDROOT_DIR" e2fsprogs-dirclean >/dev/null 2>&1 || true
 fi
 DROPBEAR_LOCALOPTS="$(dirname "$CONFIG_FILE")/dropbear-localoptions.h"
 DROPBEAR_PATCH_DIR="$(dirname "$CONFIG_FILE")/patches/dropbear"

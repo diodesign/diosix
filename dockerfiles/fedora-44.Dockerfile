@@ -22,6 +22,7 @@ RUN dnf update -y && dnf install -y \
     gawk \
     gcc-c++ \
     git \
+    llvm \
     mtools \
     ninja-build \
     openssh-clients \
@@ -34,6 +35,7 @@ RUN dnf update -y && dnf install -y \
     perl-open \
     procps-ng \
     python3 \
+    python3-cryptography \
     python3-passlib \
     python3-pexpect \
     qemu-system-riscv \
@@ -47,7 +49,8 @@ RUN dnf update -y && dnf install -y \
     xz \
     && dnf clean all \
     && qemu-system-riscv64 --version \
-    && python3 -c "import pexpect" \
+    && python3 -c "import pexpect, cryptography" \
+    && (command -v llvm-objdump >/dev/null || command -v riscv64-linux-gnu-objdump >/dev/null) \
     && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen fakeroot; \
        do command -v "$cmd" >/dev/null; done
 

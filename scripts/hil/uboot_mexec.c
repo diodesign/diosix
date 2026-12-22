@@ -152,13 +152,19 @@ int diosix_mexec_verify_payload(unsigned long entry_pa,
 
 /* Platform-supplied secondary-hart parking hook (e.g., OpenSBI HSM stop).
  * SMP platforms MUST override this hook so all secondary harts are halted
- * and quiescent before DRAM verification and M-mode handoff.
+ * and quiescent before DRAM verification and M-mode handoff. Fails closed
+ * (SBI_ERR_DENIED) unless overridden or compiled with an explicit
+ * DIOSIX_SINGLE_HART_PLATFORM override for single-hart SoCs.
  */
 __attribute__((weak))
 int diosix_mexec_park_secondary_harts(unsigned long boot_hartid)
 {
     (void)boot_hartid;
+#ifdef DIOSIX_SINGLE_HART_PLATFORM
     return SBI_SUCCESS;
+#else
+    return SBI_ERR_DENIED;
+#endif
 }
 
 /* Explicitly seal SBI_EXT_DIOSIX_MEXEC before handing off to an OS kernel. */
@@ -213,8 +219,11 @@ int sbi_diosix_mexec_handler(unsigned long fid, unsigned long entry_pa,
         return SBI_ERR_DENIED;
 
     clear_mstatus_mie();
-    if (diosix_mexec_park_secondary_harts(hartid) != 0)
-        return SBI_ERR_FAILED;
+    {
+        int park_rc = diosix_mexec_park_secondary_harts(hartid);
+        if (park_rc != SBI_SUCCESS)
+            return park_rc;
+    }
     __asm__ volatile("fence iorw, iorw" ::: "memory");
 
     /* Validate FDT header magic, size, DRAM bounds, and non-overlap on

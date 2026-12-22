@@ -31,7 +31,11 @@ ALLOWED_TOP_FILES = (
     "INSTRUCTIONS.md",
 )
 ALLOWED_SUBDIRS = ("prompts", "skills", "startup")
-VALID_KEY_PREFIXES = ("ssh-", "sk-", "ecdsa-")
+# Dropbear (boot/dropbear-localoptions.h) only authenticates CNSA P-384/P-521.
+CNSA_SSH_KEY_TYPES = (
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+)
 
 
 def ensure_host_ctl(ctl_path):
@@ -205,9 +209,17 @@ def collect_ssh_pubkeys(swarm_dir, extra_files, gen_key_path, passphrase=""):
             line = raw_l.strip()
             if not line or line.startswith("#"):
                 continue
-            if not line.startswith(VALID_KEY_PREFIXES):
+            parts = line.split()
+            if len(parts) < 2:
                 raise RuntimeError(
-                    f"Invalid SSH/passkey public line in {src}: {line[:32]}"
+                    f"Invalid SSH public key line in {src}: {line[:32]}"
+                )
+            if parts[0] not in CNSA_SSH_KEY_TYPES:
+                raise RuntimeError(
+                    f"Unsupported SSH key type '{parts[0]}' in {src}: "
+                    "Dropbear only accepts CNSA ECDSA P-384/P-521 keys "
+                    "(ecdsa-sha2-nistp384 / ecdsa-sha2-nistp521). Generate "
+                    "one with: ssh-keygen -t ecdsa -b 384"
                 )
             lines.append(line)
     return lines
@@ -254,7 +266,8 @@ def parse_expose_ports(raw_val):
     raw = str(raw_val or "").strip()
     if not raw:
         return []
-    reserved = {8080, 8081, 8484, 8485, 8486}
+    # DSX-107: match swarm/appliance/parser.zig:isBlockedExposePort().
+    reserved = {1234, 2222, 6379, 8080, 8081, 8099, 8484, 8485, 8486}
     ports = []
     for part in raw.split(","):
         tok = part.strip()

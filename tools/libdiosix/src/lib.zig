@@ -123,10 +123,15 @@ pub const IOCTL_CTRL_SEND: u32 = IOCTL_BASE + 39;
 pub const IOCTL_CTRL_RECV: u32 = IOCTL_BASE + 40;
 pub const IOCTL_SNAPSHOT: u32 = snap.IOCTL_SNAPSHOT;
 pub const MAX_CTRL_BYTES: usize = 1536;
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 const EPERM_NEG: isize = -@as(isize, @backingInt(linux.E.PERM));
 const EACCES_NEG: isize = -@as(isize, @backingInt(linux.E.ACCES));
 const EAGAIN_NEG: isize = -@as(isize, @backingInt(linux.E.AGAIN));
+const EINTR_NEG: isize = -@as(isize, @backingInt(linux.E.INTR));
+const EBUSY_NEG: isize = -@as(isize, @backingInt(linux.E.BUSY));
+const EFAULT_NEG: isize = -@as(isize, @backingInt(linux.E.FAULT));
+const EEXIST_NEG: isize = -@as(isize, @backingInt(linux.E.EXIST));
 const EINVAL_NEG: isize = -@as(isize, @backingInt(linux.E.INVAL));
 const ENOMEM_NEG: isize = -@as(isize, @backingInt(linux.E.NOMEM));
 const EOPNOTSUPP_NEG: isize = -@as(isize, @backingInt(linux.E.OPNOTSUPP));
@@ -138,6 +143,10 @@ pub fn checkIoctlRc(rc: usize) !isize {
         return error.PermissionDenied;
     }
     if (signed_rc == EAGAIN_NEG) return error.WouldBlock;
+    if (signed_rc == EINTR_NEG) return error.Interrupted;
+    if (signed_rc == EBUSY_NEG) return error.Busy;
+    if (signed_rc == EFAULT_NEG) return error.BadAddress;
+    if (signed_rc == EEXIST_NEG) return error.AlreadyExists;
     if (signed_rc == EINVAL_NEG) return error.InvalidArg;
     if (signed_rc == ENOMEM_NEG) return error.OutOfMemory;
     if (signed_rc == EOPNOTSUPP_NEG or signed_rc == ENOTTY_NEG) {
@@ -305,17 +314,18 @@ pub const DiosixClient = struct {
         buffer: []u8,
     ) !usize {
         const fd = try self.getFd();
+        const capped_len: usize = @min(buffer.len, MAX_MANIFEST_BYTES);
         var args = ManifestArgs{
             .target_cid = target_cid,
-            .data_ptr = if (buffer.len > 0) @intFromPtr(buffer.ptr) else 0,
-            .max_len = buffer.len,
+            .data_ptr = if (capped_len > 0) @intFromPtr(buffer.ptr) else 0,
+            .max_len = capped_len,
             .actual_len = 0,
         };
         _ = try checkIoctlRc(
             linux.ioctl(fd, IOCTL_GET_MANIFEST, @intFromPtr(&args)),
         );
         const alen: usize = @intCast(args.actual_len);
-        return if (buffer.len == 0) alen else @min(alen, buffer.len);
+        return if (capped_len == 0) alen else @min(alen, capped_len);
     }
 
     pub fn setManifest(
@@ -451,6 +461,22 @@ test "api: DiosixClient error mapping and checkIoctlRc" {
     try std.testing.expectError(
         error.OutOfMemory,
         checkIoctlRc(@bitCast(ENOMEM_NEG)),
+    );
+    try std.testing.expectError(
+        error.Interrupted,
+        checkIoctlRc(@bitCast(EINTR_NEG)),
+    );
+    try std.testing.expectError(
+        error.Busy,
+        checkIoctlRc(@bitCast(EBUSY_NEG)),
+    );
+    try std.testing.expectError(
+        error.BadAddress,
+        checkIoctlRc(@bitCast(EFAULT_NEG)),
+    );
+    try std.testing.expectError(
+        error.AlreadyExists,
+        checkIoctlRc(@bitCast(EEXIST_NEG)),
     );
     var path_c = DiosixClient.initWithPath("/nonexistent/diosix");
     defer path_c.deinit();

@@ -13,6 +13,7 @@ pub const boot_loader = @import("loader.zig");
 
 const bl = boot_loader;
 const fdt = boot_loader.fdt;
+const initrd = @import("initrd.zig");
 const SBI_EXT_LEGACY_PUTCHAR: usize = interface.sbi.EXT.LEGACY_CONSOLE_PUTCHAR;
 const SBI_EXT_DIOSIX: usize = interface.sbi.EXT.DIOSIX;
 const SBI_DIOSIX_FUNC_YIELD: usize = interface.sbi.DIOSIX.YIELD;
@@ -117,63 +118,49 @@ fn sbiPrintReloc(ram_base: usize, msg: []const u8) void {
 fn stageIsoInitrdIntoDtb(
     ram_base: usize,
     dtb_addr: usize,
-    mem_range: ?boot_loader.fdt.MemoryRange,
-    policy: boot_loader.fdt.BootIntegrityPolicy,
+    mem_range: ?fdt.MemoryRange,
+    policy: fdt.BootIntegrityPolicy,
     payload_slice: []const u8,
     vol: boot_loader.IsoVolumeInfo,
     dest_slice: []u8,
     kernel_end_off: usize,
 ) void {
-    // Align initrd past the guest kernel's 2 MiB PMD hugepage reservation so
-    // Linux setup_bootmem never treats the initrd start as overlapping _end.
-    const pmd_pad: usize = (SHIM_RAM_ALIGN_MASK + 1) + SHIM_RAM_ALIGN_MASK;
-    const aligned_off = (kernel_end_off + pmd_pad) & ~SHIM_RAM_ALIGN_MASK;
-    inline for (boot_loader.ISO_INITRD_CANDIDATES) |ipath_lit| {
-        const ipath = relocateSlice(ram_base, ipath_lit);
-        if (boot_loader.findIso9660Path(payload_slice, vol, ipath)) |ext| {
-            const f_off = std.math.mul(
-                usize,
-                ext.extent_lba,
-                boot_loader.ISO_SECTOR_SIZE,
-            ) catch 0;
-            const f_end = if (f_off > 0 or ext.extent_lba == 0)
-                (std.math.add(usize, f_off, ext.data_length) catch 0)
-            else
-                0;
-            if (f_end > f_off and f_end <= payload_slice.len) {
-                const initrd_bytes = payload_slice[f_off..f_end];
-                fdt.verifyInitrdIntegrity(initrd_bytes, policy) catch {
-                    sbiPrintReloc(ram_base, "[diosix-shim] Bad initrd.\r\n");
-                    sbiYieldLoop();
-                };
-                var start_gpa: u64 = @intFromPtr(initrd_bytes.ptr);
-                if (aligned_off + initrd_bytes.len <= dest_slice.len) {
-                    const dst = dest_slice[aligned_off..][0..initrd_bytes.len];
-                    @memcpy(dst, initrd_bytes);
-                    start_gpa = @intFromPtr(dst.ptr);
-                }
-                const end_gpa: u64 = start_gpa + initrd_bytes.len;
-                const mem = mem_range orelse return;
-                const hdr: *const [fdt.FDT_HEADER_SIZE]u8 =
-                    @ptrFromInt(dtb_addr);
-                const hdr_total = fdt.readValidTotalSize(hdr) orelse return;
-                const dtb_span = fdt.computeBoundedDtbSpan(
-                    dtb_addr,
-                    hdr_total,
-                    fdt.DTB_SLACK_BYTES,
-                    mem,
-                ) orelse return;
-                const dtb_ptr: [*]u8 = @ptrFromInt(dtb_addr);
-                _ = fdt.patchChosenInitrdBounded(
-                    dtb_ptr[0..dtb_span],
-                    dtb_addr,
-                    start_gpa,
-                    end_gpa,
-                );
-                return;
-            }
-        } else |_| {}
-    }
+    _ = initrd.stageIsoInitrd(
+        ram_base,
+        relocateSlice,
+        payload_slice,
+        vol,
+        policy,
+        dest_slice,
+        kernel_end_off,
+        initrd.boundedDtbSlice(dtb_addr, mem_range),
+        dtb_addr,
+    ) catch {
+        sbiPrintReloc(ram_base, "[diosix-shim] Bad initrd.\r\n");
+        sbiYieldLoop();
+    };
+}
+
+fn stageDiskInitrdIntoDtb(
+    ram_base: usize,
+    dtb_addr: usize,
+    mem_range: ?fdt.MemoryRange,
+    policy: fdt.BootIntegrityPolicy,
+    payload_slice: []const u8,
+    dest_slice: []u8,
+    kernel_end_off: usize,
+) void {
+    _ = initrd.stageDiskInitrd(
+        payload_slice,
+        policy,
+        dest_slice,
+        kernel_end_off,
+        initrd.boundedDtbSlice(dtb_addr, mem_range),
+        dtb_addr,
+    ) catch {
+        sbiPrintReloc(ram_base, "[diosix-shim] Bad initrd.\r\n");
+        sbiYieldLoop();
+    };
 }
 
 fn verifyOrHalt(
@@ -351,6 +338,15 @@ export fn shimMain(hart_id: usize, dtb_addr: usize) callconv(.c) noreturn {
                             img_slice,
                             dst,
                         )) |loaded| {
+                            stageDiskInitrdIntoDtb(
+                                ram_base,
+                                dtb_addr,
+                                mem_range,
+                                policy,
+                                payload_slice,
+                                dest_slice,
+                                loaded.loaded_end_offset,
+                            );
                             sbiPrintReloc(
                                 ram_base,
                                 "[diosix-shim] Booting kernel from " ++
@@ -418,6 +414,7 @@ fn testPut32(buf: []u8, off: usize, v: u32) void {
 
 test "fdt verified boot (SHA-384 + ML-DSA-87) and RAM-bounded DTB slack" {
     _ = boot_loader;
+    _ = initrd;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;

@@ -1,0 +1,41 @@
+# Diosix Tripwire, IDS, DNS, FIM & SIEM Config (/etc/diosix/tripwire.toml)
+#
+# All entries below show the built-in defaults and are commented out.
+# Uncomment and edit individual `key = value` lines to override defaults.
+# Keep each setting on a single line (<= 80 columns).
+#
+# Permissions: 0644 (root:root)
+# Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+# SPDX-License-Identifier: MIT
+
+[ids]
+# egress_spike_kb = 102400
+# heartbeat_timeout_sec = 45
+# heartbeat_interval_sec = 10
+# auto_jail_lateral_scan = true
+# auto_jail_egress_spike = false
+# auto_jail_missing_heartbeat = false
+# auto_jail_decoy = true
+
+[dns]
+# dns_upstream = ""
+# dns_max_label_len = 36
+# dns_max_sub_bytes = 52
+# dns_max_distinct_subs_per_min = 15
+# auto_jail_dns_canary = true
+# auto_jail_dns_tunnel = false
+# auto_jail_dns_policy = false
+# dns_alert_unallowed = true
+# dns_allow_domains = ""
+# dns_canary_domains = ""
+
+[fim]
+# allow_ports = ""
+
+[siem]
+# siem_ocsf_path = ""
+# siem_cef_path = ""
+# siem_syslog_url = ""
+# siem_webhook_url = ""
+# siem_webhook_secret = ""
+# siem_allow_insecure = false

@@ -188,13 +188,15 @@ def _test_diskless_qemu(kernel, node_elf):
     h = None
     try:
         ssh_port = pick_free_port()
+        if not srv.sums_digest:
+            raise RuntimeError(
+                "DSX-104: DisklessHttpServer did not compute sums_digest"
+            )
         append_s = (
             "diosix.mode=diskless diosix.dev_keys=1 "
             f"diosix.boot_server=http://10.0.2.2:{srv.port} "
-            "diosix.allow_insecure_boot_server=1"
+            f"diosix.sums_digest={srv.sums_digest}"
         )
-        if srv.sums_digest:
-            append_s += f" diosix.sums_digest={srv.sums_digest}"
         argv = [
             "qemu-system-riscv64",
             "-nographic",
@@ -293,7 +295,7 @@ def _host_bootargs(lab_cfg, hosts, h, sums_digest=""):
     args = (
         f"{cons} diosix.mode=diskless diosix.dev_keys=1 "
         f"diosix.boot_server=http://{gw}:{port} "
-        f"diosix.allow_insecure_boot_server=1 diosix.swarm_ip={ip_cidr} "
+        f"diosix.swarm_ip={ip_cidr} "
         f"diosix.ssh_pubkey={pub_spec} diosix.sums_digest={sums_digest}"
     )
     if peers:
@@ -321,6 +323,8 @@ def cmd_setup_pi(lab_path, out_dir):
             h["vmdiosix_bin"],
             h.get("dtb"),
             bargs,
+            sign_key_dir=lab.get("fit_sign_key_dir"),
+            sign_key_name=lab.get("fit_sign_key_name"),
         )
     dns_c = render_dnsmasq_conf(
         lab.get("interface", "eth0"),
@@ -381,6 +385,8 @@ def cmd_run_lab(lab_path, suite, log_dir, enroll_host_keys=False):
             h["vmdiosix_bin"],
             h.get("dtb"),
             _host_bootargs(lab, hosts, h, sums_digest=srv.sums_digest),
+            sign_key_dir=lab.get("fit_sign_key_dir"),
+            sign_key_name=lab.get("fit_sign_key_name"),
         )
     ser_conns = []
     ssh_conns = []

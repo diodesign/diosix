@@ -66,7 +66,8 @@ fi
 if [ "$ACTION" = "status" ]; then
     CUR_MODE=$(cat "$MODE_FILE" 2>/dev/null || echo "unknown")
     if [ -r "$PID_FILE" ]; then
-        PID=$(cat "$PID_FILE" 2>/dev/null || true)
+        PID=$(awk '{print $1; exit}' "$PID_FILE" 2>/dev/null || true)
+        case "$PID" in ''|*[!0-9]*) PID="" ;; esac
         if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
             UID_VAL=$(awk '/^Uid:/{print $2}' "/proc/${PID}/status" \
                 2>/dev/null || echo "?")

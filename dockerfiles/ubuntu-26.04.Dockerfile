@@ -25,12 +25,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libelf-dev \
     libssl-dev \
+    llvm \
     mtools \
     ninja-build \
     openssh-client \
     pkg-config \
     procps \
     python3 \
+    python3-cryptography \
     python3-pexpect \
     qemu-system-riscv \
     rsync \
@@ -41,7 +43,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && qemu-system-riscv64 --version \
-    && python3 -c "import pexpect" \
+    && python3 -c "import pexpect, cryptography" \
+    && (command -v llvm-objdump >/dev/null || command -v riscv64-linux-gnu-objdump >/dev/null) \
     && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen fakeroot; \
        do command -v "$cmd" >/dev/null; done
 

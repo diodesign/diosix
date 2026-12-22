@@ -112,8 +112,7 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
     const target_local_pc: ?*riscv.CpuContext = if (builtin.is_test)
         pc
     else if (vc.guest.loadHostPassthrough())
-        pcore.fromHartId(vc.id) orelse
-            pcore.fromId(vc.id % @max(@as(usize, 1), pcore.countOnline()))
+        pcore.fromHartId(vc.id)
     else
         null;
 
@@ -135,7 +134,7 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
             vc.setInRunTree(true);
             @atomicStore(usize, &lpc.run_queue_count, cur_local + 1, .release);
             run_lock.unlock(run_flags);
-            if (notify_idle and !builtin.is_test and lpc != pc) {
+            if (!builtin.is_test and lpc != pc) {
                 pcore.sendIpiToCpu(lpc.cpu_core_id);
             }
             return;
@@ -159,7 +158,11 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
     vc.setInRunTree(true);
     guard.release();
 
-    if (notify_idle) pcore.wakeIdleCores();
+    if (notify_idle or (!builtin.is_test and vc.guest.loadHostPassthrough() and
+        pc.hardware_hart_id != vc.id))
+    {
+        pcore.wakeIdleCores();
+    }
 }
 
 fn dequeueFromCore(target_pc: *riscv.CpuContext, vc: *vcore.VirtualCore) bool {

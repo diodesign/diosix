@@ -45,4 +45,3 @@ target_instances = 2
 max_instances = 4
 vcpus = 2
 ram = "256MiB"
-affinity = "anti-colocate-steward"

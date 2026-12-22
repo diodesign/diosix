@@ -300,6 +300,7 @@ pub fn registerSwarmApplianceSteps(
             layout.swarm_appliance.host_ctl_bin,
         });
         if (swarm_out_opt) |out_p| cmd.addArgs(&.{ "--out", out_p });
+        cmd.step.dependOn(b.getInstallStep());
         cmd.step.dependOn(host_ctl_step);
         cmd.stdio = .inherit;
         swarm_step.dependOn(&cmd.step);

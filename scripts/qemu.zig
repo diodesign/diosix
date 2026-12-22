@@ -60,6 +60,16 @@ fn appendBootArgs(
     );
 }
 
+fn appendExtraArgs(
+    b: *std.Build,
+    args: *ArrayList([]const u8),
+    extra_opt: ?[]const u8,
+) !void {
+    const extra = extra_opt orelse return;
+    var it = std.mem.tokenizeScalar(u8, extra, ' ');
+    while (it.next()) |tok| try args.append(b.allocator, tok);
+}
+
 const QemuRunner = struct {
     b: *std.Build,
     kernel: *std.Build.Step.Compile,
@@ -78,7 +88,7 @@ const QemuRunner = struct {
         defer wrapped.deinit(self.b.allocator);
         wrapped.appendSlice(
             self.b.allocator,
-            &.{ "bash", "scripts/run_qemu_ssh.sh" },
+            &.{ "bash", layout.qemu.runner_script },
         ) catch @panic("OOM");
         if (cli_mode) {
             wrapped.append(self.b.allocator, "--cli") catch @panic("OOM");
@@ -87,7 +97,7 @@ const QemuRunner = struct {
             "--ssh-port",
             self.b.fmt("{d}", .{self.ssh_port}),
             "--serial-log",
-            "zig-out/serial.log",
+            layout.qemu.serial_log,
             "--",
         }) catch @panic("OOM");
         wrapped.appendSlice(self.b.allocator, argv) catch @panic("OOM");
@@ -109,6 +119,7 @@ pub const QemuConfig = struct {
     rootvm_s_file: std.Build.LazyPath,
     cli_stamp_file: ?std.Build.LazyPath,
     rootvm_elf_path: []const u8,
+    guest_arch: []const u8,
     edition: []const u8,
     legacy_cpu: bool,
     pmp_fallback: bool,
@@ -142,8 +153,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         layout.qemu.storage_size, layout.qemu.iso_cache_dir,
     });
     create_storage_cmd.addFileInput(b.path(layout.qemu.storage_script));
-    create_storage_cmd.addFileInput(b.path("scripts/lib/buildroot_common.sh"));
-    create_storage_cmd.addFileInput(b.path("scripts/extract_iso_apks.py"));
+    create_storage_cmd.addFileInput(b.path(layout.qemu.buildroot_common));
+    create_storage_cmd.addFileInput(b.path(layout.qemu.extract_apks_script));
     create_storage_cmd.addFileInput(cfg.rootvm_s_file);
     if (cfg.cli_stamp_file) |cs| create_storage_cmd.addFileInput(cs);
     create_storage_cmd.step.dependOn(&cfg.run_buildroot.step);
@@ -198,10 +209,7 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     try run_step_args.appendSlice(b.allocator, qemu_args.items);
     try appendUsbKeyArgs(b, &run_step_args, cfg.qemu_usb_key_opt);
     if (cfg.qemu_tpm_opt) try appendTpmArgs(b, &run_step_args);
-    if (cfg.qemu_extra_opt) |extra| {
-        var it = std.mem.tokenizeScalar(u8, extra, ' ');
-        while (it.next()) |tok| try run_step_args.append(b.allocator, tok);
-    }
+    try appendExtraArgs(b, &run_step_args, cfg.qemu_extra_opt);
     try appendBootArgs(b, &run_step_args, "diosix.mode=dev");
     qemu.add(
         &create_storage_cmd.step,
@@ -215,7 +223,9 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     var run_cli_args = ArrayList([]const u8).empty;
     defer run_cli_args.deinit(b.allocator);
     try run_cli_args.appendSlice(b.allocator, qemu_args.items);
+    try appendUsbKeyArgs(b, &run_cli_args, cfg.qemu_usb_key_opt);
     if (cfg.qemu_tpm_opt) try appendTpmArgs(b, &run_cli_args);
+    try appendExtraArgs(b, &run_cli_args, cfg.qemu_extra_opt);
     try appendBootArgs(b, &run_cli_args, "diosix.mode=dev");
     qemu.add(
         &create_storage_cmd.step,
@@ -230,8 +240,8 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     const create_live_cmd =
         b.addSystemCommand(&.{ "bash", layout.qemu.live_script });
     create_live_cmd.addFileInput(b.path(layout.qemu.live_script));
-    create_live_cmd.addFileInput(b.path("scripts/lib/buildroot_common.sh"));
-    create_live_cmd.addFileInput(b.path("scripts/extract_iso_apks.py"));
+    create_live_cmd.addFileInput(b.path(layout.qemu.buildroot_common));
+    create_live_cmd.addFileInput(b.path(layout.qemu.extract_apks_script));
     create_live_cmd.addFileInput(cfg.rootvm_s_file);
     if (cfg.cli_stamp_file) |cs| create_live_cmd.addFileInput(cs);
     create_live_cmd.addFileArg(cfg.vmdiosix.getEmittedBin());
@@ -249,9 +259,10 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     const release_cmd = b.addSystemCommand(&.{
         "bash",
         layout.qemu.release_script,
-        layout.default_arch,
+        cfg.guest_arch,
         cfg.edition,
     });
+    release_cmd.setEnvironmentVariable("DIOSIX_SKIP_LIVE_BUILD", "1");
     release_cmd.addFileInput(b.path(layout.qemu.release_script));
     release_cmd.step.dependOn(&create_live_cmd.step);
     release_cmd.stdio = .inherit;
@@ -259,9 +270,9 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         .dependOn(&release_cmd.step);
 
     const swarm_cmd = b.addSystemCommand(&.{
-        "python3", "-B", "scripts/run_swarm.py", "--hosts", "2",
+        "python3", "-B", layout.qemu.swarm_script, "--hosts", "2",
     });
-    swarm_cmd.addFileInput(b.path("scripts/run_swarm.py"));
+    swarm_cmd.addFileInput(b.path(layout.qemu.swarm_script));
     swarm_cmd.step.dependOn(&create_storage_cmd.step);
     swarm_cmd.step.dependOn(b.getInstallStep());
     swarm_cmd.stdio = .inherit;
@@ -277,10 +288,13 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
             arg;
         try qemu_live_args.append(b.allocator, replaced);
     }
+    try appendUsbKeyArgs(b, &qemu_live_args, cfg.qemu_usb_key_opt);
+    if (cfg.qemu_tpm_opt) try appendTpmArgs(b, &qemu_live_args);
+    try appendExtraArgs(b, &qemu_live_args, cfg.qemu_extra_opt);
     try appendBootArgs(b, &qemu_live_args, "diosix.mode=live");
     qemu.add(
         &create_live_cmd.step,
-        null,
+        opt_tpm_step,
         "run-live",
         "Run the hypervisor live GPT disk image over SSH",
         false,
@@ -292,10 +306,7 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     try qemu_tpm_args.appendSlice(b.allocator, qemu_args.items);
     try appendUsbKeyArgs(b, &qemu_tpm_args, cfg.qemu_usb_key_opt);
     try appendTpmArgs(b, &qemu_tpm_args);
-    if (cfg.qemu_extra_opt) |extra| {
-        var it = std.mem.tokenizeScalar(u8, extra, ' ');
-        while (it.next()) |tok| try qemu_tpm_args.append(b.allocator, tok);
-    }
+    try appendExtraArgs(b, &qemu_tpm_args, cfg.qemu_extra_opt);
     try appendBootArgs(b, &qemu_tpm_args, "diosix.mode=dev");
     qemu.add(
         &create_storage_cmd.step,
@@ -306,24 +317,26 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
         qemu_tpm_args.items,
     );
 
-    const pt_disk_path = "zig-out/personal-pt-disk.img";
+    const pt_disk_path = layout.qemu.personal_pt_disk;
     const mk_pt_disk = b.addSystemCommand(&.{
         "truncate", "-s", "16M", pt_disk_path,
     });
+    mk_pt_disk.step.dependOn(b.getInstallStep());
+    mk_pt_disk.step.dependOn(&create_storage_cmd.step);
     var qemu_personal_args = ArrayList([]const u8).empty;
     defer qemu_personal_args.deinit(b.allocator);
-    for (qemu_args.items) |arg| {
-        const rep = if (std.mem.eql(u8, arg, cfg.mem_size)) "2G" else arg;
-        try qemu_personal_args.append(b.allocator, rep);
-    }
+    try qemu_personal_args.appendSlice(b.allocator, qemu_args.items);
     try qemu_personal_args.appendSlice(b.allocator, &.{
         "-drive",  "file=" ++ pt_disk_path ++ ",if=none,format=raw,id=ptdisk",
         "-device", "virtio-blk-pci,drive=ptdisk,disable-legacy=on",
     });
+    try appendUsbKeyArgs(b, &qemu_personal_args, cfg.qemu_usb_key_opt);
+    if (cfg.qemu_tpm_opt) try appendTpmArgs(b, &qemu_personal_args);
+    try appendExtraArgs(b, &qemu_personal_args, cfg.qemu_extra_opt);
     try appendBootArgs(b, &qemu_personal_args, "diosix.mode=dev");
     qemu.add(
         &mk_pt_disk.step,
-        &create_storage_cmd.step,
+        opt_tpm_step,
         "run-personal",
         "Run Personal edition with PCIe VirtIO block passthrough over SSH",
         false,

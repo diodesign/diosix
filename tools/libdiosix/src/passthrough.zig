@@ -55,6 +55,24 @@ pub fn queryChildRam(
     };
 }
 
+pub fn mmapErrnoToError(err: linux.E) error{
+    InvalidArg,
+    PermissionDenied,
+    Busy,
+    WouldBlock,
+    OutOfMemory,
+    HypercallFailed,
+} {
+    return switch (err) {
+        .INVAL => error.InvalidArg,
+        .PERM, .ACCES => error.PermissionDenied,
+        .BUSY => error.Busy,
+        .AGAIN => error.WouldBlock,
+        .NOMEM => error.OutOfMemory,
+        else => error.HypercallFailed,
+    };
+}
+
 pub fn mapChildMemory(
     client: *api.DiosixClient,
     target_cid: usize,
@@ -95,10 +113,7 @@ pub fn mapChildMemory(
             api.IOCTL_UNMAP_CHILD_MEM,
             @intFromPtr(&unmap_args),
         );
-        return if (mmap_err == .INVAL)
-            error.InvalidArg
-        else
-            error.OutOfMemory;
+        return mmapErrnoToError(mmap_err);
     }
     const ptr: [*]u8 = @ptrFromInt(mmap_res);
     return ptr[0..size];
@@ -154,5 +169,21 @@ test "api/passthrough: ioctl constants and ABI struct sizes" {
     try std.testing.expectEqual(
         @as(usize, 24),
         @sizeOf(api.DelegateChildIrqArgs),
+    );
+    try std.testing.expectEqual(
+        error.PermissionDenied,
+        mmapErrnoToError(.PERM),
+    );
+    try std.testing.expectEqual(
+        error.PermissionDenied,
+        mmapErrnoToError(.ACCES),
+    );
+    try std.testing.expectEqual(error.Busy, mmapErrnoToError(.BUSY));
+    try std.testing.expectEqual(error.WouldBlock, mmapErrnoToError(.AGAIN));
+    try std.testing.expectEqual(error.InvalidArg, mmapErrnoToError(.INVAL));
+    try std.testing.expectEqual(error.OutOfMemory, mmapErrnoToError(.NOMEM));
+    try std.testing.expectEqual(
+        error.HypercallFailed,
+        mmapErrnoToError(.IO),
     );
 }

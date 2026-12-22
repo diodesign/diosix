@@ -6,6 +6,7 @@ SPDX-License-Identifier: MIT
 """
 
 import os
+import re
 import shlex
 import sys
 
@@ -40,6 +41,7 @@ if [ -z "$RC_MODE" ]; then
 fi
 RC_FILE_ARG="${DIOSIX_RC_FILE:-}"
 HOST_KEY_PIN="${DIOSIX_KNOWN_HOSTS:-}"
+POST_SET_KEY_HOOK="${DIOSIX_POST_SET_KEY_HOOK:-__POST_SET_KEY_HOOK__}"
 SHOW_STATUS=0
 REMOTE_CMD=""
 EXTRA=()
@@ -118,6 +120,8 @@ while [ $# -gt 0 ]; do
         --mode) require_arg "$1" $#; MODE="$2"; shift 2 ;;
         --status) SHOW_STATUS=1; shift ;;
         --cmd) require_arg "$1" $#; REMOTE_CMD="$2"; shift 2 ;;
+        --post-set-key-hook)
+            require_arg "$1" $#; POST_SET_KEY_HOOK="$2"; shift 2 ;;
         *) EXTRA+=("$1"); shift ;;
     esac
 done
@@ -272,6 +276,40 @@ else
     PROBE_STRICT="accept-new"
 fi
 
+# DSX-065: Never expose wildcard 0.0.0.0 / :: GDB stubs via extra QEMU args.
+SAFE_EXTRA=()
+_ei=0
+while [ "$_ei" -lt "${#EXTRA[@]}" ]; do
+    _earg="${EXTRA[$_ei]}"
+    case "$_earg" in
+        -s)
+            SAFE_EXTRA+=("-gdb" "tcp:127.0.0.1:1234")
+            _ei=$((_ei + 1))
+            ;;
+        -gdb)
+            if [ $((_ei + 1)) -ge "${#EXTRA[@]}" ]; then
+                echo "Error: -gdb requires a value" >&2
+                exit 1
+            fi
+            _enxt="${EXTRA[$((_ei + 1))]}"
+            case "$_enxt" in
+                tcp::*|tcp:0.0.0.0:*|tcp:\\[::\\]:*)
+                    _egp="${_enxt##*:}"
+                    SAFE_EXTRA+=("-gdb" "tcp:127.0.0.1:${_egp}")
+                    ;;
+                *)
+                    SAFE_EXTRA+=("-gdb" "$_enxt")
+                    ;;
+            esac
+            _ei=$((_ei + 2))
+            ;;
+        *)
+            SAFE_EXTRA+=("$_earg")
+            _ei=$((_ei + 1))
+            ;;
+    esac
+done
+
 echo "Serial log : ${SERIAL_LOG}"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
 NET_OPTS="user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
@@ -287,7 +325,7 @@ qemu-system-riscv64 \\
     -drive "file=${IMG},format=raw,id=hd0,if=none" \\
     -device virtio-blk-device,drive=hd0 \\
     -netdev "$NET_OPTS" \\
-    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" \\
+    -device virtio-net-device,netdev=net0 "${SAFE_EXTRA[@]}" \\
     </dev/null >/dev/null 2>"$QEMU_ERR" &
 QEMU_PID=$!
 
@@ -329,15 +367,34 @@ fi
 
 if RC_FILE=$(find_diosixrc); then
     echo "Credentials: ${RC_FILE} -> /var/lib/diosix/keys/llm.secret"
+    if [ -n "$POST_SET_KEY_HOOK" ]; then
+        case "$POST_SET_KEY_HOOK" in
+            /*) ;;
+            *)
+                echo "Error: --post-set-key-hook must be an absolute path." >&2
+                exit 1
+                ;;
+        esac
+        case "$POST_SET_KEY_HOOK" in
+            *[!A-Za-z0-9_./-]*)
+                echo "Error: Invalid characters in --post-set-key-hook." >&2
+                exit 1
+                ;;
+        esac
+    fi
+    REMOTE_SET_KEY='dsx agent set-key --stdin --no-probe >/dev/null || exit 1
+for _hk in /etc/diosix/hooks/post-set-key.d/*; do
+    [ -f "$_hk" ] && [ -x "$_hk" ] && [ ! -L "$_hk" ] && "$_hk" >/dev/null 2>&1 || true
+done
+if [ -n "'"$POST_SET_KEY_HOOK"'" ] && [ -f "'"$POST_SET_KEY_HOOK"'" ] && [ -x "'"$POST_SET_KEY_HOOK"'" ] && [ ! -L "'"$POST_SET_KEY_HOOK"'" ]; then
+    "'"$POST_SET_KEY_HOOK"'" >/dev/null 2>&1 || true
+fi
+for _try in 1 2 3 4; do
+    dsx agent models --refresh >/dev/null 2>&1 && break
+    sleep 1
+done'
     ssh -o BatchMode=yes "${SSH_OPTS[@]}" root@127.0.0.1 \\
-        'if [ -x /usr/local/bin/beacon-lockdown ]; then
-             dsx agent set-key --stdin --no-probe >/dev/null &&
-             /usr/local/bin/beacon-lockdown sync-llm >/dev/null 2>&1 &&
-             dsx agent models --refresh >/dev/null 2>&1
-         else
-             dsx agent set-key --stdin >/dev/null &&
-             dsx agent models --refresh >/dev/null 2>&1
-         fi' < "$RC_FILE" || true
+        "$REMOTE_SET_KEY" < "$RC_FILE" || true
 fi
 
 if [ "$SHOW_STATUS" -eq 1 ]; then
@@ -370,6 +427,9 @@ exit "$SSH_RC"
 """
 
 
+_HOOK_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
+
+
 def write_run_script(
     run_sh,
     swarm_name,
@@ -378,7 +438,11 @@ def write_run_script(
     default_key_path,
     has_baked_keys,
     expose_ports=None,
+    post_set_key_hook="",
 ):
+    hook_val = str(post_set_key_hook or "").strip()
+    if hook_val and not _HOOK_PATH_RE.fullmatch(hook_val):
+        raise ValueError(f"Invalid post_set_key_hook path: {hook_val!r}")
     exp_list = " ".join(shlex.quote(str(int(p))) for p in (expose_ports or []))
     text = (
         RUNNER_TEMPLATE.replace("__KERNEL__", shlex.quote(str(hv_bin.resolve())))
@@ -387,6 +451,7 @@ def write_run_script(
         .replace("__DEFAULT_KEY__", shlex.quote(str(default_key_path)))
         .replace("__BAKED_KEYS__", "1" if has_baked_keys else "0")
         .replace("__EXPOSE_PORTS__", exp_list)
+        .replace("__POST_SET_KEY_HOOK__", hook_val)
     )
     run_sh.write_text(text, encoding="utf-8")
     os.chmod(run_sh, 0o755)

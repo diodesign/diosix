@@ -499,8 +499,7 @@ diosix_build_auth_keys() {
             cmd_spec=""
         cmd_type="${cmd_spec%%:*}"; cmd_key="${cmd_spec#*:}"
         case "$cmd_type" in
-            ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-ed25519|\
-            ssh-mldsa87@diosix.org) ;;
+            ecdsa-sha2-nistp384|ecdsa-sha2-nistp521) ;;
             *) cmd_type=""; cmd_key="" ;;
         esac
         case "$cmd_key" in *[!A-Za-z0-9+/=]*) cmd_key="" ;; esac

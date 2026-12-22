@@ -1,4 +1,4 @@
-// Freestanding FAT32, ext2/ext4, GPT, and MBR Boot Kernel Locator for
+// Freestanding FAT32, ext2/ext4, GPT, and MBR Boot Artifact Locator for
 // `guest-shim`. Uses structured filesystem traversal only — never scans raw
 // or unallocated disk sectors for executable magic headers.
 //
@@ -8,20 +8,15 @@
 const std = @import("std");
 const loader = @import("loader.zig");
 const storage = @import("storage.zig");
+pub const ext = @import("fs/ext.zig");
 
 const FAT_ATTR_LFN: u8 = 0x0f;
 const FAT_ATTR_DIR: u8 = 0x10;
 const FAT_ATTR_VOL: u8 = 0x08;
 const FAT_CLUS_MASK: u32 = 0x0fff_ffff;
 const FAT_EOC: u32 = 0x0fff_fff8;
-const EXT_SB: usize = storage.EXT4_SUPERBLOCK_OFFSET;
-const EXT_INCOMPAT_64: u32 = 0x80;
-const EXT_EXTENTS_FL: u32 = 0x0008_0000;
-const EXT_MAGIC_EX: u16 = 0xf30a;
-const EXT_MASK: u16 = 0xf000;
-const EXT_DIR: u16 = 0x4000;
-const EXT_REG: u16 = 0x8000;
 const MAX_PATH_DEPTH: usize = 8;
+const MAX_FAT_CLUSTERS: usize = 65_536;
 
 inline fn r16(buf: []const u8, off: usize) u16 {
     return std.mem.readInt(u16, buf[off..][0..2], .little);
@@ -33,10 +28,10 @@ inline fn r32(buf: []const u8, off: usize) u32 {
 
 fn mulAdd(base: usize, count: usize, stride: usize) ?usize {
     const prod = std.math.mul(usize, count, stride) catch return null;
-    return std.math.add(usize, base, prod) catch null;
+    return std.math.add(usize, base, prod) catch return null;
 }
 
-const ChunkAssembler = struct {
+pub const ChunkAssembler = struct {
     vol: []const u8,
     scratch: ?[]u8,
     total_size: usize,
@@ -45,7 +40,7 @@ const ChunkAssembler = struct {
     copied: usize = 0,
     contig: bool = true,
 
-    fn push(self: *ChunkAssembler, off: usize, max_chunk: usize) bool {
+    pub fn push(self: *ChunkAssembler, off: usize, max_chunk: usize) bool {
         const take: usize = @min(max_chunk, self.total_size - self.copied);
         const end = std.math.add(usize, off, take) catch return false;
         if (end > self.vol.len) return false;
@@ -67,7 +62,7 @@ const ChunkAssembler = struct {
         return true;
     }
 
-    fn finish(self: ChunkAssembler) ?[]const u8 {
+    pub fn finish(self: ChunkAssembler) ?[]const u8 {
         if (self.copied != self.total_size) return null;
         return if (self.contig)
             self.vol[self.first_off..][0..self.total_size]
@@ -180,16 +175,22 @@ const Fat32Vol = struct {
         return (self.findDir(cur, comp, true) orelse return null).cluster;
     }
 
-    fn readFinal(self: Self, d: u32, n: []const u8, scr: ?[]u8) ?[]const u8 {
+    fn readFinal(
+        self: Self,
+        d: u32,
+        n: []const u8,
+        min_size: usize,
+        scr: ?[]u8,
+    ) ?[]const u8 {
         const e = self.findDir(d, n, false) orelse return null;
-        if (e.size < loader.RISCV_IMAGE_HEADER_SIZE) return null;
+        if (e.size < min_size or e.size > self.vol.len) return null;
         var a: ChunkAssembler = .{
             .vol = self.vol,
             .scratch = scr,
             .total_size = e.size,
         };
         var cur = e.cluster;
-        for (0..8192) |_| {
+        for (0..MAX_FAT_CLUSTERS) |_| {
             if (a.copied >= e.size) break;
             const off = self.clusterOff(cur) orelse return null;
             if (!a.push(off, self.clus_bytes)) return null;
@@ -204,13 +205,13 @@ const Fat32Vol = struct {
 fn matchFat83Name(raw: *const [11]u8, target: []const u8) bool {
     var buf: [12]u8 = undefined;
     const base = std.mem.trimEnd(u8, raw[0..8], " ");
-    const ext = std.mem.trimEnd(u8, raw[8..11], " ");
+    const ext_part = std.mem.trimEnd(u8, raw[8..11], " ");
     @memcpy(buf[0..base.len], base);
     var nlen = base.len;
-    if (ext.len > 0) {
+    if (ext_part.len > 0) {
         buf[nlen] = '.';
-        @memcpy(buf[nlen + 1 ..][0..ext.len], ext);
-        nlen += 1 + ext.len;
+        @memcpy(buf[nlen + 1 ..][0..ext_part.len], ext_part);
+        nlen += 1 + ext_part.len;
     }
     return std.ascii.eqlIgnoreCase(buf[0..nlen], target);
 }
@@ -228,234 +229,118 @@ fn appendLfnPart(entry: []const u8, lfn: *[260]u8, seq: u8) void {
     }
 }
 
-const ExtInode = struct {
-    mode: u16,
-    size: usize,
-    flags: u32,
-    raw_block: [60]u8,
-};
+const BootArtifact = enum { kernel, initrd };
 
-const ExtVol = struct {
-    vol: []const u8,
-    bs: usize,
-    inodes_cnt: u32,
-    ipg: u32,
-    inode_sz: usize,
-    desc_sz: usize,
-    bgdt_off: usize,
-
-    fn parse(vol: []const u8) ?ExtVol {
-        if (vol.len < EXT_SB + 256 or
-            r16(vol, storage.EXT4_MAGIC_OFFSET) != storage.EXT4_SUPER_MAGIC)
-            return null;
-        const icnt = r32(vol, EXT_SB);
-        const log_bs = r32(vol, EXT_SB + 24);
-        const ipg = r32(vol, EXT_SB + 40);
-        if (log_bs > 6 or ipg == 0 or icnt < 2) return null;
-        const bs: usize = @as(usize, 1024) << @intCast(log_bs);
-        const isz: usize = if (r32(vol, EXT_SB + 76) == 0)
-            128
-        else
-            r16(vol, EXT_SB + 88);
-        if (isz < 128 or isz > bs) return null;
-        const inc = r32(vol, EXT_SB + 96);
-        const rdsz: usize = r16(vol, EXT_SB + 254);
-        const dsz: usize = if ((inc & EXT_INCOMPAT_64) != 0 and rdsz >= 64)
-            rdsz
-        else
-            32;
-        const boff = std.math.mul(usize, if (bs == 1024) 2 else 1, bs) catch
-            return null;
-        if (boff >= vol.len) return null;
-        return .{
-            .vol = vol,
-            .bs = bs,
-            .inodes_cnt = icnt,
-            .ipg = ipg,
-            .inode_sz = isz,
-            .desc_sz = dsz,
-            .bgdt_off = boff,
-        };
-    }
-
-    fn blkOff(self: ExtVol, pblk: u64) ?usize {
-        const b = std.math.mul(u64, pblk, self.bs) catch return null;
-        return std.math.cast(usize, b);
-    }
-
-    fn readInode(self: ExtVol, ino: u32) ?ExtInode {
-        if (ino == 0 or ino > self.inodes_cnt) return null;
-        const grp = (ino - 1) / self.ipg;
-        const d_off = mulAdd(self.bgdt_off, grp, self.desc_sz) orelse
-            return null;
-        if (d_off + self.desc_sz > self.vol.len) return null;
-        var itbl: u64 = r32(self.vol, d_off + 8);
-        if (self.desc_sz >= 64) {
-            itbl |= @as(u64, r32(self.vol, d_off + 40)) << 32;
-        }
-        const t_off = self.blkOff(itbl) orelse return null;
-        const i_off = mulAdd(t_off, (ino - 1) % self.ipg, self.inode_sz) orelse
-            return null;
-        if (i_off + 128 > self.vol.len or
-            r32(self.vol, i_off + 20) != 0 or
-            r16(self.vol, i_off + 26) == 0)
-        {
-            return null;
-        }
-        const mode = r16(self.vol, i_off);
-        const hi: u64 = if ((mode & EXT_MASK) == EXT_REG)
-            r32(self.vol, i_off + 108)
-        else
-            0;
-        const raw_sz = @as(u64, r32(self.vol, i_off + 4)) | (hi << 32);
-        return .{
-            .mode = mode,
-            .size = std.math.cast(usize, raw_sz) orelse return null,
-            .flags = r32(self.vol, i_off + 32),
-            .raw_block = self.vol[i_off + 40 ..][0..60].*,
-        };
-    }
-
-    fn resolveBlock(self: ExtVol, ino: ExtInode, lblk: u32) ?u64 {
-        if ((ino.flags & EXT_EXTENTS_FL) != 0) {
-            return self.walkExtent(&ino.raw_block, lblk, 0);
-        }
-        if (lblk < 12) {
-            const p = r32(&ino.raw_block, @as(usize, lblk) * 4);
-            return if (p != 0) p else null;
-        }
-        const rel = @as(usize, lblk) - 12;
-        const ind = r32(&ino.raw_block, 48);
-        if (rel >= self.bs / 4 or ind == 0) return null;
-        const ent = mulAdd(self.blkOff(ind) orelse return null, rel, 4) orelse
-            return null;
-        if (ent + 4 > self.vol.len) return null;
-        const p = r32(self.vol, ent);
-        return if (p != 0) p else null;
-    }
-
-    fn walkExtent(self: ExtVol, node: []const u8, lblk: u32, lvl: u16) ?u64 {
-        if (lvl > 4 or node.len < 12 or r16(node, 0) != EXT_MAGIC_EX) {
-            return null;
-        }
-        const entries = r16(node, 2);
-        const depth = r16(node, 6);
-        const need = mulAdd(12, entries, 12) orelse return null;
-        if (depth > 4 or need > node.len) return null;
-        if (depth == 0) {
-            for (0..entries) |i| {
-                const e = node[12 + i * 12 ..][0..12];
-                const eb = r32(e, 0);
-                const rl = r16(e, 4);
-                if (rl > 0 and rl <= 0x8000 and lblk >= eb and lblk - eb < rl) {
-                    const st = (@as(u64, r16(e, 6)) << 32) | r32(e, 8);
-                    return st + (lblk - eb);
-                }
-            }
-            return null;
-        }
-        var leaf: ?u64 = null;
-        for (0..entries) |i| {
-            const e = node[12 + i * 12 ..][0..12];
-            if (r32(e, 0) <= lblk) {
-                leaf = (@as(u64, r16(e, 8)) << 32) | r32(e, 4);
-            } else break;
-        }
-        const off = self.blkOff(leaf orelse return null) orelse return null;
-        if (off + self.bs > self.vol.len) return null;
-        return self.walkExtent(self.vol[off .. off + self.bs], lblk, lvl + 1);
-    }
-
-    fn findInDir(self: ExtVol, dir: ExtInode, comp: []const u8) ?u32 {
-        if ((dir.mode & EXT_MASK) != EXT_DIR) return null;
-        const nb = (dir.size + self.bs - 1) / self.bs;
-        const lim: usize = @min(nb, 256);
-        for (0..lim) |bi| {
-            const pb = self.resolveBlock(dir, @intCast(bi)) orelse continue;
-            const boff = self.blkOff(pb) orelse return null;
-            if (boff + self.bs > self.vol.len) return null;
-            const blk = self.vol[boff .. boff + self.bs];
-            var pos: usize = 0;
-            while (pos + 8 <= blk.len) {
-                const ino = r32(blk, pos);
-                const rlen = r16(blk, pos + 4);
-                const nlen = blk[pos + 6];
-                if (rlen < 8 or pos + rlen > blk.len) break;
-                if (ino != 0 and 8 + @as(usize, nlen) <= rlen and
-                    std.mem.eql(u8, blk[pos + 8 ..][0..nlen], comp)) return ino;
-                pos += rlen;
-            }
-        }
-        return null;
-    }
-
-    fn stepDir(self: ExtVol, cur: ExtInode, comp: []const u8) ?ExtInode {
-        return self.readInode(self.findInDir(cur, comp) orelse return null);
-    }
-
-    const Self = @This();
-    fn readFinal(self: Self, d: ExtInode, n: []const u8, s: ?[]u8) ?[]const u8 {
-        const id = self.findInDir(d, n) orelse return null;
-        const fi = self.readInode(id) orelse return null;
-        if ((fi.mode & EXT_MASK) != EXT_REG) return null;
-        if (fi.size < loader.RISCV_IMAGE_HEADER_SIZE) return null;
-        const nb = (fi.size + self.bs - 1) / self.bs;
-        if (nb == 0 or nb > 16384) return null;
-        var a: ChunkAssembler = .{
-            .vol = self.vol,
-            .scratch = s,
-            .total_size = fi.size,
-        };
-        for (0..nb) |bi| {
-            const pb = self.resolveBlock(fi, @intCast(bi)) orelse return null;
-            const off = self.blkOff(pb) orelse return null;
-            if (!a.push(off, self.bs)) return null;
-        }
-        return a.finish();
-    }
-};
-
-fn scanCandidates(vol_obj: anytype, root: anytype, scratch: ?[]u8) ?[]const u8 {
-    inline for (loader.ISO_BOOT_CANDIDATES) |cand| {
+fn scanCandidates(
+    comptime kind: BootArtifact,
+    vol_obj: anytype,
+    root: anytype,
+    scratch: ?[]u8,
+) ?[]const u8 {
+    const candidates = switch (kind) {
+        .kernel => loader.ISO_BOOT_CANDIDATES,
+        .initrd => loader.ISO_INITRD_CANDIDATES,
+    };
+    const min_size: usize = switch (kind) {
+        .kernel => loader.RISCV_IMAGE_HEADER_SIZE,
+        .initrd => 1,
+    };
+    inline for (candidates) |cand| {
         var cur = root;
         var rem: []const u8 = cand;
         const hit: ?[]const u8 = for (0..MAX_PATH_DEPTH) |_| {
             if (std.mem.indexOfScalar(u8, rem, '/')) |sl| {
                 cur = vol_obj.stepDir(cur, rem[0..sl]) orelse break null;
                 rem = rem[sl + 1 ..];
-            } else break vol_obj.readFinal(cur, rem, scratch);
+            } else break vol_obj.readFinal(cur, rem, min_size, scratch);
         } else null;
         if (hit) |s| {
-            if (loader.detectKernelFormat(s) != .unknown or
-                loader.gzip.isGzipArchive(s)) return s;
+            switch (kind) {
+                .kernel => {
+                    if (loader.detectKernelFormat(s) != .unknown or
+                        loader.gzip.isGzipArchive(s)) return s;
+                },
+                .initrd => if (s.len > 0) return s,
+            }
         }
     }
     return null;
 }
 
-fn findKernelInVolumeSlice(vol: []const u8, scratch: ?[]u8) ?[]const u8 {
+fn findArtifactInVolumeSlice(
+    comptime kind: BootArtifact,
+    vol: []const u8,
+    scratch: ?[]u8,
+) ?[]const u8 {
     return switch (storage.detectStorageFormat(vol)) {
         .fat32 => blk: {
             const fv = Fat32Vol.parse(vol) orelse break :blk null;
-            break :blk scanCandidates(fv, fv.root_clus, scratch);
+            break :blk scanCandidates(kind, fv, fv.root_clus, scratch);
         },
         .ext4 => blk: {
-            const ev = ExtVol.parse(vol) orelse break :blk null;
+            const ev = ext.ExtVol.parse(vol) orelse break :blk null;
             const root = ev.readInode(2) orelse break :blk null;
-            break :blk scanCandidates(ev, root, scratch);
+            break :blk scanCandidates(kind, ev, root, scratch);
         },
         else => null,
     };
 }
 
-fn tryPart(disk: []const u8, lba: u64, cnt: u64, scr: ?[]u8) ?[]const u8 {
+fn tryPart(
+    comptime kind: BootArtifact,
+    disk: []const u8,
+    lba: u64,
+    cnt: u64,
+    scr: ?[]u8,
+) ?[]const u8 {
     const sb = std.math.mul(u64, lba, storage.SECTOR_SIZE) catch return null;
     const s = std.math.cast(usize, sb) orelse return null;
     if (s >= disk.len) return null;
     const lb = std.math.mul(u64, cnt, storage.SECTOR_SIZE) catch return null;
     const len = std.math.cast(usize, lb) orelse disk.len;
     const ce: usize = @min(s +| len, disk.len);
-    return if (ce > s) findKernelInVolumeSlice(disk[s..ce], scr) else null;
+    return if (ce > s)
+        findArtifactInVolumeSlice(kind, disk[s..ce], scr)
+    else
+        null;
+}
+
+fn readBootArtifactFromDisk(
+    comptime kind: BootArtifact,
+    disk: []const u8,
+    scratch: ?[]u8,
+) ?[]const u8 {
+    switch (storage.detectStorageFormat(disk)) {
+        .fat32, .ext4 => return findArtifactInVolumeSlice(kind, disk, scratch),
+        .gpt => {
+            var p: [storage.GPT_MAX_PARTITIONS]storage.GptPartition = undefined;
+            const n = storage.parseGptPartitions(disk, &p) catch return null;
+            for (p[0..n]) |e| {
+                const cnt = (e.last_lba - e.first_lba) +| 1;
+                if (tryPart(kind, disk, e.first_lba, cnt, scratch)) |hit| {
+                    return hit;
+                }
+            }
+            return null;
+        },
+        .mbr => {
+            var p: [storage.MBR_MAX_PARTITIONS]storage.MbrPartition = undefined;
+            const n = storage.parseMbrPartitions(disk, &p) catch return null;
+            for (p[0..n]) |e| {
+                if (e.os_type == storage.MBR_TYPE_EMPTY or e.sector_count == 0)
+                    continue;
+                if (tryPart(
+                    kind,
+                    disk,
+                    e.first_lba,
+                    e.sector_count,
+                    scratch,
+                )) |hit| return hit;
+            }
+            return null;
+        },
+        else => return null,
+    }
 }
 
 /// Locates a bootable kernel via structured partition and filesystem metadata.
@@ -466,32 +351,95 @@ pub fn findBootKernelInDisk(disk: []const u8) ?[]const u8 {
 /// Locates and optionally reassembles a bootable kernel from structured
 /// GPT/MBR partitions and FAT32/ext4 trees. Never raw-scans unallocated blocks.
 pub fn readBootKernelFromDisk(disk: []const u8, scratch: ?[]u8) ?[]const u8 {
-    switch (storage.detectStorageFormat(disk)) {
-        .fat32, .ext4 => return findKernelInVolumeSlice(disk, scratch),
-        .gpt => {
-            var p: [storage.GPT_MAX_PARTITIONS]storage.GptPartition = undefined;
-            const n = storage.parseGptPartitions(disk, &p) catch return null;
-            for (p[0..n]) |e| {
-                const cnt = (e.last_lba - e.first_lba) +| 1;
-                if (tryPart(disk, e.first_lba, cnt, scratch)) |k| return k;
-            }
-            return null;
-        },
-        .mbr => {
-            var p: [storage.MBR_MAX_PARTITIONS]storage.MbrPartition = undefined;
-            const n = storage.parseMbrPartitions(disk, &p) catch return null;
-            for (p[0..n]) |e| {
-                if (e.os_type == storage.MBR_TYPE_EMPTY or e.sector_count == 0)
-                    continue;
-                if (tryPart(disk, e.first_lba, e.sector_count, scratch)) |k|
-                    return k;
-            }
-            return null;
-        },
-        else => return null,
-    }
+    return readBootArtifactFromDisk(.kernel, disk, scratch);
 }
 
-test {
+/// Locates an initrd via structured partition and filesystem metadata.
+pub fn findBootInitrdInDisk(disk: []const u8) ?[]const u8 {
+    return readBootInitrdFromDisk(disk, null);
+}
+
+/// Locates and optionally reassembles an initrd from structured GPT/MBR
+/// partitions and FAT32/ext4 trees.
+pub fn readBootInitrdFromDisk(disk: []const u8, scratch: ?[]u8) ?[]const u8 {
+    return readBootArtifactFromDisk(.initrd, disk, scratch);
+}
+
+fn testW16(b: []u8, o: usize, v: u16) void {
+    std.mem.writeInt(u16, b[o..][0..2], v, .little);
+}
+
+fn testW32(b: []u8, o: usize, v: u32) void {
+    std.mem.writeInt(u32, b[o..][0..4], v, .little);
+}
+
+test "fs locates and reassembles initrd from FAT32 and ext4 disk images" {
+    _ = ext;
     std.testing.refAllDecls(@This());
+    const t = std.testing;
+
+    // 1. Fragmented FAT32 initrd.img across clusters 3 -> 5.
+    var fat: [16 * 512]u8 = @splat(0);
+    testW16(&fat, 11, 512);
+    fat[13] = 1;
+    testW16(&fat, 14, 1);
+    fat[16] = 1;
+    testW32(&fat, 36, 1);
+    testW32(&fat, 44, 2);
+    @memcpy(fat[82..90], "FAT32   ");
+    testW16(&fat, 510, 0xaa55);
+    testW32(&fat, 512 + 3 * 4, 5);
+    testW32(&fat, 512 + 5 * 4, 0x0fff_ffff);
+    const rdir: usize = 2 * 512;
+    @memcpy(fat[rdir..][0..11], "INITRD  IMG");
+    testW16(&fat, rdir + 26, 3);
+    testW32(&fat, rdir + 28, 524);
+    @memcpy(fat[3 * 512 ..][0..12], "INITRD_PART1");
+    @memcpy(fat[5 * 512 ..][0..12], "INITRD_PART2");
+    try t.expect(findBootInitrdInDisk(&fat) == null);
+    var scr: [1024]u8 = @splat(0);
+    const frd = readBootInitrdFromDisk(&fat, &scr) orelse
+        return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 524), frd.len);
+    try t.expectEqualStrings("INITRD_PART1", frd[0..12]);
+    try t.expectEqualStrings("INITRD_PART2", frd[512..524]);
+
+    // 2. Ext4 initrd at /boot/initrd.img.
+    var ext_img: [8 * 4096]u8 = @splat(0);
+    const sb = storage.EXT4_SUPERBLOCK_OFFSET;
+    testW32(&ext_img, sb, 16);
+    testW32(&ext_img, sb + 24, 2);
+    testW32(&ext_img, sb + 40, 16);
+    testW16(&ext_img, storage.EXT4_MAGIC_OFFSET, storage.EXT4_SUPER_MAGIC);
+    testW32(&ext_img, 4096 + 8, 2);
+    const itbl: usize = 2 * 4096;
+    const ino2 = itbl + 128;
+    testW16(&ext_img, ino2, 0x41ed);
+    testW32(&ext_img, ino2 + 4, 4096);
+    testW16(&ext_img, ino2 + 26, 2);
+    testW32(&ext_img, ino2 + 40, 3);
+    const root_dir = 3 * 4096;
+    testW32(&ext_img, root_dir, 3);
+    testW16(&ext_img, root_dir + 4, 16);
+    ext_img[root_dir + 6] = 4;
+    @memcpy(ext_img[root_dir + 8 ..][0..4], "boot");
+    const ino3 = itbl + 256;
+    testW16(&ext_img, ino3, 0x41ed);
+    testW32(&ext_img, ino3 + 4, 4096);
+    testW16(&ext_img, ino3 + 26, 2);
+    testW32(&ext_img, ino3 + 40, 4);
+    const boot_dir = 4 * 4096;
+    testW32(&ext_img, boot_dir, 4);
+    testW16(&ext_img, boot_dir + 4, 20);
+    ext_img[boot_dir + 6] = 10;
+    @memcpy(ext_img[boot_dir + 8 ..][0..10], "initrd.img");
+    const ino4 = itbl + 384;
+    testW16(&ext_img, ino4, 0x81a4);
+    testW32(&ext_img, ino4 + 4, 16);
+    testW16(&ext_img, ino4 + 26, 1);
+    testW32(&ext_img, ino4 + 40, 5);
+    @memcpy(ext_img[5 * 4096 ..][0..16], "EXT4_INITRD_DATA");
+    const erd = findBootInitrdInDisk(&ext_img) orelse
+        return error.TestUnexpectedResult;
+    try t.expectEqualStrings("EXT4_INITRD_DATA", erd);
 }

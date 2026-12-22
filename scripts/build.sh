@@ -73,8 +73,22 @@ add_conf_opt "-Droot-ram-divisor" "${DIOSIX_ROOT_RAM_DIVISOR:-}" \
     "ROOT_RAM_HOST_DIVISOR" "$@"
 add_conf_opt "-Droot-vcpus-max" "${DIOSIX_ROOT_VCPUS_MAX:-}" \
     "ROOT_VCPUS_MAX" "$@"
+add_conf_opt "-Dchild-ram-default-mb" "${DIOSIX_CHILD_RAM_DEFAULT_MB:-}" \
+    "CHILD_RAM_DEFAULT_MB" "$@"
+add_conf_opt "-Dmax-emulated-vcores" "${DIOSIX_MAX_EMULATED_VCORES:-}" \
+    "MAX_EMULATED_VCORES" "$@"
+add_conf_opt "-Dinstruction-batch-size" "${DIOSIX_INSTRUCTION_BATCH_SIZE:-}" \
+    "INSTRUCTION_BATCH_SIZE" "$@"
 add_conf_opt "-Dstatus-interval-sec" "${DIOSIX_STATUS_INTERVAL_SEC:-}" \
     "STATUS_INTERVAL_SEC" "$@"
+
+# Default run-personal to Personal edition unless -Dedition= is explicit.
+for arg in "$@"; do
+    if [ "$arg" = "run-personal" ] && ! has_flag "-Dedition" "$@"; then
+        BUILD_ARGS+=("-Dedition=personal")
+        break
+    fi
+done
 
 # Parse command line arguments for --debug.
 for arg in "$@"; do

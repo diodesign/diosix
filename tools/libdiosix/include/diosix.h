@@ -27,11 +27,12 @@ extern "C" {
 #define DIOSIX_BUILD_DESC_LEN       192
 #define DIOSIX_MAX_CONSOLE_IO_BYTES 4096
 #define DIOSIX_MAX_WHISPER_BYTES    1536
+#define DIOSIX_MAX_CTRL_BYTES       1536
 
 #define DIOSIX_CHARTER_HASH_LEN     48
 #define DIOSIX_MISSION_PUBKEY_LEN   2592
 #define DIOSIX_MISSION_SIG_LEN      4627
-#define DIOSIX_MISSION_SIGN_MSG_LEN 2680
+#define DIOSIX_MISSION_SIGN_MSG_LEN 2683
 
 #define DIOSIX_QUOTA_ZERO_SENTINEL UINT64_MAX
 #define DIOSIX_WAIT_FLAG_NONBLOCK  (1ULL << 0)
@@ -62,12 +63,26 @@ extern "C" {
 #define DIOSIX_RUN_NET_UPSTREAM_SHIFT    16
 #define DIOSIX_RUN_NET_UPSTREAM_MASK     0xffffULL
 
+#define DIOSIX_MAP_CHILD_READ               (1ULL << 0)
+#define DIOSIX_MAP_CHILD_WRITE              (1ULL << 1)
+#define DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC (1ULL << 2)
+
 #define DIOSIX_MMIO_FLAG_READ_ONLY   (1ULL << 0)
 #define DIOSIX_MMIO_FLAG_DMA_TRUSTED (1ULL << 1)
 #define DIOSIX_MMIO_FLAG_QUERY_RAM   (1ULL << 2)
 #define DIOSIX_IRQ_FLAG_RELEASE      (1ULL << 0)
 
 #define DIOSIX_NET_POLICY_ISOLATED (1ULL << 0)
+
+#define DIOSIX_RATIFY_OP_STEWARD_DEFAULT        0U
+#define DIOSIX_RATIFY_OP_AMEND_CHARTER          1U
+#define DIOSIX_RATIFY_OP_ROOT_FAILOVER          2U
+#define DIOSIX_RATIFY_OP_RESET_STEWARD          3U
+#define DIOSIX_RATIFY_OP_ROOT_TERMINATE_STEWARD 4U
+#define DIOSIX_RATIFY_OP_ROOT_QUOTA_STEWARD     5U
+#define DIOSIX_RATIFY_OP_ROOT_CONTAIN_STEWARD   6U
+#define DIOSIX_RATIFY_OP_ROOT_RUN_STEWARD       7U
+#define DIOSIX_RATIFY_OP_HOST_SHUTDOWN          8U
 
 #define DIOSIX_EVENT_NONE                  0U
 #define DIOSIX_EVENT_CHILD_TERMINATED      1U
@@ -86,14 +101,18 @@ extern "C" {
 #define DIOSIX_VOTE_REJECT  2
 
 typedef enum diosix_error {
-    DIOSIX_OK                = 0,
-    DIOSIX_ERR_NO_DEVICE     = -1,
-    DIOSIX_ERR_DENIED        = -2,
-    DIOSIX_ERR_NOT_SUPPORTED = -3,
-    DIOSIX_ERR_WOULD_BLOCK   = -4,
-    DIOSIX_ERR_INVALID_ARG   = -5,
-    DIOSIX_ERR_NO_MEMORY     = -6,
-    DIOSIX_ERR_HYPERCALL     = -7
+    DIOSIX_OK                 = 0,
+    DIOSIX_ERR_NO_DEVICE      = -1,
+    DIOSIX_ERR_DENIED         = -2,
+    DIOSIX_ERR_NOT_SUPPORTED  = -3,
+    DIOSIX_ERR_WOULD_BLOCK    = -4,
+    DIOSIX_ERR_INVALID_ARG    = -5,
+    DIOSIX_ERR_NO_MEMORY      = -6,
+    DIOSIX_ERR_HYPERCALL      = -7,
+    DIOSIX_ERR_BUSY           = -8,
+    DIOSIX_ERR_INTERRUPTED    = -9,
+    DIOSIX_ERR_BAD_ADDRESS    = -10,
+    DIOSIX_ERR_ALREADY_EXISTS = -11
 } diosix_error_t;
 
 typedef struct diosix_hv_info {
@@ -122,8 +141,10 @@ typedef struct diosix_guest_info {
     uint8_t is_trusted;
     uint8_t has_parent;
     uint8_t target_arch;
-    uint8_t assigned_cid;
+    uint8_t _pad0;
+    uint32_t assigned_cid;
     uint32_t cpu_khz_ticks;
+    uint32_t _pad1;
     uint64_t vcpus;
     uint64_t self_ram_pages;
     uint64_t used_vcpus;
@@ -191,7 +212,10 @@ typedef struct diosix_mission_args {
     uint8_t max_stepdown_pct;
     uint8_t is_sealed;
     uint8_t has_pubkey;
-    uint32_t _pad0;
+    uint8_t quorum_required;
+    uint8_t quorum_total;
+    uint8_t standby_replicas;
+    uint8_t _pad0;
     uint64_t eligible_stake_pages;
     uint64_t approved_stake_pages;
     uint64_t rejected_stake_pages;
@@ -235,6 +259,7 @@ typedef struct diosix_mission_vote_args {
 #define DIOSIX_SNAPSHOT_OP_SAVE_ARCH    1ULL
 #define DIOSIX_SNAPSHOT_OP_RESUME       2ULL
 #define DIOSIX_SNAPSHOT_OP_RESTORE_ARCH 3ULL
+#define DIOSIX_SNAPSHOT_ARCH_BYTES      15360ULL
 #define DIOSIX_SNAPSHOT_ARCH_MAX_BYTES  32768ULL
 
 typedef struct diosix_containment_args {
@@ -309,13 +334,16 @@ int diosix_query_child_ram(diosix_ctx_t *ctx, uint64_t target_cid,
                            size_t *out_size);
 int diosix_delegate_child_irq(diosix_ctx_t *ctx, uint64_t target_cid,
                               uint32_t phys_irq, uint32_t virt_irq,
-                              uint64_t flags);
+                              uint64_t flags, uint32_t *out_virt_irq);
 
 int diosix_seal_charter(diosix_ctx_t *ctx,
                         const diosix_charter_args_t *args);
 int diosix_get_charter(diosix_ctx_t *ctx, diosix_charter_args_t *out_args);
 int diosix_ratify_charter(diosix_ctx_t *ctx, uint64_t target_cid,
                           uint64_t *out_votes);
+int diosix_ratify_charter_op(diosix_ctx_t *ctx, uint32_t target_cid,
+                             uint8_t op, uint16_t aux_cid,
+                             uint64_t *out_votes);
 int diosix_reset_steward(diosix_ctx_t *ctx, uint64_t target_cid,
                          uint64_t *out_val);
 int diosix_request_root_failover(diosix_ctx_t *ctx, uint64_t standby_cid,
@@ -335,6 +363,10 @@ int diosix_whisper_send(diosix_ctx_t *ctx, uint64_t target_cid,
                         const void *buf, size_t len, size_t *out_len);
 int diosix_whisper_recv(diosix_ctx_t *ctx, void *buf, size_t max_len,
                         size_t *out_len);
+int diosix_ctrl_send(diosix_ctx_t *ctx, uint64_t target_cid,
+                     const void *buf, size_t len, size_t *out_len);
+int diosix_ctrl_recv(diosix_ctx_t *ctx, uint64_t filter_cid, void *buf,
+                     size_t max_len, size_t *out_len);
 int diosix_containment(diosix_ctx_t *ctx, uint64_t op,
                        diosix_containment_args_t *in_out_args);
 int diosix_get_flow_stats(diosix_ctx_t *ctx, uint64_t target_cid,

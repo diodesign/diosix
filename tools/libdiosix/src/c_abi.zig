@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const linux = std.os.linux;
 const lib = @import("lib.zig");
 
 pub const OK: c_int = 0;
@@ -14,6 +15,10 @@ pub const ERR_WOULD_BLOCK: c_int = -4;
 pub const ERR_INVALID_ARG: c_int = -5;
 pub const ERR_NO_MEMORY: c_int = -6;
 pub const ERR_HYPERCALL: c_int = -7;
+pub const ERR_BUSY: c_int = -8;
+pub const ERR_INTERRUPTED: c_int = -9;
+pub const ERR_BAD_ADDRESS: c_int = -10;
+pub const ERR_ALREADY_EXISTS: c_int = -11;
 
 const MAX_CONTEXTS: usize = 64;
 
@@ -22,11 +27,11 @@ const CTX_INIT: u2 = 1;
 const CTX_READY: u2 = 2;
 const CTX_CLOSING: u2 = 3;
 
-const CTRL_STATE_MASK: usize = 0x3;
+const CTRL_STATE_MASK: u32 = 0x3;
 const CTRL_INFLIGHT_SHIFT: u5 = 2;
 const CTRL_INFLIGHT_MAX: u14 = std.math.maxInt(u14);
-const CTRL_INFLIGHT_MASK: usize =
-    @as(usize, CTRL_INFLIGHT_MAX) << CTRL_INFLIGHT_SHIFT;
+const CTRL_INFLIGHT_MASK: u32 =
+    @as(u32, CTRL_INFLIGHT_MAX) << CTRL_INFLIGHT_SHIFT;
 const CTRL_GEN_SHIFT: u5 = 16;
 const GEN_MAX: u16 = std.math.maxInt(u16);
 
@@ -37,21 +42,21 @@ const HANDLE_TAG32_SHIFT: u5 = 25;
 const HANDLE_TAG32: usize = 0x5a;
 const HANDLE_TAG64: usize = 0x4453_5843;
 
-fn packCtrl(state: u2, in_flight: u14, gen: u16) usize {
-    return (@as(usize, gen) << CTRL_GEN_SHIFT) |
-        (@as(usize, in_flight) << CTRL_INFLIGHT_SHIFT) |
-        @as(usize, state);
+fn packCtrl(state: u2, in_flight: u14, gen: u16) u32 {
+    return (@as(u32, gen) << CTRL_GEN_SHIFT) |
+        (@as(u32, in_flight) << CTRL_INFLIGHT_SHIFT) |
+        @as(u32, state);
 }
 
-fn ctrlState(v: usize) u2 {
+fn ctrlState(v: u32) u2 {
     return @truncate(v & CTRL_STATE_MASK);
 }
 
-fn ctrlInFlight(v: usize) u14 {
+fn ctrlInFlight(v: u32) u14 {
     return @truncate((v & CTRL_INFLIGHT_MASK) >> CTRL_INFLIGHT_SHIFT);
 }
 
-fn ctrlGen(v: usize) u16 {
+fn ctrlGen(v: u32) u16 {
     return @truncate((v >> CTRL_GEN_SHIFT) & GEN_MAX);
 }
 
@@ -60,7 +65,7 @@ fn nextGen(gen: u16) u16 {
 }
 
 const CtxSlot = struct {
-    ctrl: std.atomic.Value(usize) = .init(packCtrl(CTX_FREE, 0, 1)),
+    ctrl: std.atomic.Value(u32) = .init(packCtrl(CTX_FREE, 0, 1)),
     client: lib.DiosixClient = undefined,
 };
 
@@ -76,7 +81,9 @@ pub const Borrow = struct {
         while (true) {
             const inflight = ctrlInFlight(cur);
             std.debug.assert(inflight > 0);
-            const want = packCtrl(ctrlState(cur), inflight - 1, ctrlGen(cur));
+            const state = ctrlState(cur);
+            const next_in = inflight - 1;
+            const want = packCtrl(state, next_in, ctrlGen(cur));
             if (self.slot.ctrl.cmpxchgWeak(
                 cur,
                 want,
@@ -84,7 +91,16 @@ pub const Borrow = struct {
                 .acquire,
             )) |obs| {
                 cur = obs;
-            } else return;
+            } else {
+                if (state == CTX_CLOSING and next_in == 0) {
+                    _ = linux.futex_3arg(
+                        &self.slot.ctrl.raw,
+                        .{ .cmd = .WAKE, .private = true },
+                        1,
+                    );
+                }
+                return;
+            }
         }
     }
 };
@@ -165,6 +181,10 @@ pub fn mapErr(err: anyerror) c_int {
         error.WouldBlock => ERR_WOULD_BLOCK,
         error.InvalidArg => ERR_INVALID_ARG,
         error.OutOfMemory => ERR_NO_MEMORY,
+        error.Busy => ERR_BUSY,
+        error.Interrupted => ERR_INTERRUPTED,
+        error.BadAddress => ERR_BAD_ADDRESS,
+        error.AlreadyExists => ERR_ALREADY_EXISTS,
         else => ERR_HYPERCALL,
     };
 }
@@ -179,6 +199,10 @@ pub export fn diosix_strerror(err: c_int) callconv(.c) [*:0]const u8 {
         ERR_INVALID_ARG => "invalid argument",
         ERR_NO_MEMORY => "out of memory",
         ERR_HYPERCALL => "hypercall failed",
+        ERR_BUSY => "device or resource busy",
+        ERR_INTERRUPTED => "interrupted system call",
+        ERR_BAD_ADDRESS => "bad address",
+        ERR_ALREADY_EXISTS => "already exists",
         else => "unknown error",
     };
 }
@@ -231,10 +255,19 @@ pub export fn diosix_close(ctx_raw: ?*anyopaque) callconv(.c) void {
         const want = packCtrl(CTX_CLOSING, ctrlInFlight(cur), dec.gen);
         if (dec.slot.ctrl.cmpxchgWeak(cur, want, .acq_rel, .acquire)) |obs| {
             cur = obs;
-        } else break;
+        } else {
+            cur = want;
+            break;
+        }
     }
-    while (ctrlInFlight(dec.slot.ctrl.load(.acquire)) != 0) {
-        std.atomic.spinLoopHint();
+    while (ctrlInFlight(cur) != 0) {
+        _ = linux.futex_4arg(
+            &dec.slot.ctrl.raw,
+            .{ .cmd = .WAIT, .private = true },
+            cur,
+            null,
+        );
+        cur = dec.slot.ctrl.load(.acquire);
     }
     dec.slot.client.deinit();
     dec.slot.ctrl.store(packCtrl(CTX_FREE, 0, nextGen(dec.gen)), .release);
@@ -418,59 +451,15 @@ pub export fn diosix_set_manifest(
     return OK;
 }
 
-pub export fn diosix_console_read(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    buf_raw: ?*anyopaque,
-    max_len: usize,
-    out_len: ?*usize,
-) callconv(.c) c_int {
-    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    defer b.release();
-    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    const buf = sliceMut(buf_raw, max_len) orelse return ERR_INVALID_ARG;
-    const n = b.client.consoleRead(cid, buf) catch |err| return mapErr(err);
-    if (out_len) |out| out.* = n;
-    return OK;
-}
-
-pub export fn diosix_console_write(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    buf_raw: ?*const anyopaque,
-    len: usize,
-    out_len: ?*usize,
-) callconv(.c) c_int {
-    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    defer b.release();
-    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    const data = sliceConst(buf_raw, len) orelse return ERR_INVALID_ARG;
-    const n = b.client.consoleWrite(cid, data) catch |err| return mapErr(err);
-    if (out_len) |out| out.* = n;
-    return OK;
-}
-
-pub export fn diosix_set_net_policy(
-    ctx_raw: ?*anyopaque,
-    target_cid: u64,
-    flags: u64,
-    upstream_cid: u64,
-) callconv(.c) c_int {
-    const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
-    defer b.release();
-    const cid = std.math.cast(usize, target_cid) orelse return ERR_INVALID_ARG;
-    const u_cid = std.math.cast(usize, upstream_cid) orelse
-        return ERR_INVALID_ARG;
-    b.client.setNetPolicy(cid, flags, u_cid) catch |err| return mapErr(err);
-    return OK;
-}
-
-pub const pt = @import("c_abi_passthrough.zig");
+pub const pt = @import("c_abi/passthrough.zig");
 pub const ct = @import("c_abi/containment.zig");
 pub const gov = @import("c_abi/governance.zig");
 pub const snap = @import("c_abi/snapshot.zig");
 pub const diosix_map_child_mem = pt.diosix_map_child_mem;
 pub const diosix_unmap_child_mem = pt.diosix_unmap_child_mem;
+pub const diosix_console_read = gov.diosix_console_read;
+pub const diosix_console_write = gov.diosix_console_write;
+pub const diosix_set_net_policy = gov.diosix_set_net_policy;
 comptime {
     _ = &pt.diosix_map_child_mem;
     _ = &pt.diosix_unmap_child_mem;
@@ -483,6 +472,7 @@ comptime {
     _ = &gov.diosix_seal_charter;
     _ = &gov.diosix_get_charter;
     _ = &gov.diosix_ratify_charter;
+    _ = &gov.diosix_ratify_charter_op;
     _ = &gov.diosix_reset_steward;
     _ = &gov.diosix_request_root_failover;
     _ = &gov.diosix_seal_mission;
@@ -490,4 +480,9 @@ comptime {
     _ = &gov.diosix_vote_mission;
     _ = &gov.diosix_whisper_send;
     _ = &gov.diosix_whisper_recv;
+    _ = &gov.diosix_ctrl_send;
+    _ = &gov.diosix_ctrl_recv;
+    _ = &gov.diosix_console_read;
+    _ = &gov.diosix_console_write;
+    _ = &gov.diosix_set_net_policy;
 }

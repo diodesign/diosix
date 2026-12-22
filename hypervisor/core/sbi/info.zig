@@ -149,7 +149,7 @@ pub fn handleGetInfo(
         .assigned_cid = if (is_self)
             @intCast(guest.CID_SELF)
         else
-            @truncate(target_cid),
+            @intCast(target_cid),
         .cpu_khz_ticks = cpu_khz,
         .vcpus = vcpus,
         .self_ram_pages = eff_ram,
@@ -377,7 +377,7 @@ test "GET_INFO enforces relative CID 1 and strict child subtree opacity" {
         0xe000_0000,
     );
     try testing.expectEqual(@as(u64, 1), c_self.guest_id);
-    try testing.expectEqual(@as(u8, 1), c_self.assigned_cid);
+    try testing.expectEqual(@as(u32, 1), c_self.assigned_cid);
     try testing.expectEqual(@as(u8, 1), c_self.has_parent);
     try testing.expectEqual(@as(u64, guest.CID_PARENT), c_self.parent_id);
     try testing.expectEqual(@as(u64, 1), c_self.child_count);
@@ -411,6 +411,19 @@ test "GET_INFO enforces relative CID 1 and strict child subtree opacity" {
     );
     try testing.expectEqual(@as(u8, 0), r_self.has_parent);
     try testing.expectEqual(interface.NO_PARENT_CID, r_self.parent_id);
+
+    // 4. Child CID >= 256 preserves full u32 assigned_cid without truncation.
+    g.freeChildHandle(child);
+    const saved = g.child_static_handles;
+    g.child_static_handles = @splat(g);
+    g.next_dynamic_handle = 255; // handle_idx 255 -> CID 257.
+    const hi_cid = try g.allocChildHandle(child);
+    g.child_static_handles = saved;
+    try testing.expectEqual(@as(usize, 257), hi_cid);
+    handleGetInfo(&r_vc, &ctx, g, hi_cid, 0x8000_0000, ginfo_sz);
+    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
+    const hi_v = try g.space.readGuestStruct(interface.GuestInfo, 0x8000_0000);
+    try testing.expectEqual(@as(u32, 257), hi_v.assigned_cid);
 }
 
 test "DSX-073: GET_HV_INFO & SEAL_CHARTER(0) close covert channels" {

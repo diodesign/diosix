@@ -27,22 +27,24 @@ static long handle_get_manifest(unsigned long arg)
     char *kbuf = NULL;
     phys_addr_t margs_pa, kbuf_pa = 0;
     struct sbiret ret;
+    uint64_t capped_len;
 
     if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
         return -EFAULT;
 
-    if (args.max_len > DIOSIX_MAX_MANIFEST_SIZE)
-        return -EINVAL;
-
     if (args.max_len > 0 && !args.data_ptr)
         return -EINVAL;
+
+    capped_len = args.max_len > DIOSIX_MAX_MANIFEST_SIZE
+        ? DIOSIX_MAX_MANIFEST_SIZE
+        : args.max_len;
 
     sbi_margs = kzalloc(sizeof(*sbi_margs), GFP_KERNEL);
     if (!sbi_margs)
         return -ENOMEM;
 
-    if (args.max_len > 0) {
-        kbuf = kzalloc(args.max_len, GFP_KERNEL);
+    if (capped_len > 0) {
+        kbuf = kzalloc((size_t)capped_len, GFP_KERNEL);
         if (!kbuf) {
             kfree(sbi_margs);
             return -ENOMEM;
@@ -52,7 +54,7 @@ static long handle_get_manifest(unsigned long arg)
 
     sbi_margs->target_cid = args.target_cid;
     sbi_margs->data_ptr = (uint64_t)kbuf_pa;
-    sbi_margs->max_len = args.max_len;
+    sbi_margs->max_len = capped_len;
 
     margs_pa = virt_to_phys(sbi_margs);
     ret = sbi_ecall(
@@ -74,7 +76,7 @@ static long handle_get_manifest(unsigned long arg)
 
     args.actual_len = sbi_margs->actual_len;
     if (sbi_margs->actual_len > 0 && args.data_ptr && kbuf) {
-        unsigned long copy_len = min(args.max_len, sbi_margs->actual_len);
+        unsigned long copy_len = min(capped_len, sbi_margs->actual_len);
         void __user *uptr = NULL;
         if (diosix_u64_to_user_ptr(args.data_ptr, &uptr) ||
             copy_to_user(uptr, kbuf, copy_len)) {

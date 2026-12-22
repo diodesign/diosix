@@ -12,6 +12,7 @@ import posixpath
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -231,42 +232,18 @@ def validate_dir_path(path):
     return s
 
 
-def compute_sums_bytes(node_elf_path, keys_path=None):
-    lines = [f"{_sha256_file(node_elf_path)}  images/diosix-node.elf\n"]
-    if keys_path and os.path.isfile(keys_path):
-        lines.append(
-            f"{_sha256_file(keys_path)}  keys/dev_authorized_keys\n"
-        )
-    return "".join(lines).encode("utf-8")
+_DEFAULT_CATALOG_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "tools",
+    "overlay-common",
+    "etc",
+    "diosix",
+    "catalog.toml",
+)
 
 
-def compute_sums_digest(node_elf_path, keys_path=None):
-    if not node_elf_path or not os.path.isfile(node_elf_path):
-        return ""
-    body = compute_sums_bytes(node_elf_path, keys_path=keys_path)
-    return f"sha256:{hashlib.sha256(body).hexdigest()}"
-
-
-def stage_tftp_host(tftp_root, mac, vmdiosix_bin, dtb_path, bootargs):
-    """Populate per-MAC TFTP boot directory with binary and patched DTB."""
-    clean_mac = _validate_mac(mac)
-    mac_dir = clean_mac.replace(":", "-")
-    real_root = os.path.realpath(tftp_root)
-    dst_dir = os.path.realpath(os.path.join(real_root, mac_dir))
-    if not dst_dir.startswith(real_root + os.sep):
-        raise ValueError(f"unsafe TFTP target path: {dst_dir}")
-    os.makedirs(dst_dir, exist_ok=True)
-    shutil.copy2(vmdiosix_bin, os.path.join(dst_dir, "vmdiosix.bin"))
-    if dtb_path and os.path.exists(dtb_path):
-        raw_dtb = open(dtb_path, "rb").read()
-        patched = patch_dtb_bootargs(raw_dtb, bootargs)
-        with open(os.path.join(dst_dir, "board.dtb"), "wb") as f:
-            f.write(patched)
-    return dst_dir
-
-
-def _sha256_file(path):
-    h = hashlib.sha256()
+def _hash_file(path, alg):
+    h = hashlib.new(alg)
     with open(path, "rb") as f:
         while True:
             blk = f.read(65536)
@@ -276,12 +253,212 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
+def _sha256_file(path):
+    return _hash_file(path, "sha256")
+
+
+def _sha384_file(path):
+    return _hash_file(path, "sha384")
+
+
+def render_stamped_catalog_bytes(node_elf_path, catalog_path=None):
+    """Stamp built-in diosix-node.elf SHA-256 into catalog.toml for diskless."""
+    src_cat = catalog_path if catalog_path is not None else _DEFAULT_CATALOG_PATH
+    if (
+        not node_elf_path
+        or not os.path.isfile(node_elf_path)
+        or not src_cat
+        or not os.path.isfile(src_cat)
+    ):
+        return b""
+    node_hash = _sha256_file(node_elf_path)
+    out_lines = []
+    stamp_next = False
+    with open(src_cat, "r", encoding="utf-8") as f:
+        for line in f:
+            stripped = line.strip()
+            if stripped.startswith("[[image]]"):
+                stamp_next = False
+            elif stripped == 'url = "file:///var/lib/diosix/images/diosix-node.elf"':
+                stamp_next = True
+            elif stamp_next and stripped.startswith('sha256 = "'):
+                out_lines.append(f'sha256 = "{node_hash}"\n')
+                stamp_next = False
+                continue
+            out_lines.append(line)
+    return "".join(out_lines).encode("utf-8")
+
+
+def compute_sums_bytes(
+    node_elf_path, keys_path=None, catalog_path=None, catalog_bytes=None
+):
+    lines = [f"{_sha256_file(node_elf_path)}  images/diosix-node.elf\n"]
+    if keys_path and os.path.isfile(keys_path):
+        lines.append(
+            f"{_sha256_file(keys_path)}  keys/dev_authorized_keys\n"
+        )
+    cat_bytes = (
+        catalog_bytes
+        if catalog_bytes is not None
+        else render_stamped_catalog_bytes(
+            node_elf_path, catalog_path=catalog_path
+        )
+    )
+    if cat_bytes:
+        cat_sha = hashlib.sha256(cat_bytes).hexdigest()
+        lines.append(f"{cat_sha}  manifests/catalog.toml\n")
+    return "".join(lines).encode("utf-8")
+
+
+def compute_sums_digest(node_elf_path, keys_path=None, catalog_path=None):
+    if not node_elf_path or not os.path.isfile(node_elf_path):
+        return ""
+    body = compute_sums_bytes(
+        node_elf_path, keys_path=keys_path, catalog_path=catalog_path
+    )
+    return f"sha256:{hashlib.sha256(body).hexdigest()}"
+
+
+def _render_hil_fit_its(has_dtb, sign_key_name=None):
+    sig_block = ""
+    if sign_key_name:
+        clean_key = validate_host_name(sign_key_name)
+        sig_block = (
+            "\n            signature-1 {\n"
+            '                algo = "sha384,rsa4096";\n'
+            f'                key-name-hint = "{clean_key}";\n'
+            '                sign-images = "firmware", "fdt";\n'
+            "            };"
+        )
+    fdt_img = ""
+    fdt_ref = ""
+    if has_dtb:
+        fdt_img = """
+        fdt {
+            description = "Diosix HIL Board Device Tree (board.dtb)";
+            data = /incbin/("board.dtb");
+            type = "flat_dt";
+            arch = "riscv";
+            compression = "none";
+            hash-1 {
+                algo = "sha384";
+            };
+        };"""
+        fdt_ref = '\n            fdt = "fdt";'
+    return f"""/dts-v1/;
+
+/ {{
+    description = "Diosix HIL M-Mode Hypervisor FIT Image";
+    #address-cells = <2>;
+
+    images {{
+        vmdiosix {{
+            description = "Diosix M-Mode Hypervisor (vmdiosix.bin)";
+            data = /incbin/("vmdiosix.bin");
+            type = "firmware";
+            os = "opensbi";
+            arch = "riscv";
+            compression = "none";
+            load = <0x0 0x80000000>;
+            entry = <0x0 0x80000000>;
+            hash-1 {{
+                algo = "sha384";
+            }};
+        }};{fdt_img}
+    }};
+
+    configurations {{
+        default = "config-1";
+        config-1 {{
+            description = "Diosix HIL M-Mode Boot Configuration";
+            firmware = "vmdiosix";{fdt_ref}{sig_block}
+        }};
+    }};
+}};
+"""
+
+
+def stage_tftp_host(
+    tftp_root,
+    mac,
+    vmdiosix_bin,
+    dtb_path,
+    bootargs,
+    sign_key_dir=None,
+    sign_key_name=None,
+):
+    """Populate per-MAC TFTP boot directory with binary, DTB, FIT & hashes."""
+    clean_mac = _validate_mac(mac)
+    mac_dir = clean_mac.replace(":", "-")
+    real_root = os.path.realpath(tftp_root)
+    dst_dir = os.path.realpath(os.path.join(real_root, mac_dir))
+    if not dst_dir.startswith(real_root + os.sep):
+        raise ValueError(f"unsafe TFTP target path: {dst_dir}")
+    os.makedirs(dst_dir, exist_ok=True)
+
+    hv_dst = os.path.join(dst_dir, "vmdiosix.bin")
+    shutil.copy2(vmdiosix_bin, hv_dst)
+    hv_sha384 = _sha384_file(hv_dst)
+
+    fdt_sha384 = ""
+    has_dtb = False
+    if dtb_path and os.path.exists(dtb_path):
+        raw_dtb = open(dtb_path, "rb").read()
+        patched = patch_dtb_bootargs(raw_dtb, bootargs)
+        dtb_dst = os.path.join(dst_dir, "board.dtb")
+        with open(dtb_dst, "wb") as f:
+            f.write(patched)
+        fdt_sha384 = _sha384_file(dtb_dst)
+        has_dtb = True
+
+    its_dst = os.path.join(dst_dir, "vmdiosix.its")
+    with open(its_dst, "w", encoding="utf-8") as f:
+        f.write(_render_hil_fit_its(has_dtb, sign_key_name=sign_key_name))
+
+    itb_dst = os.path.join(dst_dir, "vmdiosix.itb")
+    itb_sha384 = ""
+    if has_dtb and shutil.which("mkimage"):
+        mk_argv = ["mkimage", "-f", "vmdiosix.its"]
+        if sign_key_dir:
+            mk_argv.extend(["-k", validate_dir_path(sign_key_dir)])
+        mk_argv.append("vmdiosix.itb")
+        res = subprocess.run(
+            mk_argv,
+            cwd=dst_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0 and os.path.isfile(itb_dst):
+            itb_sha384 = _sha384_file(itb_dst)
+
+    sums_lines = [f"{hv_sha384}  vmdiosix.bin\n"]
+    env_lines = [
+        f"setenv board_dir {mac_dir}\n",
+        f"setenv hv_sha384 {hv_sha384}\n",
+    ]
+    if fdt_sha384:
+        sums_lines.append(f"{fdt_sha384}  board.dtb\n")
+        env_lines.append(f"setenv fdt_sha384 {fdt_sha384}\n")
+    if itb_sha384:
+        sums_lines.append(f"{itb_sha384}  vmdiosix.itb\n")
+    with open(os.path.join(dst_dir, "SHA384SUMS"), "w", encoding="utf-8") as f:
+        f.writelines(sums_lines)
+    with open(
+        os.path.join(dst_dir, "uboot_env.txt"), "w", encoding="utf-8"
+    ) as f:
+        f.writelines(env_lines)
+    return dst_dir
+
+
 class DisklessHttpServer:
-    """Serves SHA256SUMS, images/diosix-node.elf, keys, and APK seeds."""
+    """Serves SHA256SUMS, images/diosix-node.elf, catalog, keys & APKs."""
 
     def _build_sums(self):
         return compute_sums_bytes(
-            self.node_elf_path, keys_path=self.keys_path
+            self.node_elf_path,
+            keys_path=self.keys_path,
+            catalog_bytes=self._catalog_cache,
         )
 
     def __init__(
@@ -289,14 +466,25 @@ class DisklessHttpServer:
         node_elf_path,
         keys_path=None,
         apk_dir=None,
+        catalog_path=None,
         bind_host="127.0.0.1",
         port=0,
     ):
         self.node_elf_path = os.path.abspath(node_elf_path)
         self.keys_path = os.path.abspath(keys_path) if keys_path else None
         self.apk_dir = os.path.abspath(apk_dir) if apk_dir else None
-        # DSX-104: Cache SHA256SUMS payload once at startup instead of
-        # re-hashing diosix-node.elf on every GET /SHA256SUMS request.
+        self.catalog_path = (
+            os.path.abspath(catalog_path) if catalog_path else None
+        )
+        # DSX-104: Cache stamped catalog.toml and SHA256SUMS once at startup
+        # instead of re-hashing diosix-node.elf on every HTTP request.
+        self._catalog_cache = (
+            render_stamped_catalog_bytes(
+                self.node_elf_path, catalog_path=self.catalog_path
+            )
+            if os.path.isfile(self.node_elf_path)
+            else b""
+        )
         self._sums_cache = (
             self._build_sums() if os.path.isfile(self.node_elf_path) else b""
         )
@@ -357,6 +545,12 @@ class DisklessHttpServer:
                     return
                 if clean == "/images/diosix-node.elf":
                     self._send_file(outer.node_elf_path)
+                    return
+                if clean == "/manifests/catalog.toml":
+                    if not outer._catalog_cache:
+                        self._send_bytes(404, "text/plain", b"not found\n")
+                        return
+                    self._send_bytes(200, "text/plain", outer._catalog_cache)
                     return
                 if clean == "/keys/dev_authorized_keys" and outer.keys_path:
                     self._send_file(outer.keys_path)

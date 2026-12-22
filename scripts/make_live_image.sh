@@ -408,6 +408,40 @@ else
     PROBE_STRICT="accept-new"
 fi
 
+# DSX-065: Never expose wildcard 0.0.0.0 / :: GDB stubs via extra QEMU args.
+SAFE_EXTRA=()
+_ei=0
+while [ "$_ei" -lt "${#EXTRA[@]}" ]; do
+    _earg="${EXTRA[$_ei]}"
+    case "$_earg" in
+        -s)
+            SAFE_EXTRA+=("-gdb" "tcp:127.0.0.1:1234")
+            _ei=$((_ei + 1))
+            ;;
+        -gdb)
+            if [ $((_ei + 1)) -ge "${#EXTRA[@]}" ]; then
+                echo "Error: -gdb requires a value" >&2
+                exit 1
+            fi
+            _enxt="${EXTRA[$((_ei + 1))]}"
+            case "$_enxt" in
+                tcp::*|tcp:0.0.0.0:*|tcp:\[::\]:*)
+                    _egp="${_enxt##*:}"
+                    SAFE_EXTRA+=("-gdb" "tcp:127.0.0.1:${_egp}")
+                    ;;
+                *)
+                    SAFE_EXTRA+=("-gdb" "$_enxt")
+                    ;;
+            esac
+            _ei=$((_ei + 2))
+            ;;
+        *)
+            SAFE_EXTRA+=("$_earg")
+            _ei=$((_ei + 1))
+            ;;
+    esac
+done
+
 echo "Serial log : ${SERIAL_LOG} (monitor with: tail -f ${SERIAL_LOG})"
 echo "SSH target : ssh -i ${SSH_KEY} -p ${SSH_PORT} root@127.0.0.1"
 qemu-system-riscv64 \
@@ -418,7 +452,7 @@ qemu-system-riscv64 \
     -drive "file=${IMG},format=raw,id=hd0,if=none" \
     -device virtio-blk-device,drive=hd0 \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device virtio-net-device,netdev=net0 "${EXTRA[@]}" \
+    -device virtio-net-device,netdev=net0 "${SAFE_EXTRA[@]}" \
     </dev/null >/dev/null 2>&1 &
 QEMU_PID=$!
 

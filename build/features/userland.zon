@@ -15,6 +15,7 @@
             "tools/overlay-common/etc/diosix/install.toml",
             "tools/overlay-common/etc/diosix/keys/.gitkeep",
             "tools/overlay-common/etc/diosix/system.toml",
+            "tools/overlay-common/etc/diosix/tripwire.toml",
             "tools/overlay-common/etc/group",
             "tools/overlay-common/etc/init.d/S50diosix",
             "tools/overlay-common/etc/init.d/S50dropbear",
@@ -80,8 +81,8 @@
             "tools/libdiosix/src/c_abi.zig",
             "tools/libdiosix/src/c_abi/containment.zig",
             "tools/libdiosix/src/c_abi/governance.zig",
+            "tools/libdiosix/src/c_abi/passthrough.zig",
             "tools/libdiosix/src/c_abi/snapshot.zig",
-            "tools/libdiosix/src/c_abi_passthrough.zig",
             "tools/libdiosix/examples/vm_info.c",
         },
         .summary =

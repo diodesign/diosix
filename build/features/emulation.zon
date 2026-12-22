@@ -168,6 +168,8 @@
             "tools/guest-shim/src/main.zig",
             "tools/guest-shim/src/storage.zig",
             "tools/guest-shim/src/fs.zig",
+            "tools/guest-shim/src/fs/ext.zig",
+            "tools/guest-shim/src/initrd.zig",
             "tools/guest-shim/src/loader.zig",
             "tools/guest-shim/src/gzip.zig",
             "tools/guest-shim/src/fdt.zig",

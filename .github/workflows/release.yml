@@ -89,7 +89,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload verified release artifacts for isolated publishing
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: diosix-release-riscv64
           path: |
@@ -117,7 +117,7 @@ jobs:
       attestations: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: diosix-release-riscv64
           path: dist
@@ -130,7 +130,7 @@ jobs:
           for f in *.tar.xz.sha384; do sha384sum -c "$f"; done
 
       - name: Generate SLSA build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*.tar.xz
