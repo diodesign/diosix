@@ -28,10 +28,10 @@ fn isChildCtrlPermitted(child: *const Guest) bool {
     if (guest.containment_mod.effectiveContainmentMode(child) == .jail) {
         return false;
     }
-    if (ipc.isChildConfidentialLocked(child) or child.is_confidential) {
+    if (ipc.isChildConfidentialLocked(child) or child.loadConfidential()) {
         return false;
     }
-    if (child.loadTrusted() or child.is_steward or child.is_standby_root) {
+    if (child.loadTrusted() or child.loadSteward() or child.loadStandbyRoot()) {
         return false;
     }
     if (child.isNetIsolated()) return false;

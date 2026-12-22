@@ -63,6 +63,8 @@ fn unmapRangeDeferredLocked(
     size: usize,
     batch: *ReclaimBatch,
     cleared_any: *bool,
+    fail_on_split_oom: bool,
+    split_oom: *bool,
 ) usize {
     if (pt.root_phys == 0 or gpa >= sv39x4.MAX_GPA) return size;
     const root = @as([*]PTE, @ptrFromInt(pt.root_phys));
@@ -103,7 +105,23 @@ fn unmapRangeDeferredLocked(
                 continue;
             }
             _ = sv39x4.megapage.splitMegapageAtLevel1(&l1[idx1]) catch {
-                offset += physmem.PageSize;
+                if (fail_on_split_oom) {
+                    split_oom.* = true;
+                    break;
+                }
+                // Teardown/revocation fail-closed path: unmap the entire
+                // enclosing 2 MiB L1 PTE so no stale alias can survive OOM.
+                const hpa = sv39x4.pteToHpa(l1_pte);
+                if (!deferReclaimLeaf(
+                    pt,
+                    hpa,
+                    sv39x4.MEGAPAGE_PAGES,
+                    batch,
+                )) break;
+                l1[idx1] = 0;
+                cleared_any.* = true;
+                const m_off = cur_g & sv39x4.MEGAPAGE_OFFSET_MASK;
+                offset += @min(rem, sv39x4.MEGAPAGE_SIZE - m_off);
                 continue;
             };
         }
@@ -121,15 +139,14 @@ fn unmapRangeDeferredLocked(
     return offset;
 }
 
-/// Unmaps `[gpa, gpa + size)` with lock-free synchronous Stage-2 TLB shootdown
-/// executed strictly AFTER PTE clears and BEFORE returning pages to `physmem`.
-pub fn unmapRangeSafe(
+fn unmapRangeSafeImpl(
     self: *GuestSpace,
     gpa: usize,
     size: usize,
     vmid_opt: ?u16,
     shootdown_remote: bool,
-) void {
+    fail_on_split_oom: bool,
+) !void {
     if (size == 0) return;
     const gpa_end = std.math.add(usize, gpa, size) catch return;
     if (self.mode == .h_paging and gpa_end > sv39x4.MAX_GPA) return;
@@ -138,20 +155,22 @@ pub fn unmapRangeSafe(
     while (off < size) {
         var batch = ReclaimBatch{};
         var cleared_any = false;
+        var split_oom = false;
+        var step: usize = 0;
         {
             const s = self.lock.lock();
             defer self.lock.unlock(s);
             if (self.mode != .h_paging) return;
             const pt = &(self.paging orelse return);
-            const step = unmapRangeDeferredLocked(
+            step = unmapRangeDeferredLocked(
                 pt,
                 gpa + off,
                 size - off,
                 &batch,
                 &cleared_any,
+                fail_on_split_oom,
+                &split_oom,
             );
-            if (step == 0) break;
-            off += step;
         }
         if (cleared_any) {
             if (shootdown_remote or pcore.countOnline() > 1) {
@@ -164,7 +183,38 @@ pub fn unmapRangeSafe(
             } else riscv.sfenceVma();
         }
         batch.releaseAll();
+        if (split_oom) return error.OutOfMemory;
+        if (step == 0) break;
+        off += step;
     }
+}
+
+/// Unmaps `[gpa, gpa + size)` with lock-free synchronous Stage-2 TLB shootdown
+/// executed strictly AFTER PTE clears and BEFORE returning pages to `physmem`.
+/// On teardown/revocation paths, megapage split OOM unmaps the enclosing 2 MiB
+/// PTE so no stale Stage-2 alias can survive.
+pub fn unmapRangeSafe(
+    self: *GuestSpace,
+    gpa: usize,
+    size: usize,
+    vmid_opt: ?u16,
+    shootdown_remote: bool,
+) void {
+    unmapRangeSafeImpl(self, gpa, size, vmid_opt, shootdown_remote, false) catch
+        {};
+}
+
+/// Checked variant for explicit guest unmap requests: returns
+/// `error.OutOfMemory` if splitting a 2 MiB megapage fails so callers fail
+/// closed instead of decrementing foreign-map counters with a live alias.
+pub fn unmapRangeSafeChecked(
+    self: *GuestSpace,
+    gpa: usize,
+    size: usize,
+    vmid_opt: ?u16,
+    shootdown_remote: bool,
+) !void {
+    try unmapRangeSafeImpl(self, gpa, size, vmid_opt, shootdown_remote, true);
 }
 
 fn unmapNonRamTreeLocked(
@@ -231,6 +281,67 @@ pub fn unmapNonRamSafe(self: *GuestSpace) void {
     }
 }
 
-test "reclaim module declarations" {
+test "GAP-006: megapage split OOM fails closed on checked and force unmap" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
+    riscv.initMockHardware();
+    var phys = try physmem.initForTest(t.allocator, 1024);
+    defer phys.deinit();
+
+    var space = try GuestSpace.initPaging(
+        t.allocator,
+        true,
+        0x2_0000_0000,
+        0,
+        sv39x4.MEGAPAGE_SIZE,
+    );
+    defer space.deinit();
+
+    const block = try physmem.allocContiguousPages(sv39x4.MEGAPAGE_PAGES);
+    defer mapping.releaseBlockPages(block, sv39x4.MEGAPAGE_PAGES);
+    const aligned_hpa = std.mem.alignForward(
+        usize,
+        physmem.getRamBase(),
+        sv39x4.MEGAPAGE_SIZE,
+    );
+    const use_hpa = if ((block % sv39x4.MEGAPAGE_SIZE) == 0)
+        block
+    else
+        aligned_hpa;
+    try space.paging.?.mapMegapage(
+        0x2_0000_0000,
+        use_hpa,
+        PTEFlags.leaf_rw_user,
+        true,
+    );
+
+    // Drain every remaining free page so splitMegapageAtLevel1 hits OOM.
+    var drained = std.ArrayList(usize).empty;
+    defer {
+        for (drained.items) |pg| physmem.decrementPageRef(pg);
+        drained.deinit(t.allocator);
+    }
+    while (physmem.allocPage()) |pg| {
+        try drained.append(t.allocator, pg);
+    } else |_| {}
+
+    // Checked unmap fails closed with OutOfMemory, keeping mapping intact.
+    try t.expectError(
+        error.OutOfMemory,
+        unmapRangeSafeChecked(
+            &space,
+            0x2_0000_1000,
+            physmem.PageSize,
+            0,
+            false,
+        ),
+    );
+    _ = try space.translateGPA(0x2_0000_1000);
+
+    // Teardown/revocation unmap clears the enclosing 2 MiB L1 PTE on split OOM.
+    unmapRangeSafe(&space, 0x2_0000_1000, physmem.PageSize, 0, false);
+    try t.expectError(
+        error.TranslationFailed,
+        space.translateGPA(0x2_0000_1000),
+    );
 }

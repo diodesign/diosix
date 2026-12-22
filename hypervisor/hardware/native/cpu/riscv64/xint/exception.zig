@@ -39,7 +39,7 @@ pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     switch (irq.cause) {
         .illegal_instruction, .virtual_instruction => {
             const pcpu = pcore.this();
-            const vc_raw = pcpu.active_vcore orelse {
+            const vc_raw = pcpu.loadActiveVcore() orelse {
                 fatalException(irq, context);
                 return;
             };
@@ -74,7 +74,7 @@ pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         .virtual_supervisor_environment_call,
         => {
             const pcpu = pcore.this();
-            if (pcpu.active_vcore) |vc_raw| {
+            if (pcpu.loadActiveVcore()) |vc_raw| {
                 const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
                 if (vc.exec_path == .emulated) {
                     vc.getNativeMachine().mepc += riscv.Instr.INSN_SIZE_BYTES;
@@ -101,7 +101,7 @@ pub fn handleException(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         else => {
             if (irq.irq_type == .exception) {
                 const pcpu = pcore.this();
-                if (pcpu.active_vcore) |vc_raw| {
+                if (pcpu.loadActiveVcore()) |vc_raw| {
                     const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
                     reflectExceptionToGuest(vc, irq) catch |err| {
                         debug.printf(
@@ -165,7 +165,7 @@ fn resolveGuestSpaceFault(
     return pt.resolveFaultPagesWithPolicy(
         gpa,
         g.space.is_trusted,
-        g.has_host_passthrough,
+        g.hasHostPassthrough(),
         req_perm,
         allow_megapage,
     );
@@ -173,7 +173,7 @@ fn resolveGuestSpaceFault(
 
 fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     const pcpu = pcore.this();
-    const vc_raw = pcpu.active_vcore orelse return;
+    const vc_raw = pcpu.loadActiveVcore() orelse return;
     const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
 
     if (!riscv.hasHExtension()) {
@@ -195,14 +195,14 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     // misdirect faults at GPA 0x0.
     const gpa = riscv.readMtval2() << interface.HTVAL_GPA_SHIFT;
     const g = vc.getGuest();
-    if (!g.has_host_passthrough and
+    if (!g.hasHostPassthrough() and
         mmio_emu.emulateStage2MmioFault(vc, irq, gpa, context, 0))
     {
         _ = @atomicRmw(u64, &g.quotas.mmio_traps, .Add, 1, .monotonic);
         return;
     }
 
-    const is_virtual_mmio = !g.has_host_passthrough and blk: {
+    const is_virtual_mmio = !g.hasHostPassthrough() and blk: {
         const g32 = std.math.cast(u32, gpa) orelse break :blk false;
         break :blk emulation.Bus.isMmioAddr(g32);
     };
@@ -227,7 +227,7 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         } else {
             debug.printf("Fault: GPA 0x{x} exceeded guest RAM quota\n", .{gpa});
             g.onMemoryPoolExhausted();
-            if (!g.has_host_passthrough) {
+            if (!g.hasHostPassthrough()) {
                 scheduler.schedule();
                 return;
             }
@@ -245,13 +245,14 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         if (reserved > 0) g.releaseQuota(reserved, 0);
         if (err == error.OutOfMemory) {
             g.onMemoryPoolExhausted();
-            if (!g.has_host_passthrough) {
+            if (!g.hasHostPassthrough()) {
                 scheduler.schedule();
                 return;
             }
         }
-        if (!g.has_host_passthrough) {
-            const is_sealed_steward = (g.is_steward or g.is_standby_root) and
+        if (!g.hasHostPassthrough()) {
+            const is_sealed_steward =
+                (g.loadSteward() or g.loadStandbyRoot()) and
                 charter.isCharterSealed();
             if (is_sealed_steward) {
                 reflectAccessFault(vc, irq, context);

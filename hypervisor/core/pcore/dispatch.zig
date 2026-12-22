@@ -85,7 +85,7 @@ pub fn acknowledgeCoreShootdownChecked(ctx: *riscv.CpuContext) bool {
         if (riscv.hasHExtension()) {
             riscv.hfenceGvma();
         } else {
-            if (ctx.active_vcore) |opaque_vc| {
+            if (ctx.loadActiveVcore()) |opaque_vc| {
                 const vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
                 vc.guest.space.applyPmpIfFallback();
             }
@@ -207,7 +207,19 @@ pub fn hasIdleOtherCore() bool {
     for (&pcore.core_table) |*row| {
         if (row.static_ptr) |ctx| {
             if (ctx.hardware_hart_id != my_hart and
-                (@as(*volatile ?*anyopaque, &ctx.active_vcore)).* == null)
+                ctx.loadActiveVcore() == null)
+            {
+                return true;
+            }
+        }
+    }
+    const flags = pcore.table_lock.lock();
+    defer pcore.table_lock.unlock(flags);
+    for (&pcore.core_table) |*row| {
+        var cur = row.dynamic_head;
+        while (cur) |node| : (cur = node.next) {
+            if (node.hart_id != my_hart and
+                node.context.loadActiveVcore() == null)
             {
                 return true;
             }
@@ -223,7 +235,7 @@ pub fn wakeIdleCores() void {
     for (&pcore.core_table) |*row| {
         if (row.static_ptr) |ctx| {
             if (ctx.hardware_hart_id != my_hart and
-                (@as(*volatile ?*anyopaque, &ctx.active_vcore)).* == null)
+                ctx.loadActiveVcore() == null)
             {
                 if (riscv.CLINT.msip(ctx.hardware_hart_id)) |ptr| ptr.* = 1;
             }
@@ -237,8 +249,7 @@ pub fn wakeIdleCores() void {
         var cur = row.dynamic_head;
         while (cur) |node| : (cur = node.next) {
             if (node.hart_id != my_hart and
-                (@as(*volatile ?*anyopaque, &node.context.active_vcore)).* ==
-                    null)
+                node.context.loadActiveVcore() == null)
             {
                 if (riscv.CLINT.msip(node.hart_id)) |ptr| ptr.* = 1;
             }
@@ -287,6 +298,7 @@ pub fn parkOtherCores() void {
 
         if (all_parked) return;
         if (spins % 10_000 == 0) broadcastIpi();
+        riscv.setTimer(riscv.readTime() +| riscv.TIMESLICE_TICKS);
         riscv.pause();
     }
 }
@@ -308,13 +320,11 @@ pub fn buildHModePmpShield(out: *[pmp.MAX_REGIONS]pmp.Region) usize {
         };
         count += 1;
     }
-    if (riscv.uart_base) |uart| {
+    if (physmem.hostUartRegion()) |u_reg| {
         if (count + 1 < pmp.MAX_REGIONS) {
-            const uart_page =
-                std.mem.alignBackward(usize, uart, physmem.PageSize);
             out[count] = .{
-                .base = uart_page,
-                .size = physmem.PageSize,
+                .base = u_reg.base,
+                .size = u_reg.size,
                 .flags = pmp.PMPAccess.none,
             };
             count += 1;
@@ -373,7 +383,7 @@ fn applyHModePmpShield() void {
 pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
     const cpu = pcore.this();
     const disp_time = if (builtin.is_test) 0 else riscv.readTime();
-    if (cpu.active_vcore) |active| {
+    if (cpu.loadActiveVcore()) |active| {
         if (@intFromPtr(active) == @intFromPtr(to_vcore) and
             to_vcore.getRunningCpu() == cpu.cpu_core_id)
         {
@@ -395,6 +405,7 @@ pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
                     .monotonic,
                 );
             }
+            to_vcore.drainPendingVseip();
             to_vcore.servicePendingGuestFences();
             return;
         }
@@ -405,7 +416,7 @@ pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
             .{@intFromPtr(to_vcore)},
         );
     }
-    cpu.active_vcore = to_vcore;
+    cpu.storeActiveVcore(to_vcore);
     to_vcore.setRunningCpu(cpu.cpu_core_id);
     @atomicStore(vcore.VirtualCoreState, &to_vcore.state, .running, .seq_cst);
     @atomicStore(u64, &to_vcore.last_dispatched_time, disp_time, .monotonic);
@@ -417,6 +428,7 @@ pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
     }
 
     to_vcore.guest.space.apply(to_vcore.guest.vmid);
+    to_vcore.drainPendingVseip();
     to_vcore.servicePendingGuestFences();
     if (to_vcore.exec_path == .emulated) {
         to_vcore.context[@backingInt(riscv.Register.tp)] = @intFromPtr(cpu);
@@ -425,70 +437,7 @@ pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
     }
 }
 
-test "DSX-002 & DSX-006: H-mode PMP shield and synchronous TLB shootdown" {
+test "pcore/dispatch module declarations" {
+    _ = @import("tests.zig");
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    riscv.initMockHardware();
-    pcore.resetForTest();
-    defer pcore.resetForTest();
-
-    const saved_u = riscv.uart_base;
-    const saved_c = riscv.clint_base;
-    defer {
-        riscv.uart_base = saved_u;
-        riscv.clint_base = saved_c;
-        physmem.phys_mem_state = .{};
-    }
-
-    physmem.phys_mem_state.hv_region =
-        .{ .base = 0x8000_0000, .size = 0x41_0000 };
-    physmem.phys_mem_state.meta_region =
-        .{ .base = 0x8041_0000, .size = 0x4000 };
-    physmem.phys_mem_state.mmode_carveout =
-        .{ .base = 0x8000_0000, .size = 0x41_4000 };
-    riscv.uart_base = 0x1000_0000;
-    riscv.clint_base = 0x0200_0000;
-
-    var shield: [pmp.MAX_REGIONS]pmp.Region = undefined;
-    const cnt = buildHModePmpShield(&shield);
-    try testing.expectEqual(@as(usize, 4), cnt);
-    try testing.expectEqual(@as(usize, 0x8000_0000), shield[0].base);
-    try testing.expectEqual(@as(usize, 0x41_4000), shield[0].size);
-    try testing.expectEqual(pmp.PMPAccess.none, shield[0].flags);
-    try testing.expectEqual(@as(usize, 0x1000_0000), shield[1].base);
-    try testing.expectEqual(pmp.PMPAccess.none, shield[1].flags);
-    try testing.expectEqual(@as(usize, 0x0200_0000), shield[2].base);
-    try testing.expectEqual(pmp.PMPAccess.none, shield[2].flags);
-
-    // Multi-hart synchronous shootdown blocks until remote hart acknowledges.
-    pcore.registerStaticCore(0, 0, riscv.getCPUContext());
-    @memset(std.mem.asBytes(&pcore.static_contexts[1]), 0);
-    pcore.registerStaticCore(1, 1, &pcore.static_contexts[1]);
-
-    const Shared = struct {
-        acked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    };
-    var shared = Shared{};
-    const Worker = struct {
-        fn run(st: *Shared) void {
-            while (pcore.tlb_shootdown_gen.load(.acquire) == 0) {
-                std.atomic.spinLoopHint();
-            }
-            // Shootdown caller must still be blocked prior to our ack.
-            std.debug.assert(!st.returned.load(.acquire));
-            st.acked.store(true, .release);
-            acknowledgeCoreShootdown(&pcore.static_contexts[1]);
-        }
-    };
-    const thr = try std.Thread.spawn(.{}, Worker.run, .{&shared});
-    invalidateRemoteStage2Tlbs();
-    shared.returned.store(true, .release);
-    thr.join();
-
-    try testing.expect(shared.acked.load(.acquire));
-    try testing.expectEqual(
-        pcore.tlb_shootdown_gen.load(.acquire),
-        pcore.getTlbAckGen(&pcore.static_contexts[1]).load(.acquire),
-    );
 }

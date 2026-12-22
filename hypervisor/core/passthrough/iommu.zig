@@ -8,8 +8,10 @@ const builtin = @import("builtin");
 const atomic = @import("../atomic.zig");
 const debug = @import("../debug.zig");
 const guest_mod = @import("../guest.zig");
+const pcore = @import("../pcore.zig");
 const physmem = @import("../physmem.zig");
 const charter = @import("../sbi/charter.zig");
+const passthrough = @import("../passthrough.zig");
 
 pub const MAX_HOST_MMIO_ENTRIES: usize = 64;
 
@@ -32,6 +34,15 @@ pub const MmioRange = struct {
 };
 
 var policy_lock = atomic.SpinLock.init();
+var role_policy_lock = atomic.SpinLock.init();
+
+fn acquireRolePolicyLock() usize {
+    while (true) {
+        pcore.serviceLocalStage2Shootdown();
+        if (role_policy_lock.tryLock()) |flags| return flags;
+        std.atomic.spinLoopHint();
+    }
+}
 var forbidden_mmio: [MAX_HOST_MMIO_ENTRIES]MmioRange = @splat(.{});
 var forbidden_count: usize = 0;
 var assignable_mmio: [MAX_HOST_MMIO_ENTRIES]MmioRange = @splat(.{});
@@ -223,11 +234,17 @@ pub fn isAllowedByFdtAllowlist(host_pa: u64, size: u64) bool {
     return false;
 }
 
-fn findTreeRoot(g: *guest_mod.Guest) *guest_mod.Guest {
-    var cur = g;
+fn acquireTreeRoot(g: *guest_mod.Guest) ?*guest_mod.Guest {
+    if (guest_mod.loadGlobalRootVm()) |root| {
+        if (root.tryAcquireRef()) return root;
+    }
+    if (!g.tryAcquireRef()) return null;
+    var cur: *guest_mod.Guest = g;
     var depth: usize = 0;
     while (depth < 64) : (depth += 1) {
-        cur = cur.loadParent() orelse break;
+        const next = cur.acquireParent() orelse break;
+        cur.releaseRef();
+        cur = next;
     }
     return cur;
 }
@@ -235,7 +252,9 @@ fn findTreeRoot(g: *guest_mod.Guest) *guest_mod.Guest {
 fn subtreeHasProtectedGuest(node: *guest_mod.Guest, depth: usize) bool {
     if (depth >= 32) return true;
     if (node.loadState() == .valid and
-        (node.is_confidential or node.is_steward or node.is_standby_root))
+        (node.loadConfidential() or
+            node.loadSteward() or
+            node.loadStandbyRoot()))
     {
         return true;
     }
@@ -267,7 +286,7 @@ fn subtreeHasProtectedGuest(node: *guest_mod.Guest, depth: usize) bool {
 
 fn subtreeHasDmaTrustedGuest(node: *guest_mod.Guest, depth: usize) bool {
     if (depth >= 32) return true;
-    if (node.loadState() == .valid and node.is_dma_trusted) return true;
+    if (node.loadState() == .valid and node.loadDmaTrusted()) return true;
     var children_buf: [64]*guest_mod.Guest = undefined;
     var cnt: usize = 0;
     var overflow = false;
@@ -299,8 +318,11 @@ fn subtreeHasDmaTrustedGuest(node: *guest_mod.Guest, depth: usize) bool {
 /// exclusive with Sealed Charters and any Confidential/Steward/Standby VM.
 pub fn isDmaPassthroughPermitted(caller: *guest_mod.Guest) bool {
     if (hostHasHardwareIommu()) return true;
-    if (charter.isCharterSealed()) return false;
-    const root = guest_mod.loadGlobalRootVm() orelse findTreeRoot(caller);
+    if (charter.isCharterSealed() or charter.isSealingInProgress()) {
+        return false;
+    }
+    const root = acquireTreeRoot(caller) orelse return false;
+    defer root.releaseRef();
     if (subtreeHasProtectedGuest(root, 0)) return false;
     const s = policy_lock.lock();
     const should_warn = !warned_no_iommu;
@@ -316,180 +338,61 @@ pub fn isDmaPassthroughPermitted(caller: *guest_mod.Guest) bool {
     return true;
 }
 
-/// Returns true if an active `DMA_TRUSTED` child exists without hardware IOMMU
-/// (blocking Confidential VM creation or Charter sealing to stay fail-closed).
-pub fn hasUnisolatedDmaGuest(caller: *guest_mod.Guest) bool {
+fn hasUnisolatedDmaGuestLocked(caller: *guest_mod.Guest) bool {
     if (hostHasHardwareIommu()) return false;
-    const root = guest_mod.loadGlobalRootVm() orelse findTreeRoot(caller);
-    return subtreeHasDmaTrustedGuest(root, 0);
+    {
+        const root = acquireTreeRoot(caller) orelse return true;
+        defer root.releaseRef();
+        if (subtreeHasDmaTrustedGuest(root, 0)) return true;
+    }
+    return passthrough.hasAnyMappedMmioRegions();
 }
 
-test "DSX-005: forbidden ECAM/TPM/syscon/IOMMU & non-IOMMU mutual exclusion" {
+/// Returns true if an active `DMA_TRUSTED` child exists without hardware IOMMU
+/// (blocking Confidential VM creation or Charter sealing to stay fail-closed).
+/// Acquires `role_policy_lock` so `beginSealBarrier()` +
+/// `hasUnisolatedDmaGuest()` drains any in-flight `tryCommitGuestRoles()`.
+pub fn hasUnisolatedDmaGuest(caller: *guest_mod.Guest) bool {
+    const s = acquireRolePolicyLock();
+    defer role_policy_lock.unlock(s);
+    return hasUnisolatedDmaGuestLocked(caller);
+}
+
+/// Atomically verifies `DMA_TRUSTED` vs. `CONFIDENTIAL`/Steward/Standby mutual
+/// exclusion and commits role flags under `role_policy_lock` (GAP-012).
+pub fn tryCommitGuestRoles(
+    parent: *guest_mod.Guest,
+    child: *guest_mod.Guest,
+    want_dma_trusted: bool,
+    want_steward: bool,
+    want_standby: bool,
+    want_confidential: bool,
+    want_stake: bool,
+) bool {
+    const s = acquireRolePolicyLock();
+    defer role_policy_lock.unlock(s);
+
+    const eff_steward = child.loadSteward() or want_steward;
+    const eff_standby = child.loadStandbyRoot() or
+        (want_standby and !parent.hasParent());
+    const eff_conf = child.loadConfidential() or eff_steward or
+        eff_standby or want_confidential;
+
+    if (want_dma_trusted) {
+        if (eff_conf or !isDmaPassthroughPermitted(parent)) return false;
+    } else if (eff_conf and hasUnisolatedDmaGuestLocked(parent)) {
+        return false;
+    }
+
+    child.storeDmaTrusted(want_dma_trusted);
+    child.storeSteward(eff_steward);
+    child.storeStandbyRoot(eff_standby);
+    child.storeConfidential(eff_conf);
+    child.storeVotingStake(child.loadVotingStake() or want_stake);
+    return true;
+}
+
+test "passthrough/iommu declarations and submodule tests" {
+    _ = @import("iommu/tests.zig");
     std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const alloc = t.allocator;
-    const dt = @import("../dt.zig");
-    const boot_policy = @import("../boot/policy.zig");
-    const passthrough = @import("../passthrough.zig");
-    const vcore = @import("../vcore.zig");
-    const sbi_core = @import("../sbi.zig");
-    const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
-    const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
-    const interface = @import("interface").sbi;
-
-    passthrough.resetForTest();
-    defer passthrough.resetForTest();
-    charter.resetCharterForTest();
-    defer charter.resetCharterForTest();
-    riscv.initMockHardware();
-
-    var phys_test = try physmem.initForTest(alloc, 128);
-    defer phys_test.deinit();
-
-    // 1. Discover ECAM/IOMMU/syscon via FDT.
-    const tree = try dt.DeviceTree.init(alloc);
-    defer tree.deinit();
-    const P = dt.DeviceTreeProperty;
-    try tree.editProperty("/soc", "#address-cells", try P.fromU32(alloc, 2));
-    try tree.editProperty("/soc", "#size-cells", try P.fromU32(alloc, 2));
-    try tree.editProperty(
-        "/soc/pcie@30000000",
-        "compatible",
-        try P.fromText(alloc, "pci-host-ecam-generic"),
-    );
-    try tree.editProperty(
-        "/soc/pcie@30000000",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ 0x3000_0000, 0x1000_0000 }),
-    );
-    try tree.editProperty(
-        "/soc/iommu@20000000",
-        "compatible",
-        try P.fromText(alloc, "riscv,iommu"),
-    );
-    try tree.editProperty(
-        "/soc/iommu@20000000",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ 0x2000_0000, 0x1000 }),
-    );
-    try tree.editProperty(
-        "/soc/syscon@100000",
-        "compatible",
-        try P.fromText(alloc, "syscon"),
-    );
-    try tree.editProperty(
-        "/soc/syscon@100000",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ 0x10_0000, 0x1000 }),
-    );
-    try tree.editProperty(
-        "/soc/iopmp@21000000",
-        "compatible",
-        try P.fromText(alloc, "riscv,iopmp"),
-    );
-    try tree.editProperty(
-        "/soc/iopmp@21000000",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ 0x2100_0000, 0x1000 }),
-    );
-    try tree.editProperty(
-        "/soc/net@60000000",
-        "compatible",
-        try P.fromText(alloc, "virtio,mmio"),
-    );
-    try tree.editProperty(
-        "/soc/net@60000000",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ 0x6000_0000, 0x1000 }),
-    );
-    const saved_iommu = riscv.iommu_base;
-    defer {
-        riscv.iommu_base = saved_iommu;
-        sv39x4.policy.resetHostMmioDenylist();
-    }
-    try boot_policy.discoverHostPeripherals(tree);
-    initHardwareIommu();
-    // IOPMP must never overwrite riscv.iommu_base or activate hw_iommu_active.
-    try t.expectEqual(@as(?usize, 0x2000_0000), riscv.iommu_base);
-    try t.expect(!hostHasHardwareIommu());
-
-    // 2. Reject RW and RO passthrough to PCIe ECAM, TPM, syscon, IOMMU,
-    // IOPMP, and any unlisted MMIO address (fail-closed FDT allowlist).
-    const root = try guest_mod.createGuest(
-        alloc,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer root.deinit();
-    const pg = try physmem.allocPage();
-    try root.space.map(
-        0x8000_0000,
-        pg,
-        physmem.PageSize,
-        sv39x4.PTEFlags.leaf_rw_user,
-    );
-    physmem.decrementPageRef(pg);
-    var rvc = vcore.VirtualCore.init(0, root, 0x8000_0000, 0, .normal);
-    var tctx: riscv.ThreadContext = @splat(0);
-    const dma_child = try root.createChild(false, .riscv64, 1);
-    defer dma_child.deinit();
-    dma_child.is_dma_trusted = true;
-
-    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    const forbidden_addrs = [_]u64{
-        0x3000_0000, // PCIe ECAM
-        TPM_TIS_MMIO_BASE, // TPM 2.0 TIS
-        0x10_0000, // syscon
-        0x2000_0000, // RISC-V IOMMU control registers
-        0x2100_0000, // RISC-V IOPMP control registers
-        0x7000_0000, // Unlisted MMIO (blocked by FDT allowlist)
-    };
-    for (forbidden_addrs) |pa| {
-        for ([_]u64{
-            interface.MmioPassFlags.DMA_TRUSTED,
-            interface.MmioPassFlags.READ_ONLY,
-        }) |fl| {
-            try root.space.writeGuestStruct(
-                interface.MapChildMmioArgs,
-                0x8000_0000,
-                .{
-                    .child_id = dma_child.local_cid,
-                    .host_pa = pa,
-                    .child_gpa = 0x5000_0000,
-                    .size = 0x1000,
-                    .flags = fl,
-                },
-            );
-            passthrough.handleMapChildMmio(&rvc, &tctx, 0x8000_0000);
-            try t.expectEqual(denied, tctx[sbi_core.A0_REG]);
-        }
-    }
-
-    // 3. Without hardware IOMMU, DMA_TRUSTED is mutually exclusive with
-    // Confidential VMs and Sealed Charters (fail closed).
-    const conf = try root.createChild(false, .riscv64, 1);
-    defer conf.deinit();
-    conf.is_confidential = true;
-    try t.expect(!isDmaPassthroughPermitted(root));
-    try root.space.writeGuestStruct(interface.MapChildMmioArgs, 0x8000_0000, .{
-        .child_id = dma_child.local_cid,
-        .host_pa = 0x6000_0000,
-        .child_gpa = 0x6000_0000,
-        .size = 0x1000,
-        .flags = interface.MmioPassFlags.DMA_TRUSTED,
-    });
-    passthrough.handleMapChildMmio(&rvc, &tctx, 0x8000_0000);
-    try t.expectEqual(denied, tctx[sbi_core.A0_REG]);
-
-    // When hardware IOMMU IS active, DMA_TRUSTED + Confidential co-exist while
-    // IOMMU MMIO itself remains forbidden.
-    setHardwareIommuActiveForTest(true);
-    try t.expect(isDmaPassthroughPermitted(root));
-    passthrough.handleMapChildMmio(&rvc, &tctx, 0x8000_0000);
-    try t.expectEqual(@as(usize, 0), tctx[sbi_core.A0_REG]);
 }

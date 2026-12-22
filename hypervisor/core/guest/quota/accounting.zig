@@ -5,8 +5,39 @@
 
 const std = @import("std");
 const guest_mod = @import("../../guest.zig");
+const quota_mod = @import("../quota.zig");
 
 pub const MAX_TREE_DEPTH: usize = 256;
+
+/// Atomically snapshots inheritable quota ceilings from `p` for a new child,
+/// keeping all per-guest usage and delegation counters zeroed.
+pub fn inheritParentQuotas(p: *const guest_mod.Guest) quota_mod.QuotaSet {
+    return .{
+        .max_ram_pages = @atomicLoad(usize, &p.quotas.max_ram_pages, .acquire),
+        .max_vcpus = @atomicLoad(usize, &p.quotas.max_vcpus, .acquire),
+        .pcpu_quota_pct = @atomicLoad(u32, &p.quotas.pcpu_quota_pct, .acquire),
+        .retained_pcpu_pct = @atomicLoad(
+            u32,
+            &p.quotas.retained_pcpu_pct,
+            .acquire,
+        ),
+        .max_child_depth = @atomicLoad(
+            usize,
+            &p.quotas.max_child_depth,
+            .acquire,
+        ),
+        .current_depth = @atomicLoad(
+            usize,
+            &p.quotas.current_depth,
+            .acquire,
+        ) + 1,
+        .max_descendants = @atomicLoad(
+            usize,
+            &p.quotas.max_descendants,
+            .acquire,
+        ) -| 1,
+    };
+}
 
 pub fn atomicAddUsize(ptr: *usize, delta: usize) void {
     if (delta == 0) return;
@@ -45,6 +76,8 @@ pub fn checkQuota(
     vcpus: usize,
     depth: usize,
 ) bool {
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*const guest_mod.Guest = self;
     var hops: usize = 0;
     while (cur) |g| : (hops += 1) {
@@ -76,12 +109,17 @@ pub fn checkQuota(
         const new_desc = std.math.add(usize, used_desc, 1) catch return false;
         if (new_desc > max_desc) return false;
 
-        cur = g.loadParent();
+        const next = g.acquireParent();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
     return true;
 }
 
 pub fn checkRamQuota(self: *const guest_mod.Guest, ram_pages: usize) bool {
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*const guest_mod.Guest = self;
     var hops: usize = 0;
     while (cur) |g| : (hops += 1) {
@@ -91,12 +129,17 @@ pub fn checkRamQuota(self: *const guest_mod.Guest, ram_pages: usize) bool {
         const new_ram = std.math.add(usize, used_ram, ram_pages) catch
             return false;
         if (new_ram > max_ram) return false;
-        cur = g.loadParent();
+        const next = g.acquireParent();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
     return true;
 }
 
 pub fn checkVcpuQuota(self: *const guest_mod.Guest, vcpus: usize) bool {
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*const guest_mod.Guest = self;
     var hops: usize = 0;
     while (cur) |g| : (hops += 1) {
@@ -105,7 +148,10 @@ pub fn checkVcpuQuota(self: *const guest_mod.Guest, vcpus: usize) bool {
         const max_v = @atomicLoad(usize, &g.quotas.max_vcpus, .acquire);
         const new_v = std.math.add(usize, used_v, vcpus) catch return false;
         if (new_v > max_v) return false;
-        cur = g.loadParent();
+        const next = g.acquireParent();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
     return true;
 }
@@ -141,6 +187,12 @@ pub fn tryReserveRamQuota(
     if (ram_pages == 0) return true;
     var chain: [MAX_TREE_DEPTH]*guest_mod.Guest = undefined;
     var reserved_depth: usize = 0;
+    defer {
+        var i: usize = 1;
+        while (i < reserved_depth) : (i += 1) {
+            chain[i].releaseRef();
+        }
+    }
     var cur: ?*guest_mod.Guest = self;
     while (cur) |g| {
         if (reserved_depth >= MAX_TREE_DEPTH or
@@ -150,18 +202,20 @@ pub fn tryReserveRamQuota(
                 ram_pages,
             ))
         {
+            if (g != self) g.releaseRef();
             while (reserved_depth > 0) {
                 reserved_depth -= 1;
                 atomicSubSatUsize(
                     &chain[reserved_depth].quotas.used_ram_pages,
                     ram_pages,
                 );
+                if (reserved_depth > 0) chain[reserved_depth].releaseRef();
             }
             return false;
         }
         chain[reserved_depth] = g;
         reserved_depth += 1;
-        cur = g.loadParent();
+        cur = g.acquireParent();
     }
     return true;
 }
@@ -171,6 +225,8 @@ pub fn consumeQuota(
     ram_pages: usize,
     vcpus: usize,
 ) void {
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*guest_mod.Guest = self;
     var hops: usize = 0;
     while (cur) |g| : (hops += 1) {
@@ -193,7 +249,10 @@ pub fn consumeQuota(
                 .monotonic,
             );
         }
-        cur = g.loadParent();
+        const next = g.acquireParentAllowDying();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
 }
 
@@ -202,14 +261,109 @@ pub fn releaseQuota(
     ram_pages: usize,
     vcpus: usize,
 ) void {
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*guest_mod.Guest = self;
     var hops: usize = 0;
     while (cur) |g| : (hops += 1) {
         if (hops >= MAX_TREE_DEPTH) break;
         atomicSubSatUsize(&g.quotas.used_ram_pages, ram_pages);
         atomicSubSatUsize(&g.quotas.used_vcpus, vcpus);
-        cur = g.loadParent();
+        const next = g.acquireParentAllowDying();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
+}
+
+pub fn adjustAncestorsVcpus(
+    target: *const guest_mod.Guest,
+    delta: usize,
+    is_add: bool,
+) void {
+    var cur = target.acquireParentAllowDying();
+    var hops: usize = 0;
+    while (cur) |anc| : (hops += 1) {
+        defer anc.releaseRef();
+        if (hops >= MAX_TREE_DEPTH) break;
+        if (is_add) {
+            atomicAddUsize(&anc.quotas.used_vcpus, delta);
+        } else {
+            atomicSubSatUsize(&anc.quotas.used_vcpus, delta);
+        }
+        cur = anc.acquireParentAllowDying();
+    }
+}
+
+pub fn computeParentOwnRamPages(ceil: *guest_mod.Guest) usize {
+    const physmem = @import("../../physmem.zig");
+    var children_used: usize = 0;
+    {
+        const s = ceil.tree_lock.lock();
+        defer ceil.tree_lock.unlock(s);
+        var it = ceil.children.start;
+        while (it) |node| : (it = node.next) {
+            children_used +|= @atomicLoad(
+                usize,
+                &node.contents.quotas.used_ram_pages,
+                .monotonic,
+            );
+        }
+    }
+    const total_used = @atomicLoad(
+        usize,
+        &ceil.quotas.used_ram_pages,
+        .monotonic,
+    );
+    const raw_own = total_used -| children_used;
+    return if (ceil.space.mode == .pmp_fallback)
+        @max(raw_own, ceil.space.range_size / physmem.PageSize)
+    else
+        raw_own;
+}
+
+pub fn computeParentAvailRamPages(
+    ceil: *guest_mod.Guest,
+    target: *const guest_mod.Guest,
+) usize {
+    const physmem = @import("../../physmem.zig");
+    var children_used: usize = 0;
+    {
+        const s = ceil.tree_lock.lock();
+        defer ceil.tree_lock.unlock(s);
+        var it = ceil.children.start;
+        while (it) |node| : (it = node.next) {
+            children_used +|= @atomicLoad(
+                usize,
+                &node.contents.quotas.used_ram_pages,
+                .monotonic,
+            );
+        }
+    }
+    const total_used = @atomicLoad(
+        usize,
+        &ceil.quotas.used_ram_pages,
+        .monotonic,
+    );
+    const raw_own = total_used -| children_used;
+    const own_used = if (ceil.space.mode == .pmp_fallback)
+        @max(raw_own, ceil.space.range_size / physmem.PageSize)
+    else
+        raw_own;
+    const del_ram =
+        @atomicLoad(usize, &ceil.quotas.delegated_ram_pages, .acquire);
+    const tgt_com =
+        @atomicLoad(usize, &target.quotas.committed_ram_pages, .acquire);
+    const other_del = del_ram -| tgt_com;
+    const tgt_used = @atomicLoad(
+        usize,
+        &target.quotas.used_ram_pages,
+        .monotonic,
+    );
+    const other_com = @max(other_del, children_used -| tgt_used);
+    const ceil_max =
+        @atomicLoad(usize, &ceil.quotas.max_ram_pages, .acquire);
+    return ceil_max -| (own_used +| other_com);
 }
 
 test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
@@ -217,7 +371,6 @@ test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
     const t = std.testing;
     const physmem = @import("../../physmem.zig");
     const scheduler = @import("../../scheduler.zig");
-    const quota_mod = @import("../quota.zig");
     scheduler.init();
     scheduler.initCpu();
     quota_mod.resetGuestManagerForTest();
@@ -247,4 +400,17 @@ test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
     try t.expectEqual(@as(usize, 5), p.quotas.used_ram_pages);
     releaseQuota(c, 5, 0);
     try t.expectEqual(@as(usize, 0), c.quotas.used_ram_pages);
+
+    // GAP-011: lowering a child's max_vcpus below its current vCPU count or
+    // used_vcpus must be denied rather than leaking ancestor vCPU quota.
+    try p.setQuota(.{ .target_cid = c.local_cid, .max_vcpus = 3 });
+    try t.expectEqual(@as(usize, 3), c.getVcoreCount());
+    try t.expectEqual(@as(usize, 3), p.quotas.used_vcpus);
+    try t.expectError(
+        error.AccessDenied,
+        p.setQuota(.{ .target_cid = c.local_cid, .max_vcpus = 1 }),
+    );
+    try t.expectEqual(@as(usize, 3), c.quotas.used_vcpus);
+    c.terminateWithCode(0);
+    try t.expectEqual(@as(usize, 0), p.quotas.used_vcpus);
 }

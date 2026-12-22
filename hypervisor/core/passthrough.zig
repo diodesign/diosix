@@ -12,6 +12,7 @@ const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const interface = @import("interface").sbi;
 const sbi_core = @import("sbi.zig");
+const charter = @import("sbi/charter.zig");
 const ipc = @import("sbi/ipc.zig");
 
 pub const iommu = @import("passthrough/iommu.zig");
@@ -115,9 +116,8 @@ fn overlapsHostForbidden(
             return true;
         }
     }
-    if (riscv.uart_base) |b| {
-        const up = std.mem.alignBackward(usize, b, physmem.PageSize);
-        if (rangesOverlap(host_pa, size, up, physmem.PageSize)) return true;
+    if (physmem.hostUartRegion()) |u_reg| {
+        if (rangesOverlap(host_pa, size, u_reg.base, u_reg.size)) return true;
     }
     if (riscv.test_device_base) |b| {
         const tp = std.mem.alignBackward(usize, b, physmem.PageSize);
@@ -162,7 +162,7 @@ pub fn handleMapChildMmio(
 ) void {
     const parent = vc.getGuest();
     const F = interface.MmioPassFlags;
-    if (guest_mod.containment_mod.effectiveContainmentMode(parent) == .jail) {
+    if (guest_mod.containment_mod.effectiveContainmentMode(parent) != .normal) {
         guest_mod.tripwire_mod.recordUntrustedSbiViolation(
             parent,
             interface.DIOSIX.MAP_CHILD_MMIO,
@@ -227,7 +227,7 @@ pub fn handleMapChildMmio(
             );
         }
         const can_hpa = can_delegate and
-            child.is_dma_trusted and child.space.is_ram_allocated;
+            child.loadDmaTrusted() and child.space.is_ram_allocated;
         args.child_gpa = child.space.base_gpa;
         args.size = child.space.range_size;
         args.host_pa = if (can_hpa) child.space.base_hpa else 0;
@@ -270,9 +270,9 @@ pub fn handleMapChildMmio(
         if (!isDmaPassthroughPermitted(parent)) {
             return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         }
-        // DSX-005: Require `child.is_dma_trusted` on BOTH writable and
+        // DSX-005: Require `child.loadDmaTrusted()` on BOTH writable and
         // READ_ONLY host MMIO to prevent clear-on-read register side effects.
-        if (!child.is_dma_trusted or (!is_ro and !flag_dma)) {
+        if (!child.loadDmaTrusted() or (!is_ro and !flag_dma)) {
             return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         }
     }
@@ -285,6 +285,17 @@ pub fn handleMapChildMmio(
     const s = mmio_lock.lock();
     defer mmio_lock.unlock(s);
     if (child.loadState() != .valid) {
+        return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    }
+    // DSX-005 / GAP-012: Re-verify DMA_TRUSTED and seal state under mmio_lock
+    // without walking the guest tree or dropping Guest refs under mmio_lock
+    // (tryCommitGuestRoles blocks protected VMs whenever DMA_TRUSTED or
+    // hasAnyMappedMmioRegions() is true).
+    if (!hostHasHardwareIommu() and
+        (!child.loadDmaTrusted() or
+            charter.isCharterSealed() or
+            charter.isSealingInProgress()))
+    {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
 
@@ -340,6 +351,15 @@ pub fn handleMapChildMmio(
         .read_only = is_ro,
     };
     sbi_core.setResult(vc, ctx, sbi_core.SBI_SUCCESS, 0);
+}
+
+pub fn hasAnyMappedMmioRegions() bool {
+    const s = mmio_lock.lock();
+    defer mmio_lock.unlock(s);
+    for (&mmio_regions) |*r| {
+        if (r.active or r.releasing) return true;
+    }
+    return false;
 }
 
 pub fn releaseAllForGuest(g: *guest_mod.Guest) void {

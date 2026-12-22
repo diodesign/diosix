@@ -253,8 +253,9 @@ pub fn translateBlock(
                 {
                     break;
                 }
-                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitLoad(self, tb, off, pc, Op.FLW, d.rd, d.rs1, d.offset);
+                emit_fp.emitMarkFsDirty(tb, off);
+                tb.writes_fp = true;
             },
             .fld => |d| {
                 const misa_d: u32 = @truncate(riscv.IsaExtension.d);
@@ -264,8 +265,9 @@ pub fn translateBlock(
                 {
                     break;
                 }
-                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitLoad(self, tb, off, pc, Op.FLD, d.rd, d.rs1, d.offset);
+                emit_fp.emitMarkFsDirty(tb, off);
+                tb.writes_fp = true;
             },
 
             .sw => |d| {
@@ -285,7 +287,6 @@ pub fn translateBlock(
                 {
                     break;
                 }
-                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitStore(self, tb, off, pc, Op.FSW, d.rs1, d.rs2, d.offset);
             },
             .fsd => |d| {
@@ -296,7 +297,6 @@ pub fn translateBlock(
                 {
                     break;
                 }
-                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emitStore(self, tb, off, pc, Op.FSD, d.rs1, d.rs2, d.offset);
             },
 
@@ -321,8 +321,11 @@ pub fn translateBlock(
                 {
                     break;
                 }
-                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
                 emit_fp.emitFpOp(tb, off, d);
+                if (emit_fp.fpOpWritesFpState(d)) {
+                    emit_fp.emitMarkFsDirty(tb, off);
+                    tb.writes_fp = true;
+                }
             },
 
             .lr_w, .sc_w => break,

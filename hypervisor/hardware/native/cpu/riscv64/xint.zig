@@ -118,8 +118,6 @@ const MAX_TRAP_LOGS = 100;
 const TRAP_LOOP_WARN_THRESHOLD: usize = 2;
 const TRAP_LOOP_HARD_LIMIT: usize = 64;
 
-pub var total_trap_count: usize = 0;
-
 /// Decode `mcause` and return an `IRQ` structure.
 fn dispatch(context: *riscv.ThreadContext) IRQ {
     const mcause = riscv.readMcause();
@@ -157,10 +155,12 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
 
     const cpu = pcore.this();
     var active_stopped = false;
-    if (cpu.active_vcore) |vc_raw| {
+    if (cpu.loadActiveVcore()) |vc_raw| {
         const vc_chk: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-        if (vc_chk.state == .stopped or vc_chk.getGuest().state != .valid) {
-            vc_chk.state = .stopped;
+        if (vc_chk.getState() == .stopped or
+            vc_chk.getGuest().loadState() != .valid)
+        {
+            vc_chk.setState(.stopped);
             active_stopped = true;
         }
     }
@@ -193,16 +193,16 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
                     cpu.trap_loop_count,
                 },
             );
-            if (cpu.active_vcore) |vc_raw| {
+            if (cpu.loadActiveVcore()) |vc_raw| {
                 const vc_term: *vcore.VirtualCore =
                     @ptrCast(@alignCast(vc_raw));
-                if (!vc_term.getGuest().has_host_passthrough) {
+                if (!vc_term.getGuest().hasHostPassthrough()) {
                     const g = vc_term.getGuest();
                     if (g.isActiveRoot()) {
                         sbi.terminateOrRestart(g, 1);
                     } else {
                         g.terminate();
-                        vc_term.state = .stopped;
+                        vc_term.setState(.stopped);
                     }
                 }
             }
@@ -266,7 +266,7 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
 
     const is_guest = irq.privilege_mode != .machine;
     if (is_guest) {
-        if (pcpu.active_vcore) |vc_raw| {
+        if (pcpu.loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
             saveGuestStateFromHardware(vc, context, irq.pc);
         }
@@ -276,10 +276,12 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
 
     var skip_guest_exception = false;
     if (is_guest) {
-        if (pcpu.active_vcore) |vc_raw| {
+        if (pcpu.loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-            if (vc.state == .stopped or vc.getGuest().state != .valid) {
-                vc.state = .stopped;
+            if (vc.getState() == .stopped or
+                vc.getGuest().loadState() != .valid)
+            {
+                vc.setState(.stopped);
                 skip_guest_exception = true;
             }
         }
@@ -299,17 +301,17 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
     }
 
     if (is_guest) {
-        if (pcpu.active_vcore) |vc_raw| {
+        if (pcpu.loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
             var next_timer: u64 = riscv.TIMER_INFINITY;
             const woke_blocked =
                 interrupt.wakeExpiredBlockedVCores(pcpu, &next_timer);
-            const is_stopped =
-                vc.state == .stopped or vc.getGuest().state != .valid;
-            if (is_stopped) vc.state = .stopped;
+            const is_stopped = vc.getState() == .stopped or
+                vc.getGuest().loadState() != .valid;
+            if (is_stopped) vc.setState(.stopped);
             const local_waiting =
                 @atomicLoad(usize, &pcpu.run_queue_count, .acquire) > 0 and
-                !vc.guest.has_host_passthrough;
+                !vc.guest.hasHostPassthrough();
             const slice_expired = (riscv.readTime() -%
                 @atomicLoad(u64, &vc.last_dispatched_time, .monotonic)) >=
                 riscv.TIMESLICE_TICKS;
@@ -319,11 +321,11 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
         }
     }
 
-    if (pcpu.active_vcore == null) {
+    if (pcpu.loadActiveVcore() == null) {
         runIdleLoop(pcpu);
     }
 
-    if (pcpu.active_vcore) |vc_raw| {
+    if (pcpu.loadActiveVcore()) |vc_raw| {
         const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
         @memcpy(context, vc.getNativeContext());
         pcore.contextSwitch(vc);

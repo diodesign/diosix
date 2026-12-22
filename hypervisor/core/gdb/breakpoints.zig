@@ -133,8 +133,8 @@ pub var sw_breakpoints: BreakpointTable = .{};
 
 pub fn isProtectedGuest(vc: *const vcore.VirtualCore) bool {
     const charter = @import("../sbi/charter.zig");
-    return vc.guest.is_confidential or
-        ((vc.guest.is_steward or vc.guest.is_standby_root) and
+    return vc.guest.loadConfidential() or
+        ((vc.guest.loadSteward() or vc.guest.loadStandbyRoot()) and
             charter.isCharterSealed());
 }
 

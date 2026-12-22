@@ -38,7 +38,6 @@ pub fn deliverToChildUpstream(
     target: *guest_mod.Guest,
     frame: []const u8,
 ) void {
-    const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
     if (frame.len < ETH_HEADER_LEN or frame.len > guest_mod.MAX_PACKET_LEN) {
         return;
     }
@@ -56,13 +55,7 @@ pub fn deliverToChildUpstream(
                 while (it) |node| : (it = node.next) {
                     const vc = node.contents;
                     if (vc.exec_path == .native) {
-                        _ = @atomicRmw(
-                            usize,
-                            &vc.getNativeMachine().hvip,
-                            .Or,
-                            riscv.HVIP.VSEIP,
-                            .acq_rel,
-                        );
+                        vc.pending_vseip.store(true, .release);
                         if (!builtin.is_test) {
                             if (vc.getRunningCpu()) |cpu| {
                                 pcore.sendIpiToCpu(cpu);
@@ -363,7 +356,6 @@ pub fn routeVsockPacket(
     authentic_hdr.len = @truncate(payload.len);
     const delivered = tgt.vsock.deliverRxPacket(&authentic_hdr, payload);
     if (delivered) {
-        const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
         tgt.pic.setPending(emulation.IRQ_VIRTIO_VSOCK);
         {
             const vs = tgt.vcores_lock.lock();
@@ -372,13 +364,7 @@ pub fn routeVsockPacket(
             while (it) |node| : (it = node.next) {
                 const vc = node.contents;
                 if (vc.exec_path == .native) {
-                    _ = @atomicRmw(
-                        usize,
-                        &vc.getNativeMachine().hvip,
-                        .Or,
-                        riscv.HVIP.VSEIP,
-                        .acq_rel,
-                    );
+                    vc.pending_vseip.store(true, .release);
                     if (!builtin.is_test) {
                         if (vc.getRunningCpu()) |cpu| {
                             pcore.sendIpiToCpu(cpu);

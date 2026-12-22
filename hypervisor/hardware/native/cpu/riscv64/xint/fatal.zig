@@ -22,7 +22,7 @@ pub fn handleGuestCrash(
     context: *riscv.ThreadContext,
 ) void {
     const g = vc.getGuest();
-    if (!g.has_host_passthrough) {
+    if (!g.hasHostPassthrough()) {
         if (g.isActiveRoot()) {
             sbi.terminateOrRestart(g, 1);
         } else {
@@ -41,10 +41,10 @@ pub fn fatalException(
 ) void {
     if (irq.privilege_mode != .machine) {
         const pcpu = pcore.this();
-        if (pcpu.active_vcore) |vc_raw| {
+        if (pcpu.loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
             const g = vc.getGuest();
-            if (!g.has_host_passthrough) {
+            if (!g.hasHostPassthrough()) {
                 debug.printf(
                     "\nChild guest VM (ID {}) crashed at PC 0x{x} " ++
                         "(cause: {s}, MTVAL: 0x{x}). Terminating subtree.\n",
@@ -135,11 +135,11 @@ pub fn fatalException(
     } else {
         debug.printf("Guest environment crashed. Terminating subtree.\n", .{});
         const pcpu = pcore.this();
-        if (pcpu.active_vcore) |vc_raw| {
+        if (pcpu.loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
             const g = vc.getGuest();
             sbi.terminateOrRestart(g, 1);
-            if (g.has_host_passthrough) {
+            if (g.hasHostPassthrough()) {
                 debug.printf("Root VM crashed. Halting host.\n", .{});
                 pcore.parkOtherCores();
                 while (true) {

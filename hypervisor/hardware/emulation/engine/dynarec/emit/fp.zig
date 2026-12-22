@@ -11,14 +11,22 @@
 const std = @import("std");
 const decoder_rv32 = @import("../../decoders/rv32.zig");
 const rv64 = @import("../../emitters/rv64.zig");
+const vcpu_mod = @import("../../../vcpu.zig");
 const block_mod = @import("../block.zig");
 const cache_mod = @import("../cache.zig");
 
 const TranslationBlock = block_mod.TranslationBlock;
 const T0 = block_mod.HOST_REG_T0;
+const T1 = block_mod.HOST_REG_T1;
 const S11 = block_mod.HOST_REG_S11;
 const OFF_T0 = block_mod.VCPU_OFF_T0;
+const OFF_T1 = block_mod.VCPU_OFF_T1;
 const OFF_S11 = block_mod.VCPU_OFF_S11;
+
+const FS_DIRTY_UIMM: i20 = @intCast(vcpu_mod.MSTATUS_FS_DIRTY_U32 >> 12);
+comptime {
+    std.debug.assert((vcpu_mod.MSTATUS_FS_DIRTY_U32 & 0xfff) == 0);
+}
 
 const RD_SHIFT: u5 = 7;
 const RS1_SHIFT: u5 = 15;
@@ -36,6 +44,27 @@ inline fn rewriteRd(raw: u32, new_rd: u5) u32 {
 
 inline fn rewriteRs1(raw: u32, new_rs1: u5) u32 {
     return (raw & ~RS1_FIELD_MASK) | (@as(u32, new_rs1) << RS1_SHIFT);
+}
+
+/// Returns true if an RV32F/RV32D instruction writes FP registers or `fcsr`.
+/// `fmv.x.w` and `fclass.*` (`op5 == 0x1c`) only read FP state.
+pub fn fpOpWritesFpState(d: decoder_rv32.FpOpType) bool {
+    if (d.reg_class != .int_rd) return true;
+    const op5: u5 = @truncate((d.raw >> 27) & 0x1f);
+    return op5 != 0x1c;
+}
+
+/// Emit runtime `vcpu.mstatus |= MSTATUS_FS_DIRTY_U32` so cached JIT blocks
+/// transition `mstatus.FS` from `INITIAL`/`CLEAN` to `DIRTY` on execution.
+pub fn emitMarkFsDirty(tb: *TranslationBlock, off: *usize) void {
+    emit(tb, off, rv64.sd(S11, T0, OFF_T0));
+    emit(tb, off, rv64.sd(S11, T1, OFF_T1));
+    emit(tb, off, rv64.lwu(T0, S11, block_mod.VCPU_OFF_MSTATUS));
+    emit(tb, off, rv64.lui(T1, FS_DIRTY_UIMM));
+    emit(tb, off, rv64.or_(T0, T0, T1));
+    emit(tb, off, rv64.sw(S11, T0, block_mod.VCPU_OFF_MSTATUS));
+    emit(tb, off, rv64.ld(T1, S11, OFF_T1));
+    emit(tb, off, rv64.ld(T0, S11, OFF_T0));
 }
 
 /// Emit a strictly decoded RV32F/RV32D `OP-FP` or `FMA` instruction safely.

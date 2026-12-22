@@ -32,6 +32,7 @@ pub var test_henvcfg: usize = 0;
 pub var test_hfence_gvma_all_count: usize = 0;
 pub var test_hfence_gvma_vmid_count: usize = 0;
 pub var test_hfence_gvma_gpa_count: usize = 0;
+pub var test_fence_i_count: usize = 0;
 pub var hgatp_vmid_max: u16 = 4095;
 
 pub fn resetMockCsrs() void {
@@ -50,6 +51,7 @@ pub fn resetMockCsrs() void {
     test_hfence_gvma_all_count = 0;
     test_hfence_gvma_vmid_count = 0;
     test_hfence_gvma_gpa_count = 0;
+    test_fence_i_count = 0;
     hgatp_vmid_max = 4095;
 }
 
@@ -68,7 +70,10 @@ pub inline fn fence() void {
 }
 
 pub inline fn flushIcache() void {
-    if (is_test) return;
+    if (is_test) {
+        test_fence_i_count += 1;
+        return;
+    }
     asm volatile ("fence.i");
 }
 

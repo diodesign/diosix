@@ -57,8 +57,8 @@ test "DSX-029: refcounted acquireStandbyRoot & failover capacity pre-check" {
     const steward = try root.createChild(true, .riscv64, 1);
     defer steward.deinit();
     steward.is_steward = true;
-    steward.initial_entry_point = 0xe0000000;
-    steward.initial_dtb_ptr = 0xe0100000;
+    @atomicStore(usize, &steward.initial_entry_point, 0xe0000000, .release);
+    @atomicStore(usize, &steward.initial_dtb_ptr, 0xe0100000, .release);
 
     try failover.resetSteward(steward, 0);
     try testing.expectEqual(@as(usize, 1), steward.steward_reset_count);

@@ -213,6 +213,11 @@ pub const Engine = struct {
             &self.vcpu.regs,
             @intFromPtr(tb.host_code.ptr),
         );
+        if (comptime !builtin.target.cpu.arch.isRISCV()) {
+            if (tb.writes_fp) {
+                self.vcpu.mstatus |= vcpu_mod.MSTATUS_FS_DIRTY_U32;
+            }
+        }
         vcpu_mod.saveHostFpToVcpu(self.vcpu);
         const ret_pc = @as(u32, @truncate(raw_ret));
         // Conservative count estimate using 16-bit RVC minimum size.
@@ -302,8 +307,10 @@ pub const Engine = struct {
             self.history_idx += 1;
             self.last_pc = pc_before;
 
-            if (self.bus.syncDeviceIrqs()) {
+            if (self.bus.syncDeviceIrqsForHart(@intCast(self.vcpu.id))) {
                 self.vcpu.setMipBit(riscv.MIP.SEIP_BIT);
+            } else {
+                self.vcpu.clearMipBit(riscv.MIP.SEIP_BIT);
             }
 
             // Check if supervisor interrupts can be delivered.
@@ -430,6 +437,7 @@ test "Dynarec RV32A atomic and inlined SoftTLB fast-path emission" {
     _ = @import("tests/instruction.zig");
     _ = @import("tests/privilege.zig");
     _ = @import("tests/security.zig");
+    _ = @import("tests/regression.zig");
     var vcpu = vcpu_mod.VCpu{ .id = 0, .pc = 0x8000_0000 };
     var tlb: softtlb_mod.SoftTlb = undefined;
     tlb.initOnPtr(0x8000_0000, 0x8000_0000, 4096);

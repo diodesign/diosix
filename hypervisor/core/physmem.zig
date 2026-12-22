@@ -82,6 +82,7 @@ pub const collectMmodePrivateRegions = regions_mod.collectMmodePrivateRegions;
 pub const getRamBase = regions_mod.getRamBase;
 pub const isManaged = regions_mod.isManaged;
 pub const isMmio = regions_mod.isMmio;
+pub const hostUartRegion = regions_mod.hostUartRegion;
 pub const isHostUart = regions_mod.isHostUart;
 pub const isHypervisorMemory = regions_mod.isHypervisorMemory;
 pub const isRam = regions_mod.isRam;

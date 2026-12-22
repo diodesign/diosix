@@ -210,13 +210,96 @@ pub fn processQueueLocked(self: *vblk.VirtioBlk) void {
         bus.pushVirtqUsed(mem, q, head_idx, total_written);
     }
 
-    _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+    if (processed > 0 and bus.virtqShouldInterrupt(mem, q)) {
+        _ = @atomicRmw(u32, &self.interrupt_status, .Or, 1, .seq_cst);
+    }
 }
 
-test "vblk/io: caps excessive per-descriptor I/O with IOERR" {
-    std.testing.refAllDecls(@This());
-    try std.testing.expectEqual(
+test "vblk/io: caps excessive per-descriptor I/O & guards IRQ assertion" {
+    const testing = std.testing;
+    testing.refAllDecls(@This());
+    try testing.expectEqual(
         @as(usize, 4 * 1024 * 1024),
         MAX_IO_BYTES_PER_NOTIFY,
     );
+
+    const MockRam = struct {
+        buf: [0x10000]u8 = @splat(0),
+
+        fn read(ctx: *anyopaque, gpa: u64, dst: []u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const end = std.math.add(u64, gpa, dst.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(dst, s.buf[@intCast(gpa)..@intCast(end)]);
+            return true;
+        }
+
+        fn write(ctx: *anyopaque, gpa: u64, src: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const end = std.math.add(u64, gpa, src.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(s.buf[@intCast(gpa)..@intCast(end)], src);
+            return true;
+        }
+    };
+
+    var ram = MockRam{};
+    const mem = MemoryAccessor{
+        .ctx = &ram,
+        .readFn = MockRam.read,
+        .writeFn = MockRam.write,
+    };
+    var blk = vblk.VirtioBlk.init(0, mem);
+    blk.configureBacking(0x8000, 4096, false);
+    blk.queues[vblk.QUEUE_INDEX_REQ] = .{
+        .ready = true,
+        .desc_gpa = 0x1000,
+        .driver_gpa = 0x2000,
+        .device_gpa = 0x3000,
+    };
+
+    // Empty notify (processed == 0) must NOT assert interrupt_status.
+    blk.processQueue();
+    try testing.expectEqual(@as(u32, 0), blk.interrupt_status);
+
+    // Flush request with VIRTQ_AVAIL_F_NO_INTERRUPT must NOT assert IRQ.
+    const req = VirtioBlkReqHdr{
+        .req_type = vblk.VIRTIO_BLK_T_FLUSH,
+        .ioprio = 0,
+        .sector = 0,
+    };
+    _ = mem.write(0x4000, std.mem.asBytes(&req));
+    const d0 = VirtqDesc{
+        .addr = 0x4000,
+        .len = @sizeOf(VirtioBlkReqHdr),
+        .flags = bus.VIRTQ_DESC_F_NEXT,
+        .next = 1,
+    };
+    const d1 = VirtqDesc{
+        .addr = 0x4100,
+        .len = 1,
+        .flags = bus.VIRTQ_DESC_F_WRITE,
+        .next = 0,
+    };
+    _ = mem.write(0x1000, std.mem.asBytes(&d0));
+    _ = mem.write(0x1010, std.mem.asBytes(&d1));
+    const no_irq = bus.VIRTQ_AVAIL_F_NO_INTERRUPT;
+    const h0: u16 = 0;
+    const avail1: u16 = 1;
+    _ = mem.write(0x2000, std.mem.asBytes(&no_irq));
+    _ = mem.write(0x2004, std.mem.asBytes(&h0));
+    _ = mem.write(0x2002, std.mem.asBytes(&avail1));
+    ram.buf[0x4100] = 0xff;
+    blk.processQueue();
+    try testing.expectEqual(vblk.VIRTIO_BLK_S_OK, ram.buf[0x4100]);
+    try testing.expectEqual(@as(u32, 0), blk.interrupt_status);
+
+    // Clearing VIRTQ_AVAIL_F_NO_INTERRUPT asserts IRQ on next request.
+    const allow_irq: u16 = 0;
+    const avail2: u16 = 2;
+    _ = mem.write(0x2000, std.mem.asBytes(&allow_irq));
+    _ = mem.write(0x2006, std.mem.asBytes(&h0));
+    _ = mem.write(0x2002, std.mem.asBytes(&avail2));
+    blk.processQueue();
+    try testing.expect((blk.interrupt_status & 1) != 0);
 }

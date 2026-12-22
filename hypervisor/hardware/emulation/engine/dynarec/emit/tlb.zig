@@ -177,7 +177,7 @@ pub fn emitLoadFromT0(
     } else if (op == MemOp.FLD) {
         emit(tb, off, rv64.fld(rd, T0, 0));
     } else {
-        const dest: u5 = if (rd == T0 or rd == T1 or rd == S11)
+        const dest: u5 = if (rd == 0 or rd == T0 or rd == T1 or rd == S11)
             dest_if_pinned
         else
             rd;
@@ -310,7 +310,6 @@ pub fn emitSoftTlbLoad(
     rs1: u5,
     imm: i12,
 ) void {
-    if (rd == 0 and op != MemOp.FLW and op != MemOp.FLD) return;
     emit(tb, off, rv64.sd(S11, T0, OFF_T0));
     emit(tb, off, rv64.sd(S11, T1, OFF_T1));
     emitSoftTlbLoadBody(tlb_addr, tb, off, current_pc, op, rd, rs1, imm);
@@ -326,7 +325,6 @@ pub fn emitSoftTlbLoadBody(
     rs1: u5,
     imm: i12,
 ) void {
-    if (rd == 0 and op != MemOp.FLW and op != MemOp.FLD) return;
     const len = memOpBytes(op);
     const patches = emitTagCheck(tb, off, tlb_addr, rs1, imm, len);
 
@@ -464,5 +462,18 @@ test "emit_tlb SoftTLB atomic rs1=6 reload" {
     );
     const insn3 = std.mem.readInt(u32, tb.host_code[12..16], .little);
     try std.testing.expectEqual(rv64.addiw(5, 5, 0), insn3);
+
+    // GAP-020: rd == 0 integer loads must emit translation + scratch T1 load.
+    const before_x0 = off;
+    emitSoftTlbLoad(0, tb, &off, 0x8000_0004, MemOp.LW, 0, 10, 0);
+    try std.testing.expect(off > before_x0);
+    const exp_load = rv64.lw(T1, T0, 0);
+    var saw_scratch_load = false;
+    var p = before_x0;
+    while (p < off) : (p += 4) {
+        const w = std.mem.readInt(u32, tb.host_code[p..][0..4], .little);
+        if (w == exp_load) saw_scratch_load = true;
+    }
+    try std.testing.expect(saw_scratch_load);
     std.testing.refAllDecls(@This());
 }

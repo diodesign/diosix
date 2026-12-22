@@ -22,6 +22,7 @@ const SV32_VPN1_SHIFT = softtlb_mod.SV32_VPN1_SHIFT;
 const SV32_VPN_MASK = softtlb_mod.SV32_VPN_MASK;
 const SV32_PPN_SHIFT = softtlb_mod.SV32_PPN_SHIFT;
 const SV32_PPN1_PTE_SHIFT = softtlb_mod.SV32_PPN1_PTE_SHIFT;
+const SV32_PPN1_MASK = softtlb_mod.SV32_PPN1_MASK;
 const SV32_PTE_PPN_MASK = softtlb_mod.SV32_PTE_PPN_MASK;
 const SV32_PTE_PPN0_MASK = softtlb_mod.SV32_PTE_PPN0_MASK;
 const SV32_SUPERPAGE_SIZE = softtlb_mod.SV32_SUPERPAGE_SIZE;
@@ -105,6 +106,7 @@ pub fn getDirectMappingRegion(
     self: *SoftTlb,
     vaddr: u32,
 ) ?DirectMappingRegion {
+    if (self.isMprvActive()) return null;
     const satp_mode = (self.satp >> SV32_SATP_MODE_SHIFT) & 1;
     if (satp_mode == 0 or self.privilege_mode == riscv.PRIV_MACHINE) {
         if (self.guest_gpa_base > std.math.maxInt(u32)) return null;
@@ -168,6 +170,16 @@ fn isMmioStatic(addr: usize) bool {
     return bus_mod.Bus.isMmioAddr(a32);
 }
 
+fn isMmioAddr64(addr: u64) bool {
+    const a32 = std.math.cast(u32, addr) orelse return false;
+    return bus_mod.Bus.isMmioAddr(a32);
+}
+
+fn translateGpa64ToHpa(self: *SoftTlb, gpa: u64) ?usize {
+    const gpa_usize = std.math.cast(usize, gpa) orelse return null;
+    return self.translateGpaToHpa(gpa_usize);
+}
+
 pub fn translateFull(
     self: *SoftTlb,
     vaddr: u32,
@@ -180,15 +192,17 @@ pub fn translateFull(
         return cached;
     }
 
+    const mprv_active = self.isMprvActive();
+    const eff_priv = self.effectivePrivilege(is_exec);
     const satp_mode = (self.satp >> SV32_SATP_MODE_SHIFT) & 1;
-    if (satp_mode == 0 or self.privilege_mode == riscv.PRIV_MACHINE) {
+    if (satp_mode == 0 or eff_priv == riscv.PRIV_MACHINE) {
         const hpa = self.translateGpaToHpa(vaddr) orelse
             (fallbackIdentity(self, vaddr) orelse return null);
 
-        if (!isMmioStatic(hpa)) {
+        if (!mprv_active and !isMmioStatic(hpa)) {
             const page = vaddr >> PAGE_SHIFT;
             var flags: u8 = PTE.VRWX;
-            if (self.privilege_mode == riscv.PRIV_USER) flags |= PTE.U;
+            if (eff_priv == riscv.PRIV_USER) flags |= PTE.U;
 
             self.entries[page & TLB_MASK] = .{
                 .guest_vaddr_page = page,
@@ -200,14 +214,14 @@ pub fn translateFull(
         return hpa;
     }
 
-    // Sv32 Page Table Walk.
-    const root_ppn = @as(usize, self.satp) & SV32_SATP_PPN_MASK;
-    const root_gpa = self.ppnToGpa(root_ppn);
-    const vpn1 = (vaddr >> SV32_VPN1_SHIFT) & SV32_VPN_MASK;
-    const pte1_gpa = root_gpa +% (vpn1 * @sizeOf(u32));
-    const pte1_hpa = self.translateGpaToHpa(pte1_gpa) orelse return null;
+    // Sv32 Page Table Walk (preserving full 34-bit physical addresses).
+    const root_ppn: u64 = @as(u64, self.satp) & SV32_SATP_PPN_MASK;
+    const root_gpa: u64 = root_ppn << PAGE_SHIFT;
+    const vpn1: u64 = (vaddr >> SV32_VPN1_SHIFT) & SV32_VPN_MASK;
+    const pte1_gpa: u64 = root_gpa +% (vpn1 * @sizeOf(u32));
+    const pte1_hpa = translateGpa64ToHpa(self, pte1_gpa) orelse return null;
 
-    const pte1_ptr = @as(*align(4) const u32, @ptrFromInt(pte1_hpa));
+    const pte1_ptr = @as(*align(4) u32, @ptrFromInt(pte1_hpa));
     const pte1 = @atomicLoad(u32, pte1_ptr, .acquire);
 
     if (!PTE.isValid(pte1)) {
@@ -216,20 +230,27 @@ pub fn translateFull(
         return null;
     }
 
-    var final_gpa: usize = 0;
+    var final_gpa: u64 = 0;
     var pte_flags: u8 = PTE.V;
-    var superpage_ppn1: ?usize = null;
+    var leaf_pte_ptr: *align(4) u32 = pte1_ptr;
+    var leaf_pte: u32 = pte1;
+    var superpage_ppn1: ?u64 = null;
 
     if (PTE.isPointer(pte1)) {
-        const pte0_ppn =
-            (@as(usize, pte1) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
-        const pte0_table_gpa = self.ppnToGpa(pte0_ppn);
-        const vpn0 = (vaddr >> PAGE_SHIFT) & SV32_VPN_MASK;
-        const pte0_gpa = pte0_table_gpa +% (vpn0 * @sizeOf(u32));
-        const pte0_hpa =
-            self.translateGpaToHpa(pte0_gpa) orelse return null;
+        // Sv32 spec: non-leaf PTEs must have reserved U, A, D bits cleared.
+        if ((pte1 & PTE.NON_LEAF_RESERVED_MASK) != 0) {
+            self.last_null_vaddr = vaddr;
+            self.last_null_pte1 = pte1;
+            return null;
+        }
+        const pte0_ppn: u64 =
+            (@as(u64, pte1) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
+        const pte0_table_gpa: u64 = pte0_ppn << PAGE_SHIFT;
+        const vpn0: u64 = (vaddr >> PAGE_SHIFT) & SV32_VPN_MASK;
+        const pte0_gpa: u64 = pte0_table_gpa +% (vpn0 * @sizeOf(u32));
+        const pte0_hpa = translateGpa64ToHpa(self, pte0_gpa) orelse return null;
 
-        const pte0_ptr = @as(*align(4) const u32, @ptrFromInt(pte0_hpa));
+        const pte0_ptr = @as(*align(4) u32, @ptrFromInt(pte0_hpa));
         const pte0 = @atomicLoad(u32, pte0_ptr, .acquire);
 
         if (!PTE.isValid(pte0) or PTE.isPointer(pte0)) {
@@ -239,34 +260,27 @@ pub fn translateFull(
             return null;
         }
 
-        const page_ppn =
-            (@as(usize, pte0) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
-        final_gpa = self.ppnToGpa(page_ppn) | (vaddr & PAGE_OFFSET_MASK);
+        const page_ppn: u64 =
+            (@as(u64, pte0) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
+        final_gpa = (page_ppn << PAGE_SHIFT) |
+            @as(u64, vaddr & PAGE_OFFSET_MASK);
         pte_flags = @truncate(pte0 & PTE.FLAGS_MASK);
+        leaf_pte_ptr = pte0_ptr;
+        leaf_pte = pte0;
     } else {
-        // 4MB Superpage: PPN[0] (bits 19..10) must be 0 in Sv32.
+        // 4 MiB Superpage: PPN[0] (bits 19..10) must be 0 in Sv32.
         if ((pte1 & SV32_PTE_PPN0_MASK) != 0) {
             self.last_null_vaddr = vaddr;
             self.last_null_pte1 = pte1;
             return null;
         }
-        const ppn1_shifted =
-            (@as(usize, pte1) >> SV32_PPN1_PTE_SHIFT) << SV32_VPN1_SHIFT;
-        const ppn1_raw = @as(usize, @as(u32, @truncate(ppn1_shifted)));
-        const ppn1 = if (ppn1_raw >= self.guest_gpa_base)
-            ppn1_raw
-        else
-            (self.guest_gpa_base | ppn1_raw);
-        final_gpa = ppn1 | (vaddr & SV32_SUPERPAGE_MASK);
+        const ppn1_pa: u64 =
+            (@as(u64, pte1 >> SV32_PPN1_PTE_SHIFT) & SV32_PPN1_MASK) <<
+            SV32_VPN1_SHIFT;
+        final_gpa = ppn1_pa | @as(u64, vaddr & SV32_SUPERPAGE_MASK);
         pte_flags = @truncate(pte1 & PTE.FLAGS_MASK);
-        superpage_ppn1 = ppn1;
+        superpage_ppn1 = ppn1_pa;
     }
-
-    const final_hpa = self.translateGpaToHpa(final_gpa) orelse
-        (if (isMmioStatic(final_gpa))
-            final_gpa
-        else
-            return null);
 
     const req_flag: u8 =
         if (is_exec) PTE.X else if (is_write) PTE.W else PTE.R;
@@ -277,34 +291,68 @@ pub fn translateFull(
         return null;
     }
 
-    if (superpage_ppn1) |ppn1| {
-        const vstart = vaddr & ~SV32_SUPERPAGE_MASK;
-        if (computeClampedRegionEnd(
-            self,
-            vstart,
-            ppn1,
-            SV32_SUPERPAGE_SIZE,
-        )) |bounds| {
-            const reg_slot =
-                (vstart >> SV32_VPN1_SHIFT) & (MAX_CONTIGUOUS_REGIONS - 1);
-            self.contiguous_regions[reg_slot] = .{
-                .vaddr_start = vstart,
-                .vaddr_end = bounds.vend,
-                .hpa_start = bounds.hstart,
-                .flags = pte_flags,
-                .valid = true,
-            };
+    const final_hpa = translateGpa64ToHpa(self, final_gpa) orelse
+        (if (isMmioAddr64(final_gpa))
+            @as(usize, @intCast(final_gpa))
+        else
+            return null);
+
+    // Hardware-managed leaf A/D bit update (Sv32 spec §4.3.1 Step 7).
+    const req_ad: u32 = @as(u32, PTE.A) |
+        (if (is_write) @as(u32, PTE.D) else @as(u32, 0));
+    if ((leaf_pte & req_ad) != req_ad) {
+        if (@cmpxchgStrong(
+            u32,
+            leaf_pte_ptr,
+            leaf_pte,
+            leaf_pte | req_ad,
+            .acq_rel,
+            .acquire,
+        ) != null) {
+            return null;
         }
+        leaf_pte |= req_ad;
     }
 
-    if (!isMmioStatic(final_hpa)) {
-        const page = vaddr >> PAGE_SHIFT;
-        self.entries[page & TLB_MASK] = .{
-            .guest_vaddr_page = page,
-            .host_paddr_page = final_hpa & ~@as(usize, PAGE_OFFSET_MASK),
-            .flags = self.effectiveEntryFlags(pte_flags),
-            .epoch = self.epoch,
-        };
+    // Mask W from cached flags when D==0 so a later write updates PTE.D.
+    var cached_flags = pte_flags;
+    if ((leaf_pte & PTE.D) == 0) {
+        cached_flags &= ~@as(u8, PTE.W);
+    }
+
+    if (!mprv_active) {
+        if (superpage_ppn1) |ppn1_u64| {
+            if (std.math.cast(usize, ppn1_u64)) |ppn1_usize| {
+                const vstart = vaddr & ~SV32_SUPERPAGE_MASK;
+                if (computeClampedRegionEnd(
+                    self,
+                    vstart,
+                    ppn1_usize,
+                    SV32_SUPERPAGE_SIZE,
+                )) |bounds| {
+                    const reg_slot =
+                        (vstart >> SV32_VPN1_SHIFT) &
+                        (MAX_CONTIGUOUS_REGIONS - 1);
+                    self.contiguous_regions[reg_slot] = .{
+                        .vaddr_start = vstart,
+                        .vaddr_end = bounds.vend,
+                        .hpa_start = bounds.hstart,
+                        .flags = cached_flags,
+                        .valid = true,
+                    };
+                }
+            }
+        }
+
+        if (!isMmioStatic(final_hpa)) {
+            const page = vaddr >> PAGE_SHIFT;
+            self.entries[page & TLB_MASK] = .{
+                .guest_vaddr_page = page,
+                .host_paddr_page = final_hpa & ~@as(usize, PAGE_OFFSET_MASK),
+                .flags = self.effectiveEntryFlags(cached_flags),
+                .epoch = self.epoch,
+            };
+        }
     }
     return final_hpa;
 }

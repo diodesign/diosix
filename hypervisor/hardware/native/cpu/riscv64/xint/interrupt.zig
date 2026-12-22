@@ -44,7 +44,7 @@ pub fn handleInterrupt(irq: xint.IRQ, context: *riscv.ThreadContext) void {
             if (!res.handled) {
                 handleExternalInterrupt(pcpu);
             } else if (!builtin.is_test and res.woke_child and
-                pcpu.active_vcore == null)
+                pcpu.loadActiveVcore() == null)
             {
                 scheduler.schedule();
             }
@@ -72,7 +72,7 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     }
 
     // 1. Deliver to the active vCore if applicable.
-    if (pcpu.active_vcore) |opaque_vc| {
+    if (pcpu.loadActiveVcore()) |opaque_vc| {
         const vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
         updateActiveVCoreTimer(vc, &next_timer);
     }
@@ -83,14 +83,16 @@ fn handleTimerInterrupt(pcpu: *riscv.CpuContext) void {
     riscv.setTimer(status.clampTimer(next_timer));
 
     // Signal preemption to emulated vCPU or reschedule on timeslice/wake.
-    if (pcpu.active_vcore) |opaque_vc| {
+    if (pcpu.loadActiveVcore()) |opaque_vc| {
         const active_vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
         if (active_vc.exec_path == .emulated) {
             active_vc.exec_path.emulated.preempt_pending.store(true, .release);
         }
-        const elapsed = riscv.readTime() -% active_vc.last_dispatched_time;
+        const disp =
+            @atomicLoad(u64, &active_vc.last_dispatched_time, .acquire);
+        const elapsed = riscv.readTime() -% disp;
         const rqc = @atomicLoad(usize, &pcpu.run_queue_count, .acquire);
-        const local_waiting = rqc > 0 and !active_vc.guest.has_host_passthrough;
+        const local_waiting = rqc > 0 and !active_vc.guest.hasHostPassthrough();
         if (local_waiting or
             (woke_any and rqc > 0) or
             elapsed >= riscv.TIMESLICE_TICKS)
@@ -170,21 +172,13 @@ pub fn wakeExpiredBlockedVCores(
         const next_it = node.next;
         const vc: *vcore.VirtualCore = @ptrCast(@alignCast(node.contents));
 
+        const g_valid = vc.getGuest().loadState() == .valid;
         if (!@atomicLoad(bool, &vc.wfi_blocked, .acquire) or
-            @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire) ==
-                .stopped or
-            vc.getGuest().state != .valid)
+            vc.getState() == .stopped or !g_valid)
         {
             pcpu.blocked_queue.remove(node);
             vc.setBlockedCpu(null);
-            if (vc.getGuest().state != .valid) {
-                @atomicStore(
-                    vcore.VirtualCoreState,
-                    &vc.state,
-                    .stopped,
-                    .seq_cst,
-                );
-            }
+            if (!g_valid) vc.setState(.stopped);
             it = next_it;
             continue;
         }
@@ -246,26 +240,20 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
         const next_it = node.next;
         const vc: *vcore.VirtualCore = @ptrCast(@alignCast(node.contents));
 
+        const g_valid = vc.getGuest().loadState() == .valid;
         if (!@atomicLoad(bool, &vc.wfi_blocked, .acquire) or
-            @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire) ==
-                .stopped or
-            vc.getGuest().state != .valid)
+            vc.getState() == .stopped or !g_valid)
         {
             pcpu.blocked_queue.remove(node);
             vc.setBlockedCpu(null);
-            if (vc.getGuest().state != .valid) {
-                @atomicStore(
-                    vcore.VirtualCoreState,
-                    &vc.state,
-                    .stopped,
-                    .seq_cst,
-                );
-            }
+            if (!g_valid) vc.setState(.stopped);
             it = next_it;
             continue;
         }
 
-        if (@atomicLoad(bool, &vc.pending_ipi, .acquire)) {
+        if (@atomicLoad(bool, &vc.pending_ipi, .acquire) or
+            vc.pending_vseip.load(.acquire))
+        {
             pcpu.blocked_queue.remove(node);
             vc.setBlockedCpu(null);
             @atomicStore(bool, &vc.wfi_blocked, false, .seq_cst);
@@ -277,10 +265,10 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
     }
     pcpu.blocked_lock.unlock(b_swi_prev);
 
-    if (pcpu.active_vcore) |opaque_vc| {
+    if (pcpu.loadActiveVcore()) |opaque_vc| {
         const active_vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
-        if (active_vc.state == .stopped or
-            active_vc.getGuest().state != .valid)
+        if (active_vc.getState() == .stopped or
+            active_vc.getGuest().loadState() != .valid)
         {
             scheduler.schedule();
             return;
@@ -299,6 +287,13 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
                 active_vc.getNativeMachine().hvip |= riscv.HVIP.VSSIP;
                 got_guest_ipi = true;
             }
+            const fold_vseip = if (active_vc.guest.hasHostPassthrough())
+                active_vc.pending_vseip.load(.acquire)
+            else
+                active_vc.pending_vseip.swap(false, .acq_rel);
+            if (fold_vseip) {
+                active_vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+            }
             if (riscv.hasHExtension()) {
                 riscv.writeHvip(active_vc.getNativeMachine().hvip);
             } else {
@@ -313,10 +308,12 @@ fn handleSoftwareInterrupt(pcpu: *riscv.CpuContext) void {
         }
         active_vc.servicePendingGuestFences();
         const now = riscv.readTime();
-        const elapsed = now -% active_vc.last_dispatched_time;
+        const disp =
+            @atomicLoad(u64, &active_vc.last_dispatched_time, .acquire);
+        const elapsed = now -% disp;
         const local_waiting =
             @atomicLoad(usize, &pcpu.run_queue_count, .acquire) > 0 and
-            !active_vc.guest.has_host_passthrough;
+            !active_vc.guest.hasHostPassthrough();
         if (woke_blocked or
             local_waiting or
             elapsed >= riscv.TIMESLICE_TICKS or
@@ -342,7 +339,7 @@ test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     scheduler.init();
     scheduler.initCpu();
     defer {
-        pcore.this().active_vcore = null;
+        pcore.this().storeActiveVcore(null);
         riscv.initMockHardware();
         pcore.resetForTest();
     }
@@ -363,12 +360,12 @@ test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     defer g.deinit();
 
     var vc = vcore.VirtualCore.init(0, g, 0x8000_0000, 0x8000_1000, .normal);
-    vc.state = .running;
-    vc.last_dispatched_time = 100;
+    vc.setState(.running);
+    @atomicStore(u64, &vc.last_dispatched_time, 100, .release);
     riscv.test_time = 100;
     const pcpu = pcore.this();
     pcore.registerStaticCore(0, 0, pcpu);
-    pcpu.active_vcore = &vc;
+    pcpu.storeActiveVcore(&vc);
     pcpu.run_queue_count = 0;
 
     // Simultaneous pending_ipi + pending_vfence + pending_fence_i must
@@ -421,7 +418,7 @@ test "DSX-026: wakeExpiredBlockedVCores uses guest time & atomic STIP" {
     const saved_emu_t = @import("emulation").vcpu.test_host_time;
     defer {
         @import("emulation").vcpu.test_host_time = saved_emu_t;
-        pcore.this().active_vcore = null;
+        pcore.this().storeActiveVcore(null);
         riscv.initMockHardware();
         pcore.resetForTest();
     }
@@ -447,7 +444,7 @@ test "DSX-026: wakeExpiredBlockedVCores uses guest time & atomic STIP" {
     defer emu_core.deinit(vc);
 
     const v = vc.exec_path.emulated.vcpu.?;
-    try testing.expectEqual(@as(u64, 10_000), v.time_offset);
+    try testing.expectEqual(@as(u64, 10_000), v.loadTimeOffset());
 
     // Guest arms timer at guest tick 500 (= host tick 10_500).
     vc.timer_target = 500;

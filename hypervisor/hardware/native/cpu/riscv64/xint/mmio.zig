@@ -210,14 +210,14 @@ pub fn hasPendingDeviceIrqForHart(
     g: *guest_mod.Guest,
     hart_id: usize,
 ) bool {
-    if (g.has_host_passthrough) return false;
+    if (g.hasHostPassthrough()) return false;
     var bus = guestBus(g);
     _ = bus.syncDeviceIrqs();
     return g.pic.hasDeliverableIrqForHart(hart_id);
 }
 
 pub fn syncVirtualIrqs(vc: *vcore.VirtualCore, g: *guest_mod.Guest) void {
-    if (g.has_host_passthrough) return;
+    if (g.hasHostPassthrough()) return;
     const any_pending = hasPendingDeviceIrqForHart(g, vc.id);
     if (vc.exec_path == .native) {
         if (any_pending) {
@@ -241,7 +241,7 @@ pub fn emulateStage2MmioFault(
     instr_override: usize,
 ) bool {
     const g = vc.getGuest();
-    if (g.has_host_passthrough or irq.privilege_mode == .user) return false;
+    if (g.hasHostPassthrough() or irq.privilege_mode == .user) return false;
     if (irq.cause != .guest_load_page_fault and
         irq.cause != .guest_store_page_fault)
     {

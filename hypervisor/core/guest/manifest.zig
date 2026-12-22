@@ -129,10 +129,8 @@ pub fn initVirtualDevices(self: *guest_mod.Guest) void {
     self.vsock = emulation.VirtioVsock{
         .guest_cid = self.local_cid,
         .mem = mem,
-        .router = emulation.global_vsock_router,
         .route_fn = guest_mod.lineage_mod.routeVsockPacket,
     };
-    emulation.global_vsock_router.register(&self.vsock);
     self.blk = emulation.VirtioBlk.init(self.space.base_gpa, mem);
     self.net_dev = emulation.VirtioNet.init(self.local_cid, mem);
     self.net_dev.tx_ctx = self;
@@ -384,7 +382,8 @@ fn resetForRunLocked(
     @atomicStore(usize, &self.initial_entry_point, entry, .release);
     @atomicStore(usize, &self.initial_dtb_ptr, dtb, .release);
     guest_mod.tripwire_mod.resetTripwireState(self);
-    if (self.loadParent()) |p| {
+    if (self.acquireParentAllowDying()) |p| {
+        defer p.releaseRef();
         p.security_events.purgeCid(self.local_cid);
         p.ctrl_rx.purgeCid(self.local_cid);
     }

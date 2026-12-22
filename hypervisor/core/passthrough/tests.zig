@@ -347,6 +347,9 @@ test "passthrough plic: claim, VSEIP injection, EOI, and exclusive release" {
     plic.plicRegPtrForTest(base, plic.plicClaimOffForTest(0)).* = 32;
     const ext = plic.handleMachineExternalIrq(pcpu);
     try testing.expect(ext.handled);
+    try testing.expect(child_vc.pending_vseip.load(.acquire));
+    child_vc.drainPendingVseip();
+    try testing.expect(!child_vc.pending_vseip.load(.acquire));
     try testing.expect(
         (child_vc.getNativeMachine().hvip & riscv.HVIP.VSEIP) != 0,
     );

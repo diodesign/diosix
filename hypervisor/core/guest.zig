@@ -84,6 +84,8 @@ pub const Guest = struct {
     is_dma_trusted: bool = false,
     is_steward: bool = false,
     is_standby_root: bool = false,
+    failover_reparenting: std.atomic.Value(bool) =
+        std.atomic.Value(bool).init(false),
     is_confidential: bool = false,
     confidential_locking: std.atomic.Value(bool) =
         std.atomic.Value(bool).init(false),
@@ -190,8 +192,52 @@ pub const Guest = struct {
         return @atomicLoad(bool, &self.has_host_passthrough, .acquire);
     }
 
+    pub inline fn hasHostPassthrough(self: *const Guest) bool {
+        return self.loadHostPassthrough();
+    }
+
     pub inline fn storeHostPassthrough(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.has_host_passthrough, enabled, .release);
+    }
+
+    pub inline fn loadDmaTrusted(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.is_dma_trusted, .acquire);
+    }
+
+    pub inline fn storeDmaTrusted(self: *Guest, trusted: bool) void {
+        @atomicStore(bool, &self.is_dma_trusted, trusted, .release);
+    }
+
+    pub inline fn loadSteward(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.is_steward, .acquire);
+    }
+
+    pub inline fn storeSteward(self: *Guest, enabled: bool) void {
+        @atomicStore(bool, &self.is_steward, enabled, .release);
+    }
+
+    pub inline fn loadStandbyRoot(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.is_standby_root, .acquire);
+    }
+
+    pub inline fn storeStandbyRoot(self: *Guest, enabled: bool) void {
+        @atomicStore(bool, &self.is_standby_root, enabled, .release);
+    }
+
+    pub inline fn loadConfidential(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.is_confidential, .acquire);
+    }
+
+    pub inline fn storeConfidential(self: *Guest, enabled: bool) void {
+        @atomicStore(bool, &self.is_confidential, enabled, .release);
+    }
+
+    pub inline fn loadVotingStake(self: *const Guest) bool {
+        return @atomicLoad(bool, &self.has_voting_stake, .acquire);
+    }
+
+    pub inline fn storeVotingStake(self: *Guest, enabled: bool) void {
+        @atomicStore(bool, &self.has_voting_stake, enabled, .release);
     }
 
     pub inline fn loadCanDelegatePassthrough(self: *const Guest) bool {
@@ -403,15 +449,15 @@ test "guest lifecycle, cascading termination, and multicore reset" {
 
     const vc0 = try parent.addVcore(0, 0x80200000, 0x81000000, .normal, null);
     const vc1 = try parent.addVcore(1, 0x80200000, 0x81000000, .normal, null);
-    vc0.state = .running;
-    vc1.state = .running;
+    vc0.setState(.running);
+    vc1.setState(.running);
     parent.stop();
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc0.state);
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.state);
+    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc0.getState());
+    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.getState());
 
     parent.resetForRun(0x80400000, 0x82000000);
-    try testing.expectEqual(vcore.VirtualCoreState.ready, vc0.state);
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.state);
+    try testing.expectEqual(vcore.VirtualCoreState.ready, vc0.getState());
+    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.getState());
 
     const initial_vcpus = parent.quotas.used_vcpus;
     const child1 = try parent.createChild(false, .riscv64, 1);

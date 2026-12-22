@@ -85,6 +85,8 @@
 .equ HENVCFG_CBO_MASK,       0xf0       # CBZE, CBCFE, CBIE (bits 4..7)
 .equ HENVCFG_STCE_BIT,       63         # STCE enable bit
 .equ SENVCFG_GUEST_SAFE_MASK, 0xf1      # FIOM | CBIE | CBCFE | CBZE
+.equ SENVCFG_CBIE_MASK,       0x30      # CBIE bits [5:4]
+.equ SENVCFG_CBIE_RESERVED,   0x20      # Reserved CBIE == 0b10 encoding
 
 # PMP entry constants.
 .equ PMP_R,                  (1 << 0)

@@ -31,9 +31,6 @@ else
             _ = byte;
         }
         pub inline fn pollSerialInput() void {}
-        pub inline fn onException(context: anytype) void {
-            _ = context;
-        }
         pub inline fn notifyTrap(sig: u8) void {
             _ = sig;
         }

@@ -98,7 +98,8 @@ pub fn recordSecurityTrap(
     detail: u64,
     auto_jail_immediate: bool,
 ) void {
-    const parent = g.loadParent() orelse return;
+    const parent = g.acquireParent() orelse return;
+    defer parent.releaseRef();
     const count = atomicIncSatU16InU32(&g.security_traps);
     const kind_flag = flagForTrapKind(kind);
     const prev_flags = if (kind_flag != 0)
@@ -106,7 +107,7 @@ pub fn recordSecurityTrap(
     else
         loadSecurityTrapFlags(g);
 
-    const is_protected_steward = (g.is_steward or g.is_standby_root) and
+    const is_protected_steward = (g.loadSteward() or g.loadStandbyRoot()) and
         @import("../sbi/charter.zig").isCharterSealed();
     const already_auto_jailed =
         (prev_flags & sbi.ContainmentFlags.AUTO_JAILED_ON_TRAP) != 0;
@@ -147,7 +148,7 @@ pub fn recordUntrustedSbiViolation(
     fid: usize,
     detail: u64,
 ) void {
-    if (g.hasParent() and !g.loadTrusted() and !g.is_steward) {
+    if (g.hasParent() and !g.loadTrusted() and !g.loadSteward()) {
         recordSecurityTrap(
             g,
             .sbi_privilege_violation,
@@ -215,7 +216,7 @@ pub fn recordLateralProbe(g: *guest_mod.Guest, target_peer_cid: usize) void {
         .acq_rel,
     );
     const distinct = countDistinctPeers(&g.flow_stats.lateral_peer_mask);
-    if (g.hasParent() and !g.loadTrusted() and !g.is_steward and
+    if (g.hasParent() and !g.loadTrusted() and !g.loadSteward() and
         distinct >= LATERAL_SCAN_DISTINCT_PEERS)
     {
         const prev_fl = @atomicRmw(
@@ -243,9 +244,15 @@ fn clampAtomicU16(ptr: *const u32) u16 {
     return @intCast(capped);
 }
 
-pub fn snapshotFlowStats(target: *const guest_mod.Guest) sbi.FlowStatsArgs {
+pub fn snapshotFlowStats(
+    caller: *const guest_mod.Guest,
+    target: *const guest_mod.Guest,
+) sbi.FlowStatsArgs {
     return .{
-        .target_cid = target.local_cid,
+        .target_cid = if (target == caller)
+            guest_mod.CID_SELF
+        else
+            target.local_cid,
         .tx_packets = @atomicLoad(u64, &target.flow_stats.tx_packets, .acquire),
         .tx_bytes = @atomicLoad(u64, &target.flow_stats.tx_bytes, .acquire),
         .rx_packets = @atomicLoad(u64, &target.flow_stats.rx_packets, .acquire),
@@ -327,13 +334,13 @@ test "guest/tripwire: records parent traps and auto-jails on threshold" {
     defer lat.deinit();
     recordLateralProbe(lat, 10);
     recordLateralProbe(lat, 74);
-    const fs_before = snapshotFlowStats(lat);
+    const fs_before = snapshotFlowStats(root, lat);
     try t.expectEqual(@as(u16, 2), fs_before.lateral_probes);
     try t.expectEqual(@as(u16, 2), fs_before.distinct_peers);
     try t.expectEqual(@as(u16, 0), loadSecurityTrapCount(lat));
 
     recordLateralProbe(lat, 12);
-    const fs_after = snapshotFlowStats(lat);
+    const fs_after = snapshotFlowStats(root, lat);
     try t.expectEqual(@as(u16, 3), fs_after.distinct_peers);
     try t.expectEqual(@as(u16, 1), loadSecurityTrapCount(lat));
 }

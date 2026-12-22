@@ -147,11 +147,11 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
             }
         }
 
-        if (pcore.this().active_vcore == null) {
+        if (pcore.this().loadActiveVcore() == null) {
             scheduler.schedule();
         }
 
-        if (pcore.this().active_vcore) |vc_raw| {
+        if (pcore.this().loadActiveVcore()) |vc_raw| {
             const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
 
             const now = riscv.readTime();
@@ -198,6 +198,7 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
                         ptr.* = 0;
                     }
                     pcore.serviceLocalStage2Shootdown();
+                    vc.drainPendingVseip();
                     vc.servicePendingGuestFences();
                     xint.state.restoreFpAndVectorState(vc);
                     pcore.this().in_m_mode = false;
@@ -209,7 +210,12 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
                 },
                 .emulated => {
                     pcore.this().in_m_mode = true;
-                    pcore.this().in_emulation_runner = true;
+                    @atomicStore(
+                        bool,
+                        &pcore.this().in_emulation_runner,
+                        true,
+                        .release,
+                    );
                     @import("core/emulation.zig").emulatedRunnerSMode(vc);
                 },
             }

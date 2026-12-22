@@ -10,7 +10,7 @@ pub const MISSION_PUBKEY_LEN: usize = 2592;
 pub const MISSION_SIG_LEN: usize = 4627;
 pub const MISSION_SIGN_DOMAIN = "diosix-mission-mldsa87-v2:";
 pub const MISSION_SIGN_MSG_LEN: usize = MISSION_SIGN_DOMAIN.len +
-    CHARTER_HASH_LEN + MISSION_PUBKEY_LEN + 4 + 4 + 1 + 1 + 4;
+    CHARTER_HASH_LEN + MISSION_PUBKEY_LEN + 4 + 4 + 1 + 1 + 4 + 3;
 
 pub const CharterArgs = extern struct {
     charter_hash: [CHARTER_HASH_LEN]u8 = @splat(0),
@@ -82,7 +82,10 @@ pub const MissionArgs = extern struct {
     max_stepdown_pct: u8 = 33,
     is_sealed: u8 = 0,
     has_pubkey: u8 = 0,
-    _pad0: u32 = 0,
+    quorum_required: u8 = 0,
+    quorum_total: u8 = 0,
+    standby_replicas: u8 = 0,
+    _pad0: u8 = 0,
     eligible_stake_pages: u64 = 0,
     approved_stake_pages: u64 = 0,
     rejected_stake_pages: u64 = 0,
@@ -131,6 +134,9 @@ pub fn buildMissionSignMessageInto(
     out[v_off + 8] = args.stake_quorum_pct;
     out[v_off + 9] = args.max_stepdown_pct;
     std.mem.writeInt(u32, out[v_off + 10 ..][0..4], args.flags, .little);
+    out[v_off + 14] = args.quorum_required;
+    out[v_off + 15] = args.quorum_total;
+    out[v_off + 16] = args.standby_replicas;
 }
 
 /// Build the canonical preimage signed by the Principal ML-DSA-87 key.
@@ -161,13 +167,16 @@ pub fn hashMissionProposal(args: *const MissionArgs) [CHARTER_HASH_LEN]u8 {
 }
 
 comptime {
-    std.debug.assert(MISSION_SIGN_MSG_LEN == 2680);
+    std.debug.assert(MISSION_SIGN_MSG_LEN == 2683);
     std.debug.assert(@sizeOf(CharterArgs) == 80);
     std.debug.assert(@offsetOf(CharterArgs, "failover_epoch") == 72);
     std.debug.assert(@sizeOf(MissionArgs) == 7320);
     std.debug.assert(@offsetOf(MissionArgs, "principal_pubkey") == 48);
     std.debug.assert(@offsetOf(MissionArgs, "signature") == 2640);
     std.debug.assert(@offsetOf(MissionArgs, "version") == 7268);
+    std.debug.assert(@offsetOf(MissionArgs, "quorum_required") == 7284);
+    std.debug.assert(@offsetOf(MissionArgs, "quorum_total") == 7285);
+    std.debug.assert(@offsetOf(MissionArgs, "standby_replicas") == 7286);
     std.debug.assert(@offsetOf(MissionArgs, "eligible_stake_pages") == 7288);
     std.debug.assert(@offsetOf(MissionArgs, "voter_count") == 7312);
     std.debug.assert(@sizeOf(MissionVoteArgs) == 88);
@@ -186,6 +195,9 @@ test "sbi/governance: ABI sizes and canonical signing preimage" {
         .min_total_replicas = 3,
         .stake_quorum_pct = 67,
         .max_stepdown_pct = 25,
+        .quorum_required = 4,
+        .quorum_total = 5,
+        .standby_replicas = 2,
         .flags = MissionFlags.PROTECT_REPLICAS |
             MissionFlags.DESTRUCTIVE_ENCRYPT |
             flag_high,
@@ -193,7 +205,7 @@ test "sbi/governance: ABI sizes and canonical signing preimage" {
     @memset(&args.charter_hash, 0xaa);
     @memset(&args.principal_pubkey, 0xbb);
     const msg = buildMissionSignMessage(&args);
-    try std.testing.expectEqual(@as(usize, 2680), msg.len);
+    try std.testing.expectEqual(@as(usize, 2683), msg.len);
     const d_len = MISSION_SIGN_DOMAIN.len;
     try std.testing.expectEqualStrings(MISSION_SIGN_DOMAIN, msg[0..d_len]);
     const v_off = d_len + CHARTER_HASH_LEN + MISSION_PUBKEY_LEN;
@@ -205,6 +217,9 @@ test "sbi/governance: ABI sizes and canonical signing preimage" {
         args.flags,
         std.mem.readInt(u32, msg[v_off + 10 ..][0..4], .little),
     );
+    try std.testing.expectEqual(@as(u8, 4), msg[v_off + 14]);
+    try std.testing.expectEqual(@as(u8, 5), msg[v_off + 15]);
+    try std.testing.expectEqual(@as(u8, 2), msg[v_off + 16]);
     const prop_h = hashMissionProposal(&args);
     var orig_ver = args.version;
     orig_ver +%= 1;

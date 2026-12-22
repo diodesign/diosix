@@ -23,12 +23,12 @@ fn summarizeChildLocked(child: *const Guest) interface.ChildSummary {
     const F = interface.ChildSummaryFlags;
     var flags: u32 = 0;
     if (child.loadTrusted()) flags |= F.TRUSTED;
-    if (child.is_steward) flags |= F.STEWARD;
-    if (child.is_standby_root) flags |= F.STANDBY_ROOT;
-    if (child.is_confidential) flags |= F.CONFIDENTIAL;
+    if (child.loadSteward()) flags |= F.STEWARD;
+    if (child.loadStandbyRoot()) flags |= F.STANDBY_ROOT;
+    if (child.loadConfidential()) flags |= F.CONFIDENTIAL;
     if (child.isNetIsolated()) flags |= F.NET_ISOLATED;
     if (child.isNetRouter()) flags |= F.NET_ROUTER;
-    if (@atomicLoad(bool, &child.is_dma_trusted, .acquire)) {
+    if (child.loadDmaTrusted()) {
         flags |= F.DMA_TRUSTED;
     }
 
@@ -49,7 +49,11 @@ fn summarizeChildLocked(child: *const Guest) interface.ChildSummary {
         .vcpus = child.getVcoreCount(),
         .ram_pages = eff_ram,
         .upstream_cid = child.getNetUpstreamCid(),
-        .pcpu_quota_pct = child.quotas.pcpu_quota_pct,
+        .pcpu_quota_pct = @atomicLoad(
+            u32,
+            &child.quotas.pcpu_quota_pct,
+            .acquire,
+        ),
         .flags = flags,
         .assigned_ipv4 = @atomicLoad(u32, &child.net_assigned_ipv4, .acquire),
         .target_arch = @backingInt(child.target_arch),

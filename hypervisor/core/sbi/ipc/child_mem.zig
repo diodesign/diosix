@@ -62,7 +62,7 @@ fn isValidParentAperture(
 fn isChildForeignMapBlocked(child: *const guest.Guest) bool {
     if (ipc.isChildConfidentialLocked(child)) return true;
     if (child.confidential_locking.load(.acquire)) return true;
-    if ((child.is_steward or child.is_standby_root) and
+    if ((child.loadSteward() or child.loadStandbyRoot()) and
         charter.isSealingInProgress()) return true;
     return false;
 }
@@ -133,7 +133,7 @@ pub fn handleMapChildMem(
     g: *guest.Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.MAP_CHILD_MEM,
@@ -362,7 +362,8 @@ pub fn handleUnmapChildMem(
     enterForeignMapOp(g);
     defer leaveForeignMapOp(g);
 
-    g.space.unmapForGuest(p_gpa, sz, g.vmid, g.getVcoreCount() > 1);
+    g.space.unmapForGuestChecked(p_gpa, sz, g.vmid, g.getVcoreCount() > 1) catch
+        return reply(vc, context, sbi_core.SBI_ERR_FAILED, 0);
     const num_pages = sz / physmem.PageSize;
     var cur = g.active_foreign_maps.load(.acquire);
     while (cur > 0) {

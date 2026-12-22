@@ -10,7 +10,6 @@ const vcore = @import("../vcore.zig");
 const dsa = @import("../dsa.zig");
 const vm_space = @import("../vm.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
-const emulation = @import("emulation");
 const guest_mod = @import("../guest.zig");
 const quota_mod = @import("quota.zig");
 const sbi = @import("interface").sbi;
@@ -159,14 +158,10 @@ pub fn initGuest(
         .has_host_passthrough = has_host_passthrough,
         .can_delegate_passthrough = is_trusted and has_host_passthrough,
         .target_arch = target_arch,
-        .quotas = if (parent) |p| p.quotas else .{
-            .max_ram_pages = std.math.maxInt(usize),
-            .used_ram_pages = 0,
-            .max_vcpus = std.math.maxInt(usize),
-            .used_vcpus = 0,
-            .pcpu_quota_pct = 100,
-            .delegated_pcpu_pct = 0,
-        },
+        .quotas = if (parent) |p|
+            quota_mod.accounting_mod.inheritParentQuotas(p)
+        else
+            .{},
         .parent = parent,
         .children = .{ .start = null, .end = null },
         .vcores = .{ .start = null, .end = null },
@@ -196,10 +191,17 @@ pub fn initGuest(
             self.child_node = node;
             p.tree_lock.unlock(s);
         }
-        self.quotas.current_depth = p.quotas.current_depth + 1;
+        var cur_owned: ?*Guest = null;
+        defer if (cur_owned) |anc| anc.releaseRef();
         var p_anc: ?*Guest = p;
-        while (p_anc) |anc| : (p_anc = anc.loadParent()) {
+        var hops: usize = 0;
+        while (p_anc) |anc| : (hops += 1) {
+            if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
             quota_mod.atomicAddUsize(&anc.quotas.used_descendants, 1);
+            const next = anc.acquireParentAllowDying();
+            if (cur_owned) |prev| prev.releaseRef();
+            cur_owned = next;
+            p_anc = next;
         }
     }
 
@@ -219,10 +221,9 @@ pub fn unregisterResources(self: *Guest) void {
     self.clearManifest();
 
     _ = casGlobalRootVm(self, null);
-    if (self.is_steward) {
+    if (self.loadSteward()) {
         @import("../sbi/charter.zig").clearStewardVote(self.local_cid);
     }
-    emulation.global_vsock_router.unregisterDevice(&self.vsock);
 }
 
 pub fn destroyStorage(self: *Guest) void {

@@ -6,9 +6,38 @@
 const std = @import("std");
 const dt = @import("../../dt.zig");
 const dtb = @import("../dtb.zig");
+const guest = @import("../../guest.zig");
 const entropy = @import("../../sbi/entropy.zig");
 const riscv = @import("../../../hardware/native/cpu/riscv64/mod.zig");
 const fp = @import("../../../hardware/native/cpu/riscv64/xint/fp.zig");
+
+test "DSX-076: guest DTB bootargs never emit mitigations=off" {
+    const a = std.testing.allocator;
+    const P = dt.DeviceTreeProperty;
+    for ([_]guest.TargetArch{ .riscv64, .riscv32 }) |arch| {
+        const tree = try dt.DeviceTree.init(a);
+        defer tree.deinit();
+        try tree.editProperty("/", "#address-cells", try P.fromU32(a, 2));
+        try tree.editProperty("/", "#size-cells", try P.fromU32(a, 2));
+        try tree.editProperty("/cpus/cpu@0", "reg", try P.fromU32(a, 0));
+        var harts: [2]usize = @splat(0);
+        const blob = try dtb.buildRiscvGuestDtb(
+            a,
+            tree,
+            arch,
+            0x8000_0000,
+            0x1000_0000,
+            1,
+            "diosix.mode=live",
+            &harts,
+        );
+        defer a.free(blob);
+        const args = try (try tree.getProperty("/chosen", "bootargs")).asText();
+        try std.testing.expect(
+            std.mem.indexOf(u8, args, "mitigations=off") == null,
+        );
+    }
+}
 
 test "buildRiscvGuestDtb rewrites memory, bootargs, rng-seed, and CPU ISA" {
     const allocator = std.testing.allocator;
@@ -356,4 +385,67 @@ test "DSX-032: strip all multi-letter vector & FP extensions on VLEN>256" {
         "i\x00m\x00a\x00c\x00zicntr\x00",
         exts4,
     );
+}
+
+test "GAP-015: preserve host timebase and skip monitor/disabled CPUs" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const P = dt.DeviceTreeProperty;
+    const tree = try dt.DeviceTree.init(alloc);
+    defer tree.deinit();
+
+    try tree.editProperty("/", "#address-cells", try P.fromU32(alloc, 2));
+    try tree.editProperty("/", "#size-cells", try P.fromU32(alloc, 2));
+    try tree.editProperty(
+        "/cpus",
+        "timebase-frequency",
+        try P.fromU32(alloc, 4_000_000),
+    );
+    // Hart 0: E51 monitor core without MMU.
+    try tree.editProperty("/cpus/cpu@0", "reg", try P.fromU32(alloc, 0));
+    try tree.editProperty(
+        "/cpus/cpu@0",
+        "mmu-type",
+        try P.fromText(alloc, "riscv,none"),
+    );
+    // Hart 1: disabled application core.
+    try tree.editProperty("/cpus/cpu@1", "reg", try P.fromU32(alloc, 1));
+    try tree.editProperty(
+        "/cpus/cpu@1",
+        "status",
+        try P.fromText(alloc, "disabled"),
+    );
+    // Hart 2: enabled Sv39 application core.
+    try tree.editProperty("/cpus/cpu@2", "reg", try P.fromU32(alloc, 2));
+    try tree.editProperty(
+        "/cpus/cpu@2",
+        "mmu-type",
+        try P.fromText(alloc, "riscv,sv39"),
+    );
+    try tree.editProperty(
+        "/cpus/cpu@2",
+        "status",
+        try P.fromText(alloc, "okay"),
+    );
+
+    var hart_ids: [4]usize = @splat(99);
+    const blob = try dtb.buildRiscvGuestDtb(
+        alloc,
+        tree,
+        .riscv64,
+        0x8000_0000,
+        0x1000_0000,
+        1,
+        "",
+        &hart_ids,
+    );
+    defer alloc.free(blob);
+
+    const tb =
+        try (try tree.getProperty("/cpus", "timebase-frequency")).asU32();
+    try t.expectEqual(@as(u32, 4_000_000), tb);
+    try t.expect(!tree.nodeExists("/cpus/cpu@0"));
+    try t.expect(!tree.nodeExists("/cpus/cpu@1"));
+    try t.expect(tree.nodeExists("/cpus/cpu@2"));
+    try t.expectEqual(@as(usize, 2), hart_ids[0]);
 }

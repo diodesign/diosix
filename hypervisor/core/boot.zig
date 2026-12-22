@@ -72,6 +72,18 @@ pub const SystemContext = struct {
     root_vm: ?*guest.Guest,
 };
 
+var host_timer_freq_hz =
+    std.atomic.Value(u32).init(sbi_iface.HOST_TIMER_FREQ_HZ);
+
+pub fn getHostTimerFreqHz() u32 {
+    return host_timer_freq_hz.load(.acquire);
+}
+
+pub fn setHostTimerFreqHz(hz: u32) void {
+    const val: u32 = if (hz > 0) hz else sbi_iface.HOST_TIMER_FREQ_HZ;
+    host_timer_freq_hz.store(val, .release);
+}
+
 pub var system_ctx_locked = atomic.LockPayload(?*SystemContext).init(
     "Global system context",
     null,
@@ -241,15 +253,16 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     );
     try root_vm.space.copyToGuest(guest_dtb_gpa, guest_dtb_slice);
 
-    const timer_freq: u64 = blk: {
+    const timer_freq: u32 = blk: {
         if (device_tree.getProperty("/cpus", "timebase-frequency")) |p| {
             if (p.asU32()) |hz| {
-                if (hz > 0) break :blk @as(u64, hz);
+                if (hz > 0) break :blk hz;
             } else |_| {}
         } else |_| {}
         break :blk sbi_iface.HOST_TIMER_FREQ_HZ;
     };
-    status.init(timer_freq);
+    setHostTimerFreqHz(timer_freq);
+    status.init(@as(u64, timer_freq));
 
     const is_emulated = (guest_arch != .riscv64);
     for (0..cpu_count) |i| {
@@ -278,7 +291,7 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     root_vm.quotas.delegated_pcpu_pct = 0;
 
     if (root_vm.vcores.start) |vc0_node| {
-        vc0_node.contents.state = .ready;
+        vc0_node.contents.setState(.ready);
         scheduler.queue(vc0_node.contents);
     }
     debug.printf(

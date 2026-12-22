@@ -22,7 +22,7 @@ const EXT_IRQ_MIP_MASK: usize = riscv.MIP.SEIP | riscv.MIP.MEIP;
 /// Promoted standby roots run with virtual/delegated PLICs instead.
 pub inline fn passthroughRootGuest() ?*guest_mod.Guest {
     const g = guest_mod.loadGlobalRootVm() orelse return null;
-    if (g.loadState() != .valid or !g.has_host_passthrough) return null;
+    if (g.loadState() != .valid or !g.hasHostPassthrough()) return null;
     return g;
 }
 
@@ -41,12 +41,13 @@ pub inline fn basePhysicalMie(active_has_passthrough: bool) usize {
 /// Check if a physical PLIC external interrupt has been claimed and deasserted,
 /// clearing `VSEIP` and re-enabling physical external interrupts if so.
 pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
-    const active_vc: ?*vcore.VirtualCore = if (pcpu.active_vcore) |opaque_vc|
-        @ptrCast(@alignCast(opaque_vc))
-    else
-        null;
+    const active_vc: ?*vcore.VirtualCore =
+        if (pcpu.loadActiveVcore()) |opaque_vc|
+            @ptrCast(@alignCast(opaque_vc))
+        else
+            null;
     const active_has_pt = if (active_vc) |vc|
-        vc.guest.has_host_passthrough
+        vc.guest.hasHostPassthrough()
     else
         false;
     const pt_root = passthroughRootGuest();
@@ -88,12 +89,13 @@ pub fn clearClaimedExternalIrq(pcpu: *riscv.CpuContext) bool {
 
 pub fn deliverRootExternalIrq(pcpu: *riscv.CpuContext) bool {
     const pt_root = passthroughRootGuest();
-    const active_vc: ?*vcore.VirtualCore = if (pcpu.active_vcore) |opaque_vc|
-        @ptrCast(@alignCast(opaque_vc))
-    else
-        null;
+    const active_vc: ?*vcore.VirtualCore =
+        if (pcpu.loadActiveVcore()) |opaque_vc|
+            @ptrCast(@alignCast(opaque_vc))
+        else
+            null;
     const active_has_pt = if (active_vc) |vc|
-        vc.guest.has_host_passthrough
+        vc.guest.hasHostPassthrough()
     else
         false;
 
@@ -160,9 +162,9 @@ pub fn handleExternalInterrupt(pcpu: *riscv.CpuContext) void {
     const woke = deliverRootExternalIrq(pcpu);
     riscv.setTimer(riscv.readTime() + riscv.EXT_IRQ_POLL_TICKS);
 
-    if (pcpu.active_vcore) |opaque_vc| {
+    if (pcpu.loadActiveVcore()) |opaque_vc| {
         const active_vc: *vcore.VirtualCore = @ptrCast(@alignCast(opaque_vc));
-        if (woke and !active_vc.guest.has_host_passthrough) {
+        if (woke and !active_vc.guest.hasHostPassthrough()) {
             scheduler.schedule();
         }
     } else {
@@ -185,7 +187,7 @@ pub fn programHardwareTimerAndMie(
             }
         }
     }
-    const active_has_pt = vc.guest.has_host_passthrough;
+    const active_has_pt = vc.guest.hasHostPassthrough();
     const root_ext_pending = ext_irq_pending or
         (active_has_pt and (hvip_val.* & riscv.HVIP.VSEIP) != 0);
     const base_mie = basePhysicalMie(active_has_pt);
@@ -315,7 +317,7 @@ test "DSX-083: cross-hart external IRQ uses atomic pending_vseip" {
     // Simulate vc0 running on remote hart 1 while hart 0 delivers external IRQ.
     vc0.setRunningCpu(1);
     vc0.getNativeMachine().hvip = riscv.HVIP.VSSIP;
-    pcore.this().active_vcore = null;
+    pcore.this().storeActiveVcore(null);
     pcore.this().hardware_hart_id = 0;
     pcore.dispatch.resetTestIpiCounters();
 

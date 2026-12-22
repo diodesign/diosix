@@ -97,6 +97,19 @@ pub const SEED_OPST_ES16: usize = entropy.SEED_CSR_ES16;
 pub const SEED_OPST_DEAD: usize = entropy.SEED_CSR_DEAD;
 pub const SEED_ENTROPY_MASK: usize = entropy.SEED_ENTROPY_MASK;
 
+/// RISC-V Zicsr read-only encoding check: CSRRS/CSRRC/CSRRSI/CSRRCI with
+/// `rs1_or_uimm == 0` perform a pure read without write side effects.
+pub fn isReadOnlyCsrAccess(funct3: usize, rs1_or_uimm: usize) bool {
+    return switch (funct3) {
+        riscv.Instr.FUNCT3_CSRRS,
+        riscv.Instr.FUNCT3_CSRRC,
+        riscv.Instr.FUNCT3_CSRRSI,
+        riscv.Instr.FUNCT3_CSRRCI,
+        => rs1_or_uimm == 0,
+        else => false,
+    };
+}
+
 /// Zkr specification requires a write side-effect on CSR.SEED (0x015):
 /// CSRRW/CSRRWI always write; CSRRS/CSRRC/CSRRSI/CSRRCI require rs1/uimm != 0.
 pub fn isValidZkrSeedAccess(funct3: usize, rs1: usize) bool {
@@ -211,16 +224,17 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     {
         _ = passthrough.handleMachineExternalIrq(pcpu);
     }
-    if (!vc.guest.has_host_passthrough) {
+    const has_pt = vc.guest.hasHostPassthrough();
+    if (!has_pt) {
         mmio.syncVirtualIrqs(vc, vc.guest);
     }
 
     // Route physical PLIC interrupts pending on this hart to Root VSEIP.
     const mip_val = riscv.readMip();
     const raw_ext = (mip_val & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0;
-    const ext_pending = raw_ext and vc.guest.has_host_passthrough;
+    const ext_pending = raw_ext and has_pt;
     if (raw_ext) {
-        if (vc.guest.has_host_passthrough) {
+        if (has_pt) {
             vc.pending_vseip.store(true, .release);
             vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
             const mask = ~@as(usize, riscv.MIE.MEIE | riscv.MIE.SEIE);
@@ -230,7 +244,7 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
         } else {
             riscv.writeMie(interrupt.basePhysicalMie(false));
         }
-    } else if (vc.guest.has_host_passthrough) {
+    } else if (has_pt) {
         vc.pending_vseip.store(false, .release);
         vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSEIP);
         riscv.writeMie(riscv.MIE.ALL_PHYSICAL);
@@ -257,6 +271,13 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
         if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
             vc.getNativeMachine().hvip |= riscv.HVIP.VSSIP;
         }
+        const fold_vseip = if (has_pt)
+            vc.pending_vseip.load(.acquire)
+        else
+            vc.pending_vseip.swap(false, .acq_rel);
+        if (fold_vseip) {
+            vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
+        }
         if (riscv.hasHExtension()) {
             riscv.writeHvip(vc.getNativeMachine().hvip);
         }
@@ -270,9 +291,9 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
     // sees getRunningCpu() != null.
     scheduler.accountRuntime(vc);
     @atomicStore(u64, &vc.last_dispatched_time, 0, .monotonic);
-    pcpu.active_vcore = null;
+    pcpu.storeActiveVcore(null);
     vc.setRunningCpu(null);
-    vc.last_queued_time = riscv.readTime();
+    @atomicStore(u64, &vc.last_queued_time, riscv.readTime(), .release);
     const b_wfi_prev = pcpu.blocked_lock.lock();
     const vc_st = @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire);
     const g_st = @atomicLoad(
@@ -285,9 +306,15 @@ fn emulateWfi(vc: *vcore.VirtualCore) void {
         scheduler.schedule();
         return;
     }
-    if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
+    const woke_ipi = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
+    const woke_vseip = if (has_pt)
+        vc.pending_vseip.load(.acquire)
+    else
+        vc.pending_vseip.swap(false, .acq_rel);
+    if (woke_ipi or woke_vseip) {
         pcpu.blocked_lock.unlock(b_wfi_prev);
-        vc.getNativeMachine().hvip |= riscv.HVIP.VSSIP;
+        if (woke_ipi) vc.getNativeMachine().hvip |= riscv.HVIP.VSSIP;
+        if (woke_vseip) vc.getNativeMachine().hvip |= riscv.HVIP.VSEIP;
         if (riscv.hasHExtension()) {
             riscv.writeHvip(vc.getNativeMachine().hvip);
         }
@@ -350,8 +377,9 @@ pub fn emulateInstruction(
         return .handled;
     }
 
-    // Emulate FENCE.I as a no-op since I-cache coherency is maintained.
+    // Emulate FENCE.I and synchronize the physical instruction cache.
     if (instr == riscv.Instr.FENCE_I) {
+        riscv.flushIcache();
         vc.getNativeMachine().mepc += riscv.Instr.INSN_SIZE_BYTES;
         riscv.writeMepc(vc.getNativeMachine().mepc);
         pcore.this().trap_loop_count = 0;
@@ -387,11 +415,11 @@ pub fn emulateInstruction(
     }
 
     // Emulate read-only M-mode CSR reads (mhartid, mvendorid, marchid,
-    // mimpid, misa) trapped from S-mode/VS-mode.
+    // mimpid, misa) trapped from S-mode/VS-mode; reject any write encoding.
+    const rs1_or_uimm = (instr >> riscv.Instr.RS1_SHIFT) & riscv.Instr.RS1_MASK;
     if (privilege_mode != .user and
         opcode == riscv.Instr.OPCODE_SYSTEM and
-        funct3 >= riscv.Instr.FUNCT3_CSRRW and
-        funct3 <= riscv.Instr.FUNCT3_CSRRC)
+        isReadOnlyCsrAccess(funct3, rs1_or_uimm))
     {
         const val: usize = switch (csr) {
             riscv.CSR.MHARTID => vc.id,

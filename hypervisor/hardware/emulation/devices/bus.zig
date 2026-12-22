@@ -10,7 +10,6 @@ const vpic_mod = @import("vpic.zig");
 const vsock_mod = @import("vsock.zig");
 const vblk_mod = @import("vblk.zig");
 const vnet_mod = @import("vnet.zig");
-const vcpu_mod = @import("../vcpu.zig");
 
 pub const MMIO_UART_BASE: u32 = 0x10000000;
 pub const MMIO_UART_SIZE: u32 = 0x100;
@@ -310,6 +309,7 @@ pub const Bus = struct {
     vsock: ?*vsock_mod.VirtioVsock = null,
     blk: ?*vblk_mod.VirtioBlk = null,
     net: ?*vnet_mod.VirtioNet = null,
+    rtc_high_latch: u32 = 0,
 
     pub fn isMmioAddr(addr: u32) bool {
         return (addr >= MMIO_UART_BASE and
@@ -359,12 +359,21 @@ pub const Bus = struct {
         } else if (addr >= MMIO_PLIC_BASE and addr < MMIO_PLIC_END) {
             return self.pic.read(@truncate(addr - MMIO_PLIC_BASE));
         } else if (addr >= MMIO_RTC_BASE and addr < MMIO_TEST_RTC_END) {
-            // Goldfish RTC: 0x00 = TIME_LOW, 0x04 = TIME_HIGH (ns).
+            // Goldfish RTC: 0x00 = TIME_LOW (latches high), 0x04 = TIME_HIGH.
             const reg_offset = addr & VIRTIO_SLOT_OFFSET_MASK;
-            const time_ns: u64 = vcpu_mod.readHostTime() *% RTC_TICKS_TO_NS;
-            if (reg_offset == RTC_TIME_LOW) return @truncate(time_ns);
+            if (reg_offset == RTC_TIME_LOW) {
+                const time_ns: u64 =
+                    self.timer.readGuestTime() *% RTC_TICKS_TO_NS;
+                @atomicStore(
+                    u32,
+                    &self.rtc_high_latch,
+                    @truncate(time_ns >> HIGH_WORD_SHIFT),
+                    .release,
+                );
+                return @truncate(time_ns);
+            }
             if (reg_offset == RTC_TIME_HIGH) {
-                return @truncate(time_ns >> HIGH_WORD_SHIFT);
+                return @atomicLoad(u32, &self.rtc_high_latch, .acquire);
             }
             return 0;
         }
@@ -375,7 +384,7 @@ pub const Bus = struct {
         if (active) self.pic.setPending(irq) else self.pic.clearPending(irq);
     }
 
-    pub fn syncDeviceIrqs(self: *Bus) bool {
+    fn syncDeviceLines(self: *Bus) void {
         self.syncIrqLine(IRQ_UART0, self.uart.hasPendingIrq());
         if (self.vsock) |v| {
             self.syncIrqLine(
@@ -395,7 +404,16 @@ pub const Bus = struct {
                 @atomicLoad(u32, &n.interrupt_status, .seq_cst) != 0,
             );
         }
+    }
+
+    pub fn syncDeviceIrqs(self: *Bus) bool {
+        self.syncDeviceLines();
         return self.pic.hasDeliverableIrq();
+    }
+
+    pub fn syncDeviceIrqsForHart(self: *Bus, hart_id: usize) bool {
+        self.syncDeviceLines();
+        return self.pic.hasDeliverableIrqForHart(hart_id);
     }
 
     pub fn write(self: *Bus, addr: u32, val: u32, _: u8) void {
@@ -430,40 +448,7 @@ pub const Bus = struct {
 
 test "MMIO Bus address classification and VirtIO transport probe" {
     const testing = std.testing;
-    const eq = testing.expectEqual;
     testing.refAllDecls(@This());
     _ = .{ vsock_mod, vblk_mod, vnet_mod };
-
-    for ([_]u32{
-        0x10000000, 0x10001000, 0x10002000, 0x10003000,
-        0x02000000, 0x0c000000, 0x00101000,
-    }) |addr| try testing.expect(Bus.isMmioAddr(addr));
-    try testing.expect(!Bus.isMmioAddr(0x80000000));
-
-    var uart = vuart_mod.VirtualUart{};
-    var timer = vtimer_mod.VirtualTimer{};
-    var pic = vpic_mod.VirtualPlic{};
-    var vsock = vsock_mod.VirtioVsock{};
-    var net = vnet_mod.VirtioNet{};
-    var bus = Bus{
-        .uart = &uart,
-        .timer = &timer,
-        .pic = &pic,
-        .vsock = &vsock,
-        .net = &net,
-    };
-
-    try eq(VIRTIO_MMIO_MAGIC, bus.read(MMIO_VIRTIO_BASE + 0x000, 4));
-    try eq(VIRTIO_MMIO_VERSION_2, bus.read(MMIO_VIRTIO_BASE + 0x004, 4));
-    try eq(VIRTIO_MMIO_DEVICE_NONE, bus.read(MMIO_VIRTIO_BASE + 0x1008, 4));
-    try testing.expect(
-        bus.read(MMIO_VIRTIO_BASE + 0x008, 4) != VIRTIO_MMIO_DEVICE_NONE,
-    );
-    try testing.expect(
-        bus.read(MMIO_VIRTIO_BASE + 0x4008, 4) != VIRTIO_MMIO_DEVICE_NONE,
-    );
-    try eq(
-        @as(u64, VIRTIO_MMIO_REG_SHM_NONE),
-        bus.read(MMIO_VIRTIO_BASE + VIRTIO_MMIO_REG_SHM_LEN_LOW, 4),
-    );
+    _ = @import("bus/tests.zig");
 }

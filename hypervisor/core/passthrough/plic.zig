@@ -209,7 +209,7 @@ pub fn handleDelegateChildIrq(
 ) void {
     const parent = vc.getGuest();
     if (!(parent.loadTrusted() and parent.loadCanDelegatePassthrough()) or
-        guest_mod.containment_mod.effectiveContainmentMode(parent) == .jail)
+        guest_mod.containment_mod.effectiveContainmentMode(parent) != .normal)
     {
         guest_mod.tripwire_mod.recordUntrustedSbiViolation(
             parent,
@@ -257,8 +257,8 @@ pub fn handleDelegateChildIrq(
         const s = plic_lock.lock();
         defer plic_lock.unlock(s);
         for (&delegated_irqs) |*e| {
-            if (e.active and e.guest_id == child.id and
-                e.phys_irq == args.phys_irq)
+            if (e.active and e.guest != null and
+                e.guest_id == child.id and e.phys_irq == args.phys_irq)
             {
                 releasePlicIrqLocked(e);
                 updateDelegatedCountLocked();
@@ -318,7 +318,12 @@ pub fn handleDelegateChildIrq(
     ) catch {
         const s = plic_lock.lock();
         defer plic_lock.unlock(s);
-        delegated_irqs[slot_idx] = .{};
+        const e = &delegated_irqs[slot_idx];
+        if (e.active and e.guest == null and
+            e.guest_id == child.id and e.phys_irq == args.phys_irq)
+        {
+            e.* = .{};
+        }
         return sbi_core.setResult(
             vc,
             ctx,
@@ -330,19 +335,25 @@ pub fn handleDelegateChildIrq(
     {
         const s = plic_lock.lock();
         defer plic_lock.unlock(s);
+        const e = &delegated_irqs[slot_idx];
+        if (!e.active or e.guest != null or
+            e.guest_id != child.id or e.phys_irq != args.phys_irq)
+        {
+            return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
+        }
         const m_ctx = resolveMContextLocked(getHandlerBootHartId()) orelse {
-            delegated_irqs[slot_idx] = .{};
+            e.* = .{};
             return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
         };
         if (child.loadState() != .valid) {
-            delegated_irqs[slot_idx] = .{};
+            e.* = .{};
             return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         }
         if (getPlicBase()) |base| {
             configurePlicIrqLocked(base, m_ctx, args.phys_irq);
         }
-        delegated_irqs[slot_idx].guest = child;
-        delegated_irqs[slot_idx].m_ctx = m_ctx;
+        e.guest = child;
+        e.m_ctx = m_ctx;
         updateDelegatedCountLocked();
     }
     sbi_core.setResult(vc, ctx, sbi_core.SBI_SUCCESS, virt_irq);
@@ -359,18 +370,14 @@ fn injectGuestExternalIrq(pcpu: *riscv.CpuContext, g: *guest_mod.Guest) bool {
             if (tvc.getState() == .stopped) continue;
             if (!g.pic.hasDeliverableIrqForHart(tvc.id)) continue;
 
-            const new_hvip = @atomicRmw(
-                usize,
-                &tvc.getNativeMachine().hvip,
-                .Or,
-                riscv.HVIP.VSEIP,
-                .acq_rel,
-            ) | riscv.HVIP.VSEIP;
-            if (pcpu.active_vcore) |opaque_vc| {
+            // DSX-083 / GAP-008: Never mutate hvip from a remote hart; set
+            // pending_vseip and let the owning hart fold it into hvip.
+            tvc.pending_vseip.store(true, .release);
+            if (pcpu.loadActiveVcore()) |opaque_vc| {
                 const active_vc: *vcore.VirtualCore =
                     @ptrCast(@alignCast(opaque_vc));
-                if (active_vc == tvc and riscv.hasHExtension()) {
-                    riscv.writeHvip(new_hvip);
+                if (active_vc == tvc) {
+                    tvc.drainPendingVseip();
                 }
             }
             if (tvc.tryWake()) {
@@ -440,7 +447,7 @@ pub fn maybeNotifyGuestPlicWrite(
     gpa: u32,
     written_val: u32,
 ) void {
-    if (g.has_host_passthrough or written_val == 0) return;
+    if (g.loadHostPassthrough() or written_val == 0) return;
     if (gpa < VIRT_PLIC_BASE or gpa >= VIRT_PLIC_BASE + VIRT_PLIC_SIZE) return;
     const off = gpa - VIRT_PLIC_BASE;
     if (off < PLIC_CONTEXT_BASE) return;
@@ -464,7 +471,9 @@ pub fn releaseGuestIrqs(guest_id: usize) void {
     const s = plic_lock.lock();
     defer plic_lock.unlock(s);
     for (&delegated_irqs) |*e| {
-        if (e.active and e.guest_id == guest_id) releasePlicIrqLocked(e);
+        if (e.active and e.guest_id == guest_id) {
+            if (e.guest != null) releasePlicIrqLocked(e) else e.* = .{};
+        }
     }
     updateDelegatedCountLocked();
 }

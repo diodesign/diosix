@@ -41,9 +41,8 @@ pub fn buildPmpFallbackConfig(
         try cfg.addRegion(reg.base, reg.size, pmp.PMPAccess.none);
     }
 
-    if (riscv.uart_base) |uart| {
-        const uart_page = std.mem.alignBackward(usize, uart, physmem.PageSize);
-        try cfg.addRegion(uart_page, physmem.PageSize, pmp.PMPAccess.none);
+    if (physmem.hostUartRegion()) |u_reg| {
+        try cfg.addRegion(u_reg.base, u_reg.size, pmp.PMPAccess.none);
     }
 
     if (is_trusted) {
@@ -283,7 +282,7 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
         .riscv64,
     );
     defer {
-        pcore.static_contexts[1].active_vcore = null;
+        pcore.static_contexts[1].storeActiveVcore(null);
         pcore.resetForTest();
         g.deinit();
     }
@@ -292,7 +291,7 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
     try testing.expectEqual(.pmp_fallback, g.space.mode);
 
     var vc1 = vcore.VirtualCore.init(1, g, trust_hpa, trust_hpa, .normal);
-    pcore.static_contexts[1].active_vcore = &vc1;
+    pcore.static_contexts[1].storeActiveVcore(&vc1);
     g.space.apply(0);
     try testing.expect(pmp.test_last_applied_had_all_mem.load(.acquire));
 

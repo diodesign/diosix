@@ -31,9 +31,8 @@ fn fillContainmentQuery(g: *Guest, target: *Guest) interface.ContainmentArgs {
     if (eff_mode != own_mode) {
         fl |= interface.ContainmentFlags.SUBTREE_INHERITED;
     }
-    _ = g;
     return .{
-        .target_cid = target.local_cid,
+        .target_cid = if (target == g) guest.CID_SELF else target.local_cid,
         .mode = @backingInt(own_mode),
         .effective_mode = @backingInt(eff_mode),
         .security_traps = guest.tripwire_mod.loadSecurityTrapCount(target),
@@ -107,7 +106,7 @@ pub fn handleContainment(
     switch (op) {
         .query => {},
         .query_flow => {
-            const flow_out = guest.tripwire_mod.snapshotFlowStats(target);
+            const flow_out = guest.tripwire_mod.snapshotFlowStats(g, target);
             g.space.writeGuestStruct(
                 interface.FlowStatsArgs,
                 a0,
@@ -178,7 +177,7 @@ pub fn handleContainment(
                     reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
                     return;
                 }
-                if ((target.is_steward or target.is_standby_root) and
+                if ((target.loadSteward() or target.loadStandbyRoot()) and
                     charter.isCharterSealed())
                 {
                     if (!charter.checkAndConsumeQuorumOp(
@@ -285,6 +284,7 @@ test "SBI containment: query, subtree jail propagation, and steward quorum" {
         interface.ContainmentArgs,
         0x80000000,
     );
+    try t.expectEqual(@as(u64, guest.CID_SELF), out_gc.target_cid);
     try t.expectEqual(
         @backingInt(interface.ContainmentMode.jail),
         out_gc.effective_mode,
@@ -292,6 +292,26 @@ test "SBI containment: query, subtree jail propagation, and steward quorum" {
     try t.expect(
         (out_gc.flags & interface.ContainmentFlags.SUBTREE_INHERITED) != 0,
     );
+
+    // Self query_flow must report CID_SELF rather than parent local_cid.
+    try gc.space.writeGuestStruct(
+        interface.FlowStatsArgs,
+        0x80000000,
+        .{ .target_cid = guest.CID_SELF },
+    );
+    handleContainment(
+        &vc_gc,
+        &ctx,
+        gc,
+        0x80000000,
+        @backingInt(interface.ContainmentOp.query_flow),
+    );
+    try t.expectEqual(@as(usize, 0), ctx[a0]);
+    const self_fs = try gc.space.readGuestStruct(
+        interface.FlowStatsArgs,
+        0x80000000,
+    );
+    try t.expectEqual(@as(u64, guest.CID_SELF), self_fs.target_cid);
 
     guest.tripwire_mod.recordGuestTx(child, 512);
     guest.tripwire_mod.recordLateralProbe(child, 9);
@@ -314,4 +334,24 @@ test "SBI containment: query, subtree jail propagation, and steward quorum" {
     );
     try t.expectEqual(@as(u64, 512), fs_out.tx_bytes);
     try t.expectEqual(@as(u16, 1), fs_out.distinct_peers);
+
+    // GAP-002: .restricted mode blocks mapping, passthrough, and governance
+    // write hypercalls with SBI_ERR_DENIED.
+    CMod.setGuestContainmentMode(root, .restricted);
+    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
+    const restricted_fids = [_]usize{
+        interface.DIOSIX.MAP_CHILD_MEM,
+        interface.DIOSIX.MAP_CHILD_MMIO,
+        interface.DIOSIX.DELEGATE_CHILD_IRQ,
+        interface.DIOSIX.SEAL_MISSION,
+        interface.DIOSIX.SEAL_CHARTER,
+    };
+    for (restricted_fids) |fid| {
+        ctx[@backingInt(arch.Register.a6)] = fid;
+        ctx[a0] = 0x80000000;
+        ctx[a1] = 1;
+        sbi_core.handle(&vc_r, &ctx);
+        try t.expectEqual(denied, ctx[a0]);
+    }
 }

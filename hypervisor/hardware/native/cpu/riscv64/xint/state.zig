@@ -60,7 +60,7 @@ pub const saveFpAndVectorState = fp.saveFpAndVectorState;
 pub const restoreFpAndVectorState = fp.restoreFpAndVectorState;
 
 pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
-    while (pcpu.active_vcore == null) {
+    while (pcpu.loadActiveVcore() == null) {
         if (pcore.host_stopping.load(.acquire)) {
             parkStoppingCore(pcpu);
         }
@@ -99,12 +99,13 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
             const vc: *vcore.VirtualCore =
                 @ptrCast(@alignCast(node.contents));
 
+            const g_valid = vc.getGuest().loadState() == .valid;
             if (!@atomicLoad(bool, &vc.wfi_blocked, .acquire) or
-                vc.getState() == .stopped or vc.getGuest().state != .valid)
+                vc.getState() == .stopped or !g_valid)
             {
                 pcpu.blocked_queue.remove(node);
                 vc.setBlockedCpu(null);
-                if (vc.getGuest().state != .valid) vc.setState(.stopped);
+                if (!g_valid) vc.setState(.stopped);
                 it = next_it;
                 continue;
             }
@@ -122,7 +123,7 @@ pub fn runIdleLoop(pcpu: *riscv.CpuContext) void {
         pcpu.blocked_lock.unlock(b_prev);
 
         scheduler.schedule();
-        if (pcpu.active_vcore != null) break;
+        if (pcpu.loadActiveVcore() != null) break;
 
         if ((riscv.readMip() & riscv.MIP.MSIP) == 0) {
             const base_mie = interrupt.basePhysicalMie(false);
@@ -153,7 +154,7 @@ pub fn checkIdleVCoreWake(
     if (vc.pending_vseip.load(.acquire)) return true;
 
     if (vc.exec_path == .native) {
-        if (vc.guest.has_host_passthrough) {
+        if (vc.guest.hasHostPassthrough()) {
             const blocked_mip = riscv.readMip();
             if ((blocked_mip & (riscv.MIP.SEIP | riscv.MIP.MEIP)) != 0) {
                 vc.pending_vseip.store(true, .release);
@@ -209,14 +210,18 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
     if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
         ms.hvip |= riscv.HVIP.VSSIP;
     }
-    if (vc.guest.has_host_passthrough) {
+    if (vc.guest.hasHostPassthrough()) {
         if (vc.pending_vseip.load(.acquire)) {
             ms.hvip |= riscv.HVIP.VSEIP;
         } else {
             ms.hvip &= ~@as(usize, riscv.HVIP.VSEIP);
         }
+    } else {
+        mmio.syncVirtualIrqs(vc, vc.guest);
+        if (vc.pending_vseip.swap(false, .acq_rel)) {
+            ms.hvip |= riscv.HVIP.VSEIP;
+        }
     }
-    mmio.syncVirtualIrqs(vc, vc.guest);
 
     ms.mstatus = fp.sanitizeGuestMstatus(ms.mstatus);
     gs.vsstatus = fp.sanitizeGuestSstatus(gs.vsstatus);
@@ -419,4 +424,15 @@ test "state: save and restore hstatus, FP, and Vector registers per vCore" {
         non_h_gen,
         pcore.getTlbAckGen(pcore.this()).load(.acquire),
     );
+
+    // GAP-008: non-passthrough pending_vseip folds cleanly into hvip.
+    riscv.csr.resetMockCsrs();
+    vc0.getNativeMachine().hvip = riscv.HVIP.VSSIP;
+    vc0.pending_vseip.store(true, .release);
+    syncGuestStateToHardware(&vc0);
+    try testing.expectEqual(
+        @as(u64, riscv.HVIP.VSSIP | riscv.HVIP.VSEIP),
+        vc0.getNativeMachine().hvip,
+    );
+    try testing.expect(!vc0.pending_vseip.load(.acquire));
 }

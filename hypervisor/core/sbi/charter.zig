@@ -43,7 +43,8 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
 
 pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+    const eff_mode = guest.containment_mod.effectiveContainmentMode(g);
+    if (eff_mode == .jail or (a1 != 0 and eff_mode != .normal)) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.SEAL_CHARTER,
@@ -52,7 +53,7 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    if (g.hasParent() and !g.is_steward) {
+    if (g.hasParent() and !g.loadSteward()) {
         if (a1 != 0) {
             guest.tripwire_mod.recordUntrustedSbiViolation(
                 g,
@@ -96,6 +97,10 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
     beginSealBarrier();
     defer endSealBarrier();
+    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(g)) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     if (!g.hasParent()) {
         ipc.revokeParentForeignMaps(g, null);
         guest.golden_mod.captureAllStewardsForRoot(g) catch {
@@ -114,7 +119,7 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         }
     }
 
-    state.sealOrAmend(!g.hasParent(), g.is_steward, in_args) catch {
+    state.sealOrAmend(!g.hasParent(), g.loadSteward(), in_args) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     };
@@ -132,7 +137,7 @@ pub fn handleRatifyCharter(vc: *VCore, ctx: *Ctx, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    if (!g.is_steward or
+    if (!g.loadSteward() or
         g.local_cid < guest.CID_FIRST_CHILD or
         g.local_cid >= MAX_STEWARD_CID_EXCL)
     {
@@ -382,7 +387,7 @@ test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     sbi_core.handle(&s2_vc, &ctx);
     try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
     try testing.expectEqual(@as(usize, 1), steward1.steward_reset_count);
-    try testing.expectEqual(guest.GuestState.valid, leaf_vm.state);
+    try testing.expectEqual(guest.GuestState.valid, leaf_vm.loadState());
 
     ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.RATIFY_CHARTER;
     ctx[@backingInt(arch.Register.a0)] = guest.CID_SELF;

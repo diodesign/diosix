@@ -17,6 +17,7 @@ const PTE = sv39x4.PTE;
 const PTEFlags = sv39x4.PTEFlags;
 
 pub const unmapRangeSafe = reclaim.unmapRangeSafe;
+pub const unmapRangeSafeChecked = reclaim.unmapRangeSafeChecked;
 pub const unmapNonRamSafe = reclaim.unmapNonRamSafe;
 
 /// Maps `[gpa, gpa + size)` to `[hpa, hpa + size)` using 2 MiB Stage-2

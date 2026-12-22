@@ -147,8 +147,9 @@ pub const Loader = struct {
             if ((page_gpa % mega_sz) == 0 and
                 (aligned_sz - map_off) >= mega_sz and
                 target_vm.space.isMegapageSlotEmpty(page_gpa) and
-                target_vm.checkRamQuota(mega_pages))
+                target_vm.tryReserveRamQuota(mega_pages))
             {
+                var mapped_mega = false;
                 if (physmem.allocContiguousPages(
                     mega_pages,
                 ) catch null) |m_hpa| {
@@ -156,7 +157,7 @@ pub const Loader = struct {
                         physmem.decrementPageRef(m_hpa + (idx * ps));
                     };
                     if ((m_hpa % mega_sz) == 0) {
-                        var mapped_mega = true;
+                        mapped_mega = true;
                         target_vm.space.map(
                             page_gpa,
                             m_hpa,
@@ -165,21 +166,26 @@ pub const Loader = struct {
                         ) catch {
                             mapped_mega = false;
                         };
-                        if (mapped_mega) {
-                            target_vm.consumeQuota(mega_pages, 0);
-                            map_off += mega_sz;
-                            continue;
-                        }
                     }
                 }
+                if (mapped_mega) {
+                    map_off += mega_sz;
+                    continue;
+                }
+                target_vm.releaseQuota(mega_pages, 0);
             }
-            if (!target_vm.checkRamQuota(1)) return LoaderError.QuotaExceeded;
-            const new_hpa = try physmem.allocPage();
-            target_vm.space.map(page_gpa, new_hpa, ps, rwx) catch |err| {
-                physmem.freePage(new_hpa);
+            if (!target_vm.tryReserveRamQuota(1)) {
+                return LoaderError.QuotaExceeded;
+            }
+            const new_hpa = physmem.allocPage() catch |err| {
+                target_vm.releaseQuota(1, 0);
                 return err;
             };
-            target_vm.consumeQuota(1, 0);
+            target_vm.space.map(page_gpa, new_hpa, ps, rwx) catch |err| {
+                physmem.freePage(new_hpa);
+                target_vm.releaseQuota(1, 0);
+                return err;
+            };
             physmem.decrementPageRef(new_hpa);
             map_off += ps;
         }

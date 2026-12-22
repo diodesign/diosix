@@ -7,22 +7,26 @@ const std = @import("std");
 const builtin = @import("builtin");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const fp = @import("../../hardware/native/cpu/riscv64/xint/fp.zig");
-const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const pcore = @import("../pcore.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
 const scheduler = @import("../scheduler.zig");
-const physmem = @import("../physmem.zig");
 const sbi_core = @import("../sbi.zig");
 const ipc = @import("ipc.zig");
 const devices = @import("snapshot/devices.zig");
 const interface = @import("interface").sbi;
-const arch = @import("interface").riscv;
 const snap_abi = interface.snapshot;
 
 const VCore = vcore.VirtualCore;
 const ThreadCtx = riscv.ThreadContext;
 const Guest = guest.Guest;
+
+fn isSnapshotForbiddenForChild(child: *const Guest) bool {
+    return child.loadConfidential() or
+        child.loadSteward() or
+        child.loadStandbyRoot() or
+        child.loadDmaTrusted();
+}
 
 inline fn reply(vc: *VCore, ctx: *ThreadCtx, err: isize, val: usize) void {
     sbi_core.setResult(vc, ctx, err, val);
@@ -86,8 +90,10 @@ fn saveChildArchState(
         g.allocator.destroy(arch_st);
     }
     arch_st.* = .{};
-    arch_st.initial_entry_point = child.initial_entry_point;
-    arch_st.initial_dtb_ptr = child.initial_dtb_ptr;
+    arch_st.initial_entry_point =
+        @atomicLoad(usize, &child.initial_entry_point, .acquire);
+    arch_st.initial_dtb_ptr =
+        @atomicLoad(usize, &child.initial_dtb_ptr, .acquire);
 
     const now = riscv.readTime();
     idx = 0;
@@ -133,7 +139,7 @@ fn saveChildArchState(
                 .vcsr = cvc.vec_state.vcsr,
                 .vstart = cvc.vec_state.vstart,
                 .timer_delta = cvc.timer_target -| now,
-                .virtual_time = cvc.virtual_time,
+                .virtual_time = @atomicLoad(u64, &cvc.virtual_time, .acquire),
                 .timer_scheduled = if (cvc.timer_scheduled) 1 else 0,
                 .is_runnable = if (was_runnable) 1 else 0,
             };
@@ -173,10 +179,12 @@ pub fn restoreChildArchState(
         return sbi_core.SBI_ERR_INVALID_PARAM;
     }
 
+    if (isSnapshotForbiddenForChild(child)) return sbi_core.SBI_ERR_DENIED;
     child.stop();
     if (!builtin.is_test) {
         pcore.invalidateRemoteStage2Tlbs();
     }
+    ipc.revokeParentForeignMaps(g, child);
 
     const ls = child.lifecycle_lock.lock();
     defer child.lifecycle_lock.unlock(ls);
@@ -185,8 +193,18 @@ pub fn restoreChildArchState(
         return sbi_core.SBI_ERR_INVALID_PARAM;
     }
 
-    child.initial_entry_point = @intCast(arch_st.initial_entry_point);
-    child.initial_dtb_ptr = @intCast(arch_st.initial_dtb_ptr);
+    @atomicStore(
+        usize,
+        &child.initial_entry_point,
+        @intCast(arch_st.initial_entry_point),
+        .release,
+    );
+    @atomicStore(
+        usize,
+        &child.initial_dtb_ptr,
+        @intCast(arch_st.initial_dtb_ptr),
+        .release,
+    );
 
     const hgatp_val = if (child.space.mode == .h_paging)
         (if (child.space.paging) |*p| p.hgatp(child.vmid) else 0)
@@ -245,7 +263,7 @@ pub fn restoreChildArchState(
         }
         cvc.timer_scheduled = (sv.timer_scheduled != 0);
         cvc.timer_target = now +| sv.timer_delta;
-        cvc.virtual_time = sv.virtual_time;
+        @atomicStore(u64, &cvc.virtual_time, sv.virtual_time, .release);
         @atomicStore(bool, &cvc.wfi_blocked, false, .seq_cst);
         @atomicStore(bool, &cvc.pending_ipi, false, .seq_cst);
         cvc.pending_vseip.store(false, .release);
@@ -258,6 +276,11 @@ pub fn restoreChildArchState(
 }
 
 pub fn resumeChildVcpus(child: *Guest) isize {
+    if (isSnapshotForbiddenForChild(child)) return sbi_core.SBI_ERR_DENIED;
+    if (child.acquireParent()) |parent| {
+        defer parent.releaseRef();
+        ipc.revokeParentForeignMaps(parent, child);
+    }
     const ls = child.lifecycle_lock.lock();
     defer child.lifecycle_lock.unlock(ls);
     if (child.loadState() != .valid) return sbi_core.SBI_ERR_DENIED;
@@ -307,7 +330,7 @@ pub fn handleSnapshot(
         );
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
-    if (ipc.isChildConfidentialLocked(child) or child.is_dma_trusted) {
+    if (isSnapshotForbiddenForChild(child)) {
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     if (guest.containment_mod.effectiveContainmentMode(child) == .jail and
@@ -351,114 +374,8 @@ pub fn handleSnapshot(
     }
 }
 
-test "sbi/snapshot: round-trip save, jail block, & privilege sanitization" {
+test "sbi/snapshot module declarations" {
     _ = devices;
+    _ = @import("snapshot/tests.zig");
     std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const alloc = t.allocator;
-    scheduler.init();
-    scheduler.initCpu();
-    var phys = try physmem.initForTest(alloc, 2048);
-    defer phys.deinit();
-
-    const parent =
-        try guest.createGuest(alloc, true, true, null, 0, 0, 0, .riscv64);
-    defer parent.deinit();
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    const cvc = child.vcores.start.?.contents;
-    cvc.machine.mepc = 0xe000_1234;
-    cvc.context[@backingInt(arch.Register.sp)] = 0xe00f_ff00;
-    cvc.state = .ready;
-    child.net_dev.queues[0].num = 64;
-    child.net_dev.queues[0].desc_gpa = 0xe000_8000;
-    child.net_dev.queues[0].driver_gpa = 0xe001_0000;
-    child.net_dev.queues[0].device_gpa = 0xe002_0000;
-    child.net_dev.queues[0].ready = true;
-    child.net_dev.queues[0].last_used_idx = 11;
-
-    const rw = sv39x4.PTEFlags.leaf_rw_user;
-    for (0..5) |pi| {
-        const hp = try physmem.allocPage();
-        const gpa = 0x8000_0000 + pi * physmem.PageSize;
-        try parent.space.map(gpa, hp, physmem.PageSize, rw);
-        physmem.decrementPageRef(hp);
-    }
-
-    const s_args = snap_abi.SnapshotArgs{
-        .target_cid = child.local_cid,
-        .op = @backingInt(snap_abi.SnapshotOp.save_arch),
-        .data_ptr = 0x8000_1000,
-        .data_len = @sizeOf(snap_abi.SnapshotArchState),
-    };
-    try parent.space.writeGuestStruct(
-        snap_abi.SnapshotArgs,
-        0x8000_0000,
-        s_args,
-    );
-    var vc = vcore.VirtualCore.init(0, parent, 0x8000_0000, 0, .normal);
-    var ctx: ThreadCtx = @splat(0);
-    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
-    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.SNAPSHOT;
-    ctx[@backingInt(arch.Register.a0)] = 0x8000_0000;
-    sbi_core.handle(&vc, &ctx);
-    const a0i = @backingInt(arch.Register.a0);
-    try t.expectEqual(@as(usize, 0), ctx[a0i]);
-
-    // Poison guest RAM snapshot with MPP_MACHINE and restore -> must clamp!
-    const snap_st = try alloc.create(snap_abi.SnapshotArchState);
-    defer alloc.destroy(snap_st);
-    try parent.space.copyFromGuest(std.mem.asBytes(snap_st), 0x8000_1000);
-    snap_st.vcpus[0].mstatus |= riscv.MSTATUS.MPP_MACHINE;
-    const a2i = @backingInt(arch.Register.a2);
-    snap_st.vcpus[0].context[a2i] = 0x1234_5678;
-    try parent.space.copyToGuest(0x8000_1000, std.mem.asBytes(snap_st));
-
-    const r_args = snap_abi.SnapshotArgs{
-        .target_cid = child.local_cid,
-        .op = @backingInt(snap_abi.SnapshotOp.restore_arch),
-        .data_ptr = 0x8000_1000,
-        .data_len = @sizeOf(snap_abi.SnapshotArchState),
-    };
-    try parent.space.writeGuestStruct(
-        snap_abi.SnapshotArgs,
-        0x8000_0000,
-        r_args,
-    );
-    ctx[a0i] = 0x8000_0000;
-    sbi_core.handle(&vc, &ctx);
-    try t.expectEqual(@as(usize, 0), ctx[a0i]);
-    try t.expectEqual(@as(u64, 0x1234_5678), cvc.context[a2i]);
-    const mpp_bits = cvc.machine.mstatus & riscv.MSTATUS.MPP_MASK;
-    try t.expect(mpp_bits != riscv.MSTATUS.MPP_MACHINE);
-    try t.expectEqual(@as(u16, 11), child.net_dev.queues[0].last_used_idx);
-
-    child.containment_mode = 2; // Jail blocks restore/resume, allows save.
-    ctx[a0i] = 0x8000_0000;
-    sbi_core.handle(&vc, &ctx);
-    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    try t.expectEqual(denied, ctx[a0i]);
-
-    const res_args = snap_abi.SnapshotArgs{
-        .target_cid = child.local_cid,
-        .op = @backingInt(snap_abi.SnapshotOp.resume_guest),
-    };
-    try parent.space.writeGuestStruct(
-        snap_abi.SnapshotArgs,
-        0x8000_0000,
-        res_args,
-    );
-    ctx[a0i] = 0x8000_0000;
-    sbi_core.handle(&vc, &ctx);
-    try t.expectEqual(denied, ctx[a0i]);
-
-    try parent.space.writeGuestStruct(
-        snap_abi.SnapshotArgs,
-        0x8000_0000,
-        s_args,
-    );
-    ctx[a0i] = 0x8000_0000;
-    sbi_core.handle(&vc, &ctx);
-    try t.expectEqual(@as(usize, 0), ctx[a0i]);
-    _ = devices;
 }

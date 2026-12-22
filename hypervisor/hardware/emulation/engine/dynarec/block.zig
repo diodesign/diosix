@@ -24,6 +24,7 @@ pub const VCPU_OFF_TLB_PTR: i12 = OFF_TLB_PTR;
 pub const VCPU_OFF_EXIT_ADDR: i12 = @offsetOf(vcpu_mod.VCpu, "exit_addr");
 pub const VCPU_OFF_TIME_OFFSET: i12 = @offsetOf(vcpu_mod.VCpu, "time_offset");
 pub const VCPU_OFF_RES_GEN_PTR: i12 = @offsetOf(vcpu_mod.VCpu, "res_gen_ptr");
+pub const VCPU_OFF_MSTATUS: i12 = @offsetOf(vcpu_mod.VCpu, "mstatus");
 
 pub const TLB_OFF_VADDR: i12 =
     @offsetOf(softtlb_mod.SoftTlbEntry, "guest_vaddr_page");
@@ -70,6 +71,7 @@ pub const TranslationBlock = struct {
     host_len: usize,
     layout_epoch: u32 = 0,
     is_fast_path: bool = false,
+    writes_fp: bool = false,
     exit_branch1: ?ExitBranch = null,
     exit_branch2: ?ExitBranch = null,
     chained_block1: ?*TranslationBlock = null,

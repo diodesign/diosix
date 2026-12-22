@@ -106,31 +106,37 @@ pub fn clearTargetGuest(target: *guest_mod.Guest) void {
     if (drop_g) |g| g.releaseRef();
 }
 
-fn acquireActiveTargetLocked() ?TargetRef {
+fn acquireActiveTarget() ?TargetRef {
     if (isGdbDisabled()) return null;
-    const g = active_guest orelse return null;
-    if (!g.tryAcquireRef()) return null;
-    const vc = g.findVcore(active_vcore_id) orelse {
-        g.releaseRef();
+    const snap = blk: {
+        const s = rsp_lock.lock();
+        defer rsp_lock.unlock(s);
+        const g = active_guest orelse break :blk null;
+        if (!g.tryAcquireRef()) break :blk null;
+        break :blk .{ .g = g, .vc_id = active_vcore_id };
+    } orelse return null;
+
+    const vc = snap.g.findVcore(snap.vc_id) orelse {
+        snap.g.releaseRef();
         return null;
     };
     if (bp_mod.isProtectedGuest(vc)) {
-        g.releaseRef();
+        snap.g.releaseRef();
         return null;
     }
-    return .{ .g = g, .vc = vc };
+    return .{ .g = snap.g, .vc = vc };
 }
 
 pub fn readRV64Registers(buf: []u8) usize {
-    const s = rsp_lock.lock();
-    defer rsp_lock.unlock(s);
-    const t = acquireActiveTargetLocked() orelse
+    const t = acquireActiveTarget() orelse
         return packets.readRV64RegistersForVcore(null, buf);
     defer t.g.releaseRef();
+    const s = rsp_lock.lock();
+    defer rsp_lock.unlock(s);
     return packets.readRV64RegistersForVcore(t.vc, buf);
 }
 
-fn handleMemoryReadLocked(payload: []const u8) void {
+fn handleMemoryReadLocked(payload: []const u8, target: ?TargetRef) void {
     // DSX-030: Forbid GDB after Charter/Mission seal and disable raw physical
     // RAM reads on thread 1 to protect Confidential, Steward, & M-mode memory.
     if (isGdbDisabled() or active_thread == 1) {
@@ -145,8 +151,7 @@ fn handleMemoryReadLocked(payload: []const u8) void {
     var hex_res: [RSP_MAX_MEM_READ_BYTES * 2]u8 = undefined;
     const read_len: usize = @min(parsed.len, mem_buf.len);
 
-    if (acquireActiveTargetLocked()) |t| {
-        defer t.g.releaseRef();
+    if (target) |t| {
         const gpa = std.math.cast(usize, parsed.addr) orelse {
             sendPacket("E01");
             return;
@@ -161,7 +166,7 @@ fn handleMemoryReadLocked(payload: []const u8) void {
     sendPacket("E01");
 }
 
-fn handleMemoryWriteLocked(payload: []const u8) void {
+fn handleMemoryWriteLocked(payload: []const u8, target: ?TargetRef) void {
     // DSX-030: Forbid GDB after Charter/Mission seal and disable raw physical
     // RAM writes on thread 1 to protect Confidential, Steward, & M-mode RAM.
     if (isGdbDisabled() or active_thread == 1) {
@@ -189,8 +194,7 @@ fn handleMemoryWriteLocked(payload: []const u8) void {
         return;
     }
 
-    if (acquireActiveTargetLocked()) |t| {
-        defer t.g.releaseRef();
+    if (target) |t| {
         const gpa = std.math.cast(usize, parsed.addr) orelse {
             sendPacket("E01");
             return;
@@ -204,20 +208,19 @@ fn handleMemoryWriteLocked(payload: []const u8) void {
     sendPacket("E01");
 }
 
-fn handleQueryLocked(payload: []const u8) void {
+fn handleQueryLocked(payload: []const u8, target: ?TargetRef) void {
     if (isGdbDisabled()) {
         sendPacket("E01");
         return;
     }
-    if (acquireActiveTargetLocked()) |t| {
-        defer t.g.releaseRef();
+    if (target) |t| {
         packets.handleQueryPacket(t.vc, payload);
     } else {
         packets.handleQueryPacket(null, payload);
     }
 }
 
-fn handlePacketPayloadLocked(payload: []const u8) void {
+fn handlePacketPayloadLocked(payload: []const u8, target: ?TargetRef) void {
     if (payload.len == 0) return;
     if (isGdbDisabled() and payload[0] != 'D') {
         sendPacket("E01");
@@ -228,11 +231,10 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
         '?' => sendPacket("S05"),
         'g' => {
             var reg_buf: [RSP_REG_HEX_BUF_LEN]u8 = undefined;
-            const t = acquireActiveTargetLocked() orelse {
+            const t = target orelse {
                 sendPacket("E01");
                 return;
             };
-            defer t.g.releaseRef();
             if (active_thread == 1) {
                 const len = packets.readRV64RegistersForVcore(t.vc, &reg_buf);
                 sendPacket(reg_buf[0..len]);
@@ -268,11 +270,10 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
                 sendPacket("E01");
                 return;
             };
-            const t = acquireActiveTargetLocked() orelse {
+            const t = target orelse {
                 sendPacket("E01");
                 return;
             };
-            defer t.g.releaseRef();
             switch (t.vc.exec_path) {
                 .emulated => |emu| if (reg_num == 16) {
                     if (emu.vcpu) |vcpu| {
@@ -288,15 +289,12 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
             }
             sendPacket("OK");
         },
-        'm' => handleMemoryReadLocked(payload),
-        'M' => handleMemoryWriteLocked(payload),
-        'q' => handleQueryLocked(payload),
+        'm' => handleMemoryReadLocked(payload, target),
+        'M' => handleMemoryWriteLocked(payload, target),
+        'q' => handleQueryLocked(payload, target),
         'v' => sendPacket(""),
         'D' => {
-            if (acquireActiveTargetLocked()) |t| {
-                defer t.g.releaseRef();
-                bp_mod.removeAllBreakpoints(t.vc);
-            }
+            if (target) |t| bp_mod.removeAllBreakpoints(t.vc);
             gdb_connected = false;
             sendPacket("OK");
         },
@@ -312,11 +310,10 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
         'Z', 'z' => {
             if (payload.len > 3 and payload[1] == '0' and payload[2] == ',') {
                 if (parseHexAddr(payload[3..])) |addr| {
-                    const t = acquireActiveTargetLocked() orelse {
+                    const t = target orelse {
                         sendPacket("E01");
                         return;
                     };
-                    defer t.g.releaseRef();
                     const ok = if (payload[0] == 'Z')
                         bp_mod.insertSwBreakpoint(t.vc, addr)
                     else
@@ -330,11 +327,10 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
             }
         },
         's' => {
-            const t = acquireActiveTargetLocked() orelse {
+            const t = target orelse {
                 sendPacket("E01");
                 return;
             };
-            defer t.g.releaseRef();
             switch (t.vc.exec_path) {
                 .emulated => |emu| {
                     if (emu.vcpu != null) {
@@ -349,20 +345,22 @@ fn handlePacketPayloadLocked(payload: []const u8) void {
     }
 }
 
-/// Dispatch incoming RSP packet payload under `rsp_lock`.
+/// Dispatch incoming RSP packet payload under `rsp_lock` while releasing any
+/// acquired `Guest` reference strictly outside `rsp_lock` (GAP-016).
 pub fn handlePacketPayload(payload: []const u8) void {
+    const target = acquireActiveTarget();
+    defer if (target) |t| t.g.releaseRef();
     const s = rsp_lock.lock();
     defer rsp_lock.unlock(s);
-    handlePacketPayloadLocked(payload);
+    handlePacketPayloadLocked(payload, target);
 }
 
 pub fn removeAllBreakpoints() void {
+    const target = acquireActiveTarget();
+    defer if (target) |t| t.g.releaseRef();
     const s = rsp_lock.lock();
     defer rsp_lock.unlock(s);
-    if (acquireActiveTargetLocked()) |t| {
-        defer t.g.releaseRef();
-        bp_mod.removeAllBreakpoints(t.vc);
-    }
+    if (target) |t| bp_mod.removeAllBreakpoints(t.vc);
 }
 
 pub fn notifyTrap(sig: u8) void {
@@ -393,6 +391,8 @@ pub fn init() void {
 }
 
 pub fn handleSerialByte(ch: u8) void {
+    const target = acquireActiveTarget();
+    defer if (target) |t| t.g.releaseRef();
     const s = rsp_lock.lock();
     defer rsp_lock.unlock(s);
     if (isGdbDisabled()) {
@@ -402,14 +402,12 @@ pub fn handleSerialByte(ch: u8) void {
         return;
     }
     gdb_connected = true;
-    if (acquireActiveTargetLocked()) |t| {
-        defer t.g.releaseRef();
+    if (target) |t| {
         @atomicStore(bool, &t.vc.wfi_blocked, false, .release);
     }
 
     if (ch == 0x03) {
-        if (acquireActiveTargetLocked()) |t| {
-            defer t.g.releaseRef();
+        if (target) |t| {
             switch (t.vc.exec_path) {
                 .emulated => |emu| {
                     if (emu.vcpu) |vcpu| vcpu.running = false;
@@ -456,7 +454,7 @@ pub fn handleSerialByte(ch: u8) void {
             const payload_slice = payload_buf[0..payload_len];
             if (received_sum == computeChecksum(payload_slice)) {
                 sendAck(true);
-                handlePacketPayloadLocked(payload_slice);
+                handlePacketPayloadLocked(payload_slice, target);
             } else {
                 sendAck(false);
             }
@@ -475,10 +473,6 @@ pub fn pollSerialInput() void {
         if (ch < 0) break;
         handleSerialByte(@as(u8, @intCast(ch)));
     }
-}
-
-pub inline fn onException(context: anytype) void {
-    _ = context;
 }
 
 test "RSP checksum, hex encoding, and address parsing" {

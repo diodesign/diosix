@@ -20,12 +20,13 @@ pub const SV32_VPN1_SHIFT = 22;
 pub const SV32_VPN_MASK: u32 = 0x3ff;
 pub const SV32_PPN_SHIFT = 10;
 pub const SV32_PPN1_PTE_SHIFT = 20;
-pub const SV32_PTE_PPN_MASK: usize = 0xffff_fc00;
+pub const SV32_PPN1_MASK: u64 = 0xfff;
+pub const SV32_PTE_PPN_MASK: u64 = 0xffff_fc00;
 pub const SV32_PTE_PPN0_MASK: u32 = 0x000f_fc00;
 pub const SV32_SUPERPAGE_SIZE: u32 = 1 << SV32_VPN1_SHIFT; // 4 MiB.
 pub const SV32_SUPERPAGE_MASK: u32 = SV32_SUPERPAGE_SIZE - 1; // 0x003f_ffff.
 pub const SV32_SATP_MODE_SHIFT = 31;
-pub const SV32_SATP_PPN_MASK: usize = 0x003f_ffff;
+pub const SV32_SATP_PPN_MASK: u64 = 0x003f_ffff;
 
 pub const PTE = struct {
     pub const V = 1 << 0;
@@ -33,9 +34,14 @@ pub const PTE = struct {
     pub const W = 1 << 2;
     pub const X = 1 << 3;
     pub const U = 1 << 4;
+    pub const G = 1 << 5;
+    pub const A = 1 << 6;
+    pub const D = 1 << 7;
     pub const RWX = R | W | X;
     pub const VRWX = V | R | W | X;
     pub const FLAGS_MASK: u32 = 0x1f;
+    /// RISC-V Sv32 spec: non-leaf PTEs must have U, A, and D cleared.
+    pub const NON_LEAF_RESERVED_MASK: u32 = U | A | D;
 
     /// Return true if a raw PTE has the Valid bit set and does not use the
     /// reserved R=0, W=1 encoding.
@@ -183,11 +189,6 @@ pub const SoftTlb = struct {
         }
     }
 
-    pub fn ppnToGpa(self: *SoftTlb, ppn: usize) usize {
-        _ = self;
-        return ppn << PAGE_SHIFT;
-    }
-
     pub fn translateGpaToHpa(self: *SoftTlb, gpa: usize) ?usize {
         if (self.guest_hpa_base > 0 and gpa >= self.guest_gpa_base and
             (gpa - self.guest_gpa_base) < self.guest_ram_size)
@@ -197,18 +198,33 @@ pub const SoftTlb = struct {
         return null;
     }
 
+    pub inline fn isMprvActive(self: *const SoftTlb) bool {
+        return self.privilege_mode == riscv.PRIV_MACHINE and
+            (self.mstatus & @as(u32, @truncate(riscv.MSTATUS.MPRV))) != 0;
+    }
+
+    /// Returns effective privilege mode for a memory access, applying
+    /// `mstatus.MPRV` + `mstatus.MPP` to M-mode data loads/stores only.
+    pub inline fn effectivePrivilege(self: *const SoftTlb, is_exec: bool) u8 {
+        if (!is_exec and self.isMprvActive()) {
+            return @truncate(
+                (self.mstatus >> riscv.MSTATUS.MPP_SHIFT) & riscv.PRIV_MACHINE,
+            );
+        }
+        return self.privilege_mode;
+    }
+
     pub fn checkPrivilegeFlags(
         self: *const SoftTlb,
         flags: u8,
         is_write: bool,
         is_exec: bool,
     ) bool {
+        const eff_priv = self.effectivePrivilege(is_exec);
         const is_user_page = (flags & PTE.U) != 0;
-        if (self.privilege_mode == riscv.PRIV_USER) {
+        if (eff_priv == riscv.PRIV_USER) {
             if (!is_user_page) return false;
-        } else if (self.privilege_mode == riscv.PRIV_SUPERVISOR and
-            is_user_page)
-        {
+        } else if (eff_priv == riscv.PRIV_SUPERVISOR and is_user_page) {
             if (is_exec or (self.mstatus & riscv.MSTATUS.SUM) == 0) {
                 return false;
             }
@@ -239,6 +255,10 @@ pub const SoftTlb = struct {
         is_write: bool,
         is_exec: bool,
     ) ?usize {
+        // Under M-mode MPRV, instruction fetches use bare M-mode while data
+        // accesses use MPP; route through translateFull for exact separation.
+        if (self.isMprvActive()) return null;
+
         const page = vaddr >> PAGE_SHIFT;
         const entry = &self.entries[page & TLB_MASK];
 
@@ -303,6 +323,7 @@ test "SoftTlb Sv32 validation rejects illegal PTEs and misaligned superpages" {
     testing.refAllDecls(@This());
     _ = ops;
     _ = walk;
+    _ = @import("softtlb/tests.zig");
 
     var uart = @import("devices/vuart.zig").VirtualUart{};
     var timer = @import("devices/vtimer.zig").VirtualTimer{};

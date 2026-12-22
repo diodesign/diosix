@@ -5,6 +5,7 @@
 
 const std = @import("std");
 
+pub const sync = @import("sync.zig");
 pub const vcpu = @import("vcpu.zig");
 pub const VCpu = vcpu.VCpu;
 pub const ReservationTable = @import("reservation.zig").ReservationTable;
@@ -36,19 +37,23 @@ pub const decoder_rv32 = @import("engine/decoders/rv32.zig");
 pub const emitter_rv64 = @import("engine/emitters/rv64.zig");
 
 test {
+    _ = @import("sync.zig");
     _ = @import("vcpu.zig");
     _ = @import("vcpu/csr.zig");
     _ = @import("reservation.zig");
     _ = @import("softtlb.zig");
     _ = @import("softtlb/ops.zig");
     _ = @import("softtlb/walk.zig");
+    _ = @import("softtlb/tests.zig");
     _ = @import("devices/bus.zig");
+    _ = @import("devices/bus/tests.zig");
     _ = @import("devices/vuart.zig");
     _ = @import("devices/vtimer.zig");
     _ = @import("devices/vpic.zig");
     _ = @import("devices/vsock.zig");
     _ = @import("devices/vsock/router.zig");
     _ = @import("devices/vsock/queues.zig");
+    _ = @import("devices/vsock/tests.zig");
     _ = @import("devices/vblk.zig");
     _ = @import("devices/vnet.zig");
     _ = @import("engine/decoders/rv32/encoding.zig");
@@ -71,5 +76,6 @@ test {
     _ = @import("engine/dynarec/tests/instruction.zig");
     _ = @import("engine/dynarec/tests/privilege.zig");
     _ = @import("engine/dynarec/tests/security.zig");
+    _ = @import("engine/dynarec/tests/regression.zig");
     std.testing.refAllDecls(@This());
 }

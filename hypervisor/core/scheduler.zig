@@ -58,12 +58,12 @@ pub fn initCpu() void {
     pcore.getRunTree(pc).init();
     @atomicStore(usize, &pc.run_queue_count, 0, .release);
     pc.blocked_queue.init();
-    pc.active_vcore = null;
+    pc.storeActiveVcore(null);
     pc.trap_count = 0;
     pc.last_trap_pc = 0;
     pc.last_trap_val = 0;
     pc.trap_loop_count = 0;
-    pc.in_emulation_runner = false;
+    @atomicStore(bool, &pc.in_emulation_runner, false, .release);
 }
 
 // Add a virtual core to a run tree (local preferred, global for overflow).
@@ -104,15 +104,16 @@ fn enqueue(vc: *vcore.VirtualCore, notify_idle: bool) void {
     const cur_vr = @atomicLoad(u64, &vc.vruntime, .acquire);
     if (cur_vr < min_vr) @atomicStore(u64, &vc.vruntime, min_vr, .release);
 
-    vc.updateSchedulerWeight();
-    vc.last_queued_time = riscv.readTime();
-    @atomicStore(u64, &vc.runqueue_entered_at, vc.last_queued_time, .release);
+    const queued_at = riscv.readTime();
+    @atomicStore(u64, &vc.last_queued_time, queued_at, .release);
+    @atomicStore(u64, &vc.runqueue_entered_at, queued_at, .release);
 
     const pc = pcore.this();
     const target_local_pc: ?*riscv.CpuContext = if (builtin.is_test)
         pc
-    else if (vc.guest.has_host_passthrough)
-        pcore.fromHartId(vc.id)
+    else if (vc.guest.loadHostPassthrough())
+        pcore.fromHartId(vc.id) orelse
+            pcore.fromId(vc.id % @max(@as(usize, 1), pcore.countOnline()))
     else
         null;
 
@@ -260,12 +261,56 @@ pub fn pickNext() ?*vcore.VirtualCore {
         run_lock.unlock(rf);
     }
 
-    const guard = global_scheduler.acquire();
-    defer guard.release();
-    const state = guard.get();
+    // Sample advisory idle-core hint BEFORE acquiring global_scheduler or
+    // run_lock so `pcore.table_lock` is never acquired beneath `run_lock`
+    // (preventing A-B/B-A deadlock with `collectVcpuCounts`).
+    const idle_other = pcore.hasIdleOtherCore();
 
-    if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
-        const gscan = scanRunTree(
+    const PickResult = struct {
+        vc: ?*vcore.VirtualCore = null,
+        should_wake: bool = false,
+    };
+    const picked: PickResult = blk: {
+        const guard = global_scheduler.acquire();
+        defer guard.release();
+        const state = guard.get();
+
+        if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
+            const gscan = scanRunTree(
+                &state.run_tree,
+                &state.global_count,
+                pc,
+                misa,
+                now,
+            );
+            global_queued_hint.store(state.global_count, .release);
+            if (gscan.uq_node orelse gscan.any_node) |node| {
+                const vc = dispatchPickedNode(
+                    &state.run_tree,
+                    node,
+                    pc,
+                    now,
+                    &state.global_count,
+                );
+                global_queued_hint.store(state.global_count, .release);
+                break :blk .{ .vc = vc };
+            }
+            if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
+                break :blk .{};
+            }
+        }
+
+        const run_flags = run_lock.lock();
+        defer run_lock.unlock(run_flags);
+
+        const local_scan = scanRunTree(
+            local_tree,
+            &pc.run_queue_count,
+            pc,
+            misa,
+            now,
+        );
+        const global_scan = scanRunTree(
             &state.run_tree,
             &state.global_count,
             pc,
@@ -273,87 +318,58 @@ pub fn pickNext() ?*vcore.VirtualCore {
             now,
         );
         global_queued_hint.store(state.global_count, .release);
-        if (gscan.uq_node orelse gscan.any_node) |node| {
+
+        const has_uq =
+            (local_scan.uq_node != null or global_scan.uq_node != null);
+        const best_local_node = if (has_uq and !idle_other)
+            local_scan.uq_node
+        else
+            (local_scan.uq_node orelse local_scan.any_node);
+        const best_local_vr = if (best_local_node) |n|
+            @atomicLoad(u64, &n.contents.vruntime, .monotonic)
+        else
+            std.math.maxInt(u64);
+        const best_global_node =
+            if (has_uq) global_scan.uq_node else global_scan.any_node;
+        const best_global_vr = if (best_global_node) |n|
+            @atomicLoad(u64, &n.contents.vruntime, .monotonic)
+        else
+            std.math.maxInt(u64);
+        const prefer_local = best_local_node != null and
+            (local_scan.uq_node != null or idle_other or
+                best_local_vr <= best_global_vr);
+
+        if (best_global_node != null and !prefer_local) {
             const vc = dispatchPickedNode(
                 &state.run_tree,
-                node,
+                best_global_node.?,
                 pc,
                 now,
                 &state.global_count,
             );
             global_queued_hint.store(state.global_count, .release);
-            return vc;
+            break :blk .{ .vc = vc };
         }
-        if (@atomicLoad(usize, &pc.run_queue_count, .acquire) == 0) {
-            return null;
+
+        if (best_local_node) |node| {
+            const vc = dispatchPickedNode(
+                local_tree,
+                node,
+                pc,
+                now,
+                &pc.run_queue_count,
+            );
+            break :blk .{
+                .vc = vc,
+                .should_wake = (best_global_node != null),
+            };
         }
-    }
 
-    const run_flags = run_lock.lock();
-    defer run_lock.unlock(run_flags);
+        break :blk .{};
+    };
 
-    const local_scan = scanRunTree(
-        local_tree,
-        &pc.run_queue_count,
-        pc,
-        misa,
-        now,
-    );
-    const global_scan = scanRunTree(
-        &state.run_tree,
-        &state.global_count,
-        pc,
-        misa,
-        now,
-    );
-    global_queued_hint.store(state.global_count, .release);
-
-    const has_uq =
-        (local_scan.uq_node != null or global_scan.uq_node != null);
-    const idle_other = pcore.hasIdleOtherCore();
-    const best_local_node = if (has_uq and !idle_other)
-        local_scan.uq_node
-    else
-        (local_scan.uq_node orelse local_scan.any_node);
-    const best_local_vr = if (best_local_node) |n|
-        @atomicLoad(u64, &n.contents.vruntime, .monotonic)
-    else
-        std.math.maxInt(u64);
-    const best_global_node =
-        if (has_uq) global_scan.uq_node else global_scan.any_node;
-    const best_global_vr = if (best_global_node) |n|
-        @atomicLoad(u64, &n.contents.vruntime, .monotonic)
-    else
-        std.math.maxInt(u64);
-    const prefer_local = best_local_node != null and
-        (local_scan.uq_node != null or idle_other or
-            best_local_vr <= best_global_vr);
-
-    if (best_global_node != null and !prefer_local) {
-        const vc = dispatchPickedNode(
-            &state.run_tree,
-            best_global_node.?,
-            pc,
-            now,
-            &state.global_count,
-        );
-        global_queued_hint.store(state.global_count, .release);
-        return vc;
-    }
-
-    if (best_local_node) |node| {
-        const vc = dispatchPickedNode(
-            local_tree,
-            node,
-            pc,
-            now,
-            &pc.run_queue_count,
-        );
-        if (best_global_node != null) pcore.wakeIdleCores();
-        return vc;
-    }
-
-    return null;
+    if (picked.should_wake) pcore.wakeIdleCores();
+    return picked.vc;
 }
 
 pub fn accountRuntime(vc: *vcore.VirtualCore) void {
@@ -366,7 +382,7 @@ pub fn descheduleActive(pc: *riscv.CpuContext, vc: *vcore.VirtualCore) void {
     // red-black tree while its key is changing.
     accountRuntime(vc);
     @atomicStore(u64, &vc.last_dispatched_time, 0, .monotonic);
-    pc.active_vcore = null;
+    pc.storeActiveVcore(null);
     vc.setRunningCpu(null);
 
     if (!@atomicLoad(bool, &vc.wfi_blocked, .seq_cst)) {
@@ -389,7 +405,7 @@ pub fn descheduleActive(pc: *riscv.CpuContext, vc: *vcore.VirtualCore) void {
 // Called when a physical core is ready for more work.
 pub fn schedule() void {
     const pc = pcore.this();
-    const prev_ptr = pc.active_vcore;
+    const prev_ptr = pc.loadActiveVcore();
 
     if (prev_ptr) |ptr| {
         const vc: *vcore.VirtualCore = @ptrCast(@alignCast(ptr));
@@ -398,15 +414,17 @@ pub fn schedule() void {
 
     if (pickNext()) |next_vc| {
         if (prev_ptr == @as(?*anyopaque, next_vc)) {
-            pc.active_vcore = next_vc;
+            pc.storeActiveVcore(next_vc);
         } else if (prev_ptr) |ptr| {
             const pvc: *vcore.VirtualCore = @ptrCast(@alignCast(ptr));
             if (@atomicLoad(bool, &pvc.is_queued, .acquire) and
-                !pvc.guest.has_host_passthrough) pcore.wakeIdleCores();
+                !pvc.guest.loadHostPassthrough()) pcore.wakeIdleCores();
         }
         pcore.contextSwitch(next_vc);
-        if (next_vc.exec_path == .emulated and !pc.in_emulation_runner) {
-            pc.in_emulation_runner = true;
+        if (next_vc.exec_path == .emulated and
+            !@atomicLoad(bool, &pc.in_emulation_runner, .acquire))
+        {
+            @atomicStore(bool, &pc.in_emulation_runner, true, .release);
             @import("emulation.zig").emulatedRunnerSMode(next_vc);
         }
     } else if (pc.cpu_core_id == 0 and pc.trap_count < 1) {
@@ -417,12 +435,14 @@ pub fn schedule() void {
 // Relinquish the CPU to the scheduler.
 pub fn yield(vc: *vcore.VirtualCore) void {
     const pc = pcore.this();
-    const prev_ptr = pc.active_vcore;
+    const prev_ptr = pc.loadActiveVcore();
     if (prev_ptr == @as(?*anyopaque, vc)) {
         descheduleActive(pc, vc);
     }
     if (pickNext()) |next_vc| {
-        if (prev_ptr == @as(?*anyopaque, next_vc)) pc.active_vcore = next_vc;
+        if (prev_ptr == @as(?*anyopaque, next_vc)) {
+            pc.storeActiveVcore(next_vc);
+        }
         pcore.contextSwitch(next_vc);
     }
 }
@@ -439,4 +459,24 @@ pub fn getVcpuCounts() VcpuCounts {
 
 comptime {
     _ = quota;
+}
+
+test "GAP-004: dynamic core collectVcpuCounts and lock-free hart lookup" {
+    const t = std.testing;
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    defer pcore.resetForTest();
+    init();
+    initCpu();
+    pcore.setDynamicHeapReady(t.allocator);
+    pcore.registerStaticCore(0, 10, pcore.this());
+    const dyn_ctx = try pcore.registerDynamicCore(38, 380);
+    @atomicStore(usize, &dyn_ctx.run_queue_count, 2, .release);
+
+    try t.expect(pcore.hasKnownHartIdLockFree(10));
+    try t.expect(pcore.hasKnownHartIdLockFree(380));
+    try t.expect(!pcore.hasKnownHartIdLockFree(999));
+
+    const counts = getVcpuCounts();
+    try t.expectEqual(@as(usize, 2), counts.waiting);
 }

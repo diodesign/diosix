@@ -186,30 +186,6 @@ fn checkGatewayTransportAndFrag(
     return .{ .action = .trap_probe, .port = proto };
 }
 
-/// Backward-compatible wrapper preserving forbidden gateway port detection.
-pub fn detectForbiddenGatewaySynPort(raw: []const u8) ?u16 {
-    if (raw.len < ETH_HEADER_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_SCAN_LEN) {
-        return null;
-    }
-    if ((raw[ETH_HEADER_LEN] >> 4) != 4) return null;
-    const ihl = @as(usize, raw[ETH_HEADER_LEN] & IPV4_IHL_WORDS_MASK) * 4;
-    if (ihl < IPV4_MIN_HDR_LEN) return null;
-    if (raw.len < ETH_HEADER_LEN + ihl + TCP_MIN_SCAN_LEN) return null;
-    if (raw[IPV4_PROTO_OFFSET] != IP_PROTO_TCP) return null;
-    const frag_word = readBeU16(raw, IPV4_FRAG_OFFSET);
-    if ((frag_word & IPV4_FRAG_OFF_MASK) != 0) return null;
-
-    const tcp_off = ETH_HEADER_LEN + ihl;
-    const tcp_flags = raw[tcp_off + TCP_FLAGS_OFFSET];
-    if ((tcp_flags & (TCP_SYN_BIT | TCP_ACK_BIT)) != TCP_SYN_BIT) return null;
-    const dst = raw[IPV4_DST_OFFSET..IPV4_DST_END];
-    if (!(dst[0] == 10 and dst[1] == 0 and dst[3] == 1)) return null;
-
-    const dst_port = readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET);
-    if (dst_port == PORT_SSH or dst_port == PORT_SWARM) return dst_port;
-    return null;
-}
-
 fn isSameBridgeSubnet(g: *const guest_mod.Guest, dst_ip: []const u8) bool {
     const dst_be = readBeU32(dst_ip, 0);
     const gw = g.getNetGatewayIpv4();
@@ -417,19 +393,6 @@ pub fn sanitizeUpwardChildFrameInPlace(
     return true;
 }
 
-/// Copies `raw` into `out`, validating and stamping authentic source fields.
-pub fn sanitizeUpwardChildFrame(
-    g: *guest_mod.Guest,
-    raw: []const u8,
-    out: *[guest_mod.MAX_PACKET_LEN]u8,
-) ?[]u8 {
-    if (raw.len > out.len) return null;
-    @memcpy(out[0..raw.len], raw);
-    const pkt = out[0..raw.len];
-    if (!sanitizeUpwardChildFrameInPlace(g, pkt)) return null;
-    return pkt;
-}
-
 test "guest/net/inspect: lateral probe, IPv6 drop, fragment, & IP bind" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -485,16 +448,16 @@ test "guest/net/inspect: lateral probe, IPv6 drop, fragment, & IP bind" {
         @as(?usize, 10),
         detectUnauthorizedLateralCid(c2, &arp_req),
     );
-    var scratch: [guest_mod.MAX_PACKET_LEN]u8 = undefined;
-    try t.expect(sanitizeUpwardChildFrame(c2, &arp_req, &scratch) == null);
+    var arp_copy = arp_req;
+    try t.expect(!sanitizeUpwardChildFrameInPlace(c2, &arp_copy));
 
     var ipv6_pkt: [54]u8 = @splat(0);
     ipv6_pkt[12] = 0x86;
     ipv6_pkt[13] = 0xdd;
-    try t.expect(sanitizeUpwardChildFrame(c2, &ipv6_pkt, &scratch) == null);
+    try t.expect(!sanitizeUpwardChildFrameInPlace(c2, &ipv6_pkt));
 
     var spoof_arp = arp_req;
     spoof_arp[31] = 9;
     spoof_arp[41] = 1;
-    try t.expect(sanitizeUpwardChildFrame(c2, &spoof_arp, &scratch) == null);
+    try t.expect(!sanitizeUpwardChildFrameInPlace(c2, &spoof_arp));
 }

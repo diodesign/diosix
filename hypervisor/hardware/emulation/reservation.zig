@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("sync.zig");
 
 pub const STATIC_RESERVATION_HARTS: usize = 32;
 pub const DYNAMIC_POOL_CAPACITY: usize = 128;
@@ -39,7 +40,7 @@ pub const ReservationTable = struct {
     dynamic_pool: [DYNAMIC_POOL_CAPACITY]DynamicReservationNode =
         @splat(.{}),
     dynamic_pool_count: usize = 0,
-    lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    lock: sync.SpinLock = .{},
     /// Incremented atomically by JIT stores/AMOs (`amoadd.w`) so any active
     /// LR reservation in this VM fails its subsequent SC cleanly.
     jit_write_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -56,10 +57,8 @@ pub const ReservationTable = struct {
         self: *ReservationTable,
         hart_id: usize,
     ) ?*DynamicReservationNode {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         const bucket = hart_id % STATIC_RESERVATION_HARTS;
         var curr = self.rows[bucket].dynamic_head;
@@ -114,10 +113,8 @@ pub const ReservationTable = struct {
             const now_gen = self.jit_write_gen.load(.acquire);
             return (cur == line and line != 0 and now_gen == saved_gen);
         }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         const bucket = hart_id % STATIC_RESERVATION_HARTS;
         var curr = self.rows[bucket].dynamic_head;
@@ -138,10 +135,8 @@ pub const ReservationTable = struct {
             self.rows[hart_id].static_addr.store(0, .release);
             return;
         }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         const bucket = hart_id % STATIC_RESERVATION_HARTS;
         var curr = self.rows[bucket].dynamic_head;
@@ -166,10 +161,8 @@ pub const ReservationTable = struct {
                 );
             }
         }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         for (0..STATIC_RESERVATION_HARTS) |b| {
             var curr = self.rows[b].dynamic_head;
@@ -188,10 +181,8 @@ pub const ReservationTable = struct {
     }
 
     pub fn reset(self: *ReservationTable) void {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         for (0..STATIC_RESERVATION_HARTS) |i| {
             self.rows[i].static_addr.store(0, .release);

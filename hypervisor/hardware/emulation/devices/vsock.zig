@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../sync.zig");
 const bus = @import("bus.zig");
 const router_mod = @import("vsock/router.zig");
 const queues_mod = @import("vsock/queues.zig");
@@ -63,8 +64,8 @@ pub const VirtioVsock = struct {
         payload: []const u8,
     ) bool = null,
     router_next: ?*VirtioVsock = null,
-    rx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    tx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    rx_lock: sync.SpinLock = .{},
+    tx_lock: sync.SpinLock = .{},
     reset_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Initialize a `VirtioVsock` instance by value.
@@ -77,13 +78,11 @@ pub const VirtioVsock = struct {
         };
     }
 
-    pub const REG_VSOCK_CID_LEGACY: u32 = 0x0fc;
-
     pub fn readReg(self: *VirtioVsock, offset: u32) u32 {
-        while (self.tx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-        defer self.tx_lock.store(false, .release);
-        while (self.rx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-        defer self.rx_lock.store(false, .release);
+        const tx_prev = self.tx_lock.lock();
+        defer self.tx_lock.unlock(tx_prev);
+        const rx_prev = self.rx_lock.lock();
+        defer self.rx_lock.unlock(rx_prev);
 
         const irq = @atomicLoad(u32, &self.interrupt_status, .seq_cst);
         if (bus.readVirtioCommon(
@@ -96,9 +95,7 @@ pub const VirtioVsock = struct {
         )) |common| return common;
 
         return switch (offset) {
-            REG_VSOCK_CID_LEGACY,
-            bus.VIRTIO_MMIO_REG_CONFIG_BASE,
-            => @truncate(self.guest_cid),
+            bus.VIRTIO_MMIO_REG_CONFIG_BASE => @truncate(self.guest_cid),
             bus.VIRTIO_MMIO_REG_CONFIG_BASE + 4 => @truncate(
                 self.guest_cid >> bus.HIGH_WORD_SHIFT,
             ),
@@ -122,10 +119,10 @@ pub const VirtioVsock = struct {
             return;
         }
 
-        while (self.tx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-        defer self.tx_lock.store(false, .release);
-        while (self.rx_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
-        defer self.rx_lock.store(false, .release);
+        const tx_prev = self.tx_lock.lock();
+        defer self.tx_lock.unlock(tx_prev);
+        const rx_prev = self.rx_lock.lock();
+        defer self.rx_lock.unlock(rx_prev);
 
         if (bus.writeVirtioQueueAndFeatureRegLocked(
             self,
@@ -163,6 +160,7 @@ test "VirtIO-vsock MMIO register discovery and feature negotiation" {
     testing.refAllDecls(@This());
     _ = router_mod;
     _ = queues_mod;
+    _ = @import("vsock/tests.zig");
 
     var vsock = VirtioVsock.init(2, null);
 

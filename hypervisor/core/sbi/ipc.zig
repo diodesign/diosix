@@ -30,8 +30,8 @@ inline fn reply(
 
 pub fn isChildConfidentialLocked(child: *const guest.Guest) bool {
     const sealed = charter.isCharterSealed();
-    return ((child.is_steward or child.is_standby_root) and sealed) or
-        (child.is_confidential and child.hasAnyVcoreStarted());
+    return ((child.loadSteward() or child.loadStandbyRoot()) and sealed) or
+        (child.loadConfidential() and child.hasAnyVcoreStarted());
 }
 
 pub fn handleGetManifest(

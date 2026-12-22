@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../sync.zig");
 const bus = @import("bus.zig");
 const vsock_mod = @import("vsock.zig");
 const io = @import("vblk/io.zig");
@@ -70,7 +71,7 @@ pub const VirtioBlk = struct {
     capacity_bytes: u64 = 0,
     read_only: bool = false,
     backing_locked: bool = false,
-    req_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    req_lock: sync.SpinLock = .{},
 
     pub fn init(base_gpa: u64, mem: ?MemoryAccessor) VirtioBlk {
         return .{
@@ -85,10 +86,8 @@ pub const VirtioBlk = struct {
         capacity_bytes: u64,
         read_only: bool,
     ) void {
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
         self.backing_gpa = backing_gpa;
         self.capacity_bytes = capacity_bytes & ~(SECTOR_SIZE - 1);
         self.read_only = read_only;
@@ -99,10 +98,8 @@ pub const VirtioBlk = struct {
     /// Locks out any subsequent runtime probing so a running guest cannot
     /// forge `DOSXSHIM` headers in its own RAM to reconfigure backing.
     pub fn probeBackingFromBootRam(self: *VirtioBlk, ram_size: u64) void {
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
         if (self.backing_locked) return;
         defer self.backing_locked = true;
         if (self.backing_gpa != 0 and self.capacity_bytes != 0) return;
@@ -142,18 +139,14 @@ pub const VirtioBlk = struct {
     }
 
     pub fn capacitySectors(self: *VirtioBlk) u64 {
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
         return self.capacity_bytes >> SECTOR_SHIFT;
     }
 
     pub fn readReg(self: *VirtioBlk, offset: u32) u32 {
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
 
         const sectors = self.capacity_bytes >> SECTOR_SHIFT;
         if (offset == bus.VIRTIO_MMIO_REG_DEVICE_ID) {
@@ -211,10 +204,8 @@ pub const VirtioBlk = struct {
             return;
         }
 
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
 
         if (bus.writeVirtioQueueAndFeatureRegLocked(
             self,
@@ -234,10 +225,8 @@ pub const VirtioBlk = struct {
     }
 
     pub fn processQueue(self: *VirtioBlk) void {
-        while (self.req_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.req_lock.store(false, .release);
+        const prev = self.req_lock.lock();
+        defer self.req_lock.unlock(prev);
 
         io.processQueueLocked(self);
     }

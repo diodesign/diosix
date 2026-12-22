@@ -62,12 +62,6 @@ pub const EmulatedSlot = struct {
 var emulated_slots: [MAX_EMULATED_VCORES]EmulatedSlot = @splat(.{});
 var emulated_slots_lock = atomic.SpinLock.init();
 
-pub var global_insn_count = std.atomic.Value(u64).init(0);
-pub var global_wfi_count = std.atomic.Value(u64).init(0);
-pub var global_ecall_count = std.atomic.Value(u64).init(0);
-pub var global_yield_count = std.atomic.Value(u64).init(0);
-pub var last_telemetry_time = std.atomic.Value(u64).init(0);
-
 /// Initialize native dynamic recompiler instance for virtual core.
 pub fn init(vc: *vcore.VirtualCore) !void {
     if (vc.exec_path != .emulated) return error.InvalidExecPath;
@@ -122,7 +116,7 @@ pub fn init(vc: *vcore.VirtualCore) !void {
         const t0 = emulation_native.vcpu.readHostTime();
         vc.guest.emu_time_offset.store(t0, .release);
         vc.guest.timer.setTimeOffset(t0);
-        vcpu_ptr.time_offset = t0;
+        vcpu_ptr.storeTimeOffset(t0);
         vcpu_ptr.pc = @truncate(em.entry);
         vcpu_ptr.setReg(@backingInt(riscv.Register.a0), @truncate(vc.id));
         vcpu_ptr.setReg(@backingInt(riscv.Register.a1), @truncate(em.dtb));
@@ -135,7 +129,7 @@ pub fn init(vc: *vcore.VirtualCore) !void {
         }
         vc.guest.uart.guest_id = vc.guest_id;
     } else {
-        vcpu_ptr.time_offset = vc.guest.emu_time_offset.load(.acquire);
+        vcpu_ptr.storeTimeOffset(vc.guest.emu_time_offset.load(.acquire));
         vcpu_ptr.running = false;
     }
 
@@ -234,6 +228,27 @@ pub fn shouldYieldEmulatedSlice(
     return false;
 }
 
+/// Transitions `emulatedRunnerSMode` after a `run(vc)` slice without
+/// double-yielding when an SBI handler (`HART_SUSPEND`, `HART_STOP`, or
+/// `DIOSIX.YIELD`) already yielded or switched `active_vcore`.
+pub fn advanceEmulatedRunnerAfterRun(
+    vc: *vcore.VirtualCore,
+    force_yield: bool,
+    now: u64,
+) ?*vcore.VirtualCore {
+    const scheduler = @import("scheduler.zig");
+    if (!shouldYieldEmulatedSlice(vc, force_yield, now)) return vc;
+    if (pcore.this().loadActiveVcore() == @as(?*anyopaque, vc)) {
+        scheduler.yield(vc);
+    }
+    if (pcore.this().loadActiveVcore()) |act| {
+        return @ptrCast(@alignCast(act));
+    }
+    const next_vc = scheduler.pickNext();
+    if (next_vc) |nvc| pcore.contextSwitch(nvc);
+    return next_vc;
+}
+
 pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
     const scheduler = @import("scheduler.zig");
     const xint = @import("../hardware/native/cpu/riscv64/xint.zig");
@@ -244,19 +259,21 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
         }
         if (current_vc) |vc| {
             if (vc.exec_path != .emulated) {
-                pcore.this().in_emulation_runner = false;
+                @atomicStore(
+                    bool,
+                    &pcore.this().in_emulation_runner,
+                    false,
+                    .release,
+                );
                 pcore.contextSwitch(vc);
                 return;
             }
             const cur_state = vc.getState();
             if (cur_state == .blocked or cur_state == .stopped) {
-                pcore.this().active_vcore = null;
+                pcore.this().storeActiveVcore(null);
                 vc.setRunningCpu(null);
                 if (!@atomicLoad(bool, &vc.wfi_blocked, .seq_cst) and
-                    vc.getState() == .ready)
-                {
-                    scheduler.queue(vc);
-                }
+                    vc.getState() == .ready) scheduler.queue(vc);
                 current_vc = scheduler.pickNext();
                 if (current_vc) |next_vc| pcore.contextSwitch(next_vc);
                 continue;
@@ -267,15 +284,11 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
             if (pcore.host_stopping.load(.acquire)) {
                 xint.parkStoppingCore(pcore.this());
             }
-            if (shouldYieldEmulatedSlice(vc, force_yield, riscv.readTime())) {
-                scheduler.yield(vc);
-                if (pcore.this().active_vcore) |act| {
-                    current_vc = @ptrCast(@alignCast(act));
-                } else {
-                    current_vc = scheduler.pickNext();
-                    if (current_vc) |next_vc| pcore.contextSwitch(next_vc);
-                }
-            }
+            current_vc = advanceEmulatedRunnerAfterRun(
+                vc,
+                force_yield,
+                riscv.readTime(),
+            );
         } else {
             const pcpu = pcore.this();
             const now = riscv.readTime();
@@ -304,22 +317,18 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                     vc.exec_path.emulated.vcpu != null)
                 {
                     const v = vc.exec_path.emulated.vcpu.?;
-                    const vtimecmp = v.vstimecmp;
                     const mtimecmp = if (vc.exec_path.emulated.engine) |eng|
                         eng.bus.timer.getMtimecmp(vc.id)
                     else
                         riscv.TIMER_INFINITY;
-                    const guest_target: u64 = @min(vtimecmp, mtimecmp);
+                    const guest_target: u64 = @min(v.vstimecmp, mtimecmp);
                     if (guest_target != riscv.TIMER_INFINITY) {
-                        const cur_guest_time = v.readGuestTime();
-                        if (cur_guest_time >= guest_target) {
+                        if (v.readGuestTime() >= guest_target) {
                             wake = true;
                             v.setMipBit(sbi.MIP_STIP_BIT);
                         } else {
-                            const host_target = guest_target +| v.time_offset;
-                            if (host_target < min_target) {
-                                min_target = host_target;
-                            }
+                            const tgt = guest_target +| v.loadTimeOffset();
+                            min_target = @min(min_target, tgt);
                         }
                     }
                 } else if (vc.timer_scheduled and
@@ -328,8 +337,8 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                     if (now >= vc.timer_target) {
                         wake = true;
                         vc.timer_scheduled = false;
-                    } else if (vc.timer_target < min_target) {
-                        min_target = vc.timer_target;
+                    } else {
+                        min_target = @min(min_target, vc.timer_target);
                     }
                 }
                 if (wake) {
@@ -352,7 +361,9 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                 if (pcore.host_stopping.load(.acquire)) {
                     xint.parkStoppingCore(pcpu);
                 }
-                riscv.setTimer(now +| SAFETY_WAKE_TICKS);
+                const wake_target: u64 =
+                    @min(min_target, now +| SAFETY_WAKE_TICKS);
+                riscv.setTimer(wake_target);
                 riscv.pause();
                 if (pcore.host_stopping.load(.acquire)) {
                     xint.parkStoppingCore(pcpu);
@@ -361,15 +372,12 @@ pub fn emulatedRunnerSMode(initial_vc: *vcore.VirtualCore) callconv(.c) void {
                     if (ptr.* != 0) ptr.* = 0;
                 }
                 pcore.serviceLocalStage2Shootdown();
-                if (pcore.this().active_vcore) |act| {
+                if (pcore.this().loadActiveVcore()) |act| {
                     const act_vc: *vcore.VirtualCore =
                         @ptrCast(@alignCast(act));
                     const st = act_vc.getState();
                     if (!@atomicLoad(bool, &act_vc.wfi_blocked, .acquire) and
-                        st != .blocked and st != .stopped)
-                    {
-                        current_vc = act_vc;
-                    }
+                        st != .blocked and st != .stopped) current_vc = act_vc;
                 }
                 if (current_vc == null) {
                     current_vc = scheduler.pickNext();
@@ -400,7 +408,7 @@ pub fn run(vc: *vcore.VirtualCore) bool {
     if (em.preempt_pending.load(.acquire)) return true;
 
     const now = riscv.readTime();
-    vc.virtual_time = now;
+    @atomicStore(u64, &vc.virtual_time, now, .release);
     const last_disp = @atomicLoad(u64, &vc.last_dispatched_time, .acquire);
     if (last_disp != 0 and now >= last_disp and
         (now -| last_disp) >= riscv.TIMESLICE_TICKS)
@@ -419,18 +427,7 @@ pub fn run(vc: *vcore.VirtualCore) bool {
         vcpu_ptr.setMipBit(sbi.MIP_SSIP_BIT);
     }
 
-    const insns_before = engine_ptr.total_insn_count;
     const exit_reason = engine_ptr.run(vcpu_ptr, DEFAULT_INSN_BUDGET);
-    const insns_delta = engine_ptr.total_insn_count -% insns_before;
-    _ = global_insn_count.fetchAdd(insns_delta, .monotonic);
-
-    switch (exit_reason) {
-        .wfi => _ = global_wfi_count.fetchAdd(1, .monotonic),
-        .ecall => _ = global_ecall_count.fetchAdd(1, .monotonic),
-        .yield, .normal => _ = global_yield_count.fetchAdd(1, .monotonic),
-        else => {},
-    }
-
     em.exit_count += 1;
 
     switch (exit_reason) {
@@ -439,7 +436,8 @@ pub fn run(vc: *vcore.VirtualCore) bool {
         .wfi => {
             _ = @import("scheduler.zig").recordActiveRuntime(vc);
             vc.setState(.blocked);
-            vc.last_queued_time = riscv.readTime();
+            const qt = riscv.readTime();
+            @atomicStore(u64, &vc.last_queued_time, qt, .release);
             const pcpu = pcore.this();
             const b_wfi_emu_prev = pcpu.blocked_lock.lock();
             const vc_st = vc.getState();
@@ -472,9 +470,11 @@ pub fn run(vc: *vcore.VirtualCore) bool {
         .ecall => {
             var context: riscv.ThreadContext = undefined;
             inline for (0..32) |i| context[i] = @truncate(vcpu_ptr.regs[i]);
+            // SBI handlers update `vcpu_ptr` directly via `setGpr()` before
+            // any yield; never copy `context` back over `vcpu_ptr.regs`.
             sbi.handle(vc, &context);
-            inline for (0..32) |i| vcpu_ptr.regs[i] = context[i];
-            return vc.getGuest().loadState() != .valid;
+            return vc.getGuest().loadState() != .valid or
+                pcore.this().loadActiveVcore() != @as(?*anyopaque, vc);
         },
     }
 }

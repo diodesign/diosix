@@ -99,13 +99,22 @@ pub fn isMmio(base: usize, size: usize) bool {
     return !isHypervisorMemory(base, size) and !overlapsRam(base, size);
 }
 
-/// Returns true if `[base, base + size)` overlaps the host physical UART page.
+/// Returns the page-aligned physical region covering the host UART MMIO window.
+pub fn hostUartRegion() ?Region {
+    const uart = riscv.uart_base orelse return null;
+    const uart_page = std.mem.alignBackward(usize, uart, PageSize);
+    const raw_sz: usize = @max(riscv.uart_size, PageSize);
+    const span = std.math.add(usize, uart - uart_page, raw_sz) catch
+        return .{ .base = uart_page, .size = PageSize };
+    const aligned_sz = std.mem.alignForward(usize, span, PageSize);
+    return .{ .base = uart_page, .size = aligned_sz };
+}
+
+/// Returns true if `[base, base + size)` overlaps the host physical UART range.
 pub fn isHostUart(base: usize, size: usize) bool {
     if (size == 0) return false;
-    const uart = riscv.uart_base orelse return false;
-    const uart_page = std.mem.alignBackward(usize, uart, PageSize);
-    const end = std.math.add(usize, base, size) catch std.math.maxInt(usize);
-    return base < uart_page + PageSize and end > uart_page;
+    const uart_reg = hostUartRegion() orelse return false;
+    return (Region{ .base = base, .size = size }).overlaps(uart_reg);
 }
 
 pub fn isHypervisorMemory(base: usize, size: usize) bool {

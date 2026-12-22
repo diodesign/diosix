@@ -15,7 +15,6 @@ const glue = @import("emulation.zig");
 
 pub const VirtualCoreID = usize;
 pub const NO_CPU: usize = std.math.maxInt(usize);
-pub const MAX_DEINIT_SPINS: usize = 100_000;
 pub var test_hfence_vvma_count: usize = 0;
 pub var test_fence_i_count: usize = 0;
 
@@ -356,6 +355,20 @@ pub const VirtualCore = struct {
         return self.guest;
     }
 
+    /// Folds remote `pending_vseip` into `hvip` on the owning hart (GAP-008).
+    pub fn drainPendingVseip(self: *VirtualCore) void {
+        if (self.exec_path != .native) return;
+        const fold_vseip = if (self.guest.hasHostPassthrough())
+            self.pending_vseip.load(.acquire)
+        else
+            self.pending_vseip.swap(false, .acq_rel);
+        if (fold_vseip) {
+            const v = self.getNativeMachine().hvip | riscv.HVIP.VSEIP;
+            self.getNativeMachine().hvip = v;
+            if (riscv.hasHExtension()) riscv.writeHvip(v);
+        }
+    }
+
     /// Executes any queued VS-stage TLB (`hfence.vvma`/`sfence.vma`) or
     /// instruction-cache (`fence.i`) fence for this vCore (DSX-074).
     pub fn servicePendingGuestFences(self: *VirtualCore) void {
@@ -431,15 +444,12 @@ pub const VirtualCore = struct {
         }
         return false;
     }
-    pub fn updateSchedulerWeight(self: *VirtualCore) void {
-        self.scheduler_node.contents = self;
-    }
 };
 
 test "virtual core initialization and emulated state cleanup" {
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const alloc = testing.allocator;
+    const t = std.testing;
+    const alloc = t.allocator;
     const id: VirtualCoreID = 42;
     var phys_test = try physmem.initForTest(alloc, 2048);
     defer phys_test.deinit();
@@ -447,15 +457,15 @@ test "virtual core initialization and emulated state cleanup" {
         try guest.createGuest(alloc, false, false, null, 0, 0, 0, .riscv64);
     defer parent.deinit();
     const vc = try VirtualCore.initChecked(id, parent, 0x8000, 0x9000, .normal);
-    try testing.expectEqual(id, vc.id);
-    try testing.expectEqual(parent.id, vc.guest_id);
-    try testing.expectEqual(@as(usize, 0x8000), vc.machine.mepc);
-    const a1_idx = @backingInt(riscv.Register.a1);
-    const a0_idx = @backingInt(riscv.Register.a0);
-    try testing.expectEqual(@as(usize, 0x9000), vc.context[a1_idx]);
-    try testing.expectEqual(id, vc.context[a0_idx]);
-    try testing.expectEqual(@as(u32, 1024), vc.weight);
-    try testing.expectEqual(@as(u64, 0), vc.vruntime);
+    try t.expectEqual(id, vc.id);
+    try t.expectEqual(parent.id, vc.guest_id);
+    try t.expectEqual(@as(usize, 0x8000), vc.machine.mepc);
+    const a1_i = @backingInt(riscv.Register.a1);
+    const a0_i = @backingInt(riscv.Register.a0);
+    try t.expectEqual(@as(usize, 0x9000), vc.context[a1_i]);
+    try t.expectEqual(id, vc.context[a0_i]);
+    try t.expectEqual(@as(u32, 1024), vc.weight);
+    try t.expectEqual(@as(u64, 0), vc.vruntime);
     const base: usize = 0x80000000;
     const emu_guest = try guest.createGuest(
         alloc,
@@ -469,26 +479,18 @@ test "virtual core initialization and emulated state cleanup" {
     );
     defer emu_guest.deinit();
     const free_before = physmem.getFreeRamBytes();
-    const pri = Priority.normal;
-    var emu_vc = try VirtualCore.initChecked(0, emu_guest, 0x8000, 0x9000, pri);
-    try testing.expectEqual(free_before, physmem.getFreeRamBytes());
+    var emu_vc =
+        try VirtualCore.initChecked(0, emu_guest, 0x8000, 0x9000, .normal);
+    try t.expectEqual(free_before, physmem.getFreeRamBytes());
     // DSX-073: VirtualCore.deinit() zeroes all register & FP/vec state.
     emu_vc.context[5] = 0xfeed_face_dead_beef;
     emu_vc.fp_state.fregs[0] = 0x1122_3344_5566_7788;
     @memset(&emu_vc.vec_state.vregs, 0xaa);
     emu_vc.guest_state.vsscratch = 0x9988_7766;
     emu_vc.deinit();
-    try testing.expectEqual(free_before, physmem.getFreeRamBytes());
-    try testing.expect(
-        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.context), 0),
-    );
-    try testing.expect(
-        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.fp_state), 0),
-    );
-    try testing.expect(
-        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.vec_state), 0),
-    );
-    try testing.expect(
-        std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.guest_state), 0),
-    );
+    try t.expectEqual(free_before, physmem.getFreeRamBytes());
+    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.context), 0));
+    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.fp_state), 0));
+    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.vec_state), 0));
+    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.guest_state), 0));
 }

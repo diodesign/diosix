@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../sync.zig");
 const bus = @import("bus.zig");
 const vsock_mod = @import("vsock.zig");
 const MemoryAccessor = vsock_mod.MemoryAccessor;
@@ -68,8 +69,8 @@ pub const VirtioNet = struct {
     mem: ?MemoryAccessor = null,
     tx_ctx: ?*anyopaque = null,
     tx_fn: ?*const fn (ctx: *anyopaque, frame: []const u8) void = null,
-    rx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    tx_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    rx_lock: sync.SpinLock = .{},
+    tx_lock: sync.SpinLock = .{},
     rx_ready_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     reset_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
@@ -98,14 +99,10 @@ pub const VirtioNet = struct {
     }
 
     pub fn readReg(self: *VirtioNet, offset: u32) u32 {
-        while (self.tx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.tx_lock.store(false, .release);
-        while (self.rx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.rx_lock.store(false, .release);
+        const tx_prev = self.tx_lock.lock();
+        defer self.tx_lock.unlock(tx_prev);
+        const rx_prev = self.rx_lock.lock();
+        defer self.rx_lock.unlock(rx_prev);
 
         if (offset == bus.VIRTIO_MMIO_REG_DEVICE_FEATURES) {
             if (self.device_features_sel == 0) {
@@ -160,14 +157,10 @@ pub const VirtioNet = struct {
             return;
         }
 
-        while (self.tx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.tx_lock.store(false, .release);
-        while (self.rx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.rx_lock.store(false, .release);
+        const tx_prev = self.tx_lock.lock();
+        defer self.tx_lock.unlock(tx_prev);
+        const rx_prev = self.rx_lock.lock();
+        defer self.rx_lock.unlock(rx_prev);
 
         if (bus.writeVirtioQueueAndFeatureRegLocked(
             self,
@@ -204,11 +197,9 @@ pub const VirtioNet = struct {
     }
 
     pub fn processTx(self: *VirtioNet) void {
+        var tx_prev = self.tx_lock.lock();
         var tx_locked = true;
-        while (self.tx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer if (tx_locked) self.tx_lock.store(false, .release);
+        defer if (tx_locked) self.tx_lock.unlock(tx_prev);
 
         const gen_start = self.reset_gen.load(.acquire);
         const mem = self.mem orelse return;
@@ -249,32 +240,48 @@ pub const VirtioNet = struct {
             var frame_buf: [MAX_ETH_FRAME_BYTES]u8 = undefined;
             var frame_len: usize = 0;
 
-            if (desc.len > VIRTIO_NET_HDR_SIZE) {
-                const avail_bytes: usize = desc.len - VIRTIO_NET_HDR_SIZE;
-                const copy_len = @min(avail_bytes, frame_buf.len);
-                if (mem.read(
-                    desc.addr +% VIRTIO_NET_HDR_SIZE,
-                    frame_buf[0..copy_len],
-                )) {
-                    frame_len = copy_len;
+            var hdr_rem: usize = if (desc.len == LEGACY_NET_HDR_SIZE and
+                (desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0)
+                LEGACY_NET_HDR_SIZE
+            else
+                VIRTIO_NET_HDR_SIZE;
+            var cur_desc = desc;
+            var hops: u16 = 0;
+            while (hops < tx_q.num) : (hops += 1) {
+                var d_off: usize = 0;
+                const d_len: usize = cur_desc.len;
+                if (hdr_rem > 0) {
+                    const skip: usize = @min(hdr_rem, d_len);
+                    hdr_rem -= skip;
+                    d_off += skip;
                 }
-            } else if (desc.len >= LEGACY_NET_HDR_SIZE and
-                (desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0 and
-                desc.next < tx_q.num)
-            {
-                var next_desc: VirtqDesc = undefined;
-                if (mem.read(
-                    tx_q.desc_gpa +%
-                        (@as(u64, desc.next) *% @sizeOf(VirtqDesc)),
-                    std.mem.asBytes(&next_desc),
-                )) {
-                    const copy_len = @min(
-                        @as(usize, next_desc.len),
-                        frame_buf.len,
+                if (hdr_rem == 0 and d_off < d_len and
+                    frame_len < frame_buf.len)
+                {
+                    const avail_bytes: usize = d_len - d_off;
+                    const copy_len: usize = @min(
+                        avail_bytes,
+                        frame_buf.len - frame_len,
                     );
-                    if (mem.read(next_desc.addr, frame_buf[0..copy_len])) {
-                        frame_len = copy_len;
+                    if (!mem.read(
+                        cur_desc.addr +% d_off,
+                        frame_buf[frame_len .. frame_len + copy_len],
+                    )) {
+                        frame_len = 0;
+                        break;
                     }
+                    frame_len += copy_len;
+                }
+                if ((cur_desc.flags & bus.VIRTQ_DESC_F_NEXT) == 0) break;
+                if (cur_desc.next >= tx_q.num) break;
+                if (hops + 1 >= tx_q.num) break;
+                if (!mem.read(
+                    tx_q.desc_gpa +%
+                        (@as(u64, cur_desc.next) *% @sizeOf(VirtqDesc)),
+                    std.mem.asBytes(&cur_desc),
+                )) {
+                    frame_len = 0;
+                    break;
                 }
             }
 
@@ -282,12 +289,10 @@ pub const VirtioNet = struct {
             if (frame_len > 0) {
                 if (self.tx_fn) |tf| {
                     if (self.tx_ctx) |ctx| {
-                        self.tx_lock.store(false, .release);
+                        self.tx_lock.unlock(tx_prev);
                         tx_locked = false;
                         tf(ctx, frame_buf[0..frame_len]);
-                        while (self.tx_lock.swap(true, .acquire)) {
-                            std.atomic.spinLoopHint();
-                        }
+                        tx_prev = self.tx_lock.lock();
                         tx_locked = true;
                         if (self.reset_gen.load(.acquire) != gen_start or
                             !tx_q.ready or tx_q.num == 0 or
@@ -315,10 +320,8 @@ pub const VirtioNet = struct {
         const drop = RxResult{ .delivered = false, .notify = false };
         if (frame.len == 0 or frame.len > MAX_ETH_FRAME_BYTES) return drop;
 
-        while (self.rx_lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.rx_lock.store(false, .release);
+        const rx_prev = self.rx_lock.lock();
+        defer self.rx_lock.unlock(rx_prev);
 
         const mem = self.mem orelse return drop;
         const rx_q = &self.queues[QUEUE_INDEX_RX];
@@ -362,29 +365,44 @@ pub const VirtioNet = struct {
         if (!mem.write(desc.addr, std.mem.asBytes(&hdr))) return drop;
 
         var payload_written: usize = 0;
-        if (desc.len >= VIRTIO_NET_HDR_SIZE + frame.len) {
-            if (!mem.write(desc.addr +% VIRTIO_NET_HDR_SIZE, frame)) {
-                return drop;
-            }
-            payload_written = frame.len;
-        } else if ((desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0 and
-            desc.next < rx_q.num)
+        if (desc.len > VIRTIO_NET_HDR_SIZE) {
+            const head_room: usize = desc.len - VIRTIO_NET_HDR_SIZE;
+            const copy_len: usize = @min(head_room, frame.len);
+            if (!mem.write(
+                desc.addr +% VIRTIO_NET_HDR_SIZE,
+                frame[0..copy_len],
+            )) return drop;
+            payload_written = copy_len;
+        }
+
+        var cur_desc = desc;
+        var hops: u16 = 1;
+        while (payload_written < frame.len and
+            (cur_desc.flags & bus.VIRTQ_DESC_F_NEXT) != 0 and
+            hops < rx_q.num) : (hops += 1)
         {
+            if (cur_desc.next >= rx_q.num) return drop;
             var next_desc: VirtqDesc = undefined;
             if (!mem.read(
-                rx_q.desc_gpa +% (@as(u64, desc.next) *% @sizeOf(VirtqDesc)),
+                rx_q.desc_gpa +%
+                    (@as(u64, cur_desc.next) *% @sizeOf(VirtqDesc)),
                 std.mem.asBytes(&next_desc),
             )) return drop;
-            if ((next_desc.flags & bus.VIRTQ_DESC_F_WRITE) == 0 or
-                next_desc.len < frame.len)
-            {
-                return drop;
+            if ((next_desc.flags & bus.VIRTQ_DESC_F_WRITE) == 0) return drop;
+            if (next_desc.len > 0) {
+                const copy_len: usize = @min(
+                    @as(usize, next_desc.len),
+                    frame.len - payload_written,
+                );
+                if (!mem.write(
+                    next_desc.addr,
+                    frame[payload_written .. payload_written + copy_len],
+                )) return drop;
+                payload_written += copy_len;
             }
-            if (!mem.write(next_desc.addr, frame)) return drop;
-            payload_written = frame.len;
-        } else {
-            return drop;
+            cur_desc = next_desc;
         }
+        if (payload_written < frame.len) return drop;
 
         const total_len: u32 = @intCast(VIRTIO_NET_HDR_SIZE + payload_written);
         bus.pushVirtqUsed(mem, rx_q, head_idx, total_len);

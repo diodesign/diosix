@@ -57,10 +57,19 @@ const AllowedKey = enum {
     ssh_pubkey,
     dev_keys,
     agent,
+    agent_mode,
     decoy,
     allow_insecure_boot_server,
 };
-const AllowedMode = enum { dev, live, install, diskless, persistent };
+const AllowedMode = enum {
+    dev,
+    live,
+    install,
+    diskless,
+    persistent,
+    ephemeral,
+};
+const AllowedAgentMode = enum { off, root, sudoer, @"non-sudoer" };
 const AllowedUi = enum { gui, tui, cli };
 const DigestAlg = enum { sha256, sha384 };
 
@@ -102,6 +111,7 @@ pub fn isAllowedBootarg(tok: []const u8) bool {
     const val = rest[eq + 1 ..];
     return switch (key) {
         .mode => std.meta.stringToEnum(AllowedMode, val) != null,
+        .agent_mode => std.meta.stringToEnum(AllowedAgentMode, val) != null,
         .ui => std.meta.stringToEnum(AllowedUi, val) != null,
         .demo => std.mem.eql(u8, val, "cli"),
         .swarm,
@@ -221,6 +231,9 @@ fn applyUartNode(
     const addr = (try device_tree.readAddress(path)) orelse return false;
     if (addr == 0) return false;
     riscv.uart_base = addr;
+    if (readRegRange(device_tree, path)) |r| {
+        riscv.uart_size = @intCast(r.size);
+    }
     if (compatListContains(compat_raw, "sifive,uart0")) {
         riscv.uart_is_sifive = true;
         riscv.uart_reg_shift = 0;
@@ -270,6 +283,39 @@ fn readRegRange(
     ) catch return null;
     if (size == 0) return null;
     return .{ .base = base, .size = size };
+}
+
+fn registerAllRegRanges(
+    device_tree: *const dt.DeviceTree,
+    path: []const u8,
+    is_critical: bool,
+    is_stage2_excl: bool,
+) void {
+    const reg_prop = device_tree.getProperty(path, "reg") catch return;
+    const data = reg_prop.data orelse return;
+    const parent = dt.getParent(device_tree.allocator, path) catch return;
+    defer device_tree.allocator.free(parent);
+    const cells = device_tree.getAddressSizeCells(parent);
+    const stride = (cells.address + cells.size) * @sizeOf(u32);
+    if (stride == 0) return;
+    var off: usize = 0;
+    while (off + stride <= data.len) : (off += stride) {
+        const base = physmem.readCells(data[off..], cells.address) catch
+            continue;
+        const size = physmem.readCells(
+            data[off + cells.address * @sizeOf(u32) ..],
+            cells.size,
+        ) catch continue;
+        if (size == 0) continue;
+        if (is_critical) {
+            passthrough.registerHostForbiddenMmio(base, size);
+            if (is_stage2_excl) {
+                sv39x4.policy.addHostDeniedMmio(@intCast(base), @intCast(size));
+            }
+        } else {
+            passthrough.registerAssignableMmio(base, size);
+        }
+    }
 }
 
 fn isCriticalForbiddenCompat(compat: []const u8) bool {
@@ -374,23 +420,20 @@ pub fn discoverHostPeripherals(device_tree: *const dt.DeviceTree) !void {
 
         const is_crit = isCriticalForbiddenCompat(compat_raw);
         if (is_crit) {
-            if (readRegRange(device_tree, path)) |r| {
-                passthrough.registerHostForbiddenMmio(r.base, r.size);
-                if (isStage2ExcludedCompat(compat_raw)) {
-                    sv39x4.policy.addHostDeniedMmio(
-                        @intCast(r.base),
-                        @intCast(r.size),
-                    );
-                }
-            }
+            registerAllRegRanges(
+                device_tree,
+                path,
+                true,
+                isStage2ExcludedCompat(compat_raw),
+            );
             if (compatListContainsAny(
                 compat_raw,
                 &.{ "pci-host-ecam", "pci-host-cam", "pcie" },
             )) {
                 registerPciMmioRanges(device_tree, path);
             }
-        } else if (readRegRange(device_tree, path)) |r| {
-            passthrough.registerAssignableMmio(r.base, r.size);
+        } else {
+            registerAllRegRanges(device_tree, path, false, false);
         }
 
         if (compatListContainsAny(compat_raw, &.{ "clint", "sifive,clint0" })) {
@@ -411,11 +454,6 @@ pub fn discoverHostPeripherals(device_tree: *const dt.DeviceTree) !void {
             },
         )) {
             uart_found = try applyUartNode(device_tree, path, compat_raw);
-            if (uart_found) {
-                if (readRegRange(device_tree, path)) |r| {
-                    riscv.uart_size = @intCast(r.size);
-                }
-            }
         } else if (compatListContains(compat_raw, "sifive,test")) {
             if (readRegRange(device_tree, path)) |r| {
                 riscv.test_device_base = @intCast(r.base);

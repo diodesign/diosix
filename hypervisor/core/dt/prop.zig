@@ -10,12 +10,9 @@ pub const DeviceTreeError = error{
     CannotConvert,
     BadMagic,
     UnsupportedVersion,
-    ReachedEnd,
     ReachedUnexpectedEnd,
     BadAlignment,
-    SkippedToken,
     BadToken,
-    MissingRootNode,
     NotFound,
     WidthUnsupported,
     OutOfBoundsWrite,
@@ -282,34 +279,6 @@ pub const DeviceTreeProperty = struct {
         var end: usize = 0;
         while (end < d.len and d[end] != 0) : (end += 1) {}
         return d[0..end];
-    }
-
-    // Return multiple null-terminated strings; caller must free outer slice.
-    pub fn asMultiText(
-        self: *const DeviceTreeProperty,
-        allocator: Allocator,
-    ) ![]const []const u8 {
-        const d = self.data orelse return DeviceTreeError.CannotConvert;
-        var count: usize = 0;
-        for (d) |ch| {
-            if (ch == 0) count += 1;
-        }
-        if (count == 0 and d.len > 0) count = 1;
-
-        const result = try allocator.alloc([]const u8, count);
-        var idx: usize = 0;
-        var start: usize = 0;
-        for (d, 0..) |ch, i| {
-            if (ch == 0 and idx < count) {
-                result[idx] = d[start..i];
-                idx += 1;
-                start = i + 1;
-            }
-        }
-        if (idx < count) {
-            result[idx] = d[start..d.len];
-        }
-        return result;
     }
 };
 

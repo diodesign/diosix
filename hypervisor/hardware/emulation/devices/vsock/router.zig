@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../../sync.zig");
 const bus = @import("../bus.zig");
 const vsock_mod = @import("../vsock.zig");
 const VirtioVsock = vsock_mod.VirtioVsock;
@@ -45,7 +46,7 @@ pub const VsockRouter = struct {
 
     /// Dynamic hash table buckets for arbitrary 64-bit CIDs (cid % 32).
     dynamic_buckets: [TABLE_BUCKETS]?*VirtioVsock = @splat(null),
-    lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    lock: sync.SpinLock = .{},
 
     fn unregisterLocked(self: *VsockRouter, cid: u64) void {
         const bucket = @as(usize, @truncate(cid % TABLE_BUCKETS));
@@ -68,17 +69,15 @@ pub const VsockRouter = struct {
     }
 
     pub fn register(self: *VsockRouter, dev: *VirtioVsock) void {
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
+
         const cid = dev.guest_cid;
         if (cid < TABLE_BUCKETS) {
             const idx: usize = @truncate(cid);
-            @atomicStore(?*VirtioVsock, &self.static_slots[idx], dev, .release);
+            self.static_slots[idx] = dev;
             return;
         }
-
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
 
         const bucket = @as(usize, @truncate(cid % TABLE_BUCKETS));
         self.unregisterLocked(cid);
@@ -88,31 +87,24 @@ pub const VsockRouter = struct {
     }
 
     pub fn unregisterDevice(self: *VsockRouter, dev: *VirtioVsock) void {
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
+
         const cid = dev.guest_cid;
         if (cid < TABLE_BUCKETS) {
             const idx: usize = @truncate(cid);
-            _ = @cmpxchgStrong(
-                ?*VirtioVsock,
-                &self.static_slots[idx],
-                dev,
-                null,
-                .acq_rel,
-                .monotonic,
-            );
+            if (self.static_slots[idx] == dev) {
+                self.static_slots[idx] = null;
+            }
             return;
         }
 
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
-
         const bucket: usize = @truncate(cid % TABLE_BUCKETS);
         var curr = self.dynamic_buckets[bucket];
-        var prev: ?*VirtioVsock = null;
+        var prev_node: ?*VirtioVsock = null;
         while (curr) |d| {
             if (d == dev) {
-                if (prev) |p| {
+                if (prev_node) |p| {
                     p.router_next = d.router_next;
                 } else {
                     self.dynamic_buckets[bucket] = d.router_next;
@@ -120,35 +112,30 @@ pub const VsockRouter = struct {
                 d.router_next = null;
                 return;
             }
-            prev = curr;
+            prev_node = curr;
             curr = d.router_next;
         }
     }
 
-    pub fn getDevice(self: *VsockRouter, cid: u64) ?*VirtioVsock {
+    fn findDeviceLocked(self: *const VsockRouter, cid: u64) ?*VirtioVsock {
         if (cid < TABLE_BUCKETS) {
             const idx: usize = @truncate(cid);
-            return @atomicLoad(
-                ?*VirtioVsock,
-                &self.static_slots[idx],
-                .acquire,
-            );
+            return self.static_slots[idx];
         }
-
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
 
         const bucket = @as(usize, @truncate(cid % TABLE_BUCKETS));
         var curr = self.dynamic_buckets[bucket];
         while (curr) |d| {
-            if (d.guest_cid == cid) {
-                return d;
-            }
+            if (d.guest_cid == cid) return d;
             curr = d.router_next;
         }
         return null;
+    }
+
+    pub fn getDevice(self: *VsockRouter, cid: u64) ?*VirtioVsock {
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
+        return self.findDeviceLocked(cid);
     }
 
     pub fn routePacket(
@@ -157,7 +144,12 @@ pub const VsockRouter = struct {
         hdr: *const VirtioVsockHdr,
         payload: []const u8,
     ) bool {
-        const target = self.getDevice(hdr.dst_cid) orelse return false;
+        // Hold router lock across deliverRxPacket so concurrent
+        // unregisterDevice() cannot race and free target mid-delivery.
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
+
+        const target = self.findDeviceLocked(hdr.dst_cid) orelse return false;
         // Security Shield: Prevent CID spoofing across virtual guests.
         var authentic_hdr = hdr.*;
         authentic_hdr.src_cid = src_dev.guest_cid;
@@ -166,10 +158,8 @@ pub const VsockRouter = struct {
     }
 
     pub fn reset(self: *VsockRouter) void {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         self.static_slots = @splat(null);
         self.dynamic_buckets = @splat(null);
@@ -396,4 +386,87 @@ test "VsockRouter dynamic hash table with 64-bit CIDs and collisions" {
 
     router.unregisterDevice(&dev70);
     try testing.expect(router.getDevice(70) == null);
+}
+
+test "VsockRouter.routePacket holds lock across deliverRxPacket" {
+    const testing = std.testing;
+    const LockProbeRam = struct {
+        buf: [32768]u8 = @splat(0),
+        router: *VsockRouter,
+        observed_locked: bool = false,
+
+        fn read(ctx: *anyopaque, gpa: u64, dst: []u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const end = std.math.add(u64, gpa, dst.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(dst, s.buf[@intCast(gpa)..@intCast(end)]);
+            return true;
+        }
+
+        fn write(ctx: *anyopaque, gpa: u64, src: []const u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.router.lock.tryLock()) |prev| {
+                s.router.lock.unlock(prev);
+            } else {
+                s.observed_locked = true;
+            }
+            const end = std.math.add(u64, gpa, src.len) catch return false;
+            if (end > s.buf.len) return false;
+            @memcpy(s.buf[@intCast(gpa)..@intCast(end)], src);
+            return true;
+        }
+    };
+
+    var router = VsockRouter{};
+    var probe = LockProbeRam{ .router = &router };
+    const mem = MemoryAccessor{
+        .ctx = &probe,
+        .readFn = LockProbeRam.read,
+        .writeFn = LockProbeRam.write,
+    };
+
+    var sender = VirtioVsock.init(2, null);
+    var receiver = VirtioVsock.init(64, mem);
+    receiver.queues[0] = .{
+        .ready = true,
+        .num = 16,
+        .desc_gpa = 0x1000,
+        .driver_gpa = 0x2000,
+        .device_gpa = 0x3000,
+    };
+    const rx_d = bus.VirtqDesc{
+        .addr = 0x4000,
+        .len = 256,
+        .flags = bus.VIRTQ_DESC_F_WRITE,
+        .next = 0,
+    };
+    const head: u16 = 0;
+    const avail: u16 = 1;
+    _ = mem.write(0x1000, std.mem.asBytes(&rx_d));
+    _ = mem.write(0x2004, std.mem.asBytes(&head));
+    _ = mem.write(0x2002, std.mem.asBytes(&avail));
+    probe.observed_locked = false;
+
+    router.register(&sender);
+    router.register(&receiver);
+    const hdr = VirtioVsockHdr{
+        .src_cid = 2,
+        .dst_cid = 64,
+        .src_port = 10,
+        .dst_port = 20,
+        .len = 2,
+        .type = VIRTIO_VSOCK_TYPE_STREAM,
+        .op = VIRTIO_VSOCK_OP_RW,
+        .flags = 0,
+        .buf_alloc = 4096,
+        .fwd_cnt = 0,
+    };
+    try testing.expect(router.routePacket(&sender, &hdr, "OK"));
+    try testing.expect(probe.observed_locked);
+    // Lock must be released once routePacket returns.
+    const check_prev = router.lock.tryLock();
+    try testing.expect(check_prev != null);
+    router.lock.unlock(check_prev.?);
+    router.unregisterDevice(&receiver);
+    try testing.expect(router.getDevice(64) == null);
 }

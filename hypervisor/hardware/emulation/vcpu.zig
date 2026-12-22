@@ -321,10 +321,17 @@ pub const VCpu = extern struct {
         return m;
     }
 
+    pub inline fn loadTimeOffset(self: *const VCpu) u64 {
+        return @atomicLoad(u64, &self.time_offset, .acquire);
+    }
+
+    pub inline fn storeTimeOffset(self: *VCpu, val: u64) void {
+        @atomicStore(u64, &self.time_offset, val, .release);
+    }
+
     pub fn readGuestTime(self: *const VCpu) u64 {
         const now = readHostTime();
-        const offset = @atomicLoad(u64, &self.time_offset, .acquire);
-        return now -| offset;
+        return now -| self.loadTimeOffset();
     }
 
     pub const readCsr = csr_mod.readCsr;

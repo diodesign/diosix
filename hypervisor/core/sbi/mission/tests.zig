@@ -365,3 +365,61 @@ test "mission: ML-DSA-87 sealing, conserved stake Sybil resistance, guards" {
     try testing.expectEqual(@as(usize, 1), ctx[a1_i]);
     _ = @import("tests/security.zig");
 }
+
+test "GAP-010: SEAL_MISSION syncs custom Steward quorum and standby counts" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    mission.resetMissionForTest();
+    defer mission.resetMissionForTest();
+    charter.resetCharterForTest();
+    defer charter.resetCharterForTest();
+    scheduler.init();
+    scheduler.initCpu();
+    guest.quota_mod.resetGuestManagerForTest();
+
+    var phys = try physmem.initForTest(alloc, 256);
+    defer phys.deinit();
+
+    const kp = try alloc.create(MLDSA87.KeyPair);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+        alloc.destroy(kp);
+    }
+    kp.* = try MLDSA87.KeyPair.generateDeterministic(@splat(0x71));
+
+    const root = try spawnTestMissionGuest(alloc, true, null, 256);
+    defer root.deinit();
+    var rvc = vcore.VirtualCore.init(0, root, 0x8000_0000, 0, .normal);
+    var ctx: riscv.ThreadContext = @splat(0);
+    const a0i = @backingInt(arch.Register.a0);
+    const inv_param: usize = @bitCast(sbi_core.SBI_ERR_INVALID_PARAM);
+
+    const m_box = try alloc.create(interface.MissionArgs);
+    defer alloc.destroy(m_box);
+    m_box.* = .{
+        .version = 1,
+        .stake_quorum_pct = 67,
+        .max_stepdown_pct = 33,
+        .quorum_required = 5,
+        .quorum_total = 4, // Invalid: required > total.
+        .standby_replicas = 2,
+    };
+    @memset(&m_box.charter_hash, 0x33);
+    try signTestMission(kp, m_box);
+    try writeTestMission(root, m_box);
+    mission.handleSealMission(&rvc, &ctx, 0x8000_0000, 1);
+    try t.expectEqual(inv_param, ctx[a0i]);
+
+    m_box.quorum_required = 4;
+    m_box.quorum_total = 5;
+    m_box.standby_replicas = 2;
+    try signTestMission(kp, m_box);
+    try writeTestMission(root, m_box);
+    mission.handleSealMission(&rvc, &ctx, 0x8000_0000, 1);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
+
+    const c_snap = charter.state.snapshotArgs();
+    try t.expectEqual(@as(u16, 4), c_snap.quorum_required);
+    try t.expectEqual(@as(u16, 5), c_snap.quorum_total);
+    try t.expectEqual(@as(u16, 2), c_snap.standby_replicas);
+}

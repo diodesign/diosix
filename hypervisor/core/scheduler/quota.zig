@@ -36,8 +36,11 @@ fn canRunOnCpu(
     if (vc.getRunningCpu() != null) return false;
     const req = vc.requiredExtensions();
     if ((req & misa) != req) return false;
-    if (!builtin.is_test and vc.guest.has_host_passthrough) {
-        return vc.id == pc.hardware_hart_id;
+    if (!builtin.is_test and vc.guest.loadHostPassthrough()) {
+        if (pc.hardware_hart_id == vc.id) return true;
+        if (pcore.hasKnownHartIdLockFree(vc.id)) return false;
+        const online = @max(@as(usize, 1), pcore.countOnline());
+        return pc.cpu_core_id == (vc.id % online);
     }
     return true;
 }
@@ -82,7 +85,7 @@ pub fn scanRunTree(
 }
 
 fn accumulatePcoreCounts(ctx: *riscv.CpuContext, counts: *VcpuCounts) void {
-    if (@atomicLoad(?*anyopaque, &ctx.active_vcore, .acquire) != null) {
+    if (ctx.loadActiveVcore() != null) {
         counts.running += 1;
     }
     const run_lock = pcore.getRunLock(ctx);
@@ -96,6 +99,8 @@ fn accumulatePcoreCounts(ctx: *riscv.CpuContext, counts: *VcpuCounts) void {
 }
 
 /// Collects running, local waiting, and sleeping vCPU counts across harts.
+/// Snapshots dynamic pCore pointers in bounded batches under `table_lock` so
+/// `run_lock` and `blocked_lock` are never acquired beneath `table_lock`.
 pub fn collectVcpuCounts(global_waiting: usize) VcpuCounts {
     var counts = VcpuCounts{
         .running = 0,
@@ -105,12 +110,36 @@ pub fn collectVcpuCounts(global_waiting: usize) VcpuCounts {
     for (&pcore.core_table) |*row| {
         if (row.static_ptr) |ctx| accumulatePcoreCounts(ctx, &counts);
     }
-    const tf = pcore.table_lock.lock();
-    defer pcore.table_lock.unlock(tf);
+    var batch: [64]*riscv.CpuContext = undefined;
     for (&pcore.core_table) |*row| {
-        var cur = row.dynamic_head;
-        while (cur) |node| : (cur = node.next) {
-            accumulatePcoreCounts(&node.context, &counts);
+        var skip: usize = 0;
+        while (true) {
+            var batch_len: usize = 0;
+            var has_more = false;
+            {
+                const tf = pcore.table_lock.lock();
+                defer pcore.table_lock.unlock(tf);
+                var cur = row.dynamic_head;
+                var idx: usize = 0;
+                while (cur) |node| : ({
+                    cur = node.next;
+                    idx += 1;
+                }) {
+                    if (idx < skip) continue;
+                    if (batch_len < batch.len) {
+                        batch[batch_len] = &node.context;
+                        batch_len += 1;
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+            for (batch[0..batch_len]) |ctx| {
+                accumulatePcoreCounts(ctx, &counts);
+            }
+            if (!has_more or batch_len == 0) break;
+            skip += batch_len;
         }
     }
     return counts;
@@ -127,11 +156,19 @@ pub const MIN_SHARE_BP: u64 = 100; // 1.00% floor in basis points.
 /// Root (100%) -> Child (50%) -> Grandchild (25%) = `1,250` bp (12.5%).
 pub fn effectiveSubtreeShareBp(g: *const guest.Guest) u64 {
     var share_bp: u64 = FULL_SHARE_BP;
+    var cur_owned: ?*guest.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*const guest.Guest = g;
-    while (cur) |node| : (cur = node.parent) {
+    var hops: usize = 0;
+    while (cur) |node| : (hops += 1) {
+        if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         const raw_pct = @atomicLoad(u32, &node.quotas.pcpu_quota_pct, .acquire);
         const pct: u64 = @min(@as(u64, raw_pct), 100);
         share_bp = (share_bp * pct) / 100;
+        const next = node.acquireParent();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
     return @max(MIN_SHARE_BP, share_bp);
 }
@@ -195,7 +232,7 @@ pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
 
     // Unthrottled top-level guest with no delegated pCPU quota needs no
     // ancestor or tick budget arithmetic.
-    if (g.parent == null and
+    if (!g.hasParent() and
         @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire) >= 100 and
         @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire) == 0)
     {
@@ -216,8 +253,12 @@ pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
         return false;
     }
 
+    var cur_owned: ?*guest.Guest = null;
+    defer if (cur_owned) |p| p.releaseRef();
     var cur: ?*guest.Guest = g;
-    while (cur) |node| : (cur = node.parent) {
+    var hops: usize = 0;
+    while (cur) |node| : (hops += 1) {
+        if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         syncGuestWindow(node, cur_win);
         const sub_share = effectiveSubtreeShareBp(node);
         const sub_budget = @max(
@@ -230,6 +271,10 @@ pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
             noteThrottledWindow(g, cur_win);
             return false;
         }
+        const next = node.acquireParent();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        cur = next;
     }
     return true;
 }
@@ -250,8 +295,12 @@ pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
             elapsed,
             .monotonic,
         );
+        var cur_owned: ?*guest.Guest = null;
+        defer if (cur_owned) |p| p.releaseRef();
         var cur: ?*guest.Guest = vc.guest;
-        while (cur) |node| : (cur = node.parent) {
+        var hops: usize = 0;
+        while (cur) |node| : (hops += 1) {
+            if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
             syncGuestWindow(node, cur_win);
             _ = @atomicRmw(
                 u64,
@@ -260,6 +309,10 @@ pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
                 elapsed,
                 .monotonic,
             );
+            const next = node.acquireParent();
+            if (cur_owned) |prev| prev.releaseRef();
+            cur_owned = next;
+            cur = next;
         }
         return elapsed;
     }
@@ -411,9 +464,9 @@ test "scheduler red-black tree vruntime ordering, dequeue, and fallback" {
     vc1.vruntime = 100;
     vc2.vruntime = 50;
     vc3.vruntime = 25;
-    vc1.state = .ready;
-    vc2.state = .ready;
-    vc3.state = .ready;
+    vc1.setState(.ready);
+    vc2.setState(.ready);
+    vc3.setState(.ready);
     scheduler.queue(&vc1);
     scheduler.queue(&vc2);
     scheduler.queue(&vc3);
@@ -431,7 +484,7 @@ test "scheduler red-black tree vruntime ordering, dequeue, and fallback" {
 
     // Concurrent WFI wake while running_cpu_id is still set must not drop wake:
     // queue() returns early while running, then descheduleActive() requeues vc.
-    pcore.this().active_vcore = &vc2;
+    pcore.this().storeActiveVcore(&vc2);
     vc2.setRunningCpu(pcore.this().cpu_core_id);
     vc2.setState(.blocked);
     @atomicStore(bool, &vc2.wfi_blocked, true, .seq_cst);

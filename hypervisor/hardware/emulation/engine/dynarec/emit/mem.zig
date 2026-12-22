@@ -239,7 +239,6 @@ pub fn emitFastLoadWithFallback(
     hpa_start: usize,
 ) void {
     const is_fp = (op == MemOp.FLW or op == MemOp.FLD);
-    if (!is_fp and rd == 0) return;
     if ((@as(u64, hpa_start) >> WORD_BITS) != 0) {
         emitSoftTlbLoad(tlb_addr, tb, off, current_pc, op, rd, rs1, imm);
         return;
@@ -409,5 +408,22 @@ test "emitSoftTlbLoadWithFallback emits valid sequence" {
     try std.testing.expect(after_load > 0);
     emitSoftTlbStore(0, tb, &off, 0x8000_0004, MemOp.SW, 2, 10, 8);
     try std.testing.expect(off > after_load);
+
+    // GAP-020: Fast-path load into x0 must still emit translation + T1 load.
+    const before_fast_x0 = off;
+    emitFastLoadWithFallback(
+        0,
+        tb,
+        &off,
+        0x8000_0008,
+        MemOp.LW,
+        0,
+        10,
+        0,
+        0x8000_0000,
+        0x8000_1000,
+        0x8000_0000,
+    );
+    try std.testing.expect(off > before_fast_x0);
     std.testing.refAllDecls(@This());
 }

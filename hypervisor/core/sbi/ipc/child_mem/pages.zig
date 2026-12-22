@@ -44,7 +44,9 @@ pub fn tryMapMegapageChunk(
         &child.space,
         cur_p,
         cur_c,
-    ) or !child.checkRamQuota(mp_pages)) return false;
+    ) or !child.tryReserveRamQuota(mp_pages)) return false;
+    var reserved_quota = true;
+    defer if (reserved_quota) child.releaseQuota(mp_pages, 0);
 
     const block_hpa = physmem.allocContiguousPages(mp_pages) catch
         return false;
@@ -63,17 +65,16 @@ pub fn tryMapMegapageChunk(
         defer g.space.lock.unlock(p_s);
         const c_s = child.space.lock.lock();
         defer child.space.lock.unlock(c_s);
-        if (!child.checkRamQuota(mp_pages) or
-            !mapping.installMirrorMegapageLocked(
-                &g.space,
-                &child.space,
-                cur_p,
-                cur_c,
-                block_hpa,
-                parent_rwx,
-                child_rwx,
-            )) return false;
-        child.consumeQuota(mp_pages, 0);
+        if (!mapping.installMirrorMegapageLocked(
+            &g.space,
+            &child.space,
+            cur_p,
+            cur_c,
+            block_hpa,
+            parent_rwx,
+            child_rwx,
+        )) return false;
+        reserved_quota = false;
     }
 
     setAllocBitsRange(alloc_bits, page_idx, mp_pages);
@@ -166,21 +167,24 @@ pub fn mapBatch4kSlice(
             if (hpa == 0) return error.Failed;
             break :blk hpa;
         } else blk: {
-            if (!child.checkRamQuota(1)) return error.Failed;
-            const new_page = try physmem.allocPage();
+            if (!child.tryReserveRamQuota(1)) return error.Failed;
+            const new_page = physmem.allocPage() catch |err| {
+                child.releaseQuota(1, 0);
+                return err;
+            };
             const is_ram = mapping.isManagedRamPage(new_page);
             if (physmem.isHypervisorMemory(new_page, physmem.PageSize) or
                 physmem.isHostUart(new_page, physmem.PageSize) or
                 (!child.space.is_trusted and !is_ram))
             {
                 physmem.freePage(new_page);
+                child.releaseQuota(1, 0);
                 return error.AccessDenied;
             }
             child_l0[c_idx] = sv39x4.hpaToPte(new_page) | c_attr;
             if (c_pt.isStaticRootHpa(new_page) or !is_ram) {
                 physmem.decrementPageRef(new_page);
             }
-            child.consumeQuota(1, 0);
             setAllocBitsRange(alloc_bits, page_idx + done, 1);
             allocated_cur = true;
             break :blk new_page;
@@ -362,9 +366,11 @@ pub fn mapFallbackSinglePage(
     else
         child.space.translateGPAWritable(cur_c) catch |err| blk: {
             if (err == error.AccessDenied) return sbi_core.SBI_ERR_DENIED;
-            if (!child.checkRamQuota(1)) return sbi_core.SBI_ERR_FAILED;
-            const new_page = physmem.allocPage() catch
+            if (!child.tryReserveRamQuota(1)) return sbi_core.SBI_ERR_FAILED;
+            const new_page = physmem.allocPage() catch {
+                child.releaseQuota(1, 0);
                 return sbi_core.SBI_ERR_FAILED;
+            };
             child.space.map(
                 cur_c,
                 new_page,
@@ -372,9 +378,9 @@ pub fn mapFallbackSinglePage(
                 child_rwx,
             ) catch {
                 physmem.freePage(new_page);
+                child.releaseQuota(1, 0);
                 return sbi_core.SBI_ERR_FAILED;
             };
-            child.consumeQuota(1, 0);
             physmem.decrementPageRef(new_page);
             setAllocBitsRange(alloc_bits, page_idx, 1);
             break :blk new_page;

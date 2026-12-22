@@ -13,6 +13,89 @@ const sbi_core = @import("../../sbi.zig");
 const interface = @import("interface").sbi;
 const arch = @import("interface").riscv;
 
+const HSM_SUSPEND_NON_RETENTIVE_BIT: usize = 0x8000_0000;
+
+fn hasPendingSuspendWakeup(vc: *vcore.VirtualCore) bool {
+    if (@atomicLoad(bool, &vc.pending_ipi, .acquire)) return true;
+    if (vc.pending_vseip.load(.acquire)) return true;
+    if (vc.guest.pic.hasDeliverableIrqForHart(vc.id)) return true;
+    if (vc.exec_path == .emulated) {
+        if (vc.exec_path.emulated.vcpu) |v| {
+            const mip_mask: u32 = @truncate(
+                arch.MIP.SSIP | arch.MIP.STIP | arch.MIP.SEIP,
+            );
+            if ((v.getMip() & mip_mask) != 0) return true;
+            const mtimecmp = if (vc.exec_path.emulated.engine) |eng|
+                eng.bus.timer.getMtimecmp(vc.id)
+            else
+                riscv.TIMER_INFINITY;
+            const guest_target: u64 = @min(v.vstimecmp, mtimecmp);
+            if (guest_target != riscv.TIMER_INFINITY and
+                v.readGuestTime() >= guest_target)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (vc.timer_scheduled and riscv.readTime() >= vc.timer_target) return true;
+    const hvip = vc.getNativeMachine().hvip;
+    const mask = riscv.HVIP.VSSIP | riscv.HVIP.VSTIP | riscv.HVIP.VSEIP;
+    if ((hvip & mask) != 0) return true;
+    return false;
+}
+
+fn handleHartSuspend(
+    vc: *vcore.VirtualCore,
+    context: *riscv.ThreadContext,
+    suspend_type: usize,
+) void {
+    if (vc.exec_path == .native) {
+        vc.getNativeMachine().mepc += sbi_core.ECALL_INSTRUCTION_SIZE_BYTES;
+    }
+    if ((suspend_type & HSM_SUSPEND_NON_RETENTIVE_BIT) != 0) {
+        if (vc.exec_path == .native) {
+            riscv.writeMepc(vc.getNativeMachine().mepc);
+        }
+        sbi_core.setResult(vc, context, interface.ERR_NOT_SUPPORTED, 0);
+        return;
+    }
+    if (suspend_type != 0) {
+        if (vc.exec_path == .native) {
+            riscv.writeMepc(vc.getNativeMachine().mepc);
+        }
+        sbi_core.setResult(vc, context, interface.ERR_INVALID_PARAM, 0);
+        return;
+    }
+
+    sbi_core.setResult(vc, context, interface.SUCCESS, 0);
+    if (hasPendingSuspendWakeup(vc)) {
+        if (vc.exec_path == .native) {
+            riscv.writeMepc(vc.getNativeMachine().mepc);
+        }
+        return;
+    }
+
+    const pc = pcore.this();
+    {
+        const bf = pc.blocked_lock.lock();
+        defer pc.blocked_lock.unlock(bf);
+        if (vc.getState() == .stopped or vc.getGuest().loadState() != .valid) {
+            return;
+        }
+        vc.setState(.blocked);
+        @atomicStore(u64, &vc.last_queued_time, riscv.readTime(), .release);
+        vc.blocked_node.contents = @ptrCast(vc);
+        pc.blocked_queue.pushEnd(&vc.blocked_node);
+        vc.setBlockedCpu(pc.cpu_core_id);
+        @atomicStore(bool, &vc.wfi_blocked, true, .seq_cst);
+    }
+    if (hasPendingSuspendWakeup(vc)) {
+        if (vc.tryWake()) scheduler.queue(vc);
+    }
+    scheduler.yield(vc);
+}
+
 pub fn handleHSM(
     vc: *vcore.VirtualCore,
     context: *riscv.ThreadContext,
@@ -110,22 +193,21 @@ pub fn handleHSM(
             pcore.wakeIdleCores();
             sbi_core.setResult(vc, context, interface.SUCCESS, 0);
         },
-        interface.HSM.HART_STOP, interface.HSM.HART_SUSPEND => {
+        interface.HSM.HART_STOP => {
             if (vc.exec_path == .native) {
                 vc.getNativeMachine().mepc +=
                     sbi_core.ECALL_INSTRUCTION_SIZE_BYTES;
             }
-            vc.setState(if (function == interface.HSM.HART_STOP)
-                .stopped
-            else
-                .blocked);
             sbi_core.setResult(vc, context, interface.SUCCESS, 0);
+            vc.setState(.stopped);
             scheduler.yield(vc);
         },
+        interface.HSM.HART_SUSPEND => handleHartSuspend(vc, context, a0),
         interface.HSM.HART_GET_STATUS => {
             if (g.findVcore(a0)) |target_vc| {
                 const status: usize = switch (target_vc.getState()) {
-                    .ready, .running, .blocked => interface.HSM.STATUS_STARTED,
+                    .ready, .running => interface.HSM.STATUS_STARTED,
+                    .blocked => interface.HSM.STATUS_SUSPENDED,
                     .stopped => interface.HSM.STATUS_STOPPED,
                 };
                 sbi_core.setResult(vc, context, interface.SUCCESS, status);
@@ -206,4 +288,40 @@ test "SBI Standard HSM status query & DSX-029 concurrent HART_START" {
     try testing.expectEqual(@as(u32, 1), race.ok_count.load(.acquire));
     try testing.expectEqual(@as(u32, 1), race.busy_count.load(.acquire));
     scheduler.dequeue(vc1);
+
+    // GAP-014: HART_SUSPEND(0) uses WFI sleep path, reports STATUS_SUSPENDED,
+    // and wakes cleanly via tryWake(); unknown/non-retentive types rejected.
+    const not_sup: usize = @bitCast(interface.ERR_NOT_SUPPORTED);
+    const inv_param: usize = @bitCast(interface.ERR_INVALID_PARAM);
+    handleHSM(vc, &ctx, interface.HSM.HART_SUSPEND, 0x8000_0000, 0, 0);
+    try testing.expectEqual(not_sup, ctx[@backingInt(arch.Register.a0)]);
+    handleHSM(vc, &ctx, interface.HSM.HART_SUSPEND, 1, 0, 0);
+    try testing.expectEqual(inv_param, ctx[@backingInt(arch.Register.a0)]);
+
+    pcore.registerStaticCore(0, 0, pcore.this());
+    vc.setState(.running);
+    pcore.this().storeActiveVcore(vc);
+    defer pcore.this().storeActiveVcore(null);
+    vc.setRunningCpu(pcore.this().cpu_core_id);
+    handleHSM(vc, &ctx, interface.HSM.HART_SUSPEND, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a0)]);
+    try testing.expectEqual(vcore.VirtualCoreState.blocked, vc.getState());
+    try testing.expect(@atomicLoad(bool, &vc.wfi_blocked, .acquire));
+    try testing.expectEqual(@as(usize, 1), pcore.this().blocked_queue.count());
+
+    handleHSM(vc, &ctx, interface.HSM.HART_GET_STATUS, 0, 0, 0);
+    try testing.expectEqual(
+        interface.HSM.STATUS_SUSPENDED,
+        ctx[@backingInt(arch.Register.a1)],
+    );
+    try testing.expect(vc.tryWake());
+    try testing.expectEqual(vcore.VirtualCoreState.ready, vc.getState());
+    try testing.expectEqual(@as(usize, 0), pcore.this().blocked_queue.count());
+
+    // GAP-014: Stopped vCore returns early from HART_SUSPEND without blocking.
+    vc.setState(.stopped);
+    handleHSM(vc, &ctx, interface.HSM.HART_SUSPEND, 0, 0, 0);
+    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc.getState());
+    try testing.expect(!@atomicLoad(bool, &vc.wfi_blocked, .acquire));
+    try testing.expectEqual(@as(usize, 0), pcore.this().blocked_queue.count());
 }

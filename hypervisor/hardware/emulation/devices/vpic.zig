@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../sync.zig");
 
 pub const STATIC_CONTEXTS: usize = 32;
 pub const DYNAMIC_HASH_BUCKETS: usize = 32;
@@ -47,7 +48,15 @@ pub const VirtualPlic = struct {
     /// Embedded pool for dynamic contexts (up to 128 dynamic contexts).
     dynamic_pool: [DYNAMIC_POOL_CAPACITY]PlicContext = @splat(.{}),
     pool_count: usize = 0,
-    lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    lock: sync.SpinLock = .{},
+
+    fn clearContextAtomic(c: *PlicContext) void {
+        c.context_id = 0;
+        for (&c.enable) |*e| @atomicStore(u32, e, 0, .release);
+        @atomicStore(u32, &c.threshold, 0, .release);
+        @atomicStore(u32, &c.claimed_irq, 0, .release);
+        c.next = null;
+    }
 
     pub fn getContext(
         self: *VirtualPlic,
@@ -59,10 +68,8 @@ pub const VirtualPlic = struct {
         }
         if (ctx >= MAX_SYSTEM_CONTEXTS) return null;
 
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         const bucket = ctx % DYNAMIC_HASH_BUCKETS;
         var curr = self.dynamic_buckets[bucket];
@@ -74,13 +81,9 @@ pub const VirtualPlic = struct {
             if (self.pool_count < self.dynamic_pool.len) {
                 const node = &self.dynamic_pool[self.pool_count];
                 self.pool_count += 1;
-                node.* = .{
-                    .context_id = ctx,
-                    .enable = @splat(0),
-                    .threshold = 0,
-                    .claimed_irq = 0,
-                    .next = self.dynamic_buckets[bucket],
-                };
+                clearContextAtomic(node);
+                node.context_id = ctx;
+                node.next = self.dynamic_buckets[bucket];
                 self.dynamic_buckets[bucket] = node;
                 return node;
             }
@@ -96,16 +99,14 @@ pub const VirtualPlic = struct {
     }
 
     pub fn reset(self: *VirtualPlic) void {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
-        self.priority = std.mem.zeroes([MAX_IRQS]u32);
-        self.pending = std.mem.zeroes([PENDING_WORDS]u32);
-        self.static_contexts = @splat(.{});
+        for (&self.priority) |*p| @atomicStore(u32, p, 0, .release);
+        for (&self.pending) |*p| @atomicStore(u32, p, 0, .release);
+        for (&self.static_contexts) |*sc| clearContextAtomic(sc);
         self.dynamic_buckets = @splat(null);
-        self.dynamic_pool = @splat(.{});
+        for (&self.dynamic_pool) |*dc| clearContextAtomic(dc);
         self.pool_count = 0;
     }
 
@@ -145,10 +146,8 @@ pub const VirtualPlic = struct {
             return self.hasDeliverableIrqInNode(&self.static_contexts[ctx_idx]);
         }
         if (ctx_idx >= MAX_SYSTEM_CONTEXTS) return false;
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         const bucket = ctx_idx % DYNAMIC_HASH_BUCKETS;
         var curr = self.dynamic_buckets[bucket];
@@ -176,10 +175,8 @@ pub const VirtualPlic = struct {
                 return true;
             }
         }
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         for (self.dynamic_buckets) |head| {
             var curr = head;

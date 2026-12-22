@@ -11,14 +11,21 @@ const snap_abi = interface.snapshot;
 
 const Guest = guest.Guest;
 
-fn lockBoolIrq(flag: *std.atomic.Value(bool)) usize {
+fn lockBoolIrq(lock_ptr: anytype) usize {
+    const Child = @typeInfo(@TypeOf(lock_ptr)).pointer.child;
+    if (@hasDecl(Child, "lock")) return lock_ptr.lock();
     const prev = atomic.disableInterrupts();
-    while (flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+    while (lock_ptr.swap(true, .acquire)) std.atomic.spinLoopHint();
     return prev;
 }
 
-fn unlockBoolIrq(flag: *std.atomic.Value(bool), prev: usize) void {
-    flag.store(false, .release);
+fn unlockBoolIrq(lock_ptr: anytype, prev: usize) void {
+    const Child = @typeInfo(@TypeOf(lock_ptr)).pointer.child;
+    if (@hasDecl(Child, "unlock")) {
+        lock_ptr.unlock(prev);
+        return;
+    }
+    lock_ptr.store(false, .release);
     atomic.restoreInterrupts(prev);
 }
 
@@ -193,15 +200,20 @@ pub fn saveDevices(child: *Guest, out: *snap_abi.SnapshotArchState) void {
     {
         const pp = lockBoolIrq(&child.pic.lock);
         defer unlockBoolIrq(&child.pic.lock, pp);
-        out.plic.priority = child.pic.priority;
-        out.plic.pending = child.pic.pending;
+        for (&child.pic.priority, &out.plic.priority) |*src_p, *dst_p| {
+            dst_p.* = @atomicLoad(u32, src_p, .acquire);
+        }
+        for (&child.pic.pending, &out.plic.pending) |*src_p, *dst_p| {
+            dst_p.* = @atomicLoad(u32, src_p, .acquire);
+        }
         for (0..snap_abi.MAX_SNAPSHOT_PLIC_CTXS) |cidx| {
             const sc = &child.pic.static_contexts[cidx];
-            out.plic.contexts[cidx] = .{
-                .enable = sc.enable,
-                .threshold = sc.threshold,
-                .claimed_irq = sc.claimed_irq,
-            };
+            const dst = &out.plic.contexts[cidx];
+            for (&sc.enable, &dst.enable) |*src_e, *dst_e| {
+                dst_e.* = @atomicLoad(u32, src_e, .acquire);
+            }
+            dst.threshold = @atomicLoad(u32, &sc.threshold, .acquire);
+            dst.claimed_irq = @atomicLoad(u32, &sc.claimed_irq, .acquire);
         }
     }
 }
@@ -264,14 +276,34 @@ pub fn restoreDevices(
     {
         const pp = lockBoolIrq(&child.pic.lock);
         defer unlockBoolIrq(&child.pic.lock, pp);
-        child.pic.priority = in.plic.priority;
-        child.pic.pending = in.plic.pending;
-        child.pic.static_contexts = @splat(.{});
-        for (0..snap_abi.MAX_SNAPSHOT_PLIC_CTXS) |cidx| {
-            const src_ctx = in.plic.contexts[cidx];
-            child.pic.static_contexts[cidx].enable = src_ctx.enable;
-            child.pic.static_contexts[cidx].threshold = src_ctx.threshold;
-            child.pic.static_contexts[cidx].claimed_irq = src_ctx.claimed_irq;
+        for (&child.pic.priority, in.plic.priority) |*dst_p, val| {
+            @atomicStore(u32, dst_p, val, .release);
+        }
+        for (&child.pic.pending, in.plic.pending) |*dst_p, val| {
+            @atomicStore(u32, dst_p, val, .release);
+        }
+        for (&child.pic.static_contexts, 0..) |*sc, cidx| {
+            sc.context_id = 0;
+            sc.next = null;
+            if (cidx < snap_abi.MAX_SNAPSHOT_PLIC_CTXS) {
+                const src_ctx = in.plic.contexts[cidx];
+                for (&sc.enable, src_ctx.enable) |*dst_e, val| {
+                    @atomicStore(u32, dst_e, val, .release);
+                }
+                @atomicStore(u32, &sc.threshold, src_ctx.threshold, .release);
+                @atomicStore(
+                    u32,
+                    &sc.claimed_irq,
+                    src_ctx.claimed_irq,
+                    .release,
+                );
+            } else {
+                for (&sc.enable) |*dst_e| {
+                    @atomicStore(u32, dst_e, 0, .release);
+                }
+                @atomicStore(u32, &sc.threshold, 0, .release);
+                @atomicStore(u32, &sc.claimed_irq, 0, .release);
+            }
         }
         child.pic.dynamic_buckets = @splat(null);
         child.pic.pool_count = 0;

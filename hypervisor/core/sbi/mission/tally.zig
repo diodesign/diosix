@@ -66,7 +66,7 @@ pub fn acquireTreeRoot(g: *Guest) ?*Guest {
 /// explicitly delegated to stake-holding direct children, conserving weight
 /// while letting parents own stake on behalf of plain workload children.
 pub fn computeRetainedStakePages(g: *Guest) u64 {
-    if (!g.hasParent() or !g.has_voting_stake) return 0;
+    if (!g.hasParent() or !g.loadVotingStake()) return 0;
     const owned = @atomicLoad(
         usize,
         &g.quotas.committed_ram_pages,
@@ -78,7 +78,7 @@ pub fn computeRetainedStakePages(g: *Guest) u64 {
     var it = g.children.start;
     while (it) |node| : (it = node.next) {
         const ch = node.contents;
-        if (ch.loadState() == .valid and ch.has_voting_stake) {
+        if (ch.loadState() == .valid and ch.loadVotingStake()) {
             stake_delegated +|= @atomicLoad(
                 usize,
                 &ch.quotas.committed_ram_pages,
@@ -114,7 +114,7 @@ fn visitStakeTree(
         var it = node.children.start;
         while (it) |c_node| : (it = c_node.next) {
             const ch = c_node.contents;
-            if (!ch.has_voting_stake) continue;
+            if (!ch.loadVotingStake()) continue;
             if (cur.depth >= MAX_MISSION_TREE_DEPTH or
                 sp >= MAX_MISSION_TREE_NODES)
             {
@@ -132,7 +132,7 @@ fn visitStakeTree(
 /// Effective voting weight: uses the immutable seal-time snapshot once a
 /// Mission is sealed so upward `SET_QUOTA` cannot inflate voter weight.
 pub fn computeEffectiveStakePages(g: *Guest, use_sealed_stake: bool) u64 {
-    if (!g.hasParent() or !g.has_voting_stake) return 0;
+    if (!g.hasParent() or !g.loadVotingStake()) return 0;
     if (use_sealed_stake) {
         if (!g.has_sealed_stake.load(.acquire)) return 0;
         return g.sealed_stake_pages.load(.acquire);
@@ -141,7 +141,7 @@ pub fn computeEffectiveStakePages(g: *Guest, use_sealed_stake: bool) u64 {
 }
 
 fn snapshotStakeVisitor(node: *Guest, root: *Guest) void {
-    if (node == root or !node.has_voting_stake) return;
+    if (node == root or !node.loadVotingStake()) return;
     const stake = computeRetainedStakePages(node);
     node.sealed_stake_pages.store(stake, .release);
     node.has_sealed_stake.store(true, .release);
@@ -162,7 +162,7 @@ const TallyCtx = struct {
 };
 
 fn tallyVisitor(node: *Guest, ctx: TallyCtx) void {
-    if (node == ctx.root or !node.has_voting_stake) return;
+    if (node == ctx.root or !node.loadVotingStake()) return;
     if (ctx.cutoff_id != 0 and node.id > ctx.cutoff_id) return;
 
     const stake = computeEffectiveStakePages(node, ctx.use_sealed_stake);

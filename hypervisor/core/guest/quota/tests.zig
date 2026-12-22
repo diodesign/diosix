@@ -137,7 +137,10 @@ test "guest quota management, H-mode OOM, PMP, manifest, and VMID guard" {
         .target_cid = 2,
         .max_ram_pages = 64,
     });
-    try testing.expectEqual(guest_mod.GuestLifecycleState.dying, child.state);
+    try testing.expectEqual(
+        guest_mod.GuestLifecycleState.dying,
+        child.loadState(),
+    );
     const ev = parent.events.pop().?;
     try testing.expectEqual(
         @backingInt(sbi.EventType.child_memory_pressure),

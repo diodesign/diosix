@@ -65,6 +65,8 @@ pub var host_stopping: std.atomic.Value(bool) =
     std.atomic.Value(bool).init(false);
 pub var global_allocator: ?std.mem.Allocator = null;
 pub var table_lock: atomic.SpinLock = atomic.SpinLock.init();
+var dynamic_hart_bits: [MAX_SYSTEM_CORES / 64]std.atomic.Value(u64) =
+    @splat(std.atomic.Value(u64).init(0));
 pub const dispatch = @import("pcore/dispatch.zig");
 
 pub fn getRunLock(ctx: *riscv.CpuContext) *atomic.SpinLock {
@@ -156,6 +158,10 @@ pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
 
     node.next = core_table[bucket].dynamic_head;
     core_table[bucket].dynamic_head = node;
+    if (hart_id < MAX_SYSTEM_CORES) {
+        const bit = @as(u64, 1) << @intCast(hart_id % 64);
+        _ = dynamic_hart_bits[hart_id / 64].fetchOr(bit, .release);
+    }
     _ = online_core_count.fetchAdd(1, .release);
     return &node.context;
 }
@@ -176,6 +182,21 @@ pub fn fromId(id: usize) ?*riscv.CpuContext {
         if (node.id == id) return &node.context;
     }
     return null;
+}
+
+/// Lock-free check whether `hart_id` belongs to any registered static or
+/// dynamic pCore (safe beneath scheduler `run_lock`, never takes `table_lock`).
+pub fn hasKnownHartIdLockFree(hart_id: usize) bool {
+    for (&core_table) |*row| {
+        if (row.static_ptr) |ctx| {
+            if (ctx.hardware_hart_id == hart_id) return true;
+        }
+    }
+    if (hart_id < MAX_SYSTEM_CORES) {
+        const bit = @as(u64, 1) << @intCast(hart_id % 64);
+        return (dynamic_hart_bits[hart_id / 64].load(.acquire) & bit) != 0;
+    }
+    return false;
 }
 
 pub fn fromHartId(hart_id: usize) ?*riscv.CpuContext {
@@ -292,6 +313,7 @@ pub fn deinitDynamicCores() void {
             row.dynamic_head = null;
         }
     }
+    for (&dynamic_hart_bits) |*w| w.store(0, .release);
     if (removed > 0) _ = online_core_count.fetchSub(removed, .release);
 }
 

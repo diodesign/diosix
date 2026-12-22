@@ -93,7 +93,7 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    if (g.hasParent() and !g.is_steward and !g.has_voting_stake) {
+    if (g.hasParent() and !g.loadSteward() and !g.loadVotingStake()) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -154,6 +154,10 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
         io_args.rejected_stake_pages = tally.rejected_stake_pages;
         io_args.voter_count = tally.voter_count;
     }
+    const c_snap = charter.state.snapshotArgs();
+    io_args.quorum_required = @truncate(c_snap.quorum_required);
+    io_args.quorum_total = @truncate(c_snap.quorum_total);
+    io_args.standby_replicas = @truncate(c_snap.standby_replicas);
     if (a0 != 0) {
         g.space.copyToGuest(a0, std.mem.asBytes(io_args)) catch {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
@@ -169,7 +173,7 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         queryMissionState(vc, ctx, g, a0);
         return;
     }
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.SEAL_MISSION,
@@ -199,18 +203,25 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
+    const custom_q = sc.io.quorum_required != 0 or sc.io.quorum_total != 0;
+    const bad_q = custom_q and (sc.io.quorum_required == 0 or
+        sc.io.quorum_required > sc.io.quorum_total or
+        sc.io.quorum_total > charter.MAX_STEWARD_QUORUM_TOTAL);
+    const bad_stby = sc.io.standby_replicas > charter.MAX_STEWARD_QUORUM_TOTAL;
     if (sc.io.version == 0 or
         sc.io.version == std.math.maxInt(u32) or
         sc.io.stake_quorum_pct == 0 or
         sc.io.stake_quorum_pct > 100 or
         sc.io.max_stepdown_pct > 100 or
+        bad_q or
+        bad_stby or
         isZeroBytes(&sc.io.charter_hash) or
         isZeroBytes(&sc.io.principal_pubkey))
     {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     }
-    if (g.hasParent() and !g.is_steward) {
+    if (g.hasParent() and !g.loadSteward()) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.SEAL_MISSION,
@@ -250,7 +261,7 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         const st = guard.get();
         if (!st.sealed) {
             if (charter.isCharterSealed()) {
-                if (!g.is_steward or
+                if (!g.loadSteward() or
                     !charter.hasQuorumOp(guest.CID_SELF, .amend_charter))
                 {
                     reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
@@ -312,6 +323,10 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
     charter.beginSealBarrier();
     defer charter.endSealBarrier();
+    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(root)) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     ipc.revokeParentForeignMaps(root, null);
     guest.golden_mod.captureAllStewardsForRoot(root) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
@@ -353,7 +368,10 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
             sc.io.charter_hash,
             charter.rootHasStewardChild(root),
             st.sealed,
-            g.is_steward,
+            g.loadSteward(),
+            sc.io.quorum_required,
+            sc.io.quorum_total,
+            sc.io.standby_replicas,
         ) catch {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
@@ -397,7 +415,7 @@ pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    if (!g.hasParent() or !g.has_voting_stake) {
+    if (!g.hasParent() or !g.loadVotingStake()) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

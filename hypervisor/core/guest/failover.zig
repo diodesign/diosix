@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const emulation = @import("emulation");
 const atomic = @import("../atomic.zig");
 const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
@@ -76,7 +75,7 @@ pub fn acquireStandbyRoot(self: *guest_mod.Guest) ?*guest_mod.Guest {
     while (it) |node| : (it = node.next) {
         const child = node.contents;
         const c_mode = guest_mod.containment_mod.loadGuestOwnMode(child);
-        if (child.is_standby_root and child.loadState() == .valid and
+        if (child.loadStandbyRoot() and child.loadState() == .valid and
             c_mode != .jail and child.tryAcquireRef())
         {
             return child;
@@ -167,13 +166,20 @@ pub fn promoteStandbyRoot(
 
         if (!old_root.isActiveRoot() or
             old_root.hasParent() or
-            !standby.is_standby_root or
+            !standby.loadStandbyRoot() or
             standby.loadState() != .valid or
             standby.loadParent() != old_root or
             guest_mod.containment_mod.loadGuestOwnMode(standby) == .jail)
         {
             return error.InvalidParam;
         }
+
+        // GAP-015: Block concurrent child creation on `old_root` and `standby`
+        // while counting handle capacity and reparenting `old_root`'s children.
+        old_root.failover_reparenting.store(true, .seq_cst);
+        defer old_root.failover_reparenting.store(false, .release);
+        standby.failover_reparenting.store(true, .seq_cst);
+        defer standby.failover_reparenting.store(false, .release);
 
         // Pre-verify handle capacity BEFORE mutating any lineage state to
         // prevent mid-loop split-brain failure.
@@ -208,8 +214,8 @@ pub fn promoteStandbyRoot(
         const inherited_delegate = old_root.loadCanDelegatePassthrough();
         const inherited_passthrough = old_root.loadHostPassthrough();
         @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
-        standby.is_standby_root = false;
-        standby.has_voting_stake = false;
+        standby.storeStandbyRoot(false);
+        standby.storeVotingStake(false);
         standby.storeTrusted(true);
         standby.storeCanDelegatePassthrough(inherited_delegate);
         // DSX-007: transfer host peripheral passthrough authority cleanly
@@ -219,19 +225,44 @@ pub fn promoteStandbyRoot(
         standby.setNetIsolated(false);
         standby.setNetUpstreamCid(0);
         standby.ctrl_rx.clear();
-        emulation.global_vsock_router.unregisterDevice(&standby.vsock);
         standby.local_cid = sbi.CID_SELF;
         standby.vsock.guest_cid = sbi.CID_SELF;
-        emulation.global_vsock_router.register(&standby.vsock);
 
         // DSX-007: preserve `standby.quotas.committed_ram_pages` and existing
         // subtree accounting rather than zeroing them on promotion.
-        standby.quotas.current_depth = 0;
-        standby.quotas.max_ram_pages = old_root.quotas.max_ram_pages;
-        standby.quotas.max_vcpus = old_root.quotas.max_vcpus;
-        standby.quotas.pcpu_quota_pct = 100;
-        standby.quotas.max_child_depth = old_root.quotas.max_child_depth;
-        standby.quotas.max_descendants = old_root.quotas.max_descendants;
+        @atomicStore(usize, &standby.quotas.current_depth, 0, .release);
+        @atomicStore(
+            usize,
+            &standby.quotas.max_ram_pages,
+            @atomicLoad(usize, &old_root.quotas.max_ram_pages, .acquire),
+            .release,
+        );
+        @atomicStore(
+            usize,
+            &standby.quotas.max_vcpus,
+            @atomicLoad(usize, &old_root.quotas.max_vcpus, .acquire),
+            .release,
+        );
+        @atomicStore(u32, &standby.quotas.pcpu_quota_pct, 100, .release);
+        @atomicStore(
+            usize,
+            &standby.quotas.max_child_depth,
+            @atomicLoad(usize, &old_root.quotas.max_child_depth, .acquire),
+            .release,
+        );
+        @atomicStore(
+            usize,
+            &standby.quotas.max_descendants,
+            @atomicLoad(usize, &old_root.quotas.max_descendants, .acquire),
+            .release,
+        );
+
+        const CidRemap = struct { old_cid: usize, new_cid: usize };
+        var remaps = std.ArrayList(CidRemap).empty;
+        defer remaps.deinit(standby.allocator);
+        var stack_remaps: [64]CidRemap = undefined;
+        var stack_remap_cnt: usize = 0;
+        var first_reparented: ?*GuestNode = null;
 
         while (blk: {
             const s = old_root.tree_lock.lock();
@@ -269,12 +300,12 @@ pub fn promoteStandbyRoot(
             const new_cid = if (assigned_static)
                 prev_cid
             else
-                standby.allocChildHandle(child) catch |err| {
+                lineage.allocChildHandleForFailover(standby, child) catch |e| {
                     _ = old_root.allocChildHandle(child) catch {};
                     const s = old_root.tree_lock.lock();
                     old_root.children.pushStart(node);
                     old_root.tree_lock.unlock(s);
-                    return err;
+                    return e;
                 };
 
             child.local_cid = new_cid;
@@ -286,37 +317,79 @@ pub fn promoteStandbyRoot(
                 const s = standby.tree_lock.lock();
                 standby.children.pushEnd(node);
                 child.child_node = node;
+                if (first_reparented == null) first_reparented = node;
                 standby.tree_lock.unlock(s);
             }
             if (new_cid != prev_cid) {
-                emulation.global_vsock_router.unregisterDevice(&child.vsock);
                 child.vsock.guest_cid = new_cid;
-                emulation.global_vsock_router.register(&child.vsock);
-                if (child.is_steward) {
+                remaps.append(
+                    standby.allocator,
+                    .{ .old_cid = prev_cid, .new_cid = new_cid },
+                ) catch {
+                    if (stack_remap_cnt < stack_remaps.len) {
+                        stack_remaps[stack_remap_cnt] =
+                            .{ .old_cid = prev_cid, .new_cid = new_cid };
+                        stack_remap_cnt += 1;
+                    }
+                };
+                if (child.loadSteward()) {
                     @import("../sbi/charter.zig").clearStewardVote(prev_cid);
                 }
             }
 
+            const ch_desc = @atomicLoad(
+                usize,
+                &child.quotas.used_descendants,
+                .acquire,
+            );
             quota_mod.atomicAddUsize(
                 &standby.quotas.used_descendants,
-                1 + child.quotas.used_descendants,
+                1 + ch_desc,
             );
             quota_mod.atomicAddUsize(
                 &standby.quotas.used_vcpus,
-                child.quotas.used_vcpus,
+                @atomicLoad(usize, &child.quotas.used_vcpus, .acquire),
             );
             quota_mod.atomicAddUsize(
                 &standby.quotas.used_ram_pages,
-                child.quotas.used_ram_pages,
+                @atomicLoad(usize, &child.quotas.used_ram_pages, .acquire),
             );
             quota_mod.atomicAddU32(
                 &standby.quotas.delegated_pcpu_pct,
-                child.quotas.pcpu_quota_pct,
+                @atomicLoad(u32, &child.quotas.pcpu_quota_pct, .acquire),
             );
             quota_mod.atomicAddUsize(
                 &standby.quotas.delegated_ram_pages,
-                child.quotas.committed_ram_pages,
+                @atomicLoad(usize, &child.quotas.committed_ram_pages, .acquire),
             );
+        }
+
+        // GAP-015: Remap sibling `net_upstream_cid` across reparented children
+        // when CID collisions occurred during reparenting.
+        if (remaps.items.len > 0 or stack_remap_cnt > 0) {
+            const s = standby.tree_lock.lock();
+            defer standby.tree_lock.unlock(s);
+            var it = first_reparented;
+            while (it) |n| : (it = n.next) {
+                const up = n.contents.getNetUpstreamCid();
+                if (up == 0) continue;
+                var mapped = false;
+                for (remaps.items) |r| {
+                    if (up == r.old_cid) {
+                        n.contents.setNetUpstreamCid(r.new_cid);
+                        mapped = true;
+                        break;
+                    }
+                }
+                if (!mapped) {
+                    for (stack_remaps[0..stack_remap_cnt]) |r| {
+                        if (up == r.old_cid) {
+                            n.contents.setNetUpstreamCid(r.new_cid);
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         // DSX-007: recursively normalize current_depth across the entire

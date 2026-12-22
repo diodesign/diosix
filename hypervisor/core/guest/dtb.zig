@@ -204,6 +204,33 @@ fn stripUnsupportedIsaForRv64(
     } else |_| {}
 }
 
+fn isUsableAppCpuNode(
+    device_tree: *const dt.DeviceTree,
+    path: []const u8,
+) bool {
+    if (device_tree.getProperty(path, "status")) |st| {
+        if (st.asText()) |s_txt| {
+            const tr = std.mem.trim(u8, s_txt, " \t\r\n\x00");
+            if (!std.mem.eql(u8, tr, "okay") and
+                !std.mem.eql(u8, tr, "ok")) return false;
+        } else |_| {}
+    } else |_| {}
+    if (device_tree.getProperty(path, "mmu-type")) |mt| {
+        if (mt.asText()) |m_txt| {
+            const tr = std.mem.trim(u8, m_txt, " \t\r\n\x00");
+            if (std.mem.eql(u8, tr, "riscv,none")) return false;
+        } else |_| {}
+    } else |_| {}
+    return true;
+}
+
+fn isCpuNodeDisabled(device_tree: *const dt.DeviceTree, path: []const u8) bool {
+    const st = device_tree.getProperty(path, "status") catch return false;
+    const s_txt = st.asText() catch return false;
+    const tr = std.mem.trim(u8, s_txt, " \t\r\n\x00");
+    return std.mem.eql(u8, tr, "disabled");
+}
+
 /// Modifies the parsed host device tree in place for a RISC-V Root VM and
 /// serializes it to a binary DTB blob. Populates `guest_hart_ids` with the
 /// discovered `reg` properties of enabled CPU nodes.
@@ -322,20 +349,40 @@ pub fn buildRiscvGuestDtb(
         } else break;
     }
 
-    // Set /cpus timebase-frequency to the host timer frequency (10 MHz).
-    try device_tree.editProperty(
-        "/cpus",
-        "timebase-frequency",
-        try dt.DeviceTreeProperty.fromU32(
-            cpu_allocator,
-            sbi.HOST_TIMER_FREQ_HZ,
-        ),
-    );
+    // Preserve discovered host /cpus/timebase-frequency; fall back to 10 MHz
+    // only when absent or zero (GAP-015).
+    const existing_tb: u32 = blk: {
+        if (device_tree.getProperty("/cpus", "timebase-frequency")) |p| {
+            if (p.asU32()) |hz| break :blk hz else |_| {}
+        } else |_| {}
+        break :blk 0;
+    };
+    if (existing_tb == 0) {
+        try device_tree.editProperty(
+            "/cpus",
+            "timebase-frequency",
+            try dt.DeviceTreeProperty.fromU32(
+                cpu_allocator,
+                sbi.HOST_TIMER_FREQ_HZ,
+            ),
+        );
+    }
 
     var cpu_it = device_tree.iter("/cpus/cpu@", MAX_DT_ITER_DEPTH);
     var enabled_cpu_index: usize = 0;
     while (cpu_it.next()) |path| {
         if (dt.prop.countChar(path, '/') != 2) continue;
+
+        if (!isUsableAppCpuNode(device_tree, path) or
+            enabled_cpu_index >= cpu_count)
+        {
+            try device_tree.editProperty(
+                path,
+                "status",
+                try dt.DeviceTreeProperty.fromText(cpu_allocator, "disabled"),
+            );
+            continue;
+        }
 
         if (guest_arch == .riscv32) {
             try device_tree.editProperty(
@@ -386,59 +433,47 @@ pub fn buildRiscvGuestDtb(
             try stripUnsupportedIsaForRv64(cpu_allocator, device_tree, path);
         }
 
-        if (enabled_cpu_index < cpu_count) {
-            try device_tree.editProperty(
-                path,
-                "status",
-                try dt.DeviceTreeProperty.fromText(cpu_allocator, "okay"),
-            );
-            var reg_val: usize = enabled_cpu_index;
-            if (device_tree.getProperty(path, "reg")) |reg_prop| {
-                if (reg_prop.data) |reg_data| {
-                    if (reg_data.len == 8) {
-                        reg_val = std.mem.readInt(u64, reg_data[0..8], .big);
-                    } else if (reg_data.len == 4) {
-                        reg_val = std.mem.readInt(u32, reg_data[0..4], .big);
-                    }
+        try device_tree.editProperty(
+            path,
+            "status",
+            try dt.DeviceTreeProperty.fromText(cpu_allocator, "okay"),
+        );
+        var reg_val: usize = enabled_cpu_index;
+        if (device_tree.getProperty(path, "reg")) |reg_prop| {
+            if (reg_prop.data) |reg_data| {
+                if (reg_data.len == 8) {
+                    reg_val = std.mem.readInt(u64, reg_data[0..8], .big);
+                } else if (reg_data.len == 4) {
+                    reg_val = std.mem.readInt(u32, reg_data[0..4], .big);
                 }
-            } else |_| {}
-
-            if (enabled_cpu_index < guest_hart_ids.len) {
-                guest_hart_ids[enabled_cpu_index] = reg_val;
             }
-            enabled_cpu_index += 1;
-        } else {
-            try device_tree.editProperty(
-                path,
-                "status",
-                try dt.DeviceTreeProperty.fromText(cpu_allocator, "disabled"),
-            );
+        } else |_| {}
+
+        if (enabled_cpu_index < guest_hart_ids.len) {
+            guest_hart_ids[enabled_cpu_index] = reg_val;
         }
+        enabled_cpu_index += 1;
     }
 
-    // Delete extra CPU nodes beyond cpu_count and all their descendants.
+    // Delete disabled, monitor-only, and excess CPU nodes and their children.
     while (true) {
         var del_it = device_tree.iter("/cpus/cpu@", MAX_DT_ITER_DEPTH);
-        var del_index: usize = 0;
         var found_to_delete: ?[]const u8 = null;
         var delete_prefix: ?[]const u8 = null;
         while (del_it.next()) |path| {
             if (delete_prefix) |prefix| {
-                if (std.mem.startsWith(u8, path, prefix)) {
+                if (path.len > prefix.len and path[prefix.len] == '/' and
+                    std.mem.startsWith(u8, path, prefix))
+                {
                     found_to_delete = path;
-                    break;
                 }
-                found_to_delete = null;
-                delete_prefix = null;
+                break;
             }
-
-            if (dt.prop.countChar(path, '/') == 2) {
-                if (del_index >= cpu_count) {
-                    delete_prefix = path;
-                    found_to_delete = path;
-                } else {
-                    del_index += 1;
-                }
+            if (dt.prop.countChar(path, '/') == 2 and
+                isCpuNodeDisabled(device_tree, path))
+            {
+                delete_prefix = path;
+                found_to_delete = path;
             }
         }
         if (found_to_delete) |path| {
@@ -456,34 +491,6 @@ pub fn buildRiscvGuestDtb(
     }
 
     return device_tree.toBlob();
-}
-
-test "DSX-076: guest DTB bootargs never emit mitigations=off" {
-    const a = std.testing.allocator;
-    const P = dt.DeviceTreeProperty;
-    for ([_]guest.TargetArch{ .riscv64, .riscv32 }) |arch| {
-        const tree = try dt.DeviceTree.init(a);
-        defer tree.deinit();
-        try tree.editProperty("/", "#address-cells", try P.fromU32(a, 2));
-        try tree.editProperty("/", "#size-cells", try P.fromU32(a, 2));
-        try tree.editProperty("/cpus/cpu@0", "reg", try P.fromU32(a, 0));
-        var harts: [2]usize = @splat(0);
-        const blob = try buildRiscvGuestDtb(
-            a,
-            tree,
-            arch,
-            0x8000_0000,
-            0x1000_0000,
-            1,
-            "diosix.mode=live",
-            &harts,
-        );
-        defer a.free(blob);
-        const args = try (try tree.getProperty("/chosen", "bootargs")).asText();
-        try std.testing.expect(
-            std.mem.indexOf(u8, args, "mitigations=off") == null,
-        );
-    }
 }
 
 test "guest/dtb declarations and submodule tests" {

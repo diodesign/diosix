@@ -81,7 +81,7 @@ pub fn rootHasStewardChild(root: *guest.Guest) bool {
     var it = root.children.start;
     while (it) |node| : (it = node.next) {
         const ch = node.contents;
-        if (ch.loadState() == .valid and ch.is_steward) return true;
+        if (ch.loadState() == .valid and ch.loadSteward()) return true;
     }
     return false;
 }
@@ -91,6 +91,9 @@ pub fn syncCharterHashFromMission(
     has_stewards: bool,
     mission_already_sealed: bool,
     caller_is_steward: bool,
+    quorum_required: u8,
+    quorum_total: u8,
+    standby_replicas: u8,
 ) SealError!void {
     const guard = charter_manager.acquire();
     defer guard.release();
@@ -104,6 +107,13 @@ pub fn syncCharterHashFromMission(
     st.sealed = true;
     st.steward_sealed = st.steward_sealed or has_stewards;
     st.charter_hash = hash;
+    if (quorum_required != 0 and quorum_total != 0) {
+        st.quorum_required = quorum_required;
+        st.quorum_total = quorum_total;
+        st.standby_replicas = standby_replicas;
+    } else if (standby_replicas != 0) {
+        st.standby_replicas = standby_replicas;
+    }
 }
 
 pub fn incrementFailoverEpoch() usize {

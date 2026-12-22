@@ -50,6 +50,7 @@ pub fn handleDiosix(
                 vc.getNativeMachine().mepc +=
                     sbi_core.ECALL_INSTRUCTION_SIZE_BYTES;
             }
+            reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
             scheduler.yield(vc);
         },
         D.DROP_TRUST => {
@@ -146,6 +147,7 @@ test "SBI Diosix hypervisor extension get info and drop trust" {
     _ = containment;
     _ = ctrl_sbi;
     _ = lifecycle;
+    _ = @import("diosix/quota.zig");
     _ = snapshot_sbi;
     _ = entropy;
     std.testing.refAllDecls(@This());
@@ -207,4 +209,16 @@ test "SBI Diosix hypervisor extension get info and drop trust" {
         @as(u16, 0),
         guest.tripwire_mod.loadSecurityTrapCount(child),
     );
+
+    // GAP-017: YIELD sets a0 = SBI_SUCCESS and a1 = 0 before yielding.
+    scheduler.init();
+    scheduler.initCpu();
+    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
+    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.YIELD;
+    ctx[a0_idx] = 0xdead_beef;
+    ctx[@backingInt(arch.Register.a1)] = 0x1234_5678;
+    sbi_core.handle(&vc, &ctx);
+    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
+    try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a1)]);
+    try testing.expectEqual(@as(usize, 0), vc.getNativeContext()[a0_idx]);
 }

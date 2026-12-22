@@ -10,6 +10,7 @@ const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
 const pcore = @import("../pcore.zig");
 const physmem = @import("../physmem.zig");
+const boot = @import("../boot.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
 const interface = @import("interface").sbi;
@@ -132,6 +133,7 @@ pub fn handleGetInfo(
         }
     }
     const max_u32: u64 = std.math.maxInt(u32);
+    const cpu_khz: u32 = @intCast(@min(active_ticks / 1_000, max_u32));
     const wait_khz: u32 = @intCast(@min(wait_ticks / 1_000, max_u32));
     const throttled = @atomicLoad(u32, &tg.quotas.throttled_windows, .acquire);
     const self_parent_id = if (has_parent)
@@ -148,7 +150,7 @@ pub fn handleGetInfo(
             @intCast(guest.CID_SELF)
         else
             @truncate(target_cid),
-        .cpu_khz_ticks = @truncate(active_ticks / 1_000),
+        .cpu_khz_ticks = cpu_khz,
         .vcpus = vcpus,
         .self_ram_pages = eff_ram,
         .used_vcpus = if (is_self and used_vcpus > 0)
@@ -173,7 +175,7 @@ pub fn handleGetInfo(
         else
             max_ram,
         .child_count = child_count,
-        .pcpu_quota_pct = tg.quotas.pcpu_quota_pct,
+        .pcpu_quota_pct = @atomicLoad(u32, &tg.quotas.pcpu_quota_pct, .acquire),
         .delegated_pcpu_pct = if (is_self) del_pcpu else 0,
         .delegated_ram_pages = if (is_self) del_ram else 0,
         .runqueue_wait_khz_ticks = wait_khz,
@@ -248,7 +250,7 @@ pub fn handleGetHvInfo(
     }
     var info = interface.HypervisorInfo{};
     const is_root = !g.hasParent();
-    const can_see_charter = is_root or g.is_steward or g.has_voting_stake;
+    const can_see_charter = is_root or g.loadSteward() or g.loadVotingStake();
 
     const ver_str = std.mem.trim(u8, std.mem.span(project_version), " \t\r\n");
     const parsed_ver = sbi_core.parseVersionString(ver_str);
@@ -274,7 +276,7 @@ pub fn handleGetHvInfo(
     }
 
     info.host_physical_cores = riscv.getOnlineCpuCount();
-    info.host_timer_freq_hz = interface.HOST_TIMER_FREQ_HZ;
+    info.host_timer_freq_hz = boot.getHostTimerFreqHz();
     // DSX-073: Restrict live host RAM/heap metrics strictly to top-level Root
     // VM to eliminate cross-sibling memory-delta covert channels.
     if (is_root) {

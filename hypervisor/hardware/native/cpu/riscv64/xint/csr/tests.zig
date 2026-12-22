@@ -205,3 +205,79 @@ test "DSX-031: Zkr seed CSR enforces write side-effect and fails closed" {
     );
     try t.expect(first != second);
 }
+
+test "GAP-028: RO M-mode CSR write traps, CSRRSI uimm=0 reads, and FENCE.I" {
+    const t = std.testing;
+    riscv.initMockHardware();
+
+    var phys_test = try physmem.initForTest(t.allocator, 2048);
+    defer phys_test.deinit();
+    const g = try guest_mod.createGuest(
+        t.allocator,
+        false,
+        false,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer g.deinit();
+    var vc = vcore.VirtualCore.init(3, g, 0x8000_0000, 0x8000_1000, .normal);
+    var ctx = std.mem.zeroes(riscv.ThreadContext);
+
+    // Writes to RO M-mode CSRs MUST return .not_handled (illegal instruction).
+    const illegal_writes = [_]usize{
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRW, 10),
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRWI, 10),
+        encodeCsrInsn(riscv.CSR.MVENDORID, 11, riscv.Instr.FUNCT3_CSRRS, 10),
+        encodeCsrInsn(riscv.CSR.MARCHID, 11, riscv.Instr.FUNCT3_CSRRC, 10),
+        encodeCsrInsn(riscv.CSR.MIMPID, 1, riscv.Instr.FUNCT3_CSRRSI, 10),
+        encodeCsrInsn(riscv.CSR.MISA, 1, riscv.Instr.FUNCT3_CSRRCI, 10),
+    };
+    for (illegal_writes) |bad_insn| {
+        try t.expectEqual(
+            csr_emu.EmulationOutcome.not_handled,
+            csr_emu.emulateInstruction(&vc, bad_insn, &ctx, .supervisor),
+        );
+    }
+
+    // Valid read-only encodings (CSRRS/CSRRC/CSRRSI/CSRRCI with rs1/uimm=0).
+    const valid_reads = [_]usize{
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRS, 10),
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRC, 10),
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRSI, 10),
+        encodeCsrInsn(riscv.CSR.MHARTID, 0, riscv.Instr.FUNCT3_CSRRCI, 10),
+    };
+    for (valid_reads) |ok_insn| {
+        ctx[10] = 0xffff;
+        try t.expectEqual(
+            csr_emu.EmulationOutcome.handled,
+            csr_emu.emulateInstruction(&vc, ok_insn, &ctx, .supervisor),
+        );
+        try t.expectEqual(@as(usize, 3), ctx[10]);
+    }
+
+    // FENCE.I must invoke riscv.flushIcache() and advance mepc.
+    const before_fence = riscv.csr.test_fence_i_count;
+    const mepc_before = vc.getNativeMachine().mepc;
+    try t.expectEqual(
+        csr_emu.EmulationOutcome.handled,
+        csr_emu.emulateInstruction(&vc, riscv.Instr.FENCE_I, &ctx, .supervisor),
+    );
+    try t.expectEqual(before_fence + 1, riscv.csr.test_fence_i_count);
+    try t.expectEqual(
+        mepc_before + riscv.Instr.INSN_SIZE_BYTES,
+        vc.getNativeMachine().mepc,
+    );
+
+    // GAP-008: WFI folds pending_vseip into hvip for non-passthrough guest.
+    vc.getNativeMachine().hvip = 0;
+    vc.pending_vseip.store(true, .release);
+    try t.expectEqual(
+        csr_emu.EmulationOutcome.handled,
+        csr_emu.emulateInstruction(&vc, riscv.Instr.WFI, &ctx, .supervisor),
+    );
+    try t.expect((vc.getNativeMachine().hvip & riscv.HVIP.VSEIP) != 0);
+    try t.expect(!vc.pending_vseip.load(.acquire));
+}

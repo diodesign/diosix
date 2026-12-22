@@ -26,8 +26,26 @@ pub fn allocChildHandle(
     self: *guest_mod.Guest,
     child: *guest_mod.Guest,
 ) !usize {
+    return allocChildHandleImpl(self, child, false);
+}
+
+pub fn allocChildHandleForFailover(
+    self: *guest_mod.Guest,
+    child: *guest_mod.Guest,
+) !usize {
+    return allocChildHandleImpl(self, child, true);
+}
+
+fn allocChildHandleImpl(
+    self: *guest_mod.Guest,
+    child: *guest_mod.Guest,
+    allow_during_failover: bool,
+) !usize {
     const s = self.tree_lock.lock();
     defer self.tree_lock.unlock(s);
+    if (!allow_during_failover and self.failover_reparenting.load(.acquire)) {
+        return error.QuotaExceeded;
+    }
 
     // Column 1: static ring for handles 0..31 (CIDs 2..33), advancing
     // monotonically via next_static_handle to avoid immediate CID reuse.
@@ -217,13 +235,16 @@ pub fn createChild(
 ) !*guest_mod.Guest {
     const num_vcpus = if (vcpu_count > 0) vcpu_count else 1;
     const max_del_pcpu = quota_mod.maxChildPcpuPct(self);
-    if (self.quotas.delegated_pcpu_pct >= max_del_pcpu or
-        !self.checkQuota(0, 0, self.quotas.current_depth + 1))
+    const del_pcpu =
+        @atomicLoad(u32, &self.quotas.delegated_pcpu_pct, .acquire);
+    const self_depth = @atomicLoad(usize, &self.quotas.current_depth, .acquire);
+    if (del_pcpu >= max_del_pcpu or
+        !self.checkQuota(0, 0, self_depth + 1))
     {
         return error.QuotaExceeded;
     }
 
-    const avail_pcpu = max_del_pcpu -| self.quotas.delegated_pcpu_pct;
+    const avail_pcpu = max_del_pcpu -| del_pcpu;
     const init_pcpu_pct: u32 = @max(
         @as(u32, 1),
         @min(quota_mod.DEFAULT_CHILD_PCPU_QUOTA_PCT, avail_pcpu),
@@ -233,9 +254,11 @@ pub fn createChild(
         .riscv64, .riscv32 => guest_mod.CHILD_RV_BASE_GPA,
         .x86_64, .aarch64 => return error.UnsupportedGuestArchitecture,
     };
+    const self_max_ram =
+        @atomicLoad(usize, &self.quotas.max_ram_pages, .acquire);
     const child_range_size = std.math.mul(
         usize,
-        self.quotas.max_ram_pages,
+        self_max_ram,
         physmem.PageSize,
     ) catch std.math.maxInt(usize);
 
@@ -252,9 +275,17 @@ pub fn createChild(
         target_arch,
     );
     errdefer {
+        var cur_owned: ?*guest_mod.Guest = null;
+        defer if (cur_owned) |a| a.releaseRef();
         var p_anc: ?*guest_mod.Guest = self;
-        while (p_anc) |anc| : (p_anc = anc.loadParent()) {
+        var hops: usize = 0;
+        while (p_anc) |anc| : (hops += 1) {
+            if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
             quota_mod.atomicSubSatUsize(&anc.quotas.used_descendants, 1);
+            const next = anc.acquireParentAllowDying();
+            if (cur_owned) |prev| prev.releaseRef();
+            cur_owned = next;
+            p_anc = next;
         }
         child.deinit();
     }
@@ -263,21 +294,28 @@ pub fn createChild(
         quota_mod.DEFAULT_RETAINED_PCPU_PCT,
         @max(@as(u32, 1), init_pcpu_pct / 4),
     );
-    child.quotas = .{
-        .max_ram_pages = self.quotas.max_ram_pages,
-        .used_ram_pages = 0,
-        .committed_ram_pages = 0,
-        .delegated_ram_pages = 0,
-        .max_vcpus = self.quotas.max_vcpus,
-        .used_vcpus = 0,
-        .pcpu_quota_pct = init_pcpu_pct,
-        .retained_pcpu_pct = init_ret_pcpu,
-        .delegated_pcpu_pct = 0,
-        .max_child_depth = self.quotas.max_child_depth,
-        .current_depth = self.quotas.current_depth + 1,
-        .max_descendants = self.quotas.max_descendants -| 1,
-        .used_descendants = 0,
-    };
+    const self_max_vcpus = @atomicLoad(usize, &self.quotas.max_vcpus, .acquire);
+    const self_max_depth =
+        @atomicLoad(usize, &self.quotas.max_child_depth, .acquire);
+    const self_max_desc =
+        @atomicLoad(usize, &self.quotas.max_descendants, .acquire);
+    @atomicStore(usize, &child.quotas.max_ram_pages, self_max_ram, .release);
+    @atomicStore(usize, &child.quotas.max_vcpus, self_max_vcpus, .release);
+    @atomicStore(u32, &child.quotas.pcpu_quota_pct, init_pcpu_pct, .release);
+    @atomicStore(u32, &child.quotas.retained_pcpu_pct, init_ret_pcpu, .release);
+    @atomicStore(
+        usize,
+        &child.quotas.max_child_depth,
+        self_max_depth,
+        .release,
+    );
+    @atomicStore(usize, &child.quotas.current_depth, self_depth + 1, .release);
+    @atomicStore(
+        usize,
+        &child.quotas.max_descendants,
+        self_max_desc -| 1,
+        .release,
+    );
     quota_mod.atomicAddU32(&self.quotas.delegated_pcpu_pct, init_pcpu_pct);
     errdefer quota_mod.atomicSubSatU32(
         &self.quotas.delegated_pcpu_pct,
@@ -286,12 +324,20 @@ pub fn createChild(
 
     for (0..num_vcpus) |vc_id| {
         const vc = try child.addVcore(@intCast(vc_id), 0, 0, .normal, null);
-        vc.state = .stopped;
+        vc.setState(.stopped);
     }
 
+    var cur_owned: ?*guest_mod.Guest = null;
+    defer if (cur_owned) |a| a.releaseRef();
     var p_opt: ?*guest_mod.Guest = self;
-    while (p_opt) |p| : (p_opt = p.loadParent()) {
+    var hops: usize = 0;
+    while (p_opt) |p| : (hops += 1) {
+        if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         quota_mod.atomicAddUsize(&p.quotas.used_vcpus, num_vcpus);
+        const next = p.acquireParentAllowDying();
+        if (cur_owned) |prev| prev.releaseRef();
+        cur_owned = next;
+        p_opt = next;
     }
     return child;
 }
@@ -338,16 +384,17 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
     const parent_ref = self.acquireParentAllowDying();
     defer if (parent_ref) |p| p.releaseRef();
     if (parent_ref) |p| {
-        quota_mod.atomicSubSatU32(
-            &p.quotas.delegated_pcpu_pct,
-            self.quotas.pcpu_quota_pct,
+        const my_pcpu =
+            @atomicRmw(u32, &self.quotas.pcpu_quota_pct, .Xchg, 0, .acq_rel);
+        const my_com = @atomicRmw(
+            usize,
+            &self.quotas.committed_ram_pages,
+            .Xchg,
+            0,
+            .acq_rel,
         );
-        quota_mod.atomicSubSatUsize(
-            &p.quotas.delegated_ram_pages,
-            self.quotas.committed_ram_pages,
-        );
-        self.quotas.pcpu_quota_pct = 0;
-        self.quotas.committed_ram_pages = 0;
+        quota_mod.atomicSubSatU32(&p.quotas.delegated_pcpu_pct, my_pcpu);
+        quota_mod.atomicSubSatUsize(&p.quotas.delegated_ram_pages, my_com);
         p.security_events.purgeCid(self.local_cid);
         p.ctrl_rx.purgeCid(self.local_cid);
         self.ctrl_rx.clear();
@@ -378,11 +425,19 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
         .acquire,
     );
     const vcpus_reclaim = @atomicLoad(usize, &self.quotas.used_vcpus, .acquire);
+    var anc_owned: ?*guest_mod.Guest = null;
+    defer if (anc_owned) |a| a.releaseRef();
     var p_opt: ?*guest_mod.Guest = parent_ref;
-    while (p_opt) |p| : (p_opt = p.loadParent()) {
+    var hops: usize = 0;
+    while (p_opt) |p| : (hops += 1) {
+        if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         quota_mod.atomicSubSatUsize(&p.quotas.used_ram_pages, ram_reclaim);
         quota_mod.atomicSubSatUsize(&p.quotas.used_vcpus, vcpus_reclaim);
         quota_mod.atomicSubSatUsize(&p.quotas.used_descendants, 1);
+        const next = p.acquireParentAllowDying();
+        if (anc_owned) |prev| prev.releaseRef();
+        anc_owned = next;
+        p_opt = next;
     }
     @atomicStore(?*guest_mod.Guest, &self.parent, null, .release);
 
@@ -394,99 +449,8 @@ pub const resetSteward = failover_mod.resetSteward;
 pub const acquireStandbyRoot = failover_mod.acquireStandbyRoot;
 pub const promoteStandbyRoot = failover_mod.promoteStandbyRoot;
 
-test "Two-column virtual core and child handle lookup tables" {
+test "guest/lineage declarations and submodule tests" {
     _ = failover_mod;
+    _ = @import("lineage/tests.zig");
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    var g: guest_mod.Guest = undefined;
-    g.vcore_static = @splat(null);
-    g.vcore_dynamic_buckets = @splat(null);
-    g.vcores_lock = @import("../atomic.zig").SpinLock.init();
-    g.vcores.init();
-
-    var vcs: [4]vcore.VirtualCore = undefined;
-    const test_vids = [_]u32{ 0, 31, 32, 64 };
-    for (test_vids, 0..) |vid, idx| {
-        vcs[idx].id = vid;
-        vcs[idx].lookup_next = null;
-        registerVcoreLookup(&g, vid, &vcs[idx]);
-        try testing.expectEqual(&vcs[idx], findVcore(&g, vid));
-    }
-    try testing.expect(findVcore(&g, 1) == null);
-    try testing.expect(findVcore(&g, 33) == null);
-
-    var phys_test = try physmem.initForTest(allocator, 128);
-    defer phys_test.deinit();
-    const hpa = try physmem.allocPage();
-    const cg = guest_mod.createGuest;
-    const parent = try cg(
-        allocator,
-        true,
-        true,
-        null,
-        0x80000000,
-        hpa,
-        0x1000,
-        .riscv64,
-    );
-    defer parent.deinit();
-
-    _ = try parent.addVcore(0, 0, 0, .normal, null);
-    try testing.expectError(
-        error.DuplicateVcore,
-        parent.addVcore(0, 0, 0, .normal, null),
-    );
-    _ = try parent.addVcore(42, 0, 0, .normal, null);
-    try testing.expectError(
-        error.DuplicateVcore,
-        parent.addVcore(42, 0, 0, .normal, null),
-    );
-
-    const NUM_CHILDREN = 80;
-    var dummy_children: [NUM_CHILDREN]guest_mod.Guest = undefined;
-    var allocated_cids: [NUM_CHILDREN]usize = undefined;
-
-    for (0..NUM_CHILDREN) |i| {
-        dummy_children[i] = undefined;
-        dummy_children[i].local_cid = 0;
-        dummy_children[i].child_handle_next = null;
-        allocated_cids[i] = try parent.allocChildHandle(&dummy_children[i]);
-    }
-    for (0..NUM_CHILDREN) |i| {
-        try testing.expectEqual(
-            &dummy_children[i],
-            parent.getGuestByCid(allocated_cids[i]).?,
-        );
-    }
-
-    parent.freeChildHandle(&dummy_children[5]);
-    try testing.expect(parent.getGuestByCid(allocated_cids[5]) == null);
-    parent.freeChildHandle(&dummy_children[6]);
-    try testing.expect(parent.getGuestByCid(allocated_cids[6]) == null);
-    parent.freeChildHandle(&dummy_children[45]);
-    try testing.expect(parent.getGuestByCid(allocated_cids[45]) == null);
-
-    // Setting next_static_handle = 6 must allocate slot 6 first (monotonic
-    // progression) rather than jumping back to slot 5.
-    parent.next_static_handle = 6;
-    var new_child_static: guest_mod.Guest = undefined;
-    new_child_static.local_cid = 0;
-    new_child_static.child_handle_next = null;
-    const next_cid = try parent.allocChildHandle(&new_child_static);
-    try testing.expectEqual(allocated_cids[6], next_cid);
-
-    var wrapped_child_static: guest_mod.Guest = undefined;
-    wrapped_child_static.local_cid = 0;
-    wrapped_child_static.child_handle_next = null;
-    const wrapped_cid = try parent.allocChildHandle(&wrapped_child_static);
-    try testing.expectEqual(allocated_cids[5], wrapped_cid);
-
-    parent.next_dynamic_handle = 45;
-    var reused_child: guest_mod.Guest = undefined;
-    reused_child.local_cid = 0;
-    reused_child.child_handle_next = null;
-    const hole_cid = try parent.allocChildHandle(&reused_child);
-    try testing.expectEqual(allocated_cids[45], hole_cid);
 }

@@ -29,8 +29,8 @@ fn canAccessGuestConsole(
         return false;
     }
     if (target != caller) {
-        if (target.is_confidential) return false;
-        if ((target.is_steward or target.is_standby_root) and
+        if (target.loadConfidential()) return false;
+        if ((target.loadSteward() or target.loadStandbyRoot()) and
             charter.isCharterSealed())
         {
             return false;
@@ -204,7 +204,7 @@ pub fn handleConsoleWrite(
         written += chunk;
     }
 
-    if (!target.has_host_passthrough and target.uart.hasPendingIrq()) {
+    if (!target.loadHostPassthrough() and target.uart.hasPendingIrq()) {
         target.pic.setPending(emulation.IRQ_UART0);
         if (!builtin.is_test) {
             const my_cpu = pcore.this().cpu_core_id;

@@ -334,4 +334,87 @@ test "DSX-076: sanitizeBootargs sums_digest and allow_insecure_boot_server" {
             "diosix.sums_digest=sha384:" ++ sha384_hex,
         policy.sanitizeBootargs(&sbuf, hostile),
     );
+
+    // GAP-009: allow diosix.agent_mode={off,root,sudoer,non-sudoer} and
+    // diosix.mode=ephemeral, while rejecting unknown values.
+    try testing.expect(policy.isAllowedBootarg("diosix.mode=ephemeral"));
+    try testing.expect(policy.isAllowedBootarg("diosix.agent_mode=off"));
+    try testing.expect(policy.isAllowedBootarg("diosix.agent_mode=root"));
+    try testing.expect(policy.isAllowedBootarg("diosix.agent_mode=sudoer"));
+    try testing.expect(policy.isAllowedBootarg("diosix.agent_mode=non-sudoer"));
+    try testing.expect(!policy.isAllowedBootarg("diosix.agent_mode=admin"));
+    try testing.expect(!policy.isAllowedBootarg("diosix.agent_mode="));
+
+    try testing.expectEqualStrings(
+        "diosix.mode=ephemeral diosix.agent_mode=off",
+        policy.sanitizeBootargs(
+            &sbuf,
+            "diosix.mode=ephemeral diosix.agent_mode=bogus " ++
+                "diosix.agent_mode=off",
+        ),
+    );
+}
+
+test "GAP-019: stdout-path uart_size and multi-reg forbidden MMIO tuples" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const P = dt.DeviceTreeProperty;
+    const saved_u = riscv.uart_base;
+    const saved_usz = riscv.uart_size;
+    defer {
+        riscv.uart_base = saved_u;
+        riscv.uart_size = saved_usz;
+        passthrough.resetForTest();
+        sv39x4.policy.resetHostMmioDenylist();
+    }
+
+    const tree = try dt.DeviceTree.init(alloc);
+    defer tree.deinit();
+    try tree.editProperty("/soc", "#address-cells", try P.fromU32(alloc, 2));
+    try tree.editProperty("/soc", "#size-cells", try P.fromU32(alloc, 2));
+
+    const u_path = "/soc/serial@10000000";
+    try tree.editProperty(
+        u_path,
+        "compatible",
+        try P.fromText(alloc, "snps,dw-apb-uart"),
+    );
+    try tree.editProperty(
+        u_path,
+        "reg",
+        try P.fromMultiU64(alloc, &.{ 0x1000_0000, 0x1_0000 }),
+    );
+    try tree.editProperty(
+        "/chosen",
+        "stdout-path",
+        try P.fromText(alloc, u_path),
+    );
+
+    const sc_path = "/soc/syscon@13000000";
+    try tree.editProperty(
+        sc_path,
+        "compatible",
+        try P.fromText(alloc, "syscon"),
+    );
+    try tree.editProperty(
+        sc_path,
+        "reg",
+        try P.fromMultiU64(
+            alloc,
+            &.{ 0x1300_0000, 0x1000, 0x1301_0000, 0x2000 },
+        ),
+    );
+
+    try policy.discoverHostPeripherals(tree);
+    try t.expectEqual(@as(?usize, 0x1000_0000), riscv.uart_base);
+    try t.expectEqual(@as(usize, 0x1_0000), riscv.uart_size);
+    try t.expect(physmem.isHostUart(0x1000_f000, 0x1000));
+    try t.expect(!physmem.isHostUart(0x1001_0000, 0x1000));
+    try t.expect(
+        passthrough.iommu.overlapsRegisteredForbidden(0x1300_0000, 0x1000),
+    );
+    try t.expect(
+        passthrough.iommu.overlapsRegisteredForbidden(0x1301_1000, 0x1000),
+    );
+    try t.expect(sv39x4.policy.isHostDeniedMmio(0x1301_0000, 0x2000));
 }

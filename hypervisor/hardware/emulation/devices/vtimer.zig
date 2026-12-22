@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const sync = @import("../sync.zig");
 const vcpu_mod = @import("../vcpu.zig");
 
 pub const STATIC_HARTS: usize = 32;
@@ -42,7 +43,7 @@ pub const VirtualTimer = struct {
         .next = null,
     }),
     pool_count: usize = 0,
-    lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    lock: sync.SpinLock = .{},
 
     pub fn setTimeOffset(self: *VirtualTimer, offset: u64) void {
         self.time_offset.store(offset, .release);
@@ -92,18 +93,14 @@ pub const VirtualTimer = struct {
     }
 
     pub fn getMtimecmp(self: *VirtualTimer, hart: usize) u64 {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
         return self.getMtimecmpLocked(hart);
     }
 
     pub fn setMtimecmp(self: *VirtualTimer, hart: usize, val: u64) void {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
         self.setMtimecmpLocked(hart, val);
     }
 
@@ -131,10 +128,8 @@ pub const VirtualTimer = struct {
         if (offset >= CLINT_MTIMECMP_BASE and offset < CLINT_MTIME_LOW) {
             const hart = (offset - CLINT_MTIMECMP_BASE) / BYTES_PER_MTIMECMP;
             const is_high = (offset & @sizeOf(u32)) != 0;
-            while (self.lock.swap(true, .acquire)) {
-                std.atomic.spinLoopHint();
-            }
-            defer self.lock.store(false, .release);
+            const prev = self.lock.lock();
+            defer self.lock.unlock(prev);
 
             const cur = self.getMtimecmpLocked(hart);
             const new_val = if (is_high)
@@ -146,10 +141,8 @@ pub const VirtualTimer = struct {
     }
 
     pub fn getEarliestDeadline(self: *VirtualTimer) u64 {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         var min: u64 = TIMER_INFINITY;
         for (self.static_mtimecmp) |deadline| {
@@ -166,10 +159,8 @@ pub const VirtualTimer = struct {
     }
 
     pub fn reset(self: *VirtualTimer) void {
-        while (self.lock.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-        defer self.lock.store(false, .release);
+        const prev = self.lock.lock();
+        defer self.lock.unlock(prev);
 
         self.mtime = 0;
         self.time_offset.store(0, .release);

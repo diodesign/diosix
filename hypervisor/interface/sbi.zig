@@ -206,6 +206,8 @@ pub const RunFlags = struct {
     pub const DMA_TRUSTED: u64 = 1 << 7;
     pub const NET_UPSTREAM_SHIFT: u6 = 16;
     pub const NET_UPSTREAM_MASK: u64 = 0xffff;
+    pub const VALID_MASK: u64 =
+        0xff | (NET_UPSTREAM_MASK << NET_UPSTREAM_SHIFT);
 };
 
 pub const QUOTA_ZERO_SENTINEL: u64 = std.math.maxInt(u64);

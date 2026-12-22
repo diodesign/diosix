@@ -33,14 +33,14 @@ fn launchPreparedChild(
     entry: usize,
     dtb: usize,
 ) void {
-    const rev = child.is_confidential or child.is_steward or
-        child.is_standby_root;
+    const rev = child.loadConfidential() or child.loadSteward() or
+        child.loadStandbyRoot();
     if (rev) {
         child.confidential_locking.store(true, .seq_cst);
         ipc.revokeParentForeignMaps(parent, child);
     }
     child.blk.probeBackingFromBootRam(child.space.range_size);
-    if (child.is_steward) {
+    if (child.loadSteward()) {
         guest.golden_mod.captureStewardGolden(child, entry, dtb, false) catch {
             if (rev) child.confidential_locking.store(false, .release);
             reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
@@ -82,7 +82,7 @@ pub fn handleTerminate(
         };
         defer child.releaseRef();
 
-        const ok = (!child.is_steward and !child.is_standby_root) or
+        const ok = (!child.loadSteward() and !child.loadStandbyRoot()) or
             charter.checkAndConsumeQuorumOp(
                 target_cid,
                 .root_terminate_steward,
@@ -114,6 +114,27 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
+    if ((args.flags & ~interface.RunFlags.VALID_MASK) != 0) {
+        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+        return;
+    }
+    const req_upstream: usize = @intCast(
+        (args.flags >> interface.RunFlags.NET_UPSTREAM_SHIFT) &
+            interface.RunFlags.NET_UPSTREAM_MASK,
+    );
+    if (req_upstream != 0) {
+        if (req_upstream < guest.CID_FIRST_CHILD or
+            (args.child_id != 0 and req_upstream == args.child_id))
+        {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+            return;
+        }
+        const up = g.acquireGuestByCid(req_upstream) orelse {
+            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+            return;
+        };
+        up.releaseRef();
+    }
     const want_trusted = (args.flags & interface.RunFlags.TRUSTED) != 0;
     const want_dma_trusted =
         (args.flags & interface.RunFlags.DMA_TRUSTED) != 0;
@@ -132,7 +153,7 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         (want_stake and !want_steward and
             ((!g.hasParent() and
                 (steward_sealed or charter.rootHasStewardChild(g))) or
-                (g.hasParent() and !g.has_voting_stake))))
+                (g.hasParent() and !g.loadVotingStake()))))
     {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
@@ -217,7 +238,7 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     if (created_new) {
         @atomicStore(bool, &child.auto_reap_on_cascade, true, .release);
     }
-    if ((want_steward or child.is_steward) and
+    if ((want_steward or child.loadSteward()) and
         (child.local_cid < guest.CID_FIRST_CHILD or
             child.local_cid >= charter.MAX_STEWARD_CID_EXCL))
     {
@@ -231,11 +252,11 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     }
 
     if (!created_new) {
-        if (child.is_confidential and child.hasAnyVcoreStarted()) {
+        if (child.loadConfidential() and child.hasAnyVcoreStarted()) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        if ((child.is_steward or child.is_standby_root) and sealed and
+        if ((child.loadSteward() or child.loadStandbyRoot()) and sealed and
             !charter.checkAndConsumeQuorumOp(
                 child.local_cid,
                 .root_run_steward,
@@ -244,43 +265,58 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        if (!child.is_dma_trusted and want_dma_trusted) {
+        if (!child.loadDmaTrusted() and want_dma_trusted) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
-        if (!child.has_voting_stake and want_stake) {
+        if (!child.loadVotingStake() and want_stake) {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
     }
 
     child.stop();
-    if (!created_new and child.is_dma_trusted and !want_dma_trusted) {
-        passthrough.releaseAllForGuest(child);
-    }
+    const dropping_dma =
+        !created_new and child.loadDmaTrusted() and !want_dma_trusted;
 
     if (want_trusted) child.storeTrusted(true) else child.dropTrust();
-    child.is_dma_trusted = want_dma_trusted;
-    child.is_steward = child.is_steward or want_steward;
-    child.has_voting_stake = child.has_voting_stake or want_stake;
-    if ((args.flags & interface.RunFlags.LEAF_NO_CHILDREN) != 0) {
-        child.quotas.max_descendants = 0;
-        child.quotas.max_child_depth = child.quotas.current_depth;
+    const want_conf_flag = (args.flags & interface.RunFlags.CONFIDENTIAL) != 0;
+    if (!passthrough.iommu.tryCommitGuestRoles(
+        g,
+        child,
+        want_dma_trusted,
+        want_steward,
+        want_standby,
+        want_conf_flag,
+        want_stake,
+    )) {
+        if (created_new) {
+            @atomicStore(bool, &child.auto_reap_on_cascade, false, .release);
+            child.terminate();
+            child.deinit();
+        }
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
     }
-    child.is_standby_root = child.is_standby_root or
-        (want_standby and !g.hasParent());
-    child.is_confidential = child.is_confidential or child.is_steward or
-        child.is_standby_root or
-        ((args.flags & interface.RunFlags.CONFIDENTIAL) != 0);
+    // Clear `is_dma_trusted` before releasing MMIO so a concurrent
+    // MAP_CHILD_MMIO under mmio_lock observes the dropped role first.
+    if (dropping_dma) {
+        passthrough.releaseAllForGuest(child);
+    }
+    if ((args.flags & interface.RunFlags.LEAF_NO_CHILDREN) != 0) {
+        @atomicStore(usize, &child.quotas.max_descendants, 0, .release);
+        @atomicStore(
+            usize,
+            &child.quotas.max_child_depth,
+            @atomicLoad(usize, &child.quotas.current_depth, .acquire),
+            .release,
+        );
+    }
     if (created_new or (args.flags & interface.RunFlags.NET_ISOLATED) != 0) {
         child.setNetIsolated(
             (args.flags & interface.RunFlags.NET_ISOLATED) != 0,
         );
     }
-    const req_upstream: usize = @intCast(
-        (args.flags >> interface.RunFlags.NET_UPSTREAM_SHIFT) &
-            interface.RunFlags.NET_UPSTREAM_MASK,
-    );
     if (created_new or req_upstream != 0) {
         child.setNetUpstreamCid(req_upstream);
     }
@@ -329,103 +365,7 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     launchPreparedChild(vc, ctx, g, child, entry_point, @intCast(args.dtb_ptr));
 }
 
-fn isShrinkingQuota(target: *const Guest, qargs: interface.QuotaArgs) bool {
-    const sent = interface.QUOTA_ZERO_SENTINEL;
-    const cur_ram = @atomicLoad(usize, &target.quotas.max_ram_pages, .acquire);
-    const cur_vcpu = @atomicLoad(usize, &target.quotas.max_vcpus, .acquire);
-    const red_ram = qargs.max_ram_pages > 0 and qargs.max_ram_pages < cur_ram;
-    const red_vcpu = qargs.max_vcpus > 0 and qargs.max_vcpus < cur_vcpu;
-    const red_pcpu = qargs.pcpu_quota_pct > 0 and
-        qargs.pcpu_quota_pct < target.quotas.pcpu_quota_pct;
-    const log_bytes = if (qargs.logical_ram_pages > 0)
-        std.math.mul(
-            usize,
-            @intCast(qargs.logical_ram_pages),
-            physmem.PageSize,
-        ) catch std.math.maxInt(usize)
-    else
-        0;
-    const red_log = qargs.logical_ram_pages > 0 and
-        target.space.range_size > 0 and
-        log_bytes < target.space.range_size;
-    const red_depth = qargs.max_child_depth > 0 and
-        ((qargs.max_child_depth == sent and
-            target.quotas.current_depth < target.quotas.max_child_depth) or
-            (qargs.max_child_depth != sent and
-                qargs.max_child_depth < target.quotas.max_child_depth));
-    const red_desc = qargs.max_descendants > 0 and
-        ((qargs.max_descendants == sent and
-            target.quotas.max_descendants > 0) or
-            (qargs.max_descendants != sent and
-                qargs.max_descendants < target.quotas.max_descendants));
-    return red_ram or red_log or red_vcpu or red_pcpu or red_depth or red_desc;
-}
-
-pub fn handleSetQuota(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
-    const qargs = g.space.readGuestStruct(interface.QuotaArgs, a0) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    const t_cid = std.math.cast(usize, qargs.target_cid) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    };
-    if (t_cid == guest.CID_PARENT) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SET_QUOTA,
-            t_cid,
-        );
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    const sealed = charter.isCharterSealed();
-    if (t_cid == guest.CID_SELF) {
-        if (!g.hasParent() and sealed and isShrinkingQuota(g, qargs) and
-            !charter.checkAndConsumeQuorumOp(
-                guest.CID_SELF,
-                .root_quota_steward,
-            ))
-        {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        }
-    } else if (t_cid >= guest.CID_FIRST_CHILD) {
-        const child = g.acquireGuestByCid(t_cid) orelse {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-            return;
-        };
-        defer child.releaseRef();
-        const cur_ram = @atomicLoad(
-            usize,
-            &child.quotas.max_ram_pages,
-            .acquire,
-        );
-        const chg_stake_ram = child.has_voting_stake and
-            qargs.max_ram_pages > 0 and qargs.max_ram_pages != cur_ram and
-            (child.has_sealed_stake.load(.acquire) or cur_ram > 0);
-        const need_quorum = sealed and
-            (((child.is_steward or child.is_standby_root) and
-                isShrinkingQuota(child, qargs)) or chg_stake_ram);
-        if (need_quorum and
-            !charter.checkAndConsumeQuorumOp(t_cid, .root_quota_steward))
-        {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        }
-    }
-
-    g.setQuota(qargs) catch |err| {
-        const code = switch (err) {
-            error.AccessDenied => sbi_core.SBI_ERR_DENIED,
-            error.InvalidParam => sbi_core.SBI_ERR_INVALID_PARAM,
-            error.OutOfMemory => sbi_core.SBI_ERR_FAILED,
-        };
-        reply(vc, ctx, code, 0);
-        return;
-    };
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
-}
+pub const handleSetQuota = @import("quota.zig").handleSetQuota;
 
 pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
@@ -468,9 +408,9 @@ pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
         return;
     }
-    if (((child.is_steward or child.is_standby_root) and
+    if (((child.loadSteward() or child.loadStandbyRoot()) and
         charter.isCharterSealed()) or
-        (child.is_confidential and child.hasAnyVcoreStarted()))
+        (child.loadConfidential() and child.hasAnyVcoreStarted()))
     {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
@@ -487,10 +427,10 @@ pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
     const entry: usize = if (sargs.entry_point != 0)
         @intCast(sargs.entry_point)
     else
-        child.initial_entry_point;
+        @atomicLoad(usize, &child.initial_entry_point, .acquire);
     const dtb: usize = if (sargs.dtb_ptr != 0 or sargs.entry_point != 0)
         @intCast(sargs.dtb_ptr)
     else
-        child.initial_dtb_ptr;
+        @atomicLoad(usize, &child.initial_dtb_ptr, .acquire);
     launchPreparedChild(vc, ctx, g, child, entry, dtb);
 }

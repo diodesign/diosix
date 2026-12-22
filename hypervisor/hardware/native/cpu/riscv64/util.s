@@ -110,6 +110,11 @@ hw_run_vcore_no_vs:
   beqz t0, 3f
   ld t0, GS_VSENVCFG_OFFSET(a2)
   andi t0, t0, SENVCFG_GUEST_SAFE_MASK
+  andi t1, t0, SENVCFG_CBIE_MASK
+  li t2, SENVCFG_CBIE_RESERVED
+  bne t1, t2, 31f
+  xori t0, t0, SENVCFG_CBIE_RESERVED
+31:
   csrw CSR_SENVCFG, t0
 3:
   .endif
@@ -160,6 +165,11 @@ hw_run_vcore_no_h:
   beqz t0, 5f
   ld t0, GS_VSENVCFG_OFFSET(a2)
   andi t0, t0, SENVCFG_GUEST_SAFE_MASK
+  andi t1, t0, SENVCFG_CBIE_MASK
+  li t2, SENVCFG_CBIE_RESERVED
+  bne t1, t2, 51f
+  xori t0, t0, SENVCFG_CBIE_RESERVED
+51:
   csrw CSR_SENVCFG, t0
 5:
   .endif

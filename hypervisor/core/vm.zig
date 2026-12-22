@@ -258,16 +258,14 @@ pub const GuestSpace = struct {
         mapping.unmapRangeSafe(self, gpa, size, null, true);
     }
 
-    /// Unmaps physical memory for a known `vmid`, performing synchronous
-    /// remote shootdown on SMP hosts prior to returning pages to `physmem`.
-    pub fn unmapForGuest(
+    pub fn unmapForGuestChecked(
         self: *GuestSpace,
         gpa: usize,
         size: usize,
         vmid: u16,
         multi_vcpu: bool,
-    ) void {
-        mapping.unmapRangeSafe(self, gpa, size, vmid, multi_vcpu);
+    ) !void {
+        try mapping.unmapRangeSafeChecked(self, gpa, size, vmid, multi_vcpu);
     }
 
     /// Revokes Stage-2/PMP trust and unmaps any non-RAM or host MMIO windows.

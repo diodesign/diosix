@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("vcore.zig");
 const guest = @import("guest.zig");
@@ -64,6 +65,9 @@ pub const A1_REG = @backingInt(arch.Register.a1);
 pub const A2_REG = @backingInt(arch.Register.a2);
 pub const A6_REG = @backingInt(arch.Register.a6);
 pub const A7_REG = @backingInt(arch.Register.a7);
+
+pub var test_host_reboot_count: usize = 0;
+pub var test_host_shutdown_count: usize = 0;
 
 pub fn handle(
     vc: *vcore.VirtualCore,
@@ -191,7 +195,9 @@ fn handleBase(
                 E.IPI,
                 E.RFENCE,
                 E.DIOSIX,
+                E.LEGACY_SET_TIMER,
                 E.LEGACY_CONSOLE_PUTCHAR,
+                E.LEGACY_CONSOLE_GETCHAR,
                 E.LEGACY_CLEAR_IPI,
                 E.LEGACY_SEND_IPI,
                 E.LEGACY_REMOTE_FENCE_I,
@@ -253,11 +259,19 @@ fn handleTimer(
 
 fn handleSystemReset(
     vc: *vcore.VirtualCore,
-    _: *riscv.ThreadContext,
-    _: usize,
+    context: *riscv.ThreadContext,
+    function: usize,
     reset_type: usize,
     _: usize,
 ) void {
+    if (function != interface.SRST.SYSTEM_RESET) {
+        setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
+    if (reset_type > interface.SRST.TYPE_WARM_REBOOT) {
+        setResult(vc, context, SBI_ERR_INVALID_PARAM, 0);
+        return;
+    }
     const g = vc.getGuest();
     debug.printf(
         "SBI: System Reset (type {}) by guest {}\n",
@@ -297,15 +311,13 @@ pub fn deliverToQueue(
 }
 
 pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
-    const builtin = @import("builtin");
     const is_root = g.isActiveRoot();
     const sealed = charter.isCharterSealed();
-    const shutdown_ok = (exit_code == 0) and
-        (!sealed or
-            charter.checkAndConsumeQuorumOp(guest.CID_SELF, .host_shutdown) or
-            charter.checkAndConsumeQuorumOp(0, .host_shutdown));
+    const host_reset_ok = is_root and (!sealed or
+        charter.checkAndConsumeQuorumOp(guest.CID_SELF, .host_shutdown) or
+        charter.checkAndConsumeQuorumOp(0, .host_shutdown));
 
-    if (is_root and !shutdown_ok) {
+    if (is_root and !host_reset_ok) {
         if (g.acquireStandbyRoot()) |standby| {
             defer standby.releaseRef();
             if (guest.Guest.promoteStandbyRoot(g, standby)) |_| {
@@ -323,23 +335,25 @@ pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
     }
     if (g.loadState() != .restarting) {
         if (g.isActiveRoot()) {
-            if (exit_code == 0 and shutdown_ok) {
+            if (host_reset_ok and exit_code == 0) {
                 debug.printf("Root VM exited 0. Powering off host.\n", .{});
+                if (builtin.is_test) test_host_shutdown_count += 1;
                 riscv.shutdown();
-            } else if (exit_code == 0) {
-                debug.printf(
-                    "Sealed Root exit 0 denied without shutdown quorum.\n",
-                    .{},
-                );
-                g.terminateWithCode(1);
-                if (!builtin.is_test) scheduler.schedule();
-                return;
-            } else {
+            } else if (host_reset_ok) {
                 debug.printf(
                     "Root VM exited {}. Rebooting host.\n",
                     .{exit_code},
                 );
+                if (builtin.is_test) test_host_reboot_count += 1;
                 riscv.reboot();
+            } else {
+                debug.printf(
+                    "Sealed Root exit {} denied without shutdown quorum.\n",
+                    .{exit_code},
+                );
+                g.terminateWithCode(if (exit_code == 0) 1 else exit_code);
+                if (!builtin.is_test) scheduler.schedule();
+                return;
             }
         }
         g.terminateWithCode(exit_code);
@@ -385,6 +399,7 @@ test "parseVersionString and SBI Base extension dispatch" {
     _ = @import("sbi/info.zig");
     _ = @import("sbi/mission.zig");
     _ = @import("sbi/mission/tally.zig");
+    _ = @import("sbi/tests.zig");
     const testing = std.testing;
     try testing.expectEqual(
         ParsedVersion{ .major = 26, .minor = 1, .patch = 0 },

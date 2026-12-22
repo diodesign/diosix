@@ -31,7 +31,7 @@ pub fn handleWhisperSend(
 ) void {
     const g = vc.getGuest();
     if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
-        (g.hasParent() and !g.is_steward))
+        (g.hasParent() and !g.loadSteward()))
     {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
@@ -84,7 +84,9 @@ pub fn handleWhisperSend(
             return;
         };
         defer parent.releaseRef();
-        if (claimed_cid != g.local_cid) {
+        if (guest.containment_mod.effectiveContainmentMode(parent) == .jail or
+            claimed_cid != g.local_cid)
+        {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
@@ -105,7 +107,9 @@ pub fn handleWhisperSend(
             return;
         };
         defer child.releaseRef();
-        if (!child.is_steward and !child.is_standby_root) {
+        if (guest.containment_mod.effectiveContainmentMode(child) == .jail or
+            (!child.loadSteward() and !child.loadStandbyRoot()))
+        {
             reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
             return;
         }
@@ -129,6 +133,10 @@ pub fn handleWhisperSend(
 
 pub fn handleWhisperRecv(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
+    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
     const max_len: usize = @min(a1, guest.MAX_PACKET_LEN);
     if (g.whisper_rx.popToGuest(&g.space, a0, max_len)) |copy_len| {
         reply(vc, ctx, sbi_core.SBI_SUCCESS, copy_len);
@@ -155,7 +163,7 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         return;
     }
     if (charter.isCharterSealed() and
-        (!g.is_steward or override_entry != 0))
+        (!g.loadSteward() or override_entry != 0))
     {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
@@ -167,7 +175,7 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     }
     const root_parent_opt: ?*guest.Guest = if (!g.hasParent())
         (if (g.tryAcquireRef()) g else null)
-    else if (g.is_steward)
+    else if (g.loadSteward())
         g.acquireParent()
     else
         null;
@@ -184,7 +192,7 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
     if (root_parent.acquireGuestByCid(target_cid)) |target| {
         defer target.releaseRef();
-        if (!target.is_steward) {
+        if (!target.loadSteward()) {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
             return;
         }
@@ -235,7 +243,7 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
         return;
     }
     const requested_standby_cid = a0;
-    if (charter.isCharterSealed() and !g.is_steward) {
+    if (charter.isCharterSealed() and !g.loadSteward()) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.REQUEST_ROOT_FAILOVER,
@@ -246,7 +254,7 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     }
     const root_vm_opt: ?*guest.Guest = if (g.isActiveRoot())
         (if (g.tryAcquireRef()) g else null)
-    else if (g.is_steward)
+    else if (g.loadSteward())
         g.acquireParent()
     else
         null;
@@ -295,7 +303,7 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     else
         0;
 
-    if (!standby.is_standby_root or
+    if (!standby.loadStandbyRoot() or
         standby.loadState() != .valid or
         standby.loadParent() != old_root or
         guest.containment_mod.loadGuestOwnMode(standby) == .jail)
@@ -329,6 +337,70 @@ pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     }
 }
 
-test "Steward whisper and failover module declarations" {
+test "GAP-013: WHISPER_RECV and WHISPER_SEND enforce target jail" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
+    const physmem = @import("../physmem.zig");
+    const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
+    const arch = @import("interface").riscv;
+    scheduler.init();
+    scheduler.initCpu();
+    var phys = try physmem.initForTest(t.allocator, 128);
+    defer phys.deinit();
+
+    const root = try guest.createGuest(
+        t.allocator,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer root.deinit();
+    const rw = sv39x4.PTEFlags.leaf_rw_user;
+    const rp = try physmem.allocPage();
+    try root.space.map(0x8000_0000, rp, physmem.PageSize, rw);
+    physmem.decrementPageRef(rp);
+
+    const stw = try root.createChild(false, .riscv64, 1);
+    defer stw.deinit();
+    stw.storeSteward(true);
+    const sp = try physmem.allocPage();
+    try stw.space.map(0x8000_0000, sp, physmem.PageSize, rw);
+    physmem.decrementPageRef(sp);
+
+    var rvc = VCore.init(0, root, 0x8000_0000, 0, .normal);
+    var svc = VCore.init(0, stw, 0x8000_0000, 0, .normal);
+    var ctx: Ctx = @splat(0);
+    const a0i = @backingInt(arch.Register.a0);
+    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+
+    const dn_msg = "whisper:v1:propose:0:0:ok";
+    try root.space.copyToGuest(0x8000_0000, dn_msg);
+    guest.containment_mod.setGuestContainmentMode(stw, .jail);
+
+    // WHISPER_SEND to jailed Steward target must be denied.
+    handleWhisperSend(&rvc, &ctx, 0x8000_0000, dn_msg.len, stw.local_cid);
+    try t.expectEqual(denied, ctx[a0i]);
+    try t.expectEqual(@as(usize, 0), stw.whisper_rx.getCount());
+
+    // WHISPER_RECV by jailed Steward must be denied even if queued.
+    _ = stw.whisper_rx.push(dn_msg);
+    handleWhisperRecv(&svc, &ctx, 0x8000_0200, 64);
+    try t.expectEqual(denied, ctx[a0i]);
+
+    // WHISPER_SEND from Steward to jailed parent must also be denied.
+    guest.containment_mod.setGuestContainmentMode(stw, .normal);
+    guest.containment_mod.setGuestContainmentMode(root, .jail);
+    var up_buf: [64]u8 = undefined;
+    const up_msg = try std.fmt.bufPrint(
+        &up_buf,
+        "whisper:v1:hb:{d}:0:ok",
+        .{stw.local_cid},
+    );
+    try stw.space.copyToGuest(0x8000_0000, up_msg);
+    handleWhisperSend(&svc, &ctx, 0x8000_0000, up_msg.len, guest.CID_PARENT);
+    try t.expectEqual(denied, ctx[a0i]);
 }

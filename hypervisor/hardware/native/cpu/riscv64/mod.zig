@@ -237,10 +237,15 @@ pub const CpuContext = struct {
     gstage_dirty: bool,
     is_parked: bool = false,
 
+    pub inline fn loadActiveVcore(self: *const CpuContext) ?*anyopaque {
+        return @atomicLoad(?*anyopaque, &self.active_vcore, .acquire);
+    }
+    pub inline fn storeActiveVcore(self: *CpuContext, v: ?*anyopaque) void {
+        @atomicStore(?*anyopaque, &self.active_vcore, v, .release);
+    }
     pub inline fn markGstageDirty(self: *CpuContext) void {
         @atomicStore(bool, &self.gstage_dirty, true, .release);
     }
-
     pub inline fn takeGstageDirty(self: *CpuContext) bool {
         return @atomicRmw(bool, &self.gstage_dirty, .Xchg, false, .acq_rel);
     }
@@ -385,12 +390,8 @@ pub fn auditCpuFeatures() !void {
         }
         pcpu.probing_active = false;
     }
-
     @import("xint/fp.zig").probeHostFpAndVector();
-
-    const has_h = hasHExtension();
-
-    if (has_h) {
+    if (hasHExtension()) {
         const initial_hgatp = readHgatp();
         writeHgatp(HGATP_PROBE_VAL);
         const read_hgatp = readHgatp();

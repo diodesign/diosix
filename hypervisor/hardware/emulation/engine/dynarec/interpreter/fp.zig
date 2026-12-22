@@ -71,15 +71,25 @@ fn fclassF64(bits: u64) u32 {
     return if (sign) (1 << 1) else (1 << 6);
 }
 
+fn roundToNearestEven(comptime T: type, val: T) T {
+    if (!std.math.isFinite(val)) return val;
+    const floor_v = @floor(val);
+    const diff = val - floor_v;
+    if (diff < 0.5) return floor_v;
+    if (diff > 0.5) return floor_v + 1.0;
+    const half = floor_v * 0.5;
+    return if (@floor(half) == half) floor_v else floor_v + 1.0;
+}
+
 fn roundFloat(comptime T: type, val: T, rm: u3, frm: u3) T {
     const eff: u3 = if (rm == 7) frm else rm;
     return switch (eff) {
-        0 => @round(val), // RNE (approximate tie via round).
+        0 => roundToNearestEven(T, val), // RNE (ties to even).
         1 => @trunc(val), // RTZ.
         2 => @floor(val), // RDN.
         3 => @ceil(val), // RUP.
-        4 => @round(val), // RMM.
-        else => @round(val),
+        4 => @round(val), // RMM (ties away from zero).
+        else => roundToNearestEven(T, val),
     };
 }
 
@@ -381,4 +391,32 @@ test "DSX-008: interpreter software RV32F/RV32D emulation & FS/misa traps" {
     const dec_add_d = decoder_rv32.decode(fadd_d).insn.fp_op;
     try t.expect(!execFpOp(&env, 0x8000_000c, dec_add_d));
     try t.expectEqual(CAUSE_ILLEGAL_INSN, vcpu.scause);
+}
+
+test "FP interpreter IEEE-754 RNE tie-to-even vs RMM tie-away-from-zero" {
+    const t = std.testing;
+    // RNE (rm == 0): half-way ties round to nearest even integer.
+    try t.expectEqual(@as(u32, 0), floatToI32(f32, 0.5, 0, 0));
+    try t.expectEqual(@as(u32, 2), floatToI32(f32, 1.5, 0, 0));
+    try t.expectEqual(@as(u32, 2), floatToI32(f32, 2.5, 0, 0));
+    try t.expectEqual(@as(u32, 4), floatToI32(f32, 3.5, 0, 0));
+    try t.expectEqual(@as(u32, 0), floatToI32(f32, -0.5, 0, 0));
+    try t.expectEqual(
+        @as(u32, @bitCast(@as(i32, -2))),
+        floatToI32(f32, -1.5, 0, 0),
+    );
+    try t.expectEqual(
+        @as(u32, @bitCast(@as(i32, -2))),
+        floatToI32(f32, -2.5, 0, 0),
+    );
+    try t.expectEqual(@as(u32, 2), floatToU32(f64, 2.5, 0, 0));
+    try t.expectEqual(@as(u32, 4), floatToU32(f64, 3.5, 0, 0));
+
+    // RMM (rm == 4): half-way ties round away from zero.
+    try t.expectEqual(@as(u32, 1), floatToI32(f32, 0.5, 4, 0));
+    try t.expectEqual(@as(u32, 3), floatToI32(f32, 2.5, 4, 0));
+    try t.expectEqual(
+        @as(u32, @bitCast(@as(i32, -3))),
+        floatToI32(f32, -2.5, 4, 0),
+    );
 }

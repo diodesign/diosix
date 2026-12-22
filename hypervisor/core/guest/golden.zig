@@ -277,7 +277,7 @@ pub fn captureAllStewardsForRoot(root: *Guest) !void {
         var it = root.children.start;
         while (it) |node| : (it = node.next) {
             const ch = node.contents;
-            if (!ch.is_steward or ch.loadState() != .valid) continue;
+            if (!ch.loadSteward() or ch.loadState() != .valid) continue;
             if (count < stewards.len and ch.tryAcquireRef()) {
                 stewards[count] = ch;
                 count += 1;

@@ -171,3 +171,103 @@ test "DSX-083: VirtIO-net aborts TX loop cleanly on concurrent STATUS=0 reset" {
     try testing.expect(!vnet.isRxReady());
     try testing.expectEqual(@as(u32, 0), vnet.interrupt_status);
 }
+
+test "VirtIO-net walks 3+ scatter-gather descriptor chains on TX and RX" {
+    const testing = std.testing;
+    var ram = MockRam{};
+    const mem = MemoryAccessor{
+        .ctx = &ram,
+        .readFn = MockRam.read,
+        .writeFn = MockRam.write,
+    };
+    var vnet = VirtioNet.init(0x0205, mem);
+    vnet.tx_ctx = &ram;
+    vnet.tx_fn = MockRam.onTx;
+
+    // 4-descriptor TX chain: hdr(12B) -> frag1(6B) -> frag2(6B) -> frag3(6B).
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_SEL, vnet_mod.QUEUE_INDEX_TX);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DESC_LOW, 0x5000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW, 0x6000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW, 0x7000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_READY, 1);
+
+    const tx0 = VirtqDesc{
+        .addr = 0x8000,
+        .len = vnet_mod.VIRTIO_NET_HDR_SIZE,
+        .flags = bus.VIRTQ_DESC_F_NEXT,
+        .next = 1,
+    };
+    const tx1 = VirtqDesc{
+        .addr = 0x8100,
+        .len = 6,
+        .flags = bus.VIRTQ_DESC_F_NEXT,
+        .next = 2,
+    };
+    const tx2 = VirtqDesc{
+        .addr = 0x8200,
+        .len = 6,
+        .flags = bus.VIRTQ_DESC_F_NEXT,
+        .next = 3,
+    };
+    const tx3 = VirtqDesc{ .addr = 0x8300, .len = 6, .flags = 0, .next = 0 };
+    _ = mem.write(0x5000, std.mem.asBytes(&tx0));
+    _ = mem.write(0x5010, std.mem.asBytes(&tx1));
+    _ = mem.write(0x5020, std.mem.asBytes(&tx2));
+    _ = mem.write(0x5030, std.mem.asBytes(&tx3));
+    _ = mem.write(0x8100, "HEADER");
+    _ = mem.write(0x8200, "-MIDDL");
+    _ = mem.write(0x8300, "E-TAIL");
+    const h0: u16 = 0;
+    const avail1: u16 = 1;
+    _ = mem.write(0x6004, std.mem.asBytes(&h0));
+    _ = mem.write(0x6002, std.mem.asBytes(&avail1));
+
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_NOTIFY, vnet_mod.QUEUE_INDEX_TX);
+    try testing.expectEqual(@as(usize, 18), ram.last_tx_len);
+    try testing.expectEqualStrings("HEADER-MIDDLE-TAIL", ram.last_tx[0..18]);
+
+    // 4-descriptor RX chain: hdr(12B) -> buf1(5B) -> buf2(5B) -> buf3(8B).
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_SEL, vnet_mod.QUEUE_INDEX_RX);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DESC_LOW, 0x1000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DRIVER_LOW, 0x2000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_DEVICE_LOW, 0x3000);
+    vnet.writeReg(bus.VIRTIO_MMIO_REG_QUEUE_READY, 1);
+
+    const w_next = bus.VIRTQ_DESC_F_WRITE | bus.VIRTQ_DESC_F_NEXT;
+    const rx0 = VirtqDesc{
+        .addr = 0x4000,
+        .len = vnet_mod.VIRTIO_NET_HDR_SIZE,
+        .flags = w_next,
+        .next = 1,
+    };
+    const rx1 = VirtqDesc{
+        .addr = 0x4100,
+        .len = 5,
+        .flags = w_next,
+        .next = 2,
+    };
+    const rx2 = VirtqDesc{
+        .addr = 0x4200,
+        .len = 5,
+        .flags = w_next,
+        .next = 3,
+    };
+    const rx3 = VirtqDesc{
+        .addr = 0x4300,
+        .len = 8,
+        .flags = bus.VIRTQ_DESC_F_WRITE,
+        .next = 0,
+    };
+    _ = mem.write(0x1000, std.mem.asBytes(&rx0));
+    _ = mem.write(0x1010, std.mem.asBytes(&rx1));
+    _ = mem.write(0x1020, std.mem.asBytes(&rx2));
+    _ = mem.write(0x1030, std.mem.asBytes(&rx3));
+    _ = mem.write(0x2004, std.mem.asBytes(&h0));
+    _ = mem.write(0x2002, std.mem.asBytes(&avail1));
+
+    const res = vnet.deliverRxFrameNotify("SCATTER-GATHER-RX!");
+    try testing.expect(res.delivered);
+    try testing.expectEqualStrings("SCATT", ram.buffer[0x4100..][0..5]);
+    try testing.expectEqualStrings("ER-GA", ram.buffer[0x4200..][0..5]);
+    try testing.expectEqualStrings("THER-RX!", ram.buffer[0x4300..][0..8]);
+}

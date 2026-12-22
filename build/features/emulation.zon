@@ -36,6 +36,7 @@
             "hypervisor/hardware/emulation/vcpu/csr.zig",
             "hypervisor/hardware/emulation/arch/riscv32/mod.zig",
             "hypervisor/hardware/emulation/reservation.zig",
+            "hypervisor/hardware/emulation/sync.zig",
         },
         .summary =
         \\Emulated 32-bit RISC-V vCPU register and CSR state, atomic
@@ -58,6 +59,7 @@
         .files = .{
             "hypervisor/hardware/emulation/softtlb.zig",
             "hypervisor/hardware/emulation/softtlb/ops.zig",
+            "hypervisor/hardware/emulation/softtlb/tests.zig",
             "hypervisor/hardware/emulation/softtlb/walk.zig",
             "hypervisor/hardware/emulation/engine/decoders/rv32.zig",
             "hypervisor/hardware/emulation/engine/decoders/rv32/encoding.zig",
@@ -76,6 +78,7 @@
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/fp.zig",
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/mem.zig",
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/sys.zig",
+            "hypervisor/hardware/emulation/engine/dynarec/tests/regression.zig",
             "hypervisor/hardware/emulation/engine/dynarec/tests/security.zig",
         },
         .summary =
@@ -97,6 +100,7 @@
         .status = .active,
         .files = .{
             "hypervisor/hardware/emulation/devices/bus.zig",
+            "hypervisor/hardware/emulation/devices/bus/tests.zig",
             "hypervisor/hardware/emulation/devices/vblk.zig",
             "hypervisor/hardware/emulation/devices/vblk/io.zig",
             "hypervisor/hardware/emulation/devices/vnet.zig",
@@ -104,6 +108,7 @@
             "hypervisor/hardware/emulation/devices/vsock.zig",
             "hypervisor/hardware/emulation/devices/vsock/queues.zig",
             "hypervisor/hardware/emulation/devices/vsock/router.zig",
+            "hypervisor/hardware/emulation/devices/vsock/tests.zig",
             "hypervisor/hardware/emulation/devices/vpic.zig",
             "hypervisor/hardware/emulation/devices/vtimer.zig",
             "hypervisor/hardware/emulation/devices/vuart.zig",

@@ -374,11 +374,12 @@ pub fn scU32(
         (self.translateFull(vaddr, true, false, bus) orelse {
             return .{ .trap = TRAP_STORE_PAGE_FAULT };
         });
-    if (writeMmioIfPresent(paddr, val, 4, bus)) {
-        return .{ .success = true };
-    }
     if (!self.getReservationTable().checkAndClearReservation(hart_id, paddr)) {
         return .{ .success = false };
+    }
+    if (writeMmioIfPresent(paddr, val, 4, bus)) {
+        self.getReservationTable().invalidate(paddr);
+        return .{ .success = true };
     }
     const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
     @atomicStore(u32, ptr, val, .seq_cst);
@@ -432,4 +433,16 @@ test "SoftTlb boundary access at 0xffffffff does not panic" {
     const rvc_end = tlb_page.fetchU32(0x8000_0ffe, &bus);
     try testing.expectEqual(@as(?u32, null), rvc_end.trap);
     try testing.expectEqual(@as(u32, 0x0001), rvc_end.val);
+
+    // 7. MMIO sc.w without reservation fails without writing and clears any
+    //    existing RAM reservation held by the hart.
+    const lr_ram = tlb_page.lrU32(0x8000_0000, 0, &bus);
+    try testing.expect(lr_ram.trap == null);
+    const sc_mmio = tlb_page.scU32(bus_mod.MMIO_PLIC_BASE + 4, 7, 0, &bus);
+    try testing.expect(sc_mmio.trap == null);
+    try testing.expect(!sc_mmio.success);
+    try testing.expectEqual(@as(u32, 0), pic.read(4));
+    const sc_ram_after = tlb_page.scU32(0x8000_0000, 0xdead_beef, 0, &bus);
+    try testing.expect(sc_ram_after.trap == null);
+    try testing.expect(!sc_ram_after.success);
 }
