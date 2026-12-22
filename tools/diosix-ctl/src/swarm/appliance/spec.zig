@@ -133,15 +133,6 @@ pub const SwarmApplianceConfig = struct {
         return self.name_buf[0..self.name_len];
     }
 
-    pub fn version(self: *const SwarmApplianceConfig) []const u8 {
-        if (self.version_len == 0) return "1.0.0";
-        return self.version_buf[0..self.version_len];
-    }
-
-    pub fn description(self: *const SwarmApplianceConfig) []const u8 {
-        return self.description_buf[0..self.description_len];
-    }
-
     pub fn rootPrompt(self: *const SwarmApplianceConfig) []const u8 {
         if (self.root_prompt_len == 0) return "prompts/root.md";
         return self.root_prompt_buf[0..self.root_prompt_len];
@@ -149,17 +140,6 @@ pub const SwarmApplianceConfig = struct {
 
     pub fn rootStartup(self: *const SwarmApplianceConfig) []const u8 {
         return self.root_startup_buf[0..self.root_startup_len];
-    }
-
-    pub fn hostname(self: *const SwarmApplianceConfig) []const u8 {
-        if (self.hostname_len > 0) {
-            return self.hostname_buf[0..self.hostname_len];
-        }
-        return self.name();
-    }
-
-    pub fn exposePorts(self: *const SwarmApplianceConfig) []const u8 {
-        return self.expose_ports_buf[0..self.expose_ports_len];
     }
 
     pub fn findSteward(
@@ -261,8 +241,19 @@ pub fn validateApplianceBundle(
         {
             return error.MissingStewardPrompt;
         }
-        if (st.startup_len > 0 and bundle.findFile(st.startup()) == null) {
-            return error.MissingStewardStartup;
+        if (st.startup_len > 0) {
+            var sbuf: [128]u8 = undefined;
+            const exp = std.fmt.bufPrint(
+                &sbuf,
+                "startup/stewards/{s}.sh",
+                .{st.id()},
+            ) catch return error.InvalidStewardStartupPath;
+            if (!std.mem.eql(u8, st.startup(), exp)) {
+                return error.InvalidStewardStartupPath;
+            }
+            if (bundle.findFile(st.startup()) == null) {
+                return error.MissingStewardStartup;
+            }
         }
         try validateSkillCsvInBundle(bundle, st.skillsCsv());
     }
@@ -311,7 +302,6 @@ test "swarm/appliance/spec: parses swarm.toml and validates invariants" {
     defer t.allocator.destroy(cfg);
     try parseSwarmTomlInto(raw, cfg);
     try t.expectEqualStrings("ha-mesh", cfg.name());
-    try t.expectEqualStrings("ha-mesh", cfg.hostname());
     try t.expectEqual(@as(usize, 1), cfg.steward_count);
     try t.expectEqual(@as(u16, 2), cfg.stewards[0].vcpus);
     try t.expectEqual(agent_cfg.AgentUserMode.@"non-sudoer", cfg.llm.user_mode);

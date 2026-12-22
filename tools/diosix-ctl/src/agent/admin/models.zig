@@ -60,9 +60,10 @@ fn probeLiveCatalogAlloc(
         cfg.endpoint(),
     );
     defer allocator.free(url);
-    const raw = try gateway.upstream.fetchOpenRouterCatalogAlloc(
+    const raw = try gateway.upstream.fetchCatalogForProviderAlloc(
         allocator,
         client,
+        cfg.resolved_provider,
         url,
         cfg.apiKey(),
     );
@@ -129,17 +130,21 @@ fn printTierResolutionLines(sum: *const cfg_mod.byom.ProbeSummary) void {
 }
 
 /// Persists root upstream API credentials and discovers key-allowed models.
-pub fn cmdSetKey(
+fn takeArgReq(args: []const [*:0]const u8, idx: *usize) ![]const u8 {
+    return quota.takeArg(args, idx) orelse error.InvalidArgument;
+}
+
+pub fn cmdSetKeyImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
-) void {
+) !void {
     if (net_http.isHasParent(client)) {
         common.printStr(
             "Error: Child VMs cannot store upstream LLM keys; query parent.\n",
         );
-        return quota.failExit();
+        return error.PermissionDenied;
     }
     var prov_opt: ?cfg_mod.AgentProvider = null;
     var key_file_opt: ?[]const u8 = null;
@@ -153,33 +158,37 @@ pub fn cmdSetKey(
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(KeyOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(KeyOption, s) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        };
         switch (opt) {
             .@"--provider" => {
-                const v = quota.takeArg(args, &i) orelse
-                    return quota.failExit();
-                prov_opt = std.meta.stringToEnum(cfg_mod.AgentProvider, v);
+                const v = try takeArgReq(args, &i);
+                const p = std.meta.stringToEnum(cfg_mod.AgentProvider, v);
+                prov_opt = p orelse {
+                    common.printFmt("Error: Unknown provider '{s}'.\n", .{v});
+                    return error.InvalidArgument;
+                };
             },
             .@"--key", .@"-k" => {
                 common.printStr(
                     "Error: Passing API keys via --key/-k is forbidden " ++
-                        "(exposes secrets in /proc/<pid>/cmdline). Use " ++
-                        "--stdin, --key-file <0600-path>, or hidden TTY.\n",
+                        "(use --stdin, --key-file <0600>, or hidden TTY).\n",
                 );
-                return quota.failExit();
+                return error.InvalidArgument;
             },
-            .@"--key-file", .@"-f" => key_file_opt = quota.takeArg(args, &i),
+            .@"--key-file", .@"-f" => key_file_opt = try takeArgReq(args, &i),
             .@"--stdin" => use_stdin = true,
             .@"--no-probe" => no_probe = true,
             .@"--allow-local-endpoint" => allow_local_endpoint = true,
-            .@"--endpoint", .@"-e" => endpoint_opt = quota.takeArg(args, &i),
-            .@"--model" => model_opt = quota.takeArg(args, &i),
+            .@"--endpoint", .@"-e" => endpoint_opt = try takeArgReq(args, &i),
+            .@"--model" => model_opt = try takeArgReq(args, &i),
             .@"--thinking" => {
-                const v = quota.takeArg(args, &i) orelse
-                    return quota.failExit();
+                const v = try takeArgReq(args, &i);
                 thinking_opt = cfg_mod.parseThinkingLevel(v) orelse {
                     common.printStr("Error: Invalid thinking tier.\n");
-                    return quota.failExit();
+                    return error.InvalidArgument;
                 };
             },
             .@"--json", .@"-j" => {},
@@ -198,7 +207,7 @@ pub fn cmdSetKey(
             key_file_opt,
         ) catch |e| {
             common.printApiError("Read credential input", e);
-            return quota.failExit();
+            return e;
         };
         defer {
             std.crypto.secureZero(u8, raw);
@@ -209,7 +218,7 @@ pub fn cmdSetKey(
         var resolved = key_input.resolveAutoCredInputAlloc(allocator) catch |e|
             {
                 common.printApiError("Resolve credential input", e);
-                return quota.failExit();
+                return e;
             };
         file_creds = cfg_mod.parseCredentialsText(resolved.raw);
         auto_source_opt = allocator.dupe(u8, resolved.source) catch null;
@@ -236,17 +245,17 @@ pub fn cmdSetKey(
                     "--stdin] [--endpoint <url>] [--allow-local-endpoint] " ++
                     "[--model <id>] [--thinking <tier>] [--no-probe]\n",
             );
-            return quota.failExit();
+            return error.InvalidArgument;
         });
 
     if (prov == .parent or prov == .auto) {
         common.printStr("Error: Invalid upstream secret provider.\n");
-        return quota.failExit();
+        return error.InvalidArgument;
     }
     if (eff_ep) |ep| {
         validateEndpointUrl(prov, ep, allow_local_endpoint) catch |e| {
             common.printApiError("Validate upstream endpoint URL", e);
-            return quota.failExit();
+            return e;
         };
     }
     unlinkModelsCache();
@@ -261,7 +270,7 @@ pub fn cmdSetKey(
         tier_models,
     ) catch |e| {
         common.printApiError("Store gateway API secret", e);
-        return quota.failExit();
+        return e;
     };
 
     var sum_opt: ?cfg_mod.byom.ProbeSummary = null;
@@ -323,21 +332,22 @@ pub fn cmdSetKey(
         );
         printTierResolutionLines(s);
     } else if (probe_err_name) |en| {
-        if (prov == .local) {
-            common.printFmt(
-                "  Note    : Local catalog probe skipped ({s}); " ++
-                    "pass --model <id> or run 'dsx agent models --refresh' " ++
-                    "once the server is up.\n",
-                .{en},
-            );
-        } else {
-            common.printFmt(
-                "  Note    : OpenRouter catalog probe skipped ({s}); " ++
-                    "run 'dsx agent models --refresh' once online.\n",
-                .{en},
-            );
-        }
+        const lbl: []const u8 = if (prov == .local) "Local" else "OpenRouter";
+        common.printFmt(
+            "  Note    : {s} catalog probe skipped ({s}); " ++
+                "run 'dsx agent models --refresh' once reachable.\n",
+            .{ lbl, en },
+        );
     }
+}
+
+pub fn cmdSetKey(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    cmdSetKeyImpl(allocator, client, args, json_f) catch quota.failExit();
 }
 
 /// Formats and prints the BYOM tier routing report (shared by CLI and TUI).
@@ -389,17 +399,19 @@ pub fn printModelsReport(
     }
 }
 
-/// Displays cached or freshly probed BYOM tier models (`dsx agent models`).
-pub fn cmdModels(
+fn cmdModelsImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
-) void {
+) !void {
     var refresh = false;
     for (args[1..]) |a| {
         const arg = std.mem.span(a);
-        const opt = std.meta.stringToEnum(ModelCmdOption, arg) orelse continue;
+        const opt = std.meta.stringToEnum(ModelCmdOption, arg) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{arg});
+            return error.InvalidArgument;
+        };
         if (opt == .@"--refresh" or opt == .@"-r") refresh = true;
     }
     const has_p = net_http.isHasParent(client);
@@ -408,7 +420,7 @@ pub fn cmdModels(
             common.printStr(
                 "Error: Child VMs inherit parent gateway routing.\n",
             );
-            return quota.failExit();
+            return error.PermissionDenied;
         }
         unlinkModelsCache();
         var base = cfg_mod.loadBaseAgentConfig(allocator, false);
@@ -420,7 +432,7 @@ pub fn cmdModels(
                 "Error: --refresh requires an OpenRouter API key or " ++
                     "'local' provider.\n",
             );
-            return quota.failExit();
+            return error.InvalidArgument;
         }
         validateEndpointUrl(
             base.resolved_provider,
@@ -428,11 +440,11 @@ pub fn cmdModels(
             base.resolved_provider == .local,
         ) catch |e| {
             common.printApiError("Validate upstream endpoint URL", e);
-            return quota.failExit();
+            return e;
         };
         const sum = probeLiveCatalogAlloc(allocator, client, &base) catch |e| {
             common.printApiError("Probe upstream BYOM catalog", e);
-            return quota.failExit();
+            return e;
         };
         printModelsReport(allocator, &base, &sum, json_f);
         return;
@@ -444,6 +456,16 @@ pub fn cmdModels(
         &cfg,
     );
     printModelsReport(allocator, &cfg, &sum, json_f);
+}
+
+/// Displays cached or freshly probed BYOM tier models (`dsx agent models`).
+pub fn cmdModels(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    cmdModelsImpl(allocator, client, args, json_f) catch quota.failExit();
 }
 
 /// Prints the cached BYOM model routing report inside interactive TUI chat.

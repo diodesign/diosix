@@ -152,7 +152,7 @@ const ParsedArgs = struct {
     keep_memory: bool = false,
 };
 
-pub fn parseSimArgs(args: []const [*:0]const u8) ParsedArgs {
+pub fn parseSimArgs(args: []const [*:0]const u8) !ParsedArgs {
     var out = ParsedArgs{};
     var idx: usize = 1;
     if (args.len > 0 and std.mem.eql(u8, std.mem.span(args[0]), "evolve")) {
@@ -160,32 +160,40 @@ pub fn parseSimArgs(args: []const [*:0]const u8) ParsedArgs {
     } else if (args.len > 1) {
         const s1 = std.mem.span(args[1]);
         if (s1.len > 0 and s1[0] != '-') {
-            if (std.meta.stringToEnum(SimSubcmd, s1)) |sc| {
-                out.sub = sc;
-                idx = 2;
-            }
+            out.sub = std.meta.stringToEnum(SimSubcmd, s1) orelse
+                return error.UnknownSubcommand;
+            idx = 2;
         }
     }
     while (idx < args.len) : (idx += 1) {
         const s = std.mem.span(args[idx]);
-        const opt = std.meta.stringToEnum(SimOpt, s) orelse continue;
+        const opt = std.meta.stringToEnum(SimOpt, s) orelse
+            return error.UnknownOption;
         switch (opt) {
             .@"--json", .@"-j" => {},
             .@"--dry-run" => out.dry_run = true,
             .@"--keep-memory" => out.keep_memory = true,
-            .@"--problem", .@"-p" => if (idx + 1 < args.len) {
+            .@"--problem", .@"-p" => {
+                if (idx + 1 >= args.len) return error.MissingOptionValue;
                 idx += 1;
                 out.problem = std.mem.span(args[idx]);
             },
-            .@"--candidates", .@"-k" => if (idx + 1 < args.len) {
+            .@"--candidates", .@"-k" => {
+                if (idx + 1 >= args.len) return error.MissingOptionValue;
                 idx += 1;
-                const k = std.fmt.parseInt(u8, std.mem.span(args[idx]), 10);
-                out.candidates = std.math.clamp(k catch 2, 1, 4);
+                const k = std.fmt.parseInt(
+                    u8,
+                    std.mem.span(args[idx]),
+                    10,
+                ) catch return error.InvalidArgument;
+                out.candidates = std.math.clamp(k, 1, 4);
             },
-            .@"--thinking", .@"-t" => if (idx + 1 < args.len) {
+            .@"--thinking", .@"-t" => {
+                if (idx + 1 >= args.len) return error.MissingOptionValue;
                 idx += 1;
                 const ts = std.mem.span(args[idx]);
-                out.thinking = cfg_mod.parseThinkingLevel(ts);
+                out.thinking = cfg_mod.parseThinkingLevel(ts) orelse
+                    return error.InvalidArgument;
             },
         }
     }
@@ -323,27 +331,27 @@ fn runShow(a: std.mem.Allocator, prob_filter: []const u8, json_f: bool) void {
     if (ad.len > 0) common.printStr(ad);
 }
 
-fn runEvolveCmd(
+fn runEvolveCmdImpl(
     a: std.mem.Allocator,
     client: *api.DiosixClient,
     pa: ParsedArgs,
     json_f: bool,
-) void {
-    var env = resolveActiveEnvAlloc(a, client) catch return;
+) !void {
+    var env = try resolveActiveEnvAlloc(a, client);
     defer env.deinit(a);
     const res = evolve.runEvolveRound(a, client, env.model, env.domain, .{
         .candidates = pa.candidates,
         .thinking = pa.thinking,
+        .problem = if (pa.problem.len > 0) pa.problem else null,
         .dry_run = pa.dry_run,
         .allow_text_guidelines = true,
     }) catch |e| {
         common.printApiError("Evolve harness via SIM", e);
-        if (!@import("builtin").is_test) std.process.exit(1);
-        return;
+        return e;
     };
     if (res.accepted and !pa.dry_run) logSimEvent(&res, env.model, env.domain);
     if (json_f) {
-        const js = std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{
+        const js = try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{
             .round = res.round,
             .accepted = res.accepted,
             .shifted = res.shifted,
@@ -355,7 +363,7 @@ fn runEvolveCmd(
             .candidates_passed_tcb = res.candidates_passed_tcb,
             .tokens = res.usage.total_tokens,
             .cost_micros_usd = res.usage.cost_micros_usd,
-        }, .{})}) catch return;
+        }, .{})});
         defer a.free(js);
         common.printStr(js);
         return;
@@ -381,13 +389,28 @@ fn runEvolveCmd(
     }
 }
 
+fn runEvolveCmd(
+    a: std.mem.Allocator,
+    client: *api.DiosixClient,
+    pa: ParsedArgs,
+    json_f: bool,
+) void {
+    runEvolveCmdImpl(a, client, pa, json_f) catch common.failExit();
+}
+
 pub fn cmdSim(
     a: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
 ) void {
-    const pa = parseSimArgs(args);
+    const pa = parseSimArgs(args) catch |e| {
+        common.printFmt("Error: Invalid sim arguments ({s}).\n", .{
+            @errorName(e),
+        });
+        printSimUsage();
+        return common.failExit();
+    };
     switch (pa.sub) {
         .status => runStatus(a, client, json_f),
         .show => runShow(a, pa.problem, json_f),
@@ -395,7 +418,7 @@ pub fn cmdSim(
         .reset => {
             store.resetPaths(a, .{}, pa.keep_memory) catch |e| {
                 common.printApiError("Reset SIM state", e);
-                return;
+                return common.failExit();
             };
             if (json_f) {
                 common.printFmt(
@@ -436,7 +459,8 @@ pub fn handleTuiSimSlash(
     switch (sc) {
         .status => runStatus(a, client, false),
         .show => runShow(a, "", false),
-        .evolve => runEvolveCmd(a, client, .{ .sub = .evolve }, false),
+        .evolve => runEvolveCmdImpl(a, client, .{ .sub = .evolve }, false) catch
+            {},
         .reset => {
             store.resetPaths(a, .{}, false) catch return;
             common.printStr("✓ Reset harness overlay & SIM.\n");
@@ -456,14 +480,16 @@ test "agent/sim: argument parsing and module wiring" {
     const ev_args = [_][*:0]const u8{
         "evolve", "--candidates", "3", "--thinking", "high", "--dry-run",
     };
-    const p1 = parseSimArgs(&ev_args);
+    const p1 = try parseSimArgs(&ev_args);
     try t.expectEqual(SimSubcmd.evolve, p1.sub);
     try t.expectEqual(@as(u8, 3), p1.candidates);
     try t.expectEqual(cfg_mod.ThinkingLevel.high, p1.thinking.?);
     try t.expect(p1.dry_run);
 
     const sh_args = [_][*:0]const u8{ "sim", "show", "--problem", "P2" };
-    const p2 = parseSimArgs(&sh_args);
+    const p2 = try parseSimArgs(&sh_args);
     try t.expectEqual(SimSubcmd.show, p2.sub);
     try t.expectEqualStrings("P2", p2.problem);
+    const bad_opt = [_][*:0]const u8{ "sim", "evolve", "--bogus" };
+    try t.expectError(error.UnknownOption, parseSimArgs(&bad_opt));
 }

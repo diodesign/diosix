@@ -11,9 +11,9 @@ steward_ram_pool_pct = 30
 workload_ram_pool_pct = 55
 retained_root_pcpu_pct = 20
 steward_token_share_pct = 30
-workload_token_share_pct = 40
-default_unit_tokens = 100000
-default_unit_budget_usd = "1.00"
+workload_token_share_pct = 0
+default_unit_tokens = 0
+default_unit_budget_usd = "0.00"
 
 [llm]
 provider = "auto"

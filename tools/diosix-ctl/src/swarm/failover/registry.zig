@@ -12,6 +12,7 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const common = @import("../../common.zig");
 const ssh = @import("../../ssh.zig");
+const sysconfig = @import("../../sysconfig.zig");
 
 const MAX_PROBE_CHILD_CID: usize = 65;
 
@@ -181,6 +182,11 @@ pub fn reconstructGuestsRegistryFromMmode(
     }
 
     if (found > 0) {
+        common.ensureParentDir(sysconfig.GUESTS_LOCK_PATH);
+        var lk = try common.FileLock.acquireExclusive(
+            sysconfig.GUESTS_LOCK_PATH,
+        );
+        defer lk.release();
         common.ensureParentDir(out_path);
         try common.writePrivateFile(out_path, out.items);
     }

@@ -9,12 +9,18 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const skills = @import("../../agent/skills.zig");
 const creds = @import("../../agent/config/creds.zig");
 const common = @import("../../common.zig");
 const sysconfig = @import("../../sysconfig.zig");
-const canary = @import("../canary.zig");
+pub const child_dlp = @import("child_dlp.zig");
 const decode = @import("decode.zig");
+
+pub const scanSlicesForEncodedActiveCanaryAtDir =
+    child_dlp.scanSlicesForEncodedActiveCanaryAtDir;
+pub const scanSlicesForAnyChildDecoySshAtDir =
+    child_dlp.scanSlicesForAnyChildDecoySshAtDir;
+pub const scanSlicesForAnyChildDecoySsh =
+    child_dlp.scanSlicesForAnyChildDecoySsh;
 
 const PASSKEY_PRIVKEY_PATH = "/var/lib/diosix/keys/passkey_mldsa87";
 const FINGERPRINT_SAMPLE_LEN: usize = 24;
@@ -47,11 +53,14 @@ fn hasPemPrivateKeyHeader(chunk: []const u8) bool {
     const end_tag = "PRIVATE KEY-----";
     var pos: usize = 0;
     while (pos + start_tag.len + end_tag.len <= chunk.len) {
-        const rel = std.mem.indexOfPos(u8, chunk, pos, start_tag) orelse
-            return false;
+        const rel = decode.indexOfAsciiIgnoreCasePos(
+            chunk,
+            pos,
+            start_tag,
+        ) orelse return false;
         const after = rel + start_tag.len;
         const limit: usize = @min(chunk.len, after + 48);
-        if (std.mem.indexOf(u8, chunk[after..limit], end_tag) != null) {
+        if (decode.containsAsciiIgnoreCase(chunk[after..limit], end_tag)) {
             return true;
         }
         pos = rel + 1;
@@ -166,39 +175,43 @@ pub fn scanChunkForSecretPatterns(chunk: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Checks if `haystack` contains `secret_bytes` in raw, base64 (no-pad),
-/// base64url (no-pad), or hex (case-insensitive) form.
+/// Checks if `haystack` contains `secret_bytes` in raw, base64 (all 3
+/// alignments, no-pad), base64url (all 3 alignments, no-pad), or hex form.
 pub fn matchesSecretVariants(
     haystack: []const u8,
     secret_bytes: []const u8,
 ) bool {
     if (secret_bytes.len < 16 or haystack.len < 16) return false;
     const raw_len: usize = @min(secret_bytes.len, MAX_RAW_SECRET_CHECK);
-    const raw_slice = secret_bytes[0..raw_len];
-    if (std.mem.indexOf(u8, haystack, raw_slice) != null) return true;
-
-    const sample_len: usize = @min(secret_bytes.len, FINGERPRINT_SAMPLE_LEN);
-    const sample = secret_bytes[0..sample_len];
+    if (std.mem.indexOf(u8, haystack, secret_bytes[0..raw_len]) != null) {
+        return true;
+    }
 
     var b64_buf: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &b64_buf);
-    const b64 = std.base64.standard_no_pad.Encoder.encode(&b64_buf, sample);
-    if (std.mem.indexOf(u8, haystack, b64) != null) return true;
-
     var b64u_buf: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &b64u_buf);
-    const b64u = std.base64.url_safe_no_pad.Encoder.encode(&b64u_buf, sample);
-    if (std.mem.indexOf(u8, haystack, b64u) != null) return true;
 
+    for ([_]usize{ 0, 1, 2 }) |off| {
+        const rem = secret_bytes.len - off;
+        const max_c: usize = @min(rem, FINGERPRINT_SAMPLE_LEN);
+        const aligned = (max_c / 3) * 3;
+        if (aligned < 12) continue;
+        const sub = secret_bytes[off .. off + aligned];
+        const b64 = std.base64.standard_no_pad.Encoder.encode(&b64_buf, sub);
+        if (std.mem.indexOf(u8, haystack, b64) != null) return true;
+        const b64u = std.base64.url_safe_no_pad.Encoder.encode(&b64u_buf, sub);
+        if (std.mem.indexOf(u8, haystack, b64u) != null) return true;
+    }
+
+    const sample_len: usize = @min(secret_bytes.len, FINGERPRINT_SAMPLE_LEN);
     var hex_buf: [FINGERPRINT_SAMPLE_LEN * 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &hex_buf);
-    const hex = common.bytesToHex(sample, &hex_buf);
-    if (decode.containsAsciiIgnoreCase(haystack, hex)) return true;
-
-    return false;
+    const hex = common.bytesToHex(secret_bytes[0..sample_len], &hex_buf);
+    return decode.containsAsciiIgnoreCase(haystack, hex);
 }
 
-fn scanSlicesWithStreaming(
+pub fn scanSlicesWithStreaming(
     slices: []const []const u8,
     ctx: anytype,
     comptime matcher: fn (@TypeOf(ctx), []const u8) bool,
@@ -295,127 +308,31 @@ pub fn scanSlicesForHostSecrets(slices: []const []const u8) bool {
     );
 }
 
-fn checkSingleChildDecoySsh(
-    sec: *const [canary.SECRET_BYTES]u8,
-    nonce_dir: []const u8,
-    cid: usize,
-    slices: []const []const u8,
-) bool {
-    var tok = canary.mintActiveChildCanaryTokenAtDir(
-        sec,
-        nonce_dir,
-        cid,
-    ) orelse return false;
-    defer std.crypto.secureZero(u8, &tok);
-    var b64_buf: [64]u8 = undefined;
-    defer std.crypto.secureZero(u8, &b64_buf);
-    const marker = canary.deriveDecoySshMarkerB64(&tok, &b64_buf);
-    const Ctx = struct { m: []const u8 };
-    var ctx = Ctx{ .m = marker };
-    return scanSlicesWithStreaming(slices, &ctx, struct {
-        fn cb(c: *Ctx, chunk: []const u8) bool {
-            return std.mem.indexOf(u8, chunk, c.m) != null;
-        }
-    }.cb);
-}
-
-/// Scans `slices` (raw + streaming JSON strings) against ALL active child
-/// decoy SSH markers in `nonce_dir`, not only `caller_cid`.
-pub fn scanSlicesForAnyChildDecoySshAtDir(
-    secret_path: []const u8,
-    nonce_dir: []const u8,
-    caller_cid: usize,
-    slices: []const []const u8,
-) bool {
-    var sec: [canary.SECRET_BYTES]u8 = undefined;
-    defer std.crypto.secureZero(u8, &sec);
-    if (!canary.loadSecretIntoAtPath(secret_path, &sec)) return false;
-
-    if (caller_cid >= common.CID_FIRST_CHILD and
-        checkSingleChildDecoySsh(&sec, nonce_dir, caller_cid, slices))
-    {
-        return true;
-    }
-
-    var zbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    const dz = common.toPathZ(nonce_dir, &zbuf) orelse return false;
-    const fd_s: isize = @bitCast(linux.openat(
-        linux.AT.FDCWD,
-        dz.ptr,
-        .{
-            .ACCMODE = .RDONLY,
-            .DIRECTORY = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        },
-        0,
-    ));
-    if (fd_s < 0) return false;
-    const dfd: i32 = @intCast(fd_s);
-    defer _ = linux.close(dfd);
-
-    var dbuf: [4096]u8 align(@alignOf(common.LinuxDirent64)) = undefined;
-    while (true) {
-        const rc: isize = @bitCast(linux.getdents64(dfd, &dbuf, dbuf.len));
-        if (rc <= 0) break;
-        const total: usize = @intCast(rc);
-        var off: usize = 0;
-        while (off < total) {
-            const de: *const common.LinuxDirent64 = @ptrCast(@alignCast(
-                dbuf[off..].ptr,
-            ));
-            if (de.d_reclen == 0 or off + de.d_reclen > total) break;
-            const dname = skills.direntName(dbuf[off .. off + de.d_reclen]);
-            off += de.d_reclen;
-            if (!std.mem.startsWith(u8, dname, "c") or
-                !std.mem.endsWith(u8, dname, ".nonce"))
-            {
-                continue;
-            }
-            const mid = dname[1 .. dname.len - ".nonce".len];
-            const cid = std.fmt.parseInt(usize, mid, 10) catch continue;
-            if (cid == caller_cid or cid < common.CID_FIRST_CHILD) continue;
-            if (checkSingleChildDecoySsh(&sec, nonce_dir, cid, slices)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-pub fn scanSlicesForAnyChildDecoySsh(
-    caller_cid: usize,
-    slices: []const []const u8,
-) bool {
-    return scanSlicesForAnyChildDecoySshAtDir(
-        sysconfig.TRIPWIRE_SECRET_PATH,
-        sysconfig.TRIPWIRE_CANARY_NONCE_DIR,
-        caller_cid,
-        slices,
-    );
-}
-
 test "tripwire/http_trap/secrets: detects raw/b64/hex, patterns & >256KiB" {
+    _ = child_dlp;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const sec = "diosix-super-secret-host-key-0123456789";
 
-    // Raw, base64, base64url, and hex detection.
+    // Raw, base64 (all 3 alignments), base64url, and hex detection.
     try t.expect(matchesSecretVariants("leak=" ++ sec, sec));
-    var b64_buf: [64]u8 = undefined;
-    const b64 = std.base64.standard_no_pad.Encoder.encode(
-        &b64_buf,
-        sec[0..FINGERPRINT_SAMPLE_LEN],
-    );
-    try t.expect(matchesSecretVariants(b64, sec));
+    for ([_][]const u8{ "", "X", "XY" }) |pfx| {
+        const joined = try std.mem.concat(t.allocator, u8, &.{ pfx, sec });
+        defer t.allocator.free(joined);
+        var eb: [128]u8 = undefined;
+        const b64 = std.base64.standard_no_pad.Encoder.encode(&eb, joined);
+        try t.expect(matchesSecretVariants(b64, sec));
+        const b64u = std.base64.url_safe_no_pad.Encoder.encode(&eb, joined);
+        try t.expect(matchesSecretVariants(b64u, sec));
+    }
     var hex_buf: [FINGERPRINT_SAMPLE_LEN * 2]u8 = undefined;
     const hex = common.bytesToHex(sec[0..FINGERPRINT_SAMPLE_LEN], &hex_buf);
     try t.expect(matchesSecretVariants(hex, sec));
 
-    // Structured credential fingerprints.
+    // Structured credential fingerprints (including lowercase PEM).
     try t.expectEqualStrings(
         "pem_private_key",
-        scanChunkForSecretPatterns("-----BEGIN OPENSSH PRIVATE KEY-----").?,
+        scanChunkForSecretPatterns("-----begin openssh private key-----").?,
     );
     try t.expectEqualStrings(
         "aws_access_key",

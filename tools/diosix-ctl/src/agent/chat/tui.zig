@@ -125,7 +125,7 @@ pub fn tryHandleSlashCommand(
             \\  /board [topic]       Inspect recent :8485 board events
             \\  /sim [show|evolve]   Inspect or evolve Self-Improvement Memory
             \\  /thinking [tier]     View or set minimal|low|medium|high
-            \\  /set-key [key]       Set OpenRouter/BYOM key interactively
+            \\  /set-key             Set OpenRouter/BYOM key interactively
             \\  /clear-key           Remove stored root key & model cache
             \\  /compact             Summarize and fold older chat turns
             \\  /clear               Clear screen and chat history
@@ -278,9 +278,13 @@ pub fn tryHandleSlashCommand(
                 );
             }
             const cargs = [_][*:0]const u8{"set-key"};
-            admin.cmdSetKey(allocator, client, &cargs, false);
+            admin.models.cmdSetKeyImpl(allocator, client, &cargs, false) catch
+                {};
         },
-        .@"/clear-key" => admin.cmdClearKey(client, false),
+        .@"/clear-key" => admin.models.key_input.cmdClearKeyImpl(
+            client,
+            false,
+        ) catch {},
         .@"/clear" => {
             var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
             if (common.toPathZ(sysconfig.AGENT_CHAT_HISTORY_PATH, &z_buf)) |z| {

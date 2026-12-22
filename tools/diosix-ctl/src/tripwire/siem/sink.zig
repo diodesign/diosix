@@ -8,11 +8,9 @@
 
 const std = @import("std");
 const linux = std.os.linux;
-const models_validate = @import("../../agent/admin/models/validate.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
-const ssh = @import("../../ssh.zig");
-const sysconfig = @import("../../sysconfig.zig");
+pub const ssrf = @import("ssrf.zig");
 pub const tls = @import("tls.zig");
 
 const SinkScheme = enum { file, http, https, tls, udp, tcp };
@@ -97,101 +95,10 @@ pub fn parseSinkUrl(raw: []const u8) !SinkUrl {
     return .{ .scheme = scheme, .host = host, .port = port, .path = path };
 }
 
-pub fn resolveSinkIpv4Be(host: []const u8) ?u32 {
-    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
-        return @bitCast([4]u8{ 127, 0, 0, 1 });
-    }
-    if (ssh.parseIpv4(host)) |ip| return ip;
-    const hosts_raw = common.readBinaryFile(
-        sysconfig.ETC_HOSTS_PATH,
-        65536,
-    ) catch return null;
-    defer common.unmapBinaryFile(hosts_raw);
-    return net_http.parseHostsIpv4(hosts_raw, host);
-}
-
-fn isBlockedIpv4Target(ip_be: u32, allow_insecure: bool) bool {
-    const b: [4]u8 = @bitCast(ip_be);
-    // Unspecified (0/8), link-local/IMDS (169.254/16), multicast (>=224),
-    // and default child bridge (10.0.3/24).
-    if (b[0] == 0 or b[0] >= 224) return true;
-    if (b[0] == 169 and b[1] == 254) return true;
-    if (b[0] == 10 and b[1] == 0 and b[2] == 3) return true;
-    if (b[0] == 127 and !allow_insecure) return true;
-
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    var gw_buf: [32]u8 = undefined;
-    const gw_s = std.fmt.bufPrint(&gw_buf, "{s}1", .{
-        sys_cfg.subnetPrefix(),
-    }) catch return false;
-    if (ssh.parseIpv4(gw_s)) |gw_be| {
-        const gb: [4]u8 = @bitCast(gw_be);
-        if (b[0] == gb[0] and b[1] == gb[1] and b[2] == gb[2]) return true;
-    }
-    return false;
-}
-
-fn isBlockedSinkIpv6(a: *const [16]u8, allow_insecure: bool) bool {
-    const z10 = std.mem.allEqual(u8, a[0..10], 0);
-    // IPv4-mapped (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
-    if (z10 and a[10] == 0xff and a[11] == 0xff) {
-        return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
-    }
-    if (std.mem.allEqual(u8, a[0..8], 0) and a[8] == 0xff and
-        a[9] == 0xff and a[10] == 0 and a[11] == 0)
-    {
-        return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
-    }
-    // ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible).
-    if (z10 and a[10] == 0 and a[11] == 0) {
-        const lo = std.mem.allEqual(u8, a[12..15], 0) and a[15] == 1;
-        return !(lo and allow_insecure);
-    }
-    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48).
-    if (a[0] == 0x00 and a[1] == 0x64 and a[2] == 0xff and a[3] == 0x9b) {
-        if (std.mem.allEqual(u8, a[4..12], 0)) {
-            return isBlockedIpv4Target(@bitCast(a[12..16].*), allow_insecure);
-        }
-        if (a[4] == 0x00 and a[5] == 0x01) return true;
-    }
-    // 6to4 (2002::/16) embeds IPv4 in bytes 2..6.
-    if (a[0] == 0x20 and a[1] == 0x02 and
-        isBlockedIpv4Target(@bitCast(a[2..6].*), allow_insecure)) return true;
-    // Link-local (fe80::/10), site-local (fec0::/10), ULA (fc00::/7), mcast.
-    if (a[0] == 0xfe and (a[1] & 0x80) != 0) return true;
-    if ((a[0] & 0xfe) == 0xfc or a[0] == 0xff) return true;
-    return false;
-}
-
-/// Validates SIEM sink host & resolved IP against SSRF targets (IMDS,
+/// Validates SIEM sink host & resolved IPs against SSRF targets (IMDS,
 /// bridge subnets, multicast, and loopback unless `allow_insecure`).
 pub fn validateSinkHostSafety(host: []const u8, allow_insecure: bool) !void {
-    if (host.len == 0 or net_http.hasControlOrCrlf(host)) {
-        return error.InvalidSinkUrl;
-    }
-    if (std.ascii.eqlIgnoreCase(host, "localhost")) {
-        if (!allow_insecure) return error.SinkSsrfBlocked;
-        return;
-    }
-    if (host[0] == '[' or std.mem.indexOfScalar(u8, host, ':') != null) {
-        const bare: []const u8 = if (host[0] == '[') blk: {
-            if (host.len < 3 or host[host.len - 1] != ']') {
-                return error.InvalidSinkUrl;
-            }
-            break :blk host[1 .. host.len - 1];
-        } else host;
-        const ip6 = models_validate.parseIpv6Bytes(bare) orelse
-            return error.SinkSsrfBlocked;
-        if (isBlockedSinkIpv6(&ip6, allow_insecure)) {
-            return error.SinkSsrfBlocked;
-        }
-        return;
-    }
-    if (resolveSinkIpv4Be(host)) |ip_be| {
-        if (isBlockedIpv4Target(ip_be, allow_insecure)) {
-            return error.SinkSsrfBlocked;
-        }
-    }
+    _ = try ssrf.resolveAndValidateSinkHost(host, allow_insecure);
 }
 
 /// Appends `line` + `\n` to a private `0600` regular file using `O_NOFOLLOW`
@@ -249,10 +156,12 @@ pub fn openTcpSyslogFdWithPolicy(url: []const u8, allow_insecure: bool) !i32 {
         return error.UnsupportedSinkScheme;
     }
     if (!allow_insecure) return error.InsecurePlaintextTransport;
-    try validateSinkHostSafety(parsed.host, allow_insecure);
-    const ip_be = resolveSinkIpv4Be(parsed.host) orelse
-        return error.SinkHostUnresolved;
-    return connectSocketBe(ip_be, parsed.port, linux.SOCK.STREAM);
+    const pinned = try ssrf.resolveAndValidateSinkHost(
+        parsed.host,
+        allow_insecure,
+    );
+    if (pinned.is_ipv6) return error.SinkHostUnresolved;
+    return connectSocketBe(pinned.ipv4_be, parsed.port, linux.SOCK.STREAM);
 }
 
 pub fn sendSyslogTcpFd(fd: i32, line: []const u8) !void {
@@ -270,19 +179,28 @@ pub fn sendSyslogLineWithPolicy(
     const sch = std.meta.stringToEnum(SinkScheme, parsed.scheme) orelse
         return error.UnsupportedSinkScheme;
     if (sch == .file) return appendLineToFile(parsed.path, line);
-    try validateSinkHostSafety(parsed.host, allow_insecure);
+    const pinned = try ssrf.resolveAndValidateSinkHost(
+        parsed.host,
+        allow_insecure,
+    );
     if (sch == .tls) {
-        return tls.sendSyslogTls(allocator, parsed.host, parsed.port, line);
+        return tls.sendSyslogTls(
+            allocator,
+            pinned.verifyHost(),
+            pinned.ipStr(),
+            pinned.is_ipv6,
+            parsed.port,
+            line,
+        );
     }
     if (!allow_insecure) return error.InsecurePlaintextTransport;
-    const ip_be = resolveSinkIpv4Be(parsed.host) orelse
-        return error.SinkHostUnresolved;
+    if (pinned.is_ipv6) return error.SinkHostUnresolved;
     const stype: u32 = switch (sch) {
         .udp => linux.SOCK.DGRAM,
         .tcp => linux.SOCK.STREAM,
         else => return error.UnsupportedSinkScheme,
     };
-    const fd = try connectSocketBe(ip_be, parsed.port, stype);
+    const fd = try connectSocketBe(pinned.ipv4_be, parsed.port, stype);
     defer _ = linux.close(fd);
     if (sch == .tcp) {
         try sendSyslogTcpFd(fd, line);
@@ -311,19 +229,36 @@ pub fn postWebhookBatchWithPolicy(
     allow_insecure: bool,
 ) !void {
     const parsed = try parseSinkUrl(url);
-    try validateSinkHostSafety(parsed.host, allow_insecure);
+    const pinned = try ssrf.resolveAndValidateSinkHost(
+        parsed.host,
+        allow_insecure,
+    );
 
     var sig_hex: [96]u8 = undefined;
     defer std.crypto.secureZero(u8, &sig_hex);
     hmacSha384Hex(secret, body_json, &sig_hex);
 
     if (std.mem.eql(u8, parsed.scheme, "https")) {
+        const norm_url = if (pinned.is_ip_literal and pinned.is_ipv6)
+            try allocator.print(
+                "https://[{s}]:{d}{s}",
+                .{ pinned.verifyHost(), parsed.port, parsed.path },
+            )
+        else
+            try allocator.print(
+                "https://{s}:{d}{s}",
+                .{ pinned.verifyHost(), parsed.port, parsed.path },
+            );
+        defer allocator.free(norm_url);
         return tls.postHttpsWebhook(
             allocator,
-            parsed.host,
+            pinned.verifyHost(),
+            pinned.ipStr(),
+            pinned.is_ipv6,
+            pinned.is_ip_literal,
             parsed.port,
             parsed.path,
-            url,
+            norm_url,
             &sig_hex,
             body_json,
         );
@@ -332,10 +267,13 @@ pub fn postWebhookBatchWithPolicy(
         return error.UnsupportedSinkScheme;
     }
     if (!allow_insecure) return error.InsecurePlaintextTransport;
+    if (pinned.is_ipv6) return error.SinkHostUnresolved;
 
-    const ip_be = resolveSinkIpv4Be(parsed.host) orelse
-        return error.SinkHostUnresolved;
-    const fd = try connectSocketBe(ip_be, parsed.port, linux.SOCK.STREAM);
+    const fd = try connectSocketBe(
+        pinned.ipv4_be,
+        parsed.port,
+        linux.SOCK.STREAM,
+    );
     defer _ = linux.close(fd);
 
     const req = try allocator.print(
@@ -345,7 +283,7 @@ pub fn postWebhookBatchWithPolicy(
             "Content-Length: {d}\r\nConnection: close\r\n\r\n{s}",
         .{
             parsed.path,
-            parsed.host,
+            pinned.verifyHost(),
             parsed.port,
             sig_hex[0..],
             body_json.len,
@@ -367,6 +305,7 @@ pub fn postWebhookBatchWithPolicy(
 }
 
 test "tripwire/siem/sink: TLS default, IPv6 URL/SSRF, O_NOFOLLOW & HMAC" {
+    _ = ssrf;
     _ = tls;
     std.testing.refAllDecls(@This());
     const t = std.testing;

@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const skills = @import("../../agent/skills.zig");
 const common = @import("../../common.zig");
+const snap_auth = @import("../../snapshot/auth.zig");
 const snap_mem = @import("../../snapshot/memory.zig");
 
 const MAX_FORENSIC_SNAPSHOTS: usize = 8;
@@ -140,8 +141,14 @@ pub fn captureForensicSnapshotAlloc(
     const cid_str = std.fmt.bufPrint(&cid_buf, "{d}", .{child_cid}) catch
         "child";
     var meta = snap_mem.queryTargetVmMeta(client, cid_str);
+    meta.cid = child_cid;
+    meta.target = safe_name;
+    meta.snap_id = snap_id;
     const arch_st = try allocator.create(api.SnapshotArchState);
-    defer allocator.destroy(arch_st);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(arch_st));
+        allocator.destroy(arch_st);
+    }
     arch_st.* = .{};
     const arch_bytes = std.mem.asBytes(arch_st);
     client.snapshotOp(child_cid, .save_arch, arch_bytes) catch {
@@ -159,30 +166,52 @@ pub fn captureForensicSnapshotAlloc(
         mem_path,
     ) catch 0;
 
+    writeSignedForensicManifest(allocator, snap_path, &meta, null) catch |e| {
+        common.printApiError("Warning: Sign forensic snapshot", e);
+    };
+    return snap_path;
+}
+
+const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+
+/// Formats and writes a signed forensic `.snap` manifest with `[auth]`
+/// SHA-384 digests and ML-DSA-87 signature (`GAP-083`).
+pub fn writeSignedForensicManifest(
+    allocator: std.mem.Allocator,
+    snap_path: []const u8,
+    meta: *const snap_mem.SavedVmMeta,
+    seed_override: ?*const [MLDSA87.seed_length]u8,
+) !void {
+    const auth_sec = try snap_auth.formatHostSignedAuthSectionAlloc(
+        allocator,
+        snap_path,
+        meta,
+        seed_override,
+    );
+    defer allocator.free(auth_sec);
+
     const hdr = try allocator.print(
         "[snapshot]\nversion = \"1.0\"\ntarget = \"{s}\"\ncid = {d}\n" ++
             "snap_id = \"{s}\"\nvcpus = {d}\nram_mb = {d}\n" ++
             "base_gpa = 0x{x}\npcpu_quota_pct = {d}\nsaved_pages = {d}\n" ++
-            "status = \"saved\"\n",
+            "status = \"saved\"\n\n[auth]\n{s}",
         .{
-            safe_name,
-            child_cid,
-            snap_id,
+            meta.target,
+            meta.cid,
+            meta.snap_id,
             meta.vcpus,
             meta.ram_mb,
             meta.base_gpa,
             meta.pcpu_quota_pct,
             meta.saved_pages,
+            auth_sec,
         },
     );
     defer allocator.free(hdr);
-    common.writePrivateFile(snap_path, hdr) catch |e| {
-        common.printApiError("Warning: Write forensic snapshot header", e);
-    };
-    return snap_path;
+    try common.writePrivateFile(snap_path, hdr);
 }
 
-test "tripwire/andon/forensics: retention pruning cleans oldest triplet" {
+test "tripwire/andon/forensics: retention pruning & signed [auth] manifest" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const d = "/tmp/diosix-tw-snap-prune";
@@ -196,4 +225,49 @@ test "tripwire/andon/forensics: retention pruning cleans oldest triplet" {
     try t.expect(!common.fileExistsPath(d ++ "/a_forensic-c2.snap.arch"));
     try t.expect(!common.fileExistsPath(d ++ "/b_forensic-c3.snap"));
     try t.expect(!common.fileExistsPath(d ++ "/c_forensic-c4.snap"));
+
+    // GAP-083: forensic snapshot writes [auth] ML-DSA-87 + SHA-384 section.
+    const sp = d ++ "/w_forensic-c2.snap";
+    const mp = sp ++ ".mem";
+    const ap = sp ++ ".arch";
+    defer {
+        _ = linux.unlink(sp);
+        _ = linux.unlink(mp);
+        _ = linux.unlink(ap);
+    }
+    try common.writePrivateFile(mp, "DSXMEM01");
+    try common.writePrivateFile(ap, "ARCHSTATE");
+    const seed: [MLDSA87.seed_length]u8 = @splat(0x71);
+    const kp = try t.allocator.create(MLDSA87.KeyPair);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+        t.allocator.destroy(kp);
+    }
+    kp.* = try MLDSA87.KeyPair.generateDeterministic(seed);
+    const pk_bytes = kp.public_key.toBytes();
+    const meta = snap_mem.SavedVmMeta{
+        .target = "w",
+        .snap_id = "forensic-c2",
+        .cid = 2,
+        .vcpus = 1,
+        .ram_mb = 128,
+        .base_gpa = snap_mem.GUEST_BASE_GPA,
+        .pcpu_quota_pct = 25,
+        .saved_pages = 0,
+    };
+    try writeSignedForensicManifest(t.allocator, sp, &meta, &seed);
+    const raw = try common.readBinaryFile(sp, 16384);
+    defer common.unmapBinaryFile(raw);
+    try t.expect(std.mem.indexOf(u8, raw, "[auth]\n") != null);
+    const parsed_meta = snap_mem.parseSnapMetadata(raw);
+    var verified = try snap_auth.verifyAndLoadSnapshotAtPath(
+        t.allocator,
+        sp,
+        raw,
+        &parsed_meta,
+        &pk_bytes,
+    );
+    defer verified.deinit();
+    try t.expectEqualStrings("DSXMEM01", verified.mem_data.?);
+    try t.expectEqualStrings("ARCHSTATE", verified.arch_data.?);
 }

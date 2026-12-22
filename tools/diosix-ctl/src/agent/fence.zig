@@ -39,7 +39,6 @@ pub fn purgeHold(allocator: std.mem.Allocator, cid: usize) void {
     );
 }
 pub const resolveCallerModeWithState = store.resolveCallerModeWithState;
-pub const checkCallerPermittedWithState = store.checkCallerPermittedWithState;
 pub const resolveSelfModeWithState = store.resolveSelfModeWithState;
 
 const HoldOption = enum {
@@ -62,16 +61,17 @@ pub fn checkCallerPermitted(
     client: *api.DiosixClient,
     caller_cid: usize,
 ) bool {
-    const k_mode: ?api.ContainmentMode =
-        if (caller_cid >= common.CID_FIRST_CHILD)
-            if (client.queryContainment(caller_cid)) |info|
-                info.effectiveMode()
-            else |_|
-                null
-        else if (client.queryContainment(common.CID_SELF)) |info|
+    const q_cid = if (caller_cid >= common.CID_FIRST_CHILD)
+        caller_cid
+    else
+        common.CID_SELF;
+    const k_mode: ?api.ContainmentMode = if (client.dev_fd != null)
+        if (client.queryContainment(q_cid)) |info|
             info.effectiveMode()
         else |_|
-            null;
+            .jail
+    else
+        null;
     const mode = resolveCallerModeWithState(
         allocator,
         sysconfig.CONTAINMENT_HOLDS_PATH,
@@ -154,7 +154,10 @@ pub fn cmdHold(
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
         if (std.mem.startsWith(u8, s, "-")) {
-            const opt = std.meta.stringToEnum(HoldOption, s) orelse continue;
+            const opt = std.meta.stringToEnum(HoldOption, s) orelse {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return quota.failExit();
+            };
             switch (opt) {
                 .@"--mode" => {
                     const v = quota.takeArg(args, &i) orelse
@@ -231,6 +234,35 @@ pub fn cmdHold(
     );
 }
 
+/// Resolves `<vm|cid|self>` for `dsx agent release`, accepting `self`/`1`.
+pub fn resolveReleaseTargetCid(ts: []const u8) ?usize {
+    if (std.mem.eql(u8, ts, "self") or std.mem.eql(u8, ts, "1")) {
+        return common.CID_SELF;
+    }
+    return pkg.resolveChildTargetCid(ts);
+}
+
+fn stampChildWipeDirective(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    target_cid: usize,
+) !void {
+    const ts_str = try allocator.print("{d}", .{common.nowUnixSec()});
+    defer allocator.free(ts_str);
+    manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
+        .{ .prefix = AGENT_WIPE_TS_PREFIX, .value = ts_str },
+    }) catch |e| {
+        if (e == error.PermissionDenied) {
+            common.printStr(
+                "Warning: Target manifest locked; child wipe " ++
+                    "directive not stamped.\n",
+            );
+            return;
+        }
+        return e;
+    };
+}
+
 pub fn cmdRelease(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -244,8 +276,10 @@ pub fn cmdRelease(
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
         if (std.mem.startsWith(u8, s, "-")) {
-            const opt = std.meta.stringToEnum(ReleaseOption, s) orelse
-                continue;
+            const opt = std.meta.stringToEnum(ReleaseOption, s) orelse {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return quota.failExit();
+            };
             switch (opt) {
                 .@"--ack-seq" => {
                     const v = quota.takeArg(args, &i) orelse
@@ -265,13 +299,13 @@ pub fn cmdRelease(
 
     const ts = target_opt orelse {
         common.printStr(
-            "Usage: dsx agent release <vm|cid> [--ack-seq N] " ++
+            "Usage: dsx agent release <vm|cid|self> [--ack-seq N] " ++
                 "[--wipe-agent-state] [--json]\n",
         );
         return quota.failExit();
     };
-    const target_cid = pkg.resolveChildTargetCid(ts) orelse {
-        common.printFmt("Error: Unknown child VM '{s}'.\n", .{ts});
+    const target_cid = resolveReleaseTargetCid(ts) orelse {
+        common.printFmt("Error: Unknown target VM '{s}'.\n", .{ts});
         return quota.failExit();
     };
 
@@ -314,27 +348,17 @@ pub fn cmdRelease(
                 sysconfig.AGENT_EVOLVE_TRACE_PATH,
             });
         } else {
-            const ts_str = allocator.print(
-                "{d}",
-                .{common.nowUnixSec()},
-            ) catch return quota.failExit();
-            defer allocator.free(ts_str);
-            manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
-                .{ .prefix = AGENT_WIPE_TS_PREFIX, .value = ts_str },
-            }) catch |e| {
-                if (e == error.PermissionDenied) {
-                    common.printStr(
-                        "Warning: Target manifest locked; child wipe " ++
-                            "directive not stamped.\n",
-                    );
-                } else {
-                    common.printApiError("Stamp child agent wipe directive", e);
-                    return quota.failExit();
-                }
+            stampChildWipeDirective(allocator, client, target_cid) catch |e| {
+                common.printApiError("Stamp child agent wipe directive", e);
+                return quota.failExit();
             };
         }
     }
 
+    const k_res = client.setContainmentMode(target_cid, .normal) catch |e| {
+        common.printApiError("Release containment hold", e);
+        return quota.failExit();
+    };
     const prev = releaseHoldAtPath(
         allocator,
         sysconfig.CONTAINMENT_HOLDS_PATH,
@@ -343,10 +367,6 @@ pub fn cmdRelease(
         ack_seq_opt,
     ) catch |e| {
         common.printApiError("Clear quarantine fence record", e);
-        return quota.failExit();
-    };
-    const k_res = client.setContainmentMode(target_cid, .normal) catch |e| {
-        common.printApiError("Release child containment hold", e);
         return quota.failExit();
     };
     if (prev.mode == .jail and target_cid >= common.CID_FIRST_CHILD and
@@ -394,4 +414,16 @@ test "agent/fence: CLI declaration and mode string helpers" {
         ).?,
     );
     try t.expect(parseContainmentQueryJson(t.allocator, "{bad") == null);
+    try t.expectEqual(
+        @as(?usize, common.CID_SELF),
+        resolveReleaseTargetCid("self"),
+    );
+    try t.expectEqual(
+        @as(?usize, common.CID_SELF),
+        resolveReleaseTargetCid("1"),
+    );
+    // Fail closed to .jail when dev_fd != null and queryContainment fails.
+    var bad_cl = api.DiosixClient{ .dev_fd = -1, .open_err = null };
+    try t.expect(!checkCallerPermitted(t.allocator, &bad_cl, 2));
+    try t.expect(!checkCallerPermitted(t.allocator, &bad_cl, 0));
 }

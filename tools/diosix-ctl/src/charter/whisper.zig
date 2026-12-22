@@ -52,8 +52,8 @@ pub const WhisperMessageType = enum {
     }
 };
 
-/// Maximum Whisper payload carried in a frame. This is a fixed field width of
-/// the Whisper wire format, so longer payloads are truncated when parsed.
+/// Maximum Whisper payload carried in a frame. Payloads exceeding this limit
+/// are rejected rather than silently truncated.
 pub const WHISPER_PAYLOAD_MAX: usize = 128;
 pub const MAX_WHISPER_FRAME_BYTES: usize = 1536;
 const ASCII_PRINTABLE_MIN: u8 = 0x20;
@@ -81,6 +81,7 @@ pub fn formatWhisperFrame(
     target_cid: usize,
     payload_str: []const u8,
 ) ![]u8 {
+    if (payload_str.len > WHISPER_PAYLOAD_MAX) return error.PayloadTooLong;
     for (payload_str) |c| {
         if (c < ASCII_PRINTABLE_MIN or c == ASCII_DEL) {
             return error.InvalidWhisperPayload;
@@ -109,6 +110,7 @@ pub fn parseWhisperFrame(raw: []const u8) !WhisperFrame {
     const sender_str = it.next() orelse return error.InvalidWhisperFrame;
     const target_str = it.next() orelse return error.InvalidWhisperFrame;
     const payload_str = it.rest();
+    if (payload_str.len > WHISPER_PAYLOAD_MAX) return error.PayloadTooLong;
 
     const sender_cid = try std.fmt.parseInt(usize, sender_str, 10);
     const target_cid = try std.fmt.parseInt(usize, target_str, 10);
@@ -164,6 +166,198 @@ fn resolveDefaultSenderCid(
     return common.CID_FIRST_CHILD;
 }
 
+fn whisperSendImpl(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+    opt_start: usize,
+    json_mode: bool,
+) !void {
+    var client = api.DiosixClient.init();
+    defer client.deinit();
+    const sender_cid: usize = resolveDefaultSenderCid(allocator, &client);
+    var target_cid: usize = 3;
+    var msg_type: WhisperMessageType = .heartbeat;
+    var payload: []const u8 = "ok";
+
+    var i: usize = opt_start;
+    while (i < args.len) : (i += 1) {
+        const span = std.mem.span(args[i]);
+        if (std.mem.eql(u8, span, "--from")) {
+            common.printStr(
+                "Error: '--from' is not supported; sender CID is " ++
+                    "authenticated by M-mode.\n",
+            );
+            return error.InvalidArgument;
+        }
+        if (std.mem.eql(u8, span, "--json") or std.mem.eql(u8, span, "-j")) {
+            continue;
+        }
+        const opt = std.meta.stringToEnum(WhisperSendOption, span) orelse {
+            if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
+        if (i + 1 >= args.len) {
+            common.printFmt("Error: {s} requires a value.\n", .{span});
+            return error.MissingArgument;
+        }
+        i += 1;
+        const val = std.mem.span(args[i]);
+        switch (opt) {
+            .@"--to" => {
+                target_cid = common.parseCid(val) catch {
+                    common.printStr("Error: Invalid --to CID.\n");
+                    return error.InvalidArgument;
+                };
+            },
+            .@"--type" => {
+                msg_type = WhisperMessageType.fromStr(val) orelse {
+                    common.printStr("Error: Unknown Whisper --type.\n");
+                    return error.InvalidArgument;
+                };
+            },
+            .@"--payload" => payload = val,
+        }
+    }
+
+    const frame = formatWhisperFrame(
+        allocator,
+        msg_type,
+        sender_cid,
+        target_cid,
+        payload,
+    ) catch |err| {
+        switch (err) {
+            error.InvalidWhisperPayload => common.printStr(
+                "Error: Whisper payload contains control characters.\n",
+            ),
+            error.PayloadTooLong => common.printStr(
+                "Error: Whisper payload exceeds 128-byte wire limit.\n",
+            ),
+            else => common.printApiError("Whisper send", err),
+        }
+        return err;
+    };
+    defer {
+        std.crypto.secureZero(u8, frame);
+        allocator.free(frame);
+    }
+    if (client.dev_fd != null) {
+        _ = client.whisperSend(target_cid, frame) catch |err| {
+            if (err == error.PermissionDenied) {
+                common.printStr(
+                    "Error: Whisper send denied by hypervisor.\n",
+                );
+            } else {
+                common.printApiError("Whisper send", err);
+            }
+            return err;
+        };
+    }
+    if (json_mode) {
+        const safe_buf = try allocator.alloc(u8, frame.len);
+        defer allocator.free(safe_buf);
+        const safe_frame = common.sanitizeJsonStr(safe_buf, frame);
+        common.printFmt(
+            "{{\"status\":\"formatted\",\"frame\":\"{s}\"}}\n",
+            .{safe_frame},
+        );
+    } else {
+        const safe_tty = try common.sanitizeForTtyAlloc(allocator, frame);
+        defer allocator.free(safe_tty);
+        common.printFmt("✓ Whisper frame: {s}\n", .{safe_tty});
+    }
+}
+
+fn whisperRecvImpl(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+    opt_start: usize,
+    json_mode: bool,
+) !void {
+    var client = api.DiosixClient.init();
+    defer client.deinit();
+    const rx_buf = allocator.alloc(u8, MAX_WHISPER_FRAME_BYTES) catch |err| {
+        common.printStr("Error: Out of memory receiving Whisper.\n");
+        return err;
+    };
+    defer {
+        std.crypto.secureZero(u8, rx_buf);
+        allocator.free(rx_buf);
+    }
+    var raw_frame: []const u8 = "";
+    var i: usize = opt_start;
+    while (i < args.len) : (i += 1) {
+        const span = std.mem.span(args[i]);
+        if (std.mem.eql(u8, span, "--json") or std.mem.eql(u8, span, "-j")) {
+            continue;
+        }
+        if (std.meta.stringToEnum(WhisperRecvOption, span) != null) {
+            if (i + 1 >= args.len) {
+                common.printStr("Error: --frame requires a value.\n");
+                return error.MissingArgument;
+            }
+            i += 1;
+            raw_frame = std.mem.span(args[i]);
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return error.InvalidArgument;
+        }
+    }
+    if (raw_frame.len == 0 and client.dev_fd != null) {
+        const n = client.whisperRecv(rx_buf) catch |err| {
+            common.printApiError("Whisper receive", err);
+            return err;
+        };
+        if (n > 0) raw_frame = rx_buf[0..n];
+    }
+    if (raw_frame.len == 0) {
+        if (json_mode) {
+            common.printStr("{\"status\":\"empty\"}\n");
+        } else {
+            common.printStr("No Whisper frames pending in M-mode queue.\n");
+        }
+        return;
+    }
+    const parsed = parseWhisperFrame(raw_frame) catch |err| {
+        common.printStr("Error: Invalid Whisper frame.\n");
+        return err;
+    };
+    if (json_mode) {
+        const safe_buf = try allocator.alloc(u8, parsed.payload().len);
+        defer allocator.free(safe_buf);
+        const safe_payload = common.sanitizeJsonStr(safe_buf, parsed.payload());
+        common.printFmt(
+            "{{\"status\":\"received\",\"type\":\"{s}\"," ++
+                "\"sender_cid\":{d},\"target_cid\":{d}," ++
+                "\"payload\":\"{s}\"}}\n",
+            .{
+                parsed.msg_type.toStr(),
+                parsed.sender_cid,
+                parsed.target_cid,
+                safe_payload,
+            },
+        );
+    } else {
+        const safe_tty = try common.sanitizeForTtyAlloc(
+            allocator,
+            parsed.payload(),
+        );
+        defer allocator.free(safe_tty);
+        common.printFmt(
+            "Whisper [{s}] CID {d} -> CID {d}: {s}\n",
+            .{
+                parsed.msg_type.toStr(),
+                parsed.sender_cid,
+                parsed.target_cid,
+                safe_tty,
+            },
+        );
+    }
+}
+
 /// CLI handler for `dsx charter whisper <send|recv>`.
 pub fn cmdCharterWhisper(
     args: []const [*:0]const u8,
@@ -172,179 +366,26 @@ pub fn cmdCharterWhisper(
 ) void {
     const allocator = std.heap.page_allocator;
     var w_op: WhisperOp = .recv;
+    var opt_start: usize = arg_start;
     if (arg_start < args.len) {
         const s = std.mem.span(args[arg_start]);
         if (!std.mem.startsWith(u8, s, "-")) {
-            w_op = std.meta.stringToEnum(WhisperOp, s) orelse .recv;
+            w_op = std.meta.stringToEnum(WhisperOp, s) orelse {
+                common.printFmt(
+                    "Error: Unknown whisper operation '{s}' " ++
+                        "(expected 'send' or 'recv').\n",
+                    .{s},
+                );
+                return common.failExit();
+            };
+            opt_start = arg_start + 1;
         }
     }
-    switch (w_op) {
-        .send => {
-            var client = api.DiosixClient.init();
-            defer client.deinit();
-            const sender_cid: usize = resolveDefaultSenderCid(
-                allocator,
-                &client,
-            );
-            var target_cid: usize = 3;
-            var msg_type: WhisperMessageType = .heartbeat;
-            var payload: []const u8 = "ok";
-
-            var i: usize = arg_start + 1;
-            while (i < args.len) : (i += 1) {
-                const span = std.mem.span(args[i]);
-                if (std.mem.eql(u8, span, "--from")) {
-                    common.printStr(
-                        "Error: '--from' is not supported; sender CID is " ++
-                            "authenticated by M-mode.\n",
-                    );
-                    return common.failExit();
-                }
-                if (std.meta.stringToEnum(WhisperSendOption, span)) |opt| {
-                    if (i + 1 < args.len) {
-                        i += 1;
-                        const val = std.mem.span(args[i]);
-                        switch (opt) {
-                            .@"--to" => {
-                                target_cid = common.parseCid(val) catch 3;
-                            },
-                            .@"--type" => {
-                                msg_type =
-                                    WhisperMessageType.fromStr(val) orelse
-                                    .heartbeat;
-                            },
-                            .@"--payload" => payload = val,
-                        }
-                    }
-                }
-            }
-
-            const frame = formatWhisperFrame(
-                allocator,
-                msg_type,
-                sender_cid,
-                target_cid,
-                payload,
-            ) catch |err| {
-                switch (err) {
-                    error.InvalidWhisperPayload => common.printStr(
-                        "Error: Whisper payload contains control " ++
-                            "characters.\n",
-                    ),
-                    else => common.printApiError("Whisper send", err),
-                }
-                return;
-            };
-            defer {
-                std.crypto.secureZero(u8, frame);
-                allocator.free(frame);
-            }
-            if (client.dev_fd != null) {
-                _ = client.whisperSend(target_cid, frame) catch |err| {
-                    if (err == error.PermissionDenied) {
-                        common.printStr(
-                            "Error: Whisper send denied by hypervisor.\n",
-                        );
-                    } else {
-                        common.printApiError("Whisper send", err);
-                    }
-                    std.process.exit(1);
-                };
-            }
-            if (json_mode) {
-                // Sanitizing only drops bytes, so the frame length bounds it.
-                const safe_buf = allocator.alloc(u8, frame.len) catch |err| {
-                    common.printApiError("Whisper send", err);
-                    return;
-                };
-                defer allocator.free(safe_buf);
-                const safe_frame = common.sanitizeJsonStr(safe_buf, frame);
-                common.printFmt(
-                    "{{\"status\":\"formatted\",\"frame\":\"{s}\"}}\n",
-                    .{safe_frame},
-                );
-            } else {
-                common.printFmt("✓ Whisper frame: {s}\n", .{frame});
-            }
-        },
-        .recv => {
-            var client = api.DiosixClient.init();
-            defer client.deinit();
-            const rx_buf = allocator.alloc(u8, MAX_WHISPER_FRAME_BYTES) catch {
-                common.printStr("Error: Out of memory receiving Whisper.\n");
-                return;
-            };
-            defer {
-                std.crypto.secureZero(u8, rx_buf);
-                allocator.free(rx_buf);
-            }
-            var raw_frame: []const u8 = "";
-            var i: usize = arg_start + 1;
-            while (i < args.len) : (i += 1) {
-                const span = std.mem.span(args[i]);
-                if (std.meta.stringToEnum(WhisperRecvOption, span) != null and
-                    i + 1 < args.len)
-                {
-                    i += 1;
-                    raw_frame = std.mem.span(args[i]);
-                }
-            }
-            if (raw_frame.len == 0 and client.dev_fd != null) {
-                const n = client.whisperRecv(rx_buf) catch 0;
-                if (n > 0) raw_frame = rx_buf[0..n];
-            }
-            if (raw_frame.len == 0) {
-                if (json_mode) {
-                    common.printStr("{\"status\":\"empty\"}\n");
-                } else {
-                    common.printStr(
-                        "No Whisper frames pending in M-mode queue.\n",
-                    );
-                }
-                return;
-            }
-            const parsed = parseWhisperFrame(raw_frame) catch {
-                common.printStr("Error: Invalid Whisper frame.\n");
-                return;
-            };
-            if (json_mode) {
-                // Sanitizing only drops bytes, so the payload length bounds it.
-                const safe_buf = allocator.alloc(
-                    u8,
-                    parsed.payload().len,
-                ) catch |err| {
-                    common.printApiError("Whisper receive", err);
-                    return;
-                };
-                defer allocator.free(safe_buf);
-                const safe_payload = common.sanitizeJsonStr(
-                    safe_buf,
-                    parsed.payload(),
-                );
-                common.printFmt(
-                    "{{\"status\":\"received\",\"type\":\"{s}\"," ++
-                        "\"sender_cid\":{d},\"target_cid\":{d}," ++
-                        "\"payload\":\"{s}\"}}\n",
-                    .{
-                        parsed.msg_type.toStr(),
-                        parsed.sender_cid,
-                        parsed.target_cid,
-                        safe_payload,
-                    },
-                );
-            } else {
-                common.printFmt(
-                    "Whisper [{s}] CID {d} -> CID {d}: {s}\n",
-                    .{
-                        parsed.msg_type.toStr(),
-                        parsed.sender_cid,
-                        parsed.target_cid,
-                        parsed.payload(),
-                    },
-                );
-            }
-        },
-    }
+    const res = switch (w_op) {
+        .send => whisperSendImpl(allocator, args, opt_start, json_mode),
+        .recv => whisperRecvImpl(allocator, args, opt_start, json_mode),
+    };
+    res catch common.failExit();
 }
 
 test "charter/whisper: Whisper Mesh consensus framing roundtrip" {
@@ -367,7 +408,7 @@ test "charter/whisper: Whisper Mesh consensus framing roundtrip" {
     try testing.expectEqualStrings("sha256:abcdef", parsed.payload());
 }
 
-test "charter/whisper: control characters in payloads are rejected" {
+test "charter/whisper: control characters and >128B payloads are rejected" {
     const result = formatWhisperFrame(
         std.testing.allocator,
         .heartbeat,
@@ -376,6 +417,17 @@ test "charter/whisper: control characters in payloads are rejected" {
         "bad\npayload",
     );
     try std.testing.expectError(error.InvalidWhisperPayload, result);
+
+    const too_long: [WHISPER_PAYLOAD_MAX + 1]u8 = @splat('a');
+    try std.testing.expectError(
+        error.PayloadTooLong,
+        formatWhisperFrame(std.testing.allocator, .heartbeat, 2, 3, &too_long),
+    );
+    const bad_raw = "whisper:v1:heartbeat:2:3:" ++ too_long;
+    try std.testing.expectError(
+        error.PayloadTooLong,
+        parseWhisperFrame(bad_raw),
+    );
 }
 
 test "charter/whisper: parseSelfManifestCid extracts [vm] cid only" {

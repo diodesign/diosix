@@ -131,7 +131,15 @@ pub fn handleInferStreamPost(
         };
         defer back.deinit(allocator);
         if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
-            ledger.abortInference(allocator, res, null);
+            _ = ledger.settleInferenceWithCost(
+                allocator,
+                cfg,
+                res,
+                back.input_tokens,
+                back.output_tokens,
+                back.actual_cost_micros,
+                null,
+            ) catch {};
             return gateway.writeJsonErr(cfd, 423, "Locked", "containment_hold");
         }
         const u = ledger.settleInferenceWithCost(
@@ -173,6 +181,7 @@ pub fn handleInferStreamPost(
 
     var acc = sse.StreamAcc{};
     defer acc.deinit(allocator);
+    const start_ms = common.nowMonotonicMs();
     var retried_auto = false;
     wget.streamModelWithRequest(
         allocator,
@@ -191,7 +200,10 @@ pub fn handleInferStreamPost(
         &acc,
     ) catch |e| blk: {
         const started = hdr_sent or acc.saw_event or acc.answer.items.len > 0;
-        if (started or fb_opt == null or e == error.ThinkingTierDenied) {
+        const over_budget = common.nowMonotonicMs() - start_ms > 150_000;
+        if (started or over_budget or fb_opt == null or
+            e == error.ThinkingTierDenied)
+        {
             settleOrAbortStream(
                 allocator,
                 cfg,

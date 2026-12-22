@@ -23,6 +23,7 @@ pub const CandidateDoc = types.Doc(CandidateList);
 pub const EvolveOptions = struct {
     candidates: u8 = 2,
     thinking: ?cfg_mod.ThinkingLevel = null,
+    problem: ?[]const u8 = null,
     dry_run: bool = false,
     allow_text_guidelines: bool = false,
     paths: store.StorePaths = .{},
@@ -259,6 +260,29 @@ fn queryJsonAlloc(
     return a.dupe(u8, g.answer);
 }
 
+fn canWriteFileOrParent(path: []const u8) bool {
+    var zb: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(path, &zb)) |pz| {
+        const rc = linux.faccessat(linux.AT.FDCWD, pz.ptr, linux.W_OK, 0);
+        if (@as(isize, @bitCast(rc)) == 0) return true;
+        if (linux.errno(rc) != .NOENT) return false;
+    }
+    const ls = std.mem.lastIndexOfScalar(u8, path, '/') orelse return true;
+    const parent = if (ls == 0) "/" else path[0..ls];
+    const pdir = common.toPathZ(parent, &zb) orelse return false;
+    const prc = linux.faccessat(linux.AT.FDCWD, pdir.ptr, linux.W_OK, 0);
+    if (@as(isize, @bitCast(prc)) == 0) return true;
+    return linux.errno(prc) == .NOENT;
+}
+
+fn sanitizeLogOp(dst: []u8, src: []const u8) []const u8 {
+    const n: usize = @min(src.len, dst.len);
+    for (src[0..n], 0..) |ch, i| {
+        dst[i] = if (ch >= 0x20 and ch < 0x7f) ch else '_';
+    }
+    return dst[0..n];
+}
+
 pub fn runEvolveRound(
     a: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -267,6 +291,11 @@ pub fn runEvolveRound(
     opts: EvolveOptions,
 ) !EvolveResult {
     var res = EvolveResult{};
+    if (!opts.dry_run and (!canWriteFileOrParent(opts.paths.overlay_path) or
+        !canWriteFileOrParent(opts.paths.sim_path)))
+    {
+        return error.AccessDenied;
+    }
     var cfg = cfg_mod.loadAgentConfig(a, net_http.isHasParent(client));
     defer cfg.deinit();
     const lkp = opts.paths.lock_path;
@@ -303,6 +332,7 @@ pub fn runEvolveRound(
             &ov_d.val,
             tr_d.val.items,
             k,
+            opts.problem,
         );
         defer a.free(pu);
         const ans = try queryJsonAlloc(a, client, pu, tier, mt, &res.usage);
@@ -323,9 +353,13 @@ pub fn runEvolveRound(
             const cop = types.parseGuidelineOp(c.op) orelse .none;
             if (best_idx < 0 and cop != .none) best_idx = @intCast(i);
         } else {
+            var op_b: [24]u8 = undefined;
             var lb: [120]u8 = undefined;
             const fmt = "[sim] screen reject op={s} reason={s}";
-            if (std.fmt.bufPrint(&lb, fmt, .{ c.op, evals[i].reason })) |lm|
+            if (std.fmt.bufPrint(&lb, fmt, .{
+                sanitizeLogOp(&op_b, c.op),
+                evals[i].reason,
+            })) |lm|
                 gateway.upstream.appendAgentLogLine(lm)
             else |_| {}
         }

@@ -12,16 +12,18 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
 const skills = @import("../../agent/skills.zig");
+const catalog = @import("../../catalog.zig");
 const charter = @import("../../charter.zig");
-const unlink = @import("../../charter/bundle/unlink.zig");
 const common = @import("../../common.zig");
 const image = @import("../../image.zig");
 const net_http = @import("../../net/http.zig");
 const confined = @import("../../storage/seed/confined.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const io = @import("io.zig");
 const profile = @import("profile.zig");
 
 pub const MAX_MISSION_GET_BYTES: usize = 256 * 1024;
+pub const pruneRevokedSkills = io.pruneRevokedSkills;
 
 pub const ManifestRespJson = struct {
     charter_id: []const u8 = "",
@@ -143,58 +145,6 @@ pub fn verifyAndWriteBundleFile(
     }
 }
 
-/// Prunes any skill directory under `<bundle_dir>/skills/` not in `allowed`.
-pub fn pruneRevokedSkills(
-    bundle_fd: i32,
-    allowed: []const []const u8,
-) void {
-    const sfd_s: isize = @bitCast(linux.openat(
-        bundle_fd,
-        "skills",
-        .{
-            .ACCMODE = .RDONLY,
-            .DIRECTORY = true,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-        },
-        0,
-    ));
-    if (sfd_s < 0) return;
-    const sfd: i32 = @intCast(sfd_s);
-    defer _ = linux.close(sfd);
-
-    var dbuf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
-    while (true) {
-        const n_s: isize = @bitCast(linux.getdents64(sfd, &dbuf, dbuf.len));
-        if (n_s <= 0) break;
-        const n: usize = @intCast(n_s);
-        var pos: usize = 0;
-        while (pos < n) {
-            const ent: *const linux.dirent64 = @ptrCast(@alignCast(&dbuf[pos]));
-            pos += ent.reclen;
-            const name_ptr: [*:0]const u8 = @ptrCast(&ent.name);
-            const nm = std.mem.sliceTo(name_ptr, 0);
-            if (std.mem.eql(u8, nm, ".") or std.mem.eql(u8, nm, "..")) {
-                continue;
-            }
-            var keep = false;
-            for (allowed) |sk| {
-                if (std.mem.eql(u8, nm, sk)) {
-                    keep = true;
-                    break;
-                }
-            }
-            if (!keep) {
-                var nz: [256]u8 = undefined;
-                if (common.toPathZ(nm, &nz)) |z| {
-                    _ = unlink.unlinkTreeAt(sfd, z.ptr, 0);
-                    _ = linux.unlinkat(sfd, z.ptr, 0);
-                }
-            }
-        }
-    }
-}
-
 fn fetchVerifiedAndWrite(
     allocator: std.mem.Allocator,
     parent_ip: u32,
@@ -255,6 +205,39 @@ fn syncSkillRefs(
             rel,
         );
     }
+}
+
+/// Verifies Steward role via M-mode (`getCharter` succeeds for child VMs ONLY
+/// when `is_steward` is set in M-mode) rather than trusting parent JSON.
+pub fn isSelfVerifiedSteward(
+    client: *api.DiosixClient,
+    claimed_role: []const u8,
+) bool {
+    if (!std.mem.eql(u8, claimed_role, "steward")) return false;
+    if (client.dev_fd == null) return false;
+    _ = client.getCharter() catch return false;
+    return true;
+}
+
+/// Resolves a mandatory pinned SHA-384 digest for `images/diosix-node.elf`
+/// from the verified Charter `[bundle]` or `OFFICIAL_CATALOG` (`GAP-085`).
+pub fn resolvePinnedNodeImageSha384(
+    ch_parsed: *const charter.ParsedCharter,
+) ?[]const u8 {
+    for (ch_parsed.bundle_files[0..ch_parsed.bundle_file_count]) |*e| {
+        if (std.mem.eql(u8, e.path(), "images/diosix-node.elf")) {
+            const hex = e.hex();
+            if (catalog.isValidSha384Hex(hex)) return hex;
+        }
+    }
+    for (catalog.OFFICIAL_CATALOG) |entry| {
+        if (std.mem.eql(u8, entry.id, "diosix-node") and
+            catalog.isValidSha384Hex(entry.sha384))
+        {
+            return entry.sha384;
+        }
+    }
+    return null;
 }
 
 /// Fetches and cryptographically verifies scoped mission files from parent.
@@ -391,9 +374,9 @@ pub fn syncFromParentMission(
         syncSkillRefs(allocator, parent_ip, ch_parsed, bfd, sk_name);
     }
 
-    // DSX-055 / C3-2: propagate verified depth-2 unit prompts, startup scripts,
-    // swarm.toml, and root-owned diosix-node.elf to authorized Stewards.
-    if (std.mem.eql(u8, parsed.value.role, "steward")) {
+    // DSX-055 / GAP-085: verify Steward role with M-mode (not parent JSON) and
+    // require a pinned SHA-384 digest before staging diosix-node.elf.
+    if (isSelfVerifiedSteward(client, parsed.value.role)) {
         for (ch_parsed.bundle_files[0..ch_parsed.bundle_file_count]) |entry| {
             const rel = entry.path();
             if (!profile.isStewardPropagableRel(rel)) continue;
@@ -416,18 +399,13 @@ pub fn syncFromParentMission(
         if (linux.geteuid() == 0 and
             !common.fileExistsPath(sysconfig.DEFAULT_GUEST_IMAGE_PATH))
         {
-            var img_hex: ?[]const u8 = null;
-            for (ch_parsed.bundle_files[0..ch_parsed.bundle_file_count]) |*e| {
-                if (std.mem.eql(u8, e.path(), "images/diosix-node.elf")) {
-                    img_hex = e.hex();
-                    break;
-                }
+            if (resolvePinnedNodeImageSha384(ch_parsed)) |img_hex| {
+                image.fetchAndStageStewardNodeImage(
+                    parent_ip,
+                    sysconfig.DEFAULT_IMAGES_DIR,
+                    img_hex,
+                ) catch {};
             }
-            image.fetchAndStageStewardNodeImage(
-                parent_ip,
-                sysconfig.DEFAULT_IMAGES_DIR,
-                img_hex,
-            ) catch {};
         }
     }
 }
@@ -450,6 +428,7 @@ test "pkg/mission/sync: DSX-055 digest verification and revoked skill pruning" {
     );
     pc.bundle_files[0].sha384_hex = good_hex;
 
+    const unlink = @import("../../charter/bundle/unlink.zig");
     const dir = ".zig-cache/test-dsx055-sync";
     common.ensureDirRecursive(dir);
     defer unlink.unlinkTree(dir);
@@ -483,4 +462,18 @@ test "pkg/mission/sync: DSX-055 digest verification and revoked skill pruning" {
     pruneRevokedSkills(bfd, &.{"keep-skill"});
     try t.expect(common.fileExistsPath(dir ++ "/skills/keep-skill/SKILL.md"));
     try t.expect(!common.fileExistsPath(dir ++ "/skills/old-skill/SKILL.md"));
+
+    // GAP-085: M-mode Steward verification & pinned SHA-384 fail closed.
+    var no_hv = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(!isSelfVerifiedSteward(&no_hv, "steward"));
+    try t.expect(!isSelfVerifiedSteward(&no_hv, "unit"));
+    try t.expect(resolvePinnedNodeImageSha384(pc) == null);
+    pc.bundle_file_count = 2;
+    common.setFixedBuf(
+        &pc.bundle_files[1].path_buf,
+        &pc.bundle_files[1].path_len,
+        "images/diosix-node.elf",
+    );
+    pc.bundle_files[1].sha384_hex = good_hex;
+    try t.expectEqualStrings(&good_hex, resolvePinnedNodeImageSha384(pc).?);
 }

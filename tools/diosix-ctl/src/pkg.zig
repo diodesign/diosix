@@ -4,12 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("api.zig");
 const common = @import("common.zig");
 const net_http = @import("net/http.zig");
 const sysconfig = @import("sysconfig.zig");
+const pkg_acl = @import("pkg/acl.zig");
 const pkg_index = @import("pkg/index.zig");
 const pkg_policy = @import("pkg/policy.zig");
 const pkg_server = @import("pkg/server.zig");
@@ -18,6 +18,7 @@ const restart_state = @import("vm/restart/state.zig");
 pub const policy = pkg_policy;
 pub const index = pkg_index;
 pub const server = pkg_server;
+pub const resolveChildTargetCid = pkg_acl.resolveChildTargetCid;
 
 const PkgSubcmd = enum {
     status,
@@ -42,24 +43,6 @@ const ServeOption = enum {
     @"--json",
     @"-j",
 };
-
-pub fn resolveChildTargetCid(target: []const u8) ?usize {
-    const parsed = std.fmt.parseInt(usize, target, 10) catch 0;
-    if (common.readBinaryFile(
-        common.GUEST_REGISTRY_PATH,
-        common.MAX_MANIFEST_SIZE,
-    )) |raw| {
-        defer common.unmapBinaryFile(raw);
-        var it = common.GuestRegistryIter.init(raw);
-        while (it.next()) |entry| {
-            if (common.matchTarget(target, parsed, entry.cid, entry.name)) {
-                return entry.cid;
-            }
-        }
-    } else |_| {}
-    if (parsed >= common.CID_FIRST_CHILD) return parsed;
-    return null;
-}
 
 fn countApkFiles(dir_path: []const u8) usize {
     var reader = common.DirReader.open(dir_path) orelse return 0;
@@ -110,14 +93,16 @@ fn cmdStatus(
     ) catch return;
     defer allocator.free(deny_s);
 
-    const seed_dir = sysconfig.DEFAULT_APK_SEED_DIR ++ "/" ++
-        sysconfig.DEFAULT_APK_BRANCH ++ "/" ++
-        sysconfig.DEFAULT_APK_REPO ++ "/riscv64";
-    const cache_dir = sysconfig.DEFAULT_PKG_CACHE_DIR ++ "/" ++
-        sysconfig.DEFAULT_APK_BRANCH ++ "/" ++
-        sysconfig.DEFAULT_APK_REPO ++ "/riscv64";
-    const seed_cnt = countApkFiles(seed_dir);
-    const cache_cnt = countApkFiles(cache_dir);
+    const seed_main = sysconfig.DEFAULT_APK_SEED_DIR ++ "/" ++
+        sysconfig.DEFAULT_APK_BRANCH ++ "/main/riscv64";
+    const seed_comm = sysconfig.DEFAULT_APK_SEED_DIR ++ "/" ++
+        sysconfig.DEFAULT_APK_BRANCH ++ "/community/riscv64";
+    const cache_main = sysconfig.DEFAULT_PKG_CACHE_DIR ++ "/" ++
+        sysconfig.DEFAULT_APK_BRANCH ++ "/main/riscv64";
+    const cache_comm = sysconfig.DEFAULT_PKG_CACHE_DIR ++ "/" ++
+        sysconfig.DEFAULT_APK_BRANCH ++ "/community/riscv64";
+    const seed_cnt = countApkFiles(seed_main) + countApkFiles(seed_comm);
+    const cache_cnt = countApkFiles(cache_main) + countApkFiles(cache_comm);
     const upstream = if (has_parent)
         "http://diosix-parent:8080"
     else
@@ -171,14 +156,17 @@ fn cmdPolicy(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     initial_json: bool,
-) void {
+) !void {
     var target: []const u8 = "self";
     var json_flag = initial_json;
     for (args[1..]) |raw| {
         const s = std.mem.span(raw);
         if (common.isJsonFlag(s)) {
             json_flag = true;
-        } else if (!std.mem.startsWith(u8, s, "-")) {
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.PkgCliFailed;
+        } else {
             target = s;
         }
     }
@@ -188,29 +176,27 @@ fn cmdPolicy(
     else
         resolveChildTargetCid(target) orelse {
             common.printFmt("Error: Unknown VM '{s}'.\n", .{target});
-            return;
+            return error.PkgCliFailed;
         };
 
     var pol = pkg_policy.loadGuestManifestPolicy(
         allocator,
         client,
         cid,
-    ) catch |err| return common.printApiError("Read package policy", err);
+    ) catch |err| {
+        common.printApiError("Read package policy", err);
+        return error.PkgCliFailed;
+    };
     defer pol.deinit(allocator);
-    const allow_s = pkg_policy.formatPolicyAllowValue(allocator, &pol) catch
-        return;
+    const allow_s = try pkg_policy.formatPolicyAllowValue(allocator, &pol);
     defer allocator.free(allow_s);
-    const deny_s = pkg_policy.formatCsv(
-        allocator,
-        pol.deny.items,
-        "none",
-    ) catch return;
+    const deny_s = try pkg_policy.formatCsv(allocator, pol.deny.items, "none");
     defer allocator.free(deny_s);
 
     if (json_flag) {
-        const ae = common.escapeJsonAlloc(allocator, allow_s) catch return;
+        const ae = try common.escapeJsonAlloc(allocator, allow_s);
         defer allocator.free(ae);
-        const de = common.escapeJsonAlloc(allocator, deny_s) catch return;
+        const de = try common.escapeJsonAlloc(allocator, deny_s);
         defer allocator.free(de);
         common.printFmt(
             "{{\"cid\":{d},\"allow\":\"{s}\",\"deny\":\"{s}\"}}\n",
@@ -223,186 +209,22 @@ fn cmdPolicy(
     });
 }
 
-fn persistPkgSidecar(
-    alloc: std.mem.Allocator,
-    cid: usize,
-    allow_csv: ?[]const u8,
-    deny_csv: ?[]const u8,
-) void {
-    if (builtin.is_test or cid < common.CID_FIRST_CHILD) return;
-    var b: [common.MAX_PATH_LEN]u8 = undefined;
-    const sp = restart_state.sidecarPath(cid, &b) orelse return;
-    restart_state.patchSidecarAtPath(
-        alloc,
-        sp,
-        .{ .pkg_allow = allow_csv, .pkg_deny = deny_csv },
-    ) catch {};
-}
-
-fn failExit() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
-}
-
-fn cmdAllow(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    args: []const [*:0]const u8,
-) void {
-    if (args.len < 3) {
-        common.printStr("Usage: dsx pkg allow <vm|cid> <*|none|pkg1,pkg2>\n");
-        return;
-    }
-    const target = std.mem.span(args[1]);
-    const csv = common.trimWhitespace(std.mem.span(args[2]));
-    const cid = resolveChildTargetCid(target) orelse {
-        common.printFmt("Error: Unknown child VM '{s}'.\n", .{target});
-        return failExit();
-    };
-    if (!pkg_policy.isValidPkgListCsv(csv, true)) {
-        common.printFmt("Error: Invalid package list '{s}'.\n", .{csv});
-        return failExit();
-    }
-
-    var req_allow: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (req_allow.items) |it| allocator.free(it);
-        req_allow.deinit(allocator);
-    }
-    const req_allow_all = std.mem.eql(u8, csv, "*");
-    if (!req_allow_all) {
-        pkg_policy.parseCsvIntoList(allocator, csv, &req_allow) catch return;
-    }
-
-    var self_pol = pkg_policy.loadGuestManifestPolicy(
-        allocator,
-        client,
-        common.CID_SELF,
-    ) catch |err| return common.printApiError("Read own policy", err);
-    defer self_pol.deinit(allocator);
-    var child_pol = pkg_policy.loadGuestManifestPolicy(
-        allocator,
-        client,
-        cid,
-    ) catch |err| return common.printApiError("Read child policy", err);
-    defer child_pol.deinit(allocator);
-
-    var filtered_deny: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (filtered_deny.items) |it| allocator.free(it);
-        filtered_deny.deinit(allocator);
-    }
-    for (child_pol.deny.items) |d| {
-        if (!pkg_policy.containsPkg(req_allow.items, d)) {
-            const cpy = allocator.dupe(u8, d) catch return;
-            filtered_deny.append(allocator, cpy) catch return;
-        }
-    }
-    const eff_deny = pkg_policy.mergeDenyCsv(
-        allocator,
-        self_pol.deny.items,
-        filtered_deny.items,
-    ) catch return;
-    defer allocator.free(eff_deny);
-
-    var deny_check: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (deny_check.items) |it| allocator.free(it);
-        deny_check.deinit(allocator);
-    }
-    pkg_policy.parseCsvIntoList(allocator, eff_deny, &deny_check) catch return;
-
-    if (!pkg_policy.isWithinParentCeiling(
-        &self_pol,
-        req_allow_all,
-        req_allow.items,
-        deny_check.items,
-    )) {
-        common.printStr(
-            "Error: Requested allow list exceeds parent's own " ++
-                "package ceiling.\n",
-        );
-        return failExit();
-    }
-
-    pkg_policy.updateChildPkgHeaders(
-        allocator,
-        client,
-        cid,
-        csv,
-        eff_deny,
-    ) catch |err| {
-        common.printApiError("Update child package policy", err);
-        return failExit();
-    };
-    persistPkgSidecar(allocator, cid, csv, eff_deny);
-    common.printFmt("✓ Child CID {d} package allowlist set to '{s}'.\n", .{
-        cid, csv,
-    });
-}
-
-fn cmdDeny(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    args: []const [*:0]const u8,
-) void {
-    if (args.len < 3) {
-        common.printStr("Usage: dsx pkg deny <vm|cid> <none|pkg1,pkg2>\n");
-        return;
-    }
-    const target = std.mem.span(args[1]);
-    const csv = common.trimWhitespace(std.mem.span(args[2]));
-    const cid = resolveChildTargetCid(target) orelse {
-        common.printFmt("Error: Unknown child VM '{s}'.\n", .{target});
-        return failExit();
-    };
-    if (!pkg_policy.isValidPkgListCsv(csv, false)) {
-        common.printFmt("Error: Invalid deny package list '{s}'.\n", .{csv});
-        return failExit();
-    }
-
-    var self_pol = pkg_policy.loadGuestManifestPolicy(
-        allocator,
-        client,
-        common.CID_SELF,
-    ) catch |err| return common.printApiError("Read own policy", err);
-    defer self_pol.deinit(allocator);
-    var req_deny: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (req_deny.items) |it| allocator.free(it);
-        req_deny.deinit(allocator);
-    }
-    pkg_policy.parseCsvIntoList(allocator, csv, &req_deny) catch return;
-
-    const merged = pkg_policy.mergeDenyCsv(
-        allocator,
-        self_pol.deny.items,
-        req_deny.items,
-    ) catch return;
-    defer allocator.free(merged);
-
-    pkg_policy.updateChildPkgHeaders(
-        allocator,
-        client,
-        cid,
-        null,
-        merged,
-    ) catch |err| {
-        common.printApiError("Update child deny policy", err);
-        return failExit();
-    };
-    persistPkgSidecar(allocator, cid, null, merged);
-    common.printFmt("✓ Child CID {d} package denylist set to '{s}'.\n", .{
-        cid, merged,
-    });
-}
-
 pub fn cmdPkg(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
+    cmdPkgImpl(client, args) catch |err| {
+        if (err == error.PkgCliFailed) return common.failExit();
+        return err;
+    };
+}
+
+fn cmdPkgImpl(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (args.len == 0) return printPkgUsage();
     const allocator = std.heap.page_allocator;
-    const sub = std.meta.stringToEnum(
-        PkgSubcmd,
-        std.mem.span(args[0]),
-    ) orelse return printPkgUsage();
+    const sub_raw = std.mem.span(args[0]);
+    const sub = std.meta.stringToEnum(PkgSubcmd, sub_raw) orelse {
+        common.printFmt("Error: Unknown pkg subcommand '{s}'.\n", .{sub_raw});
+        printPkgUsage();
+        return error.PkgCliFailed;
+    };
 
     var json_flag = false;
     var port: u16 = sysconfig.DEFAULT_PKG_PORT;
@@ -411,41 +233,59 @@ pub fn cmdPkg(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     var repo: []const u8 = sysconfig.DEFAULT_APK_REPO;
     var arch: []const u8 = "riscv64";
 
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(ServeOption, s) orelse continue;
-        switch (opt) {
-            .@"--json", .@"-j" => json_flag = true,
-            .@"--daemon", .@"-d" => daemon = true,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_PKG_PORT;
-            },
-            .@"--branch" => if (i + 1 < args.len) {
-                i += 1;
-                branch = std.mem.span(args[i]);
-            },
-            .@"--repo" => if (i + 1 < args.len) {
-                i += 1;
-                repo = std.mem.span(args[i]);
-            },
-            .@"--arch" => if (i + 1 < args.len) {
-                i += 1;
-                arch = std.mem.span(args[i]);
-            },
+    if (sub == .status or sub == .sync or sub == .serve) {
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const s = std.mem.span(args[i]);
+            const opt = std.meta.stringToEnum(ServeOption, s) orelse {
+                common.printFmt("Error: Unknown pkg option '{s}'.\n", .{s});
+                return error.PkgCliFailed;
+            };
+            switch (opt) {
+                .@"--json", .@"-j" => json_flag = true,
+                .@"--daemon", .@"-d" => daemon = true,
+                .@"--port", .@"-p" => {
+                    if (i + 1 >= args.len) {
+                        common.printStr("Error: '--port' requires a port.\n");
+                        return error.PkgCliFailed;
+                    }
+                    i += 1;
+                    const pv = std.fmt.parseInt(
+                        u16,
+                        std.mem.span(args[i]),
+                        10,
+                    ) catch 0;
+                    if (pv == 0) {
+                        common.printStr("Error: Invalid '--port' value.\n");
+                        return error.PkgCliFailed;
+                    }
+                    port = pv;
+                },
+                .@"--branch", .@"--repo", .@"--arch" => {
+                    if (i + 1 >= args.len) {
+                        common.printFmt("Error: '{s}' requires a value.\n", .{
+                            s,
+                        });
+                        return error.PkgCliFailed;
+                    }
+                    i += 1;
+                    const v = std.mem.span(args[i]);
+                    switch (opt) {
+                        .@"--branch" => branch = v,
+                        .@"--repo" => repo = v,
+                        .@"--arch" => arch = v,
+                        else => unreachable,
+                    }
+                },
+            }
         }
     }
 
     switch (sub) {
         .status => cmdStatus(allocator, client, json_flag),
-        .policy => cmdPolicy(allocator, client, args, json_flag),
-        .allow => cmdAllow(allocator, client, args),
-        .deny => cmdDeny(allocator, client, args),
+        .policy => try cmdPolicy(allocator, client, args, json_flag),
+        .allow => try pkg_acl.cmdAllow(allocator, client, args),
+        .deny => try pkg_acl.cmdDeny(allocator, client, args),
         .sync => {
             const rp = pkg_server.RepoPath{
                 .branch = branch,
@@ -461,14 +301,14 @@ pub fn cmdPkg(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 port,
             ) catch |err| {
                 common.printApiError("Sync APKINDEX", err);
-                return failExit();
+                return error.PkgCliFailed;
             };
             defer allocator.free(p);
             common.printFmt("✓ Synced APKINDEX to {s}\n", .{p});
         },
         .serve => pkg_server.runServer(client, port, daemon) catch |err| {
             common.printApiError("Start APK proxy", err);
-            return failExit();
+            return error.PkgCliFailed;
         },
         .help, .@"--help", .@"-h" => printPkgUsage(),
     }
@@ -476,6 +316,7 @@ pub fn cmdPkg(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
 test "pkg: submodule declarations compile cleanly" {
     std.testing.refAllDecls(@This());
+    _ = pkg_acl;
     _ = policy;
     _ = index;
     _ = server;

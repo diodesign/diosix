@@ -147,12 +147,18 @@ def run_child_console(ssh_argv_prefix, vm_name, remote_cmd, timeout=90):
             if re.search(r"(^|\n)[^\n]*# $", txt_clean):
                 break
 
+        # Let busybox ash's ask_terminal (\x1b[6n) timeout settle so it never
+        # consumes the leading bytes of the framed command under TCG load.
+        time.sleep(0.35)
+        while _drain_stream(proc.stdout, raw, 0.05):
+            pass
+
         raw.clear()
         framed_bytes = framed.encode("utf-8")
-        for off in range(0, len(framed_bytes), 64):
-            proc.stdin.write(framed_bytes[off : off + 64])
+        for off in range(0, len(framed_bytes), 32):
+            proc.stdin.write(framed_bytes[off : off + 32])
             proc.stdin.flush()
-            time.sleep(0.02)
+            time.sleep(0.03)
 
         dead = time.monotonic() + timeout
         while time.monotonic() < dead:

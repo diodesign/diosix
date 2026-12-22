@@ -8,16 +8,13 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const charter_crypto = @import("../../charter/crypto.zig");
 const common = @import("../../common.zig");
-const passkey = @import("../../passkey.zig");
 const sysconfig = @import("../../sysconfig.zig");
 
 pub const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 pub const MLKem1024 = std.crypto.kem.ml_kem.MLKem1024;
 
 pub const SIGN_SEED_BYTES: usize = charter_crypto.PRIV_SEED_BYTES;
-pub const SIGN_SEED_HEX_LEN: usize = SIGN_SEED_BYTES * 2;
 pub const KEM_SEED_BYTES: usize = MLKem1024.seed_length;
-pub const KEM_SEED_HEX_LEN: usize = KEM_SEED_BYTES * 2;
 pub const KEM_PUBKEY_LEN: usize = MLKem1024.PublicKey.encoded_length;
 pub const KEM_PUBKEY_HEX_LEN: usize = KEM_PUBKEY_LEN * 2;
 pub const KEM_CT_LEN: usize = MLKem1024.ciphertext_length;
@@ -70,10 +67,11 @@ fn writeHexFile(path: []const u8, bytes: []const u8, private: bool) !void {
     }
     _ = common.bytesToHex(bytes, buf[0 .. bytes.len * 2]);
     buf[bytes.len * 2] = '\n';
-    common.ensureParentDir(path);
     if (private) {
+        common.ensurePrivateParentDir(path);
         try common.writePrivateFile(path, buf);
     } else {
+        common.ensureParentDir(path);
         try common.writeFile(path, buf);
     }
 }

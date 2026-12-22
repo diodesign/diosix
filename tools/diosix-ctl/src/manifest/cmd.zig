@@ -7,11 +7,9 @@ const std = @import("std");
 const api = @import("../api.zig");
 const manifest = @import("../manifest.zig");
 const common = @import("../common.zig");
-const sysconfig = @import("../sysconfig.zig");
+const ops = @import("cmd/ops.zig");
 const stage = @import("stage.zig");
 
-const CID_PARENT = common.CID_PARENT;
-const CID_SELF = common.CID_SELF;
 const CID_FIRST_CHILD = common.CID_FIRST_CHILD;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const printStr = common.printStr;
@@ -20,62 +18,37 @@ const parseCid = common.parseCid;
 const printApiError = common.printApiError;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
-const writeFile = common.writeFile;
+const printErr = ops.printErr;
 
 const ManifestSubcommand = enum { show, validate, prune, set, resolve, route };
-const ManifestShowOption = enum {
-    @"--file",
-    @"-f",
-    @"--hypervisor",
-    @"--hv",
-    @"--cid",
-    @"-c",
-};
-const ManifestPruneOption = enum {
-    @"--domain",
-    @"-d",
-    @"-o",
-    @"--out",
-    @"--cid",
-    @"-c",
-    @"--parent",
-    @"-p",
-};
 const ManifestResolveOption = enum { @"--manifest", @"-m" };
 
-fn readLocalManifest(sys_path: []const u8) ?[]u8 {
-    return readBinaryFile(
-        sysconfig.DEFAULT_LOCAL_MANIFEST_PATH,
-        MAX_MANIFEST_SIZE,
-    ) catch readBinaryFile(sys_path, MAX_MANIFEST_SIZE) catch null;
-}
-
-fn printErr(prefix: []const u8, err: anyerror) void {
-    printStr(prefix);
-    printStr(@errorName(err));
-    printStr("\n");
-}
-
-fn printManifestText(content: []const u8) void {
-    printStr(content);
-    if (content.len > 0 and content[content.len - 1] != '\n') {
-        printStr("\n");
+fn isSystemManifestText(content: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw| {
+        const line = common.trimWhitespace(raw);
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.eql(u8, line, "[system]") or
+            std.mem.startsWith(u8, line, "[domains.") or
+            std.mem.startsWith(u8, line, "[subtrees."))
+        {
+            return true;
+        }
     }
-}
-
-/// Prints the manifest the hypervisor holds for `target_cid`. Returns false
-/// when the hypervisor has no manifest attached to that VM.
-fn printHvManifest(client: *api.DiosixClient, target_cid: usize) !bool {
-    const allocator = std.heap.page_allocator;
-    const m_buf = try allocator.alloc(u8, MAX_MANIFEST_SIZE);
-    defer allocator.free(m_buf);
-    const actual_len = try client.getManifest(target_cid, m_buf);
-    if (actual_len == 0) return false;
-    printManifestText(m_buf[0..@min(actual_len, m_buf.len)]);
-    return true;
+    return false;
 }
 
 pub fn cmdManifest(
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) !void {
+    cmdManifestImpl(client, args) catch |err| {
+        if (err == error.ManifestCliFailed) return common.failExit();
+        return err;
+    };
+}
+
+fn cmdManifestImpl(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
 ) !void {
@@ -101,78 +74,75 @@ pub fn cmdManifest(
                 "Available: show, validate, prune, resolve, set\n",
             .{subcmd},
         );
-        return;
+        return error.ManifestCliFailed;
     };
 
     switch (cmd) {
-        .show => cmdManifestShow(client, exe_name, args),
+        .show => try ops.cmdManifestShow(client, exe_name, args),
         .validate => {
             if (args.len < 2) {
                 printFmt(
                     "Usage: {s} manifest validate <path/to/manifest.toml>\n",
                     .{exe_name},
                 );
-                return;
+                return error.ManifestCliFailed;
             }
             const fp = std.mem.span(args[1]);
             const content = readBinaryFile(fp, MAX_MANIFEST_SIZE) catch |err| {
                 printErr("Failed to read manifest file: ", err);
-                return;
+                return error.ManifestCliFailed;
             };
             defer unmapBinaryFile(content);
 
-            const is_sys = std.mem.indexOf(u8, content, "[system]") != null or
-                std.mem.indexOf(u8, content, "[domains.") != null or
-                std.mem.indexOf(u8, content, "[subtrees.") != null;
-            if (is_sys) {
+            if (isSystemManifestText(content)) {
                 const parse_fn = manifest.parseSystemManifest;
                 var sys = parse_fn(allocator, content) catch |err| {
                     printErr("System manifest parse error: ", err);
-                    return;
+                    return error.ManifestCliFailed;
                 };
                 defer sys.deinit();
                 manifest.validateSystemManifest(&sys) catch |err| {
                     printErr("System manifest validation failed: ", err);
-                    return;
+                    return error.ManifestCliFailed;
                 };
                 printStr("✓ System manifest is valid.\n");
             } else {
                 const parse_fn = manifest.parseChildManifest;
                 var child = parse_fn(allocator, content) catch |err| {
                     printErr("Child manifest parse error: ", err);
-                    return;
+                    return error.ManifestCliFailed;
                 };
                 defer child.deinit();
                 manifest.validateChildManifest(&child) catch |err| {
                     printErr("Child manifest validation failed: ", err);
-                    return;
+                    return error.ManifestCliFailed;
                 };
                 printStr("✓ Child VM manifest is valid.\n");
             }
         },
-        .prune => cmdManifestPrune(allocator, exe_name, args),
+        .prune => try ops.cmdManifestPrune(allocator, exe_name, args),
         .set => {
             if (args.len < 3) {
                 printFmt(
                     "Usage: {s} manifest set <target_cid> <manifest.toml>\n",
                     .{exe_name},
                 );
-                return;
+                return error.ManifestCliFailed;
             }
             const target_cid = parseCid(std.mem.span(args[1])) catch {
                 printStr("Error: Invalid target CID\n");
-                return;
+                return error.ManifestCliFailed;
             };
-            if (target_cid == CID_PARENT or target_cid == 0) {
+            if (target_cid < CID_FIRST_CHILD) {
                 printStr(
-                    "Error: Cannot stage manifest for parent VM (CID 0).\n",
+                    "Error: Manifest staging requires a child CID (>= 2).\n",
                 );
-                return;
+                return error.ManifestCliFailed;
             }
             const fp = std.mem.span(args[2]);
             const content = readBinaryFile(fp, MAX_MANIFEST_SIZE) catch |err| {
                 printErr("Failed to read manifest file: ", err);
-                return common.failExit();
+                return error.ManifestCliFailed;
             };
             defer unmapBinaryFile(content);
 
@@ -182,12 +152,31 @@ pub fn cmdManifest(
                 content,
             ) catch |err| {
                 printErr("Manifest validation failed: ", err);
-                return common.failExit();
+                return error.ManifestCliFailed;
             };
 
-            client.setManifest(target_cid, content) catch |err| {
+            var merged_opt: ?[]u8 = null;
+            defer if (merged_opt) |m| allocator.free(m);
+            if (client.dev_fd != null) {
+                const ebuf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch
+                    return error.ManifestCliFailed;
+                defer allocator.free(ebuf);
+                if (client.getManifest(target_cid, ebuf)) |elen| {
+                    merged_opt = stage.preserveParentManagedHeadersAlloc(
+                        allocator,
+                        ebuf[0..elen],
+                        content,
+                    ) catch |err| {
+                        printErr("Preserve parent headers failed: ", err);
+                        return error.ManifestCliFailed;
+                    };
+                } else |_| {}
+            }
+            const payload = merged_opt orelse content;
+
+            client.setManifest(target_cid, payload) catch |err| {
                 printApiError("Set manifest", err);
-                return common.failExit();
+                return error.ManifestCliFailed;
             };
             printFmt(
                 "✓ Manifest successfully staged in hypervisor for CID {d}\n",
@@ -201,187 +190,29 @@ pub fn cmdManifest(
                         "[--manifest <file.toml>]\n",
                     .{exe_name},
                 );
-                return;
+                return error.ManifestCliFailed;
             }
             const service_name = std.mem.span(args[1]);
             var m_path: ?[]const u8 = null;
-            for (args[2..], 2..) |arg, i| {
-                const span = std.mem.span(arg);
-                const is_opt =
-                    std.meta.stringToEnum(ManifestResolveOption, span) != null;
-                if (is_opt and args.len > i + 1) {
-                    m_path = std.mem.span(args[i + 1]);
+            var i: usize = 2;
+            while (i < args.len) : (i += 1) {
+                const span = std.mem.span(args[i]);
+                if (std.meta.stringToEnum(ManifestResolveOption, span) !=
+                    null)
+                {
+                    if (i + 1 >= args.len) {
+                        printStr("Error: '--manifest' requires a file path.\n");
+                        return error.ManifestCliFailed;
+                    }
+                    i += 1;
+                    m_path = std.mem.span(args[i]);
+                } else if (std.mem.startsWith(u8, span, "-")) {
+                    printFmt("Error: Unknown option '{s}'.\n", .{span});
+                    return error.ManifestCliFailed;
                 }
             }
-            try cmdResolve(client, service_name, m_path);
+            try ops.cmdResolveImpl(client, service_name, m_path);
         },
-    }
-}
-
-fn cmdManifestShow(
-    client: *api.DiosixClient,
-    exe_name: []const u8,
-    args: []const [*:0]const u8,
-) void {
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    var file_path: ?[]const u8 = null;
-    var use_hv: bool = false;
-    var target_cid: usize = CID_SELF;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const span = std.mem.span(args[i]);
-        if (std.meta.stringToEnum(ManifestShowOption, span)) |opt| {
-            switch (opt) {
-                .@"--file", .@"-f" => {
-                    if (i + 1 >= args.len) {
-                        printStr("Error: '--file' requires a file path.\n");
-                        return;
-                    }
-                    i += 1;
-                    file_path = std.mem.span(args[i]);
-                },
-                .@"--hypervisor", .@"--hv" => use_hv = true,
-                .@"--cid", .@"-c" => {
-                    if (i + 1 >= args.len) {
-                        printStr("Error: '--cid' requires a CID value.\n");
-                        return;
-                    }
-                    i += 1;
-                    target_cid = parseCid(std.mem.span(args[i])) catch CID_SELF;
-                },
-            }
-        } else if (std.mem.startsWith(u8, span, "-")) {
-            printFmt(
-                "Error: Unknown option '{s}'. Usage: {s} manifest show " ++
-                    "[--file <path>] [--hv] [--cid <cid>]\n",
-                .{ span, exe_name },
-            );
-            return;
-        }
-    }
-
-    if (file_path) |fp| {
-        const content = readBinaryFile(fp, MAX_MANIFEST_SIZE) catch |err| {
-            printErr("Failed to read manifest file: ", err);
-            return;
-        };
-        defer unmapBinaryFile(content);
-        printManifestText(content);
-    } else if (use_hv) {
-        const printed = printHvManifest(client, target_cid) catch |err| {
-            printApiError("Get hypervisor manifest", err);
-            return;
-        };
-        if (!printed) {
-            printStr("# (No manifest attached to this VM in hypervisor)\n");
-        }
-    } else if (readLocalManifest(sys_cfg.systemManifestPath())) |content| {
-        defer unmapBinaryFile(content);
-        printManifestText(content);
-    } else {
-        if (printHvManifest(client, target_cid)) |printed| {
-            if (printed) return;
-        } else |_| {}
-        printStr(
-            "No manifest found at /etc/diosix/manifest.toml " ++
-                "or in hypervisor.\n",
-        );
-    }
-}
-
-fn cmdManifestPrune(
-    allocator: std.mem.Allocator,
-    exe_name: []const u8,
-    args: []const [*:0]const u8,
-) void {
-    if (args.len < 2) {
-        printFmt(
-            "Usage: {s} manifest prune <system.toml> --domain <name> " ++
-                "[-o <out.toml>] [--cid <cid>]\n",
-            .{exe_name},
-        );
-        return;
-    }
-    const sys_path = std.mem.span(args[1]);
-    var domain_name: ?[]const u8 = null;
-    var out_file: ?[]const u8 = null;
-    var child_cid: usize = CID_FIRST_CHILD;
-    var parent_cid: usize = CID_SELF;
-
-    var i: usize = 2;
-    while (i < args.len) : (i += 1) {
-        const span = std.mem.span(args[i]);
-        if (std.meta.stringToEnum(ManifestPruneOption, span)) |opt| {
-            if (i + 1 >= args.len) {
-                printStr("Error: Option requires a value.\n");
-                return;
-            }
-            i += 1;
-            const val = std.mem.span(args[i]);
-            switch (opt) {
-                .@"--domain", .@"-d" => domain_name = val,
-                .@"-o", .@"--out" => out_file = val,
-                .@"--cid", .@"-c" => {
-                    child_cid = parseCid(val) catch CID_FIRST_CHILD;
-                },
-                .@"--parent", .@"-p" => {
-                    parent_cid = parseCid(val) catch CID_SELF;
-                },
-            }
-        } else if (std.mem.startsWith(u8, span, "-")) {
-            printFmt(
-                "Error: Unknown option '{s}'. Usage: {s} manifest prune " ++
-                    "<sys.toml> --domain <name> [-o <out.toml>] [--cid <c>]\n",
-                .{ span, exe_name },
-            );
-            return;
-        }
-    }
-
-    const dom = domain_name orelse {
-        printStr("Error: --domain <name> is required for prune.\n");
-        return;
-    };
-
-    const content = readBinaryFile(sys_path, MAX_MANIFEST_SIZE) catch |err| {
-        printErr("Failed to read system manifest: ", err);
-        return;
-    };
-    defer unmapBinaryFile(content);
-
-    var sys = manifest.parseSystemManifest(allocator, content) catch |err| {
-        printErr("Failed to parse system manifest: ", err);
-        return;
-    };
-    defer sys.deinit();
-
-    var child = manifest.pruneSystemManifest(
-        allocator,
-        &sys,
-        dom,
-        child_cid,
-        parent_cid,
-        null,
-    ) catch |err| {
-        printErr("Failed to prune manifest: ", err);
-        return;
-    };
-    defer child.deinit();
-    const ser_fn = manifest.serializeChildManifest;
-    const serialized = ser_fn(allocator, &child) catch |err| {
-        printErr("Failed to serialize attenuated manifest: ", err);
-        return;
-    };
-    defer allocator.free(serialized);
-    if (out_file) |out_path| {
-        writeFile(out_path, serialized) catch |err| {
-            printErr("Failed to write output manifest: ", err);
-            return;
-        };
-        printFmt("✓ Attenuated manifest written to {s}\n", .{out_path});
-    } else {
-        printStr(serialized);
     }
 }
 
@@ -390,71 +221,22 @@ pub fn cmdResolve(
     service_alias: []const u8,
     manifest_path: ?[]const u8,
 ) !void {
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    const allocator = std.heap.page_allocator;
-    var content_slice: ?[]u8 = null;
-    var is_allocated: bool = false;
-    defer if (content_slice) |cs| {
-        if (is_allocated) allocator.free(cs) else unmapBinaryFile(cs);
+    ops.cmdResolveImpl(client, service_alias, manifest_path) catch |err| {
+        if (err == error.ManifestCliFailed) return common.failExit();
+        return err;
     };
-
-    if (manifest_path) |mp| {
-        content_slice = readBinaryFile(mp, MAX_MANIFEST_SIZE) catch null;
-    } else if (readLocalManifest(sys_cfg.systemManifestPath())) |c| {
-        content_slice = c;
-    } else {
-        const m_buf = try allocator.alloc(u8, MAX_MANIFEST_SIZE);
-        defer allocator.free(m_buf);
-        if (client.getManifest(CID_SELF, m_buf)) |actual_len| {
-            const safe_len = @min(actual_len, m_buf.len);
-            if (safe_len > 0) {
-                content_slice = try allocator.dupe(u8, m_buf[0..safe_len]);
-                is_allocated = true;
-            }
-        } else |_| {}
-    }
-
-    const cs = content_slice orelse {
-        printStr("Error: No manifest found to resolve service against.\n");
-        return;
-    };
-
-    var child = manifest.parseChildManifest(allocator, cs) catch |err| {
-        printErr("Error parsing manifest: ", err);
-        return;
-    };
-    defer child.deinit();
-
-    if (manifest.resolveService(&child, service_alias)) |req| {
-        printFmt(
-            "Service resolution:\n  Service : {s}\n  Alias   : {s}\n" ++
-                "  CID     : {d}\n",
-            .{ req.service, req.as_alias, req.target_cid },
-        );
-        if (req.target_domain.len > 0) {
-            printFmt("  Domain  : {s}\n", .{req.target_domain});
-        }
-        printFmt(
-            "  Channel : {s}\n  Mode    : {s}\n",
-            .{ req.channel, req.mode },
-        );
-    } else {
-        printFmt(
-            "Error: Service '{s}' not found in current VM manifest.\n",
-            .{service_alias},
-        );
-    }
 }
 
-test "manifest/cmd: subcommand and option enums match CLI flags" {
+test "manifest/cmd: subcommand enums & comment-insensitive [system] check" {
+    _ = ops;
     _ = stage;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
         ManifestSubcommand.prune,
         std.meta.stringToEnum(ManifestSubcommand, "prune").?,
     );
-    try std.testing.expectEqual(
-        ManifestShowOption.@"--hv",
-        std.meta.stringToEnum(ManifestShowOption, "--hv").?,
-    );
+    try std.testing.expect(!isSystemManifestText(
+        "# [system] mentioned in comment\n[vm]\nname = \"w1\"\n",
+    ));
+    try std.testing.expect(isSystemManifestText("[system]\nversion = \"1\"\n"));
 }

@@ -56,6 +56,7 @@ pub const LedgerLoadResult = struct {
     head_hash: [SHA384_HEX_LEN]u8 = GENESIS_HASH,
     head_seq: u64 = 0,
     raw_bytes: usize = 0,
+    recovered_from_prev: bool = false,
 
     pub fn deinit(self: *LedgerLoadResult, allocator: std.mem.Allocator) void {
         for (self.events.items) |ev| {
@@ -131,7 +132,21 @@ pub fn loadAndVerifyEventsUnlocked(
     var res = LedgerLoadResult{};
     errdefer res.deinit(allocator);
     const raw = common.readBinaryFile(events_path, MAX_LEDGER_BYTES) catch |e| {
-        if (e == error.FileNotFound) return res;
+        if (e == error.FileNotFound) {
+            const rec = rot.recoverAnchorFromPrevArchive(
+                allocator,
+                events_path,
+            ) catch {
+                res.chain_valid = false;
+                return res;
+            };
+            if (rec) |r| {
+                res.head_seq = r.seq;
+                res.head_hash = r.hash;
+                res.recovered_from_prev = true;
+            }
+            return res;
+        }
         return e;
     };
     defer common.unmapBinaryFile(raw);
@@ -378,7 +393,16 @@ pub fn appendEventAtPath(
     );
     defer allocator.free(line);
 
-    if (ledger.raw_bytes >= ROTATE_THRESHOLD_BYTES and ledger.head_seq > 0) {
+    if (ledger.recovered_from_prev) {
+        try rot.writeAnchorFileLocked(
+            events_path,
+            &sec,
+            ledger.head_seq,
+            &ledger.head_hash,
+        );
+    } else if (ledger.raw_bytes >= ROTATE_THRESHOLD_BYTES and
+        ledger.head_seq > 0)
+    {
         try rot.rotateLedgerSegmentLocked(
             events_path,
             ledger.head_seq,
@@ -393,7 +417,7 @@ pub fn appendEventAtPath(
     return next_seq;
 }
 
-test "tripwire/andon/ledger: HMAC anchors, archives & per-CID isolation" {
+test "tripwire/andon/ledger: HMAC anchors, crash recovery & .1..8 chain" {
     _ = rot;
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -409,84 +433,58 @@ test "tripwire/andon/ledger: HMAC anchors, archives & per-CID isolation" {
         _ = linux.unlink(p);
     };
 
-    _ = try appendEventAtPath(
-        t.allocator,
-        ev_p,
-        lk_p,
-        1000,
-        .parent_bridge,
-        .imds_probe,
-        2,
-        "w-2",
-        true,
-        "snapA",
-        "detA",
-    );
+    const add = struct {
+        fn run(a: std.mem.Allocator, ts: i64, cid: u64, det: []const u8) !u64 {
+            return appendEventAtPath(
+                a,
+                ev_p,
+                lk_p,
+                ts,
+                .parent_bridge,
+                .imds_probe,
+                cid,
+                "w",
+                true,
+                "",
+                det,
+            );
+        }
+    }.run;
+
+    _ = try add(t.allocator, 1000, 2, "detA");
     var l1 = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
     defer l1.deinit(t.allocator);
     try t.expect(l1.chain_valid);
 
-    // Rotate twice: both .1 and .2 must be preserved with signed anchors.
     try rot.rotateLedgerSegmentLocked(ev_p, l1.head_seq, &l1.head_hash);
-    const s2 = try appendEventAtPath(
-        t.allocator,
-        ev_p,
-        lk_p,
-        1001,
-        .service_vm,
-        .dns_policy_violation,
-        3,
-        "w-3",
-        false,
-        "",
-        "c2.bad",
-    );
-    try t.expectEqual(@as(u64, 2), s2);
+    try t.expectEqual(@as(u64, 2), try add(t.allocator, 1001, 3, "c2.bad"));
     var l2 = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
     defer l2.deinit(t.allocator);
     try t.expect(l2.chain_valid);
     try rot.rotateLedgerSegmentLocked(ev_p, l2.head_seq, &l2.head_hash);
-    try t.expect(common.fileExistsPath(ev_r1));
-    try t.expect(common.fileExistsPath(ev_r2));
+    try t.expect(common.fileExistsPath(ev_r1) and common.fileExistsPath(ev_r2));
 
-    // DSX-045: 40 non-jail events from CID 2 do NOT suppress CID 3!
-    var i: usize = 0;
-    while (i < 40) : (i += 1) {
-        _ = appendEventAtPath(
-            t.allocator,
-            ev_p,
-            lk_p,
-            1002 + @as(i64, @intCast(i)),
-            .service_vm,
-            .dns_policy_violation,
-            2,
-            "w-2",
-            false,
-            "",
-            "spam",
-        ) catch {};
-    }
-    const c3_seq = try appendEventAtPath(
-        t.allocator,
-        ev_p,
-        lk_p,
-        1050,
-        .service_vm,
-        .egress_volume_spike,
-        3,
-        "w-3",
-        false,
-        "",
-        "real_alert",
-    );
-    try t.expect(c3_seq > 2);
+    // GAP-084: crash after rename(events.jsonl -> .1) recovers .1 anchor.
+    _ = linux.unlink(ev_p);
+    var rec_l = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
+    defer rec_l.deinit(t.allocator);
+    try t.expect(rec_l.chain_valid and rec_l.recovered_from_prev);
+    try t.expectEqual(@as(u64, 2), rec_l.head_seq);
+    try t.expectEqual(@as(u64, 3), try add(t.allocator, 1002, 3, "ok"));
+    // GAP-086: tampering .2 archive breaks chain verification across .1..8.
+    try common.writePrivateFile(ev_r2, "{\"seq\":1,\"hash\":\"bad\"}\n");
+    var bad_arc = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
+    defer bad_arc.deinit(t.allocator);
+    try t.expect(!bad_arc.chain_valid);
+    _ = linux.unlink(ev_r2);
 
     // DSX-046: Forged # anchor line MUST fail chain verification.
-    const fake_h: [SHA384_HEX_LEN]u8 = @splat('f');
-    const fake_m: [HMAC384_HEX_LEN]u8 = @splat('0');
-    const forged = "# anchor seq=99 hash=" ++ &fake_h ++
-        " mac=" ++ &fake_m ++ "\n";
-    try common.writePrivateFile(ev_p, forged);
+    const fh: [SHA384_HEX_LEN]u8 = @splat('f');
+    const fm: [HMAC384_HEX_LEN]u8 = @splat('0');
+    try common.writePrivateFile(
+        ev_p,
+        "# anchor seq=99 hash=" ++ &fh ++ " mac=" ++ &fm ++ "\n",
+    );
     var bad = try loadAndVerifyEventsAtPath(t.allocator, ev_p);
     defer bad.deinit(t.allocator);
     try t.expect(!bad.chain_valid);

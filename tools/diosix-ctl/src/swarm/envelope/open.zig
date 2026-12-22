@@ -6,39 +6,22 @@
 const std = @import("std");
 const api = @import("../../api.zig");
 const common = @import("../../common.zig");
-const passkey = @import("../../passkey.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const envelope = @import("../envelope.zig");
+const protocol = @import("../protocol.zig");
 const keys = @import("keys.zig");
 const replay = @import("replay.zig");
-
-const MAX_PEERS_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 fn isSenderEnrolledInPeersFile(
     allocator: std.mem.Allocator,
     peers_path: []const u8,
     sender_pubkey: []const u8,
+    now_sec: i64,
 ) !bool {
-    const PeerPubOnly = struct {
-        node_pubkey: []const u8 = "",
-    };
-    const raw = common.readBinaryFile(
-        peers_path,
-        MAX_PEERS_FILE_BYTES,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    defer common.unmapBinaryFile(raw);
-    if (common.trimWhitespace(raw).len == 0) return false;
-    const parsed = std.json.parseFromSlice(
-        []const PeerPubOnly,
-        allocator,
-        raw,
-        .{ .ignore_unknown_fields = true },
-    ) catch return error.CorruptPeerStore;
+    const parsed = try protocol.loadPeersAtPathAlloc(allocator, peers_path);
     defer parsed.deinit();
     for (parsed.value) |p| {
+        if (protocol.isPeerStale(p, now_sec)) continue;
         if (std.ascii.eqlIgnoreCase(p.node_pubkey, sender_pubkey)) {
             return true;
         }
@@ -117,6 +100,7 @@ pub fn openProposalChecked(
             allocator,
             pp,
             env.sender_pubkey,
+            now_sec,
         );
         if (!ok_peer) return error.UntrustedSwarmPeer;
     }
@@ -196,22 +180,6 @@ pub fn openProposalChecked(
     return plain;
 }
 
-pub fn openProposalWithSeed(
-    allocator: std.mem.Allocator,
-    kem_seed: *const [keys.KEM_SEED_BYTES]u8,
-    req_body: []const u8,
-) ![]u8 {
-    return openProposalChecked(
-        allocator,
-        kem_seed,
-        req_body,
-        common.nowUnixSec(),
-        null,
-        null,
-        null,
-    );
-}
-
 pub fn openProposal(
     allocator: std.mem.Allocator,
     req_body: []const u8,
@@ -269,6 +237,34 @@ test "swarm/envelope/open: untrusted peer rejection check" {
             sealed,
             now_ts,
             empty_peers,
+            null,
+            null,
+        ),
+    );
+
+    // Stale peer in swarm-peers.json MUST be rejected as untrusted.
+    const stale_peers = ".zig-cache/test-stale-peers.json";
+    _ = std.os.linux.unlink(stale_peers);
+    defer _ = std.os.linux.unlink(stale_peers);
+    const sp_tag_s = "\"sender_pubkey\":\"";
+    const sp_i = std.mem.indexOf(u8, sealed, sp_tag_s).? + sp_tag_s.len;
+    const sp_e = std.mem.indexOfScalarPos(u8, sealed, sp_i, '"').?;
+    const sender_pk_hex = sealed[sp_i..sp_e];
+    const stale_json = try std.fmt.allocPrint(
+        alloc,
+        "[{{\"node_pubkey\":\"{s}\",\"local_seen_ts\":{d}}}]",
+        .{ sender_pk_hex, now_ts - protocol.PEER_STALE_WINDOW_SEC - 10 },
+    );
+    defer alloc.free(stale_json);
+    try common.writeFile(stale_peers, stale_json);
+    try t.expectError(
+        error.UntrustedSwarmPeer,
+        openProposalChecked(
+            alloc,
+            &rec_seed,
+            sealed,
+            now_ts,
+            stale_peers,
             null,
             null,
         ),

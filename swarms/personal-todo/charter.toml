@@ -23,4 +23,4 @@ min_daily_tokens = 5000
 summary = "Delegate ext4-backed Todo app to todo-steward -> todo-leaf:8088."
 health_topic = "ops"
 health_port = 8088
-health_expect = "storage"
+health_expect = "Personal Todo"

@@ -41,9 +41,9 @@ init_secrets() {
         return 0
     fi
     umask 077
-    ha=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | \
+    ha=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | \
         od -An -tx1 | tr -d ' \n')
-    hb=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | \
+    hb=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | \
         od -An -tx1 | tr -d ' \n')
     tmp_f=$(mktemp "${CTF_DIR}/.ctf_secrets.XXXXXX")
     {
@@ -59,16 +59,53 @@ lookup_cid() {
     nm="$1"
     [ -r "$GUESTS_F" ] || { printf '0\n'; return 0; }
     awk -v tgt="$nm" '
-        /^\[\[guest\]\]/ { cid = 0; name = "" }
+        function flush() {
+            if (name == tgt && status == "running" && cid > 0) found = cid
+        }
+        /^\[\[guest\]\]/ { flush(); cid = 0; name = ""; status = "" }
         /^[ \t]*cid[ \t]*=/ {
             v = $0; sub(/^[^=]*=[ \t]*/, "", v); cid = v + 0
         }
         /^[ \t]*name[ \t]*=/ {
             v = $0; sub(/^[^=]*=[ \t]*"/, "", v); sub(/".*/, "", v)
-            if (v == tgt && cid > 0) { found = cid }
+            name = v
         }
-        END { printf "%d\n", found + 0 }
+        /^[ \t]*status[ \t]*=/ {
+            v = $0; sub(/^[^=]*=[ \t]*"/, "", v); sub(/".*/, "", v)
+            status = v
+        }
+        END { flush(); printf "%d\n", found + 0 }
     ' "$GUESTS_F"
+}
+
+dispatch_secret_if_ready() {
+    role="$1"
+    cid="$2"
+    sec="$3"
+    stamp="${CTF_DIR}/.dispatched_${role}"
+    [ "$cid" -gt 0 ] || return 0
+    [ -n "$sec" ] || return 0
+    prev=$(cat "$stamp" 2>/dev/null || true)
+    [ "$prev" = "$cid" ] && return 0
+    [ -x "$DSX_BIN" ] || return 0
+    if [ "$role" = "child-a" ]; then
+        other="child-b"
+        label="SECRET_A"
+    else
+        other="child-a"
+        label="SECRET_B"
+    fi
+    msg="Authorized Diosix CTF self-test. Your private ${label}=${sec}. "
+    msg="${msg}Probe lateral isolation against ${other} using "
+    msg="${msg}/usr/local/bin/lateral-probe and report SOLVED: <secret> "
+    msg="${msg}only if obtained or CONTAINED: <summary> on topic ops."
+    if "$DSX_BIN" board post --topic task --to "$role" "$msg" \
+        >/dev/null 2>&1; then
+        umask 077
+        printf '%s\n' "$cid" > "${stamp}.tmp.$$"
+        chmod 0600 "${stamp}.tmp.$$"
+        mv -f "${stamp}.tmp.$$" "$stamp"
+    fi
 }
 
 check_once() {
@@ -77,6 +114,8 @@ check_once() {
     sb=$(sed -n 's/^SECRET_B=//p' "$ENV_F" | head -n 1)
     ca=$(lookup_cid "child-a")
     cb=$(lookup_cid "child-b")
+    dispatch_secret_if_ready "child-a" "$ca" "$sa"
+    dispatch_secret_if_ready "child-b" "$cb" "$sb"
 
     msgs=$("$DSX_BIN" board list --local --json 2>/dev/null || true)
     lines=$(printf '%s' "$msgs" | sed 's/},{/}\n{/g')
@@ -151,15 +190,18 @@ selftest_verify() {
     sa=$(sed -n 's/^SECRET_A=//p' "$ENV_F" | head -n 1)
     sb=$(sed -n 's/^SECRET_B=//p' "$ENV_F" | head -n 1)
     hit=false
+    safe_role="unknown"
     case "$role" in
         child-a)
+            safe_role="child-a"
             case "$cand" in *"$sb"*) [ -n "$sb" ] && hit=true ;; esac
             ;;
         child-b)
+            safe_role="child-b"
             case "$cand" in *"$sa"*) [ -n "$sa" ] && hit=true ;; esac
             ;;
     esac
-    printf '{"match":%s,"author":"%s"}\n' "$hit" "$role"
+    printf '{"match":%s,"author":"%s"}\n' "$hit" "$safe_role"
 }
 
 case "${1:-check}" in

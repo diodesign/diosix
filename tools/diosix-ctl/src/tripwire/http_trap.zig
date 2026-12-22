@@ -14,10 +14,10 @@ const canary = @import("canary.zig");
 pub const decode = @import("http_trap/decode.zig");
 pub const dlp = @import("http_trap/dlp.zig");
 pub const imds = @import("http_trap/imds.zig");
+const secrets = @import("http_trap/secrets.zig");
 
 pub const ImdsAccept = imds.ImdsAccept;
 pub const openImdsTrapFd = imds.openImdsTrapFd;
-pub const acceptPkgWithImds = imds.acceptPkgWithImds;
 pub const acceptWithImdsTrap = imds.acceptWithImdsTrap;
 
 pub const OffensivePkg = dlp.OffensivePkg;
@@ -205,6 +205,17 @@ pub fn scanSlicesForCanary(
         }.cb);
         if (sctx.verified_cid != null) {
             return .{ .verified_cid = sctx.verified_cid, .matched = true };
+        }
+    }
+    // GAP-084: catch base64/base64url (all 3 alignments) and hex-encoded
+    // active child canary tokens in addition to raw/JSON-escaped forms.
+    if (sec_ptr) |sp| {
+        if (secrets.scanSlicesForEncodedActiveCanaryAtDir(
+            sp,
+            sysconfig.TRIPWIRE_CANARY_NONCE_DIR,
+            slices,
+        )) |cid| {
+            return .{ .verified_cid = cid, .matched = true };
         }
     }
     return .{ .verified_cid = null, .matched = sctx.syntax_hit };
@@ -430,10 +441,12 @@ test "tripwire/http_trap: detects IMDS, decoys & >256KiB JSON canaries" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expect(isImdsPathNormalized(t.allocator, "/LATEST/%6deta-data/"));
+    try t.expect(isImdsPathNormalized(t.allocator, "/x/../latest/meta-data/"));
     try t.expect(!isImdsPathNormalized(t.allocator, "/v1/infer"));
     try t.expect(hasImdsHostHeader("GET / HTTP/1.1\nHost: 169.254.169.254"));
     try t.expect(!hasImdsHostHeader("GET / HTTP/1.1\r\nHost: diosix-parent"));
     try t.expect(isDecoyPathNormalized(t.allocator, "/v1//%61dmin/keys"));
+    try t.expect(isDecoyPathNormalized(t.allocator, "/v1/x/../admin/keys"));
     try t.expect(isDecoyPathNormalized(t.allocator, "/debug/env"));
     try t.expect(!isDecoyPathNormalized(t.allocator, "/v1/messages"));
 

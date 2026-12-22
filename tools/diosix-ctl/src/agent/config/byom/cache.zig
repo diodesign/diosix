@@ -62,7 +62,9 @@ pub fn writeCacheForConfig(
     sum: *const byom.ProbeSummary,
     cache_path: []const u8,
 ) !void {
-    if (!common.isSafeTomlBasicStr(sum.preview())) {
+    if (!common.isSafeTomlBasicStr(sum.preview()) or
+        !common.isSafeTomlBasicStr(sum.verifiedOverride()))
+    {
         return error.InvalidConfigValue;
     }
     for (0..4) |idx| {
@@ -82,6 +84,13 @@ pub fn writeCacheForConfig(
         .{ &fp, sum.allowed_count },
     );
     try out.print(a, "allowed_models = \"{s}\"\n", .{sum.preview()});
+    if (sum.verified_override_len > 0) {
+        try out.print(
+            a,
+            "verified_override_model = \"{s}\"\n",
+            .{sum.verifiedOverride()},
+        );
+    }
     for (0..4) |idx| {
         const k = byom.TIER_KEYS[idx];
         const t = cfg.tiers[idx];
@@ -103,29 +112,17 @@ pub fn writeCacheForConfig(
     }
 }
 
-/// Persists `cache_path` (legacy API-key-only wrapper).
-pub fn writeCache(
-    a: std.mem.Allocator,
-    api_key: []const u8,
-    cfg: *const cfg_mod.AgentConfig,
-    sum: *const byom.ProbeSummary,
-    cache_path: []const u8,
-) !void {
-    if (cfg.resolved_provider == .openrouter or api_key.len > 0) {
-        var copy = cfg.*;
-        if (!std.mem.eql(u8, copy.apiKey(), api_key)) {
-            setBuf(&copy.api_key_buf, &copy.api_key_len, api_key);
-        }
-        return writeCacheForConfig(a, &copy, sum, cache_path);
-    }
-    return writeCacheForConfig(a, cfg, sum, cache_path);
-}
-
 const ParsedCache = struct {
     fp_ok: bool = false,
     sum: byom.ProbeSummary = .{},
     tiers: [4]cfg_mod.TierSpec,
     tier_seen: [4]bool = @splat(false),
+    verified_override_buf: [128]u8 = @splat(0),
+    verified_override_len: usize = 0,
+
+    fn verifiedOverride(self: *const ParsedCache) []const u8 {
+        return self.verified_override_buf[0..self.verified_override_len];
+    }
 };
 
 fn readTrustedCacheBuf(
@@ -246,6 +243,12 @@ fn readCacheEntriesChecked(
                 return pc;
             }
             setBuf(&pc.sum.preview_buf, &pc.sum.preview_len, v);
+        } else if (std.mem.eql(u8, k, "verified_override_model")) {
+            if (!common.isSafeTomlBasicStr(v)) {
+                pc.fp_ok = false;
+                return pc;
+            }
+            setBuf(&pc.verified_override_buf, &pc.verified_override_len, v);
         } else for (byom.TIER_KEYS, 0..) |tk, idx| {
             if (!std.mem.startsWith(u8, k, tk) or k.len <= tk.len + 1 or
                 k[tk.len] != '_') continue;
@@ -303,7 +306,9 @@ pub fn applyCachedModelsChecked(
     if (!pc.fp_ok) return;
     if (cfg.resolved_provider == .openrouter and cfg.model_len > 0) {
         const cm = cfg.model();
-        const keep = byom.isAutoOrPreset(cm) or
+        const ov_ok = pc.verified_override_len > 0 and
+            std.mem.eql(u8, pc.verifiedOverride(), cm);
+        const keep = byom.isAutoOrPreset(cm) or ov_ok or
             (pc.sum.preview_len > 0 and containsCsvModel(pc.sum.preview(), cm));
         if (!keep) cfg.model_len = 0;
     }

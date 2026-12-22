@@ -15,7 +15,6 @@ const telemetry = @import("../autonomy/telemetry.zig");
 pub const chat_board = @import("board.zig");
 
 const MAX_CONTEXT_DOC_BYTES: usize = 2048;
-const MAX_CHAT_HISTORY_LINES: usize = 6;
 const MAX_SKILL_DIRECTIVES: usize = 4;
 
 fn appendClippedDoc(
@@ -188,41 +187,6 @@ pub fn parseSkillDirectivesAlloc(
         }
     }
     return loaded > 0;
-}
-
-/// Builds grounded operator chat context covering live telemetry, charter &
-/// `[contract.*]`, board events, `<available_skills>`, on-demand skills, and
-/// rolling conversation history.
-pub fn buildChatContextAlloc(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    question: []const u8,
-    extra_loaded: []const u8,
-) ![]u8 {
-    return buildChatContextWithObsAlloc(
-        allocator,
-        client,
-        question,
-        extra_loaded,
-        "",
-    );
-}
-
-pub fn buildChatContextWithObsAlloc(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    question: []const u8,
-    extra_loaded: []const u8,
-    obs_xml: []const u8,
-) ![]u8 {
-    return buildChatContextForTurnAlloc(
-        allocator,
-        client,
-        question,
-        extra_loaded,
-        obs_xml,
-        obs_xml.len > 0,
-    );
 }
 
 pub fn buildChatContextForTurnAlloc(

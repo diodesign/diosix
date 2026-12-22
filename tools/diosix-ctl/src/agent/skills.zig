@@ -185,7 +185,9 @@ fn appendYamlPiece(
     literal_newlines: bool,
 ) !void {
     if (piece.len == 0) return;
-    if (buf.items.len + piece.len + 1 > MAX_SKILL_DESC_LEN * 2) return;
+    if (buf.items.len +| piece.len +| 1 > MAX_SKILL_DESC_LEN * 2) {
+        return error.FrontmatterFieldTooLong;
+    }
     if (buf.items.len > 0) {
         try buf.append(allocator, if (literal_newlines) '\n' else ' ');
     }

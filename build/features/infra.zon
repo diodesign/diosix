@@ -294,6 +294,7 @@
             "swarms/secops-sentinel/startup/stewards/containment-steward.sh",
             "swarms/secops-sentinel/startup/stewards/forensics-steward.sh",
             "swarms/secops-sentinel/startup/stewards/hunt-steward.sh",
+            "swarms/secops-sentinel/startup/units/sensor-node.sh",
             "swarms/secops-sentinel/swarm.toml",
         },
         .summary =

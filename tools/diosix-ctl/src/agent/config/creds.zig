@@ -274,25 +274,6 @@ pub fn formatSecretCredentialsAlloc(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn formatSecretKeyFileAlloc(
-    allocator: std.mem.Allocator,
-    provider: AgentProvider,
-    api_key: []const u8,
-    endpoint_opt: ?[]const u8,
-    model_opt: ?[]const u8,
-    thinking_opt: ?cfg_mod.ThinkingLevel,
-) ![]u8 {
-    return formatSecretCredentialsAlloc(
-        allocator,
-        provider,
-        api_key,
-        endpoint_opt,
-        model_opt,
-        thinking_opt,
-        .{ "", "", "", "" },
-    );
-}
-
 pub fn writeSecretFullCredentialsToPath(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -341,23 +322,6 @@ pub fn writeSecretCredentialsToPath(
     );
 }
 
-pub fn writeSecretKeyFile(
-    allocator: std.mem.Allocator,
-    provider: AgentProvider,
-    api_key: []const u8,
-    endpoint_opt: ?[]const u8,
-) !void {
-    try writeSecretCredentialsToPath(
-        allocator,
-        sysconfig.LLM_SECRET_KEY_PATH,
-        provider,
-        api_key,
-        endpoint_opt,
-        null,
-        null,
-    );
-}
-
 test "agent/config/creds: parses .diosixrc, raw keys, and formats TOML" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -378,13 +342,14 @@ test "agent/config/creds: parses .diosixrc, raw keys, and formats TOML" {
     try t.expectEqual(AgentProvider.openrouter, raw_key.provider.?);
     try t.expectEqualStrings("sk-or-raw-only", raw_key.apiKey());
 
-    const toml = try formatSecretKeyFileAlloc(
+    const toml = try formatSecretCredentialsAlloc(
         t.allocator,
         .openrouter,
         "sk-1",
         "http://127.0.0.1:8080/v1/chat/completions",
         "google/gemini-4-carbon",
         .high,
+        .{ "", "", "", "" },
     );
     defer t.allocator.free(toml);
     try t.expect(

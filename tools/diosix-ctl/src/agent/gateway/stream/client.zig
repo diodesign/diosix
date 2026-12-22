@@ -130,13 +130,26 @@ fn readHttpHeadersAndCheck(
     _ = tok.next() orelse return error.InvalidHttpResponse;
     const code = std.fmt.parseInt(u16, tok.next() orelse "", 10) catch
         return error.InvalidHttpResponse;
-    if (code == 429) return error.QuotaExceeded;
-    if (code == 403) return error.ThinkingTierDenied;
-    if (code >= 400) return error.UpstreamLlmFailed;
-
     const rest_len = buf.items.len - (hend + 4);
     std.mem.copyForwards(u8, buf.items[0..rest_len], buf.items[hend + 4 ..]);
     buf.items.len = rest_len;
+    if (code == 429) {
+        if (buf.items.len == 0) {
+            var b_chunk: [256]u8 = undefined;
+            const br: isize = @bitCast(
+                linux.recvfrom(fd, &b_chunk, b_chunk.len, 0, null, null),
+            );
+            if (br > 0) {
+                buf.appendSlice(allocator, b_chunk[0..@intCast(br)]) catch {};
+            }
+        }
+        if (std.mem.indexOf(u8, buf.items, "rate_limited") != null) {
+            return error.RateLimited;
+        }
+        return error.QuotaExceeded;
+    }
+    if (code == 403) return error.ThinkingTierDenied;
+    if (code >= 400) return error.UpstreamLlmFailed;
 }
 
 /// Streams a `/v1/infer` turn over `:8081` SSE, invoking `on_delta` per chunk.
@@ -236,6 +249,15 @@ pub fn queryLocalGatewayStream(
         }
         try buf.appendSlice(allocator, chunk[0..n]);
     }
+    if (!st.done_seen and buf.items.len > 0) {
+        try applyGatewaySseLine(
+            allocator,
+            buf.items,
+            &st,
+            delta_ctx,
+            on_delta,
+        );
+    }
 
     if (st.prov.len == 0) st.prov = try allocator.dupe(u8, "openrouter");
     if (st.mdl.len == 0) {
@@ -296,5 +318,32 @@ test "agent/gateway/stream/client: parses gateway SSE delta and done frames" {
             null,
             null,
         ),
+    );
+
+    // 429 rate_limited maps to error.RateLimited rather than QuotaExceeded.
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(@as(isize, 0), @as(
+        isize,
+        @bitCast(linux.socketpair(
+            linux.AF.UNIX,
+            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
+            0,
+            &pair,
+        )),
+    ));
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    const rl_resp =
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 24\r\n\r\n" ++
+        "{\"error\":\"rate_limited\"}";
+    _ = linux.write(pair[1], rl_resp.ptr, rl_resp.len);
+    _ = linux.shutdown(pair[1], linux.SHUT.WR);
+    var rbuf = std.ArrayList(u8).empty;
+    defer rbuf.deinit(t.allocator);
+    try t.expectError(
+        error.RateLimited,
+        readHttpHeadersAndCheck(t.allocator, pair[0], &rbuf),
     );
 }

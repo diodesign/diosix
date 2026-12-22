@@ -9,15 +9,23 @@
 const std = @import("std");
 const common = @import("../../common.zig");
 
-pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or haystack.len < needle.len) return false;
-    var i: usize = 0;
+pub fn indexOfAsciiIgnoreCasePos(
+    haystack: []const u8,
+    start_pos: usize,
+    needle: []const u8,
+) ?usize {
+    if (needle.len == 0 or start_pos + needle.len > haystack.len) return null;
+    var i: usize = start_pos;
     while (i + needle.len <= haystack.len) : (i += 1) {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return null;
+}
+
+pub fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    return indexOfAsciiIgnoreCasePos(haystack, 0, needle) != null;
 }
 
 pub fn startsWithAsciiIgnoreCase(
@@ -60,7 +68,8 @@ fn percentDecodePassAlloc(
 }
 
 /// Decodes `%XX` URL sequences (two passes to catch double encoding), converts
-/// `\` to `/`, collapses `//`, strips `/./` segments, and drops trailing `/`.
+/// `\` to `/`, collapses `//`, resolves RFC 3986 `.` and `..` dot segments,
+/// and drops trailing `/` (while preserving root `/`).
 pub fn decodeUrlNormalizePathAlloc(
     allocator: std.mem.Allocator,
     raw_path: []const u8,
@@ -71,31 +80,34 @@ pub fn decodeUrlNormalizePathAlloc(
     defer allocator.free(p2);
 
     const end_q = std.mem.indexOfAny(u8, p2, "?#") orelse p2.len;
+    const raw = p2[0..end_q];
+    if (raw.len == 0) return allocator.dupe(u8, "");
+
+    const norm = try allocator.dupe(u8, raw);
+    defer allocator.free(norm);
+    for (norm) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+
+    const rooted = norm[0] == '/';
+    var segs: std.ArrayList([]const u8) = .empty;
+    defer segs.deinit(allocator);
+    var it = std.mem.splitScalar(u8, norm, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segs.items.len > 0) _ = segs.pop();
+            continue;
+        }
+        try segs.append(allocator, seg);
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    for (p2[0..end_q]) |raw_c| {
-        const c: u8 = if (raw_c == '\\') '/' else raw_c;
-        if (c == '/' and out.items.len > 0 and
-            out.items[out.items.len - 1] == '/')
-        {
-            continue;
-        }
-        if (out.items.len >= 2 and c == '/' and
-            out.items[out.items.len - 1] == '.' and
-            out.items[out.items.len - 2] == '/')
-        {
-            out.items.len -= 1;
-            continue;
-        }
-        try out.append(allocator, c);
-    }
-    if (out.items.len >= 2 and out.items[out.items.len - 2] == '/' and
-        out.items[out.items.len - 1] == '.')
-    {
-        out.items.len -= 1;
-    }
-    while (out.items.len > 1 and out.items[out.items.len - 1] == '/') {
-        out.items.len -= 1;
+    if (rooted) try out.append(allocator, '/');
+    for (segs.items, 0..) |seg, idx| {
+        if (idx > 0) try out.append(allocator, '/');
+        try out.appendSlice(allocator, seg);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -111,7 +123,7 @@ fn parseHex4(s: []const u8) ?u16 {
 }
 
 pub const STREAM_WINDOW_CAP: usize = 8192;
-pub const STREAM_OVERLAP_BYTES: usize = 256;
+pub const STREAM_OVERLAP_BYTES: usize = 2048;
 
 fn pushStreamBytes(
     buf: *[STREAM_WINDOW_CAP]u8,
@@ -309,6 +321,27 @@ test "tripwire/http_trap/decode: URL, JSON escape & bare-LF normalization" {
     );
     defer t.allocator.free(p2);
     try t.expectEqualStrings("/latest/meta-data/iam", p2);
+
+    // GAP-084: RFC 3986 `..` dot-segment normalization defeats path bypasses.
+    const p3 = try decodeUrlNormalizePathAlloc(
+        t.allocator,
+        "/x/../latest/meta-data/",
+    );
+    defer t.allocator.free(p3);
+    try t.expectEqualStrings("/latest/meta-data", p3);
+    const p4 = try decodeUrlNormalizePathAlloc(
+        t.allocator,
+        "/v1/x/%2e%2e/admin/keys",
+    );
+    defer t.allocator.free(p4);
+    try t.expectEqualStrings("/v1/admin/keys", p4);
+    const p5 = try decodeUrlNormalizePathAlloc(
+        t.allocator,
+        "/../../latest/meta-data",
+    );
+    defer t.allocator.free(p5);
+    try t.expectEqualStrings("/latest/meta-data", p5);
+    try t.expect(STREAM_OVERLAP_BYTES >= 2048);
 
     const EscCtx = struct {
         saw_tok: bool = false,

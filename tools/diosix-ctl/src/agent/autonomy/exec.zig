@@ -181,16 +181,6 @@ pub fn runExecvCmdCaptured(
     return capture.spawnCapturedSubprocess(allocator, &c_ptrs, true);
 }
 
-pub fn runExecvCmd(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    argv_slice: []const []const u8,
-) bool {
-    var res = runExecvCmdCaptured(allocator, client, argv_slice);
-    defer res.deinit(allocator);
-    return res.ok;
-}
-
 fn resolveSyncTargetIp(reg_text: []const u8, vm_name: []const u8) ?u32 {
     var iter = registry.GuestRegistryIter.init(reg_text);
     while (iter.next()) |e| {

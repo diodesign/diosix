@@ -11,6 +11,7 @@ const net = @import("../net.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const sysconfig_parser = @import("../sysconfig/parser.zig");
+const decoy_policy = @import("../tripwire/decoy/policy.zig");
 const vsock_ctrl = @import("../agent/vsock_ctrl.zig");
 pub const rules = @import("firewall/rules.zig");
 
@@ -152,6 +153,20 @@ pub fn applyHostFirewall(
     return applyHostFirewallWithExec(.{}, cid, ip_str, mode, upstream_cid);
 }
 
+pub fn resolveGatewayPortsHeader(
+    mode: NetMode,
+    upstream_cid: usize,
+    decoys_path: []const u8,
+) ?[]const u8 {
+    if (mode == .none) return null;
+    if (upstream_cid >= CID_FIRST_CHILD and
+        decoy_policy.isRegisteredDecoyAtPath(decoys_path, upstream_cid))
+    {
+        return "53,67,2222,6379,8080,8081,8088,8485";
+    }
+    return "53,67,8080,8081,8485";
+}
+
 pub fn updateManifestNetHeaders(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -185,10 +200,11 @@ pub fn updateManifestNetHeaders(
     const up_str = try allocator.print("{d}", .{upstream_cid});
     defer allocator.free(up_str);
 
-    const gw_ports: ?[]const u8 = if (mode == .none)
-        null
-    else
-        "53,67,8080,8081,8485";
+    const gw_ports = resolveGatewayPortsHeader(
+        mode,
+        upstream_cid,
+        sysconfig.TRIPWIRE_DECOYS_PATH,
+    );
     try manifest.upsertManifestHeaders(allocator, client, cid, &.{
         .{ .prefix = "# diosix-net-mode:", .value = mode.asStr() },
         .{ .prefix = "# diosix-net-ip:", .value = eff_ip },
@@ -453,4 +469,22 @@ test "net/firewall: subnet validation & DSX-016 route_sync ordering" {
     try testing.expect(!mf.saw_ins_drop);
     try testing.expect(mf.saw_ct);
     try applyHostFirewallWithExec(hooks, 256, "10.0.3.50", .none, 0);
+
+    // Chained decoy routers expose decoy trap ports only when registered.
+    const tmp_dec = "/tmp/diosix-fw-decoy-test.tab";
+    defer _ = std.os.linux.unlink(tmp_dec);
+    try common.writeFile(tmp_dec, "7 decoy-gw\n");
+    try testing.expectEqualStrings(
+        "53,67,8080,8081,8485",
+        resolveGatewayPortsHeader(.local, 0, tmp_dec).?,
+    );
+    try testing.expectEqualStrings(
+        "53,67,2222,6379,8080,8081,8088,8485",
+        resolveGatewayPortsHeader(.local, 7, tmp_dec).?,
+    );
+    try testing.expectEqualStrings(
+        "53,67,8080,8081,8485",
+        resolveGatewayPortsHeader(.local, 8, tmp_dec).?,
+    );
+    try testing.expect(resolveGatewayPortsHeader(.none, 7, tmp_dec) == null);
 }

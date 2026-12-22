@@ -314,6 +314,16 @@ case "$1" in
             hostname "$ihost" 2>/dev/null || true
         fi
     fi
+    if [ "$HAS_PARENT" -eq 0 ] && \
+       [ ! -e "${ETC_DIR}/principal.pub" ] && \
+       [ ! -L "${ETC_DIR}/principal.pub" ] && \
+       [ -f "${STATE_DIR}/state/principal.pub" ] && \
+       [ ! -L "${STATE_DIR}/state/principal.pub" ] && \
+       [ -s "${STATE_DIR}/state/principal.pub" ]; then
+        cp -f "${STATE_DIR}/state/principal.pub" "${ETC_DIR}/principal.pub" \
+            2>/dev/null || true
+        chmod 0644 "${ETC_DIR}/principal.pub" 2>/dev/null || true
+    fi
 
     mkdir -p "${STATE_DIR}/images" "${STATE_DIR}/iso"
     rm -f "${STATE_DIR}/images/micro-guest."* \

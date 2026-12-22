@@ -304,6 +304,11 @@ pub fn streamViaHttpSocket(
     {
         return error.InvalidHttpHeader;
     }
+    if (!parsed.is_https and bearer_key.len > 0 and
+        !llm.isLocalPlaintextHost(client, parsed.host))
+    {
+        return error.InsecureEndpointScheme;
+    }
     const ip_be = llm.resolveUrlHostIp(client, parsed.host) orelse
         return error.UnsupportedHost;
     const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;

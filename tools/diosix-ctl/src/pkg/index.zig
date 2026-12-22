@@ -148,6 +148,7 @@ pub const ApkGraph = struct {
     raw: []u8,
     deps: std.StringHashMapUnmanaged([]const u8) = .empty,
     provides: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    provider_priority: std.StringHashMapUnmanaged(u32) = .empty,
     checksums: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub fn deinit(self: *ApkGraph, allocator: std.mem.Allocator) void {
@@ -155,6 +156,7 @@ pub const ApkGraph = struct {
         var it = self.provides.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
         self.provides.deinit(allocator);
+        self.provider_priority.deinit(allocator);
         var kit = self.checksums.keyIterator();
         while (kit.next()) |k| allocator.free(k.*);
         self.checksums.deinit(allocator);
@@ -183,6 +185,7 @@ pub const ApkGraph = struct {
             var chk_opt: ?[]const u8 = null;
             var deps_opt: ?[]const u8 = null;
             var prov_opt: ?[]const u8 = null;
+            var prio: u32 = 0;
 
             var lines = std.mem.splitScalar(u8, stanza, '\n');
             while (lines.next()) |line| {
@@ -196,11 +199,15 @@ pub const ApkGraph = struct {
                     deps_opt = std.mem.trim(u8, line[2..], " \r");
                 } else if (std.mem.startsWith(u8, line, "p:")) {
                     prov_opt = std.mem.trim(u8, line[2..], " \r");
+                } else if (std.mem.startsWith(u8, line, "k:")) {
+                    const ks = std.mem.trim(u8, line[2..], " \r");
+                    prio = std.fmt.parseInt(u32, ks, 10) catch 0;
                 }
             }
             const pkg = pkg_opt orelse continue;
             if (pkg.len == 0) continue;
             try graph.deps.put(allocator, pkg, deps_opt orelse "");
+            if (prio > 0) try graph.provider_priority.put(allocator, pkg, prio);
             if (ver_opt) |ver| if (chk_opt) |chk| {
                 if (ver.len > 0 and chk.len > 0) {
                     const fname = try allocator.print(
@@ -292,7 +299,14 @@ fn allowsPkg(
                 );
             }
             if (graph.provides.get(dep)) |providers| {
+                var max_prio: u32 = 0;
+                for (providers.items) |pp| {
+                    const pr = graph.provider_priority.get(pp) orelse 0;
+                    if (pr > max_prio) max_prio = pr;
+                }
                 for (providers.items) |prov_pkg| {
+                    const pr = graph.provider_priority.get(prov_pkg) orelse 0;
+                    if (pr < max_prio) continue;
                     try enqueueIfEligible(
                         allocator,
                         &visited,
@@ -353,40 +367,33 @@ test "pkg/index: filename parsing, multi-gzip APKINDEX, and dep closure" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;
-
     try t.expectEqualStrings(
         "chrony-common",
         parseApkFilenamePkgName("chrony-common-4.8-r7.apk").?,
     );
-    try t.expectEqualStrings(
-        "doas",
-        parseApkFilenamePkgName("doas-6.8.2-r8.apk").?,
-    );
+    const doas_n = parseApkFilenamePkgName("doas-6.8.2-r8.apk").?;
+    try t.expectEqualStrings("doas", doas_n);
     try t.expect(parseApkFilenamePkgName("APKINDEX.tar.gz") == null);
     try t.expect(parseApkFilenamePkgName("../evil-1.0-r0.apk") == null);
 
     const sample_idx =
-        "C:Q2abc123\nP:chrony\nV:4.8-r7\n" ++
-        "D:chrony-common=4.8-r7 so:libcap.so.2\n\n" ++
-        "P:chrony-common\nV:4.8-r7\n" ++
+        "C:Q2abc123\nP:chrony\nV:4.8-r7\nD:chrony-common=4.8-r7 " ++
+        "so:libcap.so.2\n\nP:chrony-common\nV:4.8-r7\n" ++
         "D:so:libc.musl-riscv64.so.1\n\n" ++
-        "P:libcap2\nV:2.78-r0\n" ++
-        "p:so:libcap.so.2=2.78\n\n" ++
-        "P:doas\nV:6.8.2-r8\n" ++
-        "D:/bin/sh so:libc.musl-riscv64.so.1\n";
+        "P:libcap2\nV:2.78-r0\nk:100\np:so:libcap.so.2=2.78\n\n" ++
+        "P:libcap2-alt\nV:2.78-r0\nk:10\np:so:libcap.so.2=2.78\n\n" ++
+        "P:doas\nV:6.8.2-r8\nD:/bin/sh so:libc.musl-riscv64.so.1\n";
 
     var tar0: std.ArrayList(u8) = .empty;
     defer tar0.deinit(alloc);
     try writeTarEntryForTest(&tar0, alloc, ".SIGN.RSA.test.rsa.pub", "sig");
     const gz0 = try gzipBytesForTest(alloc, tar0.items);
     defer alloc.free(gz0);
-
     var tar1: std.ArrayList(u8) = .empty;
     defer tar1.deinit(alloc);
     try writeTarEntryForTest(&tar1, alloc, "APKINDEX", sample_idx);
     const gz1 = try gzipBytesForTest(alloc, tar1.items);
     defer alloc.free(gz1);
-
     const multi_gz = try std.mem.concat(alloc, u8, &.{ gz0, gz1 });
     defer alloc.free(multi_gz);
 
@@ -417,20 +424,20 @@ test "pkg/index: filename parsing, multi-gzip APKINDEX, and dep closure" {
     defer p_pol.deinit(alloc);
     var c_pol = try policy.parsePolicy(alloc, "# diosix-pkg-allow: chrony\n");
     defer c_pol.deinit(alloc);
-    const ok = isPackagePermitted;
-    try t.expect(try ok(alloc, &graph, &p_pol, &c_pol, "chrony"));
-    try t.expect(try ok(alloc, &graph, &p_pol, &c_pol, "libcap2"));
-    try t.expect(!try ok(alloc, &graph, &p_pol, &c_pol, "doas"));
-    var dp = try policy.parsePolicy(alloc, "# diosix-pkg-deny: libcap2\n");
-    defer dp.deinit(alloc);
-    try t.expect(!try ok(alloc, &graph, &dp, &c_pol, "libcap2"));
+    const a = alloc;
+    const g = &graph;
+    try t.expect(try isPackagePermitted(a, g, &p_pol, &c_pol, "chrony"));
+    try t.expect(try isPackagePermitted(a, g, &p_pol, &c_pol, "libcap2"));
+    try t.expect(!try isPackagePermitted(a, g, &p_pol, &c_pol, "libcap2-alt"));
+    try t.expect(!try isPackagePermitted(a, g, &p_pol, &c_pol, "doas"));
+    var dp = try policy.parsePolicy(a, "# diosix-pkg-deny: libcap2\n");
+    defer dp.deinit(a);
+    try t.expect(!try isPackagePermitted(a, g, &dp, &c_pol, "libcap2"));
 }
 
-test "pkg/index: DSX-019 gzip bomb and member cap abort without OOM" {
+test "pkg/index: DSX-019 gzip bomb, trailing stream & OOM cleanup" {
     const t = std.testing;
     const alloc = t.allocator;
-
-    // Stream-compress a 33 MiB zero-stream gzip bomb (> 32 MiB cap).
     var bomb_aw = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
     defer bomb_aw.deinit();
     var win: [std.compress.flate.max_window_len]u8 = undefined;
@@ -441,17 +448,15 @@ test "pkg/index: DSX-019 gzip bomb and member cap abort without OOM" {
         .fastest,
     );
     const zeros: [64 * 1024]u8 = @splat(0);
-    const bomb_target = MAX_APKINDEX_BYTES + 1024 * 1024;
+    const cap = MAX_APKINDEX_BYTES;
     var written: usize = 0;
-    while (written < bomb_target) : (written += zeros.len) {
+    while (written < cap + 1024 * 1024) : (written += zeros.len) {
         try comp.writer.writeAll(&zeros);
     }
     try comp.finish();
     const bomb = bomb_aw.written();
     try t.expect(bomb.len < 256 * 1024);
 
-    // Must fail closed immediately at <= 32 MiB without OOMing.
-    const cap = MAX_APKINDEX_BYTES;
     const win_buf = try alloc.alloc(u8, std.compress.flate.max_window_len);
     defer alloc.free(win_buf);
     var bomb_rdr: std.Io.Reader = .fixed(bomb);
@@ -463,8 +468,6 @@ test "pkg/index: DSX-019 gzip bomb and member cap abort without OOM" {
         error.ApkIndexTooLarge,
         validateSingleGzipMemberBounded(alloc, bomb, cap),
     );
-
-    // Single member passes; appended trailing member fails closed.
     const small_gz = try gzipBytesForTest(alloc, "pad");
     defer alloc.free(small_gz);
     try validateSingleGzipMemberBounded(alloc, small_gz, cap);
@@ -474,17 +477,12 @@ test "pkg/index: DSX-019 gzip bomb and member cap abort without OOM" {
         error.TrailingUnverifiedData,
         validateSingleGzipMemberBounded(alloc, two, cap),
     );
-}
 
-test "pkg/index: DSX-019 ApkGraph.parse OOM cleanup" {
-    const t = std.testing;
-    const idx =
-        "C:Q2a\nP:a\nV:1-r0\nD:b\np:s1\n\n" ++
-        "C:Q2b\nP:b\nV:2-r0\np:s1 s2\n\n" ++
-        "C:Q2c\nP:a\nV:1-r0\n";
+    const idx = "C:Q2a\nP:a\nV:1-r0\nD:b\np:s1\n\n" ++
+        "C:Q2b\nP:b\nV:2-r0\np:s1 s2\n\n";
     var ok = false;
     for (0..32) |fi| {
-        var fa = t.FailingAllocator.init(t.allocator, .{ .fail_index = fi });
+        var fa = t.FailingAllocator.init(alloc, .{ .fail_index = fi });
         if (ApkGraph.parse(fa.allocator(), idx)) |g| {
             var graph = g;
             graph.deinit(fa.allocator());

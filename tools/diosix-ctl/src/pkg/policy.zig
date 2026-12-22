@@ -6,6 +6,7 @@
 const std = @import("std");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
+const headers = @import("../manifest/headers.zig");
 
 pub const PKG_ALLOW_PREFIX = "# diosix-pkg-allow:";
 pub const PKG_DENY_PREFIX = "# diosix-pkg-deny:";
@@ -215,35 +216,10 @@ pub fn formatManifestWithPkgHeaders(
             cur_deny = common.trimWhitespace(t[PKG_DENY_PREFIX.len..]);
         }
     }
-    const eff_allow = allow_csv orelse cur_allow;
-    const eff_deny = deny_csv orelse cur_deny;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    if (eff_allow) |a| {
-        const hdr = try allocator.print("{s} {s}\n", .{ PKG_ALLOW_PREFIX, a });
-        defer allocator.free(hdr);
-        try out.appendSlice(allocator, hdr);
-    }
-    if (eff_deny) |d| {
-        const hdr = try allocator.print("{s} {s}\n", .{ PKG_DENY_PREFIX, d });
-        defer allocator.free(hdr);
-        try out.appendSlice(allocator, hdr);
-    }
-    const hdr_len = out.items.len;
-    var lines = std.mem.splitScalar(u8, existing, '\n');
-    while (lines.next()) |line| {
-        const trimmed = common.trimWhitespace(line);
-        if (std.mem.startsWith(u8, trimmed, PKG_ALLOW_PREFIX) or
-            std.mem.startsWith(u8, trimmed, PKG_DENY_PREFIX))
-        {
-            continue;
-        }
-        if (line.len == 0 and out.items.len == hdr_len) continue;
-        try out.appendSlice(allocator, line);
-        try out.append(allocator, '\n');
-    }
-    return out.toOwnedSlice(allocator);
+    return headers.formatManifestWithHeaders(allocator, existing, &.{
+        .{ .prefix = PKG_ALLOW_PREFIX, .value = allow_csv orelse cur_allow },
+        .{ .prefix = PKG_DENY_PREFIX, .value = deny_csv orelse cur_deny },
+    });
 }
 
 pub fn loadGuestManifestPolicy(
@@ -286,19 +262,19 @@ pub fn isWithinParentCeiling(
     req_allow: []const []const u8,
     req_deny: []const []const u8,
 ) bool {
+    // GAP-085: require every parent-denied package in child req_deny to block
+    // transitive APK dependency expansion bypasses, and reject req_allow
+    // matching any parent deny even when self_pol.allow_all is true.
     for (self_pol.deny.items) |d| {
-        const re_denied = containsPkg(req_deny, d);
-        const blocked_by_list = !req_allow_all and !containsPkg(req_allow, d);
-        if (!re_denied and !blocked_by_list) return false;
+        if (!containsPkg(req_deny, d)) return false;
+    }
+    for (req_allow) |pkg| {
+        if (containsPkg(self_pol.deny.items, pkg)) return false;
     }
     if (!self_pol.allow_all) {
         if (req_allow_all) return false;
         for (req_allow) |pkg| {
-            if (!containsPkg(self_pol.allow.items, pkg) or
-                containsPkg(self_pol.deny.items, pkg))
-            {
-                return false;
-            }
+            if (!containsPkg(self_pol.allow.items, pkg)) return false;
         }
     }
     return true;
@@ -343,11 +319,13 @@ pub fn checkRunPackagesCeiling(
         common.CID_SELF,
     );
     defer self_pol.deinit(allocator);
+    // GAP-086: applyRunPackagesPolicy propagates self_pol.deny to the child,
+    // so evaluate against self_pol.deny.items rather than an empty deny list.
     if (!isWithinParentCeiling(
         &self_pol,
         req_pol.allow_all,
         req_pol.allow.items,
-        req_pol.deny.items,
+        self_pol.deny.items,
     )) {
         common.printStr(
             "Error: Requested '--packages' exceeds this VM's " ++
@@ -425,7 +403,20 @@ test "pkg/policy: header parsing, monotonic ceiling, and manifest update" {
     var root_deny = try parsePolicy(alloc, "# diosix-pkg-deny: chrony\n");
     defer root_deny.deinit(alloc);
     try t.expect(!isWithinParentCeiling(&root_deny, false, &.{"chrony"}, &.{}));
-    try t.expect(isWithinParentCeiling(&root_deny, false, &.{"doas"}, &.{}));
+    try t.expect(!isWithinParentCeiling(
+        &root_deny,
+        false,
+        &.{"chrony"},
+        &.{"chrony"},
+    ));
+    try t.expect(!isWithinParentCeiling(&root_deny, false, &.{"doas"}, &.{}));
+    try t.expect(isWithinParentCeiling(
+        &root_deny,
+        false,
+        &.{"doas"},
+        &.{"chrony"},
+    ));
+    try t.expect(isWithinParentCeiling(&root_deny, true, &.{}, &.{"chrony"}));
 
     const updated = try formatManifestWithPkgHeaders(
         alloc,

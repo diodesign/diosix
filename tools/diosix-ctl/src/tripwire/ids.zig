@@ -309,7 +309,7 @@ pub fn cmdIds(
         const s = std.mem.span(a);
         const fl = std.meta.stringToEnum(IdsFlag, s) orelse {
             common.printFmt("tripwire ids: unknown flag '{s}'\n", .{s});
-            return;
+            return common.failExit();
         };
         switch (fl) {
             .@"--help", .@"-h" => {

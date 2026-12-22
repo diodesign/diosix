@@ -206,15 +206,15 @@ fn cmdSeed(
         printFmt("Usage: {s} tripwire seed <vm|cid> [--json]\n", .{
             common.getExeName(),
         });
-        return;
+        return common.failExit();
     };
     const cid = pkg.resolveChildTargetCid(ts) orelse {
         printFmt("Error: Unknown child VM '{s}'.\n", .{ts});
-        return;
+        return common.failExit();
     };
     canary.stageChildCanaries(allocator, client, cid) catch |err| {
         common.printApiError("Stage child canary tokens", err);
-        return;
+        return common.failExit();
     };
     if (json_mode) {
         printFmt("{{\"ok\":true,\"cid\":{d}}}\n", .{cid});
@@ -224,6 +224,10 @@ fn cmdSeed(
 }
 
 fn cmdVerify(args: []const [*:0]const u8, json_mode: bool) void {
+    cmdVerifyImpl(args, json_mode) catch common.failExit();
+}
+
+fn cmdVerifyImpl(args: []const [*:0]const u8, json_mode: bool) !void {
     var tok_opt: ?[]const u8 = null;
     for (args) |a| {
         const s = std.mem.span(a);
@@ -233,7 +237,7 @@ fn cmdVerify(args: []const [*:0]const u8, json_mode: bool) void {
         printFmt("Usage: {s} tripwire verify <token> [--json]\n", .{
             common.getExeName(),
         });
-        return;
+        return error.InvalidArg;
     };
     var sec: [canary.SECRET_BYTES]u8 = undefined;
     defer std.crypto.secureZero(u8, &sec);
@@ -243,7 +247,7 @@ fn cmdVerify(args: []const [*:0]const u8, json_mode: bool) void {
         } else {
             printStr("Error: No tripwire secret configured.\n");
         }
-        return;
+        return error.MissingSecret;
     }
     const cid_opt = canary.verifyActiveCanaryTokenAtDir(
         &sec,
@@ -260,6 +264,7 @@ fn cmdVerify(args: []const [*:0]const u8, json_mode: bool) void {
     } else {
         printStr("Token is not a valid canary from this host.\n");
     }
+    if (cid_opt == null) return error.InvalidToken;
 }
 
 pub fn cmdTripwire(
@@ -275,7 +280,7 @@ pub fn cmdTripwire(
     const sub = std.meta.stringToEnum(Subcommand, sub_raw) orelse {
         printFmt("Unknown tripwire subcommand '{s}'.\n", .{sub_raw});
         printUsage();
-        return;
+        return common.failExit();
     };
     const json_mode = hasJsonFlag(args[1..]);
     switch (sub) {
@@ -284,7 +289,10 @@ pub fn cmdTripwire(
         .verify => cmdVerify(args[1..], json_mode),
         .@"init-guest" => {
             const can = canary.initGuestCanaryFiles(allocator, client);
-            const fim_n = fim.initBaselineAtConfig(allocator, .{}) catch 0;
+            const fim_n = fim.initBaselineAtConfig(allocator, .{}) catch |err| {
+                common.printApiError("Initialize guest FIM baseline", err);
+                return common.failExit();
+            };
             if (json_mode) {
                 printFmt("{{\"canaries_staged\":{},\"fim_files\":{d}}}\n", .{
                     can,
@@ -325,8 +333,14 @@ pub fn cmdTripwire(
         .siem => siem_cli.cmdSiem(allocator, args[1..], json_mode),
         .ids => ids.cmdIds(allocator, client, args[1..], json_mode),
         .decoy => decoy.cmdDecoy(allocator, client, args[1..], json_mode),
-        .dns => dns_mod.cmdDns(client, args[1..]) catch {},
-        .watchdog => watchdog.cmdWatchdog(client, args[1..]) catch {},
+        .dns => dns_mod.cmdDns(client, args[1..]) catch |err| {
+            common.printApiError("Tripwire DNS", err);
+            return common.failExit();
+        },
+        .watchdog => watchdog.cmdWatchdog(client, args[1..]) catch |err| {
+            common.printApiError("Tripwire watchdog", err);
+            return common.failExit();
+        },
         .help, .@"--help", .@"-h" => printUsage(),
     }
 }

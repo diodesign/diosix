@@ -22,10 +22,6 @@ pub const validateSystemManifest = policy.validateSystemManifest;
 pub const validateChildManifest = policy.validateChildManifest;
 pub const resolveService = policy.resolveService;
 
-pub const MAX_SERVICE_NAME_LEN: usize = 64;
-pub const MAX_ALIAS_LEN: usize = 64;
-pub const MAX_CHANNEL_LEN: usize = 32;
-pub const MAX_MODE_LEN: usize = 16;
 pub const MAX_MANIFEST_SIZE: usize = 1024 * 1024; // 1 MiB.
 
 pub const ServiceOffer = struct {
@@ -114,7 +110,6 @@ pub const SystemManifest = struct {
 };
 
 pub const ChildManifest = struct {
-    version: []const u8 = "1.0",
     name: []const u8 = "",
     cid: usize = 0,
     parent_cid: usize = 0,
@@ -163,6 +158,7 @@ fn parseStringList(
 ) !void {
     while (true) {
         const el = lexer.next();
+        if (el.tag == .unterminated_string) return error.UnterminatedString;
         if (el.tag == .bracket_close or el.tag == .eof) break;
         if (el.tag != .comma and el.tag != .newline) {
             const item = try manifest.addString(el.val);
@@ -189,6 +185,9 @@ fn parseDomainProvides(
             if (sub_k.tag == .comma or sub_k.tag == .newline) continue;
             if (lexer.next().tag != .equals) continue;
             const sub_v = lexer.next();
+            if (sub_v.tag == .unterminated_string) {
+                return error.UnterminatedString;
+            }
             if (std.meta.stringToEnum(OfferKey, sub_k.val)) |ok| switch (ok) {
                 .service => offer.service = try manifest.addString(sub_v.val),
                 .channel => offer.channel = try manifest.addString(sub_v.val),
@@ -217,6 +216,9 @@ fn parseDomainRoutes(
             if (sub_k.tag == .comma or sub_k.tag == .newline) continue;
             if (lexer.next().tag != .equals) continue;
             const sub_v = lexer.next();
+            if (sub_v.tag == .unterminated_string) {
+                return error.UnterminatedString;
+            }
             if (std.meta.stringToEnum(RouteKey, sub_k.val)) |rk| switch (rk) {
                 .require => {
                     route.require_pattern = try manifest.addString(sub_v.val);
@@ -272,7 +274,7 @@ fn applyDomainKey(
         .name => dom.name = try manifest.addString(val_tok.val),
         .image => dom.image = try manifest.addString(val_tok.val),
         .vcpus, .harts => {
-            if (val_tok.tag == .ident or val_tok.tag == .number) {
+            if (val_tok.tag == .ident) {
                 dom.vcpus = std.fmt.parseInt(usize, val_tok.val, 10) catch 1;
             } else if (val_tok.tag == .bracket_open) {
                 var count: usize = 0;
@@ -329,6 +331,7 @@ pub fn parseSystemManifest(
     var current_domain_name: ?[]const u8 = null;
     while (true) {
         const token = lexer.next();
+        if (token.tag == .unterminated_string) return error.UnterminatedString;
         if (token.tag == .eof) break;
         if (token.tag == .newline) continue;
         if (token.tag == .bracket_open) {
@@ -359,6 +362,9 @@ pub fn parseSystemManifest(
             const key = token.val;
             if (lexer.next().tag != .equals) continue;
             const val_tok = lexer.next();
+            if (val_tok.tag == .unterminated_string) {
+                return error.UnterminatedString;
+            }
 
             if (current_domain_name) |dname| {
                 if (manifest.domains.getPtr(dname)) |dom| {

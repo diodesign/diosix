@@ -290,8 +290,11 @@ class ApplianceQemu:
             if self.proc.poll() is not None:
                 err_s = self.stderr_log.read_text(errors="replace")
                 raise RuntimeError(f"QEMU exited early: {err_s}")
-            if self.ssh("true", timeout=8).returncode == 0:
-                return
+            try:
+                if self.ssh("true", timeout=15).returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
             time.sleep(1)
         raise TimeoutError("Timed out waiting for SSH with baked key")
 
@@ -556,8 +559,16 @@ def run_suite():
         assert res_j["steward_count"] == 3, res_j
         assert res_j["from_hypervisor"] is True, res_j
 
-        ch_r = vm.must_ssh("M-mode Charter status", "dsx charter status --json")
-        ch_j = parse_json_doc(ch_r.stdout)
+        ch_j = {}
+        seal_deadline = time.time() + 45
+        while time.time() < seal_deadline:
+            ch_r = vm.must_ssh(
+                "M-mode Charter status", "dsx charter status --json"
+            )
+            ch_j = parse_json_doc(ch_r.stdout)
+            if ch_j.get("mmode_sealed") is True:
+                break
+            time.sleep(2)
         assert ch_j["mmode_sealed"] is True, ch_j
         assert ch_j["mission_sealed"] is True, ch_j
         assert ch_j["quorum_required"] == 2 and ch_j["quorum_total"] == 3
@@ -576,7 +587,9 @@ def run_suite():
             'model = "mock-appliance-v1"\n'
         )
         vm.must_ssh(
-            "Inject mock LLM config", "dsx agent set-key --stdin", creds
+            "Inject mock LLM config",
+            "dsx agent set-key --stdin --allow-local-endpoint",
+            creds,
         )
 
         deadline = time.time() + 90

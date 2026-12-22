@@ -290,25 +290,6 @@ pub fn settleInferenceWithCost(
     };
 }
 
-pub fn settleInference(
-    allocator: std.mem.Allocator,
-    cfg: *const cfg_mod.AgentConfig,
-    res: Reservation,
-    actual_in_tok: u64,
-    actual_out_tok: u64,
-    custom_path: ?[]const u8,
-) !UsageSummary {
-    return settleInferenceWithCost(
-        allocator,
-        cfg,
-        res,
-        actual_in_tok,
-        actual_out_tok,
-        null,
-        custom_path,
-    );
-}
-
 pub fn abortInference(
     allocator: std.mem.Allocator,
     res: Reservation,
@@ -424,7 +405,15 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         61,
         path,
     ));
-    const sum = try settleInference(alloc, &cfg, res, 12, 20, path);
+    const sum = try settleInferenceWithCost(
+        alloc,
+        &cfg,
+        res,
+        12,
+        20,
+        null,
+        path,
+    );
     try t.expectEqual(@as(u64, 32), sum.total_tokens);
     try t.expect(sum.cost_micros_usd > 0);
     try t.expectEqual(@as(u64, 4064), sum.remaining_tokens);
@@ -491,7 +480,15 @@ test "agent/ledger: conservation, zero default, reserve and settle" {
         201,
         lpath,
     );
-    const lsum = try settleInference(alloc, &lcfg, lres, 15, 25, lpath);
+    const lsum = try settleInferenceWithCost(
+        alloc,
+        &lcfg,
+        lres,
+        15,
+        25,
+        null,
+        lpath,
+    );
     try t.expectEqual(@as(u64, 40), lsum.total_tokens);
     try t.expectEqual(@as(u64, 0), lsum.cost_micros_usd);
     try t.expectEqual(@as(u64, 460), lsum.remaining_tokens);

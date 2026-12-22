@@ -7,11 +7,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
-const capture = @import("../../agent/autonomy/capture.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const doas_mod = @import("quota/doas.zig");
 const spec = @import("spec.zig");
 
 const PAGE_KB: u64 = common.PAGE_SIZE_KB;
@@ -146,76 +146,13 @@ pub fn buildHostResourceSnapshot(
     return snap;
 }
 
-const DoasResourcesJson = struct {
-    host_pcpus: u32 = 1,
-    host_total_ram_mb: u64 = 0,
-    host_free_ram_mb: u64 = 0,
-    root_ram_mb: u64 = 0,
-    child_pool_avail_mb: u64 = 0,
-    pcpu_quota_pct: u32 = 100,
-    retained_pcpu_pct: u32 = 0,
-    delegated_pcpu_pct: u32 = 0,
-    delegable_pcpu_pct: u32 = 0,
-    from_hypervisor: bool = false,
-};
-
-fn discoverViaDoasSnapshot() ?HostResourceSnapshot {
-    const alloc = std.heap.page_allocator;
-    const dsx_bin = sysconfig.resolveDsxBin();
-    const argv = [_:null]?[*:0]const u8{
-        sysconfig.DOAS_BIN_PATH, dsx_bin.ptr, "swarm", "resources", "--json",
-        null,
-    };
-    var res = capture.spawnCapturedSubprocess(alloc, &argv, false);
-    defer res.deinit(alloc);
-    if (!res.ok or res.stdout.len == 0) return null;
-    const s_i = std.mem.indexOfScalar(u8, res.stdout, '{') orelse return null;
-    const e_i = std.mem.lastIndexOfScalar(u8, res.stdout, '}') orelse
-        return null;
-    if (e_i < s_i) return null;
-    const parsed = std.json.parseFromSlice(
-        DoasResourcesJson,
-        alloc,
-        res.stdout[s_i .. e_i + 1],
-        .{ .ignore_unknown_fields = true },
-    ) catch return null;
-    defer parsed.deinit();
-    const v = parsed.value;
-    if (!v.from_hypervisor or v.host_total_ram_mb == 0) return null;
-    const pq = if (v.pcpu_quota_pct > 0) v.pcpu_quota_pct else 100;
-    const ret_eff = @min(
-        pq -| 1,
-        @max(api.DEFAULT_RETAINED_PCPU_PCT, v.retained_pcpu_pct),
-    );
-    const max_del = pq -| ret_eff;
-    const del_eff = if (v.delegated_pcpu_pct > 0 or
-        v.delegable_pcpu_pct == max_del)
-        @min(v.delegated_pcpu_pct, max_del)
-    else
-        max_del -| @min(max_del, v.delegable_pcpu_pct);
-    return .{
-        .host_pcpus = @max(@as(u32, 1), v.host_pcpus),
-        .host_total_ram_mb = v.host_total_ram_mb,
-        .host_free_ram_mb = v.host_free_ram_mb,
-        .self_ram_mb = v.root_ram_mb,
-        .child_max_ram_mb = v.host_total_ram_mb -| v.root_ram_mb,
-        .delegated_child_ram_mb = v.host_total_ram_mb -| v.root_ram_mb -|
-            v.child_pool_avail_mb,
-        .effective_child_pool_mb = v.child_pool_avail_mb,
-        .pcpu_quota_pct = pq,
-        .retained_pcpu_pct = ret_eff,
-        .delegated_pcpu_pct = del_eff,
-        .from_hypervisor = true,
-    };
-}
-
 /// Discovers true physical host cores, RAM headroom, and Root quota ceiling.
 pub fn discoverHostResources(client: *api.DiosixClient) HostResourceSnapshot {
     if (client.dev_fd == null and !builtin.is_test and
         linux.geteuid() != 0 and !net_http.isHasParent(client) and
         common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
     {
-        if (discoverViaDoasSnapshot()) |doas_snap| return doas_snap;
+        if (doas_mod.discoverViaDoasSnapshot()) |doas_snap| return doas_snap;
     }
     const hv_opt = if (client.dev_fd != null)
         (client.getHypervisorInfo() catch null)
@@ -332,16 +269,24 @@ pub fn computeApplianceQuotas(
     }
 
     const wt: u64 = policy.workload_token_share_pct;
-    const base_tok = @max(@as(u64, 10_000), ((root_tokens * wt) / 100) / 2);
-    const half_usd = ((root_cost_micros * wt) / 100) / 2;
-    const base_usd = @max(@as(u64, 50_000), half_usd);
-    const d_tok = policy.default_unit_tokens;
-    const d_usd = policy.default_unit_budget_micros;
-    out.per_unit_tokens = if (d_tok > 0) @min(d_tok, base_tok) else base_tok;
-    out.per_unit_cost_micros = if (d_usd > 0)
-        @min(d_usd, base_usd)
-    else
-        base_usd;
+    if (wt == 0) {
+        out.per_unit_tokens = 0;
+        out.per_unit_cost_micros = 0;
+    } else {
+        const base_tok = @max(@as(u64, 10_000), ((root_tokens * wt) / 100) / 2);
+        const half_usd = ((root_cost_micros * wt) / 100) / 2;
+        const base_usd = @max(@as(u64, 50_000), half_usd);
+        const d_tok = policy.default_unit_tokens;
+        const d_usd = policy.default_unit_budget_micros;
+        out.per_unit_tokens = if (d_tok > 0)
+            @min(d_tok, base_tok)
+        else
+            base_tok;
+        out.per_unit_cost_micros = if (d_usd > 0)
+            @min(d_usd, base_usd)
+        else
+            base_usd;
+    }
     return out;
 }
 
@@ -370,10 +315,10 @@ pub fn formatHostResourcesPromptAlloc(
     );
 }
 
-pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
+fn cmdResourcesImpl(client: *api.DiosixClient, json_mode: bool) !void {
     const allocator = std.heap.page_allocator;
     const snap = discoverHostResources(client);
-    const sw_cfg = allocator.create(spec.SwarmApplianceConfig) catch return;
+    const sw_cfg = try allocator.create(spec.SwarmApplianceConfig);
     defer allocator.destroy(sw_cfg);
     const has_sw = spec.loadInstalledSwarmConfigInto(sw_cfg);
     const policy = if (has_sw) sw_cfg.quotas else spec.ApplianceQuotasPolicy{};
@@ -392,7 +337,7 @@ pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
         cfg.root_cost_budget_micros,
     ) catch |e| {
         common.printApiError("Compute proportional appliance quotas", e);
-        return common.failExit();
+        return e;
     };
     const eff_ret = @max(
         snap.retained_pcpu_pct,
@@ -404,6 +349,7 @@ pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
         common.printFmt(
             "{{\"host_pcpus\":{d},\"host_total_ram_mb\":{d}," ++
                 "\"host_free_ram_mb\":{d},\"root_ram_mb\":{d}," ++
+                "\"child_max_ram_mb\":{d},\"delegated_child_ram_mb\":{d}," ++
                 "\"child_pool_avail_mb\":{d},\"pcpu_quota_pct\":{d}," ++
                 "\"retained_pcpu_pct\":{d},\"delegated_pcpu_pct\":{d}," ++
                 "\"delegable_pcpu_pct\":{d},\"steward_count\":{d}," ++
@@ -412,6 +358,7 @@ pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
             .{
                 snap.host_pcpus,              snap.host_total_ram_mb,
                 snap.host_free_ram_mb,        snap.self_ram_mb,
+                snap.child_max_ram_mb,        snap.delegated_child_ram_mb,
                 snap.effective_child_pool_mb, snap.pcpu_quota_pct,
                 eff_ret,                      snap.delegated_pcpu_pct,
                 q.avail_pcpu_pct,             q.steward_count,
@@ -437,7 +384,12 @@ pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
     }
 }
 
+pub fn cmdResources(client: *api.DiosixClient, json_mode: bool) void {
+    cmdResourcesImpl(client, json_mode) catch common.failExit();
+}
+
 test "swarm/appliance/quota: proportional sizing from 2G QEMU to 64G host" {
+    _ = doas_mod;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     var st = [3]spec.StewardSpec{ .{}, .{}, .{} };

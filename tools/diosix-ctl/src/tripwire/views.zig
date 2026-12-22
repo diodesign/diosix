@@ -62,7 +62,7 @@ pub fn printCheckReport(
             printFmt("  anomaly: {s}\n", .{sa});
         }
         for (rep.unexpected_ports.items) |p| {
-            printFmt("  unexpected_tcp_listen_port: {d}\n", .{p});
+            printFmt("  unexpected_listen_port: {d}\n", .{p});
         }
         return;
     }
@@ -107,12 +107,28 @@ pub fn cmdCheckOrFim(
     args: []const [*:0]const u8,
     json_mode: bool,
 ) void {
+    cmdCheckOrFimImpl(allocator, client, is_fim, args, json_mode) catch
+        common.failExit();
+}
+
+fn cmdCheckOrFimImpl(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    is_fim: bool,
+    args: []const [*:0]const u8,
+    json_mode: bool,
+) !void {
     var want_init = false;
     var self_act = false;
     var self_jail = false;
     var periodic = false;
     for (args) |a| {
-        if (std.meta.stringToEnum(CheckFlag, std.mem.span(a))) |f| switch (f) {
+        const s = std.mem.span(a);
+        const f = std.meta.stringToEnum(CheckFlag, s) orelse {
+            printFmt("tripwire: unknown flag '{s}'\n", .{s});
+            return error.UnknownFlag;
+        };
+        switch (f) {
             .@"--init" => want_init = true,
             .@"--self-act" => self_act = true,
             .@"--self-jail" => {
@@ -121,16 +137,16 @@ pub fn cmdCheckOrFim(
             },
             .@"--periodic" => periodic = true,
             else => {},
-        };
+        }
     }
     if (periodic and !is_fim) {
         fim.runPeriodicSelfDefense(allocator, client);
         return;
     }
     if (is_fim and want_init) {
-        const cnt = fim.initBaselineAtConfig(allocator, .{}) catch |e| blk: {
-            common.printApiError("Warning: Initialize FIM baseline", e);
-            break :blk 0;
+        const cnt = fim.initBaselineAtConfig(allocator, .{}) catch |e| {
+            common.printApiError("Initialize FIM baseline", e);
+            return e;
         };
         if (json_mode) {
             printFmt("{{\"ok\":true,\"hashed_files\":{d}}}\n", .{cnt});
@@ -149,19 +165,23 @@ pub fn cmdCheckOrFim(
         self_jail,
     ) catch |e| {
         common.printApiError("Run FIM check", e);
-        return;
+        return e;
     };
     defer rep.deinit(allocator);
     printCheckReport(allocator, &rep, json_mode);
 }
 
 pub fn cmdEvents(allocator: std.mem.Allocator, json_mode: bool) void {
+    cmdEventsImpl(allocator, json_mode) catch common.failExit();
+}
+
+fn cmdEventsImpl(allocator: std.mem.Allocator, json_mode: bool) !void {
     var res = andon.loadAndVerifyEventsAtPath(
         allocator,
         sysconfig.TRIPWIRE_EVENTS_PATH,
-    ) catch |e| blk: {
-        common.printApiError("Warning: Load tripwire ledger", e);
-        break :blk andon.LedgerLoadResult{};
+    ) catch |e| {
+        common.printApiError("Load tripwire ledger", e);
+        return e;
     };
     defer res.deinit(allocator);
 
@@ -189,27 +209,27 @@ pub fn cmdEvents(allocator: std.mem.Allocator, json_mode: bool) void {
                 dt,
             });
         }
+        if (!res.chain_valid) return error.InvalidEventChain;
         return;
     }
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    const hdr = allocator.print(
+    const hdr = try allocator.print(
         "{{\"chain_valid\":{},\"events\":[",
         .{res.chain_valid},
-    ) catch return;
+    );
     defer allocator.free(hdr);
-    out.appendSlice(allocator, hdr) catch return;
+    try out.appendSlice(allocator, hdr);
     for (res.events.items, 0..) |ev, i| {
-        if (i > 0) out.append(allocator, ',') catch return;
-        const vm_e = common.escapeJsonAlloc(allocator, ev.vm_name) catch return;
+        if (i > 0) try out.append(allocator, ',');
+        const vm_e = try common.escapeJsonAlloc(allocator, ev.vm_name);
         defer allocator.free(vm_e);
-        const sn_e = common.escapeJsonAlloc(allocator, ev.snapshot) catch
-            return;
+        const sn_e = try common.escapeJsonAlloc(allocator, ev.snapshot);
         defer allocator.free(sn_e);
-        const dt_e = common.escapeJsonAlloc(allocator, ev.detail) catch return;
+        const dt_e = try common.escapeJsonAlloc(allocator, ev.detail);
         defer allocator.free(dt_e);
-        const row = allocator.print(
+        const row = try allocator.print(
             "{{\"seq\":{d},\"ts\":{d},\"source_tier\":\"{s}\"," ++
                 "\"kind\":\"{s}\",\"child_cid\":{d},\"vm_name\":\"{s}\"," ++
                 "\"contained\":{},\"snapshot\":\"{s}\",\"detail\":\"{s}\"}}",
@@ -224,12 +244,13 @@ pub fn cmdEvents(allocator: std.mem.Allocator, json_mode: bool) void {
                 sn_e,
                 dt_e,
             },
-        ) catch return;
+        );
         defer allocator.free(row);
-        out.appendSlice(allocator, row) catch return;
+        try out.appendSlice(allocator, row);
     }
-    out.appendSlice(allocator, "]}\n") catch return;
+    try out.appendSlice(allocator, "]}\n");
     printStr(out.items);
+    if (!res.chain_valid) return error.InvalidEventChain;
 }
 
 test "tripwire/views: decls compile & TTY control bytes stripped" {

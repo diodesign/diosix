@@ -473,6 +473,22 @@ def run_compiler(args):
         (staging / "state" / "hostname").write_text(
             f"{hostname}\n", encoding="utf-8"
         )
+        # DSX-038: pin the Principal ML-DSA-87 public key for first-boot
+        # bootstrap verification before M-mode sealing.
+        signed_toml = (bundle_dst / "charter.toml").read_text(encoding="utf-8")
+        pk_match = re.search(
+            r'^\s*principal_pubkey\s*=\s*"([0-9a-f]{5184})"\s*$',
+            signed_toml,
+            re.MULTILINE,
+        )
+        if not pk_match:
+            raise RuntimeError(
+                "Signed charter.toml missing canonical 5184-hex "
+                "principal_pubkey"
+            )
+        ppub_dst = staging / "state" / "principal.pub"
+        ppub_dst.write_text(pk_match.group(1) + "\n", encoding="utf-8")
+        os.chmod(ppub_dst, 0o644)
 
         if pubkeys:
             pk_path = staging / "keys" / "authorized_passkeys"

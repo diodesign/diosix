@@ -19,8 +19,6 @@ const llm = @import("llm.zig");
 const ThinkingLevel = cfg_mod.ThinkingLevel;
 pub const InferBackendResult = backend.InferBackendResult;
 pub const InferClientResult = backend.InferClientResult;
-pub const buildInferRequestJson = backend.buildInferRequestJson;
-pub const invokeTieredBackend = backend.invokeTieredBackend;
 pub const queryLocalGatewayOrDirect = backend.queryLocalGatewayOrDirect;
 pub const queryLocalGatewayWithHistory = backend.queryLocalGatewayWithHistory;
 pub const queryLocalGatewayStream = stream.queryLocalGatewayStream;
@@ -62,6 +60,55 @@ fn writeTierDenied(cfd: i32) void {
 
 fn writeOom(cfd: i32) void {
     writeJsonErr(cfd, 500, "Internal Server Error", "oom");
+}
+
+fn parseThinkingWithCeiling(
+    cfd: i32,
+    raw_thinking: []const u8,
+    req_max_tokens: u32,
+    ceiling_opt: ?CallerCeiling,
+) ?struct { lvl: ?ThinkingLevel, max_out: u32 } {
+    var req_lvl: ?ThinkingLevel = null;
+    if (raw_thinking.len > 0) {
+        req_lvl = cfg_mod.parseThinkingLevel(raw_thinking) orelse {
+            writeJsonErr(cfd, 400, "Bad Request", "invalid_thinking");
+            return null;
+        };
+    }
+    if (ceiling_opt) |ceil| {
+        if (req_max_tokens > ceil.max_output_tokens) {
+            writeTierDenied(cfd);
+            return null;
+        }
+        if (req_lvl) |lvl| {
+            if (@backingInt(lvl) > @backingInt(ceil.max_thinking)) {
+                writeTierDenied(cfd);
+                return null;
+            }
+        }
+    }
+    const max_cap: u32 = if (ceiling_opt) |c| c.max_output_tokens else 8192;
+    return .{
+        .lvl = req_lvl,
+        .max_out = std.math.clamp(req_max_tokens, 1, max_cap),
+    };
+}
+
+fn settleOnContainmentHold(
+    allocator: std.mem.Allocator,
+    cfg: *const cfg_mod.AgentConfig,
+    res: ledger.Reservation,
+    back: InferBackendResult,
+) void {
+    _ = ledger.settleInferenceWithCost(
+        allocator,
+        cfg,
+        res,
+        back.input_tokens,
+        back.output_tokens,
+        back.actual_cost_micros,
+        null,
+    ) catch {};
 }
 
 pub fn handleInferPost(
@@ -109,23 +156,14 @@ pub fn handleInferPost(
         )) return;
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
-    var req_lvl: ?ThinkingLevel = null;
-    if (r.thinking.len > 0) {
-        req_lvl = cfg_mod.parseThinkingLevel(r.thinking) orelse
-            return writeJsonErr(cfd, 400, "Bad Request", "invalid_thinking");
-    }
-    if (ceiling_opt) |ceil| {
-        if (r.max_output_tokens > ceil.max_output_tokens) {
-            return writeTierDenied(cfd);
-        }
-        if (req_lvl) |lvl| {
-            if (@backingInt(lvl) > @backingInt(ceil.max_thinking)) {
-                return writeTierDenied(cfd);
-            }
-        }
-    }
-    const max_cap: u32 = if (ceiling_opt) |c| c.max_output_tokens else 8192;
-    const max_out = std.math.clamp(r.max_output_tokens, 1, max_cap);
+    const tc = parseThinkingWithCeiling(
+        cfd,
+        r.thinking,
+        r.max_output_tokens,
+        ceiling_opt,
+    ) orelse return;
+    const req_lvl = tc.lvl;
+    const max_out = tc.max_out;
     var msg_bytes: usize = 0;
     for (r.messages) |m| msg_bytes +|= m.role.len +| m.content.len;
     const est_in = backend.approxTokens(
@@ -207,7 +245,7 @@ pub fn handleInferPost(
     defer back.deinit(allocator);
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
-        ledger.abortInference(allocator, res, null);
+        settleOnContainmentHold(allocator, &cfg, res, back);
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
     }
 
@@ -257,46 +295,6 @@ pub fn handleInferPost(
         {};
 }
 
-const ChatMsg = struct {
-    role: []const u8 = "",
-    content: []const u8 = "",
-};
-
-fn collectLegacyChatMessages(
-    allocator: std.mem.Allocator,
-    messages: []const ChatMsg,
-    sys_out: *std.ArrayList(u8),
-    usr_out: *std.ArrayList(u8),
-    total_bytes_out: *usize,
-) !void {
-    var usr_count: usize = 0;
-    var single_usr_content: ?[]const u8 = null;
-    for (messages) |m| {
-        total_bytes_out.* +|= m.role.len +| m.content.len;
-        if (common.trimWhitespace(m.content).len == 0) continue;
-        if (std.mem.eql(u8, m.role, "system")) {
-            if (sys_out.items.len > 0) try sys_out.append(allocator, '\n');
-            try sys_out.appendSlice(allocator, m.content);
-            continue;
-        }
-        if (usr_count == 0 and std.mem.eql(u8, m.role, "user")) {
-            single_usr_content = m.content;
-        } else {
-            single_usr_content = null;
-        }
-        if (usr_out.items.len > 0) try usr_out.append(allocator, '\n');
-        const role_s = if (m.role.len > 0) m.role else "user";
-        const line = try allocator.print("{s}: {s}", .{ role_s, m.content });
-        defer allocator.free(line);
-        try usr_out.appendSlice(allocator, line);
-        usr_count += 1;
-    }
-    if (single_usr_content) |plain| {
-        usr_out.clearRetainingCapacity();
-        try usr_out.appendSlice(allocator, plain);
-    }
-}
-
 pub fn handleLegacyChatPost(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -306,8 +304,9 @@ pub fn handleLegacyChatPost(
     ceiling_opt: ?CallerCeiling,
 ) void {
     const ChatReq = struct {
-        messages: []const ChatMsg = &.{},
+        messages: []const backend.ChatMsg = &.{},
         max_tokens: u32 = 4096,
+        thinking: []const u8 = "",
     };
     const parsed = std.json.parseFromSlice(
         ChatReq,
@@ -331,7 +330,7 @@ pub fn handleLegacyChatPost(
     var usr_buf: std.ArrayList(u8) = .empty;
     defer usr_buf.deinit(allocator);
     var total_bytes: usize = 0;
-    collectLegacyChatMessages(
+    backend.collectLegacyChatMessages(
         allocator,
         parsed.value.messages,
         &sys_buf,
@@ -352,13 +351,14 @@ pub fn handleLegacyChatPost(
     if (common.trimWhitespace(usr_msg).len == 0) {
         return writeJsonErr(cfd, 400, "Bad Request", "empty_prompt");
     }
-    if (ceiling_opt) |ceil| {
-        if (parsed.value.max_tokens > ceil.max_output_tokens) {
-            return writeTierDenied(cfd);
-        }
-    }
-    const max_cap: u32 = if (ceiling_opt) |c| c.max_output_tokens else 8192;
-    const max_out = std.math.clamp(parsed.value.max_tokens, 1, max_cap);
+    const tc = parseThinkingWithCeiling(
+        cfd,
+        parsed.value.thinking,
+        parsed.value.max_tokens,
+        ceiling_opt,
+    ) orelse return;
+    const req_lvl = tc.lvl;
+    const max_out = tc.max_out;
     const est_in = backend.approxTokens(total_bytes);
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
@@ -368,6 +368,12 @@ pub fn handleLegacyChatPost(
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
+    if (ceiling_opt) |ceil| {
+        cfg.default_thinking = clampThinkingToCeiling(
+            cfg.default_thinking,
+            ceil.max_thinking,
+        );
+    }
 
     const res = ledger.reserveInference(
         allocator,
@@ -375,7 +381,7 @@ pub fn handleLegacyChatPost(
         &cfg,
         has_p,
         caller_cid,
-        .low,
+        req_lvl,
         est_in,
         max_out,
         null,
@@ -399,7 +405,7 @@ pub fn handleLegacyChatPost(
     defer back.deinit(allocator);
 
     if (!fence.checkCallerPermitted(allocator, client, caller_cid)) {
-        ledger.abortInference(allocator, res, null);
+        settleOnContainmentHold(allocator, &cfg, res, back);
         return writeJsonErr(cfd, 423, "Locked", "containment_hold");
     }
 

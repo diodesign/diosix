@@ -8,7 +8,6 @@ const interface = @import("interface").sbi;
 const passkey = @import("passkey.zig");
 const whisper = @import("whisper.zig");
 const common = @import("common.zig");
-const sysconfig = @import("sysconfig.zig");
 const toml = @import("charter/toml.zig");
 const crypto = @import("charter/crypto.zig");
 const amend = @import("charter/amend.zig");
@@ -271,6 +270,9 @@ pub const ParsedCharter = struct {
             .max_stepdown_pct = self.max_simultaneous_unit_termination_pct,
             .is_sealed = if (is_sealed) 1 else 0,
             .has_pubkey = 1,
+            .quorum_required = @intCast(@min(self.quorum_required, 62)),
+            .quorum_total = @intCast(@min(self.quorum_total, 62)),
+            .standby_replicas = @intCast(@min(self.standby_replicas, 8)),
         };
     }
 

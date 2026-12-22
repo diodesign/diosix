@@ -57,9 +57,8 @@ fn handleGetStatus(
         return writeJsonErr(cfd, 500, "Internal Server Error", "load_failed");
     };
     defer st.deinit(allocator);
-    // DSX-056: child callers see only their visible message count (no global
-    // count or global head_hash covert signaling channel).
-    const body = if (caller_cid >= common.CID_FIRST_CHILD) blk: {
+    // DSX-056: non-parent callers see only their visible message count.
+    const body = if (caller_cid != common.CID_PARENT) blk: {
         const vis_cnt = store.visibility.countVisibleEntries(
             st.entries.items,
             caller_cid,

@@ -20,6 +20,8 @@ pub fn spawnLoggedSubprocess(argv: [*:null]const ?[*:0]const u8) usize {
                 .ACCMODE = .WRONLY,
                 .CREAT = true,
                 .APPEND = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
             };
             const fd_s: isize = @bitCast(linux.open(lz.ptr, wf, 0o600));
             if (fd_s >= 0) {
@@ -66,6 +68,8 @@ pub fn redirectDaemonStdio() void {
             .ACCMODE = .WRONLY,
             .CREAT = true,
             .APPEND = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
         };
         const lfd_s: isize = @bitCast(linux.open(lz.ptr, wf, 0o600));
         if (lfd_s >= 0) {

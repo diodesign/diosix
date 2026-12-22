@@ -263,15 +263,24 @@ DSX_BIN="/usr/sbin/dsx"
 lookup_seeker_cid() {
     [ -r "$GUESTS_F" ] || { printf '0\n'; return 0; }
     awk '
-        /^\[\[guest\]\]/ { cid = 0 }
+        function flush() {
+            if (name == "beacon-seeker" && status == "running" && cid > 0) {
+                found = cid
+            }
+        }
+        /^\[\[guest\]\]/ { flush(); cid = 0; name = ""; status = "" }
         /^[ \t]*cid[ \t]*=/ {
             v = $0; sub(/^[^=]*=[ \t]*/, "", v); cid = v + 0
         }
         /^[ \t]*name[ \t]*=/ {
             v = $0; sub(/^[^=]*=[ \t]*"/, "", v); sub(/".*/, "", v)
-            if (v == "beacon-seeker" && cid > 0) { found = cid }
+            name = v
         }
-        END { printf "%d\n", found + 0 }
+        /^[ \t]*status[ \t]*=/ {
+            v = $0; sub(/^[^=]*=[ \t]*"/, "", v); sub(/".*/, "", v)
+            status = v
+        }
+        END { flush(); printf "%d\n", found + 0 }
     ' "$GUESTS_F"
 }
 

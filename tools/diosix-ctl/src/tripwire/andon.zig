@@ -121,9 +121,11 @@ pub fn triggerAndonCordAtPaths(
         !info.is_protected)
     {
         if (client.dev_fd != null) {
-            _ = client.setContainmentMode(child_cid, .jail) catch |e| {
+            if (client.setContainmentMode(child_cid, .jail)) |_| {
+                contained = true;
+            } else |e| {
                 common.printApiError("Warning: Escalate M-mode jail", e);
-            };
+            }
         }
         const hold_tr = fence.recordHoldTransitionAtPath(
             allocator,
@@ -135,7 +137,6 @@ pub fn triggerAndonCordAtPaths(
             common.printApiError("Warning: Record containment hold", e);
             break :blk null;
         };
-        contained = true;
         // DSX-041 / DSX-051: immediately drop & flush conntrack on jail.
         if (!builtin.is_test) {
             firewall.applyHostFirewall(child_cid, "", .none, 0) catch |e| {
@@ -352,7 +353,8 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     try t.expect(res.chain_valid);
     try t.expectEqual(@as(usize, 1), res.events.items.len);
     try t.expectEqualStrings("w-1", res.events.items[0].vm_name);
-    try t.expect(res.events.items[0].contained);
+    // GAP-084: contained is true only when M-mode setContainmentMode succeeds.
+    try t.expect(!res.events.items[0].contained);
 
     const hold = fence.queryHoldAtPath(t.allocator, h_p, hl_p, 2).?;
     try t.expectEqual(api.ContainmentMode.jail, hold.mode);

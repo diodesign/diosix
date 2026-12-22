@@ -105,8 +105,13 @@ pub fn loadPolicy(
 ) !BoardPolicy {
     var pol = BoardPolicy{};
     errdefer pol.deinit(allocator);
-    const raw = common.readBinaryFile(policy_path, MAX_POLICY_FILE_BYTES) catch
-        return pol;
+    const raw = common.readBinaryFile(
+        policy_path,
+        MAX_POLICY_FILE_BYTES,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return pol,
+        else => return err,
+    };
     defer common.unmapBinaryFile(raw);
 
     var lines = std.mem.splitScalar(u8, raw, '\n');
@@ -209,7 +214,7 @@ pub fn resetRateLimiterForTest() void {
 }
 
 pub fn checkCidRateLimit(cid: usize, now_ts: i64) bool {
-    if (cid < common.CID_FIRST_CHILD) return true;
+    if (cid == common.CID_PARENT) return true;
     const win = @divFloor(now_ts, RATE_WINDOW_SEC);
     for (&rate_slots) |*sl| {
         if (sl.cid == cid) {
@@ -245,4 +250,21 @@ test "board/store/policy: topic validation and sliding rate limit" {
     }
     try t.expect(!checkCidRateLimit(2, 125));
     try t.expect(checkCidRateLimit(2, 180));
+    // Strictly CID_PARENT (0) is exempt; CID_SELF (1) is rate-limited.
+    i = 0;
+    while (i < RATE_MAX_POSTS_PER_MIN) : (i += 1) {
+        try t.expect(checkCidRateLimit(common.CID_SELF, 240));
+        try t.expect(checkCidRateLimit(common.CID_PARENT, 240));
+    }
+    try t.expect(!checkCidRateLimit(common.CID_SELF, 245));
+    try t.expect(checkCidRateLimit(common.CID_PARENT, 245));
+
+    // loadPolicy fails closed on FileTooLarge (only FileNotFound is default).
+    const big_pp = ".zig-cache/test-board-pol-big.toml";
+    const big = try t.allocator.alloc(u8, MAX_POLICY_FILE_BYTES + 64);
+    defer t.allocator.free(big);
+    @memset(big, '#');
+    try common.writePrivateFile(big_pp, big);
+    defer _ = std.os.linux.unlink(big_pp);
+    try t.expectError(error.FileTooLarge, loadPolicy(t.allocator, big_pp));
 }

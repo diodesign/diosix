@@ -13,6 +13,7 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const appliance_spec = @import("../swarm/appliance/spec.zig");
 const sysconfig = @import("../sysconfig.zig");
+pub const io = @import("mission/io.zig");
 pub const profile = @import("mission/profile.zig");
 pub const sync = @import("mission/sync.zig");
 
@@ -20,6 +21,7 @@ const MAX_MISSION_GET_BYTES = sync.MAX_MISSION_GET_BYTES;
 pub const RoleKind = profile.RoleKind;
 pub const WorkloadProfile = profile.WorkloadProfile;
 pub const syncFromParentMission = sync.syncFromParentMission;
+pub const readRelFileNoFollowAlloc = io.readRelFileNoFollowAlloc;
 
 pub const MissionRoute = profile.MissionRoute;
 pub const parseMissionRoute = profile.parseMissionRoute;
@@ -32,8 +34,15 @@ fn sendMissionText(
     body: []const u8,
     is_head: bool,
 ) void {
-    const payload = if (is_head) "" else body;
-    net_http.writeHttpResponse(cfd, status, reason, ct, payload) catch {};
+    var hbuf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hbuf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\n" ++
+            "Content-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, reason, ct, body.len },
+    ) catch return;
+    net_http.writeAllFd(cfd, hdr) catch return;
+    if (!is_head and body.len > 0) net_http.writeAllFd(cfd, body) catch {};
 }
 
 fn sendBundleFileOr404(
@@ -54,12 +63,12 @@ fn sendBundleFileOr404(
             is_head,
         );
     }
-    const full = allocator.print(
-        "{s}/{s}",
-        .{ sysconfig.MISSION_BUNDLE_DIR, rel },
-    ) catch return;
-    defer allocator.free(full);
-    const raw = common.readBinaryFile(full, MAX_MISSION_GET_BYTES) catch {
+    const raw = io.readRelFileNoFollowAlloc(
+        allocator,
+        sysconfig.MISSION_BUNDLE_DIR,
+        rel,
+        MAX_MISSION_GET_BYTES,
+    ) catch {
         return sendMissionText(
             cfd,
             404,
@@ -69,7 +78,7 @@ fn sendBundleFileOr404(
             is_head,
         );
     };
-    defer common.unmapBinaryFile(raw);
+    defer allocator.free(raw);
     sendMissionText(cfd, 200, "OK", ct, raw, is_head);
 }
 
@@ -284,7 +293,8 @@ pub fn handleMissionRequest(
             is_head,
         ),
         .charter_toml => {
-            const raw = common.readBinaryFile(
+            const raw = io.readAbsFileNoFollowAlloc(
+                allocator,
                 sysconfig.ACTIVE_CHARTER_STATE_PATH,
                 common.MAX_MANIFEST_SIZE,
             ) catch {
@@ -297,7 +307,7 @@ pub fn handleMissionRequest(
                     is_head,
                 );
             };
-            defer common.unmapBinaryFile(raw);
+            defer allocator.free(raw);
             return sendMissionText(
                 cfd,
                 200,
@@ -338,19 +348,17 @@ pub fn handleMissionRequest(
                     is_head,
                 );
             }
-            const md_rel = if (skills.isReservedPlatformSkill(sk_name))
-                allocator.print(
-                    "{s}/{s}/SKILL.md",
-                    .{ sysconfig.BUILTIN_SKILLS_DIR, sk_name },
-                ) catch return
+            const base_dir = if (skills.isReservedPlatformSkill(sk_name))
+                sysconfig.BUILTIN_SKILLS_DIR
             else
-                allocator.print(
-                    "{s}/{s}/SKILL.md",
-                    .{ sysconfig.MISSION_SKILLS_DIR, sk_name },
-                ) catch return;
-            defer allocator.free(md_rel);
-            const raw = common.readBinaryFile(
-                md_rel,
+                sysconfig.MISSION_SKILLS_DIR;
+            const rel = allocator.print("{s}/SKILL.md", .{sk_name}) catch
+                return;
+            defer allocator.free(rel);
+            const raw = readRelFileNoFollowAlloc(
+                allocator,
+                base_dir,
+                rel,
                 skills.MAX_SKILL_BODY_BYTES,
             ) catch {
                 return sendMissionText(
@@ -362,7 +370,7 @@ pub fn handleMissionRequest(
                     is_head,
                 );
             };
-            defer common.unmapBinaryFile(raw);
+            defer allocator.free(raw);
             return sendMissionText(
                 cfd,
                 200,
@@ -407,6 +415,7 @@ pub fn handleMissionRequest(
 
 test "pkg/mission: route parser, traversal rejection & submodules" {
     std.testing.refAllDecls(@This());
+    _ = io;
     _ = profile;
     _ = sync;
     const t = std.testing;

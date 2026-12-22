@@ -4,21 +4,19 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../api.zig");
-const loop_proc = @import("../agent/loop/proc.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const andon = @import("andon.zig");
+pub const alert = @import("fim/alert.zig");
 pub const ports = @import("fim/ports.zig");
 pub const scan = @import("fim/scan.zig");
 
-const Sha384 = std.crypto.hash.sha2.Sha384;
 pub const SHA384_HEX_LEN = scan.SHA384_HEX_LEN;
+pub const runPeriodicSelfDefense = alert.runPeriodicSelfDefense;
 const MAX_BASELINE_BYTES: usize = 512 * 1024;
-const SELF_ALERT_FLAG = "/run/diosix/tripwire/fim-alerted.flag";
 const PROC_NET_TCP_PATH = "/proc/net/tcp";
 
 pub const WATCHED_FILES = [_][]const u8{
@@ -45,9 +43,17 @@ pub const WATCHED_FILES = [_][]const u8{
     "/etc/doas.d/agent.conf",
 };
 
+pub const WATCHED_SYMLINKS = [_][]const u8{
+    "/usr/sbin/dsx",
+};
+
 pub const WATCHED_DIRS = [_][]const u8{
     "/etc/init.d",
     "/etc/doas.d",
+};
+
+pub const WATCHED_TOML_DIRS = [_][]const u8{
+    "/etc/diosix",
 };
 
 pub const FimConfig = struct {
@@ -55,12 +61,24 @@ pub const FimConfig = struct {
     proc_tcp_path: []const u8 = PROC_NET_TCP_PATH,
     config_path: []const u8 = sysconfig.TRIPWIRE_CONFIG_PATH,
     watched_files: []const []const u8 = &WATCHED_FILES,
+    watched_symlinks: []const []const u8 = &WATCHED_SYMLINKS,
     watched_dirs: []const []const u8 = &WATCHED_DIRS,
+    watched_toml_dirs: []const []const u8 = &WATCHED_TOML_DIRS,
     check_canaries: bool = true,
     require_baseline: bool = true,
     expect_canaries: bool = false,
     role_override: ?ports.VmPortRole = null,
 };
+
+fn isWatchedSymlinkPath(
+    watched_symlinks: []const []const u8,
+    path: []const u8,
+) bool {
+    for (watched_symlinks) |sp| {
+        if (std.mem.eql(u8, sp, path)) return true;
+    }
+    return false;
+}
 
 pub const CheckReport = struct {
     baseline_present: bool = false,
@@ -91,7 +109,9 @@ pub fn initBaselineAtConfig(
     var paths = try scan.collectWatchedPathsAlloc(
         allocator,
         cfg.watched_files,
+        cfg.watched_symlinks,
         cfg.watched_dirs,
+        cfg.watched_toml_dirs,
         null,
     );
     defer {
@@ -103,7 +123,11 @@ pub fn initBaselineAtConfig(
     var count: usize = 0;
     for (paths.items) |p| {
         var hex: [SHA384_HEX_LEN]u8 = undefined;
-        scan.hashFileSha384Hex(p, &hex) catch continue;
+        const hr = if (isWatchedSymlinkPath(cfg.watched_symlinks, p))
+            scan.hashSymlinkOrRegularSha384Hex(p, &hex)
+        else
+            scan.hashFileSha384Hex(p, &hex);
+        hr catch continue;
         const ln = try allocator.print("{s} {s}\n", .{ hex, p });
         defer allocator.free(ln);
         try out.appendSlice(allocator, ln);
@@ -127,7 +151,7 @@ pub fn syncManagedFileInBaseline(
     );
 }
 
-fn actOnCheckReport(
+pub fn actOnCheckReport(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     report: *CheckReport,
@@ -147,7 +171,7 @@ fn actOnCheckReport(
     else
         "unexpected_listening_port";
     if (net_http.isHasParent(client)) {
-        report.alert_posted = postSecurityConsultAlert(
+        report.alert_posted = alert.postSecurityConsultAlert(
             allocator,
             client,
             first_det,
@@ -208,7 +232,11 @@ pub fn runCheckAtConfig(
                 return error.OutOfMemory;
             };
             var cur_hex: [SHA384_HEX_LEN]u8 = undefined;
-            scan.hashFileSha384Hex(path, &cur_hex) catch |err| {
+            const hr = if (isWatchedSymlinkPath(cfg.watched_symlinks, path))
+                scan.hashSymlinkOrRegularSha384Hex(path, &cur_hex)
+            else
+                scan.hashFileSha384Hex(path, &cur_hex);
+            hr catch |err| {
                 const tag = switch (err) {
                     error.SymlinkOrNonRegular => "symlink_or_nonreg",
                     error.AccessDenied => "unreadable",
@@ -233,7 +261,9 @@ pub fn runCheckAtConfig(
         var cur_files = try scan.collectWatchedPathsAlloc(
             allocator,
             cfg.watched_files,
+            cfg.watched_symlinks,
             cfg.watched_dirs,
+            cfg.watched_toml_dirs,
             &report.anomalies,
         );
         defer {
@@ -300,117 +330,8 @@ pub fn runCheckAtConfig(
     return report;
 }
 
-fn postSecurityConsultAlert(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    detail: []const u8,
-) bool {
-    const parent_ip = net_http.resolveParentIpv4(client);
-    const d_esc = common.escapeJsonAlloc(allocator, detail) catch return false;
-    defer allocator.free(d_esc);
-    const alert_json = allocator.print(
-        "{{\"kind\":\"security_consult\",\"detail\":\"{s}\"}}",
-        .{d_esc},
-    ) catch return false;
-    defer allocator.free(alert_json);
-    const b_esc = common.escapeJsonAlloc(allocator, alert_json) catch
-        return false;
-    defer allocator.free(b_esc);
-    const body = allocator.print(
-        "{{\"topic\":\"alert\",\"target_cid\":0,\"body\":\"{s}\"}}",
-        .{b_esc},
-    ) catch return false;
-    defer allocator.free(body);
-
-    const resp = net_http.httpClientRequestWithTimeout(
-        allocator,
-        parent_ip,
-        sysconfig.DEFAULT_BOARD_PORT,
-        "POST",
-        "/v1/messages",
-        "application/json",
-        body,
-        4096,
-        5,
-    ) catch return false;
-    defer resp.deinit(allocator);
-    return resp.status >= 200 and resp.status < 300;
-}
-
-fn computeReportDigestHex(
-    rep: *const CheckReport,
-    out_hex: *[SHA384_HEX_LEN]u8,
-) void {
-    var h = Sha384.init(.{});
-    h.update(if (rep.canary_tamper) "C1|" else "C0|");
-    for (rep.anomalies.items) |a| {
-        h.update(a);
-        h.update("\n");
-    }
-    for (rep.unexpected_ports.items) |p| {
-        var pb: [16]u8 = undefined;
-        const ps = std.fmt.bufPrint(&pb, "P{d};", .{p}) catch "";
-        h.update(ps);
-    }
-    var dig: [Sha384.digest_length]u8 = undefined;
-    h.final(&dig);
-    _ = common.bytesToHex(&dig, out_hex);
-}
-
-fn isNonSudoerAgentMode() bool {
-    const raw = common.readBinaryFile(sysconfig.AGENT_MODE_PATH, 64) catch
-        return false;
-    defer common.unmapBinaryFile(raw);
-    return std.mem.eql(u8, common.trimWhitespace(raw), "non-sudoer");
-}
-
-/// Runs single-pass in-guest self-policing inside `dsx agent step`, using
-/// `doas` in `.sudoer` mode so UID 1000 does not bypass root-owned baselines.
-pub fn runPeriodicSelfDefense(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-) void {
-    if (!builtin.is_test and linux.geteuid() != 0) {
-        if (!isNonSudoerAgentMode() and
-            common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
-        {
-            const argv = [_:null]?[*:0]const u8{
-                sysconfig.DOAS_BIN_PATH,
-                "-n",
-                "/usr/sbin/dsx",
-                "tripwire",
-                "check",
-                "--periodic",
-                null,
-            };
-            _ = loop_proc.spawnLoggedSubprocess(&argv);
-        }
-        return;
-    }
-
-    var r = runCheckAtConfig(allocator, client, .{}, false, false) catch
-        return;
-    defer r.deinit(allocator);
-    if (r.totalAnomalies() == 0) {
-        _ = linux.unlink(SELF_ALERT_FLAG);
-        return;
-    }
-
-    var dig: [SHA384_HEX_LEN]u8 = undefined;
-    computeReportDigestHex(&r, &dig);
-    if (common.readBinaryFile(SELF_ALERT_FLAG, 256)) |prev| {
-        defer common.unmapBinaryFile(prev);
-        if (std.mem.eql(u8, common.trimWhitespace(prev), &dig)) return;
-    } else |_| {}
-
-    actOnCheckReport(allocator, client, &r, false);
-    if (r.alert_posted) {
-        common.ensurePrivateParentDir(SELF_ALERT_FLAG);
-        common.writePrivateFile(SELF_ALERT_FLAG, &dig) catch {};
-    }
-}
-
 test "tripwire/fim: SHA-384 baseline, symlink anomaly & port allowlist" {
+    _ = alert;
     _ = ports;
     _ = scan;
     std.testing.refAllDecls(@This());
@@ -453,7 +374,9 @@ test "tripwire/fim: SHA-384 baseline, symlink anomaly & port allowlist" {
         .proc_tcp_path = tcp_p,
         .config_path = cfg_p,
         .watched_files = &empty_files,
+        .watched_symlinks = &empty_files,
         .watched_dirs = &empty_dirs,
+        .watched_toml_dirs = &empty_files,
         .check_canaries = false,
     };
     const init_n = try initBaselineAtConfig(t.allocator, fcfg);

@@ -127,6 +127,7 @@ fn appendAuditLine(prog: [*:0]const u8, res: *const ActionResult) void {
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     const fd_s: isize = @bitCast(linux.open(lp.ptr, fl, 0o600));
@@ -341,17 +342,20 @@ pub const ObsLog = struct {
         errdefer self.allocator.free(tgt_s);
         const out_s = res.stdout[0..@min(res.stdout.len, cap_e)];
         const err_s = res.stderr[0..@min(res.stderr.len, cap_e)];
+        const out_owned = dupeOpt(self.allocator, out_s);
+        errdefer freeOpt(self.allocator, out_owned);
+        const err_owned = dupeOpt(self.allocator, err_s);
+        errdefer freeOpt(self.allocator, err_owned);
         const entry = ObsEntry{
             .turn = turn,
             .tool = t_s,
             .target = tgt_s,
             .ok = res.ok,
             .exit_code = res.exit_code,
-            .stdout = dupeOpt(self.allocator, out_s),
-            .stderr = dupeOpt(self.allocator, err_s),
+            .stdout = out_owned,
+            .stderr = err_owned,
             .offload_path = off,
         };
-        errdefer freeObsEntry(self.allocator, entry);
         try self.entries.append(self.allocator, entry);
     }
 
@@ -429,6 +433,7 @@ fn sanitizeHead(
 }
 
 test "autonomy/capture: subprocess capture, path safety & ObsLog masking" {
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     const argv = [_:null]?[*:0]const u8{
         "/bin/sh", "-c", "printf 'hi-out'; printf 'hi-err' >&2; exit 7",
@@ -477,4 +482,18 @@ test "autonomy/capture: subprocess capture, path safety & ObsLog masking" {
     try t.expect(!slow_res.ok and slow_res.exit_code == -1);
     try t.expectEqualStrings("subprocess timed out", slow_res.stderr);
     try t.expect(elapsed < 3000);
+
+    // OOM on entries.append must not double-free tool/target/offload_path.
+    var fail_alloc = std.testing.FailingAllocator.init(t.allocator, .{
+        .fail_index = 3,
+    });
+    var oom_obs = ObsLog{
+        .allocator = fail_alloc.allocator(),
+        .offload_enabled = false,
+    };
+    defer oom_obs.deinit();
+    try t.expectError(
+        error.OutOfMemory,
+        oom_obs.appendEntry(1, "run_cmd", "list", &r1),
+    );
 }

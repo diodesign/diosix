@@ -307,3 +307,83 @@ test "manifest: ManifestLexer terminates on unexpected special characters" {
     try testing.expect(sys.domains.contains("user"));
     testing.refAllDecls(@This());
 }
+
+test "manifest: GAP-085/086 negative pruning, route target & validate tests" {
+    const allocator = testing.allocator;
+
+    // Empty can_provide / can_require default-deny (never fail-open).
+    const deny_toml =
+        \\[system]
+        \\version = "1.0"
+        \\[domains.svc]
+        \\name = "svc"
+        \\can_provide = []
+        \\provides = [{ service = "net.wan", channel = "ipc", type = "eth" }]
+        \\[domains.app]
+        \\name = "app"
+        \\can_require = []
+        \\routes = [{ require = "net.wan", resolve_to = "svc.net.wan" }]
+    ;
+    var sys_deny = try parseSystemManifest(allocator, deny_toml);
+    defer sys_deny.deinit();
+    var p_svc = try pruneSystemManifest(
+        allocator,
+        &sys_deny,
+        "svc",
+        2,
+        1,
+        null,
+    );
+    defer p_svc.deinit();
+    try testing.expectEqual(@as(usize, 0), p_svc.provided.items.len);
+    var p_app = try pruneSystemManifest(
+        allocator,
+        &sys_deny,
+        "app",
+        3,
+        1,
+        null,
+    );
+    defer p_app.deinit();
+    try testing.expectEqual(@as(usize, 0), p_app.required.items.len);
+    try testing.expectError(
+        error.DomainNotFound,
+        pruneSystemManifest(allocator, &sys_deny, "missing", 4, 1, null),
+    );
+
+    // Unauthorized or nonexistent route target fails closed.
+    const bad_route =
+        \\[system]
+        \\version = "1.0"
+        \\[domains.svc]
+        \\name = "svc"
+        \\can_provide = ["fs.*"]
+        \\provides = [{ service = "net.wan", channel = "ipc", type = "eth" }]
+        \\[domains.app]
+        \\name = "app"
+        \\can_require = ["net.*"]
+        \\routes = [{ require = "net.wan", resolve_to = "svc.net.wan" }]
+    ;
+    var sys_bad = try parseSystemManifest(allocator, bad_route);
+    defer sys_bad.deinit();
+    try testing.expectError(
+        error.InvalidRoute,
+        manifest.validateSystemManifest(&sys_bad),
+    );
+    try testing.expectError(
+        error.InvalidRoute,
+        pruneSystemManifest(allocator, &sys_bad, "app", 3, 1, null),
+    );
+
+    // Missing [vm] name triggers MissingVmName; unterminated string rejected.
+    var no_name = try parseChildManifest(allocator, "[vm]\nvcpus = 2\n");
+    defer no_name.deinit();
+    try testing.expectError(
+        error.MissingVmName,
+        manifest.validateChildManifest(&no_name),
+    );
+    try testing.expectError(
+        error.UnterminatedString,
+        parseChildManifest(allocator, "[vm]\nname = \"oops"),
+    );
+}

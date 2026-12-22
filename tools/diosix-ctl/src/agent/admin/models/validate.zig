@@ -278,6 +278,7 @@ pub fn validateEndpointUrl(
 }
 
 test "agent/admin/models/validate: rejects HTTP cloud & SSRF endpoints" {
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     // Valid cloud HTTPS endpoint passes.
     try validateEndpointUrl(

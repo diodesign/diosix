@@ -20,6 +20,7 @@ pub const savePolicy = policy.savePolicy;
 pub const writeCompactedStoreLocked = archive.writeCompactedStoreLocked;
 
 const MAX_STORE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const COMPACT_STORE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_BOARD_ENTRIES: usize = 1024;
 const COMPACT_KEEP_ENTRIES: usize = 768;
 const GENESIS_HASH: [SHA256_HEX_LEN]u8 = @splat('0');
@@ -41,6 +42,7 @@ pub const StoreResult = struct {
     chain_valid: bool = true,
     head_hash: [SHA256_HEX_LEN]u8 = GENESIS_HASH,
     head_seq: u64 = 0,
+    file_bytes: usize = 0,
 
     pub fn deinit(self: *StoreResult, allocator: std.mem.Allocator) void {
         for (self.entries.items) |e| {
@@ -96,9 +98,15 @@ fn loadStoreUnlocked(
 ) !StoreResult {
     var res = StoreResult{};
     errdefer res.deinit(allocator);
-    const raw = common.readBinaryFile(store_path, MAX_STORE_FILE_BYTES) catch
-        return res;
+    const raw = common.readBinaryFile(
+        store_path,
+        MAX_STORE_FILE_BYTES,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return res,
+        else => return err,
+    };
     defer common.unmapBinaryFile(raw);
+    res.file_bytes = raw.len;
 
     var expected_seq: u64 = 1;
     var expected_prev = GENESIS_HASH;
@@ -211,7 +219,7 @@ fn checkPersistedChildWindow(
     cid: usize,
     now_ts: i64,
 ) bool {
-    if (cid < common.CID_FIRST_CHILD) return true;
+    if (cid == common.CID_PARENT) return true;
     var short_cnt: usize = 0;
     var long_cnt: usize = 0;
     const short_cutoff = now_ts -| policy.RATE_WINDOW_SEC;
@@ -223,6 +231,40 @@ fn checkPersistedChildWindow(
     }
     return short_cnt < policy.RATE_MAX_POSTS_PER_MIN and
         long_cnt < policy.CHILD_MAX_POSTS_PER_LONG_WINDOW;
+}
+
+pub fn computeCompactDropCount(
+    entries: []const BoardEntry,
+    file_bytes: usize,
+    new_line_len: usize,
+    max_entries: usize,
+    compact_bytes: usize,
+) usize {
+    if (entries.len == 0) return 0;
+    const by_cnt = entries.len >= max_entries;
+    const by_bytes = file_bytes +| new_line_len +| 1 >= compact_bytes;
+    if (!by_cnt and !by_bytes) return 0;
+    var drop: usize = if (by_cnt)
+        entries.len -| (COMPACT_KEEP_ENTRIES - 1)
+    else
+        0;
+    if (by_bytes) {
+        const target_keep = compact_bytes / 2;
+        var kept_bytes: usize = new_line_len +| 256;
+        var keep_n: usize = 0;
+        var idx = entries.len;
+        while (idx > 0) {
+            idx -= 1;
+            const e = entries[idx];
+            const est = 256 +| e.topic.len +| (e.body.len *| 2);
+            if (kept_bytes +| est > target_keep) break;
+            kept_bytes +|= est;
+            keep_n += 1;
+        }
+        const byte_drop = @max(@as(usize, 1), entries.len -| keep_n);
+        if (byte_drop > drop) drop = byte_drop;
+    }
+    return @min(drop, entries.len);
 }
 
 pub fn appendPostWithInputs(
@@ -276,12 +318,14 @@ pub fn appendPostWithInputs(
         st.entries.items[st.entries.items.len - 1].seq + 1
     else
         st.head_seq + 1;
-    try visibility.validateVisibleInputRefs(
+    const canon_inputs = try visibility.canonicalizeVisibleInputRefsAlloc(
+        allocator,
         st.entries.items,
         author_cid,
         next_seq,
         inputs,
     );
+    defer provenance.freeInputRefs(allocator, canon_inputs);
     const caller_seq: u64 = if (author_cid >= common.CID_FIRST_CHILD)
         visibility.countVisibleEntries(st.entries.items, author_cid) + 1
     else
@@ -296,7 +340,7 @@ pub fn appendPostWithInputs(
         topic,
         &st.head_hash,
         body,
-        inputs,
+        canon_inputs,
         &new_hash,
     );
 
@@ -304,7 +348,10 @@ pub fn appendPostWithInputs(
     defer allocator.free(t_esc);
     const b_esc = try common.escapeJsonAlloc(allocator, body);
     defer allocator.free(b_esc);
-    const inp_json = try provenance.appendInputsJsonAlloc(allocator, inputs);
+    const inp_json = try provenance.appendInputsJsonAlloc(
+        allocator,
+        canon_inputs,
+    );
     defer allocator.free(inp_json);
     const json_line = try allocator.print(
         "{{\"seq\":{d},\"ts\":{d},\"author_cid\":{d}," ++
@@ -318,8 +365,14 @@ pub fn appendPostWithInputs(
     defer allocator.free(json_line);
 
     common.ensurePrivateParentDir(store_path);
-    if (st.entries.items.len >= MAX_BOARD_ENTRIES) {
-        const drop = st.entries.items.len - (COMPACT_KEEP_ENTRIES - 1);
+    const drop = computeCompactDropCount(
+        st.entries.items,
+        st.file_bytes,
+        json_line.len,
+        MAX_BOARD_ENTRIES,
+        COMPACT_STORE_BYTES,
+    );
+    if (drop > 0) {
         try writeCompactedStoreLocked(
             allocator,
             store_path,
@@ -432,4 +485,13 @@ test "board/store: chain, lateral deny, visibility & MAC-anchored archives" {
     var forged = try loadStore(a, sp);
     defer forged.deinit(a);
     try t.expect(!forged.chain_valid);
+
+    // Byte-size compaction triggers before MAX_STORE_FILE_BYTES.
+    try t.expect(computeCompactDropCount(
+        st5.entries.items,
+        COMPACT_STORE_BYTES,
+        512,
+        MAX_BOARD_ENTRIES,
+        COMPACT_STORE_BYTES,
+    ) >= 1);
 }

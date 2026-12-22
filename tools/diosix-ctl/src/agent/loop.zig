@@ -17,8 +17,8 @@ const net_http = @import("../net/http.zig");
 const pkg_mission = @import("../pkg/mission.zig");
 const sim = @import("sim.zig");
 const ssh = @import("../ssh.zig");
+const swarm_client = @import("../swarm/client.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
-const swarm_srv = @import("../swarm/server.zig");
 const sysconfig = @import("../sysconfig.zig");
 const tripwire_andon = @import("../tripwire/andon.zig");
 const tripwire_fim = @import("../tripwire/fim.zig");
@@ -141,6 +141,20 @@ fn extractWipeTs(text: []const u8) i64 {
     return wipe_ts;
 }
 
+fn isPathAbsent(path: []const u8) bool {
+    var zbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const z = common.toPathZ(path, &zbuf) orelse return false;
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(
+        linux.AT.FDCWD,
+        z.ptr,
+        linux.AT.SYMLINK_NOFOLLOW,
+        .{ .TYPE = true },
+        &st,
+    );
+    return @as(isize, @bitCast(rc)) < 0 and linux.errno(rc) == .NOENT;
+}
+
 pub fn consumeSelfWipeDirective(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -184,6 +198,9 @@ pub fn consumeSelfWipeDirective(
         sysconfig.AGENT_HARNESS_PATH,
         sysconfig.AGENT_EVOLVE_TRACE_PATH,
     });
+    // Only advance LAST_WIPE_TS_PATH once root-owned harness_overlay.json is
+    // actually absent so a UID 1000 EACCES cannot mask a pending root wipe.
+    if (!isPathAbsent(sysconfig.AGENT_HARNESS_PATH)) return;
     common.ensureParentDir(fence.LAST_WIPE_TS_PATH);
     const out = allocator.print("{d}\n", .{wipe_ts}) catch return;
     defer allocator.free(out);
@@ -217,8 +234,18 @@ pub fn runAgentStep(
                 defer pl.deinit();
                 for (pl.value) |peer| {
                     const ep = peer.endpoint;
-                    if (swarm_srv.joinPeerEndpoint(allocator, client, ep)) |r| {
-                        swarm_srv.freeJoinResponse(allocator, r);
+                    const pk: ?[]const u8 = if (peer.node_pubkey.len > 0)
+                        peer.node_pubkey
+                    else
+                        null;
+                    if (swarm_client.joinPeerEndpointPinned(
+                        allocator,
+                        client,
+                        ep,
+                        pk,
+                        null,
+                    )) |r| {
+                        swarm_client.freeJoinResponse(allocator, r);
                     } else |_| {}
                 }
             }
@@ -253,4 +280,5 @@ test "agent/loop: StepReport defaults and submodules wired" {
     _ = vote;
     const r = StepReport{};
     try std.testing.expectEqual(@as(usize, 0), r.replicas_spawned);
+    try std.testing.expect(isPathAbsent("/tmp/diosix-nonexistent-wipe-check"));
 }

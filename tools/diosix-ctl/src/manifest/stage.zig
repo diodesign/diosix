@@ -10,6 +10,100 @@ const manifest = @import("../manifest.zig");
 const net = @import("../net.zig");
 const net_http = @import("../net/http.zig");
 const pkg_policy = @import("../pkg/policy.zig");
+const ssh = @import("../ssh.zig");
+
+const AllowedStageDirective = enum {
+    @"# diosix-net-mode:",
+    @"# diosix-net-ip:",
+    @"# diosix-pkg-allow:",
+    @"# diosix-pkg-deny:",
+    @"# diosix-leaf:",
+};
+
+const PARENT_MANAGED_PREFIXES = [_][]const u8{
+    "# diosix-parent-maint-token:",
+    "# diosix-agent-wipe-ts:",
+    "# diosix-wipe-ts:",
+    "# diosix-net-upstream-cid:",
+    "# diosix-agent-mode:",
+    "# diosix-llm-max-tokens:",
+    "# diosix-llm-max-cost-micros:",
+    "# diosix-llm-max-thinking:",
+    "# diosix-llm-rpm:",
+    "# diosix-llm-tpm:",
+    "# diosix-clone-id:",
+    "# diosix-clone-seed:",
+    "# diosix-vm-role:",
+};
+
+fn isParentManagedDirective(line: []const u8) bool {
+    for (PARENT_MANAGED_PREFIXES) |pfx| {
+        if (std.mem.startsWith(u8, line, pfx)) return true;
+    }
+    return false;
+}
+
+fn validateStageDirectiveLine(line: []const u8) !void {
+    for (line) |c| {
+        if (c < 0x20 or c == 0x7f) return error.InvalidManifestHeader;
+    }
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse
+        return error.DisallowedManifestHeader;
+    const key = line[0 .. colon + 1];
+    const val = common.trimWhitespace(line[colon + 1 ..]);
+    const dir = std.meta.stringToEnum(AllowedStageDirective, key) orelse
+        return error.DisallowedManifestHeader;
+    switch (dir) {
+        .@"# diosix-net-mode:" => {
+            if (net.parseNetMode(val) == null) return error.InvalidNetMode;
+        },
+        .@"# diosix-net-ip:" => {
+            if (ssh.parseIpv4(val) == null) return error.InvalidManifestHeader;
+        },
+        .@"# diosix-pkg-allow:" => {
+            if (!pkg_policy.isValidPkgListCsv(val, true)) {
+                return error.InvalidPackageList;
+            }
+        },
+        .@"# diosix-pkg-deny:" => {
+            if (!pkg_policy.isValidPkgListCsv(val, false)) {
+                return error.InvalidPackageList;
+            }
+        },
+        .@"# diosix-leaf:" => {
+            if (!std.mem.eql(u8, val, "true") and
+                !std.mem.eql(u8, val, "false"))
+            {
+                return error.InvalidManifestHeader;
+            }
+        },
+    }
+}
+
+/// Preserves parent-managed security headers (canary tokens, wipe timestamps,
+/// upstream router CID, LLM budgets, agent mode, clone identity) from an
+/// existing child manifest when `dsx manifest set` updates it (`GAP-085`).
+pub fn preserveParentManagedHeadersAlloc(
+    allocator: std.mem.Allocator,
+    existing_child: []const u8,
+    staged_content: []const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, existing_child, '\n');
+    while (it.next()) |raw_l| {
+        const line = common.trimWhitespace(raw_l);
+        if (!isParentManagedDirective(line)) continue;
+        try out.appendSlice(allocator, line);
+        try out.append(allocator, '\n');
+    }
+    try out.appendSlice(allocator, staged_content);
+    if (out.items.len > common.MAX_MANIFEST_SIZE) {
+        return error.ManifestTooLarge;
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 fn netModeRank(mode: net.NetMode) u8 {
     return switch (mode) {
@@ -35,15 +129,7 @@ pub fn validateStagedChildManifestWithParent(
         const line = common.trimWhitespace(raw_l);
         if (std.mem.eql(u8, line, "[vm]")) has_vm_sec = true;
         if (std.mem.startsWith(u8, line, "# diosix-")) {
-            for (line) |c| {
-                if (c < 0x20 or c == 0x7f) return error.InvalidManifestHeader;
-            }
-            if (std.mem.startsWith(u8, line, "# diosix-net-mode:")) {
-                const v = common.trimWhitespace(
-                    line["# diosix-net-mode:".len..],
-                );
-                if (net.parseNetMode(v) == null) return error.InvalidNetMode;
-            }
+            try validateStageDirectiveLine(line);
         }
     }
     if (!has_vm_sec) return error.MissingVmSection;
@@ -149,5 +235,53 @@ test "manifest/stage: DSX-091 validates TOML and enforces parent ceilings" {
         "# diosix-net-mode: local\n# diosix-pkg-allow: curl\n" ++
             "# diosix-pkg-deny: openssh\n[vm]\nname = \"w1\"\n",
         parent_m,
+    );
+    // GAP-085: omitting parent-denied package fails (transitive APK bypass).
+    try t.expectError(
+        error.ExceedsParentPkgCeiling,
+        validateStagedChildManifestWithParent(
+            a,
+            "# diosix-net-mode: local\n# diosix-pkg-allow: curl\n" ++
+                "[vm]\nname = \"w1\"\n",
+            parent_m,
+        ),
+    );
+    // GAP-085: disallowed/parent-managed directives & bad pkg CSV rejected.
+    try t.expectError(
+        error.DisallowedManifestHeader,
+        validateStagedChildManifestWithParent(
+            a,
+            "# diosix-agent-mode: root\n[vm]\nname = \"w1\"\n",
+            null,
+        ),
+    );
+    try t.expectError(
+        error.DisallowedManifestHeader,
+        validateStagedChildManifestWithParent(
+            a,
+            "# diosix-llm-max-tokens: 999999\n[vm]\nname = \"w1\"\n",
+            null,
+        ),
+    );
+    try t.expectError(
+        error.InvalidPackageList,
+        validateStagedChildManifestWithParent(
+            a,
+            "# diosix-pkg-allow: bad;pkg\n[vm]\nname = \"w1\"\n",
+            null,
+        ),
+    );
+    const preserved = try preserveParentManagedHeadersAlloc(
+        a,
+        "# diosix-parent-maint-token: sk-dsx-maint-v1-0002-00\n" ++
+            "# diosix-net-upstream-cid: 3\n# diosix-net-mode: local\n[vm]\n",
+        "# diosix-net-mode: none\n[vm]\nname = \"w1\"\n",
+    );
+    defer a.free(preserved);
+    try t.expect(
+        std.mem.indexOf(u8, preserved, "# diosix-parent-maint-token:") != null,
+    );
+    try t.expect(
+        std.mem.indexOf(u8, preserved, "# diosix-net-upstream-cid: 3") != null,
     );
 }

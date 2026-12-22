@@ -14,7 +14,7 @@ pub const parse = @import("parse.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
 const MAX_LEDGER_BYTES: usize = 512 * 1024;
-pub const STALE_RESERVE_SEC: i64 = 120;
+pub const STALE_RESERVE_SEC: i64 = 300;
 
 pub const InflightReservation = parse.InflightReservation;
 pub const ChildQuotaEntry = parse.ChildQuotaEntry;

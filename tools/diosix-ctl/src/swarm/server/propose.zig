@@ -140,7 +140,9 @@ pub fn handlePostPropose(
 
     const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
     if (chk.allowed) {
-        charter_ops.savePendingCharterFile(plain_toml);
+        charter_ops.savePendingCharterFileChecked(plain_toml) catch {
+            return writeJsonErr(cfd, 500, "Internal Server Error", "save_fail");
+        };
         const lo = ssh.parseIpv4("127.0.0.1") orelse 0;
         charter_ops.postProposalToBoard(
             allocator,
@@ -148,7 +150,14 @@ pub fn handlePostPropose(
             sysconfig.DEFAULT_BOARD_PORT,
             plain_toml,
             parsed,
-        ) catch {};
+        ) catch {
+            return writeJsonErr(
+                cfd,
+                500,
+                "Internal Server Error",
+                "board_post_fail",
+            );
+        };
     }
 
     const r_esc = common.escapeJsonAlloc(allocator, chk.reason) catch
@@ -175,10 +184,14 @@ test "swarm/server/propose: DSX-038 rejects unpinned self-signed proposal" {
     const wrong_seed: [envelope.KEM_SEED_BYTES]u8 = @splat(0x22);
     try t.expectError(
         error.PqcEnvelopeRequired,
-        envelope.openProposalWithSeed(
+        envelope.openProposalChecked(
             alloc,
             &wrong_seed,
             "{\"toml\":\"[charter]\\nid=\\\"a\\\"\"}",
+            common.nowUnixSec(),
+            null,
+            null,
+            null,
         ),
     );
 

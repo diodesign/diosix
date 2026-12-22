@@ -16,8 +16,8 @@ pub const catalog = @import("catalog.zig");
 pub const httpGetJson = catalog.httpGetJson;
 pub const deriveCatalogUrlForProviderAlloc =
     catalog.deriveCatalogUrlForProviderAlloc;
-pub const deriveCatalogUrlAlloc = catalog.deriveCatalogUrlAlloc;
 pub const fetchOpenRouterCatalogAlloc = catalog.fetchOpenRouterCatalogAlloc;
+pub const fetchCatalogForProviderAlloc = catalog.fetchCatalogForProviderAlloc;
 
 pub const CallerCeiling = struct {
     max_thinking: cfg_mod.ThinkingLevel = .high,
@@ -114,6 +114,7 @@ pub fn appendAgentLogLine(line: []const u8) void {
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     const fd_s: isize = @bitCast(linux.open(pz.ptr, fl, 0o600));
@@ -239,11 +240,15 @@ const RawParsedChat = struct { raw: []u8, ans: []u8 };
 fn callAndParseOnceAlloc(
     allocator: std.mem.Allocator,
     client: ?*api.DiosixClient,
+    provider: cfg_mod.AgentProvider,
     url: []const u8,
     api_key: []const u8,
     req_json: []const u8,
 ) !RawParsedChat {
     const pu = llm.parseHttpUrl(url) orelse return error.InvalidEndpointUrl;
+    if (!llm.canUsePlaintextBearer(provider, client, pu, api_key)) {
+        return error.InsecureEndpointScheme;
+    }
     const post_res = if (!pu.is_https and
         llm.resolveUrlHostIp(client, pu.host) != null)
         llm.httpPostJson(allocator, client, pu, api_key, req_json)
@@ -315,11 +320,15 @@ pub fn invokeUpstreamChat(
     const is_or = cfg.resolved_provider == .openrouter;
     const eff_opt: ?[]const u8 = if (is_or) @tagName(lvl) else null;
     const fb_opt = resolveAutoFallbackModel(cfg, model_id, reason);
+    const start_ms = common.nowMonotonicMs();
+    const max_retry_start_ms: i64 = 150_000; // +90s wget cap <= 240s total.
     var retried_auto = false;
     var parsed: ?RawParsedChat = null;
     var last_err: anyerror = error.UpstreamLlmFailed;
     for (0..3) |attempt| {
         const use_fb = (attempt == 2);
+        if (attempt > 0 and
+            common.nowMonotonicMs() - start_ms > max_retry_start_ms) break;
         if (use_fb) {
             // DSX-092: never retry ThinkingTierDenied or without opt-in.
             if (fb_opt == null or !isTransientErr(last_err)) break;
@@ -352,6 +361,7 @@ pub fn invokeUpstreamChat(
         if (callAndParseOnceAlloc(
             allocator,
             client,
+            cfg.resolved_provider,
             cfg.endpoint(),
             cfg.apiKey(),
             body,

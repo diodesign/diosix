@@ -9,7 +9,6 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const board_client = @import("client.zig");
-const store = @import("store.zig");
 
 pub const MAX_INPUT_REFS: usize = 8;
 pub const MAX_REF_LEN: usize = 80;
@@ -273,33 +272,6 @@ fn traceRefsAlloc(
     return .{ .seqs = try seqs.toOwnedSlice(allocator), .max_seq = max_seq };
 }
 
-pub fn traceProvenanceAlloc(
-    allocator: std.mem.Allocator,
-    entries: []const store.BoardEntry,
-    target: []const u8,
-    dir: TraceDirection,
-) !TraceResult {
-    const refs = try allocator.alloc(RefEntry, entries.len);
-    defer allocator.free(refs);
-    var root_opt: ?usize = null;
-    for (entries, 0..) |e, idx| {
-        refs[idx] = .{
-            .seq = e.seq,
-            .author_cid = e.author_cid,
-            .target_cid = e.target_cid,
-            .topic = e.topic,
-            .hash = &e.hash,
-            .body = e.body,
-            .inputs = e.inputs,
-        };
-        if (root_opt == null and entryMatchesTarget(refs[idx], target)) {
-            root_opt = idx;
-        }
-    }
-    const root_idx = root_opt orelse return error.EntryNotFound;
-    return traceRefsAlloc(allocator, refs, root_idx, dir);
-}
-
 pub fn cmdTrace(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -398,59 +370,47 @@ pub fn cmdTrace(
 test "board/provenance: time-respecting forward and backward taint DAG" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    const e1_h: [64]u8 = @splat('a');
-    const e2_h: [64]u8 = @splat('b');
-    const e3_h: [64]u8 = @splat('c');
-    const e4_h: [64]u8 = @splat('d');
-    const entries = [_]store.BoardEntry{
+    const entries = [_]RefEntry{
         .{
             .seq = 1,
-            .ts = 10,
             .author_cid = 2,
             .target_cid = 0,
             .topic = "ops",
-            .prev_hash = @splat('0'),
-            .hash = e1_h,
+            .hash = "aaaaaaaa",
             .body = "untrusted input",
         },
         .{
             .seq = 2,
-            .ts = 11,
             .author_cid = 0,
             .target_cid = 3,
             .topic = "task",
-            .prev_hash = e1_h,
-            .hash = e2_h,
+            .hash = "bbbbbbbb",
             .body = "derive",
             .inputs = &.{"#1"},
         },
         .{
             .seq = 3,
-            .ts = 12,
             .author_cid = 0,
             .target_cid = 2,
             .topic = "task",
-            .prev_hash = e2_h,
-            .hash = e3_h,
+            .hash = "cccccccc",
             .body = "unrelated clean task",
         },
         .{
             .seq = 4,
-            .ts = 13,
             .author_cid = 3,
             .target_cid = 0,
             .topic = "task_status",
-            .prev_hash = e3_h,
-            .hash = e4_h,
+            .hash = "dddddddd",
             .body = "{\"kind\":\"task_receipt\",\"task_seq\":2}",
         },
     };
-    const fwd = try traceProvenanceAlloc(t.allocator, &entries, "1", .forward);
+    const fwd = try traceRefsAlloc(t.allocator, &entries, 0, .forward);
     defer fwd.deinit(t.allocator);
     try t.expectEqualSlices(u64, &.{ 1, 2, 4 }, fwd.seqs);
     try t.expectEqual(@as(u64, 4), fwd.max_seq);
 
-    const bwd = try traceProvenanceAlloc(t.allocator, &entries, "4", .backward);
+    const bwd = try traceRefsAlloc(t.allocator, &entries, 3, .backward);
     defer bwd.deinit(t.allocator);
     try t.expectEqualSlices(u64, &.{ 1, 2, 4 }, bwd.seqs);
 

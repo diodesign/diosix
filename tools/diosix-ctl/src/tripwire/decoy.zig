@@ -40,7 +40,7 @@ const DECOY_TRAPS = [_]DecoyTrapSpec{
         .port = 8088,
         .service = "vault-decoy",
         .banner = "HTTP/1.1 403 Forbidden\r\n" ++
-            "Content-Type: application/json\r\nContent-Length: 31\r\n" ++
+            "Content-Type: application/json\r\nContent-Length: 32\r\n" ++
             "Connection: close\r\n\r\n{\"errors\":[\"permission denied\"]}",
         .banner_first = false,
     },
@@ -177,8 +177,7 @@ fn serveDecoyPorts(
         common.printStr(
             "decoy serve: eth0 IPv4 unavailable; refusing 0.0.0.0\n",
         );
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return common.failExit();
     };
 
     var lfds: [DECOY_TRAPS.len]i32 = @splat(-1);
@@ -274,41 +273,61 @@ fn cmdDeployDecoy(
     args: []const [*:0]const u8,
     json_out: bool,
 ) void {
+    cmdDeployDecoyImpl(allocator, args, json_out) catch common.failExit();
+}
+
+fn cmdDeployDecoyImpl(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+    json_out: bool,
+) !void {
+    const DeployFlag = enum {
+        @"--name",
+        @"--ram",
+        @"--image",
+        @"--json",
+        @"-j",
+    };
     var name: []const u8 = "decoy-gw";
     var ram: []const u8 = "128M";
     var image: []const u8 = "diosix-node";
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        if (std.mem.eql(u8, s, "--name") and i + 1 < args.len) {
-            i += 1;
-            name = std.mem.span(args[i]);
-        } else if (std.mem.eql(u8, s, "--ram") and i + 1 < args.len) {
-            i += 1;
-            ram = std.mem.span(args[i]);
-        } else if (std.mem.eql(u8, s, "--image") and i + 1 < args.len) {
-            i += 1;
-            image = std.mem.span(args[i]);
+        const fl = std.meta.stringToEnum(DeployFlag, s) orelse {
+            common.printFmt("tripwire decoy: unknown flag '{s}'\n", .{s});
+            return error.InvalidArg;
+        };
+        if (fl == .@"--json" or fl == .@"-j") continue;
+        if (i + 1 >= args.len) {
+            common.printFmt("tripwire decoy: '{s}' requires a value\n", .{s});
+            return error.InvalidArg;
+        }
+        i += 1;
+        const v = std.mem.span(args[i]);
+        switch (fl) {
+            .@"--name" => name = v,
+            .@"--ram" => ram = v,
+            .@"--image" => image = v,
+            else => {},
         }
     }
     if (!common.isSafeIdentifier(name)) {
         common.printStr("tripwire decoy: invalid decoy VM name\n");
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return error.InvalidArg;
     }
     if (!isSafeDecoyImage(image) or ram.len == 0 or ram[0] == '-' or
         common.parseMemorySizeMb(ram) == 0)
     {
         common.printStr("tripwire decoy: invalid --image or --ram argument\n");
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return error.InvalidArg;
     }
 
-    const img_z = allocator.printSentinel("{s}", .{image}, 0) catch return;
+    const img_z = try allocator.printSentinel("{s}", .{image}, 0);
     defer allocator.free(img_z);
-    const name_z = allocator.printSentinel("{s}", .{name}, 0) catch return;
+    const name_z = try allocator.printSentinel("{s}", .{name}, 0);
     defer allocator.free(name_z);
-    const ram_z = allocator.printSentinel("{s}", .{ram}, 0) catch return;
+    const ram_z = try allocator.printSentinel("{s}", .{ram}, 0);
     defer allocator.free(ram_z);
 
     const dsx_bin = sysconfig.resolveDsxBin().ptr;
@@ -323,8 +342,7 @@ fn cmdDeployDecoy(
         common.printFmt("tripwire decoy deploy failed (rc={d}): {s}{s}\n", .{
             res.exit_code, res.stdout, res.stderr,
         });
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return error.DeployFailed;
     }
 
     var cid: usize = 0;
@@ -346,29 +364,33 @@ fn cmdDeployDecoy(
         }
     } else |_| {}
 
-    if (cid >= common.CID_FIRST_CHILD) {
-        common.ensureParentDir(DECOY_LOCK_PATH);
-        var lk = common.FileLock.acquireExclusive(DECOY_LOCK_PATH) catch
-            null;
-        policy.registerDecoyAtPath(
-            allocator,
-            sysconfig.TRIPWIRE_DECOYS_PATH,
-            cid,
-            name,
-        ) catch {};
-        if (lk) |*l| l.release();
-        if (ip_len == 0) {
-            const fb = std.fmt.bufPrint(&ip_buf, "10.0.3.{d}", .{cid}) catch
-                "";
-            ip_len = fb.len;
-        }
+    if (cid < common.CID_FIRST_CHILD) {
+        common.printFmt(
+            "tripwire decoy deploy: VM '{s}' not found running in registry\n",
+            .{name},
+        );
+        return error.DecoyRegistrationFailed;
+    }
+
+    common.ensureParentDir(DECOY_LOCK_PATH);
+    var lk = common.FileLock.acquireExclusive(DECOY_LOCK_PATH) catch null;
+    defer if (lk) |*l| l.release();
+    try policy.registerDecoyAtPath(
+        allocator,
+        sysconfig.TRIPWIRE_DECOYS_PATH,
+        cid,
+        name,
+    );
+    if (ip_len == 0) {
+        const fb = std.fmt.bufPrint(&ip_buf, "10.0.3.{d}", .{cid}) catch "";
+        ip_len = fb.len;
     }
 
     const ip_s = if (ip_len > 0) ip_buf[0..ip_len] else "10.0.3.2";
     if (json_out) {
-        const n_e = common.escapeJsonAlloc(allocator, name) catch return;
+        const n_e = try common.escapeJsonAlloc(allocator, name);
         defer allocator.free(n_e);
-        const i_e = common.escapeJsonAlloc(allocator, ip_s) catch return;
+        const i_e = try common.escapeJsonAlloc(allocator, ip_s);
         defer allocator.free(i_e);
         common.printFmt(
             "{{\"ok\":true,\"cid\":{d},\"name\":\"{s}\",\"net\":\"router\"," ++
@@ -438,7 +460,7 @@ pub fn cmdDecoy(
         std.mem.span(args[0]),
     ) orelse {
         common.printStr("Usage: dsx tripwire decoy <deploy|serve|status>\n");
-        return;
+        return common.failExit();
     };
     switch (act) {
         .deploy => cmdDeployDecoy(allocator, args[1..], json_out),
@@ -450,28 +472,29 @@ pub fn cmdDecoy(
     }
 }
 
-test "tripwire/decoy: fail-closed bind, trap ports & action enum" {
+test "tripwire/decoy: fail-closed bind, trap ports & vault Content-Length" {
     _ = policy;
     try std.testing.expectEqual(@as(usize, 3), DECOY_TRAPS.len);
+    const vb = DECOY_TRAPS[2].banner;
+    const sep = std.mem.indexOf(u8, vb, "\r\n\r\n").?;
+    const vbody = vb[sep + 4 ..];
+    try std.testing.expectEqual(@as(usize, 32), vbody.len);
+    try std.testing.expect(
+        std.mem.indexOf(u8, vb, "Content-Length: 32\r\n") != null,
+    );
     try std.testing.expect(!isSafeDecoyImage("--evil"));
     try std.testing.expect(isSafeDecoyImage("diosix-node"));
-    try std.testing.expectError(
-        error.DecoyInterfaceUnavailable,
-        resolveDecoyBindTarget(null, true),
-    );
-    try std.testing.expectError(
-        error.DecoyInterfaceUnavailable,
-        resolveDecoyBindTarget(0, true),
-    );
+    for ([_]?u32{ null, 0 }) |bad_ip| {
+        try std.testing.expectError(
+            error.DecoyInterfaceUnavailable,
+            resolveDecoyBindTarget(bad_ip, true),
+        );
+    }
     try std.testing.expectError(
         error.DecoyInterfaceUnavailable,
         resolveDecoyBindTarget(0x0203000a, false),
     );
     const ok_bind = try resolveDecoyBindTarget(0x0203000a, true);
     try std.testing.expectEqualStrings("eth0", ok_bind.dev);
-    try std.testing.expectEqual(
-        DecoyAction.deploy,
-        std.meta.stringToEnum(DecoyAction, "deploy").?,
-    );
     std.testing.refAllDecls(@This());
 }

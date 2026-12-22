@@ -35,12 +35,17 @@ fn rewriteTomlWithBundleSection(
     var in_bundle = false;
     var lines = std.mem.splitScalar(u8, raw_toml, '\n');
     while (lines.next()) |raw_line| {
-        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        const trimmed = std.mem.trim(
+            u8,
+            common.stripTomlComment(raw_line),
+            " \t\r",
+        );
         if (trimmed.len > 1 and
             trimmed[0] == '[' and
             trimmed[trimmed.len - 1] == ']')
         {
-            in_bundle = std.mem.eql(u8, trimmed, "[bundle]");
+            const hdr = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t");
+            in_bundle = std.mem.eql(u8, hdr, "bundle");
             if (in_bundle) continue;
         }
         if (in_bundle) continue;
@@ -147,26 +152,24 @@ pub fn signBundleDir(
     return parsed.*;
 }
 
-pub fn deployBundleDir(
+fn deployBundleDirImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     dir_path: []const u8,
     json_mode: bool,
-) void {
+) !void {
     common.ensureParentDir(sysconfig.CHARTER_BUNDLE_LOCK_PATH);
     var lock = common.FileLock.acquireExclusive(
         sysconfig.CHARTER_BUNDLE_LOCK_PATH,
     ) catch |err| {
         common.printApiError("Acquire charter bundle lock", err);
-        ops.failExit();
-        return;
+        return err;
     };
     defer lock.release();
 
     var bundle = readBundleDirectoryOnce(allocator, dir_path) catch |err| {
         common.printApiError("Read mission bundle directory", err);
-        ops.failExit();
-        return;
+        return err;
     };
     defer bundle.deinit(allocator);
 
@@ -178,23 +181,20 @@ pub fn deployBundleDir(
     } else |err| {
         if (client.dev_fd != null and err != error.NotSupported) {
             common.printApiError("Query M-mode Mission state", err);
-            ops.failExit();
-            return;
+            return err;
         }
     }
     const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
         if (pub_override) |*pk| pk else null;
 
-    const parsed = allocator.create(charter_mod.ParsedCharter) catch {
+    const parsed = allocator.create(charter_mod.ParsedCharter) catch |err| {
         common.printStr("Error: Out of memory verifying bundle.\n");
-        ops.failExit();
-        return;
+        return err;
     };
     defer allocator.destroy(parsed);
     verifyBundleInMemoryInto(&bundle, pk_ptr, parsed) catch |err| {
         common.printApiError("Verify signed mission bundle", err);
-        ops.failExit();
-        return;
+        return err;
     };
 
     const chk = ops.evaluateProposalAgainstState(client, parsed);
@@ -203,8 +203,7 @@ pub fn deployBundleDir(
             "Error: Constitutional amendment rejected: {s}\n",
             .{chk.reason},
         );
-        ops.failExit();
-        return;
+        return error.ConstitutionalViolation;
     }
 
     // DSX-121: stage, activate with rollback backup, and persist active
@@ -218,8 +217,7 @@ pub fn deployBundleDir(
 
     const tmp_dir = stage.writeStagedBundleDir(allocator, &bundle) catch |err| {
         common.printApiError("Stage verified mission bundle", err);
-        ops.failExit();
-        return;
+        return err;
     };
     defer {
         unlinkTree(tmp_dir);
@@ -231,22 +229,19 @@ pub fn deployBundleDir(
         true,
     ) catch |err| {
         common.printApiError("Activate staged mission bundle", err);
-        ops.failExit();
-        return;
+        return err;
     };
     ops.saveActiveCharterFileChecked(bundle.charter_bytes) catch |err| {
         stage.rollbackActivatedBundleDir(allocator, tmp_dir, had_prev);
         common.printApiError("Persist active Constitutional Charter", err);
-        ops.failExit();
-        return;
+        return err;
     };
 
-    const sealed_m = allocator.create(api.MissionArgs) catch {
+    const sealed_m = allocator.create(api.MissionArgs) catch |err| {
         stage.rollbackActivatedBundleDir(allocator, tmp_dir, had_prev);
         if (prev_active) |pa| ops.saveActiveCharterFile(pa);
         common.printStr("Error: Out of memory sealing Mission.\n");
-        ops.failExit();
-        return;
+        return err;
     };
     defer allocator.destroy(sealed_m);
     ops.sealSignedMissionWithQuorum(client, parsed, sealed_m) catch |err| {
@@ -260,13 +255,14 @@ pub fn deployBundleDir(
             }
         }
         common.printApiError("Seal signed Mission Charter in M-mode", err);
-        ops.failExit();
-        return;
+        return err;
     };
 
     if (json_mode) {
-        const safe_id = common.escapeJsonAlloc(allocator, parsed.id()) catch
-            return;
+        const safe_id = common.escapeJsonAlloc(
+            allocator,
+            parsed.id(),
+        ) catch |err| return err;
         defer allocator.free(safe_id);
         common.printFmt(
             "{{\"status\":\"sealed\",\"mode\":\"mission\",\"bundle\":true," ++
@@ -292,6 +288,17 @@ pub fn deployBundleDir(
             },
         );
     }
+}
+
+pub fn deployBundleDir(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    dir_path: []const u8,
+    json_mode: bool,
+) void {
+    deployBundleDirImpl(allocator, client, dir_path, json_mode) catch {
+        ops.failExit();
+    };
 }
 
 test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {

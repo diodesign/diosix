@@ -20,13 +20,6 @@ pub fn openImdsTrapFd() i32 {
     return net_http.peer.bindTcpOnAddr(80, ip_be, "diosix0") catch -1;
 }
 
-pub fn acceptPkgWithImds(
-    listener: *const net_http.DownstreamListener,
-    imds_fd: i32,
-) ?ImdsAccept {
-    return acceptWithImdsTrap(listener, imds_fd, 10, 2000);
-}
-
 pub fn acceptWithImdsTrap(
     listener: *const net_http.DownstreamListener,
     imds_fd: i32,

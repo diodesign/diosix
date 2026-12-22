@@ -38,13 +38,13 @@ pub fn verifyDisseminableCharter(
     if (!chk.allowed) return error.ConstitutionalViolation;
 }
 
-pub fn cmdCharterDisseminate(
+fn disseminateImpl(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     arg_start: usize,
     default_file: []const u8,
     json_mode: bool,
-) void {
+) !void {
     const alloc = std.heap.page_allocator;
     var file_path = default_file;
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
@@ -52,19 +52,45 @@ pub fn cmdCharterDisseminate(
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(VoteOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(VoteOption, s) orelse {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
         switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
+            .@"--file", .@"-f" => {
+                if (i + 1 >= args.len) {
+                    common.printFmt("Error: {s} requires a path.\n", .{s});
+                    return error.MissingArgument;
+                }
                 i += 1;
                 file_path = std.mem.span(args[i]);
             },
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
+            .@"--port", .@"-p" => {
+                if (i + 1 >= args.len) {
+                    common.printFmt("Error: {s} requires a port.\n", .{s});
+                    return error.MissingArgument;
+                }
                 i += 1;
-                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
+                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch {
+                    common.printStr("Error: Invalid --port value.\n");
+                    return error.InvalidArgument;
+                };
+                if (port == 0) {
+                    common.printStr("Error: --port must be non-zero.\n");
+                    return error.InvalidArgument;
+                }
             },
             .@"--json", .@"-j" => json_f = true,
-            else => {},
+            else => {
+                common.printFmt(
+                    "Error: Option '{s}' is not valid for disseminate.\n",
+                    .{s},
+                );
+                return error.InvalidArgument;
+            },
         }
     }
     const content = common.readBinaryFile(
@@ -72,32 +98,27 @@ pub fn cmdCharterDisseminate(
         common.MAX_MANIFEST_SIZE,
     ) catch |e| {
         common.printApiError("Read Charter TOML", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer common.unmapBinaryFile(content);
-    const parsed = alloc.create(charter.ParsedCharter) catch {
+    const parsed = alloc.create(charter.ParsedCharter) catch |e| {
         common.printStr("Error: Out of memory parsing Charter TOML.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     defer alloc.destroy(parsed);
-    charter.parseCharterTomlInto(content, parsed) catch {
+    charter.parseCharterTomlInto(content, parsed) catch |e| {
         common.printStr("Error: Invalid Charter TOML.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     verifyDisseminableCharter(client, parsed) catch |e| {
         common.printApiError("Verify Charter proposal before disseminate", e);
-        ops.failExit();
-        return;
+        return e;
     };
     ops.savePendingCharterFile(content);
     const lo = @import("../../ssh.zig").parseIpv4("127.0.0.1") orelse 0;
     ops.postProposalToBoard(alloc, lo, port, content, parsed) catch |e| {
         common.printApiError("Post Charter proposal to local board", e);
-        ops.failExit();
-        return;
+        return e;
     };
     if (json_f) {
         common.printFmt(
@@ -113,13 +134,25 @@ pub fn cmdCharterDisseminate(
     }
 }
 
-pub fn cmdCharterVote(
+pub fn cmdCharterDisseminate(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     arg_start: usize,
     default_file: []const u8,
     json_mode: bool,
 ) void {
+    disseminateImpl(client, args, arg_start, default_file, json_mode) catch {
+        ops.failExit();
+    };
+}
+
+fn voteImpl(
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    arg_start: usize,
+    default_file: []const u8,
+    json_mode: bool,
+) !void {
     const alloc = std.heap.page_allocator;
     var file_path: []const u8 = sysconfig.CHARTER_PENDING_PATH;
     var has_file = false;
@@ -129,9 +162,19 @@ pub fn cmdCharterVote(
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(VoteOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(VoteOption, s) orelse {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
         switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
+            .@"--file", .@"-f" => {
+                if (i + 1 >= args.len) {
+                    common.printFmt("Error: {s} requires a path.\n", .{s});
+                    return error.MissingArgument;
+                }
                 i += 1;
                 file_path = std.mem.span(args[i]);
                 has_file = true;
@@ -139,10 +182,20 @@ pub fn cmdCharterVote(
             .@"--approve", .@"-a" => mode = .approve,
             .@"--reject" => mode = .reject,
             .@"--auto" => mode = .auto,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
+            .@"--port", .@"-p" => {
+                if (i + 1 >= args.len) {
+                    common.printFmt("Error: {s} requires a port.\n", .{s});
+                    return error.MissingArgument;
+                }
                 i += 1;
-                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
+                port = std.fmt.parseInt(u16, std.mem.span(args[i]), 10) catch {
+                    common.printStr("Error: Invalid --port value.\n");
+                    return error.InvalidArgument;
+                };
+                if (port == 0) {
+                    common.printStr("Error: --port must be non-zero.\n");
+                    return error.InvalidArgument;
+                }
             },
             .@"--json", .@"-j" => json_f = true,
         }
@@ -159,21 +212,18 @@ pub fn cmdCharterVote(
     else
         error.FileNotFound) catch |e| {
         common.printApiError("Read Charter proposal", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer common.unmapBinaryFile(raw);
 
-    const parsed = alloc.create(charter.ParsedCharter) catch {
+    const parsed = alloc.create(charter.ParsedCharter) catch |e| {
         common.printStr("Error: Out of memory parsing Charter TOML.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     defer alloc.destroy(parsed);
-    charter.parseCharterTomlInto(raw, parsed) catch {
+    charter.parseCharterTomlInto(raw, parsed) catch |e| {
         common.printStr("Error: Invalid Charter proposal TOML.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     if (client.getMission(null)) |mi| {
         if (mi.is_sealed != 0 and
@@ -199,13 +249,11 @@ pub fn cmdCharterVote(
 
     const out = ops.castMissionVote(alloc, client, raw, mode, port) catch |e| {
         common.printApiError("Cast M-mode quota-stake vote", e);
-        ops.failExit();
-        return;
+        return e;
     };
     const dec_s = if (out.decision == .approve) "approve" else "reject";
     if (json_f) {
-        const r_esc = common.escapeJsonAlloc(alloc, out.check.reason) catch
-            return ops.failExit();
+        const r_esc = try common.escapeJsonAlloc(alloc, out.check.reason);
         defer alloc.free(r_esc);
         common.printFmt(
             "{{\"decision\":\"{s}\",\"allowed\":{},\"version\":{d}," ++
@@ -235,6 +283,18 @@ pub fn cmdCharterVote(
             },
         );
     }
+}
+
+pub fn cmdCharterVote(
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    arg_start: usize,
+    default_file: []const u8,
+    json_mode: bool,
+) void {
+    voteImpl(client, args, arg_start, default_file, json_mode) catch {
+        ops.failExit();
+    };
 }
 
 test "charter/ops/cmd: VoteOption enum & DSX-121 disseminate signature gate" {

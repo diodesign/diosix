@@ -59,6 +59,41 @@ pub fn resolveUrlHostIp(client: ?*api.DiosixClient, host: []const u8) ?u32 {
     return null;
 }
 
+/// Returns true only for loopback, RFC1918, or parent-gateway hosts where
+/// plaintext HTTP Bearer transport may be explicitly opted in (DSX-096).
+pub fn isLocalPlaintextHost(
+    client: ?*api.DiosixClient,
+    host: []const u8,
+) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.ascii.eqlIgnoreCase(host, "diosix-parent") or
+        std.ascii.eqlIgnoreCase(host, "parent"))
+    {
+        return net_http.resolveParentIpv4(client) != 0;
+    }
+    const ip_be = ssh.parseIpv4(host) orelse return false;
+    const oct: [4]u8 = @bitCast(ip_be);
+    if (oct[0] == 127) return true;
+    if (oct[0] == 10) return true;
+    if (oct[0] == 172 and oct[1] >= 16 and oct[1] <= 31) return true;
+    if (oct[0] == 192 and oct[1] == 168) return true;
+    const p_ip = net_http.resolveParentIpv4(client);
+    if (p_ip != 0 and p_ip == ip_be) return true;
+    return false;
+}
+
+/// Enforces DSX-096: plaintext `http://` Bearer auth is permitted strictly
+/// for `.local` targeting loopback, RFC1918, or the parent gateway.
+pub fn canUsePlaintextBearer(
+    provider: cfg_mod.AgentProvider,
+    client: ?*api.DiosixClient,
+    parsed: ParsedHttpUrl,
+    bearer_key: []const u8,
+) bool {
+    if (parsed.is_https or bearer_key.len == 0) return true;
+    return provider == .local and isLocalPlaintextHost(client, parsed.host);
+}
+
 fn readAllSocket(allocator: std.mem.Allocator, fd: i32) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -102,6 +137,11 @@ pub fn httpPostJson(
         hasHttpCtlChars(bearer_key))
     {
         return error.InvalidHttpHeader;
+    }
+    if (!parsed.is_https and bearer_key.len > 0 and
+        !isLocalPlaintextHost(client, parsed.host))
+    {
+        return error.InsecureEndpointScheme;
     }
     const ip_be = resolveUrlHostIp(client, parsed.host) orelse
         return error.UnsupportedHost;
@@ -324,7 +364,33 @@ test "agent/llm: parses URLs, status codes, and TASK_PLAN policy" {
             "{}",
         ),
     );
-    // DSX-096: refuse Bearer token over http:// and disable redirects.
+    // DSX-096: refuse Bearer token over http:// for public IPv4/hosts.
+    try t.expect(isLocalPlaintextHost(null, "127.0.0.1"));
+    try t.expect(isLocalPlaintextHost(null, "10.0.2.2"));
+    try t.expect(isLocalPlaintextHost(null, "172.16.0.1"));
+    try t.expect(isLocalPlaintextHost(null, "192.168.1.5"));
+    try t.expect(!isLocalPlaintextHost(null, "203.0.113.10"));
+    try t.expect(!isLocalPlaintextHost(null, "169.254.169.254"));
+    try t.expect(!isLocalPlaintextHost(null, "0.0.0.0"));
+    const pub_v4 = ParsedHttpUrl{
+        .is_https = false,
+        .host = "203.0.113.10",
+        .port = 80,
+        .path = "/v1/chat/completions",
+    };
+    const loc_v4 = ParsedHttpUrl{
+        .is_https = false,
+        .host = "127.0.0.1",
+        .port = 11434,
+        .path = "/v1/chat/completions",
+    };
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        httpPostJson(t.allocator, null, pub_v4, "sk-1", "{}"),
+    );
+    try t.expect(!canUsePlaintextBearer(.openrouter, null, loc_v4, "sk-1"));
+    try t.expect(!canUsePlaintextBearer(.local, null, pub_v4, "sk-1"));
+    try t.expect(canUsePlaintextBearer(.local, null, loc_v4, "sk-1"));
     try t.expectError(
         error.InsecureEndpointScheme,
         httpsPostJsonViaTool(

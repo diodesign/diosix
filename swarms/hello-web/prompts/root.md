@@ -9,6 +9,6 @@ monitoring only.
    `"done": false` so `web-steward` spawns `hello-leaf` (`128M`, `--leaf`)
    and starts the `hello world` HTTP responder on port `8088`.
    Never repeat `delegate_task` once `<observations>` shows it succeeded.
-2. Turn 2: Run `/usr/local/bin/hello-monitor` via `run_cmd` (polls up to 60s
-   for `web-steward -> hello-leaf:8088`) and report readiness on `topic="ops"`
-   (`ROOT_HELLO_VERIFIED`) with `"done": true`.
+2. Turn 2: Run `/usr/local/bin/hello-monitor` via `run_cmd` (polls up to
+   120-240s for `web-steward -> hello-leaf:8088`) and report readiness on
+   `topic="ops"` (`ROOT_HELLO_VERIFIED`) with `"done": true`.

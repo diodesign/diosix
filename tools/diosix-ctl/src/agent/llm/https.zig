@@ -47,6 +47,88 @@ pub fn buildWgetConfigAlloc(
     );
 }
 
+/// Runs a subprocess capturing stdout up to `max_bytes`, terminating the child
+/// immediately if output exceeds `max_bytes` (prevents unbounded tmpfs writes).
+pub fn runWgetBoundedStdoutAlloc(
+    allocator: std.mem.Allocator,
+    argv: [*:null]const ?[*:0]const u8,
+    max_bytes: usize,
+) ![]u8 {
+    const prog = argv[0] orelse return error.UpstreamLlmFailed;
+    var pfd: [2]linux.fd_t = undefined;
+    if (@as(isize, @bitCast(linux.pipe2(&pfd, .{ .CLOEXEC = true }))) < 0) {
+        return error.UpstreamLlmFailed;
+    }
+    const c_pid_s: isize = @bitCast(linux.fork());
+    if (c_pid_s < 0) {
+        _ = linux.close(pfd[0]);
+        _ = linux.close(pfd[1]);
+        return error.UpstreamLlmFailed;
+    }
+    if (c_pid_s == 0) {
+        _ = linux.close(pfd[0]);
+        const dn: isize = @bitCast(
+            linux.open(sysconfig.DEV_NULL_PATH, .{ .ACCMODE = .RDWR }, 0),
+        );
+        if (dn >= 0) {
+            const dfd: i32 = @intCast(dn);
+            _ = linux.dup2(dfd, 0);
+            _ = linux.dup2(dfd, 2);
+            if (dfd > 2) _ = linux.close(dfd);
+        }
+        _ = linux.dup2(pfd[1], 1);
+        _ = linux.close(pfd[1]);
+        const envp = [_:null]?[*:0]const u8{
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
+            null,
+        };
+        _ = linux.execve(prog, argv, &envp);
+        linux.exit_group(127);
+    }
+    _ = linux.close(pfd[1]);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var read_err: ?anyerror = null;
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const rr: isize = @bitCast(linux.read(pfd[0], &chunk, chunk.len));
+        if (rr == E_INTR) continue;
+        if (rr < 0) {
+            read_err = error.ReadFailed;
+            break;
+        }
+        if (rr == 0) break;
+        const n: usize = @intCast(rr);
+        if (out.items.len +| n > max_bytes) {
+            read_err = error.ResponseTooLarge;
+            _ = linux.kill(@intCast(c_pid_s), linux.SIG.KILL);
+            break;
+        }
+        out.appendSlice(allocator, chunk[0..n]) catch |e| {
+            read_err = e;
+            _ = linux.kill(@intCast(c_pid_s), linux.SIG.KILL);
+            break;
+        };
+    }
+    _ = linux.close(pfd[0]);
+
+    var status: i32 = 0;
+    while (true) {
+        const wr: isize = @bitCast(
+            linux.waitpid(@intCast(c_pid_s), &status, 0),
+        );
+        if (wr == E_INTR) continue;
+        if (wr < 0) return error.UpstreamLlmFailed;
+        break;
+    }
+    if (read_err) |e| return e;
+    const st_u: u32 = @bitCast(status);
+    if (!linux.W.IFEXITED(st_u) or linux.W.EXITSTATUS(st_u) != 0) {
+        return error.UpstreamLlmFailed;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn httpsPostJsonViaTool(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -75,28 +157,19 @@ pub fn httpsPostJsonViaTool(
         .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
     );
     defer allocator.free(req_p);
-    const resp_p = try allocator.print(
-        "{s}/llm-{d}-{s}.resp",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
-    );
-    defer allocator.free(resp_p);
 
     var cfg_z: [common.MAX_PATH_LEN]u8 = undefined;
     var req_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var resp_z: [common.MAX_PATH_LEN]u8 = undefined;
     var url_z: [512]u8 = undefined;
     const cfg_zs = common.toPathZ(cfg_p, &cfg_z) orelse
         return error.PathTooLong;
     const req_zs = common.toPathZ(req_p, &req_z) orelse
-        return error.PathTooLong;
-    const resp_zs = common.toPathZ(resp_p, &resp_z) orelse
         return error.PathTooLong;
     const url_zs = common.toPathZ(url, &url_z) orelse return error.InvalidUrl;
 
     defer {
         _ = linux.unlink(cfg_zs.ptr);
         _ = linux.unlink(req_zs.ptr);
-        _ = linux.unlink(resp_zs.ptr);
     }
 
     const cfg_body = try buildWgetConfigAlloc(
@@ -133,16 +206,13 @@ pub fn httpsPostJsonViaTool(
         n += 1;
     }
     const tail = [_][*:0]const u8{
-        w_cfg.ptr, w_post.ptr, "-O", resp_zs.ptr, "--", url_zs.ptr,
+        w_cfg.ptr, w_post.ptr, "-O", "-", "--", url_zs.ptr,
     };
     for (tail) |a| {
         argv_buf[n] = a;
         n += 1;
     }
-    if (common.runSubprocess(&argv_buf) != 0) return error.UpstreamLlmFailed;
-    const out_raw = try common.readBinaryFile(resp_p, MAX_HTTP_LLM_BYTES);
-    defer common.unmapBinaryFile(out_raw);
-    return allocator.dupe(u8, out_raw);
+    return runWgetBoundedStdoutAlloc(allocator, &argv_buf, MAX_HTTP_LLM_BYTES);
 }
 
 test "agent/llm/https: forbids plaintext Bearer and disables redirects" {

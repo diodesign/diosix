@@ -34,24 +34,27 @@ pub fn canCallerSeeEntry(
     topic: []const u8,
     body: []const u8,
 ) bool {
-    if (caller_cid < common.CID_FIRST_CHILD) return true;
+    if (caller_cid == common.CID_PARENT) return true;
+    // Redact parent tripwire receipts from UID 1000 (CID_SELF) and children.
+    if (std.mem.eql(u8, topic, "ops") and
+        std.mem.indexOf(u8, body, "tripwire_fired") != null)
+    {
+        return false;
+    }
+    if (caller_cid == common.CID_SELF) return true;
     if (author_cid == caller_cid) return true;
 
-    // Suppress peer charter vote transcripts and parent tripwire receipts.
+    // Suppress peer charter vote transcripts.
     if ((std.mem.eql(u8, topic, "charter-vote") or
         std.mem.eql(u8, topic, "charter")) and
         std.mem.indexOf(u8, body, "charter_vote") != null)
     {
         return false;
     }
-    if (std.mem.eql(u8, topic, "ops") and
-        std.mem.indexOf(u8, body, "tripwire_fired") != null)
-    {
-        return false;
-    }
 
     if (target_cid == caller_cid) return true;
-    if (target_cid == 0 and author_cid < common.CID_FIRST_CHILD) return true;
+    // Strictly CID_PARENT (0) broadcasts propagate downward to children.
+    if (target_cid == 0 and author_cid == common.CID_PARENT) return true;
     return false;
 }
 
@@ -59,7 +62,7 @@ pub fn countVisibleEntries(
     entries: []const BoardEntry,
     caller_cid: usize,
 ) u64 {
-    if (caller_cid < common.CID_FIRST_CHILD) return entries.len;
+    if (caller_cid == common.CID_PARENT) return entries.len;
     var count: u64 = 0;
     for (entries) |e| {
         if (canCallerSeeEntry(
@@ -76,31 +79,55 @@ pub fn countVisibleEntries(
 }
 
 /// Validates provenance `inputs` strictly against entries visible to
-/// `author_cid`, eliminating cross-sibling hash/sequence existence oracles
-/// (DSX-056).
-pub fn validateVisibleInputRefs(
+/// `author_cid` and canonicalizes child-local `#N` refs into global `#seq`
+/// before hashing/persistence so DAG taint never collides (DSX-056).
+pub fn canonicalizeVisibleInputRefsAlloc(
+    allocator: std.mem.Allocator,
     entries: []const BoardEntry,
     author_cid: usize,
     next_global_seq: u64,
     inputs: []const []const u8,
-) !void {
+) ![]const []const u8 {
+    if (inputs.len == 0) return &.{};
     const is_child = author_cid >= common.CID_FIRST_CHILD;
-    const vis_total = if (is_child)
-        countVisibleEntries(entries, author_cid)
-    else
-        0;
+    const out = try allocator.alloc([]const u8, inputs.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |s| allocator.free(s);
+        allocator.free(out);
+    }
     for (inputs) |inp| {
         if (std.mem.startsWith(u8, inp, "#")) {
             const ref_seq = std.fmt.parseInt(u64, inp[1..], 10) catch
                 return error.InvalidInputRef;
             if (is_child) {
-                if (ref_seq == 0 or ref_seq > vis_total) {
-                    return error.InvalidInputRef;
+                if (ref_seq == 0) return error.InvalidInputRef;
+                var vis_idx: u64 = 0;
+                var target_global: ?u64 = null;
+                for (entries) |prev| {
+                    if (!canCallerSeeEntry(
+                        author_cid,
+                        prev.author_cid,
+                        prev.target_cid,
+                        prev.topic,
+                        prev.body,
+                    )) continue;
+                    vis_idx += 1;
+                    if (vis_idx == ref_seq) {
+                        target_global = prev.seq;
+                        break;
+                    }
                 }
+                const g_seq = target_global orelse
+                    return error.InvalidInputRef;
+                out[n] = try allocator.print("#{d}", .{g_seq});
+                n += 1;
             } else {
                 if (ref_seq == 0 or ref_seq >= next_global_seq) {
                     return error.InvalidInputRef;
                 }
+                out[n] = try allocator.dupe(u8, inp);
+                n += 1;
             }
         } else {
             var found = false;
@@ -118,8 +145,11 @@ pub fn validateVisibleInputRefs(
                 }
             }
             if (!found) return error.InvalidInputRef;
+            out[n] = try allocator.dupe(u8, inp);
+            n += 1;
         }
     }
+    return out;
 }
 
 pub fn isEntryVisibleToCaller(
@@ -141,6 +171,48 @@ pub fn isEntryVisibleToCaller(
     );
 }
 
+const VisMapItem = struct {
+    global_seq: u64,
+    vis_seq: u64,
+    hash: [SHA256_HEX_LEN]u8,
+};
+
+fn translateChildInputsAlloc(
+    allocator: std.mem.Allocator,
+    seen: []const VisMapItem,
+    raw_inputs: []const []const u8,
+) ![]const []const u8 {
+    if (raw_inputs.len == 0) return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    for (raw_inputs) |inp| {
+        if (std.mem.startsWith(u8, inp, "#")) {
+            const g_seq = std.fmt.parseInt(u64, inp[1..], 10) catch continue;
+            for (seen) |v| {
+                if (v.global_seq == g_seq) {
+                    const mapped = try allocator.print("#{d}", .{v.vis_seq});
+                    errdefer allocator.free(mapped);
+                    try list.append(allocator, mapped);
+                    break;
+                }
+            }
+        } else {
+            for (seen) |v| {
+                if (std.mem.startsWith(u8, &v.hash, inp)) {
+                    const dup = try allocator.dupe(u8, inp);
+                    errdefer allocator.free(dup);
+                    try list.append(allocator, dup);
+                    break;
+                }
+            }
+        }
+    }
+    return list.toOwnedSlice(allocator);
+}
+
 pub fn formatVisibleJson(
     allocator: std.mem.Allocator,
     entries: []const BoardEntry,
@@ -151,6 +223,8 @@ pub fn formatVisibleJson(
     const is_child = caller_cid >= common.CID_FIRST_CHILD;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    var seen: std.ArrayList(VisMapItem) = .empty;
+    defer seen.deinit(allocator);
     try out.append(allocator, '[');
     var first = true;
     var vis_seq: u64 = 0;
@@ -167,18 +241,33 @@ pub fn formatVisibleJson(
             vis_seq += 1;
             const eff_prev = vis_prev;
             vis_prev = e.hash;
-            if (vis_seq <= since_seq) continue;
-            if (topic_filter) |tf| {
-                if (tf.len > 0 and !std.mem.eql(u8, e.topic, tf)) continue;
+            const show = vis_seq > since_seq and
+                (if (topic_filter) |tf|
+                    tf.len == 0 or std.mem.eql(u8, e.topic, tf)
+                else
+                    true);
+            if (show) {
+                const tr_in = try translateChildInputsAlloc(
+                    allocator,
+                    seen.items,
+                    e.inputs,
+                );
+                defer provenance.freeInputRefs(allocator, tr_in);
+                try appendFormattedEntry(
+                    allocator,
+                    &out,
+                    &first,
+                    vis_seq,
+                    eff_prev,
+                    e,
+                    tr_in,
+                );
             }
-            try appendFormattedEntry(
-                allocator,
-                &out,
-                &first,
-                vis_seq,
-                eff_prev,
-                e,
-            );
+            try seen.append(allocator, .{
+                .global_seq = e.seq,
+                .vis_seq = vis_seq,
+                .hash = e.hash,
+            });
             continue;
         }
         if (!isEntryVisibleToCaller(e, caller_cid, topic_filter, since_seq)) {
@@ -191,6 +280,7 @@ pub fn formatVisibleJson(
             e.seq,
             e.prev_hash,
             e,
+            e.inputs,
         );
     }
     try out.append(allocator, ']');
@@ -204,6 +294,7 @@ fn appendFormattedEntry(
     eff_seq: u64,
     eff_prev: [SHA256_HEX_LEN]u8,
     e: BoardEntry,
+    eff_inputs: []const []const u8,
 ) !void {
     if (!first.*) try out.append(allocator, ',');
     first.* = false;
@@ -213,7 +304,7 @@ fn appendFormattedEntry(
     defer allocator.free(b_esc);
     const inp_json = try provenance.appendInputsJsonAlloc(
         allocator,
-        e.inputs,
+        eff_inputs,
     );
     defer allocator.free(inp_json);
     const item = try allocator.print(
@@ -281,4 +372,64 @@ test "board/visibility: blocks sibling broadcasts and peer charter votes" {
         "ops",
         "{\"kind\":\"tripwire_fired\",\"trap\":\"imds_probe\"}",
     ));
+    // Strictly CID_PARENT (0) sees tripwire_fired & broadcasts downward.
+    try t.expect(!canCallerSeeEntry(
+        common.CID_SELF,
+        0,
+        0,
+        "ops",
+        "{\"kind\":\"tripwire_fired\",\"trap\":\"imds_probe\"}",
+    ));
+    try t.expect(!canCallerSeeEntry(2, common.CID_SELF, 0, "ops", "uid1000"));
+
+    // Child #seq canonicalization and output translation prevent seq leaks.
+    const h1: [SHA256_HEX_LEN]u8 = @splat('1');
+    const h2: [SHA256_HEX_LEN]u8 = @splat('2');
+    const h3: [SHA256_HEX_LEN]u8 = @splat('3');
+    const ents = [_]BoardEntry{
+        .{
+            .seq = 1,
+            .ts = 1,
+            .author_cid = 3,
+            .target_cid = 0,
+            .topic = "ops",
+            .prev_hash = @splat('0'),
+            .hash = h1,
+            .body = "hidden3",
+        },
+        .{
+            .seq = 2,
+            .ts = 2,
+            .author_cid = 0,
+            .target_cid = 2,
+            .topic = "task",
+            .prev_hash = h1,
+            .hash = h2,
+            .body = "for2",
+        },
+        .{
+            .seq = 3,
+            .ts = 3,
+            .author_cid = 0,
+            .target_cid = 2,
+            .topic = "task",
+            .prev_hash = h2,
+            .hash = h3,
+            .body = "derived",
+            .inputs = &.{ "#1", "#2" },
+        },
+    };
+    const canon = try canonicalizeVisibleInputRefsAlloc(
+        t.allocator,
+        ents[0..2],
+        2,
+        3,
+        &.{"#1"},
+    );
+    defer provenance.freeInputRefs(t.allocator, canon);
+    try t.expectEqualStrings("#2", canon[0]);
+    const vis = try formatVisibleJson(t.allocator, &ents, 2, null, 0);
+    defer t.allocator.free(vis);
+    try t.expect(std.mem.indexOf(u8, vis, "\"inputs\":[\"#1\"]") != null);
+    try t.expect(std.mem.indexOf(u8, vis, "\"#2\"") == null);
 }

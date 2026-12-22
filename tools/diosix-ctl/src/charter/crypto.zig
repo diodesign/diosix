@@ -28,12 +28,6 @@ pub fn decodeSeedHexInto(
     if (dec.len != PRIV_SEED_BYTES) return error.InvalidSeedLength;
 }
 
-pub fn decodeSeedHex(seed_hex: []const u8) ![PRIV_SEED_BYTES]u8 {
-    var seed: [PRIV_SEED_BYTES]u8 = undefined;
-    try decodeSeedHexInto(seed_hex, &seed);
-    return seed;
-}
-
 pub fn readRandomSeedBytes(out_seed: *[PRIV_SEED_BYTES]u8) !void {
     return common.generateEntropyBytes(out_seed);
 }
@@ -94,7 +88,11 @@ fn buildUnsignedWithPubkey(
         const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n');
         const next_pos = if (nl) |idx| idx + 1 else content.len;
         const raw_slice = content[pos..next_pos];
-        const line = std.mem.trim(u8, raw_slice, " \t\r\n");
+        const line = std.mem.trim(
+            u8,
+            common.stripTomlComment(raw_slice),
+            " \t\r\n",
+        );
 
         if (line.len > 1 and line[0] == '[' and line[line.len - 1] == ']') {
             const is_hdr = !std.mem.startsWith(u8, line, "[[");
@@ -348,4 +346,29 @@ test "charter/crypto: sign, verify, tamper rejection, and key rotation" {
     defer t.allocator.destroy(p_bad);
     p_bad.* = try charter_mod.parseCharterToml(tampered);
     try t.expect(!verifyCharterSignature(p_bad, null));
+
+    // Inline TOML comments on [charter] and custom quorum bind into signature.
+    const commented =
+        \\[charter] # header comment
+        \\id = "mesh-comment"
+        \\version = 1
+        \\quorum = { required = 4, total = 5 }
+        \\root_failover = { standby_replicas = 2 }
+        \\principal_pubkey = "" # replaced on sign
+    ;
+    const sc_out = try signCharterContent(
+        t.allocator,
+        commented,
+        &s1_hex,
+        null,
+    );
+    defer t.allocator.free(sc_out);
+    const pc = try t.allocator.create(ParsedCharter);
+    defer t.allocator.destroy(pc);
+    pc.* = try charter_mod.parseCharterToml(sc_out);
+    try t.expect(verifyCharterSignature(pc, &pk1_bytes));
+    const margs = try pc.toMissionArgs(true);
+    try t.expectEqual(@as(u8, 4), margs.quorum_required);
+    try t.expectEqual(@as(u8, 5), margs.quorum_total);
+    try t.expectEqual(@as(u8, 2), margs.standby_replicas);
 }

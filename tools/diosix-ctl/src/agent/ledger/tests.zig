@@ -112,7 +112,7 @@ test "agent/ledger/tests: DSX-099 reservation IDs & lowered node ceiling" {
         .rpm_limit = 10,
     }, p);
 
-    // Request 1 starts at t=100 (expires t=220); Request 2 at t=200 (exp 320).
+    // Request 1 starts at t=100 (expires t=400); Request 2 at t=200 (exp 500).
     const r1 = try ledger.reserveInferenceAt(
         alloc,
         null,
@@ -139,7 +139,7 @@ test "agent/ledger/tests: DSX-099 reservation IDs & lowered node ceiling" {
     );
     try t.expect(r1.reserve_id != r2.reserve_id);
 
-    // At t=250 (>220, <=320), Request 3 expires ONLY r1, keeping r2 (500 tok).
+    // At t=450 (>400, <=500), Request 3 expires ONLY r1, keeping r2 (500 tok).
     const r3 = try ledger.reserveInferenceAt(
         alloc,
         null,
@@ -149,11 +149,11 @@ test "agent/ledger/tests: DSX-099 reservation IDs & lowered node ceiling" {
         .low,
         50,
         50,
-        250,
+        450,
         p,
     );
     // Late settlement of expired r1 must NOT subtract from r2 or r3 reserved!
-    _ = try ledger.settleInference(alloc, &cfg, r1, 100, 150, p);
+    _ = try ledger.settleInferenceWithCost(alloc, &cfg, r1, 100, 150, null, p);
     const v = try ledger.queryQuotaView(alloc, null, &cfg, false, 2, p);
     try t.expectEqual(@as(u64, 600), v.reserved_tokens); // r2 (500) + r3 (100)
     try t.expectEqual(@as(u64, 250), v.used_tokens);

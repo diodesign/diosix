@@ -163,13 +163,6 @@ pub fn cmdSkill(
     }
 }
 
-pub fn buildChatContextAlloc(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-) ![]u8 {
-    return context.buildChatContextAlloc(allocator, client, "", "");
-}
-
 pub fn cmdChat(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -280,7 +273,14 @@ test "agent/chat: builds supervisor context on mock client" {
     _ = turn;
     std.testing.refAllDecls(@This());
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
-    const ctx = try buildChatContextAlloc(std.testing.allocator, &client);
+    const ctx = try context.buildChatContextForTurnAlloc(
+        std.testing.allocator,
+        &client,
+        "",
+        "",
+        "",
+        false,
+    );
     defer std.testing.allocator.free(ctx);
     try std.testing.expect(std.mem.indexOf(u8, ctx, "Charter:") != null);
 }

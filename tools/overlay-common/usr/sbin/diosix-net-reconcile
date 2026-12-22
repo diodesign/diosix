@@ -276,9 +276,19 @@ diosix_apply_guest_firewall() {
         fi
     fi
     if [ "$hp" -eq 1 ] && diosix_cmdline_has "diosix.decoy=1"; then
+        dec_up_pfx=""
+        if [ -n "$up_if" ] && [ "$up_if" != "diosix0" ]; then
+            dec_gw="${net_gw:-10.0.3.1}"
+            dec_up_pfx=$(printf '%s\n' "$dec_gw" | cut -s -d. -f1-3)
+        fi
         for dp in 2222 6379 8088; do
             iptables -I INPUT 1 -i diosix0 -p tcp --dport "$dp" \
                 -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
+            if [ -n "$dec_up_pfx" ]; then
+                iptables -I INPUT 1 -i "$up_if" -s "${dec_up_pfx}.0/24" \
+                    -p tcp --dport "$dp" -m conntrack --ctstate NEW \
+                    -j ACCEPT 2>/dev/null || true
+            fi
         done
     fi
 

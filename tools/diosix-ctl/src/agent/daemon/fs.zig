@@ -103,7 +103,6 @@ pub fn chownDirContents(
     dir_path: []const u8,
     uid: linux.uid_t,
     gid: linux.gid_t,
-    skip_name_opt: ?[]const u8,
 ) void {
     const dfd = skills.loader.openAbsoluteDirNoFollow(dir_path) catch return;
     defer _ = linux.close(dfd);
@@ -124,9 +123,6 @@ pub fn chownDirContents(
             if (std.mem.eql(u8, dname, ".") or std.mem.eql(u8, dname, "..")) {
                 continue;
             }
-            if (skip_name_opt) |skip| {
-                if (std.mem.eql(u8, dname, skip)) continue;
-            }
             var n_buf: [common.MAX_PATH_LEN]u8 = undefined;
             const nz = common.toPathZ(dname, &n_buf) orelse continue;
             _ = linux.fchownat(
@@ -141,6 +137,7 @@ pub fn chownDirContents(
 }
 
 test "agent/daemon/fs: symlink-safe chown/chmod blocks symlinks" {
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     const td = ".zig-cache/test-daemon-fs-nofollow";
     common.ensureDirRecursive(td);

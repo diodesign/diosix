@@ -9,6 +9,7 @@ const charter = @import("../charter.zig");
 const whisper = @import("../whisper.zig");
 const common = @import("../common.zig");
 const ops = @import("ops.zig");
+const parse_mod = @import("cmd/parse.zig");
 const sign = @import("sign.zig");
 const status = @import("status.zig");
 const sysconfig = @import("../sysconfig.zig");
@@ -17,6 +18,12 @@ pub const cmdCharterStatus = status.cmdCharterStatus;
 pub const cmdCharterDeploy = status.cmdCharterDeploy;
 pub const cmdCharterPropose = status.cmdCharterPropose;
 pub const cmdCharterAudit = status.cmdCharterAudit;
+pub const parseProposalAction = parse_mod.parseProposalAction;
+
+const CharterCommonOption = parse_mod.CharterCommonOption;
+const parseRatifyOp = parse_mod.parseRatifyOp;
+const checkCommonOnlyFlags = parse_mod.checkCommonOnlyFlags;
+const printCharterHelp = parse_mod.printCharterHelp;
 
 const printStr = common.printStr;
 const printFmt = common.printFmt;
@@ -43,107 +50,12 @@ const CharterSubcommand = enum {
     audit,
 };
 
-const CharterCommonOption = enum {
-    @"--json",
-    @"-j",
-    @"--file",
-    @"-f",
-    @"--bundle",
-    @"-b",
-};
 const CharterRatifyOption = enum {
     @"--target",
     @"--op",
     @"--aux-cid",
 };
 const CharterFailoverOption = enum { @"--standby" };
-
-const RatifyOpName = enum {
-    steward_default,
-    @"steward-default",
-    amend_charter,
-    @"amend-charter",
-    root_failover,
-    @"root-failover",
-    reset_steward,
-    @"reset-steward",
-    root_terminate_steward,
-    @"root-terminate-steward",
-    root_quota_steward,
-    @"root-quota-steward",
-    root_contain_steward,
-    @"root-contain-steward",
-    root_run_steward,
-    @"root-run-steward",
-    host_shutdown,
-    @"host-shutdown",
-};
-
-fn parseRatifyOp(str: []const u8) ?api.CharterRatifyOp {
-    const mapped = std.meta.stringToEnum(RatifyOpName, str) orelse return null;
-    return switch (mapped) {
-        .steward_default, .@"steward-default" => .steward_default,
-        .amend_charter, .@"amend-charter" => .amend_charter,
-        .root_failover, .@"root-failover" => .root_failover,
-        .reset_steward, .@"reset-steward" => .reset_steward,
-        .root_terminate_steward,
-        .@"root-terminate-steward",
-        => .root_terminate_steward,
-        .root_quota_steward, .@"root-quota-steward" => .root_quota_steward,
-        .root_contain_steward,
-        .@"root-contain-steward",
-        => .root_contain_steward,
-        .root_run_steward, .@"root-run-steward" => .root_run_steward,
-        .host_shutdown, .@"host-shutdown" => .host_shutdown,
-    };
-}
-
-const ProposalActionAlias = enum {
-    amend_charter,
-    @"amend-charter",
-    terminate_steward,
-    @"terminate-steward",
-    @"retire-steward",
-    reset_steward,
-    @"reset-steward",
-    root_failover,
-    @"root-failover",
-    @"promote-standby-root",
-    terminate_units,
-    @"terminate-units",
-    @"terminate-vm",
-    delete_volume,
-    @"delete-volume",
-    export_volume,
-    @"export-volume",
-    enable_wan_egress,
-    @"enable-wan-egress",
-};
-
-pub fn parseProposalAction(str: []const u8) ?charter.ProposalAction {
-    if (std.meta.stringToEnum(ProposalActionAlias, str)) |alias| {
-        return switch (alias) {
-            .amend_charter, .@"amend-charter" => .amend_charter,
-            .terminate_steward,
-            .@"terminate-steward",
-            .@"retire-steward",
-            => .terminate_steward,
-            .reset_steward, .@"reset-steward" => .reset_steward,
-            .root_failover,
-            .@"root-failover",
-            .@"promote-standby-root",
-            => .root_failover,
-            .terminate_units,
-            .@"terminate-units",
-            .@"terminate-vm",
-            => .terminate_units,
-            .delete_volume, .@"delete-volume" => .delete_volume,
-            .export_volume, .@"export-volume" => .export_volume,
-            .enable_wan_egress, .@"enable-wan-egress" => .enable_wan_egress,
-        };
-    }
-    return null;
-}
 
 /// Resolves the Charter path for read-only inspection (`status`, `contract`,
 /// `audit`): uses `active_path` when present unless `--file` was passed.
@@ -179,19 +91,36 @@ pub fn cmdCharter(
     var explicit_file = false;
     var bundle_dir: ?[]const u8 = null;
     var json_mode = false;
-    for (args[arg_start..], arg_start..) |arg, idx| {
-        const span = std.mem.span(arg);
+    var scan_i: usize = arg_start;
+    while (scan_i < args.len) : (scan_i += 1) {
+        const span = std.mem.span(args[scan_i]);
         if (std.meta.stringToEnum(CharterCommonOption, span)) |opt| {
             switch (opt) {
                 .@"--json", .@"-j" => json_mode = true,
-                .@"--file", .@"-f" => if (idx + 1 < args.len) {
-                    file_path = std.mem.span(args[idx + 1]);
+                .@"--file", .@"-f" => {
+                    if (scan_i + 1 >= args.len) {
+                        printFmt("Error: {s} requires a file path.\n", .{span});
+                        return ops.failExit();
+                    }
+                    scan_i += 1;
+                    file_path = std.mem.span(args[scan_i]);
                     explicit_file = true;
                 },
-                .@"--bundle", .@"-b" => if (idx + 1 < args.len) {
-                    bundle_dir = std.mem.span(args[idx + 1]);
+                .@"--bundle", .@"-b" => {
+                    if (scan_i + 1 >= args.len) {
+                        printFmt("Error: {s} requires a directory.\n", .{span});
+                        return ops.failExit();
+                    }
+                    scan_i += 1;
+                    bundle_dir = std.mem.span(args[scan_i]);
                 },
             }
+        } else if (std.mem.startsWith(u8, span, "-") and
+            scan_i + 1 < args.len and
+            !std.mem.startsWith(u8, std.mem.span(args[scan_i + 1]), "-") and
+            parse_mod.isSubcmdValueFlag(span))
+        {
+            scan_i += 1;
         }
     }
     const read_path = resolveReadCharterPath(
@@ -211,42 +140,24 @@ pub fn cmdCharter(
     };
 
     switch (cmd) {
-        .help, .@"--help" => printFmt(
-            \\Usage: {s} charter <subcmd> [options]
-            \\
-            \\Subcommands:
-            \\  status [--file <path>] [--json]      Show Charter & M-mode state
-            \\  contract [--file <path>] [--json]    Audit bilateral contract
-            \\  keygen [--priv P] [--pub Q]          Generate Principal keypair
-            \\  sign --file <path>|--bundle <dir>   Sign Charter or Bundle
-            \\  verify --file <path>|--bundle <dir> Verify sig & bundle SHA-384
-            \\  deploy --file <path>|--bundle <dir> Seal Charter or Bundle
-            \\  disseminate [--file <path>]          Post proposal down tree
-            \\  vote [--file <path>] [--auto]        Cast conserved stake vote
-            \\  propose <action> [options] [--json]  Evaluate proposal
-            \\      [--unit <id>]                    Target unit ID
-            \\      [--count <N>] [--total <M>]      Unit/Steward counts
-            \\      [--quorum]                       Mark quorum ratified
-            \\  ratify [--op OP] [--target CID]      Cast Steward vote
-            \\  whisper <send|recv> [opts] [--json]  Whisper Protocol IPC
-            \\  reset-steward <cid> [--json]         Reset Steward VM
-            \\  failover [--standby <cid>] [--json]  Promote Standby Root
-            \\  audit [--file <path>] [--json]       Audit M-mode Charter
-            \\
-        , .{exe_name}),
-        .status => cmdCharterStatus(client, read_path, json_mode),
-        .contract => charter.contract.cmdCharterContract(
-            std.heap.page_allocator,
-            client,
-            read_path,
-            json_mode,
-        ),
-        .deploy, .seal => cmdCharterDeploy(
-            client,
-            file_path,
-            bundle_dir,
-            json_mode,
-        ),
+        .help, .@"--help" => printCharterHelp(exe_name),
+        .status => {
+            if (!checkCommonOnlyFlags(args, arg_start, false)) return;
+            cmdCharterStatus(client, read_path, json_mode);
+        },
+        .contract => {
+            if (!checkCommonOnlyFlags(args, arg_start, false)) return;
+            charter.contract.cmdCharterContract(
+                std.heap.page_allocator,
+                client,
+                read_path,
+                json_mode,
+            );
+        },
+        .deploy, .seal => {
+            if (!checkCommonOnlyFlags(args, arg_start, true)) return;
+            cmdCharterDeploy(client, file_path, bundle_dir, json_mode);
+        },
         .keygen => sign.cmdCharterKeygen(args, arg_start, json_mode),
         .sign => sign.cmdCharterSign(args, arg_start, file_path, json_mode),
         .verify => sign.cmdCharterVerify(args, arg_start, file_path, json_mode),
@@ -299,7 +210,14 @@ pub fn cmdCharter(
                             };
                         },
                     }
-                } else if (!std.mem.startsWith(u8, span, "-")) {
+                } else if (std.mem.eql(u8, span, "--json") or
+                    std.mem.eql(u8, span, "-j"))
+                {
+                    continue;
+                } else if (std.mem.startsWith(u8, span, "-")) {
+                    printFmt("Error: Unknown ratify option '{s}'.\n", .{span});
+                    return ops.failExit();
+                } else {
                     target_cid = parseCid(span) catch {
                         printStr("Error: Invalid ratify target CID.\n");
                         return ops.failExit();
@@ -382,7 +300,17 @@ pub fn cmdCharter(
                         printStr("Error: Invalid --standby CID.\n");
                         return ops.failExit();
                     };
-                } else if (!std.mem.startsWith(u8, span, "-")) {
+                } else if (std.mem.eql(u8, span, "--json") or
+                    std.mem.eql(u8, span, "-j"))
+                {
+                    continue;
+                } else if (std.mem.startsWith(u8, span, "-")) {
+                    printFmt(
+                        "Error: Unknown failover option '{s}'.\n",
+                        .{span},
+                    );
+                    return ops.failExit();
+                } else {
                     standby_cid = parseCid(span) catch {
                         printStr("Error: Invalid standby CID.\n");
                         return ops.failExit();
@@ -400,12 +328,16 @@ pub fn cmdCharter(
                 "✓ Standby Root VM promoted via M-mode " ++
                     "Constitutional Guard.\n");
         },
-        .audit => cmdCharterAudit(client, read_path, json_mode),
+        .audit => {
+            if (!checkCommonOnlyFlags(args, arg_start, false)) return;
+            cmdCharterAudit(client, read_path, json_mode);
+        },
     }
 }
 
 test "charter_cmd: parseProposalAction & resolveReadCharterPath" {
     std.testing.refAllDecls(@This());
+    _ = parse_mod;
     _ = status;
     const t = std.testing;
     const A = charter.ProposalAction;

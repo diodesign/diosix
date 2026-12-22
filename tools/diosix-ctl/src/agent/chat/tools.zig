@@ -66,13 +66,6 @@ pub const ChatToolCallJson = struct {
     delegate_stake: bool = false,
 };
 
-pub fn isReadOnlyTool(kind: ChatToolKind) bool {
-    return switch (kind) {
-        .dsx_inspect, .read_file => true,
-        else => false,
-    };
-}
-
 fn toTaskAction(op: []const u8, c: ChatToolCallJson) actions.TaskActionJson {
     return .{
         .action = op,
@@ -298,6 +291,7 @@ pub fn executeToolDirectives(
 
 test "chat/tools: allowlists read-only dsx_inspect and parses TOOL_CALL" {
     _ = inspect;
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expect(isSafeInspectArgv(&.{"list"}));
     try t.expect(isSafeInspectArgv(&.{ "agent", "status" }));
@@ -340,10 +334,6 @@ test "chat/tools: allowlists read-only dsx_inspect and parses TOOL_CALL" {
     try t.expect(std.mem.indexOf(u8, c_prompt, "\"net\":\"wan\"") != null);
     try t.expect(std.mem.indexOf(u8, c_prompt, "\"mode\":\"sudoer\"") != null);
     try t.expect(std.mem.indexOfScalar(u8, c_prompt, 0x1b) == null);
-
-    try t.expect(isReadOnlyTool(.dsx_inspect));
-    try t.expect(isReadOnlyTool(.read_file));
-    try t.expect(!isReadOnlyTool(.spawn_vm));
 
     var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
     var obs = capture.ObsLog{

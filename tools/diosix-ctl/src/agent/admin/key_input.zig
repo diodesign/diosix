@@ -96,35 +96,36 @@ fn isUntrustedTempDir(path: []const u8) bool {
         std.mem.startsWith(u8, path, "/dev/shm/");
 }
 
-/// Validates that `path` is a non-symlink regular file owned by `want_uid`
-/// with strict `0600`/`0400` permissions inside a non-world-writable parent
-/// directory (DSX-062).
-pub fn isTrustedCredFileForUid(path: []const u8, want_uid: linux.uid_t) bool {
-    if (path.len == 0 or isUntrustedTempDir(path)) return false;
+/// Opens `path` once via component-wise `O_NOFOLLOW`, validates non-world-
+/// writable parent dir and `statx(AT.EMPTY_PATH)` (`S_ISREG`, `uid`, `0600`),
+/// and returns the verified descriptor to prevent TOCTOU races (DSX-062).
+fn openTrustedCredFileForUid(path: []const u8, want_uid: linux.uid_t) !i32 {
+    const err_untrusted = error.UntrustedCredentialFile;
+    if (path.len == 0 or isUntrustedTempDir(path)) return err_untrusted;
     const last_slash = std.mem.lastIndexOfScalar(u8, path, '/');
     const leaf = if (last_slash) |ls| path[ls + 1 ..] else path;
     if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or
-        std.mem.eql(u8, leaf, "..")) return false;
+        std.mem.eql(u8, leaf, "..")) return err_untrusted;
 
     const pfd = blk: {
         if (last_slash) |ls| {
             if (ls == 0) {
                 break :blk skills.openDirNoFollow(linux.AT.FDCWD, "/") catch
-                    return false;
+                    return err_untrusted;
             }
             const parent = path[0..ls];
-            if (isUntrustedTempDir(parent)) return false;
+            if (isUntrustedTempDir(parent)) return err_untrusted;
             if (parent[0] == '/') {
                 break :blk skills.loader.openAbsoluteDirNoFollow(parent) catch
-                    return false;
+                    return err_untrusted;
             }
             break :blk skills.loader.openPathDirComponentsNoFollow(
                 linux.AT.FDCWD,
                 parent,
-            ) catch return false;
+            ) catch return err_untrusted;
         }
         break :blk skills.openDirNoFollow(linux.AT.FDCWD, ".") catch
-            return false;
+            return err_untrusted;
     };
     defer _ = linux.close(pfd);
 
@@ -136,46 +137,61 @@ pub fn isTrustedCredFileForUid(path: []const u8, want_uid: linux.uid_t) bool {
         .{ .TYPE = true, .MODE = true },
         &pst,
     ));
-    if (psx < 0 or !pst.mask.TYPE or !pst.mask.MODE) return false;
-    if (!linux.S.ISDIR(@as(linux.mode_t, pst.mode))) return false;
-    // Reject world-writable parent directories (e.g. /tmp or 0777 dirs).
-    if ((pst.mode & 0o002) != 0) return false;
+    if (psx < 0 or !pst.mask.TYPE or !pst.mask.MODE) return err_untrusted;
+    if (!linux.S.ISDIR(@as(linux.mode_t, pst.mode)) or (pst.mode & 0o002) != 0)
+        return err_untrusted;
 
     var l_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const lz = common.toPathZ(leaf, &l_buf) orelse return false;
-    const fd_s: isize = @bitCast(linux.openat(
-        pfd,
-        lz.ptr,
-        .{
-            .ACCMODE = .RDONLY,
-            .NOFOLLOW = true,
-            .CLOEXEC = true,
-            .NONBLOCK = true,
-        },
-        0,
-    ));
-    if (fd_s < 0) return false;
+    const lz = common.toPathZ(leaf, &l_buf) orelse return err_untrusted;
+    const ro_flags: linux.O = .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+    };
+    const fd_s: isize = @bitCast(linux.openat(pfd, lz.ptr, ro_flags, 0));
+    if (fd_s < 0) return err_untrusted;
     const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
+    errdefer _ = linux.close(fd);
 
     var st: linux.Statx = undefined;
     const sx: isize = @bitCast(linux.statx(
         fd,
         "",
         linux.AT.EMPTY_PATH,
-        .{ .TYPE = true, .MODE = true, .UID = true },
+        .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true },
         &st,
     ));
-    if (sx < 0 or !st.mask.TYPE or !st.mask.MODE or !st.mask.UID) return false;
-    if (!linux.S.ISREG(@as(linux.mode_t, st.mode))) return false;
-    if (st.uid != want_uid) return false;
-    // Require strict 0600/0400 (no group or other permissions).
-    if ((st.mode & 0o077) != 0) return false;
+    if (sx < 0 or !st.mask.TYPE or !st.mask.MODE or !st.mask.UID or
+        !st.mask.SIZE) return err_untrusted;
+    if (!linux.S.ISREG(@as(linux.mode_t, st.mode))) return err_untrusted;
+    if (st.uid != want_uid or (st.mode & 0o077) != 0) return err_untrusted;
+    if (st.size > MAX_CRED_INPUT_BYTES) return error.FileTooLarge;
+    return fd;
+}
+
+/// Validates that `path` is a non-symlink regular file owned by `want_uid`
+/// with strict `0600`/`0400` permissions inside a non-world-writable parent.
+pub fn isTrustedCredFileForUid(path: []const u8, want_uid: linux.uid_t) bool {
+    const fd = openTrustedCredFileForUid(path, want_uid) catch return false;
+    _ = linux.close(fd);
     return true;
 }
 
 pub fn isTrustedCredFile(path: []const u8) bool {
     return isTrustedCredFileForUid(path, linux.geteuid());
+}
+
+/// Opens, validates, and reads a trusted credential file from one fd with
+/// zeroized stack/error buffers so no TOCTOU window exists.
+pub fn readTrustedCredFileForUidAlloc(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    want_uid: linux.uid_t,
+) ![]u8 {
+    const fd = try openTrustedCredFileForUid(path, want_uid);
+    defer _ = linux.close(fd);
+    return readFdLimitedAlloc(allocator, fd, MAX_CRED_INPUT_BYTES);
 }
 
 pub fn readCredInputAlloc(
@@ -187,39 +203,27 @@ pub fn readCredInputAlloc(
         return readStdinLimitedAlloc(allocator, MAX_CRED_INPUT_BYTES);
     }
     const path = key_file_opt orelse return error.MissingInput;
-    if (!isTrustedCredFile(path)) return error.UntrustedCredentialFile;
-    return skills.loader.readRegularFileNoFollowStrict(
-        allocator,
-        linux.AT.FDCWD,
-        path,
-        MAX_CRED_INPUT_BYTES,
-    );
+    return readTrustedCredFileForUidAlloc(allocator, path, linux.geteuid());
 }
 
-/// Discovers trusted credential files WITHOUT upward `cwd`-to-`/` traversal
-/// (DSX-062). When `start_dir_opt` is given, checks ONLY `start_dir/.diosixrc`;
-/// otherwise checks fixed root-owned system paths with ownership/0600 checks.
-pub fn discoverCredentialFileAlloc(
+fn tryReadSystemCredFileAlloc(
     allocator: std.mem.Allocator,
-    start_dir_opt: ?[]const u8,
-) ?[]u8 {
-    if (start_dir_opt) |dir| {
-        if (dir.len == 0 or std.mem.eql(u8, dir, "/")) return null;
-        const cand = allocator.print("{s}/.diosixrc", .{dir}) catch return null;
-        if (isTrustedCredFile(cand)) return cand;
-        allocator.free(cand);
-        return null;
-    }
-
+) ?ResolvedCredInput {
     const fallbacks = [_][]const u8{
         sysconfig.ROOT_DIOSIXRC_PATH,
         sysconfig.ETC_DIOSIXRC_PATH,
         sysconfig.STAGED_HOST_RC_PATH,
     };
+    const uid = linux.geteuid();
     for (fallbacks) |p| {
-        if (isTrustedCredFile(p)) {
-            return allocator.dupe(u8, p) catch null;
-        }
+        const raw = readTrustedCredFileForUidAlloc(allocator, p, uid) catch
+            continue;
+        const src = allocator.dupe(u8, p) catch {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+            return null;
+        };
+        return .{ .raw = raw, .source = src };
     }
     return null;
 }
@@ -291,15 +295,8 @@ pub fn resolveAutoCredInputAlloc(
             return .{ .raw = raw, .source = try allocator.dupe(u8, "stdin") };
         }
     }
-    if (discoverCredentialFileAlloc(allocator, null)) |path| {
-        errdefer allocator.free(path);
-        const raw = try skills.loader.readRegularFileNoFollowStrict(
-            allocator,
-            linux.AT.FDCWD,
-            path,
-            MAX_CRED_INPUT_BYTES,
-        );
-        return .{ .raw = raw, .source = path };
+    if (tryReadSystemCredFileAlloc(allocator)) |cred| {
+        return cred;
     }
     const line = try promptHiddenCredLineAlloc(allocator);
     errdefer {
@@ -312,25 +309,96 @@ pub fn resolveAutoCredInputAlloc(
     };
 }
 
-/// Clears stored root key, model caches, and staged host rc file (DSX-062).
-pub fn cmdClearKey(client: *api.DiosixClient, json_f: bool) void {
+fn writeZeroBytesFd(fd: i32, total: u64) !void {
+    const zeros: [4096]u8 = @splat(0);
+    var rem: u64 = @min(total, 16 * 1024 * 1024);
+    while (rem > 0) {
+        const want: usize = @intCast(@min(rem, zeros.len));
+        const rc: isize = @bitCast(linux.write(fd, &zeros, want));
+        if (rc == E_INTR) continue;
+        if (rc <= 0) return error.ScrubFailed;
+        rem -= @intCast(rc);
+    }
+    while (true) {
+        const fs_rc: isize = @bitCast(linux.fsync(fd));
+        if (fs_rc == E_INTR) continue;
+        if (fs_rc < 0) return error.ScrubFailed;
+        break;
+    }
+}
+
+/// Overwrites `path` in-place with zero bytes + `fsync` before unlinking.
+/// Succeeds cleanly when `path` is already absent (`ENOENT`).
+pub fn scrubAndUnlinkSecretFile(path: []const u8) !void {
+    var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = common.toPathZ(path, &p_buf) orelse return error.PathTooLong;
+    const rw_fl: linux.O = .{
+        .ACCMODE = .RDWR,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+    };
+    const fd_rc = linux.open(pz.ptr, rw_fl, 0);
+    const fd_s: isize = @bitCast(fd_rc);
+    if (fd_s >= 0) {
+        const fd: i32 = @intCast(fd_s);
+        defer _ = linux.close(fd);
+        var st: linux.Statx = undefined;
+        const sx: isize = @bitCast(linux.statx(
+            fd,
+            "",
+            linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .SIZE = true },
+            &st,
+        ));
+        if (sx >= 0 and st.mask.TYPE and st.mask.SIZE and
+            linux.S.ISREG(@as(linux.mode_t, st.mode)) and st.size > 0)
+        {
+            try writeZeroBytesFd(fd, st.size);
+        }
+    } else if (linux.errno(fd_rc) != .NOENT and linux.errno(fd_rc) != .LOOP) {
+        return error.ScrubFailed;
+    }
+    try unlinkChecked(path);
+}
+
+fn unlinkChecked(path: []const u8) !void {
+    var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = common.toPathZ(path, &p_buf) orelse return error.PathTooLong;
+    const urc = linux.unlink(pz.ptr);
+    if (@as(isize, @bitCast(urc)) < 0 and linux.errno(urc) != .NOENT) {
+        return error.UnlinkFailed;
+    }
+}
+
+/// Scrubs and deletes stored root key, caches, and staged host rc (DSX-062).
+pub fn cmdClearKeyImpl(client: *api.DiosixClient, json_f: bool) !void {
     if (net_http.isHasParent(client)) {
         common.printStr(
             "Error: Child VMs cannot modify root upstream keys.\n",
         );
-        return quota.failExit();
+        return error.PermissionDenied;
     }
-    const paths = [_][]const u8{
-        sysconfig.LLM_SECRET_KEY_PATH,
+    scrubAndUnlinkSecretFile(sysconfig.LLM_SECRET_KEY_PATH) catch |e| {
+        common.printFmt(
+            "Error: Failed to scrub {s}: {s}.\n",
+            .{ sysconfig.LLM_SECRET_KEY_PATH, @errorName(e) },
+        );
+        return e;
+    };
+    const aux_paths = [_][]const u8{
         sysconfig.AGENT_MODELS_CACHE_PATH,
         sysconfig.LEGACY_AGENT_MODELS_CACHE_PATH,
         sysconfig.STAGED_HOST_RC_PATH,
     };
-    var p_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    for (paths) |p| {
-        if (common.toPathZ(p, &p_buf)) |pz| {
-            _ = linux.unlink(pz.ptr);
-        }
+    for (aux_paths) |p| {
+        unlinkChecked(p) catch |e| {
+            common.printFmt(
+                "Error: Failed to remove {s}: {s}.\n",
+                .{ p, @errorName(e) },
+            );
+            return e;
+        };
     }
     const proxy_running = !builtin.is_test and
         net_http.isPidFileRunning(sysconfig.LLM_PROXY_PID_PATH) != null;
@@ -342,28 +410,31 @@ pub fn cmdClearKey(client: *api.DiosixClient, json_f: bool) void {
         );
     } else {
         common.printFmt(
-            "✓ Cleared root gateway credentials ({s}) and staged host rc.\n",
+            "✓ Scrubbed & cleared root credentials ({s}) and staged host rc.\n",
             .{sysconfig.LLM_SECRET_KEY_PATH},
         );
     }
 }
 
-test "agent/admin/key_input: blocks upward walk, bad mode, wrong owner, /tmp" {
+pub fn cmdClearKey(client: *api.DiosixClient, json_f: bool) void {
+    cmdClearKeyImpl(client, json_f) catch quota.failExit();
+}
+
+test "agent/admin/key_input: open-once cred validation and zero-scrub unlink" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const base = ".zig-cache/test-rc-sec";
-    const nested = base ++ "/sub/leaf";
-    common.ensureDirRecursive(nested);
+    common.ensureDirRecursive(base);
     defer @import("../../charter/bundle/reader.zig").unlinkTree(base);
 
-    // DSX-062: upward traversal from nested dir to parent .diosixrc is blocked.
     try common.writePrivateFile(base ++ "/.diosixrc", "OPENROUTER_API_KEY=k\n");
-    try t.expect(discoverCredentialFileAlloc(t.allocator, nested) == null);
-
-    // Trusted 0600 file directly in start_dir is accepted.
-    const direct = discoverCredentialFileAlloc(t.allocator, base).?;
-    defer t.allocator.free(direct);
-    try t.expectEqualStrings(base ++ "/.diosixrc", direct);
+    const raw_ok = try readCredInputAlloc(
+        t.allocator,
+        false,
+        base ++ "/.diosixrc",
+    );
+    defer t.allocator.free(raw_ok);
+    try t.expectEqualStrings("OPENROUTER_API_KEY=k\n", raw_ok);
 
     // DSX-062: world-readable/group-readable 0644 file is rejected.
     const loose_dir = base ++ "/loose";
@@ -373,24 +444,35 @@ test "agent/admin/key_input: blocks upward walk, bad mode, wrong owner, /tmp" {
         "OPENROUTER_API_KEY=k\n",
         0o644,
     );
-    try t.expect(discoverCredentialFileAlloc(t.allocator, loose_dir) == null);
     try t.expectError(
         error.UntrustedCredentialFile,
         readCredInputAlloc(t.allocator, false, loose_dir ++ "/.diosixrc"),
     );
 
-    // DSX-062: wrong owner UID and /tmp paths are rejected.
+    // DSX-062: wrong owner UID, /tmp paths, and symlinks are rejected.
     try t.expect(!isTrustedCredFileForUid(
         base ++ "/.diosixrc",
         linux.geteuid() +% 1,
     ));
     try t.expect(!isTrustedCredFile("/tmp/.diosixrc"));
-
-    // Symlink credential file is rejected.
     const sym_dir = base ++ "/sym";
     common.ensureDirRecursive(sym_dir);
     _ = linux.symlink("../.diosixrc", sym_dir ++ "/.diosixrc");
-    try t.expect(discoverCredentialFileAlloc(t.allocator, sym_dir) == null);
+    try t.expectError(
+        error.UntrustedCredentialFile,
+        readCredInputAlloc(t.allocator, false, sym_dir ++ "/.diosixrc"),
+    );
+
+    // GAP-087: scrubAndUnlinkSecretFile overwrites inode with zeros.
+    const sec_p = base ++ "/llm.secret";
+    const hard_p = base ++ "/llm.secret.inode";
+    try common.writePrivateFile(sec_p, "api_key = \"sk-top-secret\"\n");
+    _ = linux.link(sec_p, hard_p);
+    try scrubAndUnlinkSecretFile(sec_p);
+    try t.expect(!common.fileExistsPath(sec_p));
+    const after = try common.readBinaryFile(hard_p, 128);
+    defer common.unmapBinaryFile(after);
+    try t.expect(after.len > 0 and std.mem.allEqual(u8, after, 0));
 
     var p_idle: [2]i32 = undefined;
     try t.expectEqual(@as(isize, 0), @as(

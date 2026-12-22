@@ -7,9 +7,11 @@ chmod 0644 /etc/diosix/appliance-role
 printf 'allow_ports = "8088"\n' > /etc/diosix/tripwire.toml
 chmod 0644 /etc/diosix/tripwire.toml
 
+umask 077
 if ! grep -q ' /mnt/todo-data ' /proc/mounts 2>/dev/null; then
     if [ ! -f /var/lib/todo-disk.ext4 ]; then
         dd if=/dev/zero of=/var/lib/todo-disk.ext4 bs=1M count=16 2>/dev/null
+        chmod 0600 /var/lib/todo-disk.ext4
         if ! mkfs.ext4 -F -q /var/lib/todo-disk.ext4; then
             rm -f /var/lib/todo-disk.ext4
             exit 1
@@ -18,12 +20,15 @@ if ! grep -q ' /mnt/todo-data ' /proc/mounts 2>/dev/null; then
     mount -t ext4 -o loop,nosuid,nodev,noexec \
         /var/lib/todo-disk.ext4 /mnt/todo-data
 fi
+chmod 0700 /mnt/todo-data 2>/dev/null || true
 [ -f /mnt/todo-data/todos.tsv ] || : > /mnt/todo-data/todos.tsv
 [ -f /mnt/todo-data/seq ] || printf '0\n' > /mnt/todo-data/seq
+chmod 0600 /mnt/todo-data/todos.tsv /mnt/todo-data/seq 2>/dev/null || true
 sync
 
 cat <<'HTTPD_EOF' > /usr/local/bin/todo-httpd.sh
 #!/bin/sh
+umask 077
 PATH="/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin"
 DATA_DIR="/mnt/todo-data"
 DB="${DATA_DIR}/todos.tsv"
@@ -33,7 +38,9 @@ MAX_ITEMS=500
 MAX_DB_BYTES=131072
 
 decode_val() {
-    awk -v raw="$1" 'BEGIN {
+    RAW="$1" awk 'BEGIN {
+        raw = ENVIRON["RAW"]
+        for (b = 32; b <= 126; b++) printable[sprintf("%c", b)] = 1
         gsub(/\+/, " ", raw)
         out = ""; i = 1; n = length(raw); hex = "0123456789ABCDEF"
         while (i <= n) {
@@ -43,11 +50,15 @@ decode_val() {
                 h2 = index(hex, toupper(substr(raw, i + 2, 1))) - 1
                 if (h1 >= 0 && h2 >= 0) {
                     v = h1 * 16 + h2
-                    if (v >= 32 && v != 127) c = sprintf("%c", v)
                     i += 2
+                    if (v >= 32 && v <= 126) {
+                        c = sprintf("%c", v)
+                    } else {
+                        c = ""
+                    }
                 }
             }
-            if (c != "\r" && c != "\n" && c != "\t") out = out c
+            if (c != "" && (c in printable)) out = out c
             i++
         }
         gsub(/&/, "", out); gsub(/</, "", out); gsub(/>/, "", out)
@@ -56,8 +67,15 @@ decode_val() {
 }
 
 render_json() {
-    items=$(awk -F '\t' 'NF >= 3 {
-        t = $3; gsub(/\\/, "\\\\", t); gsub(/"/, "\\\"", t)
+    items=$(awk -F '\t' 'BEGIN {
+        for (b = 32; b <= 126; b++) ok[sprintf("%c", b)] = 1
+    } NF >= 3 {
+        raw_t = $3; t = ""
+        for (i = 1; i <= length(raw_t); i++) {
+            c = substr(raw_t, i, 1)
+            if (c in ok) t = t c
+        }
+        gsub(/\\/, "\\\\", t); gsub(/"/, "\\\"", t)
         d = ($2 == "1") ? "true" : "false"
         if (cnt++) printf ","
         printf "{\"id\":%d,\"done\":%s,\"text\":\"%s\"}", $1, d, t
@@ -141,9 +159,15 @@ clen=0
 clen_ovf=0
 cross_site=0
 hdr_cnt=0
+hdr_ovf=0
+host_hdr=""
+origin_hdr=""
 while IFS= read -r -t 5 hdr; do
     hdr_cnt=$((hdr_cnt + 1))
-    [ "$hdr_cnt" -gt 64 ] && break
+    if [ "$hdr_cnt" -gt 64 ]; then
+        hdr_ovf=1
+        break
+    fi
     clean=$(printf '%s' "$hdr" | tr -d '\r')
     [ -z "$clean" ] && break
     low=$(printf '%s' "$clean" | tr 'A-Z' 'a-z')
@@ -156,11 +180,32 @@ while IFS= read -r -t 5 hdr; do
                 clen="$v"
             fi
             ;;
+        host:*)
+            host_hdr=$(printf '%s' "${low#host:}" | tr -d ' \t')
+            ;;
+        origin:*)
+            origin_hdr=$(printf '%s' "${low#origin:}" | tr -d ' \t')
+            ;;
         sec-fetch-site:*cross-site*)
             cross_site=1
             ;;
     esac
 done
+if [ "$hdr_ovf" -eq 1 ]; then
+    OUT='{"error":"431 request header fields too large"}'
+    printf 'HTTP/1.0 431 Request Header Fields Too Large\r\n'
+    printf 'Connection: close\r\nContent-Type: application/json\r\n'
+    printf 'Content-Length: %d\r\n\r\n%s' "${#OUT}" "$OUT"
+    exit 0
+fi
+if [ -n "$origin_hdr" ]; then
+    orig_host="${origin_hdr#http://}"
+    orig_host="${orig_host#https://}"
+    orig_host="${orig_host%%/*}"
+    if [ -z "$host_hdr" ] || [ "$orig_host" != "$host_hdr" ]; then
+        cross_site=1
+    fi
+fi
 if [ "$clen_ovf" -eq 1 ] || [ "$clen" -gt 4096 ] 2>/dev/null; then
     OUT='{"error":"413 payload too large"}'
     printf 'HTTP/1.0 413 Payload Too Large\r\nConnection: close\r\n'
@@ -177,7 +222,7 @@ if [ "$method" = "POST" ] && [ "$cross_site" -eq 1 ]; then
 fi
 body=""
 if [ "$clen" -gt 0 ] 2>/dev/null; then
-    body=$(dd bs=1 count="$clen" 2>/dev/null | tr -d '\r\n')
+    body=$(timeout 5 dd bs=1 count="$clen" 2>/dev/null | tr -d '\r\n')
 fi
 query=""
 case "$path" in *\?*) query="${path#*\?}" ;; esac
@@ -249,7 +294,9 @@ sleep 1
 R_EOF
 chmod 0755 /usr/local/bin/restart-todo-httpd.sh
 
-iptables -C INPUT -p tcp --dport 8088 -j ACCEPT 2>/dev/null || \
-    iptables -I INPUT 1 -p tcp --dport 8088 -j ACCEPT
+iptables -C INPUT -i eth0 -p tcp --dport 8088 \
+    -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT 1 -i eth0 -p tcp --dport 8088 \
+    -m conntrack --ctstate NEW -j ACCEPT
 /usr/local/bin/restart-todo-httpd.sh
 wget -T 3 -qO- http://127.0.0.1:8088/api/todos >/dev/null || true

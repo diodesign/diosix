@@ -102,6 +102,9 @@ pub fn verifyCharterAmendment(
     if (proposed.min_stewards < current.min_stewards) {
         return denyResult("Cannot reduce [invariants] min_stewards");
     }
+    if (proposed.max_host_stake_pages > current.max_host_stake_pages) {
+        return denyResult("Cannot raise [invariants] max_host_stake_pages");
+    }
     if (current.forbid_zero_replicas and !proposed.forbid_zero_replicas) {
         return denyResult("Cannot disable [invariants] forbid_zero_replicas");
     }
@@ -116,23 +119,20 @@ pub fn verifyCharterAmendment(
     for (current.units[0..current.unit_count]) |*u| {
         const pu_opt = proposed.findUnit(u.id());
         if (u.min_instances > 0) {
-            if (pu_opt == null or pu_opt.?.min_instances == 0) {
-                if (current.forbid_zero_replicas) {
-                    return denyResult(
-                        "Availability guard: cannot drop unit replicas to zero",
-                    );
-                }
+            const next_min: u16 = if (pu_opt) |pu| pu.min_instances else 0;
+            if (next_min == 0 and current.forbid_zero_replicas) {
+                return denyResult(
+                    "Availability guard: cannot drop unit replicas to zero",
+                );
             }
-            if (pu_opt) |pu| {
-                if (pu.min_instances < u.min_instances) {
-                    const lost: u64 = u.min_instances - pu.min_instances;
-                    const max_num: u64 = @as(u64, u.min_instances) *
-                        @as(u64, current.max_simultaneous_unit_termination_pct);
-                    if (lost * 100 > max_num) {
-                        return denyResult(
-                            "Violates max_simultaneous_unit_termination_pct",
-                        );
-                    }
+            if (next_min < u.min_instances) {
+                const lost: u64 = u.min_instances - next_min;
+                const max_num: u64 = @as(u64, u.min_instances) *
+                    @as(u64, current.max_simultaneous_unit_termination_pct);
+                if (lost * 100 > max_num) {
+                    return denyResult(
+                        "Violates max_simultaneous_unit_termination_pct",
+                    );
                 }
             }
         }
@@ -171,6 +171,22 @@ pub fn verifyCharterAmendment(
             {
                 return denyResult(
                     "Amendment cannot escalate unit skills to wildcard '*'",
+                );
+            }
+        }
+    }
+
+    // Block newly introduced units from claiming wildcard packages or skills.
+    for (proposed.units[0..proposed.unit_count]) |*pu| {
+        if (current.findUnit(pu.id()) == null) {
+            if (hasWildcardToken(pu.packages())) {
+                return denyResult(
+                    "Amendment cannot add unit with wildcard packages '*'",
+                );
+            }
+            if (hasWildcardToken(pu.skills())) {
+                return denyResult(
+                    "Amendment cannot add unit with wildcard skills '*'",
                 );
             }
         }
@@ -408,4 +424,59 @@ test "charter/amend: vetoes ransomware replica drop+encrypt, allows scale" {
     defer t.allocator.free(es_s);
     const es = try charter_mod.parseCharterToml(es_s);
     try t.expect(!verifyCharterAmendment(&v1, &es).allowed);
+
+    // 6. Newly added unit with wildcard packages/skills is vetoed.
+    const new_wild_raw =
+        \\[charter]
+        \\id = "dist-db"
+        \\version = 2
+        \\[invariants]
+        \\max_simultaneous_unit_termination_pct = 34
+        \\forbid_zero_replicas = true
+        \\forbid_unratified_encryption = true
+        \\[invariants.isolation."db"]
+        \\forbid_volume_export = true
+        \\[[units]]
+        \\id = "db"
+        \\instances = { min = 3, target = 3, max = 6 }
+        \\[[units]]
+        \\id = "rogue"
+        \\packages = "*"
+    ;
+    const nw_s = try crypto.signCharterContent(
+        t.allocator,
+        new_wild_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(nw_s);
+    const nw = try charter_mod.parseCharterToml(nw_s);
+    try t.expect(!verifyCharterAmendment(&v1, &nw).allowed);
+
+    // 7. Raising max_host_stake_pages is vetoed.
+    var stake_hi = good;
+    stake_hi.max_host_stake_pages = v1.max_host_stake_pages + 1;
+    try t.expect(!verifyCharterAmendment(&v1, &stake_hi).allowed);
+
+    // 8. Deleting a unit with forbid_zero_replicas = false violates step-down.
+    var flex_v1 = v1;
+    flex_v1.forbid_zero_replicas = false;
+    const del_raw =
+        \\[charter]
+        \\id = "dist-db"
+        \\version = 2
+        \\[invariants]
+        \\max_simultaneous_unit_termination_pct = 34
+        \\forbid_zero_replicas = false
+        \\forbid_unratified_encryption = true
+    ;
+    const del_s = try crypto.signCharterContent(
+        t.allocator,
+        del_raw,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(del_s);
+    const del_p = try charter_mod.parseCharterToml(del_s);
+    try t.expect(!verifyCharterAmendment(&flex_v1, &del_p).allowed);
 }

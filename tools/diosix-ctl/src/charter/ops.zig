@@ -69,9 +69,13 @@ pub fn saveActiveCharterFile(content: []const u8) void {
     saveActiveCharterFileChecked(content) catch {};
 }
 
-pub fn savePendingCharterFile(content: []const u8) void {
+pub fn savePendingCharterFileChecked(content: []const u8) !void {
     net_http.ensureParentDir(sysconfig.CHARTER_PENDING_PATH);
-    common.writeFile(sysconfig.CHARTER_PENDING_PATH, content) catch {};
+    try common.writeFile(sysconfig.CHARTER_PENDING_PATH, content);
+}
+
+pub fn savePendingCharterFile(content: []const u8) void {
+    savePendingCharterFileChecked(content) catch {};
 }
 
 pub fn loadActiveCharterFileInto(out: *charter.ParsedCharter) bool {

@@ -13,9 +13,7 @@ pub const parseAgentToml = parser.parseAgentToml;
 pub const ParsedCredentials = parser.ParsedCredentials;
 pub const parseCredentialsText = parser.parseCredentialsText;
 pub const applySecretFileContent = parser.applySecretFileContent;
-pub const formatSecretKeyFileAlloc = parser.formatSecretKeyFileAlloc;
 pub const writeSecretCredentialsToPath = parser.writeSecretCredentialsToPath;
-pub const writeSecretKeyFile = parser.writeSecretKeyFile;
 pub const applyEnvironBufferWithPolicy = parser.applyEnvironBufferWithPolicy;
 
 pub const AgentProvider = enum {
@@ -45,8 +43,6 @@ pub const DEFAULT_OPENROUTER_URL =
     "https://openrouter.ai/api/v1/chat/completions";
 pub const DEFAULT_OPENCODE_URL =
     "https://api.opencode.ai/v1/chat/completions";
-pub const DEFAULT_PARENT_LLM_URL =
-    "http://diosix-parent:8081/v1/chat/completions";
 pub const DEFAULT_PARENT_INFER_URL =
     "http://diosix-parent:8081/v1/infer";
 pub const DEFAULT_LOCAL_LLM_URL =

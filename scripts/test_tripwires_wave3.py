@@ -486,8 +486,8 @@ def scenario2_canary_domains(vm, mock_dns, local_cid):
 def scenario3_secret_exfil_in_qname(vm, mock_dns, wan_cid):
     vm.must_ssh(
         "seed >24B ASCII llm.secret on parent",
-        "dsx agent set-key --provider openrouter "
-        "--key sk-or-v1-testsecretkey1234567890abcdef --no-probe --json",
+        "printf '%s\\n' 'sk-or-v1-testsecretkey1234567890abcdef' | "
+        "dsx agent set-key --provider openrouter --stdin --no-probe --json",
     )
     vm.must_ssh(
         "spawn exfil-llm",

@@ -93,7 +93,7 @@ class UdpSyslogCollector:
 
 
 class HmacWebhookCollector:
-    """HTTP webhook receiver verifying X-Diosix-Signature-256 HMAC-SHA256."""
+    """HTTP webhook receiver verifying X-Diosix-Signature-384 HMAC-SHA384."""
 
     def __init__(self, port, secret):
         self.port = port
@@ -109,9 +109,9 @@ class HmacWebhookCollector:
             def do_POST(self):
                 clen = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(min(clen, 1024 * 1024))
-                sig_hdr = self.headers.get("X-Diosix-Signature-256", "")
-                exp = "sha256=" + hmac.new(
-                    outer.secret, body, hashlib.sha256
+                sig_hdr = self.headers.get("X-Diosix-Signature-384", "")
+                exp = "sha384=" + hmac.new(
+                    outer.secret, body, hashlib.sha384
                 ).hexdigest()
                 sig_ok = hmac.compare_digest(sig_hdr, exp)
                 parsed = json.loads(body.decode("utf-8"))
@@ -344,7 +344,8 @@ def run_suite():
             'siem_cef_path = "/var/log/alerts.cef"\n'
             f'siem_syslog_url = "udp://{HOST_GW}:{uport}"\n'
             f'siem_webhook_url = "http://{HOST_GW}:{hport}/ingest"\n'
-            f'siem_webhook_secret = "{WEBHOOK_SECRET}"\n\n'
+            f'siem_webhook_secret = "{WEBHOOK_SECRET}"\n'
+            "siem_allow_insecure = true\n\n"
             "[ids]\negress_spike_kb = 64\nheartbeat_timeout_sec = 45\n"
             "auto_jail_lateral_scan = true\nauto_jail_egress_spike = false\n"
             "auto_jail_missing_heartbeat = false\nauto_jail_decoy = true\n",
@@ -382,7 +383,7 @@ def run_suite():
         with wh_srv.lock:
             assert wh_srv.requests and all(
                 r["sig_ok"] for r in wh_srv.requests
-            ), "Webhook HMAC-SHA256 verification failed"
+            ), "Webhook HMAC-SHA384 verification failed"
         vm.must_ssh("stop siem-child", "dsx stop siem-child")
 
         # Scenario 2: M-Mode Flow & East-West Lateral Scan IDS (1 vs 3 peers).
@@ -428,10 +429,10 @@ def run_suite():
         # Scenario 3: Rolling 60s Egress Volume Spike IDS.
         vm.must_ssh("init flow baseline", "dsx tripwire ids --scan --json")
         burst_cmd = (
-            "for k in 1 2 3 4 5 6 7 8 9 10; do "
+            "for k in $(seq 1 25); do "
             "(printf 'POST /v1/nope HTTP/1.1\\r\\nHost: p\\r\\n"
-            "Content-Length: 10240\\r\\n\\r\\n'; "
-            "dd if=/dev/zero bs=1024 count=10 2>/dev/null | tr '\\0' 'A') | "
+            "Content-Length: 4000\\r\\n\\r\\n'; "
+            "dd if=/dev/zero bs=4000 count=1 2>/dev/null | tr '\\0' 'A') | "
             "busybox nc -w 1 diosix-parent 8080 >/dev/null 2>&1 || true; done"
         )
         vm.must_child("sib-a 100KB egress burst", "sib-a", burst_cmd)
@@ -548,7 +549,9 @@ def run_suite():
         assert vm.child_map()["benign-sib"]["mode"] == "normal"
 
         trap_bg = (
-            f"(sleep 1; printf 'PING\\r\\n' | "
+            "(sleep 1; tok=$(sed -n 's/^DIOSIX_PARENT_RECOVERY_TOKEN=//p' "
+            "/etc/diosix/.parent_recovery.env 2>/dev/null | head -n 1); "
+            f"printf 'AUTH %s\\r\\nPING\\r\\n' \"$tok\" | "
             f"busybox nc -w 2 10.0.3.{dec_cid} 6379) >/dev/null "
             "2>&1 </dev/null &"
         )

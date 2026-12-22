@@ -47,14 +47,6 @@ pub fn selectModelWithReason(
     return .{ .model = cfg.tierModel(lvl), .reason = cfg.tierReason(lvl) };
 }
 
-pub fn selectModelForCaller(
-    cfg: *const cfg_mod.AgentConfig,
-    caller_cid: usize,
-    lvl: cfg_mod.ThinkingLevel,
-) []const u8 {
-    return selectModelWithReason(cfg, caller_cid, lvl).model;
-}
-
 test "agent/gateway/diversity: rotates steward models across child CIDs" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -69,22 +61,22 @@ test "agent/gateway/diversity: rotates steward models across child CIDs" {
 
     try t.expectEqualStrings(
         "google/gemini-4-hydrogen",
-        selectModelForCaller(&cfg, common.CID_PARENT, .low),
+        selectModelWithReason(&cfg, common.CID_PARENT, .low).model,
     );
     try t.expectEqualStrings(
         "google/gemini-3.8-flash",
-        selectModelForCaller(&cfg, 2, .low),
+        selectModelWithReason(&cfg, 2, .low).model,
     );
     try t.expectEqualStrings(
         "anthropic/claude-sonnet-4",
-        selectModelForCaller(&cfg, 3, .low),
+        selectModelWithReason(&cfg, 3, .low).model,
     );
     try t.expectEqualStrings(
         "openai/gpt-5",
-        selectModelForCaller(&cfg, 4, .low),
+        selectModelWithReason(&cfg, 4, .low).model,
     );
     try t.expectEqualStrings(
         "google/gemini-3.8-flash",
-        selectModelForCaller(&cfg, 5, .low),
+        selectModelWithReason(&cfg, 5, .low).model,
     );
 }

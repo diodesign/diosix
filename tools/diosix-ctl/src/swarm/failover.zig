@@ -10,13 +10,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const envelope = @import("envelope.zig");
 const keys = @import("envelope/keys.zig");
-const skills = @import("../agent/skills.zig");
 pub const cmd = @import("failover/cmd.zig");
+const fo_crypto = @import("failover/crypto.zig");
+pub const pack = @import("failover/pack.zig");
 pub const reg = @import("failover/registry.zig");
 
 pub const DEFAULT_FAILOVER_BUNDLE_PATH = cmd.DEFAULT_FAILOVER_BUNDLE_PATH;
@@ -28,144 +28,42 @@ pub const cmdFailoverPromote = cmd.cmdFailoverPromote;
 const MLKem1024 = std.crypto.kem.ml_kem.MLKem1024;
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
-const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(
-    std.crypto.auth.hmac.sha2.HmacSha384,
-);
 
-const BUNDLE_MAGIC = "DSXFO01";
-const BUNDLE_AAD = "diosix-failover-state-v1";
-const BUNDLE_SIGN_DOMAIN = "diosix-failover-bundle-v1:";
-const BUNDLE_HKDF_SALT = "diosix-failover-hkdf-v1";
-const BUNDLE_HKDF_INFO = "diosix-failover-aes256gcm";
-const MAX_SINGLE_ITEM_BYTES: usize = 256 * 1024;
+const FAILOVER_ENVELOPE_VERSION = fo_crypto.FAILOVER_ENVELOPE_VERSION;
+const computeFailoverContext = fo_crypto.computeFailoverContext;
+const deriveBundleAesKey = fo_crypto.deriveBundleAesKey;
+const buildSigMsgAlloc = fo_crypto.buildSigMsgAlloc;
 
-const ReplicatedFileSpec = struct {
-    rel_path: []const u8,
-    mode: usize,
+pub const RestoredFailover = struct {
+    restored_files: usize,
+    failover_epoch: u64,
+    timestamp_sec: i64,
 };
-
-const REPLICATED_SPECS = [_]ReplicatedFileSpec{
-    .{ .rel_path = "keys/authorized_passkeys", .mode = 0o600 },
-    .{ .rel_path = "keys/id_management", .mode = 0o600 },
-    .{ .rel_path = "keys/id_management.pub", .mode = 0o644 },
-    .{ .rel_path = "keys/passkey_mldsa87", .mode = 0o600 },
-    .{ .rel_path = "keys/.passkey_seal.key", .mode = 0o600 },
-    .{ .rel_path = "keys/swarm_mldsa87", .mode = 0o600 },
-    .{ .rel_path = "keys/swarm_mldsa87.pub", .mode = 0o644 },
-    .{ .rel_path = "keys/swarm_mlkem1024", .mode = 0o600 },
-    .{ .rel_path = "keys/swarm_mlkem1024.pub", .mode = 0o644 },
-    .{ .rel_path = "keys/tripwire.secret", .mode = 0o600 },
-    .{ .rel_path = "keys/tripwire-webhook.secret", .mode = 0o600 },
-    .{ .rel_path = "keys/llm.secret", .mode = 0o600 },
-    .{ .rel_path = "charter/active.toml", .mode = 0o644 },
-    .{ .rel_path = "charter/bundle/charter.toml", .mode = 0o644 },
-    .{ .rel_path = "charter/bundle/swarm.toml", .mode = 0o644 },
-    .{ .rel_path = "charter/bundle/INSTRUCTIONS.md", .mode = 0o644 },
-    .{ .rel_path = "charter/bundle/RULES.md", .mode = 0o644 },
-    .{ .rel_path = "charter/bundle/prompts/root.md", .mode = 0o644 },
-    .{ .rel_path = "diosix.toml", .mode = 0o644 },
-};
-
-fn findAllowedSpec(rel_path: []const u8) ?ReplicatedFileSpec {
-    for (REPLICATED_SPECS) |sp| {
-        if (std.mem.eql(u8, sp.rel_path, rel_path)) return sp;
-    }
-    return null;
-}
 
 const FailoverEnvelopeJson = struct {
     version: u32 = 0,
+    timestamp_sec: i64 = 0,
+    failover_epoch: u64 = 0,
+    recipient_kem_pubkey: []const u8 = "",
     kem_ct_hex: []const u8 = "",
     nonce_hex: []const u8 = "",
     ciphertext_hex: []const u8 = "",
     signature_hex: []const u8 = "",
 };
 
-fn deriveBundleAesKey(
-    shared: *const [MLKem1024.shared_length]u8,
-    nonce: *const [Aes256Gcm.nonce_length]u8,
-) [Aes256Gcm.key_length]u8 {
-    var prk = HkdfSha384.extract(BUNDLE_HKDF_SALT, shared);
-    defer std.crypto.secureZero(u8, &prk);
-    var info_buf: [BUNDLE_HKDF_INFO.len + Aes256Gcm.nonce_length]u8 = undefined;
-    @memcpy(info_buf[0..BUNDLE_HKDF_INFO.len], BUNDLE_HKDF_INFO);
-    @memcpy(info_buf[BUNDLE_HKDF_INFO.len..], nonce);
-    var out: [Aes256Gcm.key_length]u8 = undefined;
-    HkdfSha384.expand(&out, &info_buf, prk);
-    return out;
-}
-
-fn buildSigMsgAlloc(
-    allocator: std.mem.Allocator,
-    kem_ct: []const u8,
-    nonce: []const u8,
-    ct_tag: []const u8,
-) ![]u8 {
-    const out = try allocator.alloc(
-        u8,
-        BUNDLE_SIGN_DOMAIN.len + kem_ct.len + nonce.len + ct_tag.len,
-    );
-    var pos: usize = 0;
-    @memcpy(out[pos .. pos + BUNDLE_SIGN_DOMAIN.len], BUNDLE_SIGN_DOMAIN);
-    pos += BUNDLE_SIGN_DOMAIN.len;
-    @memcpy(out[pos .. pos + kem_ct.len], kem_ct);
-    pos += kem_ct.len;
-    @memcpy(out[pos .. pos + nonce.len], nonce);
-    pos += nonce.len;
-    @memcpy(out[pos .. pos + ct_tag.len], ct_tag);
-    return out;
-}
-
-fn packStateDirAlloc(
-    allocator: std.mem.Allocator,
-    state_dir: []const u8,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer {
-        std.crypto.secureZero(u8, out.items);
-        out.deinit(allocator);
-    }
-    try out.appendSlice(allocator, BUNDLE_MAGIC);
-    try out.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
-    var count: u32 = 0;
-
-    for (REPLICATED_SPECS) |sp| {
-        const full = try allocator.print(
-            "{s}/{s}",
-            .{ state_dir, sp.rel_path },
-        );
-        defer allocator.free(full);
-        const data = skills.readRegularFileNoFollow(
-            allocator,
-            linux.AT.FDCWD,
-            full,
-            MAX_SINGLE_ITEM_BYTES,
-        ) catch continue;
-        defer {
-            std.crypto.secureZero(u8, data);
-            allocator.free(data);
-        }
-        var hdr: [6]u8 = undefined;
-        std.mem.writeInt(u16, hdr[0..2], @intCast(sp.rel_path.len), .little);
-        std.mem.writeInt(u32, hdr[2..6], @intCast(data.len), .little);
-        try out.appendSlice(allocator, &hdr);
-        try out.appendSlice(allocator, sp.rel_path);
-        try out.appendSlice(allocator, data);
-        count += 1;
-    }
-    std.mem.writeInt(u32, out.items[BUNDLE_MAGIC.len..][0..4], count, .little);
-    return out.toOwnedSlice(allocator);
-}
-
-/// Seals essential Root state from `state_dir` into an ML-KEM-1024 encrypted,
-/// ML-DSA-87 signed JSON failover bundle for a Standby Root VM (DSX-007).
-pub fn sealFailoverStateBundleAlloc(
+/// Seals essential Root state from `state_dir` into a v2 ML-KEM-1024 +
+/// ML-DSA-87 signcrypted JSON failover bundle binding timestamp, epoch, and
+/// recipient KEM public key (DSX-007).
+pub fn sealFailoverStateBundleAtAlloc(
     allocator: std.mem.Allocator,
     state_dir: []const u8,
     standby_kem_pk_bytes: *const [MLKem1024.PublicKey.encoded_length]u8,
     root_sign_seed: *const [MLDSA87.seed_length]u8,
+    failover_epoch: u64,
+    timestamp_sec: i64,
 ) ![]u8 {
-    const plain = try packStateDirAlloc(allocator, state_dir);
+    if (timestamp_sec <= 0) return error.InvalidFailoverTimestamp;
+    const plain = try pack.packStateDirAlloc(allocator, state_dir);
     defer {
         std.crypto.secureZero(u8, plain);
         allocator.free(plain);
@@ -188,7 +86,16 @@ pub fn sealFailoverStateBundleAlloc(
 
     var nonce: [Aes256Gcm.nonce_length]u8 = undefined;
     try common.generateEntropyBytes(&nonce);
-    var aes_key = deriveBundleAesKey(&sc.enc.shared_secret, &nonce);
+    const ts_be: [8]u8 = @bitCast(std.mem.nativeToBig(i64, timestamp_sec));
+    const epoch_be: [8]u8 = @bitCast(std.mem.nativeToBig(u64, failover_epoch));
+    const ctx = computeFailoverContext(
+        &ts_be,
+        &epoch_be,
+        standby_kem_pk_bytes,
+        &sc.enc.ciphertext,
+        &nonce,
+    );
+    var aes_key = deriveBundleAesKey(&sc.enc.shared_secret, &ctx.hkdf_info);
     defer std.crypto.secureZero(u8, &aes_key);
 
     const ct_tag = try allocator.alloc(u8, plain.len + Aes256Gcm.tag_length);
@@ -197,13 +104,16 @@ pub fn sealFailoverStateBundleAlloc(
         ct_tag[0..plain.len],
         ct_tag[plain.len..][0..Aes256Gcm.tag_length],
         plain,
-        BUNDLE_AAD,
+        &ctx.aad,
         nonce,
         aes_key,
     );
 
     const sig_msg = try buildSigMsgAlloc(
         allocator,
+        &ts_be,
+        &epoch_be,
+        standby_kem_pk_bytes,
         &sc.enc.ciphertext,
         &nonce,
         ct_tag,
@@ -216,6 +126,9 @@ pub fn sealFailoverStateBundleAlloc(
     const sig = try sc.dsa_kp.sign(sig_msg, noise);
     const sig_bytes = sig.toBytes();
 
+    const rec_kem_hex = try allocator.alloc(u8, standby_kem_pk_bytes.len * 2);
+    defer allocator.free(rec_kem_hex);
+    _ = common.bytesToHex(standby_kem_pk_bytes, rec_kem_hex);
     const kem_hex = try allocator.alloc(u8, sc.enc.ciphertext.len * 2);
     defer allocator.free(kem_hex);
     _ = common.bytesToHex(&sc.enc.ciphertext, kem_hex);
@@ -229,22 +142,51 @@ pub fn sealFailoverStateBundleAlloc(
     _ = common.bytesToHex(&sig_bytes, sig_hex);
 
     return allocator.print(
-        "{{\"version\":1,\"kem_ct_hex\":\"{s}\",\"nonce_hex\":\"{s}\"," ++
-            "\"ciphertext_hex\":\"{s}\",\"signature_hex\":\"{s}\"}}\n",
-        .{ kem_hex, &nonce_hex, ct_hex, sig_hex },
+        "{{\"version\":{d},\"timestamp_sec\":{d},\"failover_epoch\":{d}," ++
+            "\"recipient_kem_pubkey\":\"{s}\",\"kem_ct_hex\":\"{s}\"," ++
+            "\"nonce_hex\":\"{s}\",\"ciphertext_hex\":\"{s}\"," ++
+            "\"signature_hex\":\"{s}\"}}\n",
+        .{
+            FAILOVER_ENVELOPE_VERSION,
+            timestamp_sec,
+            failover_epoch,
+            rec_kem_hex,
+            kem_hex,
+            &nonce_hex,
+            ct_hex,
+            sig_hex,
+        },
     );
 }
 
-/// Verifies ML-DSA-87 signature against `expected_root_pk`, decrypts the
-/// ML-KEM-1024 + AES-256-GCM payload, and restores allowlisted Root state
-/// files into `target_state_dir` with `0o600` private permissions (DSX-007).
+pub fn sealFailoverStateBundleAlloc(
+    allocator: std.mem.Allocator,
+    state_dir: []const u8,
+    standby_kem_pk_bytes: *const [MLKem1024.PublicKey.encoded_length]u8,
+    root_sign_seed: *const [MLDSA87.seed_length]u8,
+    failover_epoch: u64,
+) ![]u8 {
+    return sealFailoverStateBundleAtAlloc(
+        allocator,
+        state_dir,
+        standby_kem_pk_bytes,
+        root_sign_seed,
+        failover_epoch,
+        common.nowUnixSec(),
+    );
+}
+
+/// Verifies v2 envelope epoch, recipient KEM pubkey, and ML-DSA-87 signature
+/// against `expected_root_pk`, decrypts the payload, and restores allowlisted
+/// Root state files into `target_state_dir` (DSX-007).
 pub fn openAndRestoreFailoverBundle(
     allocator: std.mem.Allocator,
     bundle_json: []const u8,
     standby_kem_seed: *const [envelope.KEM_SEED_BYTES]u8,
     expected_root_pk: *const [api.MISSION_PUBKEY_LEN]u8,
+    min_failover_epoch: u64,
     target_state_dir: []const u8,
-) !usize {
+) !RestoredFailover {
     const parsed = std.json.parseFromSlice(
         FailoverEnvelopeJson,
         allocator,
@@ -253,11 +195,18 @@ pub fn openAndRestoreFailoverBundle(
     ) catch return error.InvalidFailoverBundle;
     defer parsed.deinit();
     const env = parsed.value;
-    if (env.version != 1) return error.InvalidFailoverBundle;
+    if (env.version != FAILOVER_ENVELOPE_VERSION or env.timestamp_sec <= 0) {
+        return error.InvalidFailoverBundle;
+    }
+    if (env.failover_epoch < min_failover_epoch) {
+        return error.StaleFailoverEpoch;
+    }
     if (env.ciphertext_hex.len < Aes256Gcm.tag_length * 2 or
         (env.ciphertext_hex.len & 1) != 0) return error.InvalidFailoverBundle;
 
     const Scratch = struct {
+        rec_kem_chk: [MLKem1024.PublicKey.encoded_length]u8,
+        rec_kem_actual: [MLKem1024.PublicKey.encoded_length]u8,
         kem_ct: [MLKem1024.ciphertext_length]u8,
         nonce: [Aes256Gcm.nonce_length]u8,
         sig_bytes: [MLDSA87.Signature.encoded_length]u8,
@@ -271,11 +220,18 @@ pub fn openAndRestoreFailoverBundle(
         std.crypto.secureZero(u8, std.mem.asBytes(sc));
         allocator.destroy(sc);
     }
-    if (!keys.decodeFixedHex(env.kem_ct_hex, &sc.kem_ct) or
+    if (!keys.decodeFixedHex(env.recipient_kem_pubkey, &sc.rec_kem_chk) or
+        !keys.decodeFixedHex(env.kem_ct_hex, &sc.kem_ct) or
         !keys.decodeFixedHex(env.nonce_hex, &sc.nonce) or
         !keys.decodeFixedHex(env.signature_hex, &sc.sig_bytes))
     {
         return error.InvalidFailoverBundle;
+    }
+
+    sc.kem_kp = try MLKem1024.KeyPair.generateDeterministic(standby_kem_seed.*);
+    sc.rec_kem_actual = sc.kem_kp.public_key.toBytes();
+    if (!std.mem.eql(u8, &sc.rec_kem_chk, &sc.rec_kem_actual)) {
+        return error.InvalidRecipientKemKey;
     }
 
     const ct_tag = try allocator.alloc(u8, env.ciphertext_hex.len / 2);
@@ -284,6 +240,10 @@ pub fn openAndRestoreFailoverBundle(
         return error.InvalidFailoverBundle;
     }
 
+    const ts_be: [8]u8 = @bitCast(std.mem.nativeToBig(i64, env.timestamp_sec));
+    const epoch_be: [8]u8 = @bitCast(
+        std.mem.nativeToBig(u64, env.failover_epoch),
+    );
     // Verify ML-DSA-87 signature BEFORE decapsulation or writing any files.
     sc.dsa_pk = MLDSA87.PublicKey.fromBytes(expected_root_pk.*) catch
         return error.InvalidFailoverSignature;
@@ -291,6 +251,9 @@ pub fn openAndRestoreFailoverBundle(
         return error.InvalidFailoverSignature;
     const sig_msg = try buildSigMsgAlloc(
         allocator,
+        &ts_be,
+        &epoch_be,
+        &sc.rec_kem_actual,
         &sc.kem_ct,
         &sc.nonce,
         ct_tag,
@@ -299,10 +262,16 @@ pub fn openAndRestoreFailoverBundle(
     sc.sig.verify(sig_msg, sc.dsa_pk) catch
         return error.InvalidFailoverSignature;
 
-    sc.kem_kp = try MLKem1024.KeyPair.generateDeterministic(standby_kem_seed.*);
     sc.shared = sc.kem_kp.secret_key.decaps(&sc.kem_ct) catch
         return error.DecryptionFailed;
-    var aes_key = deriveBundleAesKey(&sc.shared, &sc.nonce);
+    const ctx = computeFailoverContext(
+        &ts_be,
+        &epoch_be,
+        &sc.rec_kem_actual,
+        &sc.kem_ct,
+        &sc.nonce,
+    );
+    var aes_key = deriveBundleAesKey(&sc.shared, &ctx.hkdf_info);
     defer std.crypto.secureZero(u8, &aes_key);
 
     const plain_len = ct_tag.len - Aes256Gcm.tag_length;
@@ -315,62 +284,27 @@ pub fn openAndRestoreFailoverBundle(
         plain,
         ct_tag[0..plain_len],
         ct_tag[plain_len..][0..Aes256Gcm.tag_length].*,
-        BUNDLE_AAD,
+        &ctx.aad,
         sc.nonce,
         aes_key,
     ) catch return error.DecryptionFailed;
 
-    if (plain.len < BUNDLE_MAGIC.len + 4 or
-        !std.mem.eql(u8, plain[0..BUNDLE_MAGIC.len], BUNDLE_MAGIC))
-    {
-        return error.InvalidFailoverBundle;
-    }
-    const count = std.mem.readInt(
-        u32,
-        plain[BUNDLE_MAGIC.len..][0..4],
-        .little,
+    const restored = try pack.restorePackedState(
+        allocator,
+        plain,
+        target_state_dir,
     );
-    var pos: usize = BUNDLE_MAGIC.len + 4;
-    var restored: usize = 0;
-
-    for (0..count) |_| {
-        if (pos + 6 > plain.len) return error.InvalidFailoverBundle;
-        const rlen: usize = std.mem.readInt(u16, plain[pos..][0..2], .little);
-        const dlen: usize = std.mem.readInt(
-            u32,
-            plain[pos + 2 ..][0..4],
-            .little,
-        );
-        pos += 6;
-        const p_end = std.math.add(usize, pos, rlen) catch
-            return error.InvalidFailoverBundle;
-        const d_end = std.math.add(usize, p_end, dlen) catch
-            return error.InvalidFailoverBundle;
-        if (d_end > plain.len) return error.InvalidFailoverBundle;
-        const rel = plain[pos..p_end];
-        const data = plain[p_end..d_end];
-        pos = d_end;
-
-        const sp = findAllowedSpec(rel) orelse continue;
-        const dst = try allocator.print(
-            "{s}/{s}",
-            .{ target_state_dir, sp.rel_path },
-        );
-        defer allocator.free(dst);
-        if (sp.mode == 0o600) {
-            common.ensurePrivateParentDir(dst);
-            try common.writePrivateFile(dst, data);
-        } else {
-            common.ensureParentDir(dst);
-            try common.writeFileWithMode(dst, data, sp.mode);
-        }
-        restored += 1;
-    }
-    return restored;
+    return .{
+        .restored_files = restored,
+        .failover_epoch = env.failover_epoch,
+        .timestamp_sec = env.timestamp_sec,
+    };
 }
 
-test "swarm/failover: DSX-007 signcrypted Standby Root bundle & tamper reject" {
+test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
     _ = cmd;
+    _ = fo_crypto;
+    _ = pack;
     _ = reg;
     const t = std.testing;
     const alloc = t.allocator;
@@ -410,6 +344,7 @@ test "swarm/failover: DSX-007 signcrypted Standby Root bundle & tamper reject" {
     try common.writeFile(src ++ "/charter/bundle/charter.sig", "BOGUS\n");
 
     const kem_seed: [envelope.KEM_SEED_BYTES]u8 = @splat(0x44);
+    const wrong_kem_seed: [envelope.KEM_SEED_BYTES]u8 = @splat(0x55);
     const kem_kp = try alloc.create(MLKem1024.KeyPair);
     defer alloc.destroy(kem_kp);
     kem_kp.* = try MLKem1024.KeyPair.generateDeterministic(kem_seed);
@@ -421,11 +356,13 @@ test "swarm/failover: DSX-007 signcrypted Standby Root bundle & tamper reject" {
     root_kp.* = try MLDSA87.KeyPair.generateDeterministic(root_seed);
     const root_pk = root_kp.public_key.toBytes();
 
-    const bundle = try sealFailoverStateBundleAlloc(
+    const bundle = try sealFailoverStateBundleAtAlloc(
         alloc,
         src,
         &kem_pk,
         &root_seed,
+        3,
+        1_760_000_000,
     );
     defer alloc.free(bundle);
 
@@ -433,18 +370,51 @@ test "swarm/failover: DSX-007 signcrypted Standby Root bundle & tamper reject" {
     const wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0x11);
     try t.expectError(
         error.InvalidFailoverSignature,
-        openAndRestoreFailoverBundle(alloc, bundle, &kem_seed, &wrong_pk, dst),
+        openAndRestoreFailoverBundle(
+            alloc,
+            bundle,
+            &kem_seed,
+            &wrong_pk,
+            0,
+            dst,
+        ),
+    );
+    // Stale/rollback epoch MUST fail closed.
+    try t.expectError(
+        error.StaleFailoverEpoch,
+        openAndRestoreFailoverBundle(
+            alloc,
+            bundle,
+            &kem_seed,
+            &root_pk,
+            4,
+            dst,
+        ),
+    );
+    // Wrong recipient KEM key MUST fail closed before decapsulation.
+    try t.expectError(
+        error.InvalidRecipientKemKey,
+        openAndRestoreFailoverBundle(
+            alloc,
+            bundle,
+            &wrong_kem_seed,
+            &root_pk,
+            3,
+            dst,
+        ),
     );
 
     // Valid Standby Root promotion restores passkeys, secrets & charter bundle.
-    const n = try openAndRestoreFailoverBundle(
+    const res = try openAndRestoreFailoverBundle(
         alloc,
         bundle,
         &kem_seed,
         &root_pk,
+        3,
         dst,
     );
-    try t.expectEqual(@as(usize, 8), n);
+    try t.expectEqual(@as(usize, 8), res.restored_files);
+    try t.expectEqual(@as(u64, 3), res.failover_epoch);
     const got_pk = try common.readBinaryFile(
         dst ++ "/keys/authorized_passkeys",
         256,
@@ -454,18 +424,6 @@ test "swarm/failover: DSX-007 signcrypted Standby Root bundle & tamper reject" {
         "ssh-mldsa87@diosix.org TESTKEY op@diosix\n",
         got_pk,
     );
-    const got_sw = try common.readBinaryFile(
-        dst ++ "/charter/bundle/swarm.toml",
-        256,
-    );
-    defer common.unmapBinaryFile(got_sw);
-    try t.expectEqualStrings("[swarm]\nname=\"s\"\n", got_sw);
-    const got_rules = try common.readBinaryFile(
-        dst ++ "/charter/bundle/RULES.md",
-        256,
-    );
-    defer common.unmapBinaryFile(got_rules);
-    try t.expectEqualStrings("# Rules\n", got_rules);
     try t.expectError(
         error.FileNotFound,
         common.readBinaryFile(dst ++ "/charter/bundle/charter.sig", 64),

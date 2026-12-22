@@ -69,6 +69,25 @@ fn checkChildPkgAccess(
     );
 }
 
+fn writeHttpHeadAware(
+    cfd: i32,
+    st: u16,
+    reason: []const u8,
+    ct: []const u8,
+    body: []const u8,
+    is_head: bool,
+) void {
+    var hbuf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hbuf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\n" ++
+            "Content-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ st, reason, ct, body.len },
+    ) catch return;
+    net_http.writeAllFd(cfd, hdr) catch return;
+    if (!is_head and body.len > 0) net_http.writeAllFd(cfd, body) catch {};
+}
+
 fn writeTextResp(cfd: i32, st: u16, reason: []const u8, msg: []const u8) void {
     net_http.writeHttpResponse(cfd, st, reason, "text/plain", msg) catch {};
 }
@@ -93,13 +112,32 @@ fn handleServeNodeImage(
         !@import("builtin").is_test,
     ) catch return writeTextResp(cfd, 404, "Not Found", "Base image missing\n");
     defer common.unmapBinaryFile(data);
-    net_http.writeHttpResponse(
+    writeHttpHeadAware(
         cfd,
         200,
         "OK",
         "application/octet-stream",
-        if (is_head) "" else data,
-    ) catch {};
+        data,
+        is_head,
+    );
+}
+
+fn isCorroborationReportPost(req: *const net_http.HttpRequest) bool {
+    if (!std.mem.eql(u8, req.method, "POST")) return false;
+    return std.mem.eql(u8, req.path, "/v1/tripwire/decoy-report") or
+        std.mem.eql(u8, req.path, "/v1/tripwire/dns-report");
+}
+
+fn evictCorruptedCachedArtifact(art_path: []const u8) void {
+    const pfx = sysconfig.DEFAULT_PKG_CACHE_DIR;
+    if (!std.mem.startsWith(u8, art_path, pfx) or
+        art_path.len <= pfx.len or art_path[pfx.len] != '/')
+    {
+        return;
+    }
+    var zbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = common.toPathZ(art_path, &zbuf) orelse return;
+    _ = linux.unlink(pz.ptr);
 }
 
 fn handlePkgClient(
@@ -121,13 +159,17 @@ fn handlePkgClient(
         10,
     ) catch return writeTextResp(cfd, 400, "Bad Request", "Malformed HTTP\n");
     defer req.deinit(allocator);
-    if (tw.http_trap.interceptHttpRequest(
+    // GAP-082: decoy/DNS corroboration POSTs may carry an offender child's
+    // canary in the JSON body; scan headers/path/query only on those routes.
+    const scan_body = !isCorroborationReportPost(&req);
+    if (tw.http_trap.interceptHttpRequestWithScope(
         allocator,
         client,
         cfd,
         cid,
         &req,
         is_imds,
+        scan_body,
     )) return;
     if (tw.ids.handlePkgAuxEndpoint(allocator, client, cfd, cid, &req)) return;
 
@@ -137,14 +179,14 @@ fn handlePkgClient(
         return writeTextResp(cfd, 405, "Method Not Allowed", "GET/HEAD only\n");
     }
     if (std.mem.eql(u8, req.path, "/healthz")) {
-        const body = if (is_head) "" else "{\"ok\":true}\n";
-        net_http.writeHttpResponse(
+        writeHttpHeadAware(
             cfd,
             200,
             "OK",
             "application/json",
-            body,
-        ) catch {};
+            "{\"ok\":true}\n",
+            is_head,
+        );
         return;
     }
     if (std.mem.eql(u8, req.path, "/v1/images/diosix-node.elf")) {
@@ -207,6 +249,7 @@ fn handlePkgClient(
         art_path,
         port,
     ) catch {
+        evictCorruptedCachedArtifact(art_path);
         return writeTextResp(cfd, 502, "Bad Gateway", "APK verify failed\n");
     };
     const data = common.readBinaryFile(art_path, MAX_APK_ARTIFACT_BYTES) catch {
@@ -217,13 +260,14 @@ fn handlePkgClient(
     common.printFmt("[pkg] cid={d} {s} {s} -> 200 ({d}B)\n", .{
         cid, req.method, req.path, data.len,
     });
-    net_http.writeHttpResponse(
+    writeHttpHeadAware(
         cfd,
         200,
         "OK",
         "application/octet-stream",
-        if (is_head) "" else data,
-    ) catch {};
+        data,
+        is_head,
+    );
 }
 
 const PkgWorkerArg = struct {
@@ -307,7 +351,31 @@ pub fn runServer(client: *api.DiosixClient, port: u16, daemon: bool) !void {
     }
 }
 
-test "pkg/server: DSX-019 submodule wiring and DSX-044 CID auth" {
+fn runPkgClientTestAlloc(
+    a: std.mem.Allocator,
+    cl: *api.DiosixClient,
+    cid: ?usize,
+    raw_req: []const u8,
+) ![]u8 {
+    var pair: [2]i32 = undefined;
+    const st = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    try std.testing.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.socketpair(linux.AF.UNIX, st, 0, &pair))),
+    );
+    defer {
+        _ = linux.close(pair[0]);
+        _ = linux.close(pair[1]);
+    }
+    try net_http.writeAllFd(pair[1], raw_req);
+    handlePkgClient(a, cl, pair[0], cid, 8080, false);
+    var rbuf: [512]u8 = undefined;
+    const rn: isize = @bitCast(linux.read(pair[1], &rbuf, rbuf.len));
+    const n: usize = if (rn > 0) @intCast(rn) else 0;
+    return a.dupe(u8, rbuf[0..n]);
+}
+
+test "pkg/server: DSX-019/044/GAP-082 decoy corroboration & HEAD length" {
     std.testing.refAllDecls(@This());
     _ = cache;
     _ = repo;
@@ -321,23 +389,77 @@ test "pkg/server: DSX-019 submodule wiring and DSX-044 CID auth" {
         "/v1/mission/manifest.json",
         "/v3.24/main/riscv64/doas-6.8.2-r8.apk",
     }) |p| {
-        var pair: [2]i32 = undefined;
-        const st = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-        try t.expectEqual(
-            @as(isize, 0),
-            @as(isize, @bitCast(linux.socketpair(linux.AF.UNIX, st, 0, &pair))),
-        );
-        defer {
-            _ = linux.close(pair[0]);
-            _ = linux.close(pair[1]);
-        }
         const req = try a.print("GET {s} HTTP/1.1\r\nHost: l\r\n\r\n", .{p});
         defer a.free(req);
-        try net_http.writeAllFd(pair[1], req);
-        handlePkgClient(a, &cl, pair[0], common.CID_SELF, 8080, false);
-        var rbuf: [256]u8 = undefined;
-        const rn: isize = @bitCast(linux.read(pair[1], &rbuf, rbuf.len));
-        const r = if (rn > 0) rbuf[0..@intCast(rn)] else "";
+        const r = try runPkgClientTestAlloc(a, &cl, common.CID_SELF, req);
+        defer a.free(r);
         try t.expect(std.mem.indexOf(u8, r, "403 Forbidden") != null);
     }
+
+    // HEAD /healthz reports full Content-Length (12) with empty body.
+    const head_r = try runPkgClientTestAlloc(
+        a,
+        &cl,
+        common.CID_PARENT,
+        "HEAD /healthz HTTP/1.1\r\nHost: l\r\n\r\n",
+    );
+    defer a.free(head_r);
+    try t.expect(std.mem.indexOf(u8, head_r, "200 OK") != null);
+    try t.expect(std.mem.indexOf(u8, head_r, "Content-Length: 12\r\n") != null);
+    try t.expect(std.mem.endsWith(u8, head_r, "\r\n\r\n"));
+
+    // GAP-082: POST decoy-report / dns-report with canary in body bypasses
+    // pre-dispatch body trap (reaches aux handler), while header canary traps.
+    const tok = "sk-dsx-maint-v1-0003-0123456789abcdef0123456789abcdef";
+    const body = "{\"offender_cid\":3,\"evidence\":\"" ++ tok ++ "\"}";
+    for ([_][]const u8{
+        "/v1/tripwire/decoy-report",
+        "/v1/tripwire/dns-report",
+    }) |ep| {
+        const req = try a.print(
+            "POST {s} HTTP/1.1\r\nHost: l\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ ep, body.len, body },
+        );
+        defer a.free(req);
+        const r = try runPkgClientTestAlloc(a, &cl, 2, req);
+        defer a.free(r);
+        try t.expect(
+            std.mem.indexOf(u8, r, "tripwire_canary_revoked") == null,
+        );
+    }
+    const hdr_req = try a.print(
+        "POST /v1/tripwire/decoy-report HTTP/1.1\r\nHost: l\r\n" ++
+            "X-Leak: {s}\r\nContent-Length: 2\r\n\r\n{{}}",
+        .{tok},
+    );
+    defer a.free(hdr_req);
+    const hr = try runPkgClientTestAlloc(a, &cl, 2, hdr_req);
+    defer a.free(hr);
+    try t.expect(std.mem.indexOf(u8, hr, "tripwire_canary_revoked") != null);
+
+    // Child CID HTTP access: bad path -> 404, unauth -> 403, PUT -> 405.
+    const r404 = try runPkgClientTestAlloc(
+        a,
+        &cl,
+        2,
+        "GET /v3.19/main/riscv64/a-1.0-r0.apk HTTP/1.1\r\nHost: l\r\n\r\n",
+    );
+    defer a.free(r404);
+    try t.expect(std.mem.indexOf(u8, r404, "404 Not Found") != null);
+    const r403 = try runPkgClientTestAlloc(
+        a,
+        &cl,
+        null,
+        "GET /healthz HTTP/1.1\r\nHost: l\r\n\r\n",
+    );
+    defer a.free(r403);
+    try t.expect(std.mem.indexOf(u8, r403, "403 Forbidden") != null);
+    const r405 = try runPkgClientTestAlloc(
+        a,
+        &cl,
+        2,
+        "PUT /healthz HTTP/1.1\r\nHost: l\r\n\r\n",
+    );
+    defer a.free(r405);
+    try t.expect(std.mem.indexOf(u8, r405, "405 Method Not Allowed") != null);
 }

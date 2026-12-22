@@ -13,13 +13,13 @@ const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+pub const pipe = @import("pipe.zig");
 
 const OPENSSL_BINS = [_][:0]const u8{
     "/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl",
 };
 pub const TLS_CMD_TIMEOUT_MS: i64 = 15_000;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
-const E_AGAIN: isize = -@as(isize, @backingInt(linux.E.AGAIN));
+pub const runPipedTlsCommandWithTimeout = pipe.runPipedTlsCommandWithTimeout;
 
 fn isBusyBoxSymlink(path: [:0]const u8) bool {
     var target: [256]u8 = undefined;
@@ -33,25 +33,6 @@ fn findNonBusyboxBin(cands: []const [:0]const u8) ?[:0]const u8 {
         if (common.fileExistsPath(c.ptr) and !isBusyBoxSymlink(c)) return c;
     }
     return null;
-}
-
-fn setFdNonBlocking(fd: i32) void {
-    const cur: isize = @bitCast(linux.fcntl(fd, linux.F.GETFL, 0));
-    if (cur < 0) return;
-    const nb: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
-    _ = linux.fcntl(fd, linux.F.SETFL, @as(usize, @intCast(cur)) | nb);
-}
-
-fn closeFdSlot(slot: *i32) void {
-    if (slot.* >= 0) {
-        _ = linux.close(slot.*);
-        slot.* = -1;
-    }
-}
-
-fn dup2Close(src: i32, dst: i32) void {
-    _ = linux.dup2(src, dst);
-    if (src > 2) _ = linux.close(src);
 }
 
 const TlsPeerSpec = struct {
@@ -108,17 +89,27 @@ pub const OpenSslArgv = struct {
     }
 };
 
-/// Builds `openssl s_client` argv with strict TLS 1.3 and SAN hostname or IP
-/// verification (`-verify_hostname` / `-verify_ip`, RFC 6066 SNI only on DNS).
-pub fn buildOpenSslClientArgs(
+/// Builds `openssl s_client` argv with strict TLS 1.3, optional pinned
+/// connect IP (`-connect <ip>:<port>`), and SAN hostname or IP verification.
+pub fn buildOpenSslClientArgsWithConnect(
     alloc: std.mem.Allocator,
     bin: [:0]const u8,
     host: []const u8,
+    connect_ip: ?[]const u8,
+    connect_is_ipv6: bool,
     port: u16,
     ign_eof: bool,
 ) !OpenSslArgv {
     const peer = try classifyTlsPeer(host);
-    const conn_z = if (peer.needs_brackets)
+    const conn_z = if (connect_ip) |cip| blk: {
+        if (cip.len == 0 or net_http.hasControlOrCrlf(cip)) {
+            return error.InvalidSinkUrl;
+        }
+        break :blk if (connect_is_ipv6)
+            try alloc.printSentinel("[{s}]:{d}", .{ cip, port }, 0)
+        else
+            try alloc.printSentinel("{s}:{d}", .{ cip, port }, 0);
+    } else if (peer.needs_brackets)
         try alloc.printSentinel("[{s}]:{d}", .{ host, port }, 0)
     else
         try alloc.printSentinel("{s}:{d}", .{ host, port }, 0);
@@ -142,176 +133,44 @@ pub fn buildOpenSslClientArgs(
     return res;
 }
 
-const MuxResult = struct {
-    got: usize = 0,
-    write_failed: bool = false,
-    timed_out: bool = false,
-};
-
-fn muxPipesWithDeadline(
-    in_fd: *i32,
-    out_fd: *i32,
-    stdin_data: []const u8,
-    out_buf: ?[]u8,
-    dl: i64,
-) MuxResult {
-    var r = MuxResult{};
-    var wr: usize = 0;
-    if (stdin_data.len == 0) closeFdSlot(in_fd);
-    var discard: [1024]u8 = undefined;
-    const wr_err = linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL;
-    const rd_mask = linux.POLL.IN | wr_err;
-
-    while (in_fd.* >= 0 or out_fd.* >= 0) {
-        const rem_ms = dl - common.nowMonotonicMs();
-        if (rem_ms <= 0) {
-            r.timed_out = true;
-            break;
-        }
-        var pfds = [2]linux.pollfd{
-            .{ .fd = in_fd.*, .events = linux.POLL.OUT, .revents = 0 },
-            .{ .fd = out_fd.*, .events = linux.POLL.IN, .revents = 0 },
-        };
-        const prc: isize = @bitCast(
-            linux.poll(&pfds, 2, @intCast(@min(rem_ms, 500))),
-        );
-        if (prc <= 0) {
-            if (prc == 0 or prc == E_INTR) continue;
-            break;
-        }
-        if (in_fd.* >= 0) {
-            if ((pfds[0].revents & wr_err) != 0) {
-                r.write_failed = true;
-                closeFdSlot(in_fd);
-            } else if ((pfds[0].revents & linux.POLL.OUT) != 0) {
-                const s = stdin_data[wr..];
-                const wc: isize = @bitCast(linux.write(in_fd.*, s.ptr, s.len));
-                if (wc > 0) {
-                    wr += @intCast(wc);
-                    if (wr >= stdin_data.len) closeFdSlot(in_fd);
-                } else if (wc != E_INTR and wc != E_AGAIN) {
-                    r.write_failed = true;
-                    closeFdSlot(in_fd);
-                }
-            }
-        }
-        if (out_fd.* >= 0 and (pfds[1].revents & rd_mask) != 0) {
-            const dst: []u8 = if (out_buf) |ob|
-                (if (r.got < ob.len) ob[r.got..] else &discard)
-            else
-                &discard;
-            const rc: isize = @bitCast(linux.read(out_fd.*, dst.ptr, dst.len));
-            if (rc > 0) {
-                if (out_buf) |ob| if (r.got < ob.len) {
-                    r.got += @intCast(rc);
-                };
-            } else if (rc != E_INTR and rc != E_AGAIN) {
-                closeFdSlot(out_fd);
-            }
-        }
-    }
-    return r;
-}
-
-/// Runs `argv` with `stdin_data` multiplexed over non-blocking `poll(2)` pipes
-/// under a strict monotonic deadline, killing hung children via process-group
-/// `SIGKILL` + `waitpid` so `TRIPWIRE_SIEM_LOCK_PATH` can never deadlock.
-pub fn runPipedTlsCommandWithTimeout(
-    argv: [*:null]const ?[*:0]const u8,
-    stdin_data: []const u8,
-    out_buf: ?[]u8,
-    timeout_ms: i64,
-) !usize {
-    const sp_ign: linux.Sigaction = .{
-        .handler = .{ .handler = linux.SIG.IGN },
-        .mask = linux.sigemptyset(),
-        .flags = 0,
-    };
-    _ = linux.sigaction(linux.SIG.PIPE, &sp_ign, null);
-
-    var in_p: [2]i32 = .{ -1, -1 };
-    var out_p: [2]i32 = .{ -1, -1 };
-    defer for ([4]*i32{ &in_p[0], &in_p[1], &out_p[0], &out_p[1] }) |s|
-        closeFdSlot(s);
-    const p1: isize = @bitCast(linux.pipe2(&in_p, .{ .CLOEXEC = true }));
-    const p2: isize = @bitCast(linux.pipe2(&out_p, .{ .CLOEXEC = true }));
-    if (p1 < 0 or p2 < 0) return error.PipeFailed;
-    const pid_s: isize = @bitCast(linux.fork());
-    if (pid_s < 0) return error.ForkFailed;
-    if (pid_s == 0) {
-        _ = linux.setpgid(0, 0);
-        _ = linux.close(in_p[1]);
-        _ = linux.close(out_p[0]);
-        dup2Close(in_p[0], 0);
-        dup2Close(out_p[1], 1);
-        const dn: isize = @bitCast(
-            linux.open(sysconfig.DEV_NULL_PATH, .{ .ACCMODE = .WRONLY }, 0),
-        );
-        if (dn >= 0) dup2Close(@intCast(dn), 2);
-        const env = [_:null]?[*:0]const u8{null};
-        _ = linux.execve(argv[0] orelse linux.exit_group(127), argv, &env);
-        linux.exit_group(127);
-    }
-    const pid: linux.pid_t = @intCast(pid_s);
-    _ = linux.setpgid(pid, pid);
-    closeFdSlot(&in_p[0]);
-    closeFdSlot(&out_p[1]);
-    setFdNonBlocking(in_p[1]);
-    setFdNonBlocking(out_p[0]);
-    const dl = common.nowMonotonicMs() +| @max(@as(i64, 1), timeout_ms);
-    var mux = muxPipesWithDeadline(
-        &in_p[1],
-        &out_p[0],
-        stdin_data,
-        out_buf,
-        dl,
+pub fn buildOpenSslClientArgs(
+    alloc: std.mem.Allocator,
+    bin: [:0]const u8,
+    host: []const u8,
+    port: u16,
+    ign_eof: bool,
+) !OpenSslArgv {
+    return buildOpenSslClientArgsWithConnect(
+        alloc,
+        bin,
+        host,
+        null,
+        false,
+        port,
+        ign_eof,
     );
-    closeFdSlot(&in_p[1]);
-    closeFdSlot(&out_p[0]);
-
-    var status: i32 = 0;
-    var reaped = false;
-    while (!mux.timed_out) {
-        const ws: isize = @bitCast(linux.waitpid(pid, &status, linux.W.NOHANG));
-        if (ws == E_INTR) continue;
-        if (ws != 0) {
-            reaped = ws > 0;
-            break;
-        }
-        const rem = dl - common.nowMonotonicMs();
-        if (rem <= 0) {
-            mux.timed_out = true;
-            break;
-        }
-        const ns: i64 = @min(rem, 10) * 1_000_000;
-        const ts = linux.timespec{ .sec = 0, .nsec = ns };
-        _ = linux.nanosleep(&ts, null);
-    }
-    if (mux.timed_out) {
-        _ = linux.kill(-pid, linux.SIG.KILL);
-        _ = linux.kill(pid, linux.SIG.KILL);
-        while (!reaped) {
-            const ws: isize = @bitCast(linux.waitpid(pid, &status, 0));
-            if (ws != E_INTR) break;
-        }
-        return error.TlsTransportTimeout;
-    }
-    if ((status & 0x7f) != 0 or ((status >> 8) & 0xff) != 0)
-        return error.TlsTransportFailed;
-    if (mux.write_failed) return error.WriteFailed;
-    return mux.got;
 }
 
 /// Sends a single RFC 5425 octet-counted TLS 1.3 syslog frame (`<len> <msg>`).
 pub fn sendSyslogTls(
     alloc: std.mem.Allocator,
     host: []const u8,
+    pinned_ip: []const u8,
+    pinned_is_ipv6: bool,
     port: u16,
     line: []const u8,
 ) !void {
     const bin = findNonBusyboxBin(&OPENSSL_BINS) orelse
         return error.TlsClientUnavailable;
-    var ossl = try buildOpenSslClientArgs(alloc, bin, host, port, false);
+    var ossl = try buildOpenSslClientArgsWithConnect(
+        alloc,
+        bin,
+        host,
+        pinned_ip,
+        pinned_is_ipv6,
+        port,
+        false,
+    );
     defer ossl.deinit(alloc);
     const frame = try alloc.print("{d} {s}", .{ line.len, line });
     defer alloc.free(frame);
@@ -326,6 +185,8 @@ pub fn sendSyslogTls(
 fn postHttpsViaOpenSsl(
     alloc: std.mem.Allocator,
     host: []const u8,
+    pinned_ip: []const u8,
+    pinned_is_ipv6: bool,
     port: u16,
     path: []const u8,
     sig_hex: *const [96]u8,
@@ -333,7 +194,15 @@ fn postHttpsViaOpenSsl(
 ) !void {
     const bin = findNonBusyboxBin(&OPENSSL_BINS) orelse
         return error.TlsClientUnavailable;
-    var ossl = try buildOpenSslClientArgs(alloc, bin, host, port, true);
+    var ossl = try buildOpenSslClientArgsWithConnect(
+        alloc,
+        bin,
+        host,
+        pinned_ip,
+        pinned_is_ipv6,
+        port,
+        true,
+    );
     defer ossl.deinit(alloc);
     const req = try alloc.print(
         "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\n" ++
@@ -359,11 +228,44 @@ fn postHttpsViaOpenSsl(
     if (n < sp + 4 or rbuf[sp + 1] != '2') return error.WebhookHttpRejected;
 }
 
-/// Posts an HMAC-SHA384 signed JSON batch over TLS using `curl`, GNU `wget`,
-/// or `openssl s_client -tls1_3` fallback with CSPRNG private temp files.
+pub fn formatCurlResolveAlloc(
+    alloc: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    pinned_ip: []const u8,
+    pinned_is_ipv6: bool,
+) ![:0]u8 {
+    return if (pinned_is_ipv6)
+        alloc.printSentinel("{s}:{d}:[{s}]", .{ host, port, pinned_ip }, 0)
+    else
+        alloc.printSentinel("{s}:{d}:{s}", .{ host, port, pinned_ip }, 0);
+}
+
+pub fn buildGnuWgetWebhookArgv(
+    wget_bin: [:0]const u8,
+    cfg_arg: [:0]const u8,
+    post_arg: [:0]const u8,
+    url_z: [:0]const u8,
+) [15:null]?[*:0]const u8 {
+    return .{
+        wget_bin.ptr,                "-q",
+        "-T",                        "15",
+        "-t",                        "1",
+        "--max-redirect=0",          "--https-only",
+        "--secure-protocol=TLSv1_3", cfg_arg.ptr,
+        post_arg.ptr,                "-O",
+        "/dev/null",                 "--",
+    } ++ .{url_z.ptr};
+}
+
+/// Posts an HMAC-SHA384 signed JSON batch over TLS 1.3 using `curl --resolve`,
+/// `openssl s_client -connect` (IP-pinned for DNS), or GNU `wget` TLS 1.3.
 pub fn postHttpsWebhook(
     alloc: std.mem.Allocator,
     host: []const u8,
+    pinned_ip: []const u8,
+    pinned_is_ipv6: bool,
+    is_ip_literal: bool,
     port: u16,
     path: []const u8,
     url: []const u8,
@@ -374,11 +276,27 @@ pub fn postHttpsWebhook(
     const curl_bin = findNonBusyboxBin(&.{
         sysconfig.CURL_LOCAL_BIN, sysconfig.CURL_BIN,
     });
-    const gnu_wget = if (curl_bin == null) findNonBusyboxBin(&.{
-        sysconfig.WGET_LOCAL_BIN, sysconfig.WGET_BIN,
-    }) else null;
-    if (curl_bin == null and gnu_wget == null)
-        return postHttpsViaOpenSsl(alloc, host, port, path, sig_hex, body_json);
+    const ossl_bin = if (curl_bin == null)
+        findNonBusyboxBin(&OPENSSL_BINS)
+    else
+        null;
+    const gnu_wget = if (curl_bin == null and (is_ip_literal or
+        ossl_bin == null))
+        findNonBusyboxBin(&.{ sysconfig.WGET_LOCAL_BIN, sysconfig.WGET_BIN })
+    else
+        null;
+    if (curl_bin == null and gnu_wget == null) {
+        return postHttpsViaOpenSsl(
+            alloc,
+            host,
+            pinned_ip,
+            pinned_is_ipv6,
+            port,
+            path,
+            sig_hex,
+            body_json,
+        );
+    }
     common.ensurePrivateDir(sysconfig.TRIPWIRE_DIR);
     var rnd: [16]u8 = undefined;
     try common.generateEntropyBytes(&rnd);
@@ -414,30 +332,46 @@ pub fn postHttpsWebhook(
     if (curl_bin) |cb| {
         const darg = try alloc.printSentinel("@{s}", .{rz}, 0);
         defer alloc.free(darg);
-        const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+        var res_arg_opt: ?[:0]u8 = null;
+        defer if (res_arg_opt) |ra| alloc.free(ra);
+        var argv: [24:null]?[*:0]const u8 = @splat(null);
+        const base = [_][*:0]const u8{
             cb.ptr,       "-sS",               "--fail",
             "--proto",    "=https",            "--proto-redir",
             "=https",     "--max-redirs",      "0",
             "--tlsv1.3",  "--connect-timeout", "10",
             "--max-time", "15",                "-K",
             cz.ptr,       "--data-binary",     darg.ptr,
-            "--",         uz.ptr,              null,
         };
-        if (common.runSubprocess(argv) != 0) return error.WebhookHttpsFailed;
+        var n: usize = 0;
+        for (base) |b| {
+            argv[n] = b;
+            n += 1;
+        }
+        if (!is_ip_literal) {
+            const ra = try formatCurlResolveAlloc(
+                alloc,
+                host,
+                port,
+                pinned_ip,
+                pinned_is_ipv6,
+            );
+            res_arg_opt = ra;
+            argv[n] = "--resolve";
+            argv[n + 1] = ra.ptr;
+            n += 2;
+        }
+        argv[n] = "--";
+        argv[n + 1] = uz.ptr;
+        if (common.runSubprocess(&argv) != 0) return error.WebhookHttpsFailed;
         return;
     }
     const wc = try alloc.printSentinel("--config={s}", .{cz}, 0);
     defer alloc.free(wc);
     const wp = try alloc.printSentinel("--post-file={s}", .{rz}, 0);
     defer alloc.free(wp);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        gnu_wget.?.ptr,     "-q",           "-T",
-        "15",               "-t",           "1",
-        "--max-redirect=0", "--https-only", wc.ptr,
-        wp.ptr,             "-O",           "/dev/null",
-        "--",               uz.ptr,         null,
-    };
-    if (common.runSubprocess(argv) != 0) return error.WebhookHttpsFailed;
+    const argv = buildGnuWgetWebhookArgv(gnu_wget.?, wc, wp, uz);
+    if (common.runSubprocess(&argv) != 0) return error.WebhookHttpsFailed;
 }
 
 fn argvHas(o: *const OpenSslArgv, fl: []const u8, val: ?[]const u8) bool {
@@ -450,7 +384,8 @@ fn argvHas(o: *const OpenSslArgv, fl: []const u8, val: ?[]const u8) bool {
     return false;
 }
 
-test "tripwire/siem/tls: DSX-086 verify_hostname/ip, timeout & pipe mux" {
+test "tripwire/siem/tls: DSX-086 verify_hostname/ip, pinning & wget TLS 1.3" {
+    _ = pipe;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const a = t.allocator;
@@ -474,23 +409,44 @@ test "tripwire/siem/tls: DSX-086 verify_hostname/ip, timeout & pipe mux" {
     try t.expect(argvHas(&v6, "-verify_ip", "2606:4700:4700::1111") and
         argvHas(&v6, "-connect", "[2606:4700:4700::1111]:443") and
         !argvHas(&v6, "-servername", null));
+    var pin = try buildOpenSslClientArgsWithConnect(
+        a,
+        bin,
+        "siem.ex",
+        "198.51.100.77",
+        false,
+        6514,
+        false,
+    );
+    defer pin.deinit(a);
+    try t.expect(argvHas(&pin, "-connect", "198.51.100.77:6514") and
+        argvHas(&pin, "-verify_hostname", "siem.ex") and
+        argvHas(&pin, "-servername", "siem.ex"));
+    const cr = try formatCurlResolveAlloc(
+        a,
+        "siem.ex",
+        443,
+        "198.51.100.77",
+        false,
+    );
+    defer a.free(cr);
+    try t.expectEqualStrings("siem.ex:443:198.51.100.77", cr);
+    const wg = buildGnuWgetWebhookArgv(
+        "/usr/bin/wget",
+        "--config=/tmp/c",
+        "--post-file=/tmp/p",
+        "https://siem.ex/h",
+    );
+    var saw_tls13 = false;
+    for (wg) |it| {
+        const ptr = it orelse break;
+        if (std.mem.eql(u8, std.mem.span(ptr), "--secure-protocol=TLSv1_3")) {
+            saw_tls13 = true;
+        }
+    }
+    try t.expect(saw_tls13);
     try t.expectError(
         error.InvalidSinkUrl,
         buildOpenSslClientArgs(a, bin, "-evil", 443, false),
     );
-    const slow = [_:null]?[*:0]const u8{ "/bin/sh", "-c", "sleep 30" };
-    const t0 = common.nowMonotonicMs();
-    try t.expectError(
-        error.TlsTransportTimeout,
-        runPipedTlsCommandWithTimeout(&slow, "hi", null, 150),
-    );
-    try t.expect(common.nowMonotonicMs() - t0 < 3000);
-    const big = try a.alloc(u8, 128 * 1024);
-    defer a.free(big);
-    @memset(big, 'Q');
-    var out: [64]u8 = undefined;
-    const cat = [_:null]?[*:0]const u8{"/bin/cat"};
-    const got = try runPipedTlsCommandWithTimeout(&cat, big, &out, 5000);
-    try t.expectEqual(@as(usize, 64), got);
-    try t.expect(std.mem.allEqual(u8, out[0..got], 'Q'));
 }

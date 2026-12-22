@@ -47,44 +47,54 @@ const VerifyOption = enum {
     @"-j",
 };
 
-pub fn cmdCharterKeygen(
+fn requireOptVal(
+    args: []const [*:0]const u8,
+    idx: *usize,
+    flag: []const u8,
+) ![]const u8 {
+    if (idx.* + 1 >= args.len) {
+        common.printFmt("Error: {s} requires a value.\n", .{flag});
+        return error.MissingArgument;
+    }
+    idx.* += 1;
+    return std.mem.span(args[idx.*]);
+}
+
+fn keygenImpl(
     args: []const [*:0]const u8,
     arg_start: usize,
     json_mode: bool,
-) void {
+) !void {
     var priv_path: []const u8 = sysconfig.PRINCIPAL_PRIVKEY_PATH;
     var pub_path: []const u8 = sysconfig.PRINCIPAL_PUBKEY_PATH;
     var json_f = json_mode;
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(KeygenOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(KeygenOption, s) orelse {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
         switch (opt) {
-            .@"--priv", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                priv_path = std.mem.span(args[i]);
-            },
-            .@"--pub" => if (i + 1 < args.len) {
-                i += 1;
-                pub_path = std.mem.span(args[i]);
-            },
+            .@"--priv", .@"-p" => priv_path = try requireOptVal(args, &i, s),
+            .@"--pub" => pub_path = try requireOptVal(args, &i, s),
             .@"--json", .@"-j" => json_f = true,
         }
     }
     const pk = crypto.generatePrincipalKeypair(priv_path, pub_path) catch |e| {
         common.printApiError("Generate Principal ML-DSA-87 keypair", e);
-        ops.failExit();
-        return;
+        return e;
     };
     var pk_hex: [crypto.PUBKEY_HEX_LEN]u8 = undefined;
     _ = common.bytesToHex(&pk, &pk_hex);
     if (json_f) {
         const alloc = std.heap.page_allocator;
-        const priv_esc = common.escapeJsonAlloc(alloc, priv_path) catch
-            return ops.failExit();
+        const priv_esc = try common.escapeJsonAlloc(alloc, priv_path);
         defer alloc.free(priv_esc);
-        const pub_esc = common.escapeJsonAlloc(alloc, pub_path) catch
-            return ops.failExit();
+        const pub_esc = try common.escapeJsonAlloc(alloc, pub_path);
         defer alloc.free(pub_esc);
         common.printFmt(
             "{{\"status\":\"generated\",\"priv\":\"{s}\"," ++
@@ -101,6 +111,14 @@ pub fn cmdCharterKeygen(
     }
 }
 
+pub fn cmdCharterKeygen(
+    args: []const [*:0]const u8,
+    arg_start: usize,
+    json_mode: bool,
+) void {
+    keygenImpl(args, arg_start, json_mode) catch ops.failExit();
+}
+
 fn parseOverridePubkey(raw: []const u8) ?[api.MISSION_PUBKEY_LEN]u8 {
     const trimmed = common.trimWhitespace(raw);
     if (trimmed.len != api.MISSION_PUBKEY_LEN * 2) return null;
@@ -110,12 +128,12 @@ fn parseOverridePubkey(raw: []const u8) ?[api.MISSION_PUBKEY_LEN]u8 {
     return pk;
 }
 
-pub fn cmdCharterSign(
+fn signImpl(
     args: []const [*:0]const u8,
     arg_start: usize,
     default_file: []const u8,
     json_mode: bool,
-) void {
+) !void {
     const alloc = std.heap.page_allocator;
     var file_path = default_file;
     var bundle_dir: ?[]const u8 = null;
@@ -126,28 +144,19 @@ pub fn cmdCharterSign(
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(SignOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(SignOption, s) orelse {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
         switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
-                i += 1;
-                file_path = std.mem.span(args[i]);
-            },
-            .@"--bundle", .@"-b" => if (i + 1 < args.len) {
-                i += 1;
-                bundle_dir = std.mem.span(args[i]);
-            },
-            .@"--key", .@"-k" => if (i + 1 < args.len) {
-                i += 1;
-                key_path = std.mem.span(args[i]);
-            },
-            .@"--rotate-from" => if (i + 1 < args.len) {
-                i += 1;
-                rotate_path = std.mem.span(args[i]);
-            },
-            .@"--out", .@"-o" => if (i + 1 < args.len) {
-                i += 1;
-                out_path = std.mem.span(args[i]);
-            },
+            .@"--file", .@"-f" => file_path = try requireOptVal(args, &i, s),
+            .@"--bundle", .@"-b" => bundle_dir = try requireOptVal(args, &i, s),
+            .@"--key", .@"-k" => key_path = try requireOptVal(args, &i, s),
+            .@"--rotate-from" => rotate_path = try requireOptVal(args, &i, s),
+            .@"--out", .@"-o" => out_path = try requireOptVal(args, &i, s),
             .@"--json", .@"-j" => json_f = true,
         }
     }
@@ -160,12 +169,10 @@ pub fn cmdCharterSign(
             rotate_path,
         ) catch |e| {
             common.printApiError("Sign mission bundle", e);
-            ops.failExit();
-            return;
+            return e;
         };
         if (json_f) {
-            const b_esc = common.escapeJsonAlloc(alloc, bdir) catch
-                return ops.failExit();
+            const b_esc = try common.escapeJsonAlloc(alloc, bdir);
             defer alloc.free(b_esc);
             common.printFmt(
                 "{{\"status\":\"signed\",\"bundle\":true," ++
@@ -198,23 +205,20 @@ pub fn cmdCharterSign(
         common.MAX_MANIFEST_SIZE,
     ) catch |e| {
         common.printApiError("Read Charter TOML", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer common.unmapBinaryFile(content);
 
     const key_raw = common.readBinaryFile(key_path, 4096) catch |e| {
         common.printApiError("Read Principal private seed", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer common.zeroAndUnmapBinaryFile(key_raw);
 
     const old_raw = if (rotate_path) |rp|
         common.readBinaryFile(rp, 4096) catch |e| {
             common.printApiError("Read previous Principal seed", e);
-            ops.failExit();
-            return;
+            return e;
         }
     else
         null;
@@ -227,28 +231,23 @@ pub fn cmdCharterSign(
         old_raw,
     ) catch |e| {
         common.printApiError("Sign Charter TOML", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer alloc.free(signed);
 
     const dest = out_path orelse file_path;
     common.writeFile(dest, signed) catch |e| {
         common.printApiError("Write signed Charter TOML", e);
-        ops.failExit();
-        return;
+        return e;
     };
-    const parsed = alloc.create(charter.ParsedCharter) catch
-        return ops.failExit();
+    const parsed = try alloc.create(charter.ParsedCharter);
     defer alloc.destroy(parsed);
-    charter.parseCharterTomlInto(signed, parsed) catch {
+    charter.parseCharterTomlInto(signed, parsed) catch |e| {
         common.printStr("Error: Signed Charter TOML failed parse check.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     if (json_f) {
-        const dest_esc = common.escapeJsonAlloc(alloc, dest) catch
-            return ops.failExit();
+        const dest_esc = try common.escapeJsonAlloc(alloc, dest);
         defer alloc.free(dest_esc);
         common.printFmt(
             "{{\"status\":\"signed\",\"file\":\"{s}\"," ++
@@ -263,12 +262,21 @@ pub fn cmdCharterSign(
     }
 }
 
-pub fn cmdCharterVerify(
+pub fn cmdCharterSign(
     args: []const [*:0]const u8,
     arg_start: usize,
     default_file: []const u8,
     json_mode: bool,
 ) void {
+    signImpl(args, arg_start, default_file, json_mode) catch ops.failExit();
+}
+
+fn verifyImpl(
+    args: []const [*:0]const u8,
+    arg_start: usize,
+    default_file: []const u8,
+    json_mode: bool,
+) !void {
     const alloc = std.heap.page_allocator;
     var file_path = default_file;
     var bundle_dir: ?[]const u8 = null;
@@ -278,37 +286,24 @@ pub fn cmdCharterVerify(
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(VerifyOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(VerifyOption, s) orelse {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+            continue;
+        };
         switch (opt) {
-            .@"--file", .@"-f" => if (i + 1 < args.len) {
-                i += 1;
-                file_path = std.mem.span(args[i]);
-            },
-            .@"--bundle", .@"-b" => if (i + 1 < args.len) {
-                i += 1;
-                bundle_dir = std.mem.span(args[i]);
-            },
-            .@"--against" => if (i + 1 < args.len) {
-                i += 1;
-                against_path = std.mem.span(args[i]);
-            },
+            .@"--file", .@"-f" => file_path = try requireOptVal(args, &i, s),
+            .@"--bundle", .@"-b" => bundle_dir = try requireOptVal(args, &i, s),
+            .@"--against" => against_path = try requireOptVal(args, &i, s),
             .@"--pubkey" => {
-                if (i + 1 >= args.len) {
-                    common.printStr(
-                        "Error: --pubkey requires hex public key.\n",
-                    );
-                    ops.failExit();
-                    return;
-                }
-                i += 1;
-                pub_override = parseOverridePubkey(
-                    std.mem.span(args[i]),
-                ) orelse {
+                const raw_pk = try requireOptVal(args, &i, s);
+                pub_override = parseOverridePubkey(raw_pk) orelse {
                     common.printStr(
                         "Error: Malformed ML-DSA-87 --pubkey hex.\n",
                     );
-                    ops.failExit();
-                    return;
+                    return error.InvalidArgument;
                 };
             },
             .@"--json", .@"-j" => json_f = true,
@@ -321,8 +316,7 @@ pub fn cmdCharterVerify(
     if (bundle_dir) |bdir| {
         var b = bundle.readBundleDirectoryOnce(alloc, bdir) catch |e| {
             common.printApiError("Read mission bundle", e);
-            ops.failExit();
-            return;
+            return e;
         };
         defer b.deinit(alloc);
         const vp = bundle.verifyBundleInMemory(&b, pk_ptr) catch |e| {
@@ -333,13 +327,9 @@ pub fn cmdCharterVerify(
                     .{@errorName(e)},
                 );
             } else {
-                common.printFmt(
-                    "✗ Verify bundle: {s}\n",
-                    .{@errorName(e)},
-                );
+                common.printFmt("✗ Verify bundle: {s}\n", .{@errorName(e)});
             }
-            ops.failExit();
-            return;
+            return e;
         };
         if (json_f) {
             common.printFmt(
@@ -361,17 +351,14 @@ pub fn cmdCharterVerify(
         common.MAX_MANIFEST_SIZE,
     ) catch |e| {
         common.printApiError("Read Charter TOML", e);
-        ops.failExit();
-        return;
+        return e;
     };
     defer common.unmapBinaryFile(content);
-    const parsed = alloc.create(charter.ParsedCharter) catch
-        return ops.failExit();
+    const parsed = try alloc.create(charter.ParsedCharter);
     defer alloc.destroy(parsed);
-    charter.parseCharterTomlInto(content, parsed) catch {
+    charter.parseCharterTomlInto(content, parsed) catch |e| {
         common.printStr("Error: Invalid Charter TOML.\n");
-        ops.failExit();
-        return;
+        return e;
     };
     const sig_ok = crypto.verifyCharterSignature(parsed, pk_ptr);
     var res = amend.AmendmentCheckResult{
@@ -387,17 +374,14 @@ pub fn cmdCharterVerify(
             common.MAX_MANIFEST_SIZE,
         ) catch |e| {
             common.printApiError("Read baseline Charter TOML", e);
-            ops.failExit();
-            return;
+            return e;
         };
         defer common.unmapBinaryFile(cur_raw);
-        const cur = alloc.create(charter.ParsedCharter) catch
-            return ops.failExit();
+        const cur = try alloc.create(charter.ParsedCharter);
         defer alloc.destroy(cur);
-        charter.parseCharterTomlInto(cur_raw, cur) catch {
+        charter.parseCharterTomlInto(cur_raw, cur) catch |e| {
             common.printStr("Error: Invalid baseline Charter TOML.\n");
-            ops.failExit();
-            return;
+            return e;
         };
         if (sig_ok) {
             res = amend.verifyCharterAmendment(cur, parsed);
@@ -405,19 +389,12 @@ pub fn cmdCharterVerify(
     }
     if (json_f) {
         const s_val = if (res.allowed) "true" else "false";
-        const r_esc = common.escapeJsonAlloc(alloc, res.reason) catch
-            return ops.failExit();
+        const r_esc = try common.escapeJsonAlloc(alloc, res.reason);
         defer alloc.free(r_esc);
         common.printFmt(
             "{{\"signature_valid\":{},\"allowed\":{s}," ++
                 "\"version\":{d},\"sha384\":\"{s}\",\"reason\":\"{s}\"}}\n",
-            .{
-                sig_ok,
-                s_val,
-                parsed.version,
-                &parsed.sha384_hex,
-                r_esc,
-            },
+            .{ sig_ok, s_val, parsed.version, &parsed.sha384_hex, r_esc },
         );
     } else {
         const mark = if (res.allowed) "✓" else "✗";
@@ -427,7 +404,16 @@ pub fn cmdCharterVerify(
             res.reason,
         });
     }
-    if (!sig_ok or !res.allowed) ops.failExit();
+    if (!sig_ok or !res.allowed) return error.VerificationFailed;
+}
+
+pub fn cmdCharterVerify(
+    args: []const [*:0]const u8,
+    arg_start: usize,
+    default_file: []const u8,
+    json_mode: bool,
+) void {
+    verifyImpl(args, arg_start, default_file, json_mode) catch ops.failExit();
 }
 
 test "charter/sign: option enums and pubkey strict validation" {

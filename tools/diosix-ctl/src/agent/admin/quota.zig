@@ -33,16 +33,21 @@ pub fn takeArg(args: []const [*:0]const u8, idx: *usize) ?[]const u8 {
     return std.mem.span(args[idx.*]);
 }
 
-pub fn cmdQuota(
+fn cmdQuotaImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
-) void {
+) !void {
     var target_opt: ?[]const u8 = null;
     for (args[1..]) |a| {
         const s = std.mem.span(a);
-        if (!std.mem.startsWith(u8, s, "-") and target_opt == null) {
+        if (std.mem.startsWith(u8, s, "-")) {
+            if (!std.mem.eql(u8, s, "--json") and !std.mem.eql(u8, s, "-j")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return error.InvalidArgument;
+            }
+        } else if (target_opt == null) {
             target_opt = s;
         }
     }
@@ -54,7 +59,7 @@ pub fn cmdQuota(
         } else {
             target_cid = pkg.resolveChildTargetCid(ts) orelse {
                 common.printFmt("Error: Unknown target VM '{s}'.\n", .{ts});
-                return failExit();
+                return error.InvalidArgument;
             };
         }
     }
@@ -74,7 +79,7 @@ pub fn cmdQuota(
                 null,
             ) catch |e| {
                 common.printApiError("Query gateway quota", e);
-                return failExit();
+                return e;
             }))
     else
         (ledger.queryQuotaView(
@@ -86,11 +91,11 @@ pub fn cmdQuota(
             null,
         ) catch |e| {
             common.printApiError("Query gateway quota", e);
-            return failExit();
+            return e;
         });
 
     if (json_f) {
-        const js = gateway.formatQuotaViewJsonAlloc(allocator, q) catch return;
+        const js = try gateway.formatQuotaViewJsonAlloc(allocator, q);
         defer allocator.free(js);
         common.printStr(js);
         return;
@@ -116,6 +121,15 @@ pub fn cmdQuota(
             q.tpm_limit,
         },
     );
+}
+
+pub fn cmdQuota(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    cmdQuotaImpl(allocator, client, args, json_f) catch failExit();
 }
 
 pub fn updateManifestLlmDirectives(
@@ -145,12 +159,12 @@ pub fn updateManifestLlmDirectives(
     });
 }
 
-pub fn cmdGrant(
+fn cmdGrantImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
-) void {
+) !void {
     var target_opt: ?[]const u8 = null;
     var req = ledger.ChildGrantReq{};
 
@@ -160,49 +174,57 @@ pub fn cmdGrant(
         if (std.meta.stringToEnum(GrantOption, s)) |opt| {
             switch (opt) {
                 .@"--tokens" => {
-                    const v = takeArg(args, &i) orelse return failExit();
+                    const v = takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                     req.tokens = ledger.parseTokenAmount(v) catch {
                         common.printStr("Error: Invalid '--tokens' amount.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     };
                 },
                 .@"--budget-usd" => {
-                    const v = takeArg(args, &i) orelse return failExit();
+                    const v = takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                     req.cost_micros = ledger.parseUsdToMicros(v) catch {
                         common.printStr("Error: Invalid '--budget-usd'.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     };
                 },
                 .@"--max-thinking" => {
-                    const v = takeArg(args, &i) orelse return failExit();
+                    const v = takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                     req.max_thinking = cfg_mod.parseThinkingLevel(v) orelse {
                         common.printStr("Error: Invalid '--max-thinking'.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     };
                 },
                 .@"--rpm" => {
-                    const v = takeArg(args, &i) orelse return failExit();
+                    const v = takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                     const parsed = std.fmt.parseInt(u32, v, 10) catch
-                        return failExit();
+                        return error.InvalidArgument;
                     if (parsed == 0) {
                         common.printStr("Error: '--rpm' must be >= 1.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     }
                     req.rpm_limit = parsed;
                 },
                 .@"--tpm" => {
-                    const v = takeArg(args, &i) orelse return failExit();
+                    const v = takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                     const parsed = std.fmt.parseInt(u32, v, 10) catch
-                        return failExit();
+                        return error.InvalidArgument;
                     if (parsed == 0) {
                         common.printStr("Error: '--tpm' must be >= 1.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     }
                     req.tpm_limit = parsed;
                 },
                 .@"--json", .@"-j" => {},
             }
-        } else if (!std.mem.startsWith(u8, s, "-") and target_opt == null) {
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        } else if (target_opt == null) {
             target_opt = s;
         }
     }
@@ -212,11 +234,11 @@ pub fn cmdGrant(
             "Usage: dsx agent grant <vm|cid> [--tokens N|+N] " ++
                 "[--budget-usd USD|+USD] [--max-thinking T] [--json]\n",
         );
-        return failExit();
+        return error.InvalidArgument;
     };
     const cid = pkg.resolveChildTargetCid(ts) orelse {
         common.printFmt("Error: Unknown child VM '{s}'.\n", .{ts});
-        return failExit();
+        return error.InvalidArgument;
     };
 
     const has_p = net_http.isHasParent(client);
@@ -232,7 +254,7 @@ pub fn cmdGrant(
         null,
     ) catch |e| {
         common.printApiError("Grant child LLM quota", e);
-        return failExit();
+        return e;
     };
     updateManifestLlmDirectives(allocator, client, cid, entry) catch |e| {
         if (e == error.PermissionDenied) {
@@ -242,7 +264,7 @@ pub fn cmdGrant(
             );
         } else {
             common.printApiError("Update child LLM manifest headers", e);
-            return failExit();
+            return e;
         }
     };
 
@@ -271,6 +293,15 @@ pub fn cmdGrant(
             },
         );
     }
+}
+
+pub fn cmdGrant(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    cmdGrantImpl(allocator, client, args, json_f) catch failExit();
 }
 
 test "agent/admin/quota: option enums compile cleanly" {

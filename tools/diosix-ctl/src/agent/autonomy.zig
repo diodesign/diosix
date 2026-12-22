@@ -10,6 +10,7 @@ const board_client = @import("../board/client.zig");
 const cfg_mod = @import("config.zig");
 const capture = @import("autonomy/capture.zig");
 const common = @import("../common.zig");
+const fence = @import("fence.zig");
 const gateway = @import("gateway.zig");
 const llm = @import("llm.zig");
 const net_http = @import("../net/http.zig");
@@ -35,10 +36,6 @@ const MAX_BOARD_LIST_BYTES: usize = 512 * 1024;
 const MAX_ACTIONS_PER_TASK: usize = 8;
 const BoardEntryJson = telemetry.BoardEntryJson;
 const TaskPlanJson = actions.TaskPlanJson;
-
-pub fn extractJsonObject(raw: []const u8) []const u8 {
-    return common.extractJsonObject(raw);
-}
 
 pub fn executePlanPrompt(
     allocator: std.mem.Allocator,
@@ -73,6 +70,7 @@ pub fn executePlanPrompt(
     var ok_cnt: usize = 0;
     var fail_cnt: usize = 0;
     var last_artifact: ?[]const u8 = null;
+    defer if (last_artifact) |la| allocator.free(la);
     var last_summary: []u8 = allocator.dupe(u8, "") catch return false;
     defer allocator.free(last_summary);
     var cur_prompt: []u8 = allocator.dupe(u8, prompt) catch return false;
@@ -154,9 +152,10 @@ pub fn executePlanPrompt(
         };
         defer plan.deinit();
 
-        allocator.free(last_summary);
-        last_summary = allocator.dupe(u8, plan.value.summary) catch
+        const next_sum = allocator.dupe(u8, plan.value.summary) catch
             return false;
+        allocator.free(last_summary);
+        last_summary = next_sum;
 
         var loaded_skill_this_turn = false;
         var executed_action = false;
@@ -194,6 +193,21 @@ pub fn executePlanPrompt(
             if (std.mem.eql(u8, op_s, "read_skill") or
                 std.mem.eql(u8, op_s, "read_skill_ref"))
             {
+                if (fence.resolveSelfMode(allocator, client) == .jail) {
+                    fail_cnt += 1;
+                    failed_this_turn = true;
+                    il.recordAction(op_s, false);
+                    var jr = capture.makeResult(
+                        allocator,
+                        false,
+                        1,
+                        "",
+                        "blocked by containment jail",
+                    );
+                    defer jr.deinit(allocator);
+                    obs.record(turn + 1, op_s, act.skill, &jr);
+                    continue;
+                }
                 const sk_ok = interlock.appendLoadedSkillToScratchpad(
                     allocator,
                     act,
@@ -228,8 +242,9 @@ pub fn executePlanPrompt(
             if (res.ok) {
                 ok_cnt += 1;
                 if (std.mem.eql(u8, op_s, "write_file") and act.path.len > 0) {
-                    allocator.free(last_artifact orelse "");
-                    last_artifact = allocator.dupe(u8, act.path) catch null;
+                    const next_art = allocator.dupe(u8, act.path) catch null;
+                    if (last_artifact) |la| allocator.free(la);
+                    last_artifact = next_art;
                 }
             } else {
                 fail_cnt += 1;
@@ -275,7 +290,6 @@ pub fn executePlanPrompt(
         allocator.free(cur_prompt);
         cur_prompt = next_p;
     }
-    defer if (last_artifact) |la| allocator.free(la);
     const art_sha = interlock.computeArtifactSha256Alloc(
         allocator,
         last_artifact,
@@ -318,19 +332,24 @@ fn processChildAlerts(
 
     var max_seq = since;
     for (alerts.value) |m| {
-        if (m.seq > max_seq) max_seq = m.seq;
-        if (m.author_cid < common.CID_FIRST_CHILD) continue;
+        if (m.author_cid < common.CID_FIRST_CHILD) {
+            if (m.seq > max_seq) max_seq = m.seq;
+            continue;
+        }
         const parsed = alert.parseAndRedactChildAlert(
             allocator,
             m.author_cid,
             m.body,
-        ) catch continue;
+        ) catch break;
         defer parsed.deinit(allocator);
-        if (!parsed.ceiling.hasAllowedTarget()) continue;
-        const prompt = alert.formatRepairPromptAlloc(allocator, &parsed) catch
+        if (!parsed.ceiling.hasAllowedTarget()) {
+            if (m.seq > max_seq) max_seq = m.seq;
             continue;
+        }
+        const prompt = alert.formatRepairPromptAlloc(allocator, &parsed) catch
+            break;
         defer allocator.free(prompt);
-        _ = executePlanPrompt(
+        if (!executePlanPrompt(
             allocator,
             client,
             lo,
@@ -340,7 +359,8 @@ fn processChildAlerts(
             "repair_receipt",
             &parsed.ceiling,
             report,
-        );
+        )) break;
+        if (m.seq > max_seq) max_seq = m.seq;
     }
     if (max_seq > since) telemetry.writeLastSeq(allocator, max_seq, null);
 }
@@ -421,7 +441,7 @@ pub fn processBoardTasks(
     processChildAlerts(allocator, client, report);
 }
 
-test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
+test "agent/autonomy: persists task seqs and checks task ownership" {
     _ = actions;
     _ = alert;
     _ = drift;
@@ -431,14 +451,6 @@ test "agent/autonomy: strips markdown JSON fences and persists task seqs" {
     _ = telemetry;
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    try t.expectEqualStrings(
-        "{\"a\":1}",
-        extractJsonObject("```json\n{\"a\":1}\n```"),
-    );
-    try t.expectEqualStrings(
-        "{\"a\":\"x}y\"}",
-        extractJsonObject("preface {\"a\":\"x}y\"} trailing {\"b\":2}"),
-    );
 
     const seq_p = ".zig-cache/test-done-seqs.txt";
     var pz: [common.MAX_PATH_LEN]u8 = undefined;

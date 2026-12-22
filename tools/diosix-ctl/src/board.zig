@@ -55,16 +55,9 @@ const BoardOption = enum {
     @"-j",
     @"--timestamps",
     @"-T",
-    @"--allow-topics",
-    @"--mute",
-    @"--unmute",
 };
 
 const BroadcastAlias = enum { all, board, parent, self, @"0" };
-
-fn failExit() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
-}
 
 fn nextArgValue(
     args: []const [*:0]const u8,
@@ -73,7 +66,6 @@ fn nextArgValue(
 ) ?[]const u8 {
     if (idx.* + 1 >= args.len) {
         common.printFmt("Error: Missing value for {s}.\n", .{flag});
-        failExit();
         return null;
     }
     idx.* += 1;
@@ -112,11 +104,11 @@ const BoardJsonEntry = struct {
     body: []const u8,
 };
 
-fn cmdPost(
+fn cmdPostImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
-) void {
+) !void {
     var topic: []const u8 = "general";
     var to_str: ?[]const u8 = null;
     var inputs_csv: []const u8 = "";
@@ -131,35 +123,53 @@ fn cmdPost(
         if (std.meta.stringToEnum(BoardOption, s)) |opt| {
             switch (opt) {
                 .@"--topic", .@"-t" => {
-                    topic = nextArgValue(args, &i, s) orelse return;
+                    topic = nextArgValue(args, &i, s) orelse
+                        return error.InvalidArgument;
                 },
-                .@"--to" => to_str = nextArgValue(args, &i, s) orelse return,
+                .@"--to" => {
+                    to_str = nextArgValue(args, &i, s) orelse
+                        return error.InvalidArgument;
+                },
                 .@"--inputs" => {
-                    inputs_csv = nextArgValue(args, &i, s) orelse return;
+                    inputs_csv = nextArgValue(args, &i, s) orelse
+                        return error.InvalidArgument;
                 },
                 .@"--parent" => parent_override = true,
                 .@"--local" => parent_override = false,
                 .@"--port", .@"-p" => {
-                    const ps = nextArgValue(args, &i, s) orelse return;
-                    port = std.fmt.parseInt(u16, ps, 10) catch
-                        sysconfig.DEFAULT_BOARD_PORT;
+                    const ps = nextArgValue(args, &i, s) orelse
+                        return error.InvalidArgument;
+                    port = std.fmt.parseInt(u16, ps, 10) catch {
+                        common.printFmt("Error: Invalid port '{s}'.\n", .{ps});
+                        return error.InvalidArgument;
+                    };
+                    if (port == 0) return error.InvalidArgument;
                 },
                 .@"--json", .@"-j" => json_flag = true,
-                else => {},
+                else => {
+                    common.printFmt(
+                        "Error: Option '{s}' invalid for post.\n",
+                        .{s},
+                    );
+                    return error.InvalidArgument;
+                },
             }
-        } else if (!std.mem.startsWith(u8, s, "-") and msg_opt == null) {
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        } else if (msg_opt == null) {
             msg_opt = s;
         }
     }
 
     const body = msg_opt orelse {
         common.printStr("Usage: dsx board post <message> [options]\n");
-        return failExit();
+        return error.InvalidArgument;
     };
     const target_cid: usize = if (to_str) |ts|
         resolveBoardTargetCid(ts) orelse {
             common.printFmt("Error: Unknown target VM '{s}'.\n", .{ts});
-            return failExit();
+            return error.InvalidArgument;
         }
     else
         0;
@@ -176,16 +186,16 @@ fn cmdPost(
         inputs_csv,
     ) catch |err| {
         common.printApiError("Parse board --inputs", err);
-        return failExit();
+        return err;
     };
     defer board_provenance.freeInputRefs(allocator, inputs);
-    const req_json = board_provenance.buildPostBodyAlloc(
+    const req_json = try board_provenance.buildPostBodyAlloc(
         allocator,
         topic,
         target_cid,
         body,
         inputs,
-    ) catch return;
+    );
     defer allocator.free(req_json);
 
     const resp = board_client.request(
@@ -200,7 +210,7 @@ fn cmdPost(
         MAX_BOARD_HTTP_BYTES,
     ) catch |err| {
         common.printApiError("Post message to board", err);
-        return failExit();
+        return err;
     };
     defer resp.deinit(allocator);
 
@@ -214,7 +224,7 @@ fn cmdPost(
         if (msg.len == 0 or msg[msg.len - 1] != '\n') {
             common.printStr("\n");
         }
-        return failExit();
+        return error.BoardRejected;
     }
     if (json_flag) {
         common.printStr(resp.body);
@@ -223,6 +233,14 @@ fn cmdPost(
     common.printFmt("✓ Posted to board [{s}] (target CID {d}).\n", .{
         topic, target_cid,
     });
+}
+
+fn cmdPost(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) void {
+    cmdPostImpl(allocator, client, args) catch common.failExit();
 }
 
 /// Formats Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -243,11 +261,11 @@ pub fn formatUtcIso8601(ts: i64, buf: *[20]u8) []const u8 {
     }) catch "1970-01-01T00:00:00Z";
 }
 
-fn cmdList(
+fn cmdListImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
-) void {
+) !void {
     var topic_opt: ?[]const u8 = null;
     var since_seq: u64 = 0;
     var parent_override: ?bool = null;
@@ -258,41 +276,58 @@ fn cmdList(
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(BoardOption, s) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        };
         switch (opt) {
             .@"--topic", .@"-t" => {
-                topic_opt = nextArgValue(args, &i, s) orelse return;
+                topic_opt = nextArgValue(args, &i, s) orelse
+                    return error.InvalidArgument;
             },
             .@"--since" => {
-                const ss = nextArgValue(args, &i, s) orelse return;
-                since_seq = std.fmt.parseInt(u64, ss, 10) catch 0;
+                const ss = nextArgValue(args, &i, s) orelse
+                    return error.InvalidArgument;
+                since_seq = std.fmt.parseInt(u64, ss, 10) catch {
+                    common.printFmt("Error: Invalid --since '{s}'.\n", .{ss});
+                    return error.InvalidArgument;
+                };
             },
             .@"--parent" => parent_override = true,
             .@"--local" => parent_override = false,
             .@"--port", .@"-p" => {
-                const ps = nextArgValue(args, &i, s) orelse return;
-                port = std.fmt.parseInt(u16, ps, 10) catch
-                    sysconfig.DEFAULT_BOARD_PORT;
+                const ps = nextArgValue(args, &i, s) orelse
+                    return error.InvalidArgument;
+                port = std.fmt.parseInt(u16, ps, 10) catch {
+                    common.printFmt("Error: Invalid port '{s}'.\n", .{ps});
+                    return error.InvalidArgument;
+                };
+                if (port == 0) return error.InvalidArgument;
             },
             .@"--json", .@"-j" => json_flag = true,
             .@"--timestamps", .@"-T" => show_ts = true,
-            else => {},
+            else => {
+                common.printFmt("Error: Option '{s}' invalid for list.\n", .{
+                    s,
+                });
+                return error.InvalidArgument;
+            },
         }
     }
 
     if (topic_opt) |t| {
         if (!board_store.isValidTopic(t)) {
             common.printFmt("Error: Invalid topic '{s}'.\n", .{t});
-            return failExit();
+            return error.InvalidTopic;
         }
     }
     const use_parent = parent_override orelse net_http.isHasParent(client);
     const path = if (topic_opt) |t|
-        allocator.print("/v1/messages?topic={s}&since={d}", .{
+        try allocator.print("/v1/messages?topic={s}&since={d}", .{
             t, since_seq,
-        }) catch return
+        })
     else
-        allocator.print("/v1/messages?since={d}", .{since_seq}) catch return;
+        try allocator.print("/v1/messages?since={d}", .{since_seq});
     defer allocator.free(path);
 
     const resp = board_client.request(
@@ -307,12 +342,12 @@ fn cmdList(
         MAX_BOARD_HTTP_BYTES,
     ) catch |err| {
         common.printApiError("Query message board", err);
-        return failExit();
+        return err;
     };
     defer resp.deinit(allocator);
     if (resp.status >= 400) {
         common.printFmt("Error: Board returned HTTP {d}.\n", .{resp.status});
-        return failExit();
+        return error.BoardRejected;
     }
     if (json_flag) {
         common.printStr(resp.body);
@@ -326,10 +361,7 @@ fn cmdList(
         resp.body,
         .{ .ignore_unknown_fields = true },
     ) catch {
-        const raw_s = common.sanitizeForTtyAlloc(
-            allocator,
-            resp.body,
-        ) catch return failExit();
+        const raw_s = try common.sanitizeForTtyAlloc(allocator, resp.body);
         defer allocator.free(raw_s);
         common.printStr(raw_s);
         common.printStr("\n");
@@ -363,13 +395,23 @@ fn cmdList(
     }
 }
 
+fn cmdList(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) void {
+    cmdListImpl(allocator, client, args) catch common.failExit();
+}
+
 pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (args.len == 0) return printBoardUsage();
     const allocator = std.heap.page_allocator;
-    const sub = std.meta.stringToEnum(
-        BoardSubcmd,
-        std.mem.span(args[0]),
-    ) orelse return printBoardUsage();
+    const sub_s = std.mem.span(args[0]);
+    const sub = std.meta.stringToEnum(BoardSubcmd, sub_s) orelse {
+        common.printFmt("Error: Unknown board subcommand '{s}'.\n", .{sub_s});
+        printBoardUsage();
+        return common.failExit();
+    };
 
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
     var daemon = false;
@@ -377,15 +419,25 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const s = std.mem.span(args[i]);
-            const opt = std.meta.stringToEnum(BoardOption, s) orelse continue;
+            const opt = std.meta.stringToEnum(BoardOption, s) orelse {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return common.failExit();
+            };
             switch (opt) {
                 .@"--daemon", .@"-d" => daemon = true,
                 .@"--port", .@"-p" => {
-                    const ps = nextArgValue(args, &i, s) orelse return;
-                    port = std.fmt.parseInt(u16, ps, 10) catch
-                        sysconfig.DEFAULT_BOARD_PORT;
+                    const ps = nextArgValue(args, &i, s) orelse
+                        return common.failExit();
+                    port = std.fmt.parseInt(u16, ps, 10) catch {
+                        common.printFmt("Error: Invalid port '{s}'.\n", .{ps});
+                        return common.failExit();
+                    };
+                    if (port == 0) return common.failExit();
                 },
-                else => {},
+                else => {
+                    common.printFmt("Error: Option '{s}' invalid.\n", .{s});
+                    return common.failExit();
+                },
             }
         }
     }
@@ -393,64 +445,15 @@ pub fn cmdBoard(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     switch (sub) {
         .post => cmdPost(allocator, client, args),
         .list => cmdList(allocator, client, args),
-        .trace => cmdTraceSubcmd(allocator, client, args),
+        .trace => board_admin.cmdTraceSubcmd(allocator, client, args),
         .status => board_admin.cmdStatus(allocator, client, args),
         .policy => board_admin.cmdPolicy(allocator, args),
         .serve => board_server.runServer(port, daemon) catch |err| {
             common.printApiError("Start message board server", err);
-            failExit();
+            common.failExit();
         },
         .help, .@"--help", .@"-h" => printBoardUsage(),
     }
-}
-
-fn cmdTraceSubcmd(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    args: []const [*:0]const u8,
-) void {
-    var tgt_opt: ?[]const u8 = null;
-    var dir: board_provenance.TraceDirection = .forward;
-    var parent_override: ?bool = null;
-    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
-    var json_flag = false;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        if (std.meta.stringToEnum(BoardOption, s)) |opt| {
-            switch (opt) {
-                .@"--forward" => dir = .forward,
-                .@"--backward" => dir = .backward,
-                .@"--parent" => parent_override = true,
-                .@"--local" => parent_override = false,
-                .@"--port", .@"-p" => {
-                    const ps = nextArgValue(args, &i, s) orelse return;
-                    port = std.fmt.parseInt(u16, ps, 10) catch
-                        sysconfig.DEFAULT_BOARD_PORT;
-                },
-                .@"--json", .@"-j" => json_flag = true,
-                else => {},
-            }
-        } else if (!std.mem.startsWith(u8, s, "-") and tgt_opt == null) {
-            tgt_opt = s;
-        }
-    }
-    const target = tgt_opt orelse {
-        common.printStr("Usage: dsx board trace <seq|hash> [options]\n");
-        return failExit();
-    };
-    board_provenance.cmdTrace(
-        allocator,
-        client,
-        target,
-        dir,
-        parent_override,
-        port,
-        json_flag,
-    ) catch |err| {
-        common.printApiError("Trace board provenance", err);
-        failExit();
-    };
 }
 
 test "board: missing flag argument rejected and submodules compile" {

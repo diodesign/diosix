@@ -216,17 +216,17 @@ pub fn applyBundleEntry(
     count: *usize,
     raw_key: []const u8,
     raw_val: []const u8,
-) void {
+) !void {
     const rel = unquote(raw_key);
     const hex = unquote(raw_val);
-    if (!isSafeBundleRelPath(rel) or !isValidSha384Hex(hex)) return;
+    if (!isSafeBundleRelPath(rel)) return error.InvalidBundlePath;
+    if (!isValidSha384Hex(hex)) return error.InvalidBundleDigest;
     for (entries[0..count.*]) |*e| {
         if (std.mem.eql(u8, e.path(), rel)) {
-            @memcpy(&e.sha384_hex, hex);
-            return;
+            return error.DuplicateBundleEntry;
         }
     }
-    if (count.* >= MAX_BUNDLE_FILES) return;
+    if (count.* >= MAX_BUNDLE_FILES) return error.TooManyBundleEntries;
     var item = &entries[count.*];
     item.* = .{};
     setFixedBuf(&item.path_buf, &item.path_len, rel);
@@ -467,4 +467,22 @@ test "charter/contract: principal audit detects missing LLM key and budget" {
     try t.expectEqualStrings("ops", ac.healthTopic());
     applyAgentKey(&ac, "health_topic", "mesh.health");
     try t.expectEqualStrings("mesh.health", ac.healthTopic());
+
+    // applyBundleEntry returns explicit errors on malformed/duplicate entries.
+    var ents: [MAX_BUNDLE_FILES]BundleDigestEntry = @splat(.{});
+    var cnt: usize = 0;
+    const valid_hex: [SHA384_HEX_LEN]u8 = @splat('a');
+    try t.expectError(
+        error.InvalidBundlePath,
+        applyBundleEntry(&ents, &cnt, "\"../evil\"", &valid_hex),
+    );
+    try t.expectError(
+        error.InvalidBundleDigest,
+        applyBundleEntry(&ents, &cnt, "\"RULES.md\"", "\"nothex\""),
+    );
+    try applyBundleEntry(&ents, &cnt, "\"RULES.md\"", &valid_hex);
+    try t.expectError(
+        error.DuplicateBundleEntry,
+        applyBundleEntry(&ents, &cnt, "\"RULES.md\"", &valid_hex),
+    );
 }

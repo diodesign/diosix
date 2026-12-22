@@ -16,7 +16,6 @@ const setBuf = common.setFixedBuf;
 
 pub const keyFingerprintHex = cache.keyFingerprintHex;
 pub const cacheFingerprintHex = cache.cacheFingerprintHex;
-pub const writeCache = cache.writeCache;
 pub const applyCachedModels = cache.applyCachedModels;
 pub const readCachedCatalogSummary = cache.readCachedCatalogSummary;
 
@@ -37,6 +36,8 @@ pub const ProbeSummary = struct {
     tier_replaced_lens: [4]usize = @splat(0),
     preview_buf: [1024]u8 = @splat(0),
     preview_len: usize = 0,
+    verified_override_buf: [128]u8 = @splat(0),
+    verified_override_len: usize = 0,
 
     pub fn model(self: *const ProbeSummary, i: usize) []const u8 {
         return if (i < 4) self.tier_models[i][0..self.tier_lens[i]] else "";
@@ -51,6 +52,10 @@ pub const ProbeSummary = struct {
 
     pub fn preview(self: *const ProbeSummary) []const u8 {
         return self.preview_buf[0..self.preview_len];
+    }
+
+    pub fn verifiedOverride(self: *const ProbeSummary) []const u8 {
+        return self.verified_override_buf[0..self.verified_override_len];
     }
 };
 
@@ -211,6 +216,11 @@ pub fn resolveCatalogTiers(
         const cur_m = cfg.model();
         const matched = findEntry(entries, cur_m);
         if (is_local or isAutoOrPreset(cur_m) or matched != null) {
+            setBuf(
+                &sum.verified_override_buf,
+                &sum.verified_override_len,
+                cur_m,
+            );
             for (0..4) |idx| {
                 const t = &cfg.tiers[idx];
                 if (is_local) {
@@ -432,4 +442,34 @@ test "agent/config/byom: parses pricing, remaps key allowlists, and caches" {
     );
     applyCachedModels(&cfg_local_re, lp);
     try t.expectEqualStrings("qwen3:8b", cfg_local_re.tierModel(.high));
+
+    // Explicit MODEL override past the 32-entry preview survives cache reload.
+    var big_cat: std.ArrayList(u8) = .empty;
+    defer big_cat.deinit(t.allocator);
+    try big_cat.appendSlice(t.allocator, "{\"data\":[");
+    for (0..40) |idx| {
+        if (idx > 0) try big_cat.append(t.allocator, ',');
+        try big_cat.print(
+            t.allocator,
+            "{{\"id\":\"v/m-{d:0>2}\",\"pricing\":" ++
+                "{{\"prompt\":\"0.000001\",\"completion\":\"0.000002\"}}}}",
+            .{idx},
+        );
+    }
+    try big_cat.appendSlice(t.allocator, "]}");
+    var cfg_ov = cfg_mod.AgentConfig.initDefaults();
+    defer cfg_ov.deinit();
+    cfg_ov.resolved_provider = .openrouter;
+    setBuf(&cfg_ov.api_key_buf, &cfg_ov.api_key_len, "sk-or-big");
+    setBuf(&cfg_ov.model_buf, &cfg_ov.model_len, "v/m-38");
+    const bp = ".zig-cache/test-big-models.toml";
+    defer _ = linux.unlink(bp);
+    _ = try applyProbeCatalogJson(t.allocator, &cfg_ov, big_cat.items, bp);
+    var cfg_ov_re = cfg_mod.AgentConfig.initDefaults();
+    defer cfg_ov_re.deinit();
+    cfg_ov_re.resolved_provider = .openrouter;
+    setBuf(&cfg_ov_re.api_key_buf, &cfg_ov_re.api_key_len, "sk-or-big");
+    setBuf(&cfg_ov_re.model_buf, &cfg_ov_re.model_len, "v/m-38");
+    applyCachedModels(&cfg_ov_re, bp);
+    try t.expectEqualStrings("v/m-38", cfg_ov_re.model());
 }

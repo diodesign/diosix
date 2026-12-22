@@ -121,25 +121,6 @@ pub fn buildInferRequestJsonWithHistory(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn buildInferRequestJson(
-    allocator: std.mem.Allocator,
-    system_prompt: []const u8,
-    user_prompt: []const u8,
-    lvl: ?ThinkingLevel,
-    max_out_tokens: u32,
-    format: []const u8,
-) ![]u8 {
-    return buildInferRequestJsonWithHistory(
-        allocator,
-        system_prompt,
-        &.{},
-        user_prompt,
-        lvl,
-        max_out_tokens,
-        format,
-    );
-}
-
 fn sumHistoryBytes(history: []const llm.ChatTurnMsg) usize {
     var total: usize = 0;
     for (history) |m| total +|= m.role.len +| m.content.len;
@@ -284,29 +265,6 @@ pub fn invokeTieredBackendForCaller(
         lvl,
         system_prompt,
         &.{},
-        user_prompt,
-        max_out_tokens,
-        format,
-    );
-}
-
-pub fn invokeTieredBackend(
-    allocator: std.mem.Allocator,
-    client: ?*api.DiosixClient,
-    cfg: *const cfg_mod.AgentConfig,
-    lvl: ThinkingLevel,
-    system_prompt: []const u8,
-    user_prompt: []const u8,
-    max_out_tokens: u32,
-    format: []const u8,
-) !InferBackendResult {
-    return invokeTieredBackendForCaller(
-        allocator,
-        client,
-        cfg,
-        common.CID_PARENT,
-        lvl,
-        system_prompt,
         user_prompt,
         max_out_tokens,
         format,
@@ -475,13 +433,54 @@ pub fn queryLocalGatewayOrDirect(
     );
 }
 
+pub const ChatMsg = struct {
+    role: []const u8 = "",
+    content: []const u8 = "",
+};
+
+pub fn collectLegacyChatMessages(
+    allocator: std.mem.Allocator,
+    messages: []const ChatMsg,
+    sys_out: *std.ArrayList(u8),
+    usr_out: *std.ArrayList(u8),
+    total_bytes_out: *usize,
+) !void {
+    var usr_count: usize = 0;
+    var single_usr_content: ?[]const u8 = null;
+    for (messages) |m| {
+        total_bytes_out.* +|= m.role.len +| m.content.len;
+        if (common.trimWhitespace(m.content).len == 0) continue;
+        if (std.mem.eql(u8, m.role, "system")) {
+            if (sys_out.items.len > 0) try sys_out.append(allocator, '\n');
+            try sys_out.appendSlice(allocator, m.content);
+            continue;
+        }
+        if (usr_count == 0 and std.mem.eql(u8, m.role, "user")) {
+            single_usr_content = m.content;
+        } else {
+            single_usr_content = null;
+        }
+        if (usr_out.items.len > 0) try usr_out.append(allocator, '\n');
+        const role_s = if (m.role.len > 0) m.role else "user";
+        const line = try allocator.print("{s}: {s}", .{ role_s, m.content });
+        defer allocator.free(line);
+        try usr_out.appendSlice(allocator, line);
+        usr_count += 1;
+    }
+    if (single_usr_content) |plain| {
+        usr_out.clearRetainingCapacity();
+        try usr_out.appendSlice(allocator, plain);
+    }
+}
+
 test "agent/gateway/backend: request formatting compiles cleanly" {
     _ = diversity;
     std.testing.refAllDecls(@This());
     const t = std.testing;
-    const rj = try buildInferRequestJson(
+    const rj = try buildInferRequestJsonWithHistory(
         t.allocator,
         "sys",
+        &.{},
         "hello",
         .medium,
         256,

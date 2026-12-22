@@ -34,6 +34,7 @@ pub fn buildProposerUserAlloc(
     ov: *const types.HarnessOverlay,
     traces: []const types.EvolveTrace,
     max_k: u8,
+    focus_problem: ?[]const u8,
 ) ![]u8 {
     const c_tag = try contractTagAlloc(a, client);
     defer a.free(c_tag);
@@ -47,8 +48,19 @@ pub fn buildProposerUserAlloc(
     errdefer out.deinit(a);
     try out.print(
         a,
-        "Active: model={s} domain={s} contract={s} (max_k={d})\n" ++
-            "Return {{\"candidates\":[{{\"problem_id\":\"P1|NEW\"," ++
+        "Active: model={s} domain={s} contract={s} (max_k={d})\n",
+        .{ st.active_model, st.active_domain, c_tag, max_k },
+    );
+    if (focus_problem) |fp| {
+        if (fp.len > 0) {
+            const fp_e = try types.xmlEscapeAlloc(a, fp);
+            defer a.free(fp_e);
+            try out.print(a, "Focus problem: {s}\n", .{fp_e});
+        }
+    }
+    try out.print(
+        a,
+        "Return {{\"candidates\":[{{\"problem_id\":\"P1|NEW\"," ++
             "\"root_cause\":\"...\",\"op\":\"retain|add|revise|replace|" ++
             "remove|none\",\"what\":\"...\",\"rule\":\"...\"," ++
             "\"files\":[\"ExecutionGatingInterlock\"]," ++
@@ -59,7 +71,7 @@ pub fn buildProposerUserAlloc(
             "add/revise if traces show actions_err>0 or unverified writes.\n" ++
             "<overlay>\n{s}</overlay>\n<sim_complete>\n{s}</sim_complete>\n" ++
             "<traces>\n",
-        .{ st.active_model, st.active_domain, c_tag, max_k, ov_js, sim_esc },
+        .{ ov_js, sim_esc },
     );
     for (traces) |tr| {
         const tj = try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(tr, .{})});

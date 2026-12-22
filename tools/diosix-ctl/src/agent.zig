@@ -132,14 +132,19 @@ pub fn parseLifecycleOptions(
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(AgentOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(AgentOption, s) orelse {
+            return error.UnknownOption;
+        };
         switch (opt) {
             .@"--daemon", .@"-d" => out.daemon = true,
             .@"--json", .@"-j" => {},
-            .@"--as-root" => if (accept_user_mode) {
+            .@"--as-root" => {
+                if (!accept_user_mode) return error.UnknownOption;
                 out.as_root = true;
             },
-            .@"--mode", .@"-m" => if (accept_user_mode and i + 1 < args.len) {
+            .@"--mode", .@"-m" => {
+                if (!accept_user_mode) return error.UnknownOption;
+                if (i + 1 >= args.len) return error.MissingOptionValue;
                 i += 1;
                 const ms = std.mem.span(args[i]);
                 out.mode_opt = std.meta.stringToEnum(
@@ -147,24 +152,24 @@ pub fn parseLifecycleOptions(
                     ms,
                 ) orelse return error.InvalidAgentUserMode;
             },
-            .@"--port", .@"-p" => if (accept_proxy and i + 1 < args.len) {
+            .@"--port", .@"-p" => {
+                if (!accept_proxy) return error.UnknownOption;
+                if (i + 1 >= args.len) return error.MissingOptionValue;
                 i += 1;
-                out.port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_LLM_PROXY_PORT;
+                const ps = std.mem.span(args[i]);
+                const p = std.fmt.parseInt(u16, ps, 10) catch
+                    return error.InvalidPort;
+                if (p == 0) return error.InvalidPort;
+                out.port = p;
             },
-            .@"--interval", .@"-i" => if (accept_user_mode and
-                i + 1 < args.len)
-            {
+            .@"--interval", .@"-i" => {
+                if (!accept_user_mode) return error.UnknownOption;
+                if (i + 1 >= args.len) return error.MissingOptionValue;
                 i += 1;
+                const iv_s = std.mem.span(args[i]);
                 // DSX-121: clamp poll interval to [1, 3600] to prevent spin.
-                const raw_iv = std.fmt.parseInt(
-                    u32,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch 5;
+                const raw_iv = std.fmt.parseInt(u32, iv_s, 10) catch
+                    return error.InvalidInterval;
                 out.interval_sec = std.math.clamp(raw_iv, 1, 3600);
             },
         }
@@ -189,8 +194,16 @@ pub fn cmdAgent(
     };
 
     const json_f = hasJsonFlag(args);
-    const opts = parseLifecycleOptions(sub, args) catch {
-        common.printStr("Error: '--mode' must be sudoer|non-sudoer|root.\n");
+    const opts = parseLifecycleOptions(sub, args) catch |err| {
+        const msg = switch (err) {
+            error.InvalidAgentUserMode => "'--mode' must be sudoer|" ++
+                "non-sudoer|root.",
+            error.InvalidPort => "Invalid '--port' value (expected 1..65535).",
+            error.InvalidInterval => "Invalid '--interval' integer.",
+            error.MissingOptionValue => "Missing value for agent option.",
+            else => "Unknown or unsupported agent option.",
+        };
+        common.printFmt("Error: {s}\n", .{msg});
         return admin.failExit();
     };
     const port = opts.port;
@@ -219,14 +232,16 @@ pub fn cmdAgent(
             admin.failExit();
         },
         .step => {
-            const has_p = @import("net/http.zig").isHasParent(client);
-            var cfg = config.loadAgentConfig(allocator, has_p);
-            defer cfg.deinit();
-            const eff = daemon_mod.resolveEffectiveMode(
-                &cfg,
-                mode_opt,
-                as_root,
-            );
+            const eff = blk: {
+                const has_p = @import("net/http.zig").isHasParent(client);
+                var cfg = config.loadAgentConfig(allocator, has_p);
+                defer cfg.deinit();
+                break :blk daemon_mod.resolveEffectiveMode(
+                    &cfg,
+                    mode_opt,
+                    as_root,
+                );
+            };
             daemon_mod.dropToAgentUserIfNeeded(client, eff) catch |e| {
                 common.printApiError("Drop agent privileges", e);
                 return admin.failExit();
@@ -266,14 +281,16 @@ pub fn cmdAgent(
             }
         },
         .start, .restart => {
-            const has_p = @import("net/http.zig").isHasParent(client);
-            var cfg = config.loadAgentConfig(allocator, has_p);
-            defer cfg.deinit();
-            const eff = daemon_mod.resolveEffectiveMode(
-                &cfg,
-                mode_opt,
-                as_root,
-            );
+            const eff = blk: {
+                const has_p = @import("net/http.zig").isHasParent(client);
+                var cfg = config.loadAgentConfig(allocator, has_p);
+                defer cfg.deinit();
+                break :blk daemon_mod.resolveEffectiveMode(
+                    &cfg,
+                    mode_opt,
+                    as_root,
+                );
+            };
             daemon_mod.startDaemon(
                 allocator,
                 client,
@@ -287,14 +304,16 @@ pub fn cmdAgent(
         },
         .stop => daemon_mod.cmdStop(json_f),
         .run => {
-            const has_p = @import("net/http.zig").isHasParent(client);
-            var cfg = config.loadAgentConfig(allocator, has_p);
-            defer cfg.deinit();
-            const eff = daemon_mod.resolveEffectiveMode(
-                &cfg,
-                mode_opt,
-                as_root,
-            );
+            const eff = blk: {
+                const has_p = @import("net/http.zig").isHasParent(client);
+                var cfg = config.loadAgentConfig(allocator, has_p);
+                defer cfg.deinit();
+                break :blk daemon_mod.resolveEffectiveMode(
+                    &cfg,
+                    mode_opt,
+                    as_root,
+                );
+            };
             if (daemon) {
                 daemon_mod.startDaemon(
                     allocator,
@@ -385,5 +404,15 @@ test "agent: subcommand enum and submodule declarations compile" {
     try std.testing.expectEqual(
         @as(u32, 3600),
         (try parseLifecycleOptions(.start, &big_iv)).interval_sec,
+    );
+    const bad_port = [_][*:0]const u8{ "proxy", "--port", "abc" };
+    try std.testing.expectError(
+        error.InvalidPort,
+        parseLifecycleOptions(.proxy, &bad_port),
+    );
+    const miss_mode = [_][*:0]const u8{ "start", "--mode" };
+    try std.testing.expectError(
+        error.MissingOptionValue,
+        parseLifecycleOptions(.start, &miss_mode),
     );
 }

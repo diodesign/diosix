@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const linux = std.os.linux;
 const common = @import("../../common.zig");
 const sysconfig = @import("../../sysconfig.zig");
@@ -36,10 +35,9 @@ pub const SiemFlag = enum {
     @"-h",
 };
 
-fn failMsg(msg: []const u8) noreturn {
+fn printSiemErr(msg: []const u8) error{SiemCliFailed} {
     common.printFmt("tripwire siem: {s}\n", .{msg});
-    if (!builtin.is_test) std.process.exit(1);
-    @panic("tripwire siem failure in test");
+    return error.SiemCliFailed;
 }
 
 fn printSiemHelp() void {
@@ -72,24 +70,25 @@ fn replaceDup(
     slot: *[]u8,
     val: []const u8,
     secret: bool,
-) void {
+) !void {
+    const dup = allocator.dupe(u8, val) catch
+        return printSiemErr("out of memory");
     if (slot.*.len > 0) {
         if (secret) std.crypto.secureZero(u8, slot.*);
         allocator.free(slot.*);
     }
-    slot.* = allocator.dupe(u8, val) catch failMsg("out of memory");
+    slot.* = dup;
 }
 
 fn takeNextArg(
     args: []const [*:0]const u8,
     i: *usize,
     name: []const u8,
-) []const u8 {
+) ![]const u8 {
     i.* += 1;
     if (i.* >= args.len) {
         common.printFmt("tripwire siem: {s} requires an argument\n", .{name});
-        if (!builtin.is_test) std.process.exit(1);
-        @panic("missing flag argument");
+        return error.SiemCliFailed;
     }
     return std.mem.span(args[i.*]);
 }
@@ -99,6 +98,14 @@ pub fn cmdSiem(
     args: []const [*:0]const u8,
     base_json: bool,
 ) void {
+    cmdSiemImpl(allocator, args, base_json) catch common.failExit();
+}
+
+fn cmdSiemImpl(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+    base_json: bool,
+) !void {
     var json_out = base_json;
     var status_mode = false;
     var reset_cursor = false;
@@ -118,8 +125,7 @@ pub fn cmdSiem(
         const arg = std.mem.span(args[i]);
         const fl = std.meta.stringToEnum(SiemFlag, arg) orelse {
             common.printFmt("tripwire siem: unknown flag: {s}\n", .{arg});
-            if (!builtin.is_test) std.process.exit(1);
-            return;
+            return error.SiemCliFailed;
         };
         switch (fl) {
             .@"--help", .@"-h" => {
@@ -133,61 +139,61 @@ pub fn cmdSiem(
             .@"--reset-cursor" => reset_cursor = true,
             .@"--all" => export_all = true,
             .@"--format" => {
-                const v = takeNextArg(args, &i, "--format");
+                const v = try takeNextArg(args, &i, "--format");
                 fmt_opt = std.meta.stringToEnum(SiemFormat, v) orelse
-                    failMsg("invalid --format value");
+                    return printSiemErr("invalid --format value");
             },
             .@"--since-seq" => {
-                const v = takeNextArg(args, &i, "--since-seq");
+                const v = try takeNextArg(args, &i, "--since-seq");
                 since_seq = std.fmt.parseInt(u64, v, 10) catch
-                    failMsg("invalid --since-seq integer");
+                    return printSiemErr("invalid --since-seq integer");
             },
             .@"--ocsf-out" => {
-                replaceDup(
+                try replaceDup(
                     allocator,
                     &cfg.ocsf_path,
-                    takeNextArg(args, &i, "--ocsf-out"),
+                    try takeNextArg(args, &i, "--ocsf-out"),
                     false,
                 );
             },
             .@"--cef-out" => {
-                replaceDup(
+                try replaceDup(
                     allocator,
                     &cfg.cef_path,
-                    takeNextArg(args, &i, "--cef-out"),
+                    try takeNextArg(args, &i, "--cef-out"),
                     false,
                 );
             },
             .@"--syslog" => {
-                replaceDup(
+                try replaceDup(
                     allocator,
                     &cfg.syslog_url,
-                    takeNextArg(args, &i, "--syslog"),
+                    try takeNextArg(args, &i, "--syslog"),
                     false,
                 );
             },
             .@"--webhook" => {
-                replaceDup(
+                try replaceDup(
                     allocator,
                     &cfg.webhook_url,
-                    takeNextArg(args, &i, "--webhook"),
+                    try takeNextArg(args, &i, "--webhook"),
                     false,
                 );
             },
             .@"--webhook-secret" => {
-                failMsg(
+                return printSiemErr(
                     "--webhook-secret in argv is forbidden; use " ++
                         "--webhook-secret-file or --webhook-secret-stdin",
                 );
             },
             .@"--webhook-secret-file" => {
-                const sf = takeNextArg(args, &i, "--webhook-secret-file");
+                const sf = try takeNextArg(args, &i, "--webhook-secret-file");
                 const raw = common.readBinaryFile(sf, 4096) catch
-                    failMsg("failed to read webhook secret file");
+                    return printSiemErr("failed to read webhook secret file");
                 defer common.zeroAndUnmapBinaryFile(raw);
                 const t = common.trimWhitespace(raw);
-                if (t.len == 0) failMsg("empty webhook secret file");
-                replaceDup(allocator, &cfg.webhook_secret, t, true);
+                if (t.len == 0) return printSiemErr("empty webhook secret");
+                try replaceDup(allocator, &cfg.webhook_secret, t, true);
             },
             .@"--webhook-secret-stdin" => {
                 var sbuf: [4096]u8 = undefined;
@@ -201,8 +207,10 @@ pub fn cmdSiem(
                     n += @intCast(rc);
                 }
                 const t = common.trimWhitespace(sbuf[0..n]);
-                if (t.len == 0) failMsg("empty webhook secret on stdin");
-                replaceDup(allocator, &cfg.webhook_secret, t, true);
+                if (t.len == 0) {
+                    return printSiemErr("empty webhook secret on stdin");
+                }
+                try replaceDup(allocator, &cfg.webhook_secret, t, true);
             },
             .@"--allow-insecure-transport" => cfg.allow_insecure = true,
         }
@@ -212,18 +220,22 @@ pub fn cmdSiem(
         common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
         var lk = common.FileLock.acquireExclusive(
             sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
-        ) catch failMsg("failed to acquire SIEM lock");
+        ) catch return printSiemErr("failed to acquire SIEM lock");
         defer lk.release();
         siem.writeCursorAtPath(sysconfig.TRIPWIRE_SIEM_CURSOR_PATH, 0) catch
-            failMsg("failed to reset siem.cursor");
+            return printSiemErr("failed to reset siem.cursor");
         common.printStr("SIEM cursor reset to 0\n");
         return;
     }
 
     if (fmt_opt) |fmt| {
-        const cur = siem.readCursorAtPath(sysconfig.TRIPWIRE_SIEM_CURSOR_PATH);
-        printFormattedEvents(
+        const cur = siem.minActiveCursor(
+            &cfg,
+            siem.readCursorsAtPath(sysconfig.TRIPWIRE_SIEM_CURSOR_PATH),
+        );
+        try printFormattedEventsAtPath(
             allocator,
+            sysconfig.TRIPWIRE_EVENTS_PATH,
             fmt,
             since_seq orelse (if (export_all) @as(u64, 0) else cur),
         );
@@ -238,7 +250,7 @@ pub fn cmdSiem(
     common.ensurePrivateParentDir(sysconfig.TRIPWIRE_SIEM_LOCK_PATH);
     var lk = common.FileLock.acquireExclusive(
         sysconfig.TRIPWIRE_SIEM_LOCK_PATH,
-    ) catch failMsg("failed to acquire SIEM lock");
+    ) catch return printSiemErr("failed to acquire SIEM lock");
     defer lk.release();
 
     const base_cur: ?siem.SinkCursors = if (export_all)
@@ -257,8 +269,7 @@ pub fn cmdSiem(
         common.printFmt("tripwire siem flush failed: {s}\n", .{
             @errorName(err),
         });
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return error.SiemCliFailed;
     };
 
     if (json_out) {
@@ -293,19 +304,22 @@ pub fn cmdSiem(
             },
         );
     }
-    if (s.sink_errors > 0 and !builtin.is_test) std.process.exit(1);
+    if (s.sink_errors > 0) return error.SiemCliFailed;
 }
 
-fn printFormattedEvents(
+/// Prints formatted ledger events after verifying chain integrity (`GAP-084`).
+pub fn printFormattedEventsAtPath(
     allocator: std.mem.Allocator,
+    events_path: []const u8,
     fmt: SiemFormat,
     since_seq: u64,
-) void {
-    var res = ledger.loadAndVerifyEventsAtPath(
-        allocator,
-        sysconfig.TRIPWIRE_EVENTS_PATH,
-    ) catch failMsg("failed to load tripwire ledger");
+) !void {
+    var res = ledger.loadAndVerifyEventsAtPath(allocator, events_path) catch
+        return printSiemErr("failed to load tripwire ledger");
     defer res.deinit(allocator);
+    if (!res.chain_valid) {
+        return printSiemErr("tripwire event ledger chain integrity failed");
+    }
     for (res.events.items) |ev| {
         if (ev.seq <= since_seq) continue;
         const line = switch (fmt) {
@@ -323,7 +337,10 @@ fn printSiemStatus(
     cfg: *const SiemConfig,
     json_out: bool,
 ) void {
-    const cur = siem.readCursorAtPath(sysconfig.TRIPWIRE_SIEM_CURSOR_PATH);
+    const cur = siem.minActiveCursor(
+        cfg,
+        siem.readCursorsAtPath(sysconfig.TRIPWIRE_SIEM_CURSOR_PATH),
+    );
     var res = ledger.loadAndVerifyEventsAtPath(
         allocator,
         sysconfig.TRIPWIRE_EVENTS_PATH,
@@ -366,22 +383,31 @@ fn printSiemStatus(
     }
 }
 
-test "siem cli enum flags parse and reject argv secret flag" {
-    try std.testing.expectEqual(
+test "siem cli enum flags parse, reject argv secret & fail on bad chain" {
+    const t = std.testing;
+    try t.expectEqual(
         SiemFlag.@"--flush",
         std.meta.stringToEnum(SiemFlag, "--flush").?,
     );
-    try std.testing.expectEqual(
+    try t.expectEqual(
         SiemFlag.@"--webhook-secret-stdin",
         std.meta.stringToEnum(SiemFlag, "--webhook-secret-stdin").?,
     );
-    try std.testing.expectEqual(
+    try t.expectEqual(
         SiemFlag.@"--allow-insecure-transport",
         std.meta.stringToEnum(SiemFlag, "--allow-insecure-transport").?,
     );
-    try std.testing.expectEqual(
+    try t.expectEqual(
         SiemFormat.ocsf,
         std.meta.stringToEnum(SiemFormat, "ocsf").?,
+    );
+    const bad_p = "/tmp/dsx-siem-cli-bad.jsonl";
+    _ = linux.unlink(bad_p);
+    defer _ = linux.unlink(bad_p);
+    try common.writePrivateFile(bad_p, "{\"seq\":1,\"tampered\":true}\n");
+    try t.expectError(
+        error.SiemCliFailed,
+        printFormattedEventsAtPath(t.allocator, bad_p, .ocsf, 0),
     );
     std.testing.refAllDecls(@This());
 }

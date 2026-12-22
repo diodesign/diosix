@@ -7,8 +7,8 @@ const std = @import("std");
 
 pub const TokenTag = enum {
     string,
+    unterminated_string,
     ident,
-    number,
     bracket_open,
     bracket_close,
     brace_open,
@@ -95,9 +95,10 @@ pub const ManifestLexer = struct {
                 self.cursor += 1;
                 const str_start = self.cursor;
                 while (self.cursor < self.source.len and
-                    self.source[self.cursor] != quote)
+                    self.source[self.cursor] != quote and
+                    self.source[self.cursor] != '\n')
                 {
-                    if (self.source[self.cursor] == '\\' and
+                    if (quote == '"' and self.source[self.cursor] == '\\' and
                         self.cursor + 1 < self.source.len)
                     {
                         self.cursor += 2;
@@ -110,9 +111,13 @@ pub const ManifestLexer = struct {
                     self.source[self.cursor] == quote)
                 {
                     self.cursor += 1;
+                    return .{
+                        .tag = .string,
+                        .val = self.source[str_start..str_end],
+                    };
                 }
                 return .{
-                    .tag = .string,
+                    .tag = .unterminated_string,
                     .val = self.source[str_start..str_end],
                 };
             },
@@ -152,4 +157,21 @@ test "manifest/lexer: tokenizes sections, strings, and comments" {
     const val = lex.next();
     try std.testing.expectEqual(TokenTag.string, val.tag);
     try std.testing.expectEqualStrings("diosix", val.val);
+
+    // GAP-086: single-quoted strings are literal (no backslash escapes) and
+    // unterminated strings at EOF/newline emit .unterminated_string.
+    var lit_lex = ManifestLexer.init("p = 'a\\'\n");
+    _ = lit_lex.next();
+    _ = lit_lex.next();
+    const lit_v = lit_lex.next();
+    try std.testing.expectEqual(TokenTag.string, lit_v.tag);
+    try std.testing.expectEqualStrings("a\\", lit_v.val);
+
+    var eof_lex = ManifestLexer.init("p = \"unterminated");
+    _ = eof_lex.next();
+    _ = eof_lex.next();
+    try std.testing.expectEqual(
+        TokenTag.unterminated_string,
+        eof_lex.next().tag,
+    );
 }

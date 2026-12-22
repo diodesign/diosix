@@ -18,6 +18,7 @@ const andon = @import("andon.zig");
 const ids = @import("ids.zig");
 
 pub const WATCHDOG_PID_PATH = "/run/diosix/watchdog.pid";
+pub const WATCHDOG_LOCK_PATH = "/run/diosix/watchdog.lock";
 pub const WATCHDOG_LOG_PATH = "/var/log/diosix-watchdog.log";
 pub const TRAP_POLL_INTERVAL_MS: u64 = 250;
 pub const IDS_SCAN_INTERVAL_SEC: i64 = 2;
@@ -52,16 +53,25 @@ fn sleepMs(ms: u64) void {
 }
 
 fn daemonizeWatchdog() !bool {
-    if (net_http.isPidFileRunning(WATCHDOG_PID_PATH) != null) return false;
     common.ensurePrivateParentDir(WATCHDOG_PID_PATH);
     common.ensurePrivateParentDir(WATCHDOG_LOG_PATH);
-
-    const pid_s: isize = @bitCast(linux.fork());
-    if (pid_s < 0) return error.ForkFailed;
-    if (pid_s > 0) {
-        net_http.writePidFile(WATCHDOG_PID_PATH, @intCast(pid_s));
+    var lk = try common.FileLock.acquireExclusive(WATCHDOG_LOCK_PATH);
+    if (net_http.isPidFileRunning(WATCHDOG_PID_PATH) != null) {
+        lk.release();
         return false;
     }
+
+    const pid_s: isize = @bitCast(linux.fork());
+    if (pid_s < 0) {
+        lk.release();
+        return error.ForkFailed;
+    }
+    if (pid_s > 0) {
+        net_http.writePidFile(WATCHDOG_PID_PATH, @intCast(pid_s));
+        lk.release();
+        return false;
+    }
+    lk.release();
 
     _ = linux.setsid();
     const nfd_s: isize = @bitCast(linux.open(
@@ -119,8 +129,12 @@ pub fn runWatchdogLoop(
         if (!am_child) return;
     } else {
         common.ensurePrivateParentDir(WATCHDOG_PID_PATH);
+        var lk = try common.FileLock.acquireExclusive(WATCHDOG_LOCK_PATH);
+        defer lk.release();
+        if (net_http.isPidFileRunning(WATCHDOG_PID_PATH) != null) return;
         net_http.writePidFile(WATCHDOG_PID_PATH, linux.getpid());
     }
+    defer _ = linux.unlink(WATCHDOG_PID_PATH);
     stop_requested.store(false, .release);
     installStopHandlers();
 
@@ -197,7 +211,12 @@ pub fn cmdWatchdog(
     args: []const [*:0]const u8,
 ) !void {
     const allocator = std.heap.page_allocator;
+    if (args.len == 0) {
+        printUsage();
+        return;
+    }
     var json_out = false;
+    var serve_req = false;
     var daemon = false;
     var once = false;
     var status = false;
@@ -208,12 +227,16 @@ pub fn cmdWatchdog(
             continue;
         }
         const act = std.meta.stringToEnum(WatchdogAction, s) orelse {
+            common.printFmt("watchdog: unknown option '{s}'\n", .{s});
             printUsage();
-            return;
+            return common.failExit();
         };
         switch (act) {
-            .serve => {},
-            .@"--daemon" => daemon = true,
+            .serve => serve_req = true,
+            .@"--daemon" => {
+                serve_req = true;
+                daemon = true;
+            },
             .@"--once" => once = true,
             .status => status = true,
             .help, .@"--help", .@"-h" => {
@@ -239,6 +262,10 @@ pub fn cmdWatchdog(
                 .{ st.traps, st.ids_alerts },
             );
         }
+        return;
+    }
+    if (!serve_req) {
+        printUsage();
         return;
     }
     try runWatchdogLoop(allocator, client, daemon);

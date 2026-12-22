@@ -15,6 +15,9 @@ max_simultaneous_unit_termination_pct = 33
 forbid_zero_replicas = true
 forbid_unratified_encryption = true
 
+[invariants.isolation."sensor-node"]
+allow_wan_egress = false
+
 [contract.principal_provides]
 llm_provider_configured = true
 min_daily_tokens = 5000
@@ -31,4 +34,3 @@ target_instances = 1
 max_instances = 2
 vcpus = 1
 ram = "192M"
-allow_wan_egress = false

@@ -138,6 +138,9 @@ pub fn parseCharterTomlInto(
             )) {
                 section = .isolation_unit;
                 const uname = unquote(header["invariants.isolation.".len..]);
+                if (uname.len == 0 or uname.len > MAX_UNIT_ID_LEN) {
+                    return error.InvalidUnitId;
+                }
                 setFixedBuf(&iso_unit_buf, &iso_unit_len, uname);
                 // DSX-100: fail closed instead of dropping > 16 units.
                 if (charter.findOrCreateUnit(
@@ -185,7 +188,7 @@ pub fn parseCharterTomlInto(
                 key,
                 val,
             ),
-            .bundle => contract.applyBundleEntry(
+            .bundle => try contract.applyBundleEntry(
                 &charter.bundle_files,
                 &charter.bundle_file_count,
                 key,
@@ -353,4 +356,21 @@ test "charter/toml: rejects duplicate sig, duplicate unit, and bad sections" {
         error.TooManyCharterUnits,
         parseCharterToml(many.items),
     );
+
+    // Unit IDs > 64 bytes return error.InvalidUnitId instead of truncating.
+    const long_a: [65]u8 = @splat('a');
+    const long_id_unit = "[charter]\nquorum = { required = 2, total = 3 }\n" ++
+        "[[units]]\nid = \"" ++ long_a ++ "\"\n";
+    try t.expectError(error.InvalidUnitId, parseCharterToml(long_id_unit));
+
+    const long_b: [65]u8 = @splat('b');
+    const long_id_iso = "[charter]\nquorum = { required = 2, total = 3 }\n" ++
+        "[invariants.isolation.\"" ++ long_b ++ "\"]\n" ++
+        "allow_wan_egress = false\n";
+    try t.expectError(error.InvalidUnitId, parseCharterToml(long_id_iso));
+
+    const bad_bundle =
+        "[charter]\nquorum = { required = 2, total = 3 }\n" ++
+        "[bundle]\n\"../bad\" = \"deadbeef\"\n";
+    try t.expectError(error.InvalidBundlePath, parseCharterToml(bad_bundle));
 }

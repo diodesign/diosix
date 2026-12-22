@@ -6,6 +6,7 @@
 const std = @import("std");
 const api = @import("../../api.zig");
 const common = @import("../../common.zig");
+const net_http = @import("../../net/http.zig");
 const enroll = @import("../enroll.zig");
 const protocol = @import("../protocol.zig");
 const sysconfig = @import("../../sysconfig.zig");
@@ -18,6 +19,7 @@ pub const STATUS_CACHE_TTL_SEC: i64 = 5;
 pub const SWARM_HEADER_TIMEOUT_SEC: i64 = 5;
 
 const MAX_TRACKED_IPS: usize = 64;
+const MAX_SIGNED_CACHE_SLOTS: usize = 8;
 const LOOPBACK_IPV4_BE: u32 = std.mem.nativeToBig(u32, 0x7f00_0001);
 
 const IpSlot = struct {
@@ -27,22 +29,8 @@ const IpSlot = struct {
     active_conns: u16 = 0,
 };
 
-const SpinLock = struct {
-    locked: std.atomic.Value(bool) = .init(false),
-
-    fn lock(self: *SpinLock) void {
-        while (self.locked.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    fn unlock(self: *SpinLock) void {
-        self.locked.store(false, .release);
-    }
-};
-
 pub const SwarmLimiter = struct {
-    mu: SpinLock = .{},
+    mu: net_http.Mutex = .{},
     total_active: usize = 0,
     slots: [MAX_TRACKED_IPS]IpSlot = @splat(.{}),
 
@@ -53,8 +41,8 @@ pub const SwarmLimiter = struct {
         const win_ms: i64 = RATE_WINDOW_SEC * 1000;
 
         var idx_opt: ?usize = null;
-        var oldest_idx: usize = 0;
-        var oldest_ms: i64 = std.math.maxInt(i64);
+        var expired_opt: ?usize = null;
+        var oldest_exp_ms: i64 = std.math.maxInt(i64);
         for (&self.slots, 0..) |*s, idx| {
             if (s.ip_be == ip_be) {
                 idx_opt = idx;
@@ -62,12 +50,16 @@ pub const SwarmLimiter = struct {
             }
             if (s.ip_be == 0 and idx_opt == null) {
                 idx_opt = idx;
-            } else if (s.active_conns == 0 and s.window_start_ms < oldest_ms) {
-                oldest_ms = s.window_start_ms;
-                oldest_idx = idx;
+            } else if (s.active_conns == 0 and
+                (now_ms < s.window_start_ms or
+                    (now_ms - s.window_start_ms) >= win_ms) and
+                s.window_start_ms < oldest_exp_ms)
+            {
+                oldest_exp_ms = s.window_start_ms;
+                expired_opt = idx;
             }
         }
-        const slot_idx = idx_opt orelse oldest_idx;
+        const slot_idx = idx_opt orelse expired_opt orelse return false;
         const slot = &self.slots[slot_idx];
         if (slot.ip_be != ip_be) {
             if (slot.active_conns > 0) return false;
@@ -104,50 +96,58 @@ pub const SwarmLimiter = struct {
     }
 };
 
+const SignedCacheSlot = struct {
+    peer_ip: u32 = 0,
+    ts_ms: i64 = 0,
+    body: ?[]u8 = null,
+};
+
 pub const StatusCache = struct {
-    mu: SpinLock = .{},
+    mu: net_http.Mutex = .{},
     pub_ts_ms: i64 = 0,
     pub_body: ?[]u8 = null,
-    signed_ts_ms: i64 = 0,
-    signed_peer_ip: u32 = 0,
-    signed_body: ?[]u8 = null,
-
-    pub fn deinit(self: *StatusCache, allocator: std.mem.Allocator) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        if (self.pub_body) |b| allocator.free(b);
-        if (self.signed_body) |b| allocator.free(b);
-        self.pub_body = null;
-        self.signed_body = null;
-    }
+    signed_slots: [MAX_SIGNED_CACHE_SLOTS]SignedCacheSlot = @splat(.{}),
 
     /// Returns a cloned lightweight discovery status JSON (no ML-DSA-87 sign
-    /// per GET, no stake/peer inventory leak) cached for 5s.
+    /// per GET, no stake/peer inventory leak) cached for 5s. Mutex is never
+    /// held across crypto or file I/O.
     pub fn getPublicStatusAlloc(
         self: *StatusCache,
         allocator: std.mem.Allocator,
         client: *api.DiosixClient,
         now_ms: i64,
     ) ![]u8 {
-        self.mu.lock();
-        defer self.mu.unlock();
         const ttl_ms: i64 = STATUS_CACHE_TTL_SEC * 1000;
-        if (self.pub_body) |cached| {
-            if (now_ms >= self.pub_ts_ms and
-                (now_ms - self.pub_ts_ms) < ttl_ms)
-            {
-                return allocator.dupe(u8, cached);
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.pub_body) |cached| {
+                if (now_ms >= self.pub_ts_ms and
+                    (now_ms - self.pub_ts_ms) < ttl_ms)
+                {
+                    return allocator.dupe(u8, cached);
+                }
             }
         }
         const fresh = try buildPublicDiscoveryJson(allocator, client);
-        if (self.pub_body) |old| allocator.free(old);
-        self.pub_body = fresh;
-        self.pub_ts_ms = now_ms;
-        return allocator.dupe(u8, fresh);
+        errdefer allocator.free(fresh);
+        const dup = try allocator.dupe(u8, fresh);
+        errdefer allocator.free(dup);
+
+        var old_to_free: ?[]u8 = null;
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            old_to_free = self.pub_body;
+            self.pub_body = fresh;
+            self.pub_ts_ms = now_ms;
+        }
+        if (old_to_free) |old| allocator.free(old);
+        return dup;
     }
 
-    /// Returns a cloned signed self-record JSON cached for enrolled peers so
-    /// repeated GETs never trigger per-request ML-DSA-87 CPU exhaustion.
+    /// Returns a cloned signed self-record JSON cached per peer IP so
+    /// multiple peers polling GET never thrash or block under the mutex.
     pub fn getSignedStatusAlloc(
         self: *StatusCache,
         allocator: std.mem.Allocator,
@@ -156,15 +156,19 @@ pub const StatusCache = struct {
         peer_ip_be: u32,
         now_ms: i64,
     ) ![]u8 {
-        self.mu.lock();
-        defer self.mu.unlock();
         const ttl_ms: i64 = STATUS_CACHE_TTL_SEC * 1000;
-        if (self.signed_body) |cached| {
-            if (self.signed_peer_ip == peer_ip_be and
-                now_ms >= self.signed_ts_ms and
-                (now_ms - self.signed_ts_ms) < ttl_ms)
-            {
-                return allocator.dupe(u8, cached);
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            for (&self.signed_slots) |*slot| {
+                if (slot.body) |cached| {
+                    if (slot.peer_ip == peer_ip_be and
+                        now_ms >= slot.ts_ms and
+                        (now_ms - slot.ts_ms) < ttl_ms)
+                    {
+                        return allocator.dupe(u8, cached);
+                    }
+                }
             }
         }
         const fresh = try protocol.buildSignedSelfRecordJson(
@@ -173,11 +177,39 @@ pub const StatusCache = struct {
             port,
             peer_ip_be,
         );
-        if (self.signed_body) |old| allocator.free(old);
-        self.signed_body = fresh;
-        self.signed_peer_ip = peer_ip_be;
-        self.signed_ts_ms = now_ms;
-        return allocator.dupe(u8, fresh);
+        errdefer allocator.free(fresh);
+        const dup = try allocator.dupe(u8, fresh);
+        errdefer allocator.free(dup);
+
+        var old_to_free: ?[]u8 = null;
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            var target_idx: usize = 0;
+            var oldest_ts: i64 = std.math.maxInt(i64);
+            for (&self.signed_slots, 0..) |*slot, idx| {
+                if (slot.body != null and slot.peer_ip == peer_ip_be) {
+                    target_idx = idx;
+                    break;
+                }
+                if (slot.body == null) {
+                    target_idx = idx;
+                    break;
+                }
+                if (slot.ts_ms < oldest_ts) {
+                    oldest_ts = slot.ts_ms;
+                    target_idx = idx;
+                }
+            }
+            old_to_free = self.signed_slots[target_idx].body;
+            self.signed_slots[target_idx] = .{
+                .peer_ip = peer_ip_be,
+                .ts_ms = now_ms,
+                .body = fresh,
+            };
+        }
+        if (old_to_free) |old| allocator.free(old);
+        return dup;
     }
 };
 
@@ -205,21 +237,36 @@ fn buildPublicDiscoveryJson(
 }
 
 /// Returns true iff `peer_ip_be` is loopback (`127.0.0.1`) or matches an
-/// actively tracked enrolled peer endpoint in `peers_path`.
-pub fn isEnrolledPeerIpAtPath(
+/// actively tracked, non-stale enrolled peer endpoint in `peers_path`.
+pub fn isEnrolledPeerIpAtPathNow(
     allocator: std.mem.Allocator,
     peers_path: []const u8,
     peer_ip_be: u32,
+    now_ts: i64,
 ) bool {
     if (peer_ip_be == LOOPBACK_IPV4_BE) return true;
     const parsed = protocol.loadPeersAtPathAlloc(allocator, peers_path) catch
         return false;
     defer parsed.deinit();
     for (parsed.value) |p| {
+        if (protocol.isPeerStale(p, now_ts)) continue;
         const ep = enroll.parseEndpointIpv4Port(p.endpoint) orelse continue;
         if (ep.ip_be == peer_ip_be) return true;
     }
     return false;
+}
+
+pub fn isEnrolledPeerIpAtPath(
+    allocator: std.mem.Allocator,
+    peers_path: []const u8,
+    peer_ip_be: u32,
+) bool {
+    return isEnrolledPeerIpAtPathNow(
+        allocator,
+        peers_path,
+        peer_ip_be,
+        protocol.nowUnixSec(),
+    );
 }
 
 pub fn isEnrolledPeerIp(allocator: std.mem.Allocator, peer_ip_be: u32) bool {
@@ -282,4 +329,33 @@ test "DSX-095: per-IP rate limit, concurrency caps, and tally query parser" {
         error.InvalidProposalHash,
         parseTallyProposalQuery(&good_path),
     );
+
+    // Full limiter table MUST NOT evict unexpired slots.
+    var full_lim = SwarmLimiter{};
+    for (0..MAX_TRACKED_IPS) |idx| {
+        const ip = std.mem.nativeToBig(
+            u32,
+            0x0a00_0201 + @as(u32, @intCast(idx)),
+        );
+        try t.expect(full_lim.tryAcquireAt(ip, 5000));
+        full_lim.release(ip);
+    }
+    const extra_ip = std.mem.nativeToBig(u32, 0x0a00_0999);
+    try t.expect(!full_lim.tryAcquireAt(extra_ip, 5000));
+    try t.expect(
+        full_lim.tryAcquireAt(extra_ip, 5000 + RATE_WINDOW_SEC * 1000),
+    );
+    full_lim.release(extra_ip);
+
+    // Stale peer IP MUST NOT be considered enrolled.
+    const pf = ".zig-cache/test-limit-stale-peers.json";
+    _ = std.os.linux.unlink(pf);
+    defer _ = std.os.linux.unlink(pf);
+    try common.writeFile(
+        pf,
+        "[{\"endpoint\":\"10.0.2.55:8486\",\"local_seen_ts\":1000}]",
+    );
+    const peer_ip = std.mem.nativeToBig(u32, 0x0a00_0237);
+    try t.expect(isEnrolledPeerIpAtPathNow(t.allocator, pf, peer_ip, 1050));
+    try t.expect(!isEnrolledPeerIpAtPathNow(t.allocator, pf, peer_ip, 1500));
 }

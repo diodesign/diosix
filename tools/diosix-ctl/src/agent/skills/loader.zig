@@ -132,10 +132,14 @@ pub fn readRegularFileNoFollowStrict(
 
     const cap: usize = @intCast(st.size);
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
     try out.ensureTotalCapacity(allocator, cap + 1);
 
     var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const n_s: isize = @bitCast(linux.read(fd, &chunk, chunk.len));
         if (n_s == E_INTR) continue;
@@ -267,21 +271,30 @@ pub fn freeSkills(allocator: std.mem.Allocator, items: []SkillEntry) void {
     allocator.free(items);
 }
 
+const FoundSkillDir = struct {
+    fd: i32,
+    source: SkillSource,
+};
+
 fn findSkillDirFd(
     builtin_dir: []const u8,
     mission_dir: []const u8,
     name: []const u8,
-) !i32 {
+) !FoundSkillDir {
     if (!skills.isValidSkillName(name)) return error.InvalidSkillName;
     if (openDirNoFollow(linux.AT.FDCWD, builtin_dir)) |bfd| {
         defer _ = linux.close(bfd);
-        if (openDirNoFollow(bfd, name)) |sfd| return sfd else |_| {}
+        if (openDirNoFollow(bfd, name)) |sfd| {
+            return .{ .fd = sfd, .source = .builtin };
+        } else |_| {}
     } else |_| {}
 
     if (!skills.isReservedPlatformSkill(name)) {
         if (openDirNoFollow(linux.AT.FDCWD, mission_dir)) |mfd| {
             defer _ = linux.close(mfd);
-            if (openDirNoFollow(mfd, name)) |sfd| return sfd else |_| {}
+            if (openDirNoFollow(mfd, name)) |sfd| {
+                return .{ .fd = sfd, .source = .mission };
+            } else |_| {}
         } else |_| {}
     }
     return error.FileNotFound;
@@ -298,20 +311,16 @@ pub fn readSkillFromDirs(
     if (!skills.isSkillAllowedByCsv(name, allowed_csv)) {
         return error.AccessDenied;
     }
-    const sfd = try findSkillDirFd(builtin_dir, mission_dir, name);
-    defer _ = linux.close(sfd);
+    const found = try findSkillDirFd(builtin_dir, mission_dir, name);
+    defer _ = linux.close(found.fd);
     const raw = try readRegularFileNoFollow(
         allocator,
-        sfd,
+        found.fd,
         "SKILL.md",
         MAX_SKILL_BODY_BYTES,
     );
     defer allocator.free(raw);
-    const src: SkillSource = if (skills.isReservedPlatformSkill(name))
-        .builtin
-    else
-        .mission;
-    return skills.parseSkillMd(allocator, name, raw, src);
+    return skills.parseSkillMd(allocator, name, raw, found.source);
 }
 
 pub fn readSkillRefFromDirs(
@@ -327,8 +336,9 @@ pub fn readSkillRefFromDirs(
         return error.AccessDenied;
     }
     if (!skills.isSafeSubpath(rel_subpath)) return error.InvalidPath;
-    const sfd = try findSkillDirFd(builtin_dir, mission_dir, name);
-    defer _ = linux.close(sfd);
+    const found = try findSkillDirFd(builtin_dir, mission_dir, name);
+    defer _ = linux.close(found.fd);
+    const sfd = found.fd;
 
     const last_slash = std.mem.lastIndexOfScalar(u8, rel_subpath, '/') orelse
         return error.InvalidPath;
@@ -396,6 +406,15 @@ test "skills/loader: openat O_NOFOLLOW rejects symlinks" {
     );
     defer freeSkills(alloc, list);
     try t.expectEqual(@as(usize, 1), list.len);
+    var sk = try readSkillFromDirs(
+        alloc,
+        root_dir ++ "/builtin",
+        root_dir ++ "/missing",
+        "demo-skill",
+        "*",
+    );
+    defer sk.deinit(alloc);
+    try t.expectEqual(SkillSource.builtin, sk.source);
     // Leaf symlink blocked.
     try t.expectError(
         error.SymlinkBlocked,

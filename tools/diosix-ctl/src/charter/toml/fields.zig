@@ -134,15 +134,6 @@ pub fn applyIsolationKeyTracked(
     }
 }
 
-pub fn applyIsolationKey(
-    u: *WorkloadUnit,
-    key: []const u8,
-    val: []const u8,
-) void {
-    var dummy: u8 = 0;
-    applyIsolationKeyTracked(u, &dummy, key, val);
-}
-
 fn checkUnitIsoNotLoosened(
     u: *const WorkloadUnit,
     iso_mask: u8,
@@ -229,6 +220,9 @@ pub fn applyUnitKey(
     };
     switch (k) {
         .id => {
+            if (val.len == 0 or val.len > charter_mod.MAX_UNIT_ID_LEN) {
+                return error.InvalidUnitId;
+            }
             // DSX-100: forbid repeated id key inside one [[units]] block and
             // scan all 0..unit_count slots (skipping idx) for duplicates.
             if (unit_has_id.*) return error.DuplicateUnitId;
@@ -420,6 +414,8 @@ test "charter/toml/fields: parses clamped sizes and inline fields" {
         parseInlineIntField("{ min = 1, max = 3 }", "max"),
     );
     var u = WorkloadUnit{};
-    applyIsolationKey(&u, "confidential_memory", "true");
+    var mask: u8 = 0;
+    applyIsolationKeyTracked(&u, &mask, "confidential_memory", "true");
     try t.expect(u.confidential_memory);
+    try t.expect((mask & ISO_BIT_CONF) != 0);
 }

@@ -209,6 +209,7 @@ pub fn logPlanSnippet(
         .ACCMODE = .WRONLY,
         .CREAT = true,
         .APPEND = true,
+        .NOFOLLOW = true,
         .CLOEXEC = true,
     };
     const fd_s: isize = @bitCast(linux.open(lp.ptr, fl, 0o600));

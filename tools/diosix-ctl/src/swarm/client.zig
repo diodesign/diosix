@@ -10,15 +10,23 @@ const charter_crypto = @import("../charter/crypto.zig");
 const charter_ops = @import("../charter/ops.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
-const passkey = @import("../passkey.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
+const trust = @import("client/trust.zig");
 const enroll = @import("enroll.zig");
 const fencing = @import("fencing.zig");
 const protocol = @import("protocol.zig");
 
 const MAX_SWARM_REQ_BYTES: usize = 256 * 1024;
-const MAX_PRINCIPAL_PUB_BYTES: usize = 32 * 1024;
+
+pub const checkPrincipalMatchesWithTrustAtPath =
+    trust.checkPrincipalMatchesWithTrustAtPath;
+pub const checkPrincipalMatchesWithTrust =
+    trust.checkPrincipalMatchesWithTrust;
+pub const checkPrincipalMatches = trust.checkPrincipalMatches;
+const decodeTrustedPrincipalBytes = trust.decodeTrustedPrincipalBytes;
+const resolveTrustedPrincipalKeyAtPath =
+    trust.resolveTrustedPrincipalKeyAtPath;
 
 pub const JoinResponse = struct {
     peer: protocol.SwarmPeerRecord,
@@ -36,76 +44,6 @@ pub fn freeJoinResponse(alloc: std.mem.Allocator, r: JoinResponse) void {
     alloc.free(r.peer.enroll_sig);
     alloc.free(r.peer.signature);
     alloc.free(r.active_toml);
-}
-
-pub fn checkPrincipalMatchesWithTrust(
-    client: *api.DiosixClient,
-    peer: *const protocol.SwarmPeerRecord,
-    trusted_principal_hex: ?[]const u8,
-) !bool {
-    var sealed_pk_hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
-    var expected_pk: ?[]const u8 = null;
-    const m_opt = client.getMission(null) catch |err| blk: {
-        if (client.dev_fd != null and err != error.NotSupported) {
-            return err;
-        }
-        break :blk null;
-    };
-    if (m_opt) |m| {
-        if (m.is_sealed != 0 and m.has_pubkey != 0) {
-            expected_pk = common.bytesToHex(
-                &m.principal_pubkey,
-                &sealed_pk_hex,
-            );
-        }
-    }
-    if (expected_pk == null) expected_pk = trusted_principal_hex;
-    const exp = expected_pk orelse return true;
-    if (peer.principal_pubkey.len == 0) {
-        return peer.charter_version == 0 and
-            peer.eligible_stake_pages == 0 and
-            peer.approved_stake_pages == 0 and
-            peer.rejected_stake_pages == 0;
-    }
-    return std.mem.eql(u8, exp, peer.principal_pubkey);
-}
-
-pub fn checkPrincipalMatches(
-    client: *api.DiosixClient,
-    peer: *const protocol.SwarmPeerRecord,
-) !bool {
-    return checkPrincipalMatchesWithTrust(client, peer, null);
-}
-
-fn decodeTrustedPrincipalBytes(
-    hex_raw: []const u8,
-) ![api.MISSION_PUBKEY_LEN]u8 {
-    const trimmed = common.trimWhitespace(hex_raw);
-    if (!enroll.isValidHexOfLen(trimmed, api.MISSION_PUBKEY_LEN * 2)) {
-        return error.InvalidTrustedPrincipal;
-    }
-    var out: [api.MISSION_PUBKEY_LEN]u8 = undefined;
-    const dec = passkey.hexToBytes(trimmed, &out) orelse
-        return error.InvalidTrustedPrincipal;
-    if (dec.len != api.MISSION_PUBKEY_LEN) return error.InvalidTrustedPrincipal;
-    return out;
-}
-
-fn resolveTrustedPrincipalKey(
-    explicit_hex: ?[]const u8,
-) !?[api.MISSION_PUBKEY_LEN]u8 {
-    if (explicit_hex) |eh| {
-        return try decodeTrustedPrincipalBytes(eh);
-    }
-    const raw = common.readBinaryFile(
-        sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
-        MAX_PRINCIPAL_PUB_BYTES,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer common.unmapBinaryFile(raw);
-    return try decodeTrustedPrincipalBytes(raw);
 }
 
 pub const JoinVerifyPaths = struct {
@@ -158,14 +96,14 @@ pub fn processJoinResponseAtPaths(
         trusted_principal_hex,
         paths.allowlist_path,
         paths.principal_pub_path,
-        paths.peers_path,
     );
     if (!enrolled) return error.PeerNotEnrolled;
 
-    if (!try checkPrincipalMatchesWithTrust(
+    if (!try checkPrincipalMatchesWithTrustAtPath(
         client,
         &p_rec,
         trusted_principal_hex,
+        paths.principal_pub_path,
     )) {
         return error.PrincipalMismatch;
     }
@@ -196,7 +134,10 @@ pub fn processJoinResponseAtPaths(
             break :blk std.mem.zeroes(api.MissionArgs);
         };
         if (cur_m.is_sealed == 0) {
-            if (try resolveTrustedPrincipalKey(trusted_principal_hex)) |tpk| {
+            if (try resolveTrustedPrincipalKeyAtPath(
+                trusted_principal_hex,
+                paths.principal_pub_path,
+            )) |tpk| {
                 const rem_c = try allocator.create(charter.ParsedCharter);
                 defer allocator.destroy(rem_c);
                 try charter.parseCharterTomlInto(
@@ -343,6 +284,7 @@ pub fn joinPeerEndpoint(
 }
 
 test "DSX-013: join client rejects unenrolled responder & key mismatch" {
+    _ = trust;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;

@@ -92,30 +92,43 @@ pub fn bundleHasSignedEntry(
 pub fn resolveProfileForVmName(
     allocator: std.mem.Allocator,
     vm_name: []const u8,
+    is_steward: bool,
     active: *const charter_mod.ParsedCharter,
     sw_opt: ?*const appliance_spec.SwarmApplianceConfig,
 ) ?WorkloadProfile {
-    if (sw_opt) |sw| {
-        if (sw.findSteward(vm_name)) |st| {
-            var prof = WorkloadProfile{
-                .role = .steward,
-                .allowed_csv = allocator.dupe(
-                    u8,
-                    st.skillsCsv(),
-                ) catch return null,
-            };
-            common.setFixedBuf(&prof.unit_buf, &prof.unit_len, st.id());
-            var ptmp: [128]u8 = undefined;
-            const prel = st.resolvePromptRel(&ptmp);
-            if (bundleRelExists(prel)) {
-                common.setFixedBuf(&prof.prompt_buf, &prof.prompt_len, prel);
+    if (is_steward) {
+        if (sw_opt) |sw| {
+            if (sw.findSteward(vm_name)) |st| {
+                var prof = WorkloadProfile{
+                    .role = .steward,
+                    .allowed_csv = allocator.dupe(
+                        u8,
+                        st.skillsCsv(),
+                    ) catch return null,
+                };
+                common.setFixedBuf(&prof.unit_buf, &prof.unit_len, st.id());
+                var ptmp: [128]u8 = undefined;
+                const prel = st.resolvePromptRel(&ptmp);
+                if (bundleRelExists(prel)) {
+                    common.setFixedBuf(
+                        &prof.prompt_buf,
+                        &prof.prompt_len,
+                        prel,
+                    );
+                }
+                var stmp: [128]u8 = undefined;
+                const srel = st.resolveStartupRel(&stmp);
+                if (bundleHasSignedEntry(active, srel) and
+                    bundleRelExists(srel))
+                {
+                    common.setFixedBuf(
+                        &prof.startup_buf,
+                        &prof.startup_len,
+                        srel,
+                    );
+                }
+                return prof;
             }
-            var stmp: [128]u8 = undefined;
-            const srel = st.resolveStartupRel(&stmp);
-            if (bundleHasSignedEntry(active, srel) and bundleRelExists(srel)) {
-                common.setFixedBuf(&prof.startup_buf, &prof.startup_len, srel);
-            }
-            return prof;
         }
     }
     if (matchUnitForVmName(active, vm_name)) |u| {
@@ -282,12 +295,18 @@ pub fn resolveWorkloadProfileForCid(
     var iter = registry.GuestRegistryIter.init(reg);
     while (iter.next()) |entry| {
         if (entry.cid != cid) continue;
-        return resolveProfileForVmName(allocator, entry.name, active, sw_opt);
+        return resolveProfileForVmName(
+            allocator,
+            entry.name,
+            entry.steward,
+            active,
+            sw_opt,
+        );
     }
     return null;
 }
 
-test "pkg/mission/profile: matches units and steward profiles" {
+test "pkg/mission/profile: matches units and enforces steward flag" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const ch = try t.allocator.create(charter_mod.ParsedCharter);
@@ -305,11 +324,34 @@ test "pkg/mission/profile: matches units and steward profiles" {
             "skills=\"mesh-health-ops\"\n",
         sw,
     );
-    var prof = resolveProfileForVmName(t.allocator, "ops-steward", ch, sw).?;
+    var prof = resolveProfileForVmName(
+        t.allocator,
+        "ops-steward",
+        true,
+        ch,
+        sw,
+    ).?;
     defer prof.deinit(t.allocator);
     try t.expectEqual(RoleKind.steward, prof.role);
     try t.expectEqualStrings("mesh-health-ops", prof.allowed_csv);
-    const dyn_p = resolveProfileForVmName(t.allocator, "child-a", ch, sw).?;
+    // GAP-085: non-steward child named after a steward MUST NOT get .steward.
+    var spoof = resolveProfileForVmName(
+        t.allocator,
+        "ops-steward",
+        false,
+        ch,
+        sw,
+    ).?;
+    defer spoof.deinit(t.allocator);
+    try t.expect(spoof.role != .steward);
+    try t.expectEqualStrings("", spoof.allowed_csv);
+    const dyn_p = resolveProfileForVmName(
+        t.allocator,
+        "child-a",
+        false,
+        ch,
+        sw,
+    ).?;
     defer @constCast(&dyn_p).deinit(t.allocator);
     try t.expectEqual(RoleKind.unknown, dyn_p.role);
     try t.expectEqualStrings("", dyn_p.allowed_csv);
@@ -318,7 +360,7 @@ test "pkg/mission/profile: matches units and steward profiles" {
 
     // DSX-055: declared unit with absent prompt does NOT fall back to
     // INSTRUCTIONS.md (Steward prompt), preventing prompt leakage.
-    var db_p = resolveProfileForVmName(t.allocator, "db-1", ch, sw).?;
+    var db_p = resolveProfileForVmName(t.allocator, "db-1", false, ch, sw).?;
     defer db_p.deinit(t.allocator);
     try t.expectEqual(RoleKind.unit, db_p.role);
     try t.expect(!std.mem.eql(u8, db_p.promptRel(), "INSTRUCTIONS.md"));

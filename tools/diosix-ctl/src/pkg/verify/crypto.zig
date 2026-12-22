@@ -80,6 +80,10 @@ pub fn loadTrustedKey(
     return error.UntrustedSigningKey;
 }
 
+const RSA_ENCRYPTION_OID = [_]u8{
+    0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+};
+
 fn decodePemSpkiRsaKey(
     allocator: std.mem.Allocator,
     pem: []const u8,
@@ -110,8 +114,22 @@ fn decodePemSpkiRsaKey(
         seq.slice.start >= seq.slice.end) return error.UntrustedSigningKey;
     const alg = Der.Element.parse(der, seq.slice.start) catch
         return error.UntrustedSigningKey;
-    if (alg.slice.end > seq.slice.end or
+    if (alg.identifier.tag != .sequence or alg.slice.end > seq.slice.end or
+        alg.slice.start >= alg.slice.end or
         seq.slice.end - alg.slice.end < 2) return error.UntrustedSigningKey;
+    // GAP-086: require SubjectPublicKeyInfo algorithm OID == rsaEncryption.
+    const oid = Der.Element.parse(der, alg.slice.start) catch
+        return error.UntrustedSigningKey;
+    if (oid.identifier.tag != .object_identifier or
+        oid.slice.end > alg.slice.end or
+        !std.mem.eql(
+            u8,
+            der[oid.slice.start..oid.slice.end],
+            &RSA_ENCRYPTION_OID,
+        ))
+    {
+        return error.UntrustedSigningKey;
+    }
     const bitstr = Der.Element.parse(der, alg.slice.end) catch
         return error.UntrustedSigningKey;
     if (bitstr.identifier.tag != .bitstring or
@@ -230,5 +248,76 @@ test "pkg/verify/crypto: malformed SPKI DER & symlink key rejected" {
     try t.expectError(
         error.UntrustedSigningKey,
         loadTrustedKey(alloc, &dirs, "../real.pub"),
+    );
+
+    // GAP-086: valid RSA-2048 SHA-256 signature passes, tampered sig/msg fails,
+    // and non-rsaEncryption OID SPKI is rejected.
+    const rsa_pem =
+        "-----BEGIN PUBLIC KEY-----\n" ++
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4AFobS4MpsHEjpR4Py5T\n" ++
+        "WV7c57zVscCWnc+Ih+GCJf0mjhKXNZTBhLuETNY8Gno7BQl0ASVC1KjYdazbk+TQ\n" ++
+        "FrGO0sa6S4FrAOSL5Xb4Fz6B7cprV/z8R5kK8jCrc4nMNszbivEv8uDKiSyHdSK/\n" ++
+        "eHoN0jfwt2Mxq2j8sEMCnD1wsv2a51aD4zg5svCq4NXw275nZcDap/E9FKGpprjc\n" ++
+        "cMACDzAbcJ93nffFaF6TRKoxxzPirJtb5gY9krbYna0gGpYN9bQ4a1bv2kLpKUkz\n" ++
+        "oqHO8kErbHkfSXfImVQCzPm/HhnYQ6kBFEX0emKuhW556RRNgFPlBsp7pft/a6PE\n" ++
+        "gQIDAQAB\n" ++
+        "-----END PUBLIC KEY-----\n";
+    const sig_hex =
+        "d351f0f1af9dc7752f39e927fbd7409e955a84bd0eb27fc9103285c7a3cc76e3" ++
+        "924cd07ab5ec9a1b710c695ba106dff13c1505f4ce972d723fbb2a9e6af463e7" ++
+        "3dfa7c41fbeabc7e27c8c68bf082029bf2b05717c88390c5ec1bd8df81cf2f54" ++
+        "2fe30b691dc71ed975ff4d94de5be1fa75e85018d51aee689df4ec8f6dd6c45f" ++
+        "f948744dc3385540256ecf3b40b9604786bae253c04fbe95347e3ddd10b55def" ++
+        "5d47a9ed3c41a4661ed7b13d7fdf27992c14a83c58b994483819e98e5f2d42b1" ++
+        "14be1dd35b77449b76dbd449c276f57faa79d08261b817e9e975ef9a68c216c3" ++
+        "887aff9d3c0fee0444427600ba79e2b9d0e35bb7a8e3a935510f9c938d484526";
+    var sig: [256]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, sig_hex);
+    try common.writeFile(kdir ++ "/test.rsa.pub", rsa_pem);
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    try verifyRsaWithKeyDir(
+        Sha256,
+        alloc,
+        &dirs,
+        "test.rsa.pub",
+        &sig,
+        "diosix-rsa-test-msg",
+    );
+    try t.expectError(
+        error.InvalidApkSignature,
+        verifyRsaWithKeyDir(
+            Sha256,
+            alloc,
+            &dirs,
+            "test.rsa.pub",
+            &sig,
+            "diosix-rsa-tampered",
+        ),
+    );
+    var bad_sig = sig;
+    bad_sig[0] ^= 0x01;
+    try t.expectError(
+        error.InvalidApkSignature,
+        verifyRsaWithKeyDir(
+            Sha256,
+            alloc,
+            &dirs,
+            "test.rsa.pub",
+            &bad_sig,
+            "diosix-rsa-test-msg",
+        ),
+    );
+    // Mutate rsaEncryption OID last byte (01 -> 02: BAQEF -> BAQIF).
+    const bad_oid_pem = try std.mem.replaceOwned(
+        u8,
+        alloc,
+        rsa_pem,
+        "BgkqhkiG9w0BAQEF",
+        "BgkqhkiG9w0BAQIF",
+    );
+    defer alloc.free(bad_oid_pem);
+    try t.expectError(
+        error.UntrustedSigningKey,
+        decodePemSpkiRsaKey(alloc, bad_oid_pem),
     );
 }

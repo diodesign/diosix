@@ -17,6 +17,7 @@ const ctrl = @import("../vsock_ctrl.zig");
 
 const IDLE_POLL_NS: isize = 20 * 1_000_000;
 const JAILED_POLL_NS: isize = 250 * 1_000_000;
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -105,6 +106,54 @@ fn applyChildRouteSync(
     return common.runSubprocess(&r3) == 0;
 }
 
+/// Executes already SHA-384-verified script bytes via pipe to `/bin/sh -s`
+/// so the path is never re-opened (eliminating reload_unit TOCTOU).
+pub fn execVerifiedScriptBytes(bytes: []const u8) bool {
+    var pfd: [2]linux.fd_t = undefined;
+    if (@as(isize, @bitCast(linux.pipe2(&pfd, .{ .CLOEXEC = true }))) < 0) {
+        return false;
+    }
+    const pid_s: isize = @bitCast(linux.fork());
+    if (pid_s < 0) {
+        _ = linux.close(pfd[0]);
+        _ = linux.close(pfd[1]);
+        return false;
+    }
+    if (pid_s == 0) {
+        _ = linux.close(pfd[1]);
+        _ = linux.dup2(pfd[0], linux.STDIN_FILENO);
+        if (pfd[0] > 2) _ = linux.close(pfd[0]);
+        const argv = [_:null]?[*:0]const u8{
+            sysconfig.SH_BIN_PATH.ptr,
+            "-s",
+            null,
+        };
+        const envp = [_:null]?[*:0]const u8{
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            null,
+        };
+        _ = linux.execve(sysconfig.SH_BIN_PATH.ptr, &argv, &envp);
+        linux.exit_group(127);
+    }
+    _ = linux.close(pfd[0]);
+    const write_ok = if (net_http.writeAllFd(pfd[1], bytes))
+        true
+    else |_|
+        false;
+    _ = linux.close(pfd[1]);
+    if (!write_ok) _ = linux.kill(@intCast(pid_s), linux.SIG.KILL);
+    var status: i32 = 0;
+    while (true) {
+        const wr: isize = @bitCast(linux.waitpid(@intCast(pid_s), &status, 0));
+        if (wr == E_INTR) continue;
+        if (wr < 0) return false;
+        break;
+    }
+    const st_u: u32 = @bitCast(status);
+    return write_ok and linux.W.IFEXITED(st_u) and
+        linux.W.EXITSTATUS(st_u) == 0;
+}
+
 fn reloadVerifiedUnitScript(
     allocator: std.mem.Allocator,
     unit: []const u8,
@@ -149,19 +198,7 @@ fn reloadVerifiedUnitScript(
     _ = common.bytesToHex(&digest, &got_hex);
     if (!std.ascii.eqlIgnoreCase(&got_hex, want_hex)) return false;
 
-    const full_p = allocator.printSentinel(
-        "{s}/{s}",
-        .{ sysconfig.MISSION_BUNDLE_DIR, rel_key },
-        0,
-    ) catch return false;
-    defer allocator.free(full_p);
-
-    const argv = [_:null]?[*:0]const u8{
-        sysconfig.SH_BIN_PATH.ptr,
-        full_p.ptr,
-        null,
-    };
-    return common.runSubprocess(&argv) == 0;
+    return execVerifiedScriptBytes(bytes);
 }
 
 fn appendReqIdSuffix(
@@ -404,4 +441,6 @@ test "agent/vsock_ctrl/server: rejects non-parent peer_cid and serves health" {
     defer t.allocator.free(tagged);
     try t.expect(ctrl.responseMatchesReqId(t.allocator, tagged, 42));
     try t.expect(!ctrl.responseMatchesReqId(t.allocator, tagged, 43));
+    try t.expect(execVerifiedScriptBytes("exit 0\n"));
+    try t.expect(!execVerifiedScriptBytes("exit 3\n"));
 }

@@ -139,40 +139,45 @@ fn readAgentModeLabelAlloc(allocator: std.mem.Allocator) ?[]u8 {
     return allocator.dupe(u8, trimmed) catch null;
 }
 
-pub fn cmdStatus(
+fn cmdStatusImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     json_f: bool,
-) void {
+) !void {
     const has_p = net_http.isHasParent(client);
     var cfg = cfg_mod.loadAgentConfig(allocator, has_p);
     defer cfg.deinit();
     const proxy_pid = net_http.isPidFileRunning(sysconfig.LLM_PROXY_PID_PATH);
     const agent_pid = net_http.isPidFileRunning(sysconfig.AGENT_PID_PATH);
-    const m_esc = common.escapeJsonAlloc(allocator, cfg.model()) catch return;
-    defer allocator.free(m_esc);
-    const e_esc = common.escapeJsonAlloc(allocator, cfg.endpoint()) catch
-        return;
-    defer allocator.free(e_esc);
+    const mode_opt = readAgentModeLabelAlloc(allocator);
+    defer if (mode_opt) |m| allocator.free(m);
     const sum = cfg_mod.byom.readCachedCatalogSummary(
         sysconfig.AGENT_MODELS_CACHE_PATH,
         &cfg,
     );
 
     if (json_f) {
-        const r_esc = common.escapeJsonAlloc(
+        const m_esc = try common.escapeJsonAlloc(allocator, cfg.model());
+        defer allocator.free(m_esc);
+        const e_esc = try common.escapeJsonAlloc(allocator, cfg.endpoint());
+        defer allocator.free(e_esc);
+        const r_esc = try common.escapeJsonAlloc(
             allocator,
             cfg.tierReason(cfg.default_thinking).label(),
-        ) catch return;
+        );
         defer allocator.free(r_esc);
-        const tj = models.formatTiersJsonAlloc(allocator, &sum) catch return;
+        const am_s = mode_opt orelse @tagName(cfg.user_mode);
+        const am_esc = try common.escapeJsonAlloc(allocator, am_s);
+        defer allocator.free(am_esc);
+        const tj = try models.formatTiersJsonAlloc(allocator, &sum);
         defer allocator.free(tj);
         common.printFmt(
             "{{\"provider\":\"{s}\",\"model\":\"{s}\"," ++
                 "\"model_reason\":\"{s}\",\"endpoint\":\"{s}\"," ++
                 "\"default_thinking\":\"{s}\",\"has_parent\":{}," ++
                 "\"proxy_running\":{},\"agent_running\":{}," ++
-                "\"proxy_port\":{d},\"tiers\":{s}}}\n",
+                "\"agent_mode\":\"{s}\",\"proxy_port\":{d}," ++
+                "\"tiers\":{s}}}\n",
             .{
                 @tagName(cfg.resolved_provider),
                 m_esc,
@@ -182,6 +187,7 @@ pub fn cmdStatus(
                 has_p,
                 proxy_pid != null,
                 agent_pid != null,
+                am_esc,
                 cfg.proxy_port,
                 tj,
             },
@@ -189,26 +195,32 @@ pub fn cmdStatus(
         return;
     }
 
-    const mode_opt = readAgentModeLabelAlloc(allocator);
-    defer if (mode_opt) |m| allocator.free(m);
-    const txt = formatStatusTextAlloc(
+    const txt = try formatStatusTextAlloc(
         allocator,
         &cfg,
         &sum,
         proxy_pid != null,
         agent_pid != null,
         mode_opt,
-    ) catch return;
+    );
     defer allocator.free(txt);
     common.printStr(txt);
 }
 
-pub fn cmdAsk(
+pub fn cmdStatus(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    json_f: bool,
+) void {
+    cmdStatusImpl(allocator, client, json_f) catch failExit();
+}
+
+fn cmdAskImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
     json_f: bool,
-) void {
+) !void {
     var prompt_opt: ?[]const u8 = null;
     var req_thinking: ?cfg_mod.ThinkingLevel = null;
     var max_out: u32 = 2048;
@@ -222,33 +234,43 @@ pub fn cmdAsk(
                 .@"--thinking", .@"-t" => {
                     const v = quota.takeArg(args, &i) orelse {
                         common.printStr("Error: '--thinking' needs value.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     };
                     req_thinking = cfg_mod.parseThinkingLevel(v) orelse {
                         common.printStr("Error: Invalid thinking tier.\n");
-                        return failExit();
+                        return error.InvalidArgument;
                     };
                 },
                 .@"--max-tokens", .@"-m" => {
                     const v = quota.takeArg(args, &i) orelse
-                        return failExit();
-                    max_out = std.fmt.parseInt(u32, v, 10) catch 2048;
+                        return error.InvalidArgument;
+                    max_out = std.fmt.parseInt(u32, v, 10) catch {
+                        common.printFmt(
+                            "Error: Invalid --max-tokens '{s}'.\n",
+                            .{v},
+                        );
+                        return error.InvalidArgument;
+                    };
                 },
                 .@"--format", .@"-f" => {
-                    format = quota.takeArg(args, &i) orelse "text";
+                    format = quota.takeArg(args, &i) orelse
+                        return error.InvalidArgument;
                 },
                 .@"--json", .@"-j" => {},
             }
-        } else if (!std.mem.startsWith(u8, s, "-") and prompt_opt == null) {
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        } else if (prompt_opt == null) {
             prompt_opt = s;
         }
     }
     const prompt = prompt_opt orelse {
         common.printStr(
             "Usage: dsx agent ask <prompt> [--thinking T] [--max-tokens N] " ++
-                "[--json]\n",
+                "[--format text|json] [--json]\n",
         );
-        return failExit();
+        return error.InvalidArgument;
     };
 
     const res = gateway.queryLocalGatewayOrDirect(
@@ -261,24 +283,18 @@ pub fn cmdAsk(
         format,
     ) catch |e| {
         common.printApiError("Query agent thinking gateway", e);
-        return failExit();
+        return e;
     };
     defer res.deinit(allocator);
 
     if (json_f) {
-        const a_esc = common.escapeJsonAlloc(
-            allocator,
-            res.answer,
-        ) catch return;
+        const a_esc = try common.escapeJsonAlloc(allocator, res.answer);
         defer allocator.free(a_esc);
-        const p_esc = common.escapeJsonAlloc(allocator, res.provider) catch
-            return;
+        const p_esc = try common.escapeJsonAlloc(allocator, res.provider);
         defer allocator.free(p_esc);
-        const m_esc = common.escapeJsonAlloc(allocator, res.model_used) catch
-            return;
+        const m_esc = try common.escapeJsonAlloc(allocator, res.model_used);
         defer allocator.free(m_esc);
-        const r_esc = common.escapeJsonAlloc(allocator, res.model_reason) catch
-            return;
+        const r_esc = try common.escapeJsonAlloc(allocator, res.model_reason);
         defer allocator.free(r_esc);
         common.printFmt(
             "{{\"provider\":\"{s}\",\"thinking\":\"{s}\"," ++
@@ -304,6 +320,15 @@ pub fn cmdAsk(
     } else {
         common.printFmt("{s}\n", .{res.answer});
     }
+}
+
+pub fn cmdAsk(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+    json_f: bool,
+) void {
+    cmdAskImpl(allocator, client, args, json_f) catch failExit();
 }
 
 test "agent/admin: AskOption enum and aligned status colons" {

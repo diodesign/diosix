@@ -173,7 +173,6 @@ pub fn isPeerEnrolledOrAllowedWithPrincipalAtPaths(
     explicit_principal_hex: ?[]const u8,
     allowlist_path: []const u8,
     principal_pub_path: []const u8,
-    peers_path: []const u8,
 ) !bool {
     // DSX-012: enforce canonical lowercase hex before any auth comparison.
     if (!isValidHexOfLen(rec.node_pubkey, api.MISSION_PUBKEY_LEN * 2)) {
@@ -228,19 +227,8 @@ pub fn isPeerEnrolledOrAllowedWithPrincipalAtPaths(
         }
     }
 
-    const existing = protocol.loadPeersAtPathAlloc(
-        allocator,
-        peers_path,
-    ) catch |err| switch (err) {
-        error.CorruptPeerStore => return err,
-        else => return err,
-    };
-    defer existing.deinit();
-    for (existing.value) |old| {
-        if (std.ascii.eqlIgnoreCase(old.node_pubkey, rec.node_pubkey)) {
-            return true;
-        }
-    }
+    // Never trust swarm-peers.json as a self-authorization fallback so
+    // removing a compromised peer from swarm-allowlist.txt revokes it.
     return false;
 }
 
@@ -250,7 +238,6 @@ pub fn isPeerEnrolledOrAllowedAtPaths(
     rec: *const protocol.SwarmPeerRecord,
     allowlist_path: []const u8,
     principal_pub_path: []const u8,
-    peers_path: []const u8,
 ) !bool {
     return isPeerEnrolledOrAllowedWithPrincipalAtPaths(
         allocator,
@@ -259,7 +246,6 @@ pub fn isPeerEnrolledOrAllowedAtPaths(
         null,
         allowlist_path,
         principal_pub_path,
-        peers_path,
     );
 }
 
@@ -353,4 +339,16 @@ test "swarm/enroll: validates endpoints, enrollment sigs, and allowlist" {
     try t.expect(validatePeerRecordFields(&rec, null));
     np[0] = 'A';
     try t.expect(!validatePeerRecordFields(&rec, null));
+
+    // Removing peer from allowlist revokes access (no swarm-peers fallback).
+    np[0] = 'a';
+    var cl = api.DiosixClient.init();
+    defer cl.deinit();
+    try t.expect(!try isPeerEnrolledOrAllowedAtPaths(
+        t.allocator,
+        &cl,
+        &rec,
+        "/tmp/diosix-nonexistent-allowlist.txt",
+        "/tmp/diosix-nonexistent-principal.pub",
+    ));
 }

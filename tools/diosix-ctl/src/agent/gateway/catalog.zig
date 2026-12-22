@@ -21,6 +21,17 @@ pub fn httpGetJson(
     parsed: llm.ParsedHttpUrl,
     bearer_key: []const u8,
 ) ![]u8 {
+    if (net_http.hasControlOrCrlf(parsed.host) or
+        net_http.hasControlOrCrlf(parsed.path) or
+        net_http.hasControlOrCrlf(bearer_key))
+    {
+        return error.InvalidHttpHeader;
+    }
+    if (!parsed.is_https and bearer_key.len > 0 and
+        !llm.isLocalPlaintextHost(client, parsed.host))
+    {
+        return error.InsecureEndpointScheme;
+    }
     const ip_be = llm.resolveUrlHostIp(client, parsed.host) orelse
         return error.UnsupportedHost;
     const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
@@ -123,21 +134,20 @@ pub fn deriveCatalogUrlForProviderAlloc(
         a.print("{s}/models", .{base_ep});
 }
 
-/// Derives the OpenRouter key-scoped `/models/user` URL from an endpoint.
-pub fn deriveCatalogUrlAlloc(a: std.mem.Allocator, endpoint: []const u8) ![]u8 {
-    return deriveCatalogUrlForProviderAlloc(a, .openrouter, endpoint);
-}
-
-/// Fetches a catalog JSON document over plain HTTP sockets or HTTPS (`wget`).
-pub fn fetchOpenRouterCatalogAlloc(
+/// Fetches a catalog JSON document enforcing DSX-096 scheme rules.
+pub fn fetchCatalogForProviderAlloc(
     allocator: std.mem.Allocator,
     client: ?*api.DiosixClient,
+    provider: cfg_mod.AgentProvider,
     url: []const u8,
     bearer_key: []const u8,
 ) ![]u8 {
     if (net_http.hasControlOrCrlf(url) or
         net_http.hasControlOrCrlf(bearer_key)) return error.InvalidHttpHeader;
     const parsed = llm.parseHttpUrl(url) orelse return error.InvalidUrl;
+    if (!llm.canUsePlaintextBearer(provider, client, parsed, bearer_key)) {
+        return error.InsecureEndpointScheme;
+    }
     if (!parsed.is_https and
         llm.resolveUrlHostIp(client, parsed.host) != null)
     {
@@ -154,21 +164,11 @@ pub fn fetchOpenRouterCatalogAlloc(
         .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
     );
     defer allocator.free(cfg_p);
-    const resp_p = try allocator.print(
-        "{s}/byom-{d}-{s}.resp",
-        .{ sysconfig.CHARTER_SECRETS_DIR, pid, &nonce },
-    );
-    defer allocator.free(resp_p);
     var c_z: [common.MAX_PATH_LEN]u8 = undefined;
-    var r_z: [common.MAX_PATH_LEN]u8 = undefined;
     var u_z: [512]u8 = undefined;
     const cz = common.toPathZ(cfg_p, &c_z) orelse return error.PathTooLong;
-    const rz = common.toPathZ(resp_p, &r_z) orelse return error.PathTooLong;
     const uz = common.toPathZ(url, &u_z) orelse return error.InvalidUrl;
-    defer {
-        _ = linux.unlink(cz.ptr);
-        _ = linux.unlink(rz.ptr);
-    }
+    defer _ = linux.unlink(cz.ptr);
     const cfg_body = try llm.buildWgetConfigAlloc(
         allocator,
         "Accept: application/json",
@@ -189,21 +189,37 @@ pub fn fetchOpenRouterCatalogAlloc(
         &[_:null]?[*:0]const u8{
             wb.ptr,    "-q", "-T",               "15",
             "-t",      "1",  "--max-redirect=0", "--https-only",
-            w_cfg.ptr, "-O", rz.ptr,             "--",
+            w_cfg.ptr, "-O", "-",                "--",
             uz.ptr,    null,
         }
     else
         &[_:null]?[*:0]const u8{
-            wb.ptr, "-q",   "-T",               "15",
-            "-t",   "1",    "--max-redirect=0", w_cfg.ptr,
-            "-O",   rz.ptr, "--",               uz.ptr,
+            wb.ptr, "-q", "-T",               "15",
+            "-t",   "1",  "--max-redirect=0", w_cfg.ptr,
+            "-O",   "-",  "--",               uz.ptr,
             null,
         };
-    if (common.runSubprocess(argv) != 0) return error.UpstreamLlmFailed;
-    const max_b = cfg_mod.byom.MAX_CATALOG_BYTES;
-    const raw = try common.readBinaryFile(resp_p, max_b);
-    defer common.unmapBinaryFile(raw);
-    return allocator.dupe(u8, raw);
+    return llm.https.runWgetBoundedStdoutAlloc(
+        allocator,
+        argv,
+        cfg_mod.byom.MAX_CATALOG_BYTES,
+    );
+}
+
+/// Fetches a catalog JSON document over plain HTTP sockets or HTTPS (`wget`).
+pub fn fetchOpenRouterCatalogAlloc(
+    allocator: std.mem.Allocator,
+    client: ?*api.DiosixClient,
+    url: []const u8,
+    bearer_key: []const u8,
+) ![]u8 {
+    return fetchCatalogForProviderAlloc(
+        allocator,
+        client,
+        .openrouter,
+        url,
+        bearer_key,
+    );
 }
 
 test "agent/gateway/catalog: derives OpenRouter and local /v1/models URLs" {
@@ -233,7 +249,8 @@ test "agent/gateway/catalog: derives OpenRouter and local /v1/models URLs" {
     );
     defer t.allocator.free(url_loc2);
     try t.expectEqualStrings("http://127.0.0.1:8080/v1/models", url_loc2);
-    // DSX-096: refuse Bearer token over plaintext remote HTTP catalog fetch.
+    // DSX-096: refuse Bearer token over plaintext remote/public IPv4 HTTP,
+    // and enforce CRLF validation inside httpGetJson.
     try t.expectError(
         error.InsecureEndpointScheme,
         fetchOpenRouterCatalogAlloc(
@@ -241,6 +258,40 @@ test "agent/gateway/catalog: derives OpenRouter and local /v1/models URLs" {
             null,
             "http://remote.example/v1/models",
             "sk-secret",
+        ),
+    );
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        fetchCatalogForProviderAlloc(
+            t.allocator,
+            null,
+            .local,
+            "http://203.0.113.10/v1/models",
+            "sk-secret",
+        ),
+    );
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        fetchCatalogForProviderAlloc(
+            t.allocator,
+            null,
+            .openrouter,
+            "http://127.0.0.1:8080/v1/models",
+            "sk-secret",
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpGetJson(
+            t.allocator,
+            null,
+            .{
+                .is_https = false,
+                .host = "127.0.0.1",
+                .port = 8080,
+                .path = "/v1\r\nX: 1",
+            },
+            "",
         ),
     );
 }

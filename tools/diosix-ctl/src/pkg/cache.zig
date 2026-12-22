@@ -9,11 +9,33 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../common.zig");
+const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHE_FILES: usize = 512;
+pub const PKG_CACHE_LOCK_PATH = "/run/diosix/pkg-cache.lock";
 const MAX_WALK_DEPTH: usize = 5;
+
+var cache_mu: net_http.Mutex = .{};
+
+pub const CacheGuard = struct {
+    flock: ?common.FileLock = null,
+
+    pub fn acquire() CacheGuard {
+        cache_mu.lock();
+        common.ensurePrivateParentDir(PKG_CACHE_LOCK_PATH);
+        const lk = common.FileLock.acquireExclusive(PKG_CACHE_LOCK_PATH) catch
+            null;
+        return .{ .flock = lk };
+    }
+
+    pub fn release(self: *CacheGuard) void {
+        if (self.flock) |*lk| lk.release();
+        self.flock = null;
+        cache_mu.unlock();
+    }
+};
 
 const CachedFile = struct {
     path: []u8,
@@ -45,7 +67,7 @@ fn scanDirRecursive(
 
     while (reader.nextName()) |name| {
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        if (std.mem.indexOf(u8, name, ".part.") != null) continue;
+        const is_part = std.mem.indexOf(u8, name, ".part.") != null;
         const full = allocator.print("{s}/{s}", .{ dir_path, name }) catch
             continue;
         var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -76,7 +98,7 @@ fn scanDirRecursive(
             const mt: i64 = if (st.mask.MTIME) st.mtime.sec else 0;
             scan.total_bytes +|= sz;
             scan.total_files +|= 1;
-            const evictable = std.mem.endsWith(u8, name, ".apk");
+            const evictable = !is_part and std.mem.endsWith(u8, name, ".apk");
             scan.files.append(allocator, .{
                 .path = full,
                 .size = sz,
@@ -135,9 +157,8 @@ pub fn enforceCacheQuota(
     return error.CacheQuotaExceeded;
 }
 
-/// Enforces hard total byte & file caps across both `/var/cache/diosix/pkg`
-/// and `/var/lib/diosix/apk` so rogue children cannot exhaust host disk.
-pub fn enforceApkStorageCaps(
+/// Caller must hold `CacheGuard` (used by `repo.zig` across cap + rename).
+pub fn enforceApkStorageCapsUnlocked(
     allocator: std.mem.Allocator,
     incoming_bytes: u64,
 ) !void {
@@ -158,6 +179,17 @@ pub fn enforceApkStorageCaps(
     }
 }
 
+/// Serialized hard byte & file cap enforcer across `/var/cache/diosix/pkg`
+/// and `/var/lib/diosix/apk` (`GAP-085`).
+pub fn enforceApkStorageCaps(
+    allocator: std.mem.Allocator,
+    incoming_bytes: u64,
+) !void {
+    var guard = CacheGuard.acquire();
+    defer guard.release();
+    try enforceApkStorageCapsUnlocked(allocator, incoming_bytes);
+}
+
 test "pkg/cache: DSX-019 LRU eviction enforces byte and file count caps" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -174,6 +206,15 @@ test "pkg/cache: DSX-019 LRU eviction enforces byte and file count caps" {
     try common.writeFile(sub ++ "/a-1.0-r0.apk", &f_a);
     try common.writeFile(sub ++ "/b-1.0-r0.apk", &f_b);
     try common.writeFile(sub ++ "/APKINDEX.tar.gz", &f_i);
+    try common.writeFile(sub ++ "/c.apk.part.01", &f_i);
+
+    // GAP-085: `.part.` files count toward quota and are non-evictable.
+    var part_scan = CacheScan{};
+    defer part_scan.deinit(alloc);
+    scanDirRecursive(alloc, td, 0, &part_scan);
+    try t.expectEqual(@as(usize, 4), part_scan.total_files);
+    try t.expectEqual(@as(u64, 192), part_scan.total_bytes);
+    _ = linux.unlink(sub ++ "/c.apk.part.01");
 
     // Oversized single artifact rejected immediately.
     try t.expectError(

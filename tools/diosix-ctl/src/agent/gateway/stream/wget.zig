@@ -11,6 +11,7 @@ const common = @import("../../../common.zig");
 const llm = @import("../../llm.zig");
 const net_http = @import("../../../net/http.zig");
 const sysconfig = @import("../../../sysconfig.zig");
+const upstream = @import("../upstream.zig");
 const sse = @import("sse.zig");
 
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
@@ -187,13 +188,14 @@ pub fn streamModelWithRequest(
     hdr_sent: *bool,
     acc: *sse.StreamAcc,
 ) !void {
+    const eff_max = upstream.effectiveUpstreamMaxTokens(max_out, eff_opt);
     const base_req = try llm.buildChatMessagesWithFallbackAlloc(
         allocator,
         model_id,
         sys_prompt,
         history,
         prompt,
-        max_out,
+        eff_max,
         eff_opt,
         fb_opt,
     );
@@ -201,6 +203,14 @@ pub fn streamModelWithRequest(
     const st_req = try sse.appendStreamOptionsAlloc(allocator, base_req, is_or);
     defer allocator.free(st_req);
     if (llm.parseHttpUrl(cfg.endpoint())) |pu| {
+        if (!llm.canUsePlaintextBearer(
+            cfg.resolved_provider,
+            client,
+            pu,
+            cfg.apiKey(),
+        )) {
+            return error.InsecureEndpointScheme;
+        }
         if (!pu.is_https and llm.resolveUrlHostIp(client, pu.host) != null) {
             return sse.streamViaHttpSocket(
                 allocator,
@@ -238,6 +248,34 @@ test "agent/gateway/stream/wget: forbids Bearer key over plaintext http" {
             "http://example.org/v1",
             "sk-1",
             "{}",
+            -1,
+            &hdr,
+            &acc,
+        ),
+    );
+    var cfg = cfg_mod.AgentConfig.initDefaults();
+    defer cfg.deinit();
+    cfg.resolved_provider = .local;
+    common.setFixedBuf(
+        &cfg.endpoint_buf,
+        &cfg.endpoint_len,
+        "http://203.0.113.10/v1/chat/completions",
+    );
+    common.setFixedBuf(&cfg.api_key_buf, &cfg.api_key_len, "sk-1");
+    try t.expectError(
+        error.InsecureEndpointScheme,
+        streamModelWithRequest(
+            t.allocator,
+            null,
+            &cfg,
+            "m",
+            "sys",
+            &.{},
+            "hi",
+            64,
+            null,
+            null,
+            false,
             -1,
             &hdr,
             &acc,

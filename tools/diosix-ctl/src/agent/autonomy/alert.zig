@@ -40,8 +40,12 @@ fn isAllowedAlertSpawnVm(a: actions.TaskActionJson, allowed: []const u8) bool {
     if (!a.leaf or a.delegate_stake) return false;
     if (!std.mem.eql(u8, a.name, allowed)) return false;
     if (a.tokens.len > 0 or a.budget_usd.len > 0) return false;
+    if (a.ram_quota.len > 0 or a.max_thinking.len > 0) return false;
     if (a.vcpus > 2 or a.packages.len > 0) return false;
-    if (a.ram.len > 0 and common.parseMemorySizeMb(a.ram) > 256) return false;
+    if (a.ram.len > 0) {
+        const mb = common.parseMemorySizeMbStrict(a.ram) orelse return false;
+        if (mb > 256) return false;
+    }
     const mode_ok = a.mode.len == 0 or std.mem.eql(u8, a.mode, "non-sudoer");
     const net_ok = a.net.len == 0 or
         std.mem.eql(u8, a.net, "local") or
@@ -451,22 +455,17 @@ test "agent/autonomy/alert: observer redaction and ceiling enforcement" {
         .{ .action = "report_board", .topic = "ops", .target_cid = 2 },
         reg,
     ));
-    try t.expect(!parsed.ceiling.permitsAction(
+    const bad_spawns = [_]actions.TaskActionJson{
         .{ .action = "spawn_vm", .name = "kv-1", .net = "wan" },
-        reg,
-    ));
-    try t.expect(!parsed.ceiling.permitsAction(
         .{ .action = "spawn_vm", .name = "kv-1", .mode = "sudoer" },
-        reg,
-    ));
-    try t.expect(!parsed.ceiling.permitsAction(
         .{ .action = "spawn_vm", .name = "kv-1", .mode = "root" },
-        reg,
-    ));
-    try t.expect(!parsed.ceiling.permitsAction(
         .{ .action = "spawn_vm", .name = "kv-1", .packages = "curl" },
-        reg,
-    ));
+        .{ .action = "spawn_vm", .name = "kv-1", .ram_quota = "16G" },
+        .{ .action = "spawn_vm", .name = "kv-1", .max_thinking = "high" },
+    };
+    for (bad_spawns) |bs| {
+        try t.expect(!parsed.ceiling.permitsAction(bs, reg));
+    }
     try t.expect(parsed.ceiling.permitsAction(
         .{ .action = "child_ctrl", .target = "kv-1", .ctrl_op = "kv_start" },
         reg,

@@ -200,17 +200,29 @@ pub fn writeCompactedStoreLocked(
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    if (keep_entries.len > 0 and keep_entries[0].seq > 1) {
+    const anchor_opt: ?struct { seq: u64, hash: [SHA256_HEX_LEN]u8 } =
+        if (keep_entries.len > 0 and keep_entries[0].seq > 1)
+            .{
+                .seq = keep_entries[0].seq - 1,
+                .hash = keep_entries[0].prev_hash,
+            }
+        else if (keep_entries.len == 0 and archived_entries.len > 0)
+            .{
+                .seq = archived_entries[archived_entries.len - 1].seq,
+                .hash = archived_entries[archived_entries.len - 1].hash,
+            }
+        else
+            null;
+    if (anchor_opt) |anc| {
         var key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &key);
         try ensureBoardKey(store_path, &key);
-        const a_seq = keep_entries[0].seq - 1;
         var mac: [ANCHOR_MAC_HEX_LEN]u8 = undefined;
         defer std.crypto.secureZero(u8, &mac);
-        computeBoardAnchorMac(&key, a_seq, &keep_entries[0].prev_hash, &mac);
+        computeBoardAnchorMac(&key, anc.seq, &anc.hash, &mac);
         const anchor = try allocator.print(
             "{s}{d} hash={s} mac={s}\n",
-            .{ BOARD_ANCHOR_PREFIX, a_seq, keep_entries[0].prev_hash, mac },
+            .{ BOARD_ANCHOR_PREFIX, anc.seq, anc.hash, mac },
         );
         defer allocator.free(anchor);
         try out.appendSlice(allocator, anchor);

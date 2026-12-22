@@ -16,7 +16,66 @@ const index = @import("index.zig");
 const verify = @import("verify.zig");
 
 pub const MAX_APK_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_APK_FILESIZE_STR: [:0]const u8 = "67108864";
 const CMDLINE_READ_MAX: usize = 4096;
+
+pub const BoundedCurlArgv = [22:null]?[*:0]const u8;
+
+/// Builds a bounded `curl` argv enforcing `--max-filesize` (`GAP-085`) so a
+/// malicious upstream cannot exhaust host disk before verification runs.
+pub fn buildBoundedApkCurlArgv(
+    curl_bin: [:0]const u8,
+    dest_z: [*:0]const u8,
+    url_z: [*:0]const u8,
+    https_only: bool,
+) BoundedCurlArgv {
+    const proto: [*:0]const u8 = if (https_only) "=https" else "=http,https";
+    return .{
+        curl_bin.ptr,        "-fsS",
+        "--proto",           proto,
+        "--proto-redir",     proto,
+        "--max-redirs",      "0",
+        "--max-filesize",    MAX_APK_FILESIZE_STR.ptr,
+        "--connect-timeout", "15",
+        "--speed-limit",     "1024",
+        "--speed-time",      "30",
+        "--max-time",        "120",
+        "-o",                dest_z,
+        "--",                url_z,
+    };
+}
+
+fn fetchBoundedUpstreamApk(
+    url: []const u8,
+    dest_z: [*:0]const u8,
+    allow_insecure_http: bool,
+) !void {
+    if (!catalog.hasSafeUrlChars(url)) return error.InvalidUrl;
+    const is_https = catalog.isValidHttpsUrl(url);
+    const is_http = std.mem.startsWith(u8, url, "http://") and url.len > 7;
+    if (!is_https and !(allow_insecure_http and is_http)) {
+        return error.InsecureUrl;
+    }
+    var url_z_buf: [catalog.MAX_URL_LEN + 1]u8 = undefined;
+    const url_z = common.toPathZ(url, &url_z_buf) orelse
+        return error.InvalidUrl;
+    const cands = [_][:0]const u8{
+        sysconfig.CURL_BIN,
+        sysconfig.CURL_LOCAL_BIN,
+    };
+    for (cands) |cb| {
+        if (!common.fileExistsPath(cb.ptr)) continue;
+        const argv = buildBoundedApkCurlArgv(cb, dest_z, url_z.ptr, is_https);
+        const rc = common.runSubprocess(&argv);
+        if (rc == 0) return;
+        if (rc >= 128) return error.Interrupted;
+        return error.DownloadFailed;
+    }
+    if (is_https) {
+        return image_fetch.fetchRemoteFile(url, dest_z);
+    }
+    return image_fetch.fetchDevBootServerHttp(url, dest_z);
+}
 
 const AllowedBranch = enum { @"v3.24" };
 const AllowedRepo = enum { main, community };
@@ -251,11 +310,7 @@ pub fn ensureRepoArtifact(
             const dev_http = hasInsecureBootServerOverride();
             if (resolveBootServerUrl(allocator, bs_raw, rp, dev_http)) |burl| {
                 defer allocator.free(burl);
-                const fres = if (std.mem.startsWith(u8, burl, "https://"))
-                    image_fetch.fetchRemoteFile(burl, part_z.ptr)
-                else
-                    image_fetch.fetchDevBootServerHttp(burl, part_z.ptr);
-                if (fres) {
+                if (fetchBoundedUpstreamApk(burl, part_z.ptr, dev_http)) {
                     fetched_boot = true;
                 } else |_| _ = linux.unlink(part_z.ptr);
             } else |_| {}
@@ -267,13 +322,13 @@ pub fn ensureRepoArtifact(
                 rp,
             );
             defer allocator.free(url);
-            image_fetch.fetchRemoteFile(url, part_z.ptr) catch
+            fetchBoundedUpstreamApk(url, part_z.ptr, false) catch
                 return error.DownloadFailed;
         }
     }
 
-    // DSX-019: verify signature + APKINDEX C: digest and enforce disk cap
-    // strictly BEFORE committing into the host package cache.
+    // DSX-019 / GAP-085: verify signature + APKINDEX C: digest and serialize
+    // disk cap enforcement + atomic commit under CacheGuard.
     const art_size = try verifyDownloadedArtifact(
         allocator,
         client,
@@ -281,7 +336,9 @@ pub fn ensureRepoArtifact(
         part_z,
         port,
     );
-    try cache.enforceApkStorageCaps(allocator, art_size);
+    var cguard = cache.CacheGuard.acquire();
+    defer cguard.release();
+    try cache.enforceApkStorageCapsUnlocked(allocator, art_size);
     if (@as(isize, @bitCast(linux.rename(part_z.ptr, cache_z.ptr))) < 0) {
         return error.RenameFailed;
     }
@@ -338,4 +395,25 @@ test "pkg/repo: DSX-019 allowlist and HTTPS-only BOOT_SERVER enforcement" {
             "diosix.allow_insecure_boot_server=10",
         "diosix.allow_insecure_boot_server=1",
     ));
+    const ca = buildBoundedApkCurlArgv(
+        "/usr/bin/curl",
+        "/tmp/p",
+        "https://dl-cdn.alpinelinux.org/a",
+        true,
+    );
+    var saw_max_fs = false;
+    for (ca, 0..) |it, idx| {
+        const ptr = it orelse break;
+        if (std.mem.eql(u8, std.mem.span(ptr), "--max-filesize") and
+            idx + 1 < ca.len and ca[idx + 1] != null and
+            std.mem.eql(
+                u8,
+                std.mem.span(ca[idx + 1].?),
+                MAX_APK_FILESIZE_STR,
+            ))
+        {
+            saw_max_fs = true;
+        }
+    }
+    try t.expect(saw_max_fs);
 }

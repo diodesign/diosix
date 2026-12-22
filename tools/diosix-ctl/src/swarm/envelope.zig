@@ -6,7 +6,6 @@
 const std = @import("std");
 const api = @import("../api.zig");
 const common = @import("../common.zig");
-const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
 pub const keys = @import("envelope/keys.zig");
 pub const open_mod = @import("envelope/open.zig");
@@ -21,9 +20,7 @@ const Sha384 = std.crypto.hash.sha2.Sha384;
 pub const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 
 pub const SIGN_SEED_BYTES = keys.SIGN_SEED_BYTES;
-pub const SIGN_SEED_HEX_LEN = keys.SIGN_SEED_HEX_LEN;
 pub const KEM_SEED_BYTES = keys.KEM_SEED_BYTES;
-pub const KEM_SEED_HEX_LEN = keys.KEM_SEED_HEX_LEN;
 pub const KEM_PUBKEY_LEN = keys.KEM_PUBKEY_LEN;
 pub const KEM_PUBKEY_HEX_LEN = keys.KEM_PUBKEY_HEX_LEN;
 pub const KEM_CT_LEN = keys.KEM_CT_LEN;
@@ -48,7 +45,6 @@ pub const signWithNodeKey = keys.signWithNodeKey;
 pub const verifyMlDsa87Hex = keys.verifyMlDsa87Hex;
 
 pub const openProposalChecked = open_mod.openProposalChecked;
-pub const openProposalWithSeed = open_mod.openProposalWithSeed;
 pub const openProposal = open_mod.openProposal;
 
 const SIG_DOMAIN = "diosix-swarm-propose-v3:";

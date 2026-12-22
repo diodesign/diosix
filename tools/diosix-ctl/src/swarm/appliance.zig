@@ -132,21 +132,6 @@ pub fn validateApplianceDirWithTrust(
     }
 }
 
-pub fn validateApplianceDir(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    require_signed: bool,
-    json_mode: bool,
-) !void {
-    return validateApplianceDirWithTrust(
-        allocator,
-        dir_path,
-        require_signed,
-        null,
-        json_mode,
-    );
-}
-
 pub fn cmdValidateAppliance(
     allocator: std.mem.Allocator,
     args: []const [*:0]const u8,
@@ -160,15 +145,21 @@ pub fn cmdValidateAppliance(
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
         const opt = std.meta.stringToEnum(ValidateOpt, s) orelse {
-            if (!std.mem.startsWith(u8, s, "-") and
-                std.mem.eql(u8, bundle_dir, sysconfig.MISSION_BUNDLE_DIR))
-            {
+            if (std.mem.startsWith(u8, s, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return common.failExit();
+            }
+            if (std.mem.eql(u8, bundle_dir, sysconfig.MISSION_BUNDLE_DIR)) {
                 bundle_dir = s;
             }
             continue;
         };
         switch (opt) {
-            .@"--bundle", .@"-b" => if (i + 1 < args.len) {
+            .@"--bundle", .@"-b" => {
+                if (i + 1 >= args.len) {
+                    common.printFmt("Error: {s} requires a dir.\n", .{s});
+                    return common.failExit();
+                }
                 i += 1;
                 bundle_dir = std.mem.span(args[i]);
             },
@@ -239,10 +230,10 @@ test "swarm/appliance: validates unsigned and signed appliance directories" {
         "---\nname: mesh-ops\ndescription: Mesh ops.\n---\nCheck health.\n",
     );
 
-    try validateApplianceDir(t.allocator, dir, false, false);
+    try validateApplianceDirWithTrust(t.allocator, dir, false, null, false);
     try t.expectError(
         error.InvalidBundleSignature,
-        validateApplianceDir(t.allocator, dir, true, false),
+        validateApplianceDirWithTrust(t.allocator, dir, true, null, false),
     );
 
     // DSX-107: pinned --trust-principal rejects wrong key, accepts real key.

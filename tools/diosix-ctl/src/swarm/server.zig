@@ -144,7 +144,6 @@ fn handlePostJoin(
         &peer,
         sysconfig.SWARM_ALLOWLIST_PATH,
         sysconfig.SWARM_TRUSTED_PRINCIPAL_PUB_PATH,
-        sysconfig.SWARM_PEERS_PATH,
     ) catch {
         return writeJsonErr(cfd, 500, "Internal Server Error", "auth_fail");
     };

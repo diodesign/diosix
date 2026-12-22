@@ -102,7 +102,7 @@ pub fn loadAllowedPortsForRoleAlloc(
         for (DECOY_ALLOWED_PORTS) |p| try ports.append(allocator, p);
     }
 
-    const raw = common.readBinaryFile(config_path, 4096) catch return ports;
+    const raw = common.readBinaryFile(config_path, 65536) catch return ports;
     defer common.unmapBinaryFile(raw);
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |raw_line| {
@@ -173,7 +173,7 @@ fn scanProcNetLine(
     }
 }
 
-pub fn scanProcNetText(
+fn scanProcNetText(
     allocator: std.mem.Allocator,
     raw_txt: []const u8,
     state_hex: []const u8,

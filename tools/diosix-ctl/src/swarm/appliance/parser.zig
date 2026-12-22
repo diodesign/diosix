@@ -336,6 +336,17 @@ pub fn parseSwarmTomlInto(
         if (st.vcpus == 0 or st.vcpus > api.MAX_GUEST_VCPUS) {
             return error.InvalidStewardVcpus;
         }
+        if (st.startup_len > 0) {
+            var exp_buf: [128]u8 = undefined;
+            const exp = std.fmt.bufPrint(
+                &exp_buf,
+                "startup/stewards/{s}.sh",
+                .{st.id()},
+            ) catch return error.InvalidStewardStartupPath;
+            if (!std.mem.eql(u8, st.startup(), exp)) {
+                return error.InvalidStewardStartupPath;
+            }
+        }
         for (out.stewards[0..idx]) |*prev| {
             if (std.mem.eql(u8, prev.id(), st.id())) {
                 return error.DuplicateStewardId;
@@ -369,7 +380,19 @@ test "swarm/appliance/parser: rejects duplicate steward ids & bad quotas" {
         "[swarm]\nname=\"d\"\nexpose_ports=\"8088, 9090\"\n",
         cfg,
     );
-    try t.expectEqualStrings("8088, 9090", cfg.exposePorts());
+    try t.expectEqualStrings(
+        "8088, 9090",
+        cfg.expose_ports_buf[0..cfg.expose_ports_len],
+    );
+    // [[stewards]].startup must match canonical startup/stewards/<id>.sh.
+    try t.expectError(
+        error.InvalidStewardStartupPath,
+        parseSwarmTomlInto(
+            "[swarm]\nname=\"d\"\n[[stewards]]\nid=\"s1\"\n" ++
+                "startup=\"startup/custom.sh\"\n",
+            cfg,
+        ),
+    );
     try t.expectError(
         error.InvalidExposePorts,
         parseSwarmTomlInto("[swarm]\nname=\"d\"\nexpose_ports=\"8080\"\n", cfg),

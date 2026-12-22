@@ -163,12 +163,12 @@ pub fn formatContractJsonAlloc(
     );
 }
 
-pub fn cmdCharterContract(
+fn contractCmdImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     file_path: []const u8,
     json_mode: bool,
-) void {
+) !void {
     const is_active = isActiveContractPath(file_path);
     const raw = if (is_active)
         common.readBinaryFile(
@@ -179,7 +179,7 @@ pub fn cmdCharterContract(
             common.MAX_MANIFEST_SIZE,
         ) catch |err| {
             common.printApiError("Read Charter contract", err);
-            return;
+            return err;
         }
     else
         common.readBinaryFile(
@@ -187,12 +187,12 @@ pub fn cmdCharterContract(
             common.MAX_MANIFEST_SIZE,
         ) catch |err| {
             common.printApiError("Read Charter contract", err);
-            return;
+            return err;
         };
     defer common.unmapBinaryFile(raw);
-    const parsed = charter_mod.parseCharterToml(raw) catch {
+    const parsed = charter_mod.parseCharterToml(raw) catch |err| {
         common.printStr("Error: Invalid Charter TOML.\n");
-        return;
+        return err;
     };
     const audit = contract.evaluatePrincipalContract(
         allocator,
@@ -211,8 +211,7 @@ pub fn cmdCharterContract(
     const ac = &parsed.agent_contract;
 
     if (json_mode) {
-        const js = formatContractJsonAlloc(allocator, &audit, pc, ac) catch
-            return;
+        const js = try formatContractJsonAlloc(allocator, &audit, pc, ac);
         defer allocator.free(js);
         common.printStr(js);
     } else {
@@ -238,6 +237,17 @@ pub fn cmdCharterContract(
             ac.report_interval_sec,
         });
     }
+}
+
+pub fn cmdCharterContract(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    file_path: []const u8,
+    json_mode: bool,
+) void {
+    contractCmdImpl(allocator, client, file_path, json_mode) catch {
+        common.failExit();
+    };
 }
 
 test "charter/contract/board: DSX-120 active path & JSON health_topic escape" {

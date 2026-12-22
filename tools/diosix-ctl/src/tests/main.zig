@@ -158,13 +158,16 @@ test {
         @import("../image/pull.zig"),
         @import("../loader/pe.zig"),
         @import("../manifest/cmd.zig"),
+        @import("../manifest/cmd/ops.zig"),
         @import("../manifest/lexer.zig"),
         @import("../manifest/policy.zig"),
         @import("../net.zig"),
         @import("../net/http.zig"),
         @import("../net/http/peer.zig"),
+        @import("../pkg/acl.zig"),
         @import("../pkg/index.zig"),
         @import("../pkg/mission.zig"),
+        @import("../pkg/mission/io.zig"),
         @import("../pkg/policy.zig"),
         @import("../pkg/server.zig"),
         @import("../registry.zig"),
@@ -178,14 +181,17 @@ test {
         @import("../tripwire/andon/forensics.zig"),
         @import("../tripwire/andon/ledger.zig"),
         @import("../tripwire/andon/ledger_rotate.zig"),
+        @import("../tripwire/andon/rate_limit.zig"),
         @import("../tripwire/canary.zig"),
         @import("../tripwire/canary/nonce.zig"),
         @import("../tripwire/decoy.zig"),
         @import("../tripwire/decoy/policy.zig"),
         @import("../tripwire/fim.zig"),
+        @import("../tripwire/fim/alert.zig"),
         @import("../tripwire/fim/ports.zig"),
         @import("../tripwire/fim/scan.zig"),
         @import("../tripwire/http_trap.zig"),
+        @import("../tripwire/http_trap/child_dlp.zig"),
         @import("../tripwire/http_trap/decode.zig"),
         @import("../tripwire/http_trap/dlp.zig"),
         @import("../tripwire/ids.zig"),
@@ -195,8 +201,11 @@ test {
         @import("../tripwire/siem/cli.zig"),
         @import("../tripwire/siem/cursor.zig"),
         @import("../tripwire/siem/format.zig"),
+        @import("../tripwire/siem/pipe.zig"),
         @import("../tripwire/siem/sink.zig"),
+        @import("../tripwire/siem/ssrf.zig"),
         @import("../tripwire/siem/taxonomy.zig"),
+        @import("../tripwire/siem/tls.zig"),
         @import("../tripwire/views.zig"),
         @import("../vm/clone.zig"),
         @import("../vm/fdt_patch.zig"),
@@ -332,60 +341,63 @@ test "RAM string formatting normalization" {
     try testing.expectEqualStrings("2048 MB", s3);
 }
 
-test "disk path and capacity resolution" {
-    var path_buf: [MAX_PATH_LEN]u8 = undefined;
-    const disk_name = "user-data";
-    const full_path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/{s}.img",
-        .{ sysconfig.DEFAULT_DISKS_DIR, disk_name },
+test "disk name validation and memory size negative cases" {
+    const disk = @import("../storage/disk.zig");
+    try testing.expect(
+        disk.isSafeNameUnderDir("user-data", sysconfig.DEFAULT_DISKS_DIR),
     );
-    try testing.expectEqualStrings(
-        "/var/lib/diosix/disks/user-data.img",
-        full_path,
+    try testing.expect(
+        !disk.isSafeNameUnderDir("../escape", sysconfig.DEFAULT_DISKS_DIR),
     );
-
-    const size_2g = parseMemorySizeMb("2G");
-    try testing.expectEqual(@as(usize, 2048), size_2g);
-    const size_512m = parseMemorySizeMb("512M");
-    try testing.expectEqual(@as(usize, 512), size_512m);
+    try testing.expect(
+        !disk.isSafeNameUnderDir("/etc/passwd", sysconfig.DEFAULT_DISKS_DIR),
+    );
+    try testing.expectEqual(@as(usize, 2048), parseMemorySizeMb("2G"));
+    try testing.expectEqual(@as(usize, 512), parseMemorySizeMb("512M"));
+    try testing.expectEqual(
+        @as(?usize, null),
+        common.parseMemorySizeMbStrict(""),
+    );
+    try testing.expectEqual(
+        @as(?usize, null),
+        common.parseMemorySizeMbStrict("bogus"),
+    );
+    try testing.expectEqual(
+        @as(?usize, null),
+        common.parseMemorySizeMbStrict("999999999999999999999G"),
+    );
 }
 
-test "snapshot path resolution" {
+test "snapshot path resolution and traversal rejection" {
+    const snap = @import("../snapshot.zig");
     var snap_buf: [MAX_PATH_LEN]u8 = undefined;
-    const snap_path = try std.fmt.bufPrint(
-        &snap_buf,
-        "{s}/{s}_{s}.snap",
-        .{ sysconfig.DEFAULT_SNAPSHOTS_DIR, "leenix", "checkpoint-1" },
-    );
+    const ok = snap.resolveSnapshotPath("leenix_checkpoint-1", &snap_buf).?;
     try testing.expectEqualStrings(
         "/var/lib/diosix/snapshots/leenix_checkpoint-1.snap",
-        snap_path,
+        ok,
     );
+    try testing.expect(
+        snap.resolveSnapshotPath("../../etc/shadow", &snap_buf) == null,
+    );
+    try testing.expect(snap.resolveSnapshotPath("", &snap_buf) == null);
 }
 
-test "image and cdrom path resolution" {
-    var iso_buf: [MAX_PATH_LEN]u8 = undefined;
-    const iso_name = "debian-12-netinst";
-    const full_iso_path = try std.fmt.bufPrint(
-        &iso_buf,
-        "{s}/{s}.iso",
-        .{ sysconfig.DEFAULT_ISO_DIR, iso_name },
+test "catalog image lookup and digest validation negative cases" {
+    const cat = &catalog.OFFICIAL_CATALOG;
+    try testing.expect(catalog.findEntryInSlice(cat, "diosix-node") != null);
+    try testing.expect(
+        catalog.findEntryInSlice(cat, "nonexistent-os-99") == null,
     );
-    try testing.expectEqualStrings(
-        "/var/lib/diosix/iso/debian-12-netinst.iso",
-        full_iso_path,
-    );
-
-    var img_buf: [MAX_PATH_LEN]u8 = undefined;
-    const img_name = "debian-installer";
-    const full_img_path = try std.fmt.bufPrint(
-        &img_buf,
-        "{s}/{s}.elf",
-        .{ sysconfig.DEFAULT_IMAGES_DIR, img_name },
-    );
-    try testing.expectEqualStrings(
-        "/var/lib/diosix/images/debian-installer.elf",
-        full_img_path,
-    );
+    try testing.expect(!catalog.isValidSha256Hex("short"));
+    try testing.expect(!catalog.isValidSha384Hex("short"));
+    const good64 =
+        "0123456789abcdef0123456789abcdef" ++
+        "0123456789abcdef0123456789abcdef";
+    const good96 =
+        "0123456789abcdef0123456789abcdef0123456789abcdef" ++
+        "0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expect(catalog.isValidSha256Hex(good64));
+    try testing.expect(catalog.isValidSha384Hex(good96));
+    const bad96: [96]u8 = @splat('z');
+    try testing.expect(!catalog.isValidSha384Hex(&bad96));
 }

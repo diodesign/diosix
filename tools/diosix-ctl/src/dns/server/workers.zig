@@ -51,11 +51,11 @@ pub fn resolveDnsBindTarget(
             }
             return error.WildcardBindForbidden;
         }
-        if (diosix0_ip) |br_ip| return .{ .ip_be = br_ip, .dev = "diosix0" };
         if (is_router) {
             const e_ip = eth0_ip orelse return error.NoBindInterface;
             return .{ .ip_be = e_ip, .dev = "eth0" };
         }
+        if (diosix0_ip) |br_ip| return .{ .ip_be = br_ip, .dev = "diosix0" };
         return .{ .ip_be = lo_ip, .dev = "lo" };
     }
 
@@ -352,6 +352,10 @@ test "dns/server/workers: DSX-042 bind safety & DSX-043 non-blocking UDP" {
     const r = try resolveDnsBindTarget(0, null, true, null, eth);
     try t.expectEqual(eth, r.ip_be);
     try t.expectEqualStrings("eth0", r.dev.?);
+
+    const r_both = try resolveDnsBindTarget(0, null, true, br, eth);
+    try t.expectEqual(eth, r_both.ip_be);
+    try t.expectEqualStrings("eth0", r_both.dev.?);
 
     try t.expectError(
         error.NoBindInterface,

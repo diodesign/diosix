@@ -6,9 +6,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const common = @import("../../common.zig");
-const net_http = @import("../../net/http.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const canary = @import("../canary.zig");
+pub const rate_limit = @import("rate_limit.zig");
 
 const HmacSha384 = std.crypto.auth.hmac.sha2.HmacSha384;
 
@@ -21,11 +21,9 @@ pub const ROTATE_THRESHOLD_BYTES: usize = MAX_LEDGER_BYTES - 64 * 1024;
 pub const ANCHOR_PREFIX = "# anchor seq=";
 pub const MAX_ARCHIVE_SEGMENTS: usize = 8;
 
-const NON_JAIL_WINDOW_SEC: i64 = 60;
-const MAX_DUP_NON_JAIL_PER_WIN: usize = 3;
-const MAX_CID_NON_JAIL_PER_WIN: usize = 30;
-const MAX_CID_SLOTS: usize = 64;
-const MAX_KIND_SLOTS: usize = 16;
+pub const RateLimitDecision = rate_limit.RateLimitDecision;
+pub const PerCidRateLimiter = rate_limit.PerCidRateLimiter;
+pub const checkNonJailRateLimit = rate_limit.checkNonJailRateLimit;
 
 pub const StoredEvent = struct {
     seq: u64,
@@ -40,129 +38,6 @@ pub const StoredEvent = struct {
     prev_hash: [SHA384_HEX_LEN]u8,
     hash: [SHA384_HEX_LEN]u8,
 };
-
-pub const RateLimitDecision = enum {
-    allow,
-    overflow_summary,
-    drop,
-};
-
-const KindCounter = struct {
-    kind_hash: u64 = 0,
-    count: usize = 0,
-};
-
-const CidRateSlot = struct {
-    active: bool = false,
-    path_hash: u64 = 0,
-    cid: usize = 0,
-    window_start: i64 = 0,
-    total_count: usize = 0,
-    overflow_emitted: bool = false,
-    kinds: [MAX_KIND_SLOTS]KindCounter = @splat(.{}),
-};
-
-pub const PerCidRateLimiter = struct {
-    mu: net_http.Mutex = .{},
-    slots: [MAX_CID_SLOTS]CidRateSlot = @splat(.{}),
-
-    pub fn checkAt(
-        self: *PerCidRateLimiter,
-        now_mono: i64,
-        events_path: []const u8,
-        child_cid: usize,
-        kind_name: []const u8,
-    ) RateLimitDecision {
-        self.mu.lock();
-        defer self.mu.unlock();
-
-        const p_hash = std.hash.Wyhash.hash(0, events_path);
-        const k_hash = std.hash.Wyhash.hash(1, kind_name);
-
-        var idx: ?usize = null;
-        var empty_idx: ?usize = null;
-        var oldest_idx: usize = 0;
-        for (self.slots, 0..) |s, i| {
-            if (s.active and s.path_hash == p_hash and s.cid == child_cid) {
-                idx = i;
-                break;
-            }
-            if (!s.active and empty_idx == null) empty_idx = i;
-            if (s.window_start < self.slots[oldest_idx].window_start) {
-                oldest_idx = i;
-            }
-        }
-        const slot_i = idx orelse empty_idx orelse oldest_idx;
-        var slot = &self.slots[slot_i];
-        if (!slot.active or slot.path_hash != p_hash or slot.cid != child_cid or
-            now_mono -| slot.window_start >= NON_JAIL_WINDOW_SEC)
-        {
-            slot.* = .{
-                .active = true,
-                .path_hash = p_hash,
-                .cid = child_cid,
-                .window_start = now_mono,
-            };
-        }
-
-        if (slot.total_count >= MAX_CID_NON_JAIL_PER_WIN) {
-            if (!slot.overflow_emitted) {
-                slot.overflow_emitted = true;
-                return .overflow_summary;
-            }
-            return .drop;
-        }
-
-        var kind_i: ?usize = null;
-        var free_k: ?usize = null;
-        for (slot.kinds, 0..) |kc, i| {
-            if (kc.count > 0 and kc.kind_hash == k_hash) {
-                kind_i = i;
-                break;
-            }
-            if (kc.count == 0 and free_k == null) free_k = i;
-        }
-        if (kind_i) |ki| {
-            if (slot.kinds[ki].count >= MAX_DUP_NON_JAIL_PER_WIN) {
-                if (!slot.overflow_emitted) {
-                    slot.overflow_emitted = true;
-                    return .overflow_summary;
-                }
-                return .drop;
-            }
-            slot.kinds[ki].count += 1;
-        } else if (free_k) |fk| {
-            slot.kinds[fk] = .{ .kind_hash = k_hash, .count = 1 };
-        }
-        slot.total_count += 1;
-        return .allow;
-    }
-
-    pub fn reset(self: *PerCidRateLimiter) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.slots = @splat(.{});
-    }
-};
-
-var global_rate_limiter: PerCidRateLimiter = .{};
-
-pub fn checkNonJailRateLimit(
-    events_path: []const u8,
-    child_cid: usize,
-    kind_name: []const u8,
-) RateLimitDecision {
-    return global_rate_limiter.checkAt(
-        common.nowMonotonicSec(),
-        events_path,
-        child_cid,
-        kind_name,
-    );
-}
-
-pub fn resetGlobalRateLimiterForTest() void {
-    global_rate_limiter.reset();
-}
 
 pub fn isLowerHexExact(s: []const u8, expected_len: usize) bool {
     if (s.len != expected_len) return false;
@@ -289,8 +164,110 @@ const ArchiveRowHead = struct {
     mac: []const u8 = "",
 };
 
-/// Verifies `{events_path}.1` ends with `(anchor_seq, anchor_hash)` and a
-/// valid HMAC-SHA384 row MAC whenever `.1` is present on disk.
+pub const RecoveredAnchor = struct {
+    seq: u64,
+    hash: [SHA384_HEX_LEN]u8,
+};
+
+fn readVerifiedTailRow(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    sec: *const [canary.SECRET_BYTES]u8,
+) ?RecoveredAnchor {
+    var last_line: []const u8 = "";
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |ln| {
+        const tr = common.trimWhitespace(ln);
+        if (tr.len > 0 and tr[0] != '#') last_line = tr;
+    }
+    if (last_line.len == 0) return null;
+    const parsed = std.json.parseFromSlice(
+        ArchiveRowHead,
+        allocator,
+        last_line,
+        .{ .ignore_unknown_fields = true },
+    ) catch return null;
+    defer parsed.deinit();
+    const r = parsed.value;
+    if (r.seq == 0 or r.hash.len != SHA384_HEX_LEN or
+        !isLowerHexExact(r.hash, SHA384_HEX_LEN) or
+        r.mac.len != HMAC384_HEX_LEN)
+    {
+        return null;
+    }
+    const hash_arr: [SHA384_HEX_LEN]u8 = r.hash[0..SHA384_HEX_LEN].*;
+    var exp_mac: [HMAC384_HEX_LEN]u8 = undefined;
+    defer std.crypto.secureZero(u8, &exp_mac);
+    computeRowMacHex(sec, r.seq, &hash_arr, &exp_mac);
+    const act_mac: [HMAC384_HEX_LEN]u8 = r.mac[0..HMAC384_HEX_LEN].*;
+    if (!std.crypto.timing_safe.eql([HMAC384_HEX_LEN]u8, exp_mac, act_mac)) {
+        return null;
+    }
+    return .{ .seq = r.seq, .hash = hash_arr };
+}
+
+fn firstNonEmptyLine(raw: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |ln| {
+        const tr = common.trimWhitespace(ln);
+        if (tr.len > 0) return tr;
+    }
+    return "";
+}
+
+/// Recovers `(seq, hash)` from `{events_path}.1` after a crash between
+/// `rename(events.jsonl, .1)` and anchor creation (`GAP-084`). Returns `null`
+/// if `.1` does not exist; returns `error.CorruptLedger` if `.1` is invalid.
+pub fn recoverAnchorFromPrevArchive(
+    allocator: std.mem.Allocator,
+    events_path: []const u8,
+) !?RecoveredAnchor {
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const prev_p = std.fmt.bufPrint(&pbuf, "{s}.1", .{events_path}) catch
+        return error.CorruptLedger;
+    const raw = common.readBinaryFile(prev_p, MAX_LEDGER_BYTES) catch |e| {
+        if (e == error.FileNotFound) return null;
+        return error.CorruptLedger;
+    };
+    defer common.unmapBinaryFile(raw);
+
+    var sec: [canary.SECRET_BYTES]u8 = undefined;
+    defer std.crypto.secureZero(u8, &sec);
+    if (!loadLedgerSecret(events_path, &sec)) return error.CorruptLedger;
+    const tail = readVerifiedTailRow(allocator, raw, &sec) orelse
+        return error.CorruptLedger;
+    if (!verifyPrevArchiveMatchesAnchor(
+        allocator,
+        events_path,
+        tail.seq,
+        &tail.hash,
+        &sec,
+    )) return error.CorruptLedger;
+    return tail;
+}
+
+/// Writes a signed `# anchor` header file for `events_path`.
+pub fn writeAnchorFileLocked(
+    events_path: []const u8,
+    sec: *const [canary.SECRET_BYTES]u8,
+    head_seq: u64,
+    head_hash: *const [SHA384_HEX_LEN]u8,
+) !void {
+    var mac: [HMAC384_HEX_LEN]u8 = undefined;
+    defer std.crypto.secureZero(u8, &mac);
+    computeAnchorMacHex(sec, head_seq, head_hash, &mac);
+
+    var anchor_buf: [288]u8 = undefined;
+    const anchor = std.fmt.bufPrint(
+        &anchor_buf,
+        "{s}{d} hash={s} mac={s}\n",
+        .{ ANCHOR_PREFIX, head_seq, head_hash.*, mac },
+    ) catch return error.InvalidArg;
+    try common.writePrivateFile(events_path, anchor);
+}
+
+/// Verifies archive segments `.1`..`.8` anchor-to-tail continuity and HMACs
+/// whenever present on disk (`GAP-086`).
 pub fn verifyPrevArchiveMatchesAnchor(
     allocator: std.mem.Allocator,
     events_path: []const u8,
@@ -298,40 +275,41 @@ pub fn verifyPrevArchiveMatchesAnchor(
     anchor_hash: *const [SHA384_HEX_LEN]u8,
     sec: *const [canary.SECRET_BYTES]u8,
 ) bool {
-    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    const prev_p = std.fmt.bufPrint(&pbuf, "{s}.1", .{events_path}) catch
-        return false;
-    const raw = common.readBinaryFile(prev_p, MAX_LEDGER_BYTES) catch |e| {
-        return e == error.FileNotFound;
-    };
-    defer common.unmapBinaryFile(raw);
+    var exp_seq = anchor_seq;
+    var exp_hash = anchor_hash.*;
+    var seg_idx: usize = 1;
+    while (seg_idx <= MAX_ARCHIVE_SEGMENTS) : (seg_idx += 1) {
+        var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+        const seg_p = std.fmt.bufPrint(
+            &pbuf,
+            "{s}.{d}",
+            .{ events_path, seg_idx },
+        ) catch return false;
+        const raw = common.readBinaryFile(seg_p, MAX_LEDGER_BYTES) catch |e| {
+            if (e == error.FileNotFound) return true;
+            return false;
+        };
+        defer common.unmapBinaryFile(raw);
 
-    var last_line: []const u8 = "";
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    while (it.next()) |ln| {
-        const tr = common.trimWhitespace(ln);
-        if (tr.len > 0 and tr[0] != '#') last_line = tr;
+        const tail = readVerifiedTailRow(allocator, raw, sec) orelse
+            return false;
+        if (tail.seq != exp_seq or !std.mem.eql(u8, &tail.hash, &exp_hash)) {
+            return false;
+        }
+        const first = firstNonEmptyLine(raw);
+        if (!std.mem.startsWith(u8, first, "#")) return true;
+        var next_seq: u64 = 0;
+        var next_h: [SHA384_HEX_LEN]u8 = undefined;
+        var next_m: [HMAC384_HEX_LEN]u8 = undefined;
+        if (!parseAnchorLine(first, &next_seq, &next_h, &next_m) or
+            !verifyAnchorLineMac(sec, next_seq, &next_h, &next_m))
+        {
+            return false;
+        }
+        exp_seq = next_seq;
+        exp_hash = next_h;
     }
-    if (last_line.len == 0) return false;
-    const parsed = std.json.parseFromSlice(
-        ArchiveRowHead,
-        allocator,
-        last_line,
-        .{ .ignore_unknown_fields = true },
-    ) catch return false;
-    defer parsed.deinit();
-    const r = parsed.value;
-    if (r.seq != anchor_seq or r.hash.len != SHA384_HEX_LEN or
-        !std.mem.eql(u8, r.hash, anchor_hash) or
-        r.mac.len != HMAC384_HEX_LEN)
-    {
-        return false;
-    }
-    var exp_mac: [HMAC384_HEX_LEN]u8 = undefined;
-    defer std.crypto.secureZero(u8, &exp_mac);
-    computeRowMacHex(sec, r.seq, anchor_hash, &exp_mac);
-    const act_mac: [HMAC384_HEX_LEN]u8 = r.mac[0..HMAC384_HEX_LEN].*;
-    return std.crypto.timing_safe.eql([HMAC384_HEX_LEN]u8, exp_mac, act_mac);
+    return true;
 }
 
 fn shiftNumberedArchivesLocked(events_path: []const u8) void {
@@ -383,21 +361,11 @@ pub fn rotateLedgerSegmentLocked(
     if (@as(isize, @bitCast(linux.rename(src_z.ptr, dst_z.ptr))) < 0) {
         return error.RenameFailed;
     }
-
-    var mac: [HMAC384_HEX_LEN]u8 = undefined;
-    defer std.crypto.secureZero(u8, &mac);
-    computeAnchorMacHex(&sec, head_seq, head_hash, &mac);
-
-    var anchor_buf: [288]u8 = undefined;
-    const anchor = std.fmt.bufPrint(
-        &anchor_buf,
-        "{s}{d} hash={s} mac={s}\n",
-        .{ ANCHOR_PREFIX, head_seq, head_hash.*, mac },
-    ) catch return error.InvalidArg;
-    try common.writePrivateFile(events_path, anchor);
+    try writeAnchorFileLocked(events_path, &sec, head_seq, head_hash);
 }
 
-test "tripwire/andon/ledger_rotate: signed anchors & per-CID rate limits" {
+test "tripwire/andon/ledger_rotate: signed anchors & rate_limit wiring" {
+    _ = rate_limit;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const sec: [canary.SECRET_BYTES]u8 = @splat(0x5a);
@@ -418,7 +386,6 @@ test "tripwire/andon/ledger_rotate: signed anchors & per-CID rate limits" {
     try t.expectEqual(@as(u64, 42), seq);
     try t.expect(verifyAnchorLineMac(&sec, seq, &parsed_h, &parsed_m));
 
-    // Unsigned or tampered anchor MUST be rejected.
     try t.expect(!parseAnchorLine(
         "# anchor seq=42 hash=" ++ &h,
         &seq,
@@ -427,29 +394,4 @@ test "tripwire/andon/ledger_rotate: signed anchors & per-CID rate limits" {
     ));
     parsed_m[0] = if (parsed_m[0] == '0') '1' else '0';
     try t.expect(!verifyAnchorLineMac(&sec, seq, &parsed_h, &parsed_m));
-
-    // DSX-045: Per-CID rate limiter isolates noisy CID 2 from CID 3.
-    var rl = PerCidRateLimiter{};
-    var kind_buf: [32]u8 = undefined;
-    var overflow_seen = false;
-    var i: usize = 0;
-    while (i < 40) : (i += 1) {
-        const k = try std.fmt.bufPrint(&kind_buf, "k{d}", .{i % 12});
-        const d = rl.checkAt(1000, "/tmp/ev.jsonl", 2, k);
-        if (d == .overflow_summary) overflow_seen = true;
-    }
-    try t.expect(overflow_seen);
-    try t.expectEqual(
-        RateLimitDecision.drop,
-        rl.checkAt(1000, "/tmp/ev.jsonl", 2, "fresh_kind"),
-    );
-    try t.expectEqual(
-        RateLimitDecision.allow,
-        rl.checkAt(1000, "/tmp/ev.jsonl", 3, "dns_policy_violation"),
-    );
-    // Monotonic window expiry resets CID 2.
-    try t.expectEqual(
-        RateLimitDecision.allow,
-        rl.checkAt(1061, "/tmp/ev.jsonl", 2, "k0"),
-    );
 }

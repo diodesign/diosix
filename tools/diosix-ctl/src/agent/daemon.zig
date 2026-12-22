@@ -24,7 +24,6 @@ const chownDirContents = fs.chownDirContents;
 pub const AGENT_UID: linux.uid_t = 1000;
 pub const AGENT_GID: linux.gid_t = 1000;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const DOAS_AGENT_CONF =
     "permit nopass agent as root cmd /usr/sbin/dsx args list\n" ++
@@ -162,7 +161,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
             _ = linux.unlink(lz.ptr);
         }
     }
-    chownDirContents(sysconfig.AGENT_WORK_DIR, AGENT_UID, AGENT_GID, null);
+    chownDirContents(sysconfig.AGENT_WORK_DIR, AGENT_UID, AGENT_GID);
     chownAndChmodBestEffort(
         sysconfig.AGENT_MODELS_CACHE_PATH,
         0,
@@ -184,7 +183,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
         0o750,
         true,
     );
-    chownDirContents(sysconfig.AGENT_OBS_DIR, AGENT_UID, AGENT_GID, null);
+    chownDirContents(sysconfig.AGENT_OBS_DIR, AGENT_UID, AGENT_GID);
     chownAndChmodBestEffort(
         sysconfig.AGENT_STATE_DIR,
         AGENT_UID,
@@ -192,7 +191,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
         0o750,
         true,
     );
-    chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID, null);
+    chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID);
 
     ensureLogFilePrepared();
     _ = swarm_proto.ensureNodeIdentity() catch {};
@@ -200,7 +199,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     var tmp_cl = api.DiosixClient.init();
     defer tmp_cl.deinit();
     loop.consumeSelfWipeDirective(std.heap.page_allocator, &tmp_cl);
-    chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID, null);
+    chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID);
     if (net_http.isHasParent(&tmp_cl)) {
         pkg_mission.syncFromParentMission(std.heap.page_allocator, &tmp_cl);
     }
@@ -216,15 +215,12 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     syncDoasPolicy(mode);
 }
 
-/// Drops from root (`UID 0`) to `agent` (`UID 1000`, `GID 1000`) when running
-/// in `.sudoer` or `.@"non-sudoer"` mode, closing `/dev/diosix` first.
-pub fn dropToAgentUserIfNeeded(
+fn dropToAgentUserCore(
     client: *api.DiosixClient,
     mode: cfg_mod.AgentUserMode,
 ) !void {
     if (builtin.is_test or mode == .root or linux.geteuid() != 0) return;
 
-    prepareAgentEnvironment(mode);
     client.deinit();
     client.* = .{ .dev_fd = null, .open_err = null };
 
@@ -247,6 +243,17 @@ pub fn dropToAgentUserIfNeeded(
     );
     if (uid_rc < 0) return error.PrivilegeDropFailed;
     if (linux.geteuid() != AGENT_UID) return error.PrivilegeDropFailed;
+}
+
+/// Drops from root (`UID 0`) to `agent` (`UID 1000`, `GID 1000`) when running
+/// in `.sudoer` or `.@"non-sudoer"` mode, closing `/dev/diosix` first.
+pub fn dropToAgentUserIfNeeded(
+    client: *api.DiosixClient,
+    mode: cfg_mod.AgentUserMode,
+) !void {
+    if (builtin.is_test or mode == .root or linux.geteuid() != 0) return;
+    prepareAgentEnvironment(mode);
+    try dropToAgentUserCore(client, mode);
 }
 
 fn procUidMatches(pid: i32, want_uid: linux.uid_t) bool {
@@ -318,7 +325,7 @@ pub fn startDaemon(
     interval_sec: u32,
     json_f: bool,
 ) !void {
-    if (!builtin.is_test and linux.geteuid() != 0 and mode != .root) {
+    if (!builtin.is_test and linux.geteuid() != 0) {
         return error.PermissionDenied;
     }
     _ = stopDaemon();
@@ -327,9 +334,7 @@ pub fn startDaemon(
     const pid_s: isize = @bitCast(linux.fork());
     if (pid_s < 0) return error.ForkFailed;
     if (pid_s > 0) {
-        var pb: [32]u8 = undefined;
-        const ps = std.fmt.bufPrint(&pb, "{d}\n", .{pid_s}) catch return;
-        common.writeFileWithMode(sysconfig.AGENT_PID_PATH, ps, 0o644) catch {};
+        net_http.peer.writePidFile(sysconfig.AGENT_PID_PATH, @intCast(pid_s));
         chownAndChmodBestEffort(sysconfig.AGENT_PID_PATH, 0, 0, 0o644, false);
         if (json_f) {
             common.printFmt(
@@ -349,7 +354,7 @@ pub fn startDaemon(
 
     _ = linux.setsid();
     loop.vote.redirectDaemonStdio();
-    dropToAgentUserIfNeeded(client, mode) catch linux.exit_group(1);
+    dropToAgentUserCore(client, mode) catch linux.exit_group(1);
     loop.runAgentLoop(allocator, client, interval_sec);
 }
 
@@ -431,6 +436,4 @@ test "agent/daemon: least-privilege defaults, doas policy, & nofollow" {
         sysconfig.AGENT_HARNESS_PATH,
         sysconfig.AGENT_WORK_DIR ++ "/",
     ));
-    const eintr_expected: isize = -@as(isize, @backingInt(linux.E.INTR));
-    try t.expectEqual(eintr_expected, E_INTR);
 }

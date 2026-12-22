@@ -332,39 +332,20 @@ pub fn resolveCallerModeWithState(
     kernel_mode_opt: ?api.ContainmentMode,
 ) api.ContainmentMode {
     var eff: u8 = if (kernel_mode_opt) |m| @backingInt(m) else 0;
-    if (caller_cid >= common.CID_FIRST_CHILD) {
-        const hold_opt = queryHoldStatusAtPath(
-            allocator,
-            holds_path,
-            lock_path,
-            caller_cid,
-        ) catch return .jail;
-        if (hold_opt) |h| {
-            eff = @max(eff, @backingInt(h.mode));
-        }
-    }
-    return std.enums.fromInt(api.ContainmentMode, eff) orelse .jail;
-}
-
-pub fn checkCallerPermittedWithState(
-    allocator: std.mem.Allocator,
-    holds_path: []const u8,
-    lock_path: []const u8,
-    caller_cid: usize,
-    kernel_mode_opt: ?api.ContainmentMode,
-) bool {
-    const mode = resolveCallerModeWithState(
+    const hold_cid: u64 = if (caller_cid >= common.CID_FIRST_CHILD)
+        caller_cid
+    else
+        common.CID_SELF;
+    const hold_opt = queryHoldStatusAtPath(
         allocator,
         holds_path,
         lock_path,
-        caller_cid,
-        kernel_mode_opt,
-    );
-    if (mode == .jail) return false;
-    if (mode == .restricted and caller_cid >= common.CID_FIRST_CHILD) {
-        return false;
+        hold_cid,
+    ) catch return .jail;
+    if (hold_opt) |h| {
+        eff = @max(eff, @backingInt(h.mode));
     }
-    return true;
+    return std.enums.fromInt(api.ContainmentMode, eff) orelse .jail;
 }
 
 pub fn resolveSelfModeWithState(
@@ -373,56 +354,60 @@ pub fn resolveSelfModeWithState(
     lock_path: []const u8,
     self_kernel_mode_opt: ?api.ContainmentMode,
 ) api.ContainmentMode {
-    var eff: u8 = if (self_kernel_mode_opt) |m| @backingInt(m) else 0;
-    const hold_opt = queryHoldStatusAtPath(
+    return resolveCallerModeWithState(
         allocator,
         holds_path,
         lock_path,
         common.CID_SELF,
-    ) catch return .jail;
-    if (hold_opt) |h| {
-        eff = @max(eff, @backingInt(h.mode));
-    }
-    return std.enums.fromInt(api.ContainmentMode, eff) orelse .jail;
+        self_kernel_mode_opt,
+    );
 }
 
 test "agent/fence/store: fail-closed holds, monotonic seq & no truncation" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
+    const a = t.allocator;
+    const CM = api.ContainmentMode;
+    const rc = resolveCallerModeWithState;
     const holds = "/tmp/diosix-test-holds.txt";
     const lock = "/tmp/diosix-test-holds.lock";
     const s1 = "/tmp/diosix-test-wipe-voted.txt";
     wipeStatePaths(&.{ holds, lock, s1 });
     defer wipeStatePaths(&.{ holds, lock, s1 });
 
-    const r1 = try recordHoldAtPath(t.allocator, holds, lock, 2, .jail);
+    const r1 = try recordHoldAtPath(a, holds, lock, 2, .jail);
     try t.expectEqual(@as(u64, 1), r1.fence_seq);
-    try t.expectEqual(api.ContainmentMode.jail, r1.mode);
+    try t.expectEqual(CM.jail, r1.mode);
 
-    const ck = checkCallerPermittedWithState;
-    try t.expect(!ck(t.allocator, holds, lock, 2, null));
-    try t.expect(ck(t.allocator, holds, lock, 3, null));
-    try t.expect(!ck(t.allocator, holds, lock, 3, .jail));
-    try t.expect(!ck(t.allocator, holds, lock, 3, .restricted));
+    try t.expectEqual(CM.jail, rc(a, holds, lock, 2, null));
+    try t.expectEqual(CM.normal, rc(a, holds, lock, 3, null));
+    try t.expectEqual(CM.jail, rc(a, holds, lock, 3, .jail));
+    try t.expectEqual(CM.restricted, rc(a, holds, lock, 3, .restricted));
     try t.expectEqual(
-        api.ContainmentMode.restricted,
-        resolveSelfModeWithState(t.allocator, holds, lock, .restricted),
+        CM.restricted,
+        resolveSelfModeWithState(a, holds, lock, .restricted),
     );
+
+    // Local CID_SELF holds also apply to CID_PARENT (0) and CID_SELF (1).
+    const r_self = try recordHoldAtPath(a, holds, lock, 1, .jail);
+    try t.expectEqual(CM.jail, rc(a, holds, lock, 0, .normal));
+    try t.expectEqual(CM.jail, rc(a, holds, lock, 1, .normal));
+    _ = try releaseHoldAtPath(a, holds, lock, 1, r_self.fence_seq);
 
     try t.expectError(
         error.AckSeqRequired,
-        releaseHoldAtPath(t.allocator, holds, lock, 2, null),
+        releaseHoldAtPath(a, holds, lock, 2, null),
     );
     try t.expectError(
         error.AckSeqMismatch,
-        releaseHoldAtPath(t.allocator, holds, lock, 2, 99),
+        releaseHoldAtPath(a, holds, lock, 2, 99),
     );
-    const rel = try releaseHoldAtPath(t.allocator, holds, lock, 2, 1);
+    const rel = try releaseHoldAtPath(a, holds, lock, 2, 1);
     try t.expectEqual(@as(u64, 1), rel.fence_seq);
-    try t.expect(ck(t.allocator, holds, lock, 2, null));
+    try t.expectEqual(CM.normal, rc(a, holds, lock, 2, null));
 
-    const r2 = try recordHoldAtPath(t.allocator, holds, lock, 2, .restricted);
-    try t.expectEqual(@as(u64, 2), r2.fence_seq);
+    const r2 = try recordHoldAtPath(a, holds, lock, 2, .restricted);
+    try t.expectEqual(@as(u64, 3), r2.fence_seq);
 
     // DSX-057: EACCES (0o000), oversized (>256 KiB), symlink, and malformed
     // holds files ALL fail closed to .jail and never truncate on write!
@@ -432,27 +417,29 @@ test "agent/fence/store: fail-closed holds, monotonic seq & no truncation" {
         defer wipeStatePaths(&.{no_acc});
         try common.writeFileWithMode(no_acc, "# next_seq=5\n2 jail 5\n", 0o000);
         try t.expectEqual(
-            api.ContainmentMode.jail,
-            resolveSelfModeWithState(t.allocator, no_acc, lock, .normal),
+            CM.jail,
+            resolveSelfModeWithState(a, no_acc, lock, .normal),
         );
-        try t.expect(!ck(t.allocator, no_acc, lock, 3, .normal));
+        try t.expectEqual(CM.jail, rc(a, no_acc, lock, 0, .normal));
+        try t.expectEqual(CM.jail, rc(a, no_acc, lock, 3, .normal));
         try t.expectError(
             error.AccessDenied,
-            recordHoldTransitionAtPath(t.allocator, no_acc, lock, 4, .jail),
+            recordHoldTransitionAtPath(a, no_acc, lock, 4, .jail),
         );
     }
     const big_p = "/tmp/diosix-test-holds-big.txt";
     wipeStatePaths(&.{big_p});
     defer wipeStatePaths(&.{big_p});
-    const big = try t.allocator.alloc(u8, MAX_HOLDS_BYTES + 64);
-    defer t.allocator.free(big);
+    const big = try a.alloc(u8, MAX_HOLDS_BYTES + 64);
+    defer a.free(big);
     @memset(big, '#');
     try common.writeFileWithMode(big_p, big, 0o640);
     try t.expectEqual(
-        api.ContainmentMode.jail,
-        resolveSelfModeWithState(t.allocator, big_p, lock, .normal),
+        CM.jail,
+        resolveSelfModeWithState(a, big_p, lock, .normal),
     );
-    try t.expect(!ck(t.allocator, big_p, lock, 3, .normal));
+    try t.expectEqual(CM.jail, rc(a, big_p, lock, 0, .normal));
+    try t.expectEqual(CM.jail, rc(a, big_p, lock, 3, .normal));
     try t.expectError(
         error.FileTooLarge,
         recordHoldTransitionAtPath(t.allocator, big_p, lock, 4, .jail),

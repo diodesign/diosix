@@ -43,21 +43,23 @@ pub fn formatManifestWithHeaders(
         }
     }
     const hdr_len = out.items.len;
-
-    var lines = std.mem.splitScalar(u8, existing, '\n');
-    while (lines.next()) |line| {
-        const trimmed = common.trimWhitespace(line);
-        var matched = false;
-        for (updates) |u| {
-            if (std.mem.startsWith(u8, trimmed, u.prefix)) {
-                matched = true;
-                break;
+    const trimmed_end = std.mem.trimEnd(u8, existing, "\n");
+    if (trimmed_end.len > 0) {
+        var lines = std.mem.splitScalar(u8, trimmed_end, '\n');
+        while (lines.next()) |line| {
+            const trimmed = common.trimWhitespace(line);
+            var matched = false;
+            for (updates) |u| {
+                if (std.mem.startsWith(u8, trimmed, u.prefix)) {
+                    matched = true;
+                    break;
+                }
             }
+            if (matched) continue;
+            if (line.len == 0 and out.items.len == hdr_len) continue;
+            try out.appendSlice(allocator, line);
+            try out.append(allocator, '\n');
         }
-        if (matched) continue;
-        if (line.len == 0 and out.items.len == hdr_len) continue;
-        try out.appendSlice(allocator, line);
-        try out.append(allocator, '\n');
     }
 
     if (out.items.len > common.MAX_MANIFEST_SIZE) {
@@ -107,6 +109,13 @@ test "manifest/headers: inserts, replaces, removes & rejects CR/LF" {
     try t.expect(std.mem.indexOf(u8, next, "# diosix-net-ip:") == null);
     try t.expect(std.mem.indexOf(u8, next, "# diosix-leaf: true\n") != null);
     try t.expect(std.mem.indexOf(u8, next, "name = \"worker\"") != null);
+
+    // GAP-086: repeated header updates must not grow trailing newlines.
+    const next2 = try formatManifestWithHeaders(alloc, next, &.{
+        .{ .prefix = "# diosix-net-mode:", .value = "wan" },
+    });
+    defer alloc.free(next2);
+    try t.expectEqualStrings(next, next2);
 
     try t.expectError(
         error.InvalidManifestHeader,

@@ -20,7 +20,10 @@ pub const SLASH_CMDS = [_][]const u8{
     "/skill ",
     "/contract",
     "/board",
+    "/sim",
     "/thinking ",
+    "/set-key",
+    "/clear-key",
     "/compact",
     "/clear",
     "/quit",
@@ -442,6 +445,16 @@ test "agent/chat/editor: cursor editing, history ring, and tab completion" {
         try eb.applyTabCompletion(alloc, &.{"diosix-board-protocol"}),
     );
     try t.expectEqualStrings("/skill diosix-board-protocol", eb.data.items);
+
+    try eb.setSlice(alloc, "/set-");
+    try t.expect(try eb.applyTabCompletion(alloc, &.{}));
+    try t.expectEqualStrings("/set-key", eb.data.items);
+    try eb.setSlice(alloc, "/si");
+    try t.expect(try eb.applyTabCompletion(alloc, &.{}));
+    try t.expectEqualStrings("/sim", eb.data.items);
+    try eb.setSlice(alloc, "/clear-");
+    try t.expect(try eb.applyTabCompletion(alloc, &.{}));
+    try t.expectEqualStrings("/clear-key", eb.data.items);
 
     var ed = ChatEditor{};
     defer ed.deinit(alloc);

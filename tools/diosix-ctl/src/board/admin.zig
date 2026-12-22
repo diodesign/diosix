@@ -8,9 +8,9 @@ const api = @import("../api.zig");
 const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const pkg = @import("../pkg.zig");
-const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const board_client = @import("client.zig");
+const board_provenance = @import("provenance.zig");
 const store = @import("store.zig");
 
 const MAX_BOARD_HTTP_BYTES: usize = 4 * 1024 * 1024;
@@ -22,45 +22,59 @@ pub const AdminOption = enum {
     @"-p",
     @"--json",
     @"-j",
+    @"--forward",
+    @"--backward",
     @"--allow-topics",
     @"--mute",
     @"--unmute",
 };
 
-fn failExit() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
+fn takeArg(
+    args: []const [*:0]const u8,
+    idx: *usize,
+    flag: []const u8,
+) ![]const u8 {
+    if (idx.* + 1 >= args.len) {
+        common.printFmt("Error: Missing value for {s}.\n", .{flag});
+        return error.InvalidArgument;
+    }
+    idx.* += 1;
+    return std.mem.span(args[idx.*]);
 }
 
-pub fn resolveEndpointIp(client: *api.DiosixClient, use_parent: bool) u32 {
-    if (!use_parent) return ssh.parseIpv4("127.0.0.1") orelse 0;
-    return net_http.resolveParentIpv4(client);
-}
-
-pub fn cmdStatus(
+fn cmdStatusImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
-) void {
+) !void {
     var parent_override: ?bool = null;
     var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
     var json_flag = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(AdminOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(AdminOption, s) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        };
         switch (opt) {
             .@"--parent" => parent_override = true,
             .@"--local" => parent_override = false,
-            .@"--port", .@"-p" => if (i + 1 < args.len) {
-                i += 1;
-                port = std.fmt.parseInt(
-                    u16,
-                    std.mem.span(args[i]),
-                    10,
-                ) catch sysconfig.DEFAULT_BOARD_PORT;
+            .@"--port", .@"-p" => {
+                const ps = try takeArg(args, &i, s);
+                port = std.fmt.parseInt(u16, ps, 10) catch {
+                    common.printFmt("Error: Invalid port '{s}'.\n", .{ps});
+                    return error.InvalidArgument;
+                };
+                if (port == 0) return error.InvalidArgument;
             },
             .@"--json", .@"-j" => json_flag = true,
-            else => {},
+            else => {
+                common.printFmt("Error: Option '{s}' invalid for status.\n", .{
+                    s,
+                });
+                return error.InvalidArgument;
+            },
         }
     }
 
@@ -77,12 +91,12 @@ pub fn cmdStatus(
         MAX_BOARD_HTTP_BYTES,
     ) catch |err| {
         common.printApiError("Query board status", err);
-        return failExit();
+        return err;
     };
     defer resp.deinit(allocator);
     if (resp.status >= 400) {
         common.printFmt("Error: Board returned HTTP {d}.\n", .{resp.status});
-        return failExit();
+        return error.BoardRejected;
     }
     if (json_flag) {
         common.printStr(resp.body);
@@ -97,15 +111,23 @@ pub fn cmdStatus(
     });
 }
 
-pub fn cmdPolicy(
+pub fn cmdStatus(
     allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
     args: []const [*:0]const u8,
 ) void {
+    cmdStatusImpl(allocator, client, args) catch common.failExit();
+}
+
+fn cmdPolicyImpl(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+) !void {
     var lk = common.FileLock.acquireExclusive(
         sysconfig.BOARD_LOCK_PATH,
     ) catch |e| {
         common.printApiError("Lock board policy", e);
-        return failExit();
+        return e;
     };
     defer lk.release();
 
@@ -114,7 +136,7 @@ pub fn cmdPolicy(
         sysconfig.BOARD_POLICY_PATH,
     ) catch |e| {
         common.printApiError("Load board policy", e);
-        return failExit();
+        return e;
     };
     defer pol.deinit(allocator);
     var changed = false;
@@ -122,11 +144,13 @@ pub fn cmdPolicy(
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const s = std.mem.span(args[i]);
-        const opt = std.meta.stringToEnum(AdminOption, s) orelse continue;
+        const opt = std.meta.stringToEnum(AdminOption, s) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        };
         switch (opt) {
-            .@"--allow-topics" => if (i + 1 < args.len) {
-                i += 1;
-                const val = std.mem.span(args[i]);
+            .@"--allow-topics" => {
+                const val = try takeArg(args, &i, s);
                 for (pol.allowed_topics.items) |t| allocator.free(t);
                 pol.allowed_topics.clearRetainingCapacity();
                 if (std.mem.eql(u8, val, "*")) {
@@ -136,30 +160,44 @@ pub fn cmdPolicy(
                     var it = std.mem.splitScalar(u8, val, ',');
                     while (it.next()) |raw_t| {
                         const t = common.trimWhitespace(raw_t);
-                        if (store.isValidTopic(t)) {
-                            const dt = allocator.dupe(u8, t) catch return;
-                            pol.allowed_topics.append(allocator, dt) catch
-                                return;
+                        if (t.len == 0) continue;
+                        if (!store.isValidTopic(t)) {
+                            common.printFmt("Error: Invalid topic '{s}'.\n", .{
+                                t,
+                            });
+                            return error.InvalidTopic;
                         }
+                        const dt = try allocator.dupe(u8, t);
+                        errdefer allocator.free(dt);
+                        try pol.allowed_topics.append(allocator, dt);
                     }
                 }
                 changed = true;
             },
-            .@"--mute" => if (i + 1 < args.len) {
-                i += 1;
-                if (pkg.resolveChildTargetCid(std.mem.span(args[i]))) |c| {
-                    pol.muteCid(allocator, c) catch return;
-                    changed = true;
-                }
+            .@"--mute" => {
+                const val = try takeArg(args, &i, s);
+                const c = pkg.resolveChildTargetCid(val) orelse {
+                    common.printFmt("Error: Unknown child VM '{s}'.\n", .{val});
+                    return error.UnknownChild;
+                };
+                try pol.muteCid(allocator, c);
+                changed = true;
             },
-            .@"--unmute" => if (i + 1 < args.len) {
-                i += 1;
-                if (pkg.resolveChildTargetCid(std.mem.span(args[i]))) |c| {
-                    pol.unmuteCid(c);
-                    changed = true;
-                }
+            .@"--unmute" => {
+                const val = try takeArg(args, &i, s);
+                const c = pkg.resolveChildTargetCid(val) orelse {
+                    common.printFmt("Error: Unknown child VM '{s}'.\n", .{val});
+                    return error.UnknownChild;
+                };
+                pol.unmuteCid(c);
+                changed = true;
             },
-            else => {},
+            else => {
+                common.printFmt("Error: Option '{s}' invalid for policy.\n", .{
+                    s,
+                });
+                return error.InvalidArgument;
+            },
         }
     }
     if (changed) {
@@ -169,7 +207,7 @@ pub fn cmdPolicy(
             &pol,
         ) catch |e| {
             common.printApiError("Save board policy", e);
-            return failExit();
+            return e;
         };
         common.printStr("✓ Updated local board policy.\n");
         return;
@@ -179,8 +217,85 @@ pub fn cmdPolicy(
     });
 }
 
-test "board/admin: options and loopback resolution" {
+pub fn cmdPolicy(
+    allocator: std.mem.Allocator,
+    args: []const [*:0]const u8,
+) void {
+    cmdPolicyImpl(allocator, args) catch common.failExit();
+}
+
+fn cmdTraceImpl(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) !void {
+    var tgt_opt: ?[]const u8 = null;
+    var dir: board_provenance.TraceDirection = .forward;
+    var parent_override: ?bool = null;
+    var port: u16 = sysconfig.DEFAULT_BOARD_PORT;
+    var json_flag = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const s = std.mem.span(args[i]);
+        if (std.meta.stringToEnum(AdminOption, s)) |opt| {
+            switch (opt) {
+                .@"--forward" => dir = .forward,
+                .@"--backward" => dir = .backward,
+                .@"--parent" => parent_override = true,
+                .@"--local" => parent_override = false,
+                .@"--port", .@"-p" => {
+                    const ps = try takeArg(args, &i, s);
+                    port = std.fmt.parseInt(u16, ps, 10) catch {
+                        common.printFmt("Error: Invalid port '{s}'.\n", .{ps});
+                        return error.InvalidArgument;
+                    };
+                    if (port == 0) return error.InvalidArgument;
+                },
+                .@"--json", .@"-j" => json_flag = true,
+                else => {
+                    common.printFmt("Error: Option '{s}' invalid.\n", .{s});
+                    return error.InvalidArgument;
+                },
+            }
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return error.InvalidArgument;
+        } else if (tgt_opt == null) {
+            tgt_opt = s;
+        }
+    }
+    const target = tgt_opt orelse {
+        common.printStr("Usage: dsx board trace <seq|hash> [options]\n");
+        return error.InvalidArgument;
+    };
+    board_provenance.cmdTrace(
+        allocator,
+        client,
+        target,
+        dir,
+        parent_override,
+        port,
+        json_flag,
+    ) catch |err| {
+        common.printApiError("Trace board provenance", err);
+        return err;
+    };
+}
+
+pub fn cmdTraceSubcmd(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) void {
+    cmdTraceImpl(allocator, client, args) catch common.failExit();
+}
+
+test "board/admin: validates missing option values" {
     std.testing.refAllDecls(@This());
-    var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
-    try std.testing.expect(resolveEndpointIp(&client, false) != 0);
+    const args = [_][*:0]const u8{ "policy", "--mute" };
+    var idx: usize = 1;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        takeArg(&args, &idx, "--mute"),
+    );
 }

@@ -39,6 +39,7 @@ fn parseChildReqTable(
         if (sub_k.tag == .comma or sub_k.tag == .newline) continue;
         if (lexer.next().tag != .equals) continue;
         const sub_v = lexer.next();
+        if (sub_v.tag == .unterminated_string) return error.UnterminatedString;
         if (std.meta.stringToEnum(ReqKey, sub_k.val)) |rk| switch (rk) {
             .as => req.as_alias = try manifest.addString(sub_v.val),
             .target_cid => {
@@ -68,6 +69,7 @@ fn parseChildProvideTable(
         if (sub_k.tag == .comma or sub_k.tag == .newline) continue;
         if (lexer.next().tag != .equals) continue;
         const sub_v = lexer.next();
+        if (sub_v.tag == .unterminated_string) return error.UnterminatedString;
         if (std.meta.stringToEnum(ProvKey, sub_k.val)) |pk| switch (pk) {
             .channel => offer.channel = try manifest.addString(sub_v.val),
             .type => offer.type_name = try manifest.addString(sub_v.val),
@@ -81,7 +83,7 @@ pub fn parseChildManifest(
     allocator: std.mem.Allocator,
     toml_str: []const u8,
 ) !ChildManifest {
-    var manifest = ChildManifest.init(allocator, "guest");
+    var manifest = ChildManifest.init(allocator, "");
     errdefer manifest.deinit();
 
     var lexer = ManifestLexer.init(toml_str);
@@ -89,6 +91,7 @@ pub fn parseChildManifest(
 
     while (true) {
         const token = lexer.next();
+        if (token.tag == .unterminated_string) return error.UnterminatedString;
         if (token.tag == .eof) break;
         if (token.tag == .newline) continue;
 
@@ -110,6 +113,9 @@ pub fn parseChildManifest(
             const key = token.val;
             if (lexer.next().tag != .equals) continue;
             const val_tok = lexer.next();
+            if (val_tok.tag == .unterminated_string) {
+                return error.UnterminatedString;
+            }
             const sec = current_section orelse continue;
 
             const ChildSection = enum {
@@ -211,8 +217,43 @@ pub fn parseChildManifest(
     return manifest;
 }
 
-/// Prunes a system-wide manifest into an attenuated child manifest for a
-/// specific domain.
+fn isDomainAuthorizedToProvide(
+    dom_spec: *const manifest_mod.DomainSpec,
+    service: []const u8,
+) bool {
+    for (dom_spec.can_provide.items) |pat| {
+        if (!matchPattern(pat, service)) continue;
+        for (dom_spec.provides.items) |offer| {
+            if (std.mem.eql(u8, offer.service, service)) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn validateRouteTarget(
+    sys: *const SystemManifest,
+    resolve_to: []const u8,
+) !struct { dom: []const u8, svc: []const u8 } {
+    const dot_pos = std.mem.indexOfScalar(u8, resolve_to, '.') orelse
+        return error.InvalidRoute;
+    const dom = resolve_to[0..dot_pos];
+    const svc = resolve_to[dot_pos + 1 ..];
+    if (dom.len == 0 or svc.len == 0) return error.InvalidRoute;
+    const tdom = sys.domains.getPtr(dom) orelse return error.InvalidRoute;
+    if (!isDomainAuthorizedToProvide(tdom, svc)) return error.InvalidRoute;
+    return .{ .dom = dom, .svc = svc };
+}
+
+fn matchesAnyPattern(patterns: []const []const u8, val: []const u8) bool {
+    for (patterns) |pat| {
+        if (matchPattern(pat, val)) return true;
+    }
+    return false;
+}
+
+/// Prunes a system-wide manifest into an attenuated child manifest. Empty
+/// `can_provide`/`can_require` lists default-deny (`GAP-085`).
 pub fn pruneSystemManifest(
     allocator: std.mem.Allocator,
     sys: *const SystemManifest,
@@ -223,13 +264,10 @@ pub fn pruneSystemManifest(
 ) !ChildManifest {
     var child = ChildManifest.init(allocator, domain_name);
     errdefer child.deinit();
-
     child.cid = child_cid;
     child.parent_cid = parent_cid;
-
     const dom_spec = sys.domains.get(domain_name) orelse
         return error.DomainNotFound;
-
     child.name = try child.addString(dom_spec.name);
     child.vcpus = dom_spec.vcpus;
     child.ram = try child.addString(dom_spec.ram);
@@ -243,55 +281,35 @@ pub fn pruneSystemManifest(
     if (dom_spec.ip.len > 0) child.ip = try child.addString(dom_spec.ip);
 
     for (dom_spec.provides.items) |prov| {
-        var permitted = dom_spec.can_provide.items.len == 0;
-        for (dom_spec.can_provide.items) |pat| {
-            if (matchPattern(pat, prov.service)) {
-                permitted = true;
-                break;
-            }
+        if (!matchesAnyPattern(dom_spec.can_provide.items, prov.service)) {
+            continue;
         }
-        if (permitted) {
-            try child.provided.append(allocator, .{
-                .service = try child.addString(prov.service),
-                .channel = try child.addString(prov.channel),
-                .type_name = try child.addString(prov.type_name),
-            });
-        }
+        try child.provided.append(allocator, .{
+            .service = try child.addString(prov.service),
+            .channel = try child.addString(prov.channel),
+            .type_name = try child.addString(prov.type_name),
+        });
     }
 
     for (dom_spec.routes.items) |route| {
-        var permitted = dom_spec.can_require.items.len == 0;
-        for (dom_spec.can_require.items) |pat| {
-            if (matchPattern(pat, route.require_pattern)) {
-                permitted = true;
-                break;
-            }
-        }
-        if (!permitted) continue;
-
-        const dot_pos = std.mem.indexOf(u8, route.resolve_to, ".");
-        var target_dom: []const u8 = "";
-        var target_svc: []const u8 = route.resolve_to;
-        var target_cid_val: usize = 0;
-
-        if (dot_pos) |pos| {
-            target_dom = route.resolve_to[0..pos];
-            target_svc = route.resolve_to[pos + 1 ..];
-            if (domain_to_cid) |map| {
-                if (map.get(target_dom)) |cid| target_cid_val = cid;
-            }
-        }
-
+        if (!matchesAnyPattern(
+            dom_spec.can_require.items,
+            route.require_pattern,
+        )) continue;
+        const target = try validateRouteTarget(sys, route.resolve_to);
+        const cid_val = if (domain_to_cid) |m|
+            m.get(target.dom) orelse 0
+        else
+            0;
         try child.required.append(allocator, .{
             .service = try child.addString(route.require_pattern),
-            .as_alias = try child.addString(target_svc),
-            .target_cid = target_cid_val,
-            .target_domain = try child.addString(target_dom),
+            .as_alias = try child.addString(target.svc),
+            .target_cid = cid_val,
+            .target_domain = try child.addString(target.dom),
             .channel = "ipc",
             .mode = "rw",
         });
     }
-
     return child;
 }
 
@@ -414,6 +432,7 @@ pub fn validateSystemManifest(sys: *const SystemManifest) !void {
             if (route.require_pattern.len == 0 or route.resolve_to.len == 0) {
                 return error.InvalidRoute;
             }
+            _ = try validateRouteTarget(sys, route.resolve_to);
         }
     }
 }

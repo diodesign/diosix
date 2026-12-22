@@ -32,8 +32,8 @@ pub fn syncNodeCeilingState(
         {
             state.self_max_cost_micros = cfg.root_cost_budget_micros;
         }
-        if (state.rpm_limit == 0) state.rpm_limit = cfg.requests_per_min;
-        if (state.tpm_limit == 0) state.tpm_limit = cfg.tokens_per_min;
+        if (cfg.requests_per_min > 0) state.rpm_limit = cfg.requests_per_min;
+        if (cfg.tokens_per_min > 0) state.tpm_limit = cfg.tokens_per_min;
         return;
     }
 
@@ -155,4 +155,14 @@ test "agent/ledger/http: parses quota JSON response" {
     try t.expectEqual(@as(u64, 5000), q.max_tokens);
     try t.expectEqual(cfg_mod.ThinkingLevel.medium, q.max_thinking);
     try t.expectEqual(@as(u32, 30), q.rpm_limit);
+
+    // Root rpm_limit/tpm_limit sync from cfg over LedgerState defaults.
+    var st = parse.LedgerState{};
+    var cfg = cfg_mod.AgentConfig.initDefaults();
+    defer cfg.deinit();
+    cfg.requests_per_min = 15;
+    cfg.tokens_per_min = 25_000;
+    try syncNodeCeilingState(t.allocator, &st, null, &cfg, false);
+    try t.expectEqual(@as(u32, 15), st.rpm_limit);
+    try t.expectEqual(@as(u32, 25_000), st.tpm_limit);
 }
