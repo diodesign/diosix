@@ -63,7 +63,7 @@ Diosix implements seven RISC-V SBI v2.0 extensions alongside legacy SBI v0.1
 | Extension | EID | Purpose |
 | :--- | :--- | :--- |
 | `BASE` | `0x10` | Probes supported SBI extensions, reports the SBI specification version, and returns the Diosix implementation ID (`5`). |
-| `TIMER` | `0x54494d45` | Programs the guest timer comparator for timer interrupts. |
+| `TIME` | `0x54494d45` | Programs the guest timer comparator for timer interrupts. |
 | `IPI` | `0x735049` | Sends inter-processor interrupts across guest virtual CPU (vCPU) cores. |
 | `RFENCE` | `0x52464e43` | Executes remote instruction-cache and page-table fences across guest vCPUs. |
 | `SRST` | `0x53525354` | Reboots or powers off the host (restricted to the top-level VM with no parent VM; triggers standby failover if that VM exits abnormally). |
@@ -115,12 +115,12 @@ for the optional `gui` branch and return `SBI_ERR_NOT_SUPPORTED` on mainline.
 | `SEAL_MISSION` | `31` | Seal or amend Principal-signed Mission envelope (`MissionArgs`) |
 | `VOTE_MISSION` | `32` | Cast conserved RAM quota-stake vote (`MissionVoteArgs`) |
 | `MAP_CHILD_MMIO` | `33` | Map scoped host physical MMIO or query contiguous identity RAM |
-| `DELEGATE_CHILD_IRQ` | `34` | Delegate or release a physical PLIC IRQ to a child VM |
+| `DELEGATE_CHILD_IRQ` | `34` | Delegate or release a physical platform-level interrupt controller (PLIC) interrupt request (IRQ) to a child VM |
 | `CONTAINMENT` | `35` | Query or update bidirectional subtree containment mode |
 | `SNAPSHOT` | `36` | Pause, resume, save, or restore child vCPU and device state |
-| `GET_ENTROPY` | `37` | Read fresh cryptographic bytes from M-mode SHA-384 DRBG |
+| `GET_ENTROPY` | `37` | Read fresh cryptographic bytes from M-mode SHA-384 deterministic random bit generator (DRBG) |
 | `LIST_CHILDREN` | `38` | Enumerate active direct child VMs in paginated batches |
-| `CTRL_SEND` | `39` | Send bounded typed control RPC message on parent-child edge |
+| `CTRL_SEND` | `39` | Send bounded typed control remote procedure call (RPC) message on parent-child edge |
 | `CTRL_RECV` | `40` | Receive bounded typed control RPC message filtered by source CID |
 
 ---
@@ -133,17 +133,19 @@ Terminates the target VM and recursively tears down all of its descendants.
 * `a1`: Exit status code queued to the parent's event ring.
 
 Does not return when terminating self (`1`). Returns `SBI_SUCCESS` when
-terminating a child, or `SBI_ERR_DENIED` when targeting a protected steward VM
-under a sealed charter without steward quorum ratification.
+terminating a child, or `SBI_ERR_DENIED` when targeting a protected steward or
+standby root VM under a sealed charter without steward quorum ratification
+(`CharterRatifyOp.root_terminate_steward`).
 
 #### `YIELD` (`FID 1`) and `DROP_TRUST` (`FID 3`)
 * `YIELD`: Gives up the current vCPU's remaining time slice so other runnable
   vCPUs can execute. Returns `SBI_SUCCESS`.
 * `DROP_TRUST`: Permanently revokes hardware trust and
   `can_delegate_passthrough` for the calling VM, unmapping host physical MMIO,
-  disabling direct hardware interrupt routing, and—on PMP fallback hosts—
-  rebuilding PMP rules to remove `ALL_PHYSICAL_MEMORY` RWX and confine the VM
-  to its own contiguous RAM block. Returns `SBI_SUCCESS`.
+  disabling direct hardware interrupt routing, and—on physical memory
+  protection (PMP) fallback hosts—rebuilding PMP rules to remove
+  `ALL_PHYSICAL_MEMORY` RWX and confine the VM to its own contiguous RAM block.
+  Returns `SBI_SUCCESS`.
 
 #### `RUN` (`FID 4`)
 Loads an ELF image into a child VM and resets its primary vCPU to the entry
@@ -174,8 +176,9 @@ The `flags` bitmask in `struct run_args` accepts:
   `max_descendants` and `max_child_depth` default to zero, blocking nested child
   creation.
 * `RUN_FLAG_DMA_TRUSTED` (`1 << 7`): Allocates contiguous identity-mapped
-  (`GPA == HPA`) child RAM so hardware DMA writes without an IOMMU target valid
-  guest physical memory cleanly.
+  (`GPA ==` host physical address (`HPA`)) child RAM so hardware direct memory
+  access (DMA) writes without an input-output memory management unit (IOMMU)
+  target valid guest physical memory cleanly.
 * `RUN_FLAG_NET_UPSTREAM_SHIFT` (`16`, mask `0xffff`): Optional sibling router
   CID (`>= 2`) through which the child's L2 network and vsock traffic flows.
 
@@ -209,19 +212,21 @@ pointer to `struct quota_args` (`QuotaArgs`) in `a0`:
   pages are allocated on demand from `max_ram_pages`. If faulted pages exceed
   `max_ram_pages`—or if a parent lowers `max_ram_pages` below a child's current
   usage—the hypervisor queues a memory-pressure event (`4`) and terminates the
-  child. Under physical memory protection (PMP) fallback, RAM usage equals
-  `logical_ram_pages` up front.
+  child. Under PMP fallback, RAM usage equals `logical_ram_pages` up front.
 * Passing `0` leaves `max_child_depth` or `max_descendants` unchanged; passing
-  `QUOTA_ZERO_SENTINEL` (`UINT64_MAX` / `DIOSIX_QUOTA_ZERO`) locks either
-  limit to `0` to prohibit nested children.
+  `QUOTA_ZERO_SENTINEL` (`UINT64_MAX` / `DIOSIX_QUOTA_ZERO_SENTINEL`) locks
+  either limit to `0` to prohibit nested children.
 
 #### `POLL_EVENT` (`FID 9`)
 Pops the oldest pending lifecycle event from the caller's event queue.
 * `a0`: GPA pointer to `struct diosix_event` (`Event`).
 * `a1`: Buffer size in bytes.
-* `a2`: Child CID filter (`0` for any child, or `>= 2` for a specific child); OR
-  in `WAIT_EVENT_SECURITY_TRAP_FLAG` (`0x4000_0000`, passed via `wargs.flags` or
-  legacy `target_cid` in `IOCTL_WAIT_EVENT`) to pop from `SecurityEventQueue`.
+* `a2`: Child CID filter (`0` for any child, or `>= 2` for a specific child);
+  raw SBI callers OR in `WAIT_EVENT_SECURITY_TRAP_FLAG` (`0x4000_0000`) to pop
+  from `SecurityEventQueue`. Linux userspace callers using `IOCTL_WAIT_EVENT`
+  must pass `DIOSIX_WAIT_EVENT_SECURITY_TRAP_FLAG` (`0x40000000`) strictly in
+  `wargs.flags` because the driver rejects `wargs.target_cid >= 4098` with
+  `-EINVAL`.
 
 Returns `SBI_SUCCESS` in `a0`, with `1` in `a1` if the hypervisor popped an
 event or `0` if no matching event was queued.
@@ -232,7 +237,13 @@ capability flags.
 * `a0`: GPA pointer to `struct hypervisor_info` (`HypervisorInfo`).
 * `a1`: Buffer size in bytes.
 
-Returns `SBI_SUCCESS` on success.
+Returns `SBI_SUCCESS` on success, or `SBI_ERR_DENIED` for `.jail`-contained
+callers. For non-root VMs (`has_parent == 1`), M-mode zeroes
+`host_total_ram_kb`, `host_free_ram_kb`, `hv_reserved_bytes`, and
+`hv_heap_free_bytes` to close cross-sibling memory-delta covert channels, and
+hides `CHARTER_SEALED` from non-stake leaf children. Release builds redact
+`build_user` (`"release"`) and `build_hostname` (`"reproducible"`), and
+`build_desc` omits `user@hostname`.
 
 #### `GET_MANIFEST` (`FID 11`) and `SET_MANIFEST` (`FID 12`)
 Read or stage a capability manifest buffer in hypervisor memory for self (`1`)
@@ -242,20 +253,39 @@ or a direct child (`>= 2`), taking a GPA pointer to `struct manifest_args`
 `GET_MANIFEST` returns `SBI_SUCCESS` in `a0` and the copied byte count in `a1`
 (populating `actual_len`). `SET_MANIFEST` returns `SBI_SUCCESS` on success,
 `SBI_ERR_DENIED` if unauthorized, or `SBI_ERR_INVALID_PARAM` if empty or larger
-than 1 MiB (1,048,576 bytes).
+than 64 KiB (`65,536` bytes; `MAX_MANIFEST_SIZE_BYTES` /
+`DIOSIX_MAX_MANIFEST_SIZE`).
+
+When a parent stages a manifest on a direct child (`target_cid >= 2`), M-mode
+parses four parent-only network directives (ignored on `CID_SELF` writes):
+`# diosix-net-ip:`, `# diosix-net-gateway:`, `# diosix-net-mode:` (`router`),
+and `# diosix-net-gw-ports:`. M-mode enforces IP and gateway anti-spoofing from
+these headers and restricts gateway-bound TCP/UDP traffic to the default port
+allowlist `{53, 67, 8080, 8081, 8485}` for parent and standard routers, or
+`{53, 67, 2222, 6379, 8080, 8081, 8088, 8485}` when staged via
+`# diosix-net-gw-ports:` for registered decoy routers.
 
 #### `MAP_CHILD_MEM` (`FID 13`) and `UNMAP_CHILD_MEM` (`FID 14`)
 Map or unmap a direct child VM's physical RAM inside the parent VM's stage-2
-GPA space for image loading or shared-memory inter-process communication (IPC):
+GPA space for image loading, sparse snapshot reads, or shared-memory
+inter-process communication (IPC):
 * `MAP_CHILD_MEM`: `a0` points to `struct map_child_mem_args`
-  (`MapChildMemArgs`), mapping writable pages inside the child's RAM bounds
-  while excluding read-only Stage-2 apertures such as `SCANOUT_MAP_GPA_BASE`.
-  Returns `SBI_SUCCESS` and mapped byte count in `a1`, or `SBI_ERR_DENIED` if
-  the child is confidential (with any started vCPU), a sealed steward/standby
-  root, or targets read-only pages. When `START` starts a confidential vCPU or
+  (`MapChildMemArgs`), validating `MapChildMemFlags`:
+  * `READ` (`1 << 0` / `DIOSIX_MAP_CHILD_READ`): Maps pages readable.
+  * `WRITE` (`1 << 1` / `DIOSIX_MAP_CHILD_WRITE`): Maps pages writable.
+  * `READ_ONLY_NO_ALLOC` (`1 << 2` / `DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC`):
+    Maps unallocated child GPA holes read-only to a shared zero page without
+    consuming child RAM quota (used for sparse snapshot capture).
+  Mappings stay strictly within the child's RAM bounds while excluding
+  read-only Stage-2 apertures such as `SCANOUT_MAP_GPA_BASE`. Returns
+  `SBI_SUCCESS` and mapped byte count in `a1`, or `SBI_ERR_DENIED` if the
+  caller is `.restricted`/`.jail`, or if the child is confidential (with any
+  started vCPU), a sealed steward/standby root, or targets read-only pages when
+  writable access is requested. When `START` starts a confidential vCPU or
   `SEAL_CHARTER`/`SEAL_MISSION` seals a charter, M-mode synchronously unmaps
   all pre-boot parent `DIOSIX_CHILD_MEM_BASE` foreign mappings across all
-  parent harts with Stage-2 TLB shootdowns (`tlb_ack_gen`).
+  parent harts with Stage-2 translation lookaside buffer (TLB) shootdowns
+  (`tlb_ack_gen`).
 * `UNMAP_CHILD_MEM`: `a0` points to `struct unmap_child_mem_args`
   (`UnmapChildMemArgs`). Returns `SBI_SUCCESS` on success.
 
@@ -265,10 +295,11 @@ pointer to `struct start_args` (`StartArgs`) in `a0`. Returns `SBI_SUCCESS` in
 `a0` and the started child CID in `a1`.
 
 #### `NET_SEND` (`FID 16`), `NET_RECV` (`FID 17`), and `NET_POLL` (`FID 18`)
-Send, receive, and poll raw Ethernet frames (1 to 1,536 bytes) across the
-M-mode virtual switch:
-* `NET_SEND`: `a0` holds the frame GPA, `a1` the byte length, and `a2` the
-  destination CID (`0` for broadcast, `1` for parent, `>= 2` for a child).
+Send, receive, and poll raw Ethernet frames (`14` to `1,536` bytes; minimum
+`ETH_HEADER_LEN = 14`) across the M-mode virtual switch:
+* `NET_SEND`: `a0` holds the frame GPA, `a1` the byte length (`14..1536`), and
+  `a2` the destination CID (`0` for broadcast, `1` for parent, `>= 2` for a
+  child).
 * `NET_RECV`: `a0` holds the destination buffer GPA and `a1` the maximum byte
   length; returns copied bytes in `a1`.
 * `NET_POLL`: Returns queued incoming frame count in `a1`.
@@ -276,31 +307,57 @@ M-mode virtual switch:
 #### `SEAL_CHARTER` (`FID 19`) and `RATIFY_CHARTER` (`FID 20`)
 * `SEAL_CHARTER`: Queries (`a1 = 0`) or seals (`a1 = 1`) the SHA-384 charter
   digest and steward quorum settings in `struct charter_args` (`a0`, `80`
-  bytes). Returns `is_sealed` (`1` or `0`) in `a1`.
-* `RATIFY_CHARTER`: Records a steward VM's ratification vote for `target_cid`
-  (`a0 = 1` for root failover or charter amendment, `>= 2` for a steward CID).
-  Only steward VMs (CIDs 2 through 63) can call `RATIFY_CHARTER`; calls from
-  CID 1 return `SBI_ERR_DENIED`. Returns current vote count in `a1`.
+  bytes). Returns `is_sealed` (`1` or `0`) in `a1`. Querying (`a1 = 0`) is
+  denied (`SBI_ERR_DENIED`) to non-steward children and `.jail`-contained
+  callers; sealing (`a1 = 1`) is also denied to `.restricted` callers.
+* `RATIFY_CHARTER`: Records a steward VM's typed ratification vote encoded in
+  packed 64-bit `a0` (`target_cid[31:0] | (CharterRatifyOp[7:0] << 32) |
+  (aux_cid[15:0] << 40)`, with bits `56..63` zero). Only steward VMs (CIDs 2
+  through 63) can call `RATIFY_CHARTER`; calls from CID 1 or `.jail` callers
+  return `SBI_ERR_DENIED`. Returns the current vote count in `a1`. Raw
+  `a0 = 1` (`op = 0`) is rejected for charter amendments, which require
+  `amend_charter` (`1`).
+
+| `CharterRatifyOp` | Value | Purpose |
+| :--- | :--- | :--- |
+| `steward_default` | `0` | Legacy default vote (not accepted for charter amendments). |
+| `amend_charter` | `1` | Ratify charter amendment (`SEAL_CHARTER` or `SEAL_MISSION`). |
+| `root_failover` | `2` | Ratify `REQUEST_ROOT_FAILOVER` (`aux_cid` selects standby CID or `0`). |
+| `reset_steward` | `3` | Ratify `RESET_STEWARD` for `target_cid`. |
+| `root_terminate_steward` | `4` | Ratify root `TERMINATE` of steward or standby root `target_cid`. |
+| `root_quota_steward` | `5` | Ratify root `SET_QUOTA` on protected steward `target_cid`. |
+| `root_contain_steward` | `6` | Ratify root `CONTAINMENT` update on steward or standby root `target_cid`. |
+| `root_run_steward` | `7` | Ratify root `RUN` reload on protected steward or standby root `target_cid`. |
+| `host_shutdown` | `8` | Ratify host reboot or poweroff under a sealed charter. |
 
 #### `WHISPER_SEND` (`FID 21`) and `WHISPER_RECV` (`FID 22`)
-Send and receive steward whisper consensus messages (1 to 1,536 bytes) through
-M-mode ring buffers connecting parents with direct child stewards:
+Send and receive steward whisper consensus messages (`1` to `1,536` bytes)
+through M-mode ring buffers connecting parents with direct child stewards:
 * `WHISPER_SEND`: `a0` holds the message GPA, `a1` the byte length, and `a2`
   the destination CID (`0` sends upward to `CID_PARENT`, `>= 2` sends downward
-  to a direct child steward; `1` or lateral sibling CIDs fail with
-  `SBI_ERR_DENIED`). Returns sent byte count in `a1`.
+  to a direct child steward or standby root; `1` or lateral sibling CIDs fail
+  with `SBI_ERR_DENIED`). Every payload must start with the ASCII prefix
+  `whisper:v1:<type>:<sender_cid>:` (malformed prefixes return
+  `SBI_ERR_INVALID_PARAM`). M-mode verifies `<sender_cid>` against the caller's
+  authoritative CID (`local_cid` upward from a steward; `0` or `1` downward
+  from root) and denies spoofed sender CIDs or `.jail`-contained callers or
+  targets with `SBI_ERR_DENIED`. Returns sent byte count in `a1`.
 * `WHISPER_RECV`: `a0` holds the buffer GPA and `a1` the maximum length.
-  Returns received byte count in `a1` (`0` when empty).
+  Returns received byte count in `a1` (`0` when empty), or `SBI_ERR_DENIED` if
+  the caller is `.jail`-contained.
 
 #### `RESET_STEWARD` (`FID 23`) and `REQUEST_ROOT_FAILOVER` (`FID 24`)
-* `RESET_STEWARD`: Resets steward VM `a0` (`>= 2`) virtual CPUs, timers, and
-  rings in place to entry GPA `a1` (`0` for its initial entry point) without
-  re-imaging guest RAM once a quorum of stewards ratifies the reset. Returns
-  updated reset count in `a1`.
+* `RESET_STEWARD`: Verifies the steward's immutable M-mode SHA-384 golden-image
+  digest (captured at pre-boot/seal time), securely wipes dirty guest RAM with
+  synchronous Stage-2 TLB shootdowns, reloads the verified golden RAM pages,
+  and resets steward VM `a0` (`>= 2`) virtual CPUs, timers, and rings to entry
+  GPA `a1` (`0` for its golden entry point) once a quorum of stewards ratifies
+  `reset_steward`. Under a sealed charter, only a steward caller with `a1 = 0`
+  is permitted. Returns updated reset count in `a1`.
 * `REQUEST_ROOT_FAILOVER`: Promotes standby root VM `a0` (`0` for first
-  available, or `>= 2`) to active root VM after steward quorum ratification,
-  reparenting surviving child VMs without rebooting the host. Returns
-  incremented `failover_epoch` in `a1`.
+  available, or `>= 2`) to active root VM after steward quorum ratification
+  (`root_failover`), reparenting surviving child VMs without rebooting the
+  host. Returns incremented `failover_epoch` in `a1`.
 
 #### Console rings and network policy
 * `CONSOLE_WRITE` (`FID 25`) and `CONSOLE_READ` (`FID 26`): Transfer serial
@@ -320,24 +377,32 @@ M-mode ring buffers connecting parents with direct child stewards:
 #### `SEAL_MISSION` (`FID 31`) and `VOTE_MISSION` (`FID 32`)
 * `SEAL_MISSION`: Reads, verifies, seals, or amends a Principal-signed
   `MissionArgs` descriptor (`7,320` bytes at GPA `a0`). When `a1` is `1` (seal
-  or amend), M-mode verifies the module-lattice digital signature algorithm
-  (ML-DSA-87) signature over the canonical 2,680-byte mission preimage
-  (`diosix-mission-mldsa87-v2:`), enforces monotonic anti-rollback version
-  numbers, rejects anti-ransomware threshold violations (zero-replica
-  step-downs or unratified volume encryption/wipe flags), and—when amending an
+  or amend), M-mode enforces a per-guest 100 ms (`1,000,000`-tick) failed-
+  signature cooldown, verifies the module-lattice digital signature algorithm
+  (ML-DSA-87) signature over the canonical 2,683-byte mission preimage
+  (`diosix-mission-mldsa87-v2:`, including `quorum_required`, `quorum_total`,
+  and `standby_replicas`), enforces monotonic anti-rollback version numbers,
+  rejects anti-ransomware threshold violations (zero-replica step-downs or
+  unratified volume encryption/wipe flags), snapshots each eligible child's
+  conserved RAM stake into immutable `sealed_stake_pages`, and—when amending an
   existing sealed Mission—requires both a valid signature and eligible
-  physical-RAM stake supermajority approval. When `a1` is `0`, writes the active
-  Mission state and vote tally for optional proposal SHA-384 hash `a2` into
-  `a0`. Returns `SBI_SUCCESS` or `SBI_ERR_DENIED` on policy or signature
-  rejection.
+  physical-RAM stake supermajority approval. When `a1` is `0`, M-mode reads an
+  optional proposal SHA-384 hash from `a0->charter_hash` (falling back to the
+  last voted proposal or active charter hash if zeroed) and writes the active
+  Mission state, live quorum/standby counts, and vote tally back into `a0`.
+  Returns `SBI_SUCCESS` or `SBI_ERR_DENIED` on policy, containment, or
+  signature rejection.
 * `VOTE_MISSION`: Records a VM's approval or rejection against a candidate
-  `MissionVoteArgs` proposal (`88` bytes at GPA `a0`). Only VMs holding
-  `RUN_FLAG_DELEGATE_STAKE` with `guest_id <= proposal_cutoff_guest_id` can
-  vote (calls without stake return `SBI_ERR_DENIED`), weighted by retained
-  committed physical RAM pages (`committed_ram_pages -| stake_delegated_pages`).
-  RAM assigned to non-stake leaf or workload children remains in their parent's
-  voting weight so plain workloads cannot dilute or hijack quorum. Updates
-  running stake totals in the descriptor and returns `SBI_SUCCESS`.
+  `MissionVoteArgs` proposal (`88` bytes at GPA `a0`). Only stake-holding child
+  VMs (`has_parent == 1` and `RUN_FLAG_DELEGATE_STAKE`) with
+  `guest_id <= proposal_cutoff_guest_id` can vote (calls without stake return
+  `SBI_ERR_DENIED`), weighted by retained committed physical RAM pages
+  (`committed_ram_pages -| stake_delegated_pages`) frozen into
+  `sealed_stake_pages` at seal time so post-seal quota edits cannot inflate
+  quorum weight. RAM assigned to non-stake leaf or workload children remains in
+  their parent's voting weight so plain workloads cannot dilute or hijack
+  quorum. Updates running stake totals in the descriptor and returns
+  `SBI_SUCCESS`.
 
 #### Device passthrough hypercalls
 Only callers holding physical hardware trust and unrevoked
@@ -345,10 +410,10 @@ Only callers holding physical hardware trust and unrevoked
 `MAP_CHILD_MMIO` or `DELEGATE_CHILD_IRQ` on direct `riscv64` H-paging child VMs
 (other callers receive `SBI_ERR_DENIED`). Because full per-stream-ID RISC-V
 IOMMU DMA translation is not yet enabled (`hostHasHardwareIommu()` fails closed
-to `false` today), M-mode mutually excludes `DMA_TRUSTED` creation and writable
-passthrough alongside confidential, steward, or standby VMs and sealed charters
-or missions. M-mode automatically unmaps delegated MMIO and releases delegated
-interrupt requests (IRQs) when a child VM exits or is terminated.
+to `false` today), M-mode mutually excludes `DMA_TRUSTED` creation and host
+MMIO passthrough alongside confidential, steward, or standby VMs and sealed
+charters or missions. M-mode automatically unmaps delegated MMIO and releases
+delegated IRQs when a child VM exits or is terminated.
 * `MAP_CHILD_MMIO` (`FID 33`): Reads a 40-byte `MapChildMmioArgs` descriptor at
   GPA `a0` and executes one of two modes based on `flags`:
   * `MMIO_PASS_QUERY_RAM` (`1 << 2`): Writes the child's base GPA (`child_gpa`),
@@ -357,15 +422,20 @@ interrupt requests (IRQs) when a child VM exits or is terminated.
     descriptor.
   * Device MMIO mapping: Maps `[host_pa, host_pa + size)` (page-aligned,
     maximum 256 MiB) at `child_gpa` inside the child's stage-2 page table. When
-    `MMIO_PASS_READ_ONLY` (`1 << 0`) is clear and no hardware IOMMU is active,
-    M-mode requires both `RUN_FLAG_DMA_TRUSTED` on the child and
-    `MMIO_PASS_DMA_TRUSTED` (`1 << 1`) on the call. M-mode enforces an
-    FDT-derived assignable peripheral allowlist paired with a strict denylist
-    blocking hypervisor code or data, system RAM, root VM RAM, physical core
-    local interruptor (CLINT), platform-level interrupt controller (PLIC),
-    UART, test/poweroff finisher, TPM 2.0 TIS (`0xfed40000`), RISC-V IOMMU
-    registers, or virtual child bus windows, and enforces exclusive ownership
-    across guests for writable regions.
+    no hardware IOMMU is active (`!hostHasHardwareIommu()`), M-mode enforces
+    `isDmaPassthroughPermitted` and `RUN_FLAG_DMA_TRUSTED` on the child for
+    both writable and `MMIO_PASS_READ_ONLY` (`1 << 0`) mappings to guard
+    against clear-on-read register side effects, waiving only the per-call
+    `MMIO_PASS_DMA_TRUSTED` (`1 << 1`) bit when `MMIO_PASS_READ_ONLY` is set.
+    M-mode enforces a flattened device tree (FDT)-derived assignable peripheral
+    allowlist paired with a strict denylist blocking hypervisor code or data,
+    system RAM, root VM RAM, physical core local interruptor (CLINT), PLIC,
+    advanced interrupt architecture (AIA) controllers (`aplic`/`imsic`),
+    universal asynchronous receiver-transmitter (UART), test/poweroff finisher,
+    `syscon`, `reboot`, `poweroff`, `watchdog`/`wdt`, trusted platform module
+    (TPM) 2.0 TIS (`0xfed40000`), RISC-V IOMMU and input-output physical memory
+    protection (IOPMP) registers, or virtual child bus windows, and enforces
+    exclusive ownership across guests for writable regions.
 * `DELEGATE_CHILD_IRQ` (`FID 34`): Reads a 24-byte `DelegateChildIrqArgs`
   descriptor at GPA `a0` (physical PLIC source `1..1023`, virtual PLIC source
   `16..127` with `0` defaulting to `phys_irq`).
@@ -391,12 +461,13 @@ per-child L2 flow counters:
 * Containment modes (`normal = 0`, `restricted = 1`, `jail = 2`) propagate down
   subtrees by ancestor maximum (`effective_mode`). Under `restricted` or `jail`,
   M-mode blocks child creation (`RUN`), child startup/mapping/passthrough
-  (`START`, `MAP_CHILD_MEM`, `MAP_CHILD_MMIO`, `DELEGATE_CHILD_IRQ`), and
-  governance operations (`SEAL_MISSION`); under `jail`, M-mode also drops all L2
-  and virtual socket traffic, blocks `VOTE_MISSION`, and excludes the VM from
-  standby root failover. Calling on `CID 1` permits monotonic self-escalation,
-  and modifying a sealed steward VM (`>= 2`) requires steward quorum
-  ratification (`RATIFY_CHARTER`).
+  (`START`, `MAP_CHILD_MEM`, `MAP_CHILD_MMIO`, `DELEGATE_CHILD_IRQ`),
+  checkpoints (`SNAPSHOT`), and governance writes (`SEAL_CHARTER`,
+  `SEAL_MISSION`); under `jail`, M-mode also drops all L2 and virtual socket
+  traffic, blocks `VOTE_MISSION` and `WHISPER_SEND`/`WHISPER_RECV`, and
+  excludes the VM from standby root failover. Calling on `CID 1` permits
+  monotonic self-escalation, and modifying a sealed steward or standby root VM
+  (`>= 2`) requires steward quorum ratification (`root_contain_steward`).
 
 #### Live VM checkpoints
 `SNAPSHOT` (`FID 36`) pauses, resumes, saves, or restores architectural CPU and
@@ -410,16 +481,18 @@ GPA pointer to `struct snapshot_args` in `a0`):
 * `op = 3` (`restore_arch`): Validates magic, version, and vCPU count, restores
   vCPU registers and virtual devices while clamping `mstatus.MPP` and `hgatp` to
   non-privileged guest execution inside the target Stage-2 space, flushes the
-  translation lookaside buffer (TLB), and resumes runnable vCPUs.
-* M-mode denies `SNAPSHOT` (`SBI_ERR_DENIED`) for `.jail`-contained,
-  confidential, DMA-trusted, or sealed-charter steward and standby-root
-  children.
+  TLB, and resumes runnable vCPUs.
+* M-mode denies `SNAPSHOT` (`SBI_ERR_DENIED`) when the caller is under
+  `.restricted` or `.jail`, or unconditionally for confidential, DMA-trusted,
+  steward, and standby-root children. On `.jail`-contained children, M-mode
+  allows forensic `pause` (`0`) and `save_arch` (`1`) while denying
+  `resume_guest` (`2`) and `restore_arch` (`3`).
 
 #### Entropy and direct child enumeration
 * `GET_ENTROPY` (`FID 37`): Writes `a1` (`1..256`, `MAX_ENTROPY_BYTES`) fresh
   cryptographic bytes to destination GPA `a0` from M-mode's CNSA 2.0 SHA-384
-  ratcheting deterministic random bit generator (DRBG). M-mode seeds the pool
-  strictly from hardware RISC-V `Zkr` `seed` CSR samples and/or the host FDT
+  ratcheting DRBG. M-mode seeds the pool strictly from hardware RISC-V `Zkr`
+  `seed` control and status register (CSR) samples and/or the host FDT
   `/chosen/rng-seed` (scrubbed after ingestion) and never synthesizes entropy
   from `rdtime` or predictable counters. Returns `SBI_SUCCESS` and the byte
   count in `a1`, `SBI_ERR_INVALID_PARAM` if `a1` is `0` or `> 256`,
@@ -458,8 +531,10 @@ struct guest_info {
     uint8_t  is_trusted;          /* 1 if trusted for MMIO, 0 otherwise */
     uint8_t  has_parent;          /* 1 if parent VM exists, 0 for M-mode */
     uint8_t  target_arch;         /* 0=rv64, 1=rv32 (2..3 reserved) */
-    uint8_t  assigned_cid;        /* Self CID handle (1 when querying self) */
+    uint8_t  _pad0;               /* Explicit alignment padding */
+    uint32_t assigned_cid;        /* Self CID handle (1) or child CID */
     uint32_t cpu_khz_ticks;       /* Active vCPU runtime in 1,000-tick units */
+    uint32_t _pad1;               /* Explicit alignment padding */
     uint64_t vcpus;               /* VM's own logical vCPUs */
     uint64_t self_ram_pages;      /* VM's own logical 4 KB RAM pages */
     uint64_t used_vcpus;          /* Total subtree vCPUs consumed */
@@ -501,17 +576,22 @@ struct hypervisor_info {
 ```
 
 ### Capability feature flags
-* `CAP_HARDWARE_VIRT` (`1 << 0`): Hardware RISC-V H-extension active.
-* `CAP_STAGE2_PAGING` (`1 << 1`): Nested stage-2 Sv39x4 paging active.
-* `CAP_DYNAREC` (`1 << 2`): Just-in-time (JIT) dynamic recompilation available.
-* `CAP_VIRTIO_VSOCK` (`1 << 3`): In-hypervisor VirtIO-vsock active.
-* `CAP_IOMMU` (`1 << 4`): Hardware stage-2 direct memory access (DMA) and
-  input/output memory management unit (IOMMU) protection active (currently
-  clear because `hostHasHardwareIommu()` fails closed until per-stream-ID DMA
-  translation is wired).
-* `CAP_RELEASE_STABLE` (`1 << 5`): Stable channel build
-  (`version_minor % 2 == 0`); clear on beta builds.
-* `CAP_CHARTER_SEALED` (`1 << 6`): Charter hash sealed in M-mode.
+* `HypervisorFeature.HARDWARE_VIRT` / `DIOSIX_FEAT_HARDWARE_VIRT` (`1 << 0`):
+  Hardware RISC-V H-extension active.
+* `HypervisorFeature.STAGE2_PAGING` / `DIOSIX_FEAT_STAGE2_PAGING` (`1 << 1`):
+  Nested stage-2 Sv39x4 paging active.
+* `HypervisorFeature.DYNAREC` / `DIOSIX_FEAT_DYNAREC` (`1 << 2`): Just-in-time
+  (JIT) dynamic recompilation available.
+* `HypervisorFeature.VIRTIO_VSOCK` / `DIOSIX_FEAT_VIRTIO_VSOCK` (`1 << 3`):
+  In-hypervisor VirtIO-vsock active.
+* `HypervisorFeature.IOMMU` / `DIOSIX_FEAT_IOMMU` (`1 << 4`): Hardware stage-2
+  DMA and IOMMU protection active (currently clear because
+  `hostHasHardwareIommu()` fails closed until per-stream-ID DMA translation is
+  wired).
+* `HypervisorFeature.RELEASE_STABLE` / `DIOSIX_FEAT_RELEASE_STABLE` (`1 << 5`):
+  Stable channel build (`version_minor % 2 == 0`); clear on beta builds.
+* `HypervisorFeature.CHARTER_SEALED` / `DIOSIX_FEAT_CHARTER_SEALED` (`1 << 6`):
+  Charter hash sealed in M-mode (hidden from non-stake leaf children).
 
 ### Lifecycle, memory, manifest, and governance structures
 ```c
@@ -538,8 +618,8 @@ struct diosix_event {
 };
 
 struct wait_event_args {
-    uint64_t            target_cid; /* 0=any, >=2=CID, |0x40000000=traps */
-    uint64_t            flags;      /* Bit 0: WAIT_EVENT_FLAG_NOHANG */
+    uint64_t            target_cid; /* 0=any, >=2=CID (must be < 4098) */
+    uint64_t            flags;      /* Bit 0: NOHANG; 0x40000000: traps */
     struct diosix_event event;      /* Populated event output */
 };
 
@@ -556,7 +636,7 @@ struct quota_args {
 struct manifest_args {
     uint64_t target_cid; /* 1 for self, >= 2 for child */
     uint64_t data_ptr;   /* GPA pointer to manifest UTF-8 buffer */
-    uint64_t max_len;    /* Buffer capacity or string length (<= 1 MiB) */
+    uint64_t max_len;    /* Buffer capacity or string length (<= 64 KiB) */
     uint64_t actual_len; /* Output: staged manifest length in bytes */
 };
 
@@ -594,16 +674,19 @@ struct charter_args {
 struct mission_args {
     uint8_t  charter_hash[48];       /* SHA-384 digest of canonical mission */
     uint8_t  principal_pubkey[2592]; /* ML-DSA-87 public key of principal */
-    uint8_t  signature[4627];        /* ML-DSA-87 sig over 2680B preimage */
+    uint8_t  signature[4627];        /* ML-DSA-87 sig over 2683B preimage */
     uint8_t  _sig_pad;               /* Explicit alignment padding */
     uint32_t version;                /* Monotonic anti-rollback sequence */
     uint32_t min_total_replicas;     /* Constitutional minimum total replicas */
-    uint32_t flags;                  /* Bitmask: enc, wipe, zero, unratified */
+    uint32_t flags;                  /* PROTECT_REPLICAS|FORBID_UNRATIFIED.. */
     uint8_t  stake_quorum_pct;       /* Supermajority percentage (default 67) */
     uint8_t  max_stepdown_pct;       /* Max replica drop percentage per step */
     uint8_t  is_sealed;              /* Output: 1 if sealed in M-mode */
     uint8_t  has_pubkey;             /* Output: 1 if principal key pinned */
-    uint32_t _pad0;                  /* Explicit alignment padding */
+    uint8_t  quorum_required;        /* Custom steward quorum M (0=default) */
+    uint8_t  quorum_total;           /* Custom steward quorum N (0=default) */
+    uint8_t  standby_replicas;       /* Custom standby root replicas */
+    uint8_t  _pad0;                  /* Explicit alignment padding */
     uint64_t eligible_stake_pages;   /* Snapshot of eligible RAM stake pages */
     uint64_t approved_stake_pages;   /* Accumulated approval stake pages */
     uint64_t rejected_stake_pages;   /* Accumulated rejection stake pages */
@@ -704,7 +787,7 @@ struct containment_args {
     uint8_t  mode;                 /* Own ContainmentMode (0..2) */
     uint8_t  effective_mode;       /* Output: ancestor-max mode (0..2) */
     uint16_t security_traps;       /* Output: saturated M-mode trap count */
-    uint32_t flags;                /* Bit 0: inherited; 1..5: M-mode traps */
+    uint32_t flags;                /* Bit 0: inherited; 1..6: auto/traps */
     uint64_t containment_epoch;    /* Output: monotonic global epoch */
     uint64_t root_heartbeat_ticks; /* Output: monotonic root M-mode ticks */
 };
@@ -751,6 +834,21 @@ struct list_children_args {
 };
 ```
 
+`MissionArgs.flags` (`MissionFlags` / `DIOSIX_MISSION_FLAG_*`) defines four
+bits: `PROTECT_REPLICAS` (`1 << 0`), `FORBID_UNRATIFIED_ENCRYPT` (`1 << 1`),
+`DESTRUCTIVE_ENCRYPT` (`1 << 2`), and `DESTRUCTIVE_WIPE` (`1 << 3`).
+
+`ContainmentArgs.flags` (`ContainmentFlags` / `DIOSIX_CONTAINMENT_FLAG_*`)
+defines bits `0..6`: `SUBTREE_INHERITED` (`1 << 0`), `AUTO_JAILED_ON_TRAP`
+(`1 << 1`), `TRAP_SBI_VIOLATION` (`1 << 2`), `TRAP_STAGE2_GUARD` (`1 << 3`),
+`TRAP_L2_SPOOF` (`1 << 4`), `TRAP_UPWARD_PROBE` (`1 << 5`), and
+`TRAP_LATERAL_SCAN` (`1 << 6`, C macro `DIOSIX_CONTAINMENT_FLAG_TRAP_LATERAL`).
+
+`ChildSummary.flags` (`ChildSummaryFlags`) defines bits `0..6`: `TRUSTED`
+(`1 << 0`), `STEWARD` (`1 << 1`), `STANDBY_ROOT` (`1 << 2`), `CONFIDENTIAL`
+(`1 << 3`), `NET_ISOLATED` (`1 << 4`), `NET_ROUTER` (`1 << 5`), and
+`DMA_TRUSTED` (`1 << 6`).
+
 ---
 
 ## Linux kernel driver interface
@@ -764,10 +862,10 @@ hypercalls:
 | ioctl name | Value | Description |
 | :--- | :--- | :--- |
 | `IOCTL_DROP_TRUST` | `0x1002` | Drops hardware trust |
-| `IOCTL_RUN` / `IOCTL_SPAWN` | `0x1003` | Loads ELF and boots child VM |
+| `IOCTL_RUN` | `0x1003` | Loads ELF and boots child VM |
 | `IOCTL_GET_INFO` | `0x1004` | Queries current or child VM info |
 | `IOCTL_SET_QUOTA` | `0x1005` | Updates resource quotas |
-| `IOCTL_TERMINATE` / `IOCTL_EXIT` / `IOCTL_KILL` | `0x1006` | Terminates self or child VM |
+| `IOCTL_TERMINATE` | `0x1006` | Terminates self or child VM |
 | `IOCTL_YIELD` | `0x1007` | Yields remaining vCPU time slice |
 | `IOCTL_WAIT_EVENT` | `0x1008` | Polls or waits for VM lifecycle events |
 | `IOCTL_GET_HV_INFO` | `0x100b` | Queries hypervisor and host info |
@@ -795,9 +893,11 @@ hypercalls:
 | `IOCTL_SET_CONTAINMENT` | `0x1024` | Updates containment mode (`normal`, `restricted`, `jail`) (`CONTAINMENT` op `1`) |
 | `IOCTL_SNAPSHOT` | `0x1025` | Pauses, resumes, saves, or restores child vCPU and device state (`SNAPSHOT`) |
 | `IOCTL_GET_FLOW_STATS` | `0x1026` | Reads per-child TX/RX and lateral-probe flow counters (`CONTAINMENT` op `2`) |
+| `IOCTL_CTRL_SEND` | `0x1027` | Sends typed control RPC payload via `struct console_args` (max 1,536 bytes; `CTRL_SEND`) |
+| `IOCTL_CTRL_RECV` | `0x1028` | Receives typed control RPC payload via `struct console_args` (max 1,536 bytes; `CTRL_RECV`) |
 
 Legacy desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved
-and return `-EOPNOTSUPP` on mainline Linux guest kernels.
+and return `-ENOTTY` on mainline Linux guest kernels.
 
 ---
 
@@ -830,8 +930,15 @@ Key C API functions:
 | :--- | :--- |
 | Context lifecycle | `diosix_open()`, `diosix_open_path()`, `diosix_open_status()`, `diosix_close()`, `diosix_fd()`, `diosix_strerror()` |
 | Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()` |
-| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_get_flow_stats()`, `diosix_snapshot_op()` |
-| Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
+| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_ctrl_send()`, `diosix_ctrl_recv()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_get_flow_stats()`, `diosix_snapshot_op()` |
+| Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_ratify_charter_op()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
+
+Key C constants include `DIOSIX_MAX_CTRL_BYTES` (`1536`),
+`DIOSIX_SNAPSHOT_ARCH_BYTES` (`15360`), `DIOSIX_MAP_CHILD_READ`,
+`DIOSIX_MAP_CHILD_WRITE`, `DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC`, and
+`DIOSIX_RATIFY_OP_*` (`0` through `8`). The Zig module (`DiosixClient`)
+exposes matching `ctrlSend()`, `ctrlRecv()`, `ratifyCharterOp()`, and
+`MapChildMemFlags` helpers.
 
 See [`vm_info.c`](../tools/libdiosix/examples/vm_info.c) for a complete
 example:
@@ -862,9 +969,23 @@ VirtIO slots 1, 2, and 5–7 return `0` for `DEVICE_ID`):
 | `0x00101000` | `0x1000` | - | `GoldfishRtc` | Goldfish real-time clock (`google,goldfish-rtc`) |
 | `0x02000000` | `0x10000` | - | `CLINT` | Core-local interruptor (`msip`, `mtimecmp`, `mtime`) |
 | `0x0c000000` | `0x04000000` | - | `PLIC` | Platform-level interrupt controller (interrupts 1..127; delegatable IRQs 16..127) |
-| `0x10000000` | `0x100` | - | `UART0` | Universal asynchronous receiver-transmitter (16550A, transmit-only) |
+| `0x10000000` | `0x100` | - | `UART0` | Universal asynchronous receiver-transmitter (16550A, bidirectional RX/TX) |
 | `0x10001000` | `0x1000` | `1` | `VirtioVsock` | VirtIO 1.1 socket device (`VIRTIO_ID_VSOCK = 19`) |
 | `0x10002000` | `0x1000` | `2` | Reserved | Reserved slot (`VirtioGpu` on `gui` branch) |
 | `0x10003000` | `0x1000` | `3` | Reserved | Reserved slot (`VirtioInput` on `gui` branch) |
 | `0x10004000` | `0x1000` | `4` | `VirtioBlk` | VirtIO 1.1 volatile RAM-backed block device (`VIRTIO_ID_BLK = 2`; no host file writeback on stop) |
 | `0x10005000` | `0x1000` | `5` | `VirtioNet` | VirtIO 1.1 Ethernet NIC (`VIRTIO_ID_NET = 1`) |
+
+---
+
+## Emulated guest CSRs and instructions
+
+In addition to the virtual MMIO bus, M-mode traps and emulates selected RISC-V
+CSRs and instructions for native guests:
+
+| Extension or group | Emulated CSRs / instructions | Behavior |
+| :--- | :--- | :--- |
+| `Zkr` entropy | `CSR.SEED` (`0x015`) | Returns 16-bit entropy words from M-mode's SHA-384 DRBG; enforces the write-side-effect CSR encoding requirement (`csrrw`, `csrrwi`, or `csrrs`/`csrrc`/`csrrsi`/`csrrci` with non-zero `rs1`/`uimm`). |
+| `Zawrs` | `wrs.nto`, `wrs.sto`, `pause` | Completes without reflecting illegal-instruction traps into the guest. |
+| `Sstc` | `stimecmp` (`vstimecmp`) | Updates virtual timer comparator and arms physical/virtual timer interrupts. |
+| Indirect and identity CSRs | `siselect`/`vsiselect`, `senvcfg`, `mhartid`, `mvendorid`, `marchid`, `mimpid`, `misa` | Emulates indirect selectors and sanitized `senvcfg` writes; allows read-only M-mode identity CSR reads while rejecting write encodings. |

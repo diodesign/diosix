@@ -116,7 +116,7 @@
         .summary =
         \\Per-guest virtual MMIO bus providing VirtIO block, network, and
         \\socket devices alongside a Goldfish real-time clock, PLIC, CLINT,
-        \\and transmit-only 16550A UART.
+        \\and bidirectional 16550A UART0.
         ,
         .activated_by = .{
             "mmode-guest-hierarchy",
@@ -176,9 +176,10 @@
             "tools/guest-shim/src/efi.zig",
         },
         .summary =
-        \\Freestanding S-mode firmware that reads staged in-RAM media or
-        \\VirtIO block storage, scans GPT, MBR, ISO9660, FAT32, and ext4
-        \\volumes for RISC-V kernels or EFI stubs, and patches the FDT.
+        \\Freestanding S-mode firmware that reads staged in-RAM media, scans
+        \\GPT, MBR, ISO9660, FAT32, and ext2/3/4 volumes for RISC-V kernels
+        \\or EFI stubs with fail-closed SHA-384/ML-DSA-87 verification, and
+        \\patches the FDT.
         ,
         .activated_by = .{
             "cli-vm-lifecycle",

@@ -51,21 +51,46 @@ support matrix:
 Multi-component integration tests live in dedicated `tests/` directories
 alongside the live QEMU integration harness. When changing the supervisor
 binary interface (SBI) hypercall application binary interface (ABI), the Linux
-kernel driver, manifest pruning, or CLI workflows, run the live QEMU
-integration suite after building:
+kernel driver, manifest pruning, or CLI workflows, run the continuous
+integration (CI) and extended QEMU suites after building:
 
 ```bash
 ./scripts/build.sh
 ./scripts/build.sh sdk
+
+# Core CI integration and security verification suites
+python3 -B scripts/run_swarm.py --self-test
 python3 -B scripts/test_manifest_integration.py
+python3 -B scripts/test_pqc.py
+python3 -B scripts/test_tripwires.py
+python3 -B scripts/test_tripwires_wave2.py
+python3 -B scripts/test_tripwires_wave3.py
+
+# Swarm appliance compiler, end-to-end appliance, and passthrough suites
+python3 -B scripts/test_swarm_compiler.py
+python3 -B scripts/test_swarm_appliances.py
 python3 -B scripts/test_personal_passthrough.py
-python3 -B scripts/run_swarm.py --hosts 2 --self-test
+
+# Demo, local LLM, live SIM/CRSI evolution, stress, HIL, and benchmarks
 python3 -B scripts/test_cto_demos.py --demo all
 python3 -B scripts/test_local_llm.py
-python3 -B scripts/test_stress_gauntlet.py --stress all
 python3 -B scripts/test_live_llm_app.py --self-test
+python3 -B scripts/test_sim_crsi.py
+python3 -B scripts/test_stress_gauntlet.py --stress all
 python3 -B scripts/hil/runner.py --self-test
+python3 -B scripts/bench_hypervisor.py
 ```
+
+`scripts/test_pqc.py` verifies post-quantum cryptography (PQC) posture end to
+end, `scripts/test_tripwires*.py` exercises honeytoken, Andon cord, watchdog,
+and intrusion detection defenses across three test waves,
+`scripts/test_swarm_compiler.py` and `scripts/test_swarm_appliances.py` validate
+the declarative swarm packager and built-in appliance bundles,
+`scripts/test_sim_crsi.py` exercises live self-improvement and constrained
+recursive self-improvement (CRSI) evolution loops, and
+`scripts/bench_hypervisor.py` runs an offline microbenchmark suite covering
+boot traps, ELF launch latency, page-table overhead, and virtual switch
+throughput.
 
 ### Live media builds and testing
 

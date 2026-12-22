@@ -16,7 +16,7 @@ how to run it with `dsx`.
 | Boot a unified Alpine Linux node VM (default) | Built-in `diosix-node` image | `dsx run diosix-node --name svc --vcpus 2 --ram 256M` |
 | Spin up an optional CLI sandbox (`-Dextra-guests=true`) | Optional CLI guest image | `dsx run linux-cli --name app --vcpus 2 --ram 256M` |
 | Boot a 64-bit RISC-V installer or live ISO in RAM | Bootloader shim ISO boot | `dsx run /var/lib/diosix/iso/alpine-standard-3.24.3-riscv64.iso --ram 512M` |
-| Seed and boot an ext4 or FAT32 disk image (up to 2 GiB) | Disk seeding and shim boot | `dsx disk seed my-disk --ip 10.0.3.2 && dsx run my-disk.img --ram 1024M` |
+| Seed and boot an ext4 or FAT32 disk image (up to 2 GiB) | Disk seeding and shim boot | `dsx disk create my-disk --size 128M && dsx disk seed my-disk --ip 10.0.3.2 && dsx run my-disk.img --ram 1024M` |
 | Boot a custom kernel and initial RAM disk | Direct kernel boot | `dsx run Image --initrd initrd.cpio --cmdline "console=hvc0"` |
 
 ---
@@ -52,7 +52,7 @@ proxying at `http://diosix-parent:8081`.
 
 Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); manage running child nodes via
 `dsx console`, `dsx board`, signed startup scripts, and typed zero-shell
-M-mode `dsx ctrl` remote procedure calls (RPCs):
+machine-mode (M-mode) `dsx ctrl` remote procedure calls (RPCs):
 
 ```bash
 # Launch a unified node child with package ceiling 'doas' and stake
@@ -88,12 +88,21 @@ When booting a 64-bit RISC-V live or installer ISO (up to 2 GiB, bounded by the
 RAM assigned to the child VM) that contains a gzip-compressed, ELF, or flat
 Linux kernel and an initial RAM disk, Diosix stages the ISO near the top of
 child RAM, marks it reserved in the child device tree, and boots it through a
-freestanding supervisor-mode (S-mode) bootloader shim. The shim enforces
-optional SHA-384 `/chosen` (`diosix,kernel-sha384`) verified boot and exposes
-the ISO as a read-only VirtIO block device alongside VirtIO networking,
-VirtIO-vsock, and a virtual serial console (`dsx console`). Mainline Diosix
-omits VirtIO-GPU and VirtIO-Input emulation; graphical guest displays live on
-the `gui` branch.
+freestanding supervisor-mode (S-mode) bootloader shim. The shim resolves
+ISO9660 directory entries using both standard identifiers and Rock Ridge (`NM`)
+long filenames, enforces fail-closed verified boot via `/chosen` SHA-384
+digests (`diosix,kernel-sha384`) or module-lattice digital signature algorithm
+(ML-DSA-87) signatures (`diosix,kernel-pubkey` and `diosix,kernel-sig`), and
+requires a matching `diosix,initrd-sha384` digest before staging any initial
+RAM disk. It exposes the ISO as a read-only VirtIO block device alongside
+VirtIO networking, VirtIO-vsock, and a virtual serial console (`dsx console`).
+Mainline Diosix omits VirtIO-GPU and VirtIO-Input emulation; graphical guest
+displays live on the `gui` branch.
+
+For `guest-shim` launches, `dsx run` computes and injects `diosix,kernel-sha384`
+and `diosix,initrd-sha384` automatically into `/chosen`. Pass
+`--kernel-sha384 <96-hex>` or `--initrd-sha384 <96-hex>` to override the
+computed digests and pin expected payloads explicitly.
 
 > [!NOTE]
 > Each child VM stages a single ISO or disk payload (up to 2 GiB, bounded by
@@ -138,7 +147,13 @@ need hostname, network settings, and optional NoCloud cloud-init files before
 first boot. `dsx disk seed` updates unattached ext4 images in userland via
 `debugfs` (avoiding host loop mounts) with `O_NOFOLLOW` confinement and strict
 YAML validation. Only public metadata is written—private keys never leave the
-parent. Because `VirtioBlk` operates on a volatile in-RAM copy during a child
+parent. When booting a disk image directly through `guest-shim`, the shim
+locates kernels and initial RAM disks strictly through structured GPT and MBR
+partition tables, FAT32 long filenames (LFN) and 8.3 entries, and ext2, ext3,
+and ext4 trees (supporting extents plus direct, single-, double-, and
+triple-indirect block pointers), verifying both kernel and initrd against
+`/chosen` SHA-384 digests (or ML-DSA-87 kernel signatures) fail-closed before
+handoff. Because `VirtioBlk` operates on a volatile in-RAM copy during a child
 run, modifications made inside the running child VM do not persist back to the
 backing `.img` file after `dsx stop`.
 
@@ -150,8 +165,8 @@ backing `.img` file after `dsx stop`.
    dsx disk create app-disk --size 128M
    ```
 
-2. Seed the disk with a hostname and static IP matching its target context ID
-   (CID):
+2. Seed the disk with a hostname and static internet protocol (IP) address
+   matching its target context ID (CID):
 
    ```bash
    dsx disk seed app-disk --hostname web-01 --ip 10.0.3.2
@@ -181,7 +196,9 @@ RISC-V.
 
 Pass `--initrd` to stage an external initial RAM disk and `--cmdline` to set
 kernel boot arguments (`console=hvc0` enables interactive supervisor binary
-interface (SBI) console input and output):
+interface (SBI) console input and output). When launching through `guest-shim`,
+you can also pass `--kernel-sha384 <96-hex>` and `--initrd-sha384 <96-hex>` to
+pin verified-boot digests explicitly:
 
 ```bash
 dsx run /var/lib/diosix/images/Image \
@@ -213,8 +230,8 @@ dsx console custom-kernel
 
 ### Why logical VM size and physical quotas are separate
 The RAM size and virtual CPU count assigned when creating a VM set the logical
-hardware advertised in the guest's DTB. Separately, the machine-mode (M-mode)
-hypervisor enforces a physical subtree quota:
+hardware advertised in the guest's DTB. Separately, the M-mode hypervisor
+enforces a physical subtree quota:
 
 * On hosts with the RISC-V hypervisor (H) extension, physical pages are
   allocated on demand as the guest touches memory, so you can raise or lower a
@@ -245,12 +262,12 @@ For live experiments or fast sandbox cloning on `riscv64` child VMs (`<= 8`
 vCPUs), `dsx snapshot` saves quiescent physical RAM pages (`.mem`) alongside an
 architectural CPU and virtual device state file (`.arch`) inside a root-only
 `0700` directory with `0600` files. Every snapshot manifest (`.snap`) records
-SHA-384 digests of `.mem` and `.arch` signed with the host's module-lattice
-digital signature algorithm (ML-DSA-87) node key, and `dsx snapshot restore`
-and `dsx run --init-from` verify the signature and digests fail-closed before
-writing any guest memory. Snapshots are authenticated and protected by host
-file permissions, **not** encrypted at rest; store `/var/lib/diosix/snapshots/`
-on encrypted host storage if checkpoint confidentiality at rest is required.
+SHA-384 digests of `.mem` and `.arch` signed with the host's ML-DSA-87 node
+key, and `dsx snapshot restore` and `dsx run --init-from` verify the signature
+and digests fail-closed before writing any guest memory. Snapshots are
+authenticated and protected by host file permissions, **not** encrypted at
+rest; store `/var/lib/diosix/snapshots/` on encrypted host storage if
+checkpoint confidentiality at rest is required.
 
 On restore, M-mode denies `.jail`-contained, confidential, DMA-trusted, and
 sealed steward or standby-root targets, scrubs dirty zero pages across guest
@@ -263,7 +280,7 @@ snapshots never resurrect revoked capabilities. Launching a new VM with
 quarantines interfaces, reseeds guest kernel entropy via `dsx reseed-entropy`
 (`RNDADDENTROPY` and `RNDRESEEDCRNG`), purges inherited credentials and per-node
 state across 101 path patterns, rotates post-quantum swarm keys, and updates
-the clone's media access control (MAC) and Internet Protocol (IP) identity.
+the clone's media access control (MAC) and IP identity.
 
 ### How to use it
 

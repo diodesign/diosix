@@ -9,7 +9,8 @@ pairs a small M-mode hypervisor with a hierarchical tree of virtual machines
 This document explains how the hypervisor works internally and why key design
 choices were made. For a file-by-file map of every module, see the
 [Feature support matrix](support-matrix.md); for exact hypercall numbers and
-data structures, see [Shared interface and ABI](interface.md).
+application binary interface (ABI) data structures, see
+[Shared interface and ABI](interface.md).
 
 ---
 
@@ -49,11 +50,12 @@ VM one-quarter (25%) of host RAM—clamped between 128 MiB and 512 MiB—and 1 t
 ### Hierarchical VM tree and relative CIDs
 Rather than tracking guests in a flat list or special-casing a privileged
 supervisor, Diosix organizes VMs into a symmetric, self-organizing tree where
-every VM sees CID 1 for itself and addresses only its immediate neighborhood:
-CID 0 reaches its parent, CID 1 addresses itself, and CIDs 2 and above address
-direct children it created. Child subtrees stay strictly opaque to parents—info
-queries on a direct child mask nested child counts to zero—while any VM can
-partition its quota, run management tools, and spawn subtrees recursively.
+every VM sees context ID (CID) 1 for itself and addresses only its immediate
+neighborhood: CID 0 reaches its parent, CID 1 addresses itself, and CIDs 2 and
+above address direct children it created. Child subtrees stay strictly opaque
+to parents—info queries on a direct child mask nested child counts to
+zero—while any VM can partition its quota, run management tools, and spawn
+subtrees recursively.
 
 This structure gives the hypervisor three properties:
 
@@ -68,12 +70,13 @@ This structure gives the hypervisor three properties:
   and `jail`) with lock-free ancestor walks, halting child creation and
   filtering L2, virtual socket, passthrough, governance, and failover actions
   across contained subtrees without freezing sibling branches.
-* Parents can pre-populate a stopped child's RAM from an ML-DSA-87 + SHA-384
-  authenticated checkpoint snapshot (`--init-from`; snapshots are authenticated
-  with `0700`/`0600` permissions rather than encrypted at rest), re-attenuate
-  network and package policies, stamp a fresh clone identifier and entropy seed
-  before starting vCPUs, and save arbitrary-RAM checkpoints anchored to the
-  guest base GPA.
+* Parents can pre-populate a stopped child's RAM from a module-lattice digital
+  signature algorithm (ML-DSA-87) + SHA-384 authenticated checkpoint snapshot
+  (`--init-from`; snapshots are authenticated with `0700`/`0600` permissions
+  rather than encrypted at rest), re-attenuate network and package policies,
+  stamp a fresh clone identifier and entropy seed before starting vCPUs, and
+  save arbitrary-RAM checkpoints anchored to the guest base guest physical
+  address (GPA).
 
 ### Single hypervisor binary and guest shim
 External bootloaders add large pre-boot codebases and board-specific
@@ -83,15 +86,32 @@ components:
 * A position-independent M-mode hypervisor binary embeds the unified
   Alpine-based `diosix-node.elf` ELF image directly and discovers CPUs, memory
   banks, timers, and UARTs at runtime from the host flattened device tree
-  (FDT).
+  (FDT). Supported host serial drivers cover SiFive (`sifive,uart0`),
+  DesignWare APB (`snps,dw-apb-uart` with `reg-shift` and `reg-io-width`),
+  Marvell PXA (`mrvl,pxa-uart`), and generic 16550A (`ns16550a`) UARTs (and
+  recognizes `pl011` during FDT discovery and guest device tree blob (DTB)
+  scrubbing). M-mode also recognizes advanced core-local interruptor (ACLINT)
+  timers, strips advanced interrupt architecture (AIA) controller nodes
+  (`aplic` and `imsic`) from guest DTBs, and adds critical host peripherals
+  (`syscon`, `reboot`, `poweroff`, `watchdog`, `wdt`, `tpm`, and `iopmp`
+  alongside CLINT, PLIC, UART, input-output memory management unit (IOMMU), and
+  PCIe host bridges) to the passthrough denylist.
+* M-mode sanitizes host-supplied `/chosen/bootargs` through a strict `diosix.*`
+  allowlist (`mode` accepting `dev`, `live`, `install`, `diskless`,
+  `persistent`, or `ephemeral`; `agent_mode` accepting `off`, `root`, `sudoer`,
+  or `non-sudoer`; `ui`, `demo`, `swarm`, `swarm_ip`, `swarm_peers`, `mgmt_ip`,
+  `mgmt_mac`, `boot_server`, `sums_digest`, `ssh_pubkey`, `dev_keys`, `agent`,
+  `decoy`, and `allow_insecure_boot_server`), silently dropping all other
+  tokens before launching the root VM.
 * Every descendant VM uses the same `diosix-node.elf` baseline by default,
   shipping Alpine Package Keeper (`apk`), the `dsx` agent suite, and
   `/usr/sbin/diosix-agent-start` hygiene (`root`, `sudoer`, `non-sudoer`), while
   M-mode containment (`--leaf`, `--no-stake`) lets arbitrary OS images run
   safely as leaf workloads.
-* A freestanding S-mode guest bootloader shim runs inside untrusted child VMs
-  to boot 64-bit RISC-V kernels from ISO9660 images, raw or ext4 disk images,
-  and self-contained EFI binaries without exposing parsing logic in M-mode.
+* A freestanding supervisor-mode (S-mode) guest bootloader shim runs inside
+  untrusted child VMs to boot 64-bit RISC-V kernels from ISO9660 images, raw or
+  ext2/ext3/ext4 disk images, and self-contained EFI binaries without exposing
+  parsing logic in M-mode.
 
 ---
 
@@ -123,18 +143,17 @@ To minimize Stage-2 translation walk depth and page-fault traps:
   `DIOSIX_CHILD_MEM_BASE` mappings across all parent harts with Stage-2 TLB
   shootdowns. Vector context switching gates guest `VS` state to `VLEN <= 256`
   and scrubs unsupported `zv*` multi-letter extensions from guest DTBs.
-* Per-stream-ID RISC-V input-output memory management unit (IOMMU) DMA
-  translation is not yet enabled (`hostHasHardwareIommu()` fails closed), so
-  M-mode mutually excludes `DMA_TRUSTED` passthrough guests alongside
-  confidential, steward, or standby VMs and sealed charters or missions.
+* Per-stream-ID RISC-V IOMMU direct memory access (DMA) translation is not yet
+  enabled (`hostHasHardwareIommu()` fails closed), so M-mode mutually excludes
+  `DMA_TRUSTED` passthrough guests alongside confidential, steward, or standby
+  VMs and sealed charters or missions.
 
 ### Stage-2 MMIO trap-and-emulate
 Mainline Linux and BSD kernels expect standard RISC-V virtual machine
-peripherals at fixed guest physical address (GPA) windows. For stage-2 VMs
-without hardware passthrough, those GPA windows remain unmapped in Sv39x4
-page tables. When a guest S-mode driver executes a 32-bit or compressed 16-bit
-integer load or store to a virtual peripheral address, M-mode handles the fault
-in four steps:
+peripherals at fixed GPA windows. For stage-2 VMs without hardware passthrough,
+those GPA windows remain unmapped in Sv39x4 page tables. When a guest S-mode
+driver executes a 32-bit or compressed 16-bit integer load or store to a
+virtual peripheral address, M-mode handles the fault in four steps:
 
 1. The processor traps to M-mode on a guest load or store page fault.
 2. M-mode verifies that the fault originated from a stage-2 guest executing in
@@ -148,26 +167,38 @@ in four steps:
    and synchronizes pending PLIC device interrupts into the guest's virtual
    external interrupt line.
 
+M-mode also traps and emulates selected RISC-V supervisor control and status
+registers (CSRs) and hint instructions for native guests:
+
+* Entropy extension (`Zkr`) `CSR.SEED` (`0x015`) returns 16-bit hardware-seeded
+  entropy words from the M-mode SHA-384 deterministic random bit generator
+  (DRBG) while enforcing the RISC-V write-side-effect encoding requirement.
+* Wait-on-reservation-set (`Zawrs`) instructions (`wrs.nto`, `wrs.sto`, and
+  `pause`), supervisor timer compare (`Sstc`) `stimecmp` / `vstimecmp`
+  programming, indirect CSR selectors (`siselect` / `vsiselect`), and sanitized
+  `senvcfg` writes are emulated cleanly without reflecting illegal-instruction
+  traps into the guest.
+
 ### Dynamic binary recompiler and interpreter
 To run single-core 32-bit RISC-V guests on 64-bit hosts that lack hardware
 32-bit execution mode, Diosix pairs a freestanding dynamic recompiler with a
 software interpreter:
 
-* The translator compiles blocks of up to 64 32-bit instructions into native
-  64-bit instructions inside an 8 MiB per-slot code cache, mapping guest
-  registers 1:1 onto host general-purpose registers using 32-bit sign-extending
-  instructions, wrapping 32-bit PC arithmetic, strict `OP-FP`/`FMA`/`rm==7`
-  decoder traps, and instruction-fence flushes.
+* The translator compiles blocks of up to 32 32-bit instructions
+  (`MAX_BLOCK_INSNS`) into native 64-bit instructions inside an 8 MiB per-slot
+  code cache, mapping guest registers 1:1 onto host general-purpose registers
+  using 32-bit sign-extending instructions, wrapping 32-bit PC arithmetic,
+  strict `OP-FP`/`FMA`/`rm==7` decoder traps, and instruction-fence flushes.
 * Guest virtual addresses (GVAs) resolve through a 4,096-entry direct-mapped
   software TLB backed by a two-level Sv32 page-table walker that clamps both
   4 MiB superpages and bare direct-mapped accesses to the guest's physical RAM
   pages, backed by a per-guest load-reserved/store-conditional (LR/SC)
   reservation table.
-* Privileged and control and status register (CSR) instructions (including
-  virtualized `CYCLE`/`TIME`/`INSTRET` counters and JIT cache flushes on
-  `sfence.vma`, `satp`, `sstatus`, self-`RFENCE`, and vCPU reset), cross-page
-  or MMIO memory accesses, monotonic instruction-slice deadlines, and debugger
-  single-steps exit the translated block cleanly into the software interpreter.
+* Privileged and CSR instructions (including virtualized
+  `CYCLE`/`TIME`/`INSTRET` counters and JIT cache flushes on `sfence.vma`,
+  `satp`, `sstatus`, self-`RFENCE`, and vCPU reset), cross-page or MMIO memory
+  accesses, monotonic instruction-slice deadlines, and debugger single-steps
+  exit the translated block cleanly into the software interpreter.
 
 ### Freestanding S-mode guest bootloader shim
 When launching an ISO9660 installer, seeded disk image, or EFI stub (up to
@@ -175,12 +206,19 @@ When launching an ISO9660 installer, seeded disk image, or EFI stub (up to
 stages the media into the upper half of child RAM alongside a small descriptor
 header and boots the freestanding S-mode shim:
 
-* For ISO9660, FAT32, and ext4 volumes, the shim performs structured filesystem
-  parsing (no raw-sector kernel scanning), locates an ELF (`PF_X` checked) or
-  flat RISC-V kernel and optional initial RAM disk, verifies any `/chosen`
-  `diosix,kernel-sha384` digest pin fail-closed, patches the ramdisk bounds and
-  command line into the child device tree blob (DTB), and jumps to the guest
-  kernel in S-mode.
+* For ISO9660 (including Rock Ridge `NM` long filenames), FAT32 (including long
+  file name (LFN) directory entries), and ext2/ext3/ext4 volumes (supporting
+  extents as well as direct, single-, double-, and triple-indirect block
+  pointers), the shim performs structured filesystem parsing (no raw-sector
+  kernel scanning) and locates an ELF (`PF_X` checked) or flat RISC-V kernel
+  plus any initial RAM disk.
+* Verified boot is mandatory and fail-closed: the shim halts unless `/chosen`
+  provides either a `diosix,kernel-sha384` digest or an ML-DSA-87 signature
+  pair (`diosix,kernel-pubkey` and `diosix,kernel-sig` over
+  `"diosix-guest-kernel-sha384-v1:" || SHA-384(kernel)`). Whenever an ISO9660
+  or disk image stages an initial RAM disk, the shim also enforces a mandatory
+  `/chosen/diosix,initrd-sha384` digest before patching the ramdisk bounds and
+  command line into the child DTB and jumping to S-mode.
 * For self-contained portable executable (PE32+) EFI binaries, the shim maps
   each section and passes a minimal EFI system table header (full UEFI boot
   services callbacks are not yet populated).
@@ -210,13 +248,14 @@ tree edges so autonomous child agents cannot establish covert lateral channels.
 
 Any parent VM serves as a local gateway over `diosix0` (`10.0.3.1/24` at depth
 0, stepping to `10.0.<3+depth>.1/24` in nested subtrees) and local `SO_PEERCRED`
-Unix domain sockets (`/run/diosix/{llm,board,pkg}.sock`), hosting a DNS canary
-guard (`diosix0:53`), a cloud metadata decoy trap (`169.254.169.254:80`), an
-attenuating `apk` package proxy (`diosix0:8080`), a large language model (LLM)
-inference proxy (`diosix0:8081`), a hash-chained message board (`diosix0:8485`),
-and an isolated non-network `diosix-watchdog` process for its direct children.
-Inner VMs disable Dropbear SSH (`HAS_PARENT=1`) and accept parent control only
-via typed zero-shell M-mode `dsx ctrl` RPCs and signed startup scripts.
+Unix domain sockets (`/run/diosix/{llm,board,pkg}.sock`), hosting a domain name
+system (DNS) canary guard (`diosix0:53`), a cloud metadata decoy trap
+(`169.254.169.254:80`), an attenuating `apk` package proxy (`diosix0:8080`), a
+large language model (LLM) inference proxy (`diosix0:8081`), a hash-chained
+message board (`diosix0:8485`), and an isolated non-network `diosix-watchdog`
+process for its direct children. Inner VMs disable Dropbear SSH
+(`HAS_PARENT=1`) and accept parent control only via typed zero-shell M-mode
+`dsx ctrl` remote procedure calls (RPCs) and signed startup scripts.
 
 ### VirtIO storage and socket devices
 * The VirtIO block device exposes a **volatile RAM-backed** virtual disk
@@ -235,11 +274,11 @@ via typed zero-shell M-mode `dsx ctrl` RPCs and signed startup scripts.
 
 ### Unified M-mode console rings
 Each guest owns an interrupt-safe 8 KiB transmit ring and 512-byte receive ring
-in M-mode. Guest output from both the SBI debug console and the emulated
-16550A UART feeds that guest's transmit ring (`dsx console` for parent access to
-`CID >= 2`), while parent console input writes into the receive ring and wakes
-idle virtual CPUs. Guests (including the root VM) never read or write the
-physical host UART: Stage-2 and PMP rules deny its address everywhere, and
+in M-mode. Guest I/O on both the SBI debug console and the bidirectional
+emulated 16550A UART (`UART0`) feeds those rings (`dsx console` for parent
+access to `CID >= 2`), while parent console input writes into the receive ring
+and wakes idle virtual CPUs. Guests (including the root VM) never read or write
+the physical host UART: Stage-2 and PMP rules deny its address everywhere, and
 guest DTBs omit serial nodes and `stdout-path`/`earlycon` parameters. Release
 hypervisor builds emit zero serial bytes; Debug builds stream only the boot
 banner/version, hardware summary, root VM start summary, a tunable
@@ -309,17 +348,16 @@ flowchart LR
     H2 --> C2["Host 2 subtrees (`diosix0`:8485/8081/8080)"]
 ```
 
-* Each host generates post-quantum module-lattice digital signature algorithm
-  (`ML-DSA-87`) identity and module-lattice key encapsulation mechanism
-  (`ML-KEM-1024`) keypairs (`/var/lib/diosix/keys/swarm_mldsa87` and
-  `swarm_mlkem1024`), signs peer records with `ML-DSA-87` alongside sender
-  timestamp (`last_seen_ts`), active SHA-384 charter digest, and M-mode
-  conserved stake metrics, and wraps fleet proposals in authenticated
-  `ML-KEM-1024` + HMAC-based key derivation function (`HKDF-SHA-384`) +
-  `AES-256-GCM` envelopes while receivers track local liveness separately
-  (`local_seen_ts`) so persisted signatures stay intact. Firewall rules
-  (`iptables.conf`) drop incoming `diosix0` child traffic to TCP port `8486` so
-  lateral host mesh connections never bridge child subtrees.
+* Each host generates post-quantum ML-DSA-87 identity and module-lattice key
+  encapsulation mechanism (ML-KEM-1024) keypairs
+  (`/var/lib/diosix/keys/swarm_mldsa87` and `swarm_mlkem1024`), signs peer
+  records with ML-DSA-87 alongside sender timestamp (`last_seen_ts`), active
+  SHA-384 charter digest, and M-mode conserved stake metrics, and wraps fleet
+  proposals in authenticated ML-KEM-1024 + HMAC-based key derivation function
+  (HKDF-SHA-384) + `AES-256-GCM` envelopes while receivers track local liveness
+  separately (`local_seen_ts`) so persisted signatures stay intact. Firewall
+  rules (`iptables.conf`) drop incoming `diosix0` child traffic to TCP port
+  `8486` so lateral host mesh connections never bridge child subtrees.
 * Parents mediate inference over `diosix0:8081` (`POST /v1/infer`) using
   `minimal`, `low`, `medium`, and `high` tiers, conserving total tokens and
   micro-USD budgets across every edge of the tree without placing API secrets

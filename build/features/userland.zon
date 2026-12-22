@@ -237,7 +237,7 @@
         .summary =
         \\Per-VM network isolation, IPv6 drop, conntrack revoke flush,
         \\SO_PEERCRED Unix sockets, and root-VM SSH utilities (inner-VM SSH
-        \\removed in favor of typed AF_VSOCK dsx ctrl RPCs).
+        \\removed in favor of typed M-mode CTRL_SEND/CTRL_RECV dsx ctrl RPCs).
         ,
         .activated_by = .{
             "cli-core-dispatch",
@@ -246,6 +246,7 @@
         .docs = .{
             "docs/cli.md#dsx-net",
             "docs/cli.md#dsx-ssh",
+            "docs/cli.md#local-and-peer-service-endpoints",
             "docs/security.md#network-security-and-service-vm-routing",
         },
     },
@@ -501,8 +502,9 @@
         },
         .summary =
         \\Autonomous VM reconciliation loop defaulting to non-sudoer UID 1000,
-        \\typed zero-shell AF_VSOCK dsx ctrl RPCs, fail-closed pinned model
-        \\routing, SO_PEERCRED parent proxy, and anti-ransomware vetoes.
+        \\typed zero-shell M-mode CTRL_SEND/CTRL_RECV dsx ctrl RPCs,
+        \\fail-closed pinned model routing, SO_PEERCRED parent proxy, and
+        \\anti-ransomware vetoes.
         ,
         .activated_by = .{
             "cli-core-dispatch",

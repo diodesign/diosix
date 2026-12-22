@@ -9,17 +9,18 @@ services required for its deployment model.
 
 ## SSH-first interaction model
 
-Mainline Diosix uses Secure Shell (SSH) as its operator interface on the root
-virtual machine (VM) while removing SSH entirely from inner VMs:
+Mainline Diosix uses SSH as its operator interface on the root virtual machine
+(VM) while removing SSH entirely from inner VMs:
 
 * The root VM (`HAS_PARENT=0`) boots headless with key-only Dropbear SSH bound
-  to explicit non-wildcard interface addresses and all TCP, agent, and X11
-  forwarding disabled at compile time. Inner VMs (`HAS_PARENT=1`, including
-  child workloads, stewards, and standby root VMs) disable Dropbear completely
-  and are controlled through M-mode-verified startup scripts, `dsx board`,
-  `dsx console`, and typed zero-shell M-mode `dsx ctrl` remote procedure
-  calls (RPCs). Neither the root VM nor any child guest reads or writes the
-  physical host universal asynchronous receiver-transmitter (UART).
+  to explicit non-wildcard interface addresses and all transmission control
+  protocol (TCP), agent, and X11 forwarding disabled at compile time. Inner VMs
+  (`HAS_PARENT=1`, including child workloads, stewards, and standby root VMs)
+  disable Dropbear completely and are controlled through M-mode-verified
+  startup scripts, `dsx board`, `dsx console`, and typed zero-shell M-mode
+  `dsx ctrl` remote procedure calls (RPCs). Neither the root VM nor any child
+  guest reads or writes the physical host universal asynchronous
+  receiver-transmitter (UART).
 * Release hypervisor builds emit zero bytes on the physical host serial port.
   Debug builds stream only the boot banner and version, detected hardware
   summary, embedded root VM summary and start confirmation, a tunable 5-minute
@@ -27,11 +28,11 @@ virtual machine (VM) while removing SSH entirely from inner VMs:
   `... | vm_ram=... | hv_ram=...`), and M-mode crash or diagnostic messages
   directly to serial without log buffering.
 * QEMU launchers (`run_qemu_ssh.sh`, `run-diosix.sh`, and `run-qemu.sh`) bind
-  SSH port forwarding strictly to `127.0.0.1`, keep QEMU GDB disabled by
-  default (`qemu-gdb-port=0`), direct serial output to `zig-out/serial.log` (or
-  `./serial.log`) for `tail -f` monitoring, default to `DIOSIX_RC_MODE=off`
-  (never auto-pushing `.diosixrc` secrets unless you opt in with `--rc-mode` or
-  `--rc-file`), and exit cleanly on `dsx host poweroff`.
+  SSH port forwarding strictly to `127.0.0.1`, keep QEMU GNU debugger (GDB)
+  disabled by default (`qemu-gdb-port=0`), direct serial output to
+  `zig-out/serial.log` (or `./serial.log`) for `tail -f` monitoring, default to
+  `DIOSIX_RC_MODE=off` (never auto-pushing `.diosixrc` secrets unless you opt
+  in with `--rc-mode` or `--rc-file`), and exit cleanly on `dsx host poweroff`.
 * Workloads requiring graphical or browser interfaces serve web apps or remote
   network protocols over their isolated virtual network. The legacy native
   desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU scanout bridge remain
@@ -65,16 +66,27 @@ flowchart TD
 
 ### Editions and boot modes
 
-Every edition runs across four boot modes configured by `diosix.mode=`.
-Installation (`dsx host install`) transitions a host from **Live** media to an
-**Installed** disk layout while preserving the selected edition and profiles:
+Every edition runs across six boot modes configured by `diosix.mode=`.
+Installation (`dsx host install`) transitions a host from **Live** or
+**Install** media to an **Installed** disk layout while preserving the selected
+edition and profiles:
 
 | Boot mode | Kernel flag | Storage behavior | Core | Personal | Swarm |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | QEMU evaluation with developer SSH keys and host `storage.img` | Sandboxed VM dev & tests | Headless dev & device passthrough tests | Single- or multi-host swarm dev |
+| **Emulated** | `diosix.mode=dev` | QEMU evaluation with generated launcher P-384 SSH key (opt-in host keys) and host `storage.img` | Sandboxed VM dev & tests | Headless dev & device passthrough tests | Single- or multi-host swarm dev |
 | **Live** | `diosix.mode=live` | Removable media in RAM; target disks remain unmounted until `dsx host install` | Rescue & appliance staging | Hardware inspection & desktop install | Live fleet node onboarding |
+| **Install** | `diosix.mode=install` | Copies live media into 768 MiB `tmpfs` and unmounts boot media for dedicated disk installation | Dedicated disk install | Unattended desktop install | Fleet node provisioning |
+| **Ephemeral** | `diosix.mode=ephemeral` | Copies live media into 768 MiB `tmpfs` and unmounts boot media for RAM-only sessions | Ephemeral appliance session | Temporary passthrough tests | Disposable cluster runs |
 | **Installed** | `diosix.mode=persistent` | Persistent GPT `DIOSIX_BOOT` (A/B), `DIOSIX_STATE`, and `DIOSIX_DATA` volumes | Dedicated embedded/appliance host | `personal.toml` & `auto_start` workstation | Production autonomous cluster host |
 | **Diskless** | `diosix.mode=diskless` | Stateless RAM boot staged over HTTP from a network boot server | Automated board testing | Diskless passthrough verification | Ephemeral compute nodes |
+
+To package a self-contained Diosix Swarm fleet image from declarative prompts,
+skills, charters, and startup scripts, see
+[Compiling and booting swarm appliances][swarm-run] and
+[Compiling swarm appliances][swarm-build].
+
+[swarm-run]: run.md#compiling-and-booting-swarm-appliances
+[swarm-build]: build.md#compiling-swarm-appliances
 
 ---
 
@@ -99,8 +111,9 @@ from `/var/lib/diosix/state/edition` written by `dsx host install --edition`)
 and records `DIOSIX_EDITION` in `/run/diosix/node-env`. Only `swarm` (or hosts
 booted with explicit `diosix.swarm=1` or `diosix.swarm_ip=` kernel parameters)
 starts the message board, large language model (LLM) proxy, and autonomous agent
-daemons. On `personal` hosts, `S50diosix` links `/var/lib/diosix/etc/`
-when persistent storage is mounted (adopting `personal.toml`) and launches
+daemons. On `personal` hosts, `S50diosix` symlinks `/etc/diosix/personal.toml`
+to `/var/lib/diosix/etc/personal.toml` when persistent storage is mounted
+(seeding it from `/etc/diosix/personal.toml` first if absent) and launches
 `dsx personal start` at boot whenever `auto_start = true` is configured.
 
 Packaging produces an edition-tagged tarball alongside the standalone
@@ -127,19 +140,25 @@ firmware payload. Operators supply or download their own desktop image into
 and start, stop, or switch desktop guests with `dsx personal start`,
 `dsx personal stop`, and `dsx personal switch`.
 
-All four Diosix boot modes support the edition model:
+All six Diosix boot modes support the edition model:
 
-1. Emulated (`dev`): Run `./scripts/build.sh run-personal` (or pass
-   `-Dedition=personal`) in QEMU for a RAM-plus-disk development session.
-2. Live (`live`): Flash `./scripts/make_live_image.sh` output to a removable
-   drive; live boot keeps `/etc/diosix/edition` and runs in RAM so target
-   disks remain unmounted until you run `dsx host install`.
-3. Installed (`persistent`): Run `dsx host install --edition personal` (with
-   optional `--personal-image`, `--dma-trusted`, and `--auto-start`) to persist
-   `/var/lib/diosix/state/edition` and `/var/lib/diosix/etc/personal.toml`,
-   so `S50diosix` restores the desktop profile automatically on reboot.
-4. Diskless (`diskless`): Boot over the network into RAM from a boot server to
-   validate physical board passthrough without writing to local flash.
+* Emulated (`dev`): Run `./scripts/build.sh run-personal` (or pass
+  `-Dedition=personal`) in QEMU for a RAM-plus-disk development session.
+* Live (`live`): Flash `./scripts/make_live_image.sh` output to a removable
+  drive; live boot keeps `/etc/diosix/edition` and runs in RAM so target
+  disks remain unmounted until you run `dsx host install`.
+* Install (`install`): Copies live media into a 768 MiB `tmpfs` and unmounts
+  `/run/diosix-live` so removable media can be detached or overwritten during
+  dedicated target-disk installation.
+* Ephemeral (`ephemeral`): Copies live media into a 768 MiB `tmpfs` and
+  unmounts `/run/diosix-live` for RAM-only sessions without keeping live media
+  mounted.
+* Installed (`persistent`): Run `dsx host install --edition personal` (with
+  optional `--personal-image`, `--dma-trusted`, and `--auto-start`) to persist
+  `/var/lib/diosix/state/edition` and `/var/lib/diosix/etc/personal.toml`,
+  so `S50diosix` restores the desktop profile automatically on reboot.
+* Diskless (`diskless`): Boot over the network into RAM from a boot server to
+  validate physical board passthrough without writing to local flash.
 
 Direct device passthrough for graphics, USB, or input peripherals changes the
 hardware isolation boundary because per-stream-ID RISC-V input-output memory

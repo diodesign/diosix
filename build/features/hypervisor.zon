@@ -112,6 +112,7 @@
         .docs = .{
             "docs/architecture.md#execution-engines-and-memory-virtualization",
             "docs/interface.md#calling-convention-and-registers",
+            "docs/interface.md#emulated-guest-csrs-and-instructions",
         },
     },
     .{
@@ -316,8 +317,9 @@
         .summary =
         \\Standard RISC-V SBI v2.0 and legacy v0.1 extensions alongside Diosix
         \\hypercall handlers covering VM lifecycle, networking, consoles,
-        \\charter quorum gates, SHA-384 DRBG entropy (FID 37), and direct child
-        \\enumeration (FID 38).
+        \\charter quorum gates, SHA-384 DRBG entropy (FID 37), direct child
+        \\enumeration (FID 38), and typed parent-child control RPC queues
+        \\(FID 39/40).
         ,
         .activated_by = .{
             "mmode-cpu-traps",

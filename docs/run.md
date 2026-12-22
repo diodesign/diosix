@@ -2,7 +2,7 @@
 
 When Diosix boots, the machine-mode (M-mode) hypervisor sets up hardware memory
 and CPU isolation and starts a privileged Linux virtual machine (VM) called the
-root VM. Operators connect to the root VM over Secure Shell (SSH), while inner
+root VM. Operators connect to the root VM over SSH, while inner
 VMs disable Dropbear SSH (`HAS_PARENT=1`) and are controlled via signed startup
 scripts, `dsx board`, `dsx console`, and typed zero-shell M-mode `dsx ctrl`
 remote procedure calls (RPCs). Guests needing user interfaces serve web or
@@ -21,7 +21,7 @@ provisioning a target disk.
   protection (PMP), plus at least 256 MiB of RAM (512 MiB or more is
   recommended when running child VMs).
 * Emulated runs require QEMU 10.0 or later. On Debian or Ubuntu, install it
-  with `sudo apt install -y qemu-system-misc`; on Fedora, run
+  with `sudo apt install -y qemu-system-riscv`; on Fedora, run
   `sudo dnf install -y qemu-system-riscv`.
 
 ---
@@ -64,30 +64,42 @@ logged to `zig-out/serial.log`, and attach over SSH automatically:
 # Boot two networked QEMU hosts for multi-host swarm collaboration
 ./scripts/build.sh run-swarm
 
-# Build, boot cli-guest, and attach to its console via root-VM SSH
+# Build, launch diosix-node.elf as cli-guest, and attach via root-VM SSH
 ./scripts/build.sh run-cli
 ```
 
 ### How boot modes work
 
-Diosix adjusts its startup behavior across four boot modes (`diosix.mode=`),
+Diosix adjusts its startup behavior across six boot modes (`diosix.mode=`),
 three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages your build machine's SSH public keys (plus any ephemeral `diosix.ssh_pubkey=` launcher key), gates `hvc0` getty strictly to `dev` mode (with locked `root:!:` in `/etc/shadow`), and mounts root-owned `zig-out/storage.img` read-write for `127.0.0.1:2222` QEMU SSH access. |
-| **Live** | `diosix.mode=live` | Mounts a writable `tmpfs` (`size=50%`) at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` (copying into 768 MiB `tmpfs` and unmounting media during install or `ephemeral` staging) so you can run `dsx host install`. |
+| **Emulated** | `diosix.mode=dev` | Stages the generated ECDSA P-384 `.zig-cache/dev_id_launcher.pub` key plus the launcher's `diosix.ssh_pubkey=` key (build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys are staged only when `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` is set), gates `hvc0` getty strictly to `dev` mode (with locked `root:!:` in `/etc/shadow`), and mounts root-owned `zig-out/storage.img` read-write for `127.0.0.1:2222` QEMU SSH access. |
+| **Live** | `diosix.mode=live` | Mounts a writable `tmpfs` (`size=50%`) at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` so you can run `dsx host install`. |
+| **Install** | `diosix.mode=install` | Copies live media into a 768 MiB `tmpfs` at `/var/lib/diosix`, unmounts `/run/diosix-live` so install media can be detached or overwritten, and reports `install` mode for target-disk provisioning. |
+| **Ephemeral** | `diosix.mode=ephemeral` | Copies live media into a 768 MiB `tmpfs` at `/var/lib/diosix` and unmounts `/run/diosix-live` for RAM-only sessions without keeping live media mounted. |
 | **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
-| **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a Trivial File Transfer Protocol (TFTP) or HTTP boot server without touching local storage. |
+| **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a trivial file transfer protocol (TFTP) or HTTP boot server without touching local storage. |
 
-* Installing onto storage (`dsx host install`) transitions a **Live** host to
-  **Installed**, partitioning the target disk and writing the persistent edition
-  override and Personal profile configuration.
+* Installing onto storage (`dsx host install`) transitions a **Live** or
+  **Install** host to **Installed**, partitioning the target disk and writing
+  the persistent edition override and Personal profile configuration.
 * Selecting `Diosix Swarm` (`-Dedition=swarm`) or passing `diosix.swarm=1` or
   `diosix.swarm_ip=<cidr>` activates the parent message board (`diosix0:8485`),
   large language model (LLM) proxy (`diosix0:8081`), `dsx agent`, and
-  multi-host `dsx swarm` daemons alongside optional `diosix.swarm_peers=` and
-  `diosix.agent_mode=<off|root|sudoer|non-sudoer>` flags.
+  multi-host `dsx swarm` daemons alongside optional `diosix.swarm_peers=`,
+  `diosix.agent=<0|1>`, and `diosix.agent_mode=<off|root|sudoer|non-sudoer>`
+  flags. When `diosix.swarm_ip=` is set, optional `diosix.mgmt_ip=<cidr>` and
+  `diosix.mgmt_mac=<mac>` assign a dedicated management network interface and
+  Dropbear SSH bind address.
+* On Swarm hosts, `/usr/sbin/diosix-agent-start` controls the node agent
+  lifecycle (`--mode <off|root|sudoer|non-sudoer>`, `--interval <sec>`,
+  `--auto`, `--stop`, or `--status`). With `--auto`, it resolves the privilege
+  mode in order: `diosix.agent_mode=` from `/proc/cmdline`, then the
+  `# diosix-agent-mode:` manifest header, then `diosix.agent=1` or
+  `/etc/diosix/agent.toml` (`enabled = true`, defaulting to `user_mode`), and
+  otherwise stays `off`.
 * Passing `diosix.demo=cli` spawns the built-in interactive `cli-guest` VM at
   boot and writes `/run/diosix/cli_demo_autostart` so interactive console login
   (or `run_qemu_ssh.sh --cli`) attaches directly to it.
@@ -165,11 +177,16 @@ VM to shut down QEMU cleanly with exit status `0`.
 Mainline Diosix runs headless so the hypervisor and root VM expose only a
 minimal control surface. SSH connects to the **root VM** only; inner VMs run
 zero SSH daemons and respond to `dsx ctrl` (typed M-mode RPCs), `dsx
-board`, and `dsx console`:
+board`, and `dsx console`. In `dev` mode, connect using the launcher's ECDSA
+P-384 key and hybrid post-quantum key exchange (set
+`DIOSIX_INCLUDE_HOST_SSH_KEYS=1` at build time if you also want your build
+machine's `$HOME/.ssh/*.pub` P-384/P-521 keys staged into `storage.img`):
 
 ```bash
 # Connect from your host machine once QEMU boots in developer mode
-ssh -p 2222 root@127.0.0.1
+ssh -i .zig-cache/ssh/id_launcher \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -p 2222 root@127.0.0.1
 
 # Inspect host telemetry and launch a child node VM
 dsx host info
@@ -235,7 +252,11 @@ kernel command-line parameters from the bootloader or flattened device tree
   anchor for diskless network staging; `diosix-stage-storage` fails closed and
   aborts staging if this parameter is missing, malformed, or does not match the
   fetched manifest.
-* `diosix.dev_keys=1`: Opts in to staging development Secure Shell (SSH) keys
+* `diosix.allow_insecure_boot_server=1`: Explicit developer-only opt-in that
+  allows `diosix-stage-storage` to fetch an unpinned `SHA256SUMS` when
+  `diosix.sums_digest=` is omitted on an isolated test bench (never use on
+  untrusted networks).
+* `diosix.dev_keys=1`: Opts in to staging development SSH keys
   (`keys/dev_authorized_keys`) from the boot server for unattended test runs.
 
 For Raspberry Pi and Shelly smart-plug hardware-in-the-loop (HIL) labs:
@@ -252,6 +273,22 @@ For Raspberry Pi and Shelly smart-plug hardware-in-the-loop (HIL) labs:
        --out-dir /etc/diosix-hil
    python3 -B scripts/hil/runner.py run --lab lab.toml --suite smoke
    ```
+
+To control a stock Shelly Gen1 or Gen2+ smart plug directly from the command
+line, use `scripts/hil/shelly.py` (uses HTTPS with SHA-256 Digest
+authentication by default, refuses HTTP redirects, and reads credentials from
+`--password-file` or `DIOSIX_HIL_PLUG_PASSWORD`):
+
+```bash
+python3 -B scripts/hil/shelly.py --host 192.168.1.50 \
+    --password-file ~/.config/diosix/shelly.pw --action cycle --off-sec 2.0
+```
+
+Available flags: `--host <addr>` (required), `--port <port>`,
+`--insecure-http` (opt-in cleartext HTTP), `--switch-id <n>` (default `0`),
+`--user <name>` (default `admin`), `--password-file <path>`,
+`--action <status|info|on|off|cycle>` (default `status`), and
+`--off-sec <seconds>` (default `2.0`).
 
 ## Compiling and booting swarm appliances
 
@@ -282,16 +319,16 @@ Six built-in bundles ship under `swarms/`:
 * `swarms/sec-sibling-ctf`: lateral isolation benchmark between siblings.
 * `swarms/sec-nist-beacon`: external egress lockdown test targeting NIST Beacon.
 
-Optional `[swarm].expose_ports` lists non-reserved Transmission Control Protocol
-(TCP) ports (`1024`-`65535`, excluding `8080`, `8081`, and `8484`-`8486`) that
+Optional `[swarm].expose_ports` lists non-reserved transmission control protocol
+(TCP) ports (`1024`-`65535`, excluding the nine reserved ports `1234`, `2222`,
+`6379`, `8080`, `8081`, `8099`, `8484`, `8485`, and `8486`) that
 `run-<name>.sh` forwards onto localhost. Remap host ports with repeatable
 `--port <host>:<guest>` flags (`--port <host>` shorthand for single-port
 bundles) and `--ssh-port <port>`, or set `DIOSIX_PORTS` and `DIOSIX_SSH_PORT`.
 
 Compile any built-in example (`swarms/ha-service-mesh`, `swarms/hello-web`, or
-security bundles) and boot in Quick Emulator (QEMU) or write the hybrid GUID
-Partition Table (GPT) image to removable media (Universal Serial Bus (USB),
-Secure Digital (SD), or Non-Volatile Memory Express (NVMe)):
+security bundles) and boot in QEMU or write the hybrid GPT image to removable
+media (USB, SD, or NVMe):
 
 ```bash
 python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \
@@ -303,21 +340,23 @@ sudo dd if=zig-out/ha-service-mesh-riscv64.img of=/dev/sdX bs=4M \
 ```
 
 On boot, Root reads host hardware limits from M-mode (`dsx swarm resources`)
-and derives proportional Steward and unit token, budget, central processing
-unit (CPU), and memory quotas. Before File Integrity Monitoring (FIM)
-initializes, Root and every child virtual machine (VM) verify each startup
-script against M-mode-sealed Module-Lattice Digital Signature Algorithm
-(ML-DSA-87) and Secure Hash Algorithm 384 (SHA-384) Charter state.
+and derives proportional Steward and unit token, budget, CPU, and memory
+quotas. Before file integrity monitoring (FIM) initializes, Root and every child
+VM verify each startup script against M-mode-sealed module-lattice digital
+signature algorithm (ML-DSA-87) and SHA-384 Charter state.
 
-Large language model (LLM) credentials stay off disk images by default so built
-images remain shareable. `scripts/compile_swarm.py` refuses symlinks across all
-bundle paths, creates `--key-dir` with mode `0700`, and writes any opt-in
-`--embed-llm-key` payload with mode `0600` (all `DIOSIX_DATA` files are
-packaged root-owned `0:0`). Provide credentials at runtime over Secure Shell
-(SSH) or opt into `--embed-llm-key` only on trusted hosts:
+LLM credentials stay off disk images by default so built images remain
+shareable. `scripts/compile_swarm.py` refuses symlinks across all bundle paths,
+creates `--key-dir` with mode `0700`, and writes any opt-in `--embed-llm-key`
+payload with mode `0600` (all `DIOSIX_DATA` files are packaged root-owned
+`0:0`). Provide credentials at runtime over SSH (using the operator key
+generated by `--generate-ssh-key` or passed via `--ssh-pubkey`) or opt into
+`--embed-llm-key` only on trusted hosts:
 
 ```bash
-cat ~/.diosixrc | ssh -p 2222 root@127.0.0.1 dsx agent set-key --stdin
+cat ~/.diosixrc | ssh -i zig-out/keys/ha-service-mesh-operator-key \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
+    -p 2222 root@127.0.0.1 dsx agent set-key --stdin
 ```
 
 ---

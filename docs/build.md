@@ -24,10 +24,10 @@ On Debian or Ubuntu (such as Ubuntu 26.04 LTS):
 ```bash
 sudo apt update
 sudo apt install -y \
-    bc bison build-essential cpio dosfstools e2fsprogs fdisk file \
-    findutils flex gawk git libelf-dev libssl-dev mtools openssh-client \
-    procps python3 python3-pexpect qemu-system-misc \
-    rsync u-boot-tools unzip util-linux wget xz-utils
+    bc bison build-essential cpio dosfstools e2fsprogs fakeroot fdisk \
+    file findutils flex gawk git libelf-dev libssl-dev llvm mtools \
+    openssh-client procps python3 python3-cryptography python3-pexpect \
+    qemu-system-riscv rsync u-boot-tools unzip util-linux wget xz-utils
 ```
 
 On Fedora (such as Fedora 44):
@@ -35,13 +35,17 @@ On Fedora (such as Fedora 44):
 ```bash
 sudo dnf group install -y development-tools
 sudo dnf install -y \
-    bc bison cpio dosfstools e2fsprogs elfutils-libelf-devel file \
-    findutils flex gawk gcc-c++ git mtools openssh-clients openssl-devel \
-    perl-English perl-ExtUtils-MakeMaker perl-FindBin perl-IPC-Cmd \
-    perl-Thread-Queue perl-open procps-ng python3 python3-passlib \
-    python3-pexpect qemu-system-riscv rsync uboot-tools unzip util-linux \
-    wget which xz
+    bc bison cpio dosfstools e2fsprogs elfutils-libelf-devel fakeroot \
+    file findutils flex gawk gcc-c++ git llvm mtools openssh-clients \
+    openssl-devel perl-English perl-ExtUtils-MakeMaker perl-FindBin \
+    perl-IPC-Cmd perl-Thread-Queue perl-open procps-ng python3 \
+    python3-cryptography python3-passlib python3-pexpect \
+    qemu-system-riscv rsync uboot-tools unzip util-linux wget which xz
 ```
+
+`fakeroot` builds root-owned ext4 staging images without host root privileges,
+`llvm` provides `llvm-objdump` for machine-mode stack-frame audits, and
+`python3-cryptography` powers end-to-end post-quantum cryptography (PQC) tests.
 
 ### Containerized builds with Docker
 
@@ -88,13 +92,15 @@ Zig:
 | `./scripts/build.sh test --summary all` | Runs all host-native unit test suites and verifies the feature graph, Markdown links, and support matrix. |
 | `./scripts/build.sh features` | Verifies the feature graph and Markdown links and regenerates `docs/support-matrix.md`. |
 | `./scripts/build.sh test-integration` | Builds the system and runs the live 4-hart QEMU integration suite. |
+| `./scripts/build.sh guest-cli` | Compiles the optional `linux-cli.elf` Buildroot CLI guest image on demand. |
 | `./scripts/build.sh run` | Builds and boots Diosix headless (`zig-out/serial.log`), waits for SSH on `2222`, and attaches automatically. |
 | `./scripts/build.sh run-personal` | Builds and boots **Diosix Personal** headless with storage volume, `zig-out/serial.log`, and SSH auto-attach on `2222`. |
-| `./scripts/build.sh run-cli` | Builds, boots `cli-guest`, logs M-mode serial to `zig-out/serial.log`, connects to the root VM over `127.0.0.1` SSH, and attaches to `cli-guest`'s serial console via `dsx console cli-guest`. |
+| `./scripts/build.sh run-cli` | Builds, launches `diosix-node.elf` (via `default.elf`) as `cli-guest`, logs M-mode serial to `zig-out/serial.log`, connects to the root VM over `127.0.0.1` SSH, and attaches via `dsx console cli-guest`. |
+| `./scripts/build.sh run-swarm` | Builds and boots a 2-host simulated swarm cluster in QEMU via `scripts/run_swarm.py --hosts 2`. |
 | `./scripts/build.sh run-tpm` | Builds and boots Diosix headless with an emulated trusted platform module (TPM) 2.0 (`/dev/tpmrm0` for `TPM2_GetRandom` and Owner-SRK `DSXTPM1` key sealing; M-mode PCR measured boot and `TPM2_Quote` attestation are not yet implemented), `zig-out/serial.log`, and SSH auto-attach. |
 | `./scripts/build.sh live-image` | Builds the 640 MiB hybrid GPT live disk image, flat M-mode binary, U-Boot image source, and SSH-first `zig-out/run-qemu.sh`. |
 | `./scripts/build.sh run-live` | Builds and boots the hybrid GPT live image headless (`zig-out/serial.log`) and attaches via SSH on `127.0.0.1:2222`. |
-| `./scripts/build.sh release` | Packages edition and `libdiosix` SDK release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA384SUMS` and `SHA256SUMS`. |
+| `./scripts/build.sh release` | Packages edition and `libdiosix` software development kit (SDK) release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA384SUMS` and `SHA256SUMS`. |
 | `./scripts/build.sh host-ctl` | Builds the host-native `zig-out/bin/diosix-ctl` binary used to sign and validate swarm appliance bundles. |
 | `./scripts/build.sh swarm-image -Dswarm=swarms/<name>` | Packages a declarative `swarms/<name>/` directory into a bootable hybrid GPT image (`zig-out/<name>-riscv64.img`) and `zig-out/run-<name>.sh` without rebuilding Buildroot. |
 | `./scripts/build.sh -h` | Lists all build targets and build-time `-D` options. |
@@ -127,6 +133,32 @@ Pass Zig build flags directly to `./scripts/build.sh`:
 ./scripts/build.sh run -Dsmp=8 -Dmem=4G
 ```
 
+All active Zig `-D` build options (in addition to the eight
+`boot/hypervisor.conf` sizing options listed below):
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `-Dedition=<core\|swarm\|personal>` | `swarm` | Selects the edition overlay (`run-personal` defaults to `personal`). |
+| `-Doptimize=<mode>` | `Debug` | Zig optimization mode (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`); Release builds emit zero serial bytes. |
+| `-Dpmp=<bool>` | `false` | Disables the RISC-V H-extension and runs fail-closed per-guest PMP fallback allowlists. |
+| `-Dlegacy-cpu=<bool>` | `false` | Disables `Sstc` and `Smstateen` CPU extensions for older RISC-V silicon or emulators. |
+| `-Dram-base=<hex>` | `0x80000000` | Physical DRAM load base address injected into the linker script. |
+| `-Dsmp=<n>` | `4` | Number of QEMU SMP virtual cores. |
+| `-Dmem=<size>` | `2G` | QEMU host RAM allocation (for example `2G` or `4G`). |
+| `-Dqemu-cpu=<model>` | Auto | Overrides the QEMU `-cpu` string (defaults to `rv64,h=...,smstateen=...,sstc=...,v=true`). |
+| `-Dqemu-extra="<args>"` | Unset | Space-separated extra arguments forwarded to QEMU across all QEMU run targets. |
+| `-Dqemu-ssh-port=<port>` | `2222` | Host loopback TCP port (`127.0.0.1`) forwarded to root-VM SSH port `22`. |
+| `-Dqemu-gdb-port=<port>` | `0` | Host loopback TCP port (`127.0.0.1`) for QEMU's GDB server (`0` disables). |
+| `-Dtpm=<bool>` | `false` | Starts `scripts/setup_swtpm.sh` and attaches an emulated TPM 2.0 device to QEMU. |
+| `-Dusb-key=<spec>` | Unset | Passes a host USB security key (`vid:pid`, `/dev/hidraw*`, or host device) into QEMU. |
+| `-Dextra-guests=<bool>` | `false` | Also builds the optional `linux-cli.elf` guest image during default builds. |
+| `-Dguest-arch=<arch>` | `riscv64` | Guest Buildroot target architecture (`riscv64` or `riscv32`). |
+| `-Dguest-profile=<profile>` | `node` | Guest Buildroot profile (`node`, `usable`, `minimal`, or `cli`; `riscv32` `minimal` omits Dropbear SSH). |
+| `-Dguest-config=<path>` | Unset | Explicit Buildroot defconfig path overriding `-Dguest-arch` and `-Dguest-profile`. |
+| `-Dgdb=<bool>` | `false` | Compiles the optional M-mode serial GDB remote serial protocol (RSP) stub into Debug builds. |
+| `-Ddriver-ns16550`, `-Ddriver-clint`, `-Ddriver-sifive-test` | `true` | Compile-time toggles for the built-in M-mode NS16550 universal asynchronous receiver-transmitter (UART), core-local interruptor (CLINT) timer, and SiFive test reset drivers. |
+| `-Dswarm=<dir>`, `-Dswarm-out=<path>` | Unset | Source bundle directory and output hybrid GPT image path for `./scripts/build.sh swarm-image`. |
+
 ---
 
 ## Build architecture and configuration files
@@ -140,7 +172,62 @@ sizing defaults in declarative files outside the build logic:
 | :--- | :--- | :--- |
 | [`build/layout.zon`](../build/layout.zon) | `0644` | Module roots, assembly source paths, and unit test suite definitions read by `build.zig`. |
 | [`build/features.zon`](../build/features.zon) | `0644` | Directed feature graph mapping every tracked file from the M-mode entry point and build graph to its callers and documentation headings. |
-| [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware, emulation sizing, and `STATUS_INTERVAL_SEC` (default `300`) telemetry interval settings. |
+| [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware sizing, emulation limits, and Debug telemetry defaults parsed at compile time. |
+
+All eight `boot/hypervisor.conf` keys can be overridden per build via either a
+`-D` flag or a `DIOSIX_*` environment variable read by `./scripts/build.sh`:
+
+| `boot/hypervisor.conf` key | Default | Zig `-D` flag | Environment override | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `ROOT_RAM_MIN_MB` | `128` | `-Droot-ram-min-mb` | `DIOSIX_ROOT_RAM_MIN_MB` | Minimum RAM allocated to the root VM in MiB. |
+| `ROOT_RAM_MAX_MB` | `512` | `-Droot-ram-max-mb` | `DIOSIX_ROOT_RAM_MAX_MB` | Hard cap on root VM RAM in MiB. |
+| `ROOT_RAM_HOST_DIVISOR` | `4` | `-Droot-ram-divisor` | `DIOSIX_ROOT_RAM_DIVISOR` | Host RAM divisor for root VM scaling (`4` = 25% of host RAM). |
+| `ROOT_VCPUS_MAX` | `4` | `-Droot-vcpus-max` | `DIOSIX_ROOT_VCPUS_MAX` | Maximum virtual CPU cores assigned to the root VM. |
+| `CHILD_RAM_DEFAULT_MB` | `256` | `-Dchild-ram-default-mb` | `DIOSIX_CHILD_RAM_DEFAULT_MB` | Default child VM RAM in MiB when unspecified in a manifest. |
+| `MAX_EMULATED_VCORES` | `16` | `-Dmax-emulated-vcores` | `DIOSIX_MAX_EMULATED_VCORES` | Maximum concurrent emulated non-native virtual cores. |
+| `INSTRUCTION_BATCH_SIZE` | `50000` | `-Dinstruction-batch-size` | `DIOSIX_INSTRUCTION_BATCH_SIZE` | Dynamic recompiler instruction budget per execution slice. |
+| `STATUS_INTERVAL_SEC` | `300` | `-Dstatus-interval-sec` | `DIOSIX_STATUS_INTERVAL_SEC` | Periodic Debug M-mode serial status interval in seconds. |
+
+### Environment variables, QEMU launchers, and swtpm
+
+Build scripts and QEMU launchers accept namespaced `DIOSIX_*` environment
+variables so automated workflows do not modify tracked files:
+
+| Variable | Consumer | Purpose |
+| :--- | :--- | :--- |
+| `DIOSIX_INCLUDE_BUILD_HOST=1`, `DIOSIX_BUILD_USER`, `DIOSIX_BUILD_HOSTNAME`, `DIOSIX_BUILD_DATE`, `SOURCE_DATE_EPOCH` | `scripts/build.sh` | Controls reproducible build metadata (scrubbed by default). |
+| `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` | `scripts/create_storage_disk.sh` | Opts in to staging build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys into `dev` `storage.img` (default `0`). |
+| `DIOSIX_ALLOW_UNVERIFIED_ISO=1` | `scripts/create_storage_disk.sh` | Overrides catalog SHA-256 verification when staging custom `.iso` files from `zig-out/dl/`. |
+| `DIOSIX_SKIP_LIVE_BUILD=1` | `scripts/package_release.sh` | Reuses an existing `zig-out/diosix-live-riscv64.img` during release packaging. |
+| `DIOSIX_SSH_KEY_PASSPHRASE` | `scripts/compile_swarm.py` | Encrypts an operator SSH key created with `--generate-ssh-key`. |
+| `DIOSIX_SSH_PORT`, `DIOSIX_SSH_KEY`, `DIOSIX_SERIAL_LOG`, `DIOSIX_BOOT_TIMEOUT`, `DIOSIX_KNOWN_HOSTS` | QEMU launchers | Configures loopback SSH port (`2222`), launcher key (`.zig-cache/ssh/id_launcher`), serial log, timeout (`120` s), and pinned `known_hosts`. |
+| `DIOSIX_RC_MODE`, `DIOSIX_RC_FILE`, `DIOSIX_NO_RC`, `DIOSIX_LOAD_RC`, `DIOSIX_DEFER_RC` | QEMU launchers | Controls opt-in `.diosixrc` injection (`off` default, `local`, `search`, or `defer` on `run_qemu_ssh.sh`). |
+| `DIOSIX_TPM_DIR` | `scripts/setup_swtpm.sh`, `scripts/qemu.zig` | Overrides the private `0700` `swtpm` state and socket directory. |
+| `DIOSIX_PORTS` | `zig-out/run-<swarm>.sh` | Overrides forwarded `[swarm].expose_ports` host mappings. |
+
+The QEMU launchers (`scripts/run_qemu_ssh.sh`, `zig-out/run-qemu.sh`, and
+`run-diosix.sh`) share common flags: `--cli`, `--ssh-port <port>`,
+`--ssh-key <path>`, `--serial-log <path>`, `--known-hosts <path>`,
+`--rc-mode <off|local|search>` (plus `defer` on `run_qemu_ssh.sh`), `--no-rc`,
+`--load-rc`, and `--rc-file <path>`. `scripts/run_qemu_ssh.sh` also accepts
+`--defer-rc`, `--timeout <sec>`, and `-- <qemu-command...>`, while `run-qemu.sh`
+and `run-diosix.sh` accept `--smp <n>` and `--mem <size>` (plus `--mode
+<live|install|persistent|dev>` on `run-qemu.sh`).
+
+To manage an emulated TPM 2.0 daemon independently of `./scripts/build.sh
+run-tpm`, install `swtpm` and `swtpm-tools` on the build machine and invoke
+`scripts/setup_swtpm.sh`:
+
+```bash
+./scripts/setup_swtpm.sh start
+./scripts/setup_swtpm.sh status
+./scripts/setup_swtpm.sh stop
+./scripts/setup_swtpm.sh clean
+```
+
+`setup_swtpm.sh` resolves its state directory in order—`DIOSIX_TPM_DIR`, then
+`$XDG_RUNTIME_DIR/diosix-tpm`, then `.zig-cache/diosix-tpm`—enforcing owner-only
+`0700` directory permissions, `0600` socket permissions, and symlink rejection.
 
 ### Metadata injection and multi-tier caching
 
@@ -172,15 +259,15 @@ rebuilds.
   can execute from any 2 MiB-aligned DRAM base address.
 * Rather than assuming hardware hart 0 is the boot processor—which fails on
   SoCs where hart 0 is a small monitor core and application cores start at hart
-  1—monitor harts lacking supervisor mode (`misa.S == 0`, such as SiFive E51
-  or S7 cores) park before the atomic lottery so an S-mode-capable application
-  hart claims slot 0 and brings up the hypervisor.
+  1—monitor harts lacking supervisor mode (S-mode, `misa.S == 0`, such as
+  SiFive E51 or S7 cores) park before the atomic lottery so an S-mode-capable
+  application hart claims slot 0 and brings up the hypervisor.
 
 ### Runtime FDT hardware discovery
 
-During early boot, the bootstrap hart parses the host device tree blob (DTB)
-passed by firmware to locate memory-mapped input/output (MMIO) devices at
-runtime:
+During early boot, the bootstrap hart parses the host flattened device tree
+(FDT) device tree blob (DTB) passed by firmware to locate memory-mapped
+input/output (MMIO) devices at runtime:
 
 * In Debug builds, M-mode resolves `/chosen/stdout-path` (including `/aliases`
   expansion) and falls back to enabled `ns16550a`, `snps,dw-apb-uart`,
@@ -190,9 +277,9 @@ runtime:
   Release builds emit zero serial bytes.
 * It accepts `/memory` nodes with or without an `@addr` unit suffix and skips
   CPU nodes whose `status` is disabled or whose `mmu-type` is `riscv,none`.
-* It enables hardware timer comparator registers when advertised in the
-  flattened device tree (FDT) instruction set architecture (ISA) string, or
-  falls back to core-local interruptor (CLINT) MMIO timer registers.
+* It enables hardware timer comparator registers when advertised in the FDT
+  instruction set architecture (ISA) string, or falls back to CLINT MMIO timer
+  registers.
 * It reads the boot command line from the host DTB and forwards hypervisor and
   root VM boot parameters into the generated root VM DTB.
 
@@ -200,8 +287,8 @@ runtime:
 
 After building the `swarm` edition once (`./scripts/build.sh -Dedition=swarm`),
 package any declarative swarm bundle (`swarms/<name>/`) into a bootable
-hybrid GUID Partition Table (GPT) image and Quick Emulator (QEMU) runner script
-without rebuilding the Linux root filesystem:
+hybrid GPT image and QEMU runner script without rebuilding the Linux root
+filesystem:
 
 ```bash
 # Build host-native CLI used to validate and sign bundles
@@ -210,18 +297,22 @@ without rebuilding the Linux root filesystem:
 # Compile via the Zig build step (writes zig-out/<name>-riscv64.img)
 ./scripts/build.sh swarm-image -Dswarm=swarms/ha-service-mesh
 ./scripts/build.sh swarm-image -Dswarm=swarms/secops-sentinel \
-  -Dswarm-out=/tmp/secops.img
+  -Dswarm-out=zig-out/secops.img
 
-# Or invoke the zero-rebuild packager directly with SSH public keys
+# Generate a CNSA ECDSA P-384 SSH key if you do not have one yet
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa_p384
+
+# Or invoke the zero-rebuild packager directly with a P-384/P-521 SSH pubkey
 python3 -B scripts/compile_swarm.py swarms/ha-service-mesh \
-  --ssh-pubkey ~/.ssh/id_ed25519.pub
+  --ssh-pubkey ~/.ssh/id_ecdsa_p384.pub
 ```
 
 `scripts/compile_swarm.py` validates shell syntax (`sh -n`), rejects private
-key material under `keys/`, signs the bundle and `charter.toml` with
-Module-Lattice Digital Signature Algorithm (ML-DSA-87) and Secure Hash Algorithm
-384 (SHA-384) digests, embeds only authorized Secure Shell (SSH) public keys,
-and emits `zig-out/<name>-riscv64.img` alongside `zig-out/run-<name>.sh`. Pass
+key material under `keys/` and non-CNSA SSH keys (Dropbear authenticates only
+`ecdsa-sha2-nistp384` and `ecdsa-sha2-nistp521` keys), signs the bundle and
+`charter.toml` with module-lattice digital signature algorithm (ML-DSA-87) and
+SHA-384 digests, embeds only authorized SSH public keys, and emits
+`zig-out/<name>-riscv64.img` alongside `zig-out/run-<name>.sh`. Pass
 `--embed-llm-key /path/to/.diosixrc` only when explicitly provisioning offline
 images; by default large language model (LLM) credentials stay external until
 injected over SSH with `dsx agent set-key --stdin`.
@@ -250,9 +341,8 @@ Run `./scripts/build.sh live-image` to produce physical boot artifacts under
 ### Network booting physical RISC-V boards
 
 For rapid hardware-in-the-loop (HIL) testing without reflashing SD cards, build
-`vmdiosix.bin` with the target board's dynamic random-access memory (DRAM) base
-and instruction set flags, then boot diskless over trivial file transfer
-protocol (TFTP) and HTTP:
+`vmdiosix.bin` with the target board's DRAM base and instruction set flags,
+then boot diskless over trivial file transfer protocol (TFTP) and HTTP:
 
 | Board | Build flags | Notes |
 | :--- | :--- | :--- |
@@ -266,10 +356,11 @@ protocol (TFTP) and HTTP:
 > `-Dpmp=true` activates fail-closed per-guest PMP allowlists with a contiguous
 > M-mode carveout (untrusted guests access only their own contiguous RAM block,
 > never `ALL_PHYSICAL_MEMORY`). Non-H boards lack Stage-2 demand paging (guest
-> RAM is allocated contiguously up front) and lack a hardware IOMMU; because
-> `hostHasHardwareIommu()` fails closed today across all targets, `DMA_TRUSTED`
-> passthrough is mutually excluded alongside confidential, steward, or standby
-> VMs and sealed charters or missions.
+> RAM is allocated contiguously up front) and lack a hardware input-output
+> memory management unit (IOMMU); because `hostHasHardwareIommu()` fails closed
+> today across all targets, `DMA_TRUSTED` passthrough is mutually excluded
+> alongside confidential, steward, or standby VMs and sealed charters or
+> missions.
 
 The root VM kernel config enables common USB-Ethernet adapters (`rtl8152`,
 `ax88179_178a`, `cdc_ether`, `cdc_ncm`, `smsc95xx`) alongside `usb*` interfaces
@@ -287,7 +378,7 @@ from [`boot_server.py`](../scripts/hil/boot_server.py).
 ## Remote debugging with GDB
 
 Diosix supports both QEMU's built-in GDB TCP server and an optional
-freestanding GDB remote serial protocol (RSP) stub compiled into M-mode.
+freestanding GDB RSP stub compiled into M-mode.
 
 ### Debugging in QEMU over TCP
 
@@ -312,6 +403,12 @@ symbols or `diosix-node.elf` for Linux node VM symbols:
 ```bash
 gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote 127.0.0.1:1234"
 ```
+
+> [!NOTE]
+> The 32-bit `minimal` Buildroot profile (`-Dguest-arch=riscv32
+> -Dguest-profile=minimal`) omits Dropbear SSH, so `./scripts/build.sh run`
+> times out waiting for SSH even when the guest boots normally; inspect
+> `zig-out/serial.log` or attach GDB while QEMU is running.
 
 ### Debugging over serial RSP
 
