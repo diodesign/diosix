@@ -16,6 +16,13 @@ pub const DEFAULT_FIDO2_COUNTERS_PATH =
 const MAX_COUNTERS_FILE_BYTES: usize = 32 * 1024;
 const MAX_COUNTER_ENTRIES: usize = 256;
 
+pub fn countersPathAlloc(
+    allocator: std.mem.Allocator,
+    keys_dir: []const u8,
+) ![]u8 {
+    return allocator.print("{s}/fido2_counters.tab", .{keys_dir});
+}
+
 const CounterRow = struct {
     fp: [passkey.FINGERPRINT_HEX_LEN]u8,
     counter: u32,
@@ -58,11 +65,12 @@ pub fn checkAndAdvanceCounterAtPath(
         while (it.next()) |raw_line| {
             const line = common.trimWhitespace(raw_line);
             if (line.len == 0 or line[0] == '#') continue;
-            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+            // GAP-053: fail closed on any corrupt row instead of skipping.
+            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return false;
             const fp = line[0..sp];
             const val_s = common.trimWhitespace(line[sp + 1 ..]);
-            if (!isCanonicalLowerFp(fp)) continue;
-            const val = std.fmt.parseInt(u32, val_s, 10) catch continue;
+            if (!isCanonicalLowerFp(fp)) return false;
+            const val = std.fmt.parseInt(u32, val_s, 10) catch return false;
             if (count >= MAX_COUNTER_ENTRIES) return false;
             rows[count] = .{
                 .fp = fp[0..passkey.FINGERPRINT_HEX_LEN].*,
@@ -99,6 +107,48 @@ pub fn checkAndAdvanceCounterAtPath(
     return true;
 }
 
+/// Removes `fingerprint_hex` from `store_path` on passkey revocation so
+/// revoked FIDO2 keys never permanently exhaust `MAX_COUNTER_ENTRIES`.
+pub fn purgeCounterAtPath(
+    allocator: std.mem.Allocator,
+    store_path: []const u8,
+    fingerprint_hex: *const [passkey.FINGERPRINT_HEX_LEN]u8,
+) !void {
+    if (!isCanonicalLowerFp(fingerprint_hex)) return;
+    const lock_path = try allocator.print("{s}.lock", .{store_path});
+    defer allocator.free(lock_path);
+    var lk = try common.FileLock.acquireExclusive(lock_path);
+    defer lk.release();
+
+    const raw = common.readBinaryFile(
+        store_path,
+        MAX_COUNTERS_FILE_BYTES,
+    ) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    defer common.unmapBinaryFile(raw);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |raw_line| {
+        const line = common.trimWhitespace(raw_line);
+        if (line.len == 0 or line[0] == '#') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse
+            return error.CorruptCounterTable;
+        const fp = line[0..sp];
+        const val_s = common.trimWhitespace(line[sp + 1 ..]);
+        if (!isCanonicalLowerFp(fp)) return error.CorruptCounterTable;
+        _ = std.fmt.parseInt(u32, val_s, 10) catch
+            return error.CorruptCounterTable;
+        if (std.mem.eql(u8, fp, fingerprint_hex)) continue;
+        try out.appendSlice(allocator, line);
+        try out.append(allocator, '\n');
+    }
+    try common.writePrivateFile(store_path, out.items);
+}
+
 test "passkey/counters: DSX-037 enforces strictly monotonic FIDO2 counters" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -121,6 +171,12 @@ test "passkey/counters: DSX-037 enforces strictly monotonic FIDO2 counters" {
     try t.expect(!checkAndAdvanceCounterAtPath(alloc, path, &fp, 6));
     // Strictly increasing counter succeeds.
     try t.expect(checkAndAdvanceCounterAtPath(alloc, path, &fp, 8));
+    // GAP-053: purge removes revoked fingerprint; corrupt rows fail closed.
+    try purgeCounterAtPath(alloc, path, &fp);
+    try t.expect(checkAndAdvanceCounterAtPath(alloc, path, &fp, 1));
+    try common.writePrivateFile(path, "corrupt-row-without-counter\n");
+    try t.expect(!checkAndAdvanceCounterAtPath(alloc, path, &fp, 2));
+    try common.writePrivateFile(path, "");
 
     // DSX-037 end-to-end: FIDO2 sk-ssh-ed25519 requires UP|UV (0x05) and
     // strictly monotonic counter progression.

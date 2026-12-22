@@ -101,36 +101,23 @@ pub fn scanNopSubtree(dtb: []const u8, start_off: usize) usize {
 }
 
 /// Reads the host FDT (`/sys/firmware/fdt`) or a custom `--dtb` file into a
-/// writable anonymous mapping ready for `patchChildDtb`.
-pub fn loadHostOrCustomDtb(dtb_path: ?[]const u8) []u8 {
-    const dtb_src = dtb_path orelse sysconfig.SYS_FIRMWARE_FDT_PATH;
-    return common.readBinaryFile(dtb_src, common.MAX_DTB_FILE_SIZE) catch
-        @constCast(&[_]u8{});
-}
-
-pub fn patchChildDtb(
-    dtb: []u8,
-    base_gpa: u64,
-    ram_bytes: u64,
-    vcpus: usize,
-) void {
-    patchChildDtbWithExclusions(dtb, base_gpa, ram_bytes, vcpus, &.{});
-}
-
-pub fn patchChildDtbWithExclusions(
-    dtb: []u8,
-    base_gpa: u64,
-    ram_bytes: u64,
-    vcpus: usize,
-    keep_prefixes: []const []const u8,
-) void {
-    _ = patchChildDtbWithExclusionsChecked(
-        dtb,
-        base_gpa,
-        ram_bytes,
-        vcpus,
-        keep_prefixes,
-    );
+/// writable anonymous mapping ready for `patchChildDtbWithExclusionsChecked`.
+/// Fails closed (`error.DtbInjectionFailed`) if the DTB cannot be read or is
+/// empty (GAP-046).
+pub fn loadHostOrCustomDtb(dtb_path: ?[]const u8) ![]u8 {
+    const data = if (dtb_path) |p|
+        common.readBinaryFileNoFollow(p, common.MAX_DTB_FILE_SIZE) catch
+            return error.DtbInjectionFailed
+    else
+        common.readBinaryFile(
+            sysconfig.SYS_FIRMWARE_FDT_PATH,
+            common.MAX_DTB_FILE_SIZE,
+        ) catch return error.DtbInjectionFailed;
+    if (data.len == 0) {
+        common.unmapBinaryFile(data);
+        return error.DtbInjectionFailed;
+    }
+    return data;
 }
 
 /// Patches a child DTB in place and returns `true` iff `/chosen/bootargs`
@@ -201,7 +188,7 @@ pub fn patchChildDtbWithExclusionsChecked(
                 if (!should_nop_node and std.mem.startsWith(u8, name, "cpu@")) {
                     const cpu_str = name[4..];
                     const cpu_idx = std.fmt.parseInt(usize, cpu_str, 16) catch
-                        (std.fmt.parseInt(usize, cpu_str, 10) catch 0);
+                        0;
                     if (cpu_idx >= vcpus) should_nop_node = true;
                 }
 
@@ -304,20 +291,42 @@ pub fn patchChildDtbWithExclusionsChecked(
     return bootargs_patched;
 }
 
-test "vm/fdt_patch: patchChildDtb handles malformed FDT headers safely" {
+test "vm/fdt_patch: patchChildDtbWithExclusionsChecked & loadHostOrCustomDtb" {
     std.testing.refAllDecls(@This());
     _ = fdt_expand;
     _ = fdt_guest;
     const malformed_dtb_len: usize = 64;
     var bad_dtb: [malformed_dtb_len]u8 = @splat(0);
-    patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
+    try std.testing.expect(
+        !patchChildDtbWithExclusionsChecked(
+            &bad_dtb,
+            0x8000_0000,
+            0x1000_0000,
+            1,
+            &.{},
+        ),
+    );
 
     writeBeU32(&bad_dtb, 0, FDT_MAGIC_BE);
     writeBeU32(&bad_dtb, 8, 32);
     writeBeU32(&bad_dtb, 12, 48);
     writeBeU32(&bad_dtb, 32, @backingInt(FdtToken.prop));
     writeBeU32(&bad_dtb, 36, 0xffff_ffff);
-    patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
+    try std.testing.expect(
+        !patchChildDtbWithExclusionsChecked(
+            &bad_dtb,
+            0x8000_0000,
+            0x1000_0000,
+            1,
+            &.{},
+        ),
+    );
+
+    // GAP-046: missing custom DTB fails closed instead of returning empty.
+    try std.testing.expectError(
+        error.DtbInjectionFailed,
+        loadHostOrCustomDtb("/tmp/diosix-nonexistent-dtb-file.dtb"),
+    );
 
     // Minimal valid FDT with `pci@30000000` node to test `keep_prefixes`.
     const min_fdt = [_]u8{
@@ -335,7 +344,7 @@ test "vm/fdt_patch: patchChildDtb handles malformed FDT headers safely" {
         0,    0,    0,    0,    0,    0,    0,    0,
     };
     var kept = min_fdt;
-    patchChildDtbWithExclusions(
+    _ = patchChildDtbWithExclusionsChecked(
         &kept,
         0x8000_0000,
         0x1000_0000,

@@ -104,6 +104,8 @@ pub fn enrollHardwarePasskeyAt(
     tpm_mode: bool,
     label_arg: []const u8,
 ) ![]u8 {
+    // GAP-053: validate label BEFORE creating or overwriting any key files.
+    if (!passkey.isValidComment(label_arg)) return error.InvalidPasskeyLabel;
     if (tpm_mode) {
         return enrollTpmSealedMlDsa87(
             allocator,
@@ -208,4 +210,8 @@ test "auth/hardware: TPM2_GetRandom, TPM2 fail-closed & unique FIDO2 paths" {
     defer testing.allocator.free(fido_line);
     const pk_entry = passkey.parsePasskeyLine(fido_line).?;
     try testing.expectEqual(passkey.PasskeyKind.fido2_ed25519, pk_entry.kind);
+    try testing.expectError(
+        error.InvalidPasskeyLabel,
+        enrollHardwarePasskeyAt(testing.allocator, "/tmp", null, true, "a;b"),
+    );
 }

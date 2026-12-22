@@ -116,6 +116,24 @@ pub fn processWireQuery(
     via_router_eth0: bool,
     out_buf: *[packet.MAX_UDP_PACKET]u8,
 ) ?[]const u8 {
+    return processWireQueryWithTransport(
+        rt,
+        pkt,
+        caller_cid,
+        via_router_eth0,
+        false,
+        out_buf,
+    );
+}
+
+pub fn processWireQueryWithTransport(
+    rt: *DnsRuntime,
+    pkt: []const u8,
+    caller_cid: usize,
+    via_router_eth0: bool,
+    use_tcp_upstream: bool,
+    out_buf: *[packet.MAX_UDP_PACKET]u8,
+) ?[]const u8 {
     _ = rt.stats.queries_total.fetchAdd(1, .monotonic);
     var hosts_copy: [16384]u8 = undefined;
     const snap = snapshotConfigAndHosts(rt, &hosts_copy);
@@ -228,7 +246,11 @@ pub fn processWireQuery(
     }
 
     const upstream = snapshotUpstream(rt);
-    if (transport.forwardUdpQuery(pq, upstream, out_buf)) |resp| {
+    const fwd_resp = if (use_tcp_upstream)
+        transport.forwardTcpQuery(pq, upstream, out_buf)
+    else
+        transport.forwardUdpQuery(pq, upstream, out_buf);
+    if (fwd_resp) |resp| {
         var rule_buf: [policy.MAX_POLICY_LIST_BYTES]u8 = undefined;
         const allow_csv = policy.lookupChildRuleBuf(
             rt.policy_path,
@@ -288,6 +310,13 @@ test "dns/server: hosts lookup, rebinding block, canary block & forward" {
         fn run(srv: i32, hits: *std.atomic.Value(usize)) void {
             var count: usize = 0;
             while (count < 2) : (count += 1) {
+                var pfd = [1]linux.pollfd{.{
+                    .fd = srv,
+                    .events = linux.POLL.IN,
+                    .revents = 0,
+                }};
+                const pr: isize = @bitCast(linux.poll(&pfd, 1, 2000));
+                if (pr <= 0) return;
                 var buf: [512]u8 = undefined;
                 var psa: linux.sockaddr.in = undefined;
                 var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);

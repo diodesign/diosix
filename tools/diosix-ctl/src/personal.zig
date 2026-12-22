@@ -20,6 +20,15 @@ const Subcommand = enum {
     @"-h",
 };
 
+fn resolveEffectiveDmaTrusted(
+    cfg: *const config.PersonalConfig,
+    active_name: []const u8,
+) bool {
+    const query: ?[]const u8 = if (active_name.len > 0) active_name else null;
+    if (cfg.findProfile(query)) |prof| return prof.dma_trusted;
+    return cfg.desktop.dma_trusted;
+}
+
 fn cmdStatus(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -30,28 +39,32 @@ fn cmdStatus(
         const s = std.mem.span(arg);
         if (std.mem.eql(u8, s, "--json") or std.mem.eql(u8, s, "-j")) {
             json_mode = true;
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return common.failExit();
         }
     }
     var cfg = launch.loadEffectiveConfig(allocator) catch {
         common.printStr("Error: Could not load personal configuration.\n");
-        return;
+        return common.failExit();
     };
     defer cfg.deinit();
 
     const active = launch.readActiveDesktop(client);
     const active_cid: usize = if (active) |a| a.cid else 0;
     const active_name: []const u8 = if (active) |*a| a.profile() else "";
+    const dma_trusted = resolveEffectiveDmaTrusted(&cfg, active_name);
 
     if (json_mode) {
         const active_esc = common.escapeJsonAlloc(
             allocator,
             active_name,
-        ) catch return;
+        ) catch return common.failExit();
         defer allocator.free(active_esc);
         const def_esc = common.escapeJsonAlloc(
             allocator,
             cfg.default_profile,
-        ) catch return;
+        ) catch return common.failExit();
         defer allocator.free(def_esc);
         common.printFmt(
             "{{\"running\":{s},\"cid\":{d},\"active_profile\":\"{s}\"," ++
@@ -63,7 +76,7 @@ fn cmdStatus(
                 active_esc,
                 def_esc,
                 if (cfg.auto_start) "true" else "false",
-                if (cfg.desktop.dma_trusted) "true" else "false",
+                if (dma_trusted) "true" else "false",
                 cfg.profile_count,
             },
         );
@@ -83,7 +96,7 @@ fn cmdStatus(
             active_cid,
             cfg.default_profile,
             if (cfg.auto_start) "enabled" else "disabled",
-            if (cfg.desktop.dma_trusted) "true" else "false",
+            if (dma_trusted) "true" else "false",
         },
     );
 }
@@ -127,11 +140,11 @@ fn cmdConfigure(
         const s = std.mem.span(sub_args[i]);
         const opt = std.meta.stringToEnum(CfgOpt, s) orelse {
             common.printFmt("Error: Unknown configure option '{s}'.\n", .{s});
-            return;
+            return common.failExit();
         };
         if (i + 1 >= sub_args.len) {
             common.printFmt("Error: Option '{s}' requires a value.\n", .{s});
-            return;
+            return common.failExit();
         }
         i += 1;
         const val = std.mem.span(sub_args[i]);
@@ -141,14 +154,32 @@ fn cmdConfigure(
             .@"--auto-start" => cfg.auto_start = std.mem.eql(u8, val, "true"),
             .@"--image" => prof.image = try cfg.strings.dupe(val),
             .@"--ram" => {
-                prof.ram_mb = std.fmt.parseInt(usize, val, 10) catch
-                    common.parseMemorySizeMb(val);
+                prof.ram_mb = common.parseMemorySizeMbStrict(val) orelse {
+                    common.printFmt("Error: Invalid '--ram' '{s}'.\n", .{val});
+                    return common.failExit();
+                };
             },
-            .@"--vcpus" => prof.vcpus = std.fmt.parseInt(usize, val, 10) catch
-                prof.vcpus,
+            .@"--vcpus" => {
+                const v = std.fmt.parseInt(usize, val, 10) catch {
+                    common.printStr("Error: Invalid '--vcpus' value.\n");
+                    return common.failExit();
+                };
+                if (v == 0 or v > api.MAX_GUEST_VCPUS) {
+                    common.printStr("Error: '--vcpus' must be 1..4096.\n");
+                    return common.failExit();
+                }
+                prof.vcpus = v;
+            },
             .@"--cpu-pct" => {
-                prof.cpu_pct = std.fmt.parseInt(usize, val, 10) catch
-                    prof.cpu_pct;
+                const p = std.fmt.parseInt(usize, val, 10) catch {
+                    common.printStr("Error: Invalid '--cpu-pct' value.\n");
+                    return common.failExit();
+                };
+                if (p == 0 or p > api.MAX_CHILD_PCPU_QUOTA_PCT) {
+                    common.printStr("Error: '--cpu-pct' must be 1..90.\n");
+                    return common.failExit();
+                }
+                prof.cpu_pct = p;
             },
             .@"--dma-trusted" => {
                 prof.dma_trusted = std.mem.eql(u8, val, "true");
@@ -215,7 +246,7 @@ pub fn cmdPersonal(
             sub_raw,
         });
         printUsage();
-        return;
+        return common.failExit();
     };
     const allocator = std.heap.page_allocator;
     switch (sub) {
@@ -237,7 +268,7 @@ pub fn cmdPersonal(
                 common.printStr(
                     "Error: Usage: dsx personal switch <profile>\n",
                 );
-                return;
+                return common.failExit();
             }
             const next_profile = std.mem.span(args[1]);
             _ = launch.stopActiveDesktop(client, true);
@@ -248,8 +279,17 @@ pub fn cmdPersonal(
     }
 }
 
-test "personal: submodules compile and config parses" {
+test "personal: submodules compile and active/default profile dma_trusted" {
     std.testing.refAllDecls(@This());
     _ = config;
     _ = launch;
+    var cfg = try config.parsePersonalConfig(
+        std.testing.allocator,
+        "[desktop]\ndefault_profile = \"gpu\"\ndma_trusted = false\n" ++
+            "[profile.gpu]\ndma_trusted = true\n",
+    );
+    defer cfg.deinit();
+    try std.testing.expect(resolveEffectiveDmaTrusted(&cfg, ""));
+    try std.testing.expect(resolveEffectiveDmaTrusted(&cfg, "gpu"));
+    try std.testing.expect(!resolveEffectiveDmaTrusted(&cfg, "desktop"));
 }

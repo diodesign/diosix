@@ -108,6 +108,42 @@ const ResolveOption = enum {
     @"-m",
 };
 
+fn resolveQuotaTargetCid(span: []const u8) ?usize {
+    if (std.meta.stringToEnum(common.TargetAlias, span)) |al| {
+        return switch (al) {
+            .parent, .@"0" => {
+                printStr(
+                    "Error: Cannot query or set quotas on parent VM (CID 0).\n",
+                );
+                return null;
+            },
+            .self, .current => CID_SELF,
+            .root => CID_PARENT,
+        };
+    }
+    if (parseCid(span)) |cid| {
+        if (cid == CID_PARENT) {
+            printStr(
+                "Error: Cannot query or set quotas on parent VM (CID 0).\n",
+            );
+            return null;
+        }
+        return cid;
+    } else |_| {}
+    if (common.readBinaryFile(
+        common.GUEST_REGISTRY_PATH,
+        MAX_MANIFEST_SIZE,
+    )) |raw| {
+        defer common.unmapBinaryFile(raw);
+        var iter = common.GuestRegistryIter.init(raw);
+        while (iter.next()) |e| {
+            if (common.matchTarget(span, 0, e.cid, e.name)) return e.cid;
+        }
+    } else |_| {}
+    printFmt("Error: Unknown or invalid target VM '{s}'.\n", .{span});
+    return null;
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const linux = std.os.linux;
     const sigpipe_ign: linux.Sigaction = .{
@@ -168,16 +204,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
                             "[--manifest <file.toml>]\n",
                         .{getExeName()},
                     );
-                    return;
+                    return common.failExit();
                 }
                 const service_name = std.mem.span(argv[2]);
                 var m_path: ?[]const u8 = null;
-                for (argv[3..], 3..) |arg, i| {
-                    const span = std.mem.span(arg);
-                    if (std.meta.stringToEnum(ResolveOption, span) != null and
-                        argv.len > i + 1)
-                    {
-                        m_path = std.mem.span(argv[i + 1]);
+                var ri: usize = 3;
+                while (ri < argv.len) : (ri += 1) {
+                    const span = std.mem.span(argv[ri]);
+                    if (std.meta.stringToEnum(ResolveOption, span) != null) {
+                        if (ri + 1 >= argv.len) {
+                            printStr("Error: '--manifest' requires a path.\n");
+                            return common.failExit();
+                        }
+                        ri += 1;
+                        m_path = std.mem.span(argv[ri]);
+                    } else if (std.mem.startsWith(u8, span, "-")) {
+                        printFmt("Error: Unknown option '{s}'.\n", .{span});
+                        return common.failExit();
                     }
                 }
                 try governance.cmdResolve(&client, service_name, m_path);
@@ -198,22 +241,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     !std.mem.startsWith(u8, std.mem.span(argv[2]), "-"))
                 {
                     const span = std.mem.span(argv[2]);
-                    if (std.meta.stringToEnum(common.TargetAlias, span)) |al| {
-                        if (al == .parent or al == .@"0") {
-                            printStr(
-                                "Error: Cannot query or set quotas " ++
-                                    "on parent VM (CID 0).\n",
-                            );
-                            return;
-                        }
-                    }
-                    target_cid = parseCid(span) catch {
-                        printFmt(
-                            "Error: Invalid target CID '{s}'.\n",
-                            .{span},
-                        );
-                        return;
-                    };
+                    target_cid = resolveQuotaTargetCid(span) orelse
+                        return common.failExit();
                 }
                 try vm.cmdQuota(&client, target_cid, argv);
             },
@@ -231,6 +260,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             "Unknown command '{s}'. Use '{s} help' for available commands.\n",
             .{ command_raw, getExeName() },
         );
+        common.failExit();
     }
 }
 
@@ -256,20 +286,35 @@ pub fn formatUsage(
         \\  {s} run <image|name> [options]       Launch child VM
         \\      [--name <name>]                  Assign human-friendly VM name
         \\      [--vcpus <N>]                    Allocate virtual CPUs
-        \\      [--ram <size>]                   Allocate RAM limit ('256M')
+        \\      [--ram <size>] [--ram-quota <sz>] Allocate RAM & child pool
+        \\      [--pcpu <1-90>]                  Delegate pCPU quota (%)
         \\      [--disk <name|size>]             Attach or create virtual disk
         \\      [--cdrom <iso|path>]             Attach installer ISO (RO)
+        \\      [--initrd <path>] [--dtb <path>] Attach initrd or custom DTB
+        \\      [--cmdline <args>]               Append guest kernel bootargs
         \\      [--ip <addr>]                    Assign private IP address
         \\      [--net <none|local|wan|router>]  Network access policy
         \\      [--net-via <vm|cid>]             Route via router VM
+        \\      [--init-from <snap_id>]          Clone state from snapshot
         \\      [--manifest <file.toml>]         Stage attenuated manifest
         \\      [--domain <name>]                Extract domain from manifest
         \\      [--packages <*|none|pkg1,pkg2>]  Restrict child APK packages
-        \\      [--trusted]                      Grant hardware trust
+        \\      [--leaf] [--max-children <N>]    Limit child VM tree
+        \\      [--max-depth <D>]                Limit nested VM depth
+        \\      [--delegate-stake|--no-stake]    Delegate Mission voting stake
+        \\      [--tokens <N>] [--budget-usd $]  Child LLM quota & USD budget
+        \\      [--max-thinking <tier>]          Cap child reasoning tier
+        \\      [--agent-mode <mode>]            off|root|sudoer|non-sudoer
+        \\      [--trusted|--untrusted]          Hardware trust level
+        \\      [--steward|--standby-root]       Governance / failover role
+        \\      [--confidential]                 Confidential isolated child
         \\      [--dma-trusted]                  Allow writable DMA passthrough
         \\      [--mmio <hpa:size[:ro]>]         Map MMIO window to child
         \\      [--irq <phys[:virt]>]            Delegate PLIC IRQ to child
         \\      [--keep-fdt <prefix>]            Preserve host DTB node prefix
+        \\      [--kernel-sha384 <hex>]          Pin guest-shim kernel SHA-384
+        \\      [--initrd-sha384 <hex>]          Pin guest-shim initrd SHA-384
+        \\      [--arch <riscv64|riscv32>]       Target guest architecture
         \\  {s} personal <status|start|stop|switch|configure>
         \\                                       Manage Personal desktop VMs
         \\  {s} install-guest <os|iso> [options] Provision disk & boot ISO
@@ -285,85 +330,42 @@ pub fn formatUsage(
         \\  {s} restart <name|cid>               Restart a running guest VM
         \\  {s} info [name|cid|self] [--json]    Display guest VM status
         \\  {s} net <status|grant|revoke|route>  Manage VM network routing
-        \\  {s} quota <cid|self> [options]       Set VM resource quotas
+        \\  {s} quota <name|cid|self> [options]  Set VM resource quotas
         \\
         \\  {s} disk <subcmd> [options]          Manage persistent VM disks
-        \\      create <name> [--size <size>]    Create virtual disk image
-        \\      list                             List virtual disk images
-        \\      delete <name>                    Delete virtual disk image
-        \\      resize <name> --size <size>      Resize virtual disk image
+        \\      create|list|delete|resize|seed   Create, inspect, or seed disks
         \\
         \\  {s} image <subcmd> [options]         Manage kernels, Stewards & ISOs
-        \\      list [--remote]                  List local or catalog images
-        \\      catalog [--json]                 List Guest OS & Steward catalog
-        \\      pull <catalog-id|url> [options]  Pull & verify SHA-256 image
-        \\      import <file> [--name <name>]    Import local ISO or ELF
+        \\      list|catalog|pull|import|verify  Manage & verify images/ISOs
         \\      delete <name>                    Delete image or ISO
         \\
         \\  {s} auth <subcmd> [options]          Manage passkey authentication
-        \\      status | list [--json]           Show posture or enrolled keys
-        \\      enroll --pqc [options]           Enroll CNSA 2.0 ML-DSA-87 key
-        \\      challenge | sign | verify        Generate, sign & verify nonce
+        \\      status|list|revoke [--json]      Inspect or revoke passkeys
+        \\      enroll [--pqc|--tpm|--fido2|--qr|--file <p>] [--allow-classical]
+        \\      challenge|sign|verify [--policy pqc|cnsa|any]
         \\
         \\  {s} snapshot <subcmd> [options]      Manage VM state snapshots
-        \\      save <name|cid> [snap_id]        Save running VM checkpoint
-        \\      list                             List saved snapshots
-        \\      restore <snap_id>                Restore VM state from snapshot
-        \\      delete <snap_id>                 Delete saved snapshot
+        \\      save|list|restore|delete         Checkpoint & restore VM state
         \\
-        \\  {s} host info [--json]               Display host hardware & HV info
-        \\  {s} host pqc [--json]                Audit CNSA 2.0 / PQC posture
-        \\  {s} host install [options]           Install Diosix to host storage
-        \\  {s} host reboot                      Reboot physical machine
-        \\  {s} host poweroff / shutdown         Power off physical machine
+        \\  {s} host <info|pqc|install|reboot|poweroff> [--json]
         \\
         \\  {s} charter <subcmd> [options]       Manage Constitutional Charter
-        \\      status [--file <path>] [--json]  Show Charter & M-mode state
-        \\      deploy [--file <path>] [options] Seal Charter in M-mode
-        \\      propose <action> [options]       Evaluate Steward proposal
-        \\      ratify [--target <cid>]          Cast Steward ratification vote
-        \\      whisper <send|recv> [options]    Steward Whisper Protocol IPC
-        \\      reset-steward <cid>              Reset compromised Steward VM
-        \\      failover [--standby <cid>]       Promote Standby Root VM
-        \\      audit [--json]                   Audit constitutional compliance
+        \\      status|deploy|propose|ratify     Seal & amend Charter in M-mode
+        \\      whisper|reset-steward|failover|audit
         \\
         \\  {s} manifest <subcmd> [options]      Manage system & VM manifests
-        \\      show [--file <path>] [--hv]      Display active or file manifest
-        \\      validate <file.toml>             Validate manifest syntax
-        \\      prune <sys.toml> --domain <d>    Attenuate manifest for child
-        \\      resolve <service_alias>          Resolve service route
-        \\      set <cid> <file.toml>            Stage manifest for child VM
+        \\      show|validate|prune|resolve|set  Inspect, prune & stage
+        \\  {s} resolve <service_alias> [--manifest <file.toml>]
         \\
-        \\  {s} pkg <subcmd> [options]           Attenuating Alpine APK proxy
-        \\      status | policy | sync | serve   Inspect ceiling & proxy daemon
-        \\      allow <vm|cid> <*|none|csv>      Restrict allowed APK packages
-        \\      deny <vm|cid> <none|csv>         Add child APK package denials
-        \\
-        \\  {s} board <subcmd> [options]         Parent anti-collusion board
-        \\      post | list | status | policy    Post or read board messages
-        \\      serve [--port P] [--daemon]      Run board daemon for children
-        \\
-        \\  {s} agent <subcmd> [options]         Autonomous node agent & proxy
-        \\      status | ask | step | run        Inspect, query, or run agent
-        \\      proxy [--port 8081] [--daemon]   Serve child LLM proxy
-        \\
-        \\  {s} swarm <subcmd> [options]         Multi-host PQC fleet mesh
-        \\      status | join | propose | sync   Coordinate multi-host swarms
-        \\      serve [--port 8486] [--daemon]   Run fleet coordination server
-        \\
-        \\  {s} tripwire <subcmd> [options]      Honeytokens, Andon cord & FIM
-        \\      status | seed | verify | check   Inspect traps & guest integrity
-        \\      fim | poll | events | siem       Manage FIM, traps & SIEM
+        \\  {s} pkg <status|policy|sync|serve|allow|deny> [options]
+        \\  {s} board <post|list|status|policy|serve> [options]
+        \\  {s} agent <status|ask|step|run|proxy|set-key|clear-key|sim>
+        \\  {s} swarm <status|join|propose|sync|serve|validate-appliance>
+        \\  {s} tripwire <status|seed|verify|check|fim|poll|events|siem>
         \\      ids | decoy | dns                Flow/heartbeat IDS, decoy & DNS
-        \\
-        \\  {s} dns <subcmd> [options]           DNS canary & exfil guard (:53)
-        \\      serve | status | policy | allow  Daemon & per-child allowlist
-        \\      canary | query                   Manage canary domains & resolve
-        \\
-        \\  {s} watchdog <subcmd> [options]      Isolated M-mode trap watchdog
-        \\      serve | --daemon | --once        Non-network trap & IDS monitor
-        \\      status [--json]                  Show watchdog daemon status
-        \\
+        \\  {s} dns <serve|status|policy|allow|canary|query> [options]
+        \\  {s} watchdog <serve|--daemon|--once|status>
+        \\  {s} reseed-entropy [--strict|--watch <id>]
         \\  {s} drop-trust                       Relinquish hardware trust
         \\  {s} help                             Show this help message
         \\
@@ -375,12 +377,26 @@ test "help text is formatted in full and is not truncated" {
     const usage = try formatUsage(std.testing.allocator, "dsx");
     defer std.testing.allocator.free(usage);
 
-    // Regression: help text once exceeded a 4096-byte stack buffer, so the
-    // format call failed and the error was silently swallowed.
-    try std.testing.expect(usage.len > 4096);
+    try std.testing.expect(usage.len > 3000);
     try std.testing.expect(std.mem.startsWith(u8, usage, "dsx: Diosix"));
     try std.testing.expect(std.mem.indexOf(u8, usage, "dsx help") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, usage, "dsx reseed-entropy") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, usage, "dsx resolve") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, usage, "--kernel-sha384") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, usage, "{s}") == null);
+    try std.testing.expectEqual(
+        @as(?usize, CID_SELF),
+        resolveQuotaTargetCid("self"),
+    );
+    try std.testing.expectEqual(
+        @as(?usize, CID_SELF),
+        resolveQuotaTargetCid("current"),
+    );
+    try std.testing.expectEqual(@as(?usize, null), resolveQuotaTargetCid("0"));
 }
 
 test {

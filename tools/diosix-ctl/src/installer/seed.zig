@@ -14,7 +14,7 @@ pub fn copyFileIfPresentWithMode(
     src_path: []const u8,
     dst_path: []const u8,
     mode: usize,
-) void {
+) !void {
     const alloc = std.heap.page_allocator;
     const data = skills.readRegularFileNoFollow(
         alloc,
@@ -29,14 +29,18 @@ pub fn copyFileIfPresentWithMode(
         alloc.free(data);
     }
     if (mode == common.PRIVATE_FILE_MODE) {
-        common.writePrivateFile(dst_path, data) catch {};
+        try common.writePrivateFile(dst_path, data);
     } else {
-        common.writeFileWithMode(dst_path, data, mode) catch {};
+        try common.writeFileWithMode(dst_path, data, mode);
     }
 }
 
-pub fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
-    copyFileIfPresentWithMode(src_path, dst_path, common.DEFAULT_FILE_MODE);
+pub fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) !void {
+    try copyFileIfPresentWithMode(
+        src_path,
+        dst_path,
+        common.DEFAULT_FILE_MODE,
+    );
 }
 
 fn seedExplicitLlmKey(
@@ -110,7 +114,7 @@ pub fn seedKeyFilesFromDir(
         );
         defer allocator.free(dst);
         if (!std.mem.eql(u8, src, dst)) {
-            copyFileIfPresentWithMode(src, dst, kf.mode);
+            try copyFileIfPresentWithMode(src, dst, kf.mode);
         }
     }
     if (llm_key_file.len > 0) {
@@ -129,6 +133,85 @@ pub fn seedKeyFiles(
         root_dir,
         llm_key_file,
     );
+}
+
+pub fn attachLoopDevice(
+    allocator: std.mem.Allocator,
+    losetup_bin: [:0]const u8,
+    img_z: [*:0]const u8,
+) ![:0]u8 {
+    var fds: [2]i32 = undefined;
+    if (@as(isize, @bitCast(linux.pipe2(&fds, .{ .CLOEXEC = true }))) < 0) {
+        return error.LoopSetupFailed;
+    }
+    const pid_s: isize = @bitCast(linux.fork());
+    if (pid_s < 0) {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+        return error.LoopSetupFailed;
+    }
+    if (pid_s == 0) {
+        _ = linux.close(fds[0]);
+        _ = linux.dup2(fds[1], linux.STDOUT_FILENO);
+        _ = linux.close(fds[1]);
+        const dn: isize = @bitCast(
+            linux.open(sysconfig.DEV_NULL_PATH, .{ .ACCMODE = .RDWR }, 0),
+        );
+        if (dn >= 0) {
+            _ = linux.dup2(@intCast(dn), linux.STDERR_FILENO);
+            if (dn > 2) _ = linux.close(@intCast(dn));
+        }
+        const argv = [_:null]?[*:0]const u8{
+            losetup_bin.ptr, "--find", "--show", "-P", img_z, null,
+        };
+        const envp: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin",
+            null,
+        };
+        _ = linux.execve(losetup_bin.ptr, &argv, envp);
+        linux.exit(common.SUBPROCESS_EXEC_ERR);
+    }
+    _ = linux.close(fds[1]);
+    var out_buf: [128]u8 = undefined;
+    var n: usize = 0;
+    while (n < out_buf.len) {
+        const rc: isize = @bitCast(
+            linux.read(fds[0], out_buf[n..].ptr, out_buf.len - n),
+        );
+        if (rc == -@as(isize, @backingInt(linux.E.INTR))) continue;
+        if (rc <= 0) break;
+        n += @intCast(rc);
+    }
+    _ = linux.close(fds[0]);
+    var status: i32 = 0;
+    while (true) {
+        const w: isize = @bitCast(linux.waitpid(@intCast(pid_s), &status, 0));
+        if (w >= 0) break;
+        if (w == -@as(isize, @backingInt(linux.E.INTR))) continue;
+        return error.LoopSetupFailed;
+    }
+    if ((status & common.WAIT_SIGNAL_MASK) != 0 or
+        ((status >> common.WAIT_EXIT_SHIFT) & common.WAIT_EXIT_MASK) != 0)
+    {
+        return error.LoopSetupFailed;
+    }
+    const dev = common.trimWhitespace(out_buf[0..n]);
+    if (!std.mem.startsWith(u8, dev, "/dev/loop")) {
+        return error.LoopSetupFailed;
+    }
+    const dup = try allocator.allocSentinel(u8, dev.len, 0);
+    @memcpy(dup, dev);
+    return dup;
+}
+
+pub fn partitionSeparator(disk_path: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, disk_path, "nvme") != null or
+        std.mem.indexOf(u8, disk_path, "mmcblk") != null or
+        std.mem.indexOf(u8, disk_path, "loop") != null)
+    {
+        return "p";
+    }
+    return "";
 }
 
 test "installer/seed: DSX-117 migrates passkey_mldsa87 with O_NOFOLLOW" {

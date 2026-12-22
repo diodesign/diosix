@@ -14,6 +14,7 @@ const run_policy = @import("run/policy.zig");
 const run_verify = @import("run/verify.zig");
 const ssh = @import("../ssh.zig");
 const clone = @import("clone.zig");
+const vm_disk = @import("disk.zig");
 const vm_stage = @import("stage.zig");
 const vm_passthrough = @import("passthrough.zig");
 const fdt_patch = @import("fdt_patch.zig");
@@ -25,20 +26,12 @@ const MAX_PATH_LEN = common.MAX_PATH_LEN;
 const MAX_ELF_FILE_SIZE = common.MAX_ELF_FILE_SIZE;
 const MAX_MEDIA_FILE_SIZE = common.MAX_MEDIA_FILE_SIZE;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
-const PAGE_SIZE_KB = common.PAGE_SIZE_KB;
-const KB_PER_MB = common.KB_PER_MB;
-pub const MIB_SHIFT: u6 = 20;
-
 const OwnedStrings = owned.OwnedStrings;
 const OOM_MSG = owned.OOM_MSG;
-
 const printStr = common.printStr;
 const printApiError = common.printApiError;
-const parseMemorySizeMb = common.parseMemorySizeMb;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
-const loadRuntimeSystemConfig = common.loadRuntimeSystemConfig;
-const saveGuestRegistry = common.saveGuestRegistry;
 
 fn failMsg(msg: []const u8) void {
     printStr(msg);
@@ -67,13 +60,17 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             \\Usage: {s} run <image|name> [--name <name>] [--vcpus <N>]
             \\       [--ram <size>] [--pcpu <1-90>] [--ram-quota <size>]
             \\       [--disk <disk>] [--cdrom <iso>] [--initrd <path>]
-            \\       [--cmdline <args>] [--ip <ip>]
+            \\       [--dtb <path>] [--cmdline <args>] [--ip <ip>]
             \\       [--net <none|local|wan|router>] [--net-via <vm|cid>]
+            \\       [--init-from <snap>] [--packages <csv>]
             \\       [--leaf] [--max-children <N>] [--max-depth <D>]
             \\       [--delegate-stake|--no-stake] [--tokens <N>]
             \\       [--budget-usd <USD>] [--max-thinking <tier>]
             \\       [--agent-mode <off|root|sudoer|non-sudoer>]
-            \\       [--manifest <path>] [--domain <domain>] [--trusted]
+            \\       [--manifest <path>] [--domain <domain>]
+            \\       [--trusted|--untrusted] [--steward] [--standby-root]
+            \\       [--confidential] [--dma-trusted] [--mmio <hpa:sz[:ro]>]
+            \\       [--irq <phys[:virt]>] [--keep-fdt <prefix>]
             \\       [--kernel-sha384 <hex>] [--initrd-sha384 <hex>]
             \\       [--arch <arch>]
             \\
@@ -87,14 +84,14 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     };
     defer vboot.deinit(allocator);
 
-    const sys_cfg = loadRuntimeSystemConfig();
+    const sys_cfg = common.loadRuntimeSystemConfig();
     var opts = run_opts.parseRunArgs(
         vboot.filtered_args.items,
         sys_cfg.default_vcpus,
         sys_cfg.defaultRam(),
         sys_cfg.defaultArch(),
         exe_name,
-    ) orelse return;
+    ) orelse return common.failExit();
     if (!run_policy.validateRunPolicyOpts(opts)) return common.failExit();
 
     var domain_strings = OwnedStrings.init(allocator);
@@ -103,34 +100,43 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (opts.domain_name) |dname| {
         if (opts.vm_name == null) opts.vm_name = dname;
         const m_file = opts.manifest_path orelse sys_cfg.systemManifestPath();
-        if (readBinaryFile(m_file, MAX_MANIFEST_SIZE)) |m_content| {
-            defer unmapBinaryFile(m_content);
-            if (manifest.parseSystemManifest(allocator, m_content)) |sv| {
-                var sm = sv;
-                defer sm.deinit();
-                if (sm.domains.get(dname)) |dom| {
-                    vm_stage.copyDomainFields(
-                        &domain_strings,
-                        dom,
-                        &opts.elf_path,
-                        &opts.ram_str,
-                        &opts.disk_str,
-                        &opts.cdrom_str,
-                        &opts.ip_str,
-                    ) catch return failMsg(OOM_MSG);
-                    run_opts.copyDomainBootExtras(
-                        &domain_strings,
-                        dom,
-                        &opts.initrd_str,
-                        &opts.cmdline_str,
-                    ) catch return failMsg(OOM_MSG);
-                    if (dom.vcpus > 0 and opts.vcpus == 1)
-                        opts.vcpus = dom.vcpus;
-                    if (opts.net_mode == null)
-                        opts.net_mode = net.inferDomainNetMode(dom);
-                }
-            } else |_| {}
-        } else |_| {}
+        const m_content = readBinaryFile(m_file, MAX_MANIFEST_SIZE) catch {
+            return failMsg("Error: Failed to read manifest file.\n");
+        };
+        defer unmapBinaryFile(m_content);
+        var sm = manifest.parseSystemManifest(allocator, m_content) catch {
+            return failMsg("Error: Failed to parse manifest file.\n");
+        };
+        defer sm.deinit();
+        const dom = sm.domains.get(dname) orelse {
+            common.printFmt(
+                "Error: Domain '{s}' not found in manifest.\n",
+                .{dname},
+            );
+            return common.failExit();
+        };
+        vm_stage.copyDomainFields(
+            &domain_strings,
+            dom,
+            &opts.elf_path,
+            &opts.ram_str,
+            &opts.disk_str,
+            &opts.cdrom_str,
+            &opts.ip_str,
+        ) catch return failMsg(OOM_MSG);
+        run_opts.copyDomainBootExtras(
+            &domain_strings,
+            dom,
+            &opts.initrd_str,
+            &opts.cmdline_str,
+        ) catch return failMsg(OOM_MSG);
+        if (dom.vcpus > 0 and opts.vcpus == 1) opts.vcpus = dom.vcpus;
+        if (opts.net_mode == null) opts.net_mode = net.inferDomainNetMode(dom);
+    } else if (opts.manifest_path) |mp| {
+        const m_check = readBinaryFile(mp, MAX_MANIFEST_SIZE) catch {
+            return failMsg("Error: Specified manifest file not found.\n");
+        };
+        unmapBinaryFile(m_check);
     }
 
     var direct_shim_payload_path: ?[]const u8 = null;
@@ -157,33 +163,24 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     if (opts.elf_path == null and opts.init_from_snap != null) {
         opts.elf_path = "diosix-node";
     }
-    if (opts.elf_path == null) {
-        common.printFmt(
-            "Error: No ELF binary specified. Use '{s} run <image>' " ++
-                "or specify --manifest and --domain.\n",
-            .{exe_name},
-        );
+    const ep0 = opts.elf_path orelse {
+        common.printFmt("Error: No ELF binary specified ({s} run).\n", .{
+            exe_name,
+        });
         return common.failExit();
-    }
+    };
     if (opts.vm_name == null) {
-        const ep = opts.elf_path.?;
-        opts.vm_name = if (std.mem.lastIndexOfScalar(u8, ep, '/')) |slash|
-            ep[slash + 1 ..]
+        opts.vm_name = if (std.mem.lastIndexOfScalar(u8, ep0, '/')) |s|
+            ep0[s + 1 ..]
         else
-            ep;
+            ep0;
     }
     if (!common.isValidVmIdentifier(opts.vm_name.?)) {
         return failMsg("Error: Invalid VM name identifier.\n");
     }
-
-    common.printFmt(
-        "[10%] Resolving guest image '{s}'...\n",
-        .{opts.elf_path.?},
-    );
-    const elf_found = vm_stage.resolveElfImage(opts.elf_path.?) catch {
-        return failMsg(OOM_MSG);
-    };
-    const elf_data = elf_found orelse {
+    common.printFmt("[10%] Resolving guest image '{s}'...\n", .{ep0});
+    const elf_data = (vm_stage.resolveElfImage(ep0) catch
+        return failMsg(OOM_MSG)) orelse {
         common.printFmt(
             "Error: Guest ELF binary '{s}' not found (checked current dir, " ++
                 "{s}/).\n",
@@ -207,15 +204,17 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
     const active_kernel_data = swapped_shim_data orelse elf_data;
 
-    const dtb_data = fdt_patch.loadHostOrCustomDtb(opts.dtb_path);
+    const dtb_data = fdt_patch.loadHostOrCustomDtb(opts.dtb_path) catch {
+        return failMsg("Error: Failed to load host or custom DTB.\n");
+    };
     defer unmapBinaryFile(dtb_data);
 
     var initrd_data: []u8 = &[_]u8{};
     if (opts.initrd_str) |ir_path| {
         initrd_data = vm_stage.resolveElfImage(ir_path) catch null orelse
-            (readBinaryFile(ir_path, MAX_ELF_FILE_SIZE) catch {
+            (common.readBinaryFileNoFollow(ir_path, MAX_ELF_FILE_SIZE) catch {
                 common.printFmt(
-                    "Error: Initrd file '{s}' not found.\n",
+                    "Error: Initrd file '{s}' not found or unsafe.\n",
                     .{ir_path},
                 );
                 return common.failExit();
@@ -232,39 +231,41 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return failMsg(switch (err) {
             error.PathTooLong => "Error: Virtual disk path is too long.\n",
             error.OutOfMemory => OOM_MSG,
+            error.UnsafePath => "Error: Unsafe or symlink '--disk' path.\n",
+            error.DiskProvisionFailed => "Error: Failed to provision disk.\n",
+            error.InvalidDiskSize => "Error: Invalid disk size or " ++
+                "digit-prefixed disk name.\n",
         });
     };
 
-    var final_cdrom: []const u8 = "";
     var joined_cdrom: ?[]u8 = null;
     defer if (joined_cdrom) |owned_path| allocator.free(owned_path);
-    if (opts.cdrom_str) |c| {
-        if (std.mem.startsWith(u8, c, "/")) {
-            final_cdrom = c;
-        } else {
-            const has_media_ext = std.mem.endsWith(u8, c, ".iso") or
-                std.mem.endsWith(u8, c, ".raw");
-            const ext: []const u8 = if (has_media_ext) "" else ".iso";
-            const joined = allocator.print(
-                "{s}/{s}{s}",
-                .{ sys_cfg.isoDir(), c, ext },
-            ) catch return failMsg(OOM_MSG);
-            joined_cdrom = joined;
-            final_cdrom = joined;
-        }
-    }
+    const final_cdrom = vm_disk.resolveRunCdromPath(
+        allocator,
+        opts.cdrom_str,
+        sys_cfg.isoDir(),
+        &joined_cdrom,
+    ) catch |err| {
+        return failMsg(switch (err) {
+            error.UnsafePath => "Error: Unsafe '--cdrom' path rejected.\n",
+            error.OutOfMemory => OOM_MSG,
+        });
+    };
 
+    const is_shim_boot = std.mem.eql(u8, opts.elf_path.?, "guest-shim") or
+        swapped_shim_data != null;
     var shim_payload_data: []u8 = &[_]u8{};
-    const payload_path = if (direct_shim_payload_path) |dp|
-        dp
-    else if (final_cdrom.len > 0)
-        final_cdrom
-    else
-        final_disk;
-    if (extra_shim_payload.len == 0 and payload_path.len > 0) {
-        if (readBinaryFile(payload_path, MAX_MEDIA_FILE_SIZE)) |cd_data| {
-            shim_payload_data = cd_data;
-        } else |_| {}
+    const payload_path = direct_shim_payload_path orelse
+        if (final_cdrom.len > 0) final_cdrom else final_disk;
+    if (is_shim_boot and extra_shim_payload.len == 0 and payload_path.len > 0) {
+        shim_payload_data = common.readBinaryFileNoFollow(
+            payload_path,
+            MAX_MEDIA_FILE_SIZE,
+        ) catch {
+            return failMsg(
+                "Error: Failed to read staged media (missing or symlink).\n",
+            );
+        };
     }
     defer unmapBinaryFile(shim_payload_data);
     const eff_shim_payload = if (extra_shim_payload.len > 0)
@@ -272,29 +273,27 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     else
         shim_payload_data;
 
-    const req_arch = std.meta.stringToEnum(
-        api.TargetArch,
-        opts.arch_str,
-    ) orelse .riscv64;
-    const arch_enum = loader.checkGuestArch(
-        active_kernel_data,
-        req_arch,
-    ) orelse return common.failExit();
-    const ram_mb = parseMemorySizeMb(opts.ram_str);
-    const ram_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch {
+    const req_arch = std.meta.stringToEnum(api.TargetArch, opts.arch_str) orelse
+        return failMsg("Error: Invalid '--arch' value.\n");
+    const arch_enum = loader.checkGuestArch(active_kernel_data, req_arch) orelse
+        return common.failExit();
+    const ram_mb = common.parseMemorySizeMbStrict(opts.ram_str) orelse
+        return failMsg("Error: Invalid '--ram' size.\n");
+    const ram_bytes = std.math.mul(usize, ram_mb, 1024 * 1024) catch
         return failMsg("Error: Requested '--ram' size overflows.\n");
-    };
-    const ram_kb = std.math.mul(usize, ram_mb, KB_PER_MB) catch {
+    const ram_kb = std.math.mul(usize, ram_mb, common.KB_PER_MB) catch
         return failMsg("Error: Requested '--ram' size overflows.\n");
-    };
     const raw_quota_mb = if (opts.ram_quota_str) |rq|
-        parseMemorySizeMb(rq)
+        common.parseMemorySizeMbStrict(rq) orelse
+            return failMsg("Error: Invalid '--ram-quota' size.\n")
     else
         ram_mb;
     const ram_quota_mb = @max(ram_mb, raw_quota_mb);
-    const ram_quota_kb = std.math.mul(usize, ram_quota_mb, KB_PER_MB) catch {
-        return failMsg("Error: Requested '--ram-quota' size overflows.\n");
-    };
+    const ram_quota_kb = std.math.mul(
+        usize,
+        ram_quota_mb,
+        common.KB_PER_MB,
+    ) catch return failMsg("Error: Requested '--ram-quota' size overflows.\n");
     if (opts.ip_str.len > 0 and !run_opts.isValidGuestIpv4(opts.ip_str)) {
         return failMsg("Error: Invalid IPv4 address for guest VM.\n");
     }
@@ -312,15 +311,11 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const eff_net_mode = opts.net_mode orelse .local;
     const upstream_cid: usize = if (opts.net_via_str) |vs|
         net.resolveUpstreamCid(vs) orelse {
-            common.printFmt(
-                "Error: Unknown upstream router VM '{s}'.\n",
-                .{vs},
-            );
+            common.printFmt("Error: Unknown router VM '{s}'.\n", .{vs});
             return common.failExit();
         }
     else
         0;
-
     const run_flags = run_policy.buildRunFlags(
         opts,
         eff_net_mode,
@@ -333,8 +328,8 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     ) catch return common.failExit();
     const child_cid = client.run(
         0,
-        &[_]u8{},
-        &[_]u8{},
+        &.{},
+        &.{},
         @backingInt(arch_enum),
         run_flags,
     ) catch |err| {
@@ -343,8 +338,8 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     };
     run_policy.purgeChildLifecycleState(allocator, child_cid);
 
-    const ram_pages = ram_kb / PAGE_SIZE_KB;
-    const ram_quota_pages = ram_quota_kb / PAGE_SIZE_KB;
+    const ram_pages = ram_kb / common.PAGE_SIZE_KB;
+    const ram_quota_pages = ram_quota_kb / common.PAGE_SIZE_KB;
     client.setQuotaWithPcpu(
         child_cid,
         ram_quota_pages,
@@ -371,6 +366,10 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const final_ip: []const u8 = default_ip orelse opts.ip_str;
     ssh.pruneKnownHost(final_ip);
 
+    const propagate_dev = !@import("builtin").is_test and
+        std.mem.eql(u8, common.detectBootMode(), "dev") and
+        !opts.is_confidential and !opts.is_steward and
+        !opts.is_standby_root;
     run_policy.applyChildPoliciesAndQuotas(
         allocator,
         client,
@@ -381,13 +380,17 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         upstream_cid,
         ram_quota_mb,
         eff_pcpu,
+        .{
+            .image_path = opts.elf_path.?,
+            .kernel_sha384 = vboot.kernel_sha384,
+            .initrd_sha384 = vboot.initrd_sha384,
+            .propagate_dev_mode = propagate_dev,
+        },
     ) catch |err| {
         printApiError("Configure child VM LLM/agent policy", err);
         return abortChildRun(client, child_cid);
     };
 
-    const is_shim_boot = std.mem.eql(u8, opts.elf_path.?, "guest-shim") or
-        swapped_shim_data != null;
     const ip_autoconfig = run_policy.buildIpAutoconfig(
         allocator,
         is_shim_boot,
@@ -430,10 +433,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             .kernel_sha384 = vboot.kernel_sha384,
             .initrd_sha384 = vboot.initrd_sha384,
             .start_vcpus = (opts.init_from_snap == null),
-            .propagate_dev_mode = !@import("builtin").is_test and
-                std.mem.eql(u8, common.detectBootMode(), "dev") and
-                !opts.is_confidential and !opts.is_steward and
-                !opts.is_standby_root,
+            .propagate_dev_mode = propagate_dev,
         },
         base_gpa,
         ram_bytes,
@@ -463,7 +463,7 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         raw_img[slash + 1 ..]
     else
         raw_img;
-    saveGuestRegistry(
+    common.saveGuestRegistry(
         child_cid,
         opts.vm_name.?,
         img_name,

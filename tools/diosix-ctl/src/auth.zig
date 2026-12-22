@@ -18,7 +18,6 @@ pub const cmdAuthEnroll = enroll.cmdAuthEnroll;
 const printStr = common.printStr;
 const printFmt = common.printFmt;
 const sanitizeJsonStr = common.sanitizeJsonStr;
-const trimWhitespace = common.trimWhitespace;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 const fileExistsPath = common.fileExistsPath;
@@ -140,12 +139,24 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
     const seat_profile = detectSeatProfile();
     const boot_mode = detectBootMode();
-    const has_fido2 =
-        fileExistsPath(sysconfig.DEV_HIDRAW0_PATH) or
-        fileExistsPath(sysconfig.DEV_HIDRAW1_PATH);
-    const has_tpm2 =
-        fileExistsPath(sysconfig.DEV_TPMRM0_PATH) or
-        fileExistsPath(sysconfig.DEV_TPM0_PATH);
+    const fido2_dev: ?[]const u8 = if (fileExistsPath(
+        sysconfig.DEV_HIDRAW0_PATH,
+    ))
+        "/dev/hidraw0"
+    else if (fileExistsPath(sysconfig.DEV_HIDRAW1_PATH))
+        "/dev/hidraw1"
+    else
+        null;
+    const tpm2_dev: ?[]const u8 = if (fileExistsPath(
+        sysconfig.DEV_TPMRM0_PATH,
+    ))
+        "/dev/tpmrm0"
+    else if (fileExistsPath(sysconfig.DEV_TPM0_PATH))
+        "/dev/tpm0 (no resource manager)"
+    else
+        null;
+    const has_fido2 = fido2_dev != null;
+    const has_tpm2 = tpm2_dev != null;
 
     const cmd = std.meta.stringToEnum(AuthSubcommand, subcmd) orelse {
         printFmt(
@@ -155,6 +166,21 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         common.failExit();
         return;
     };
+
+    switch (cmd) {
+        .status, .list, .ls, .challenge => {
+            for (args[1..]) |arg| {
+                const span = std.mem.span(arg);
+                if (!common.isJsonFlag(span) and
+                    std.mem.startsWith(u8, span, "-"))
+                {
+                    printFmt("Error: Unknown option '{s}'.\n", .{span});
+                    return common.failExit();
+                }
+            }
+        },
+        else => {},
+    }
 
     switch (cmd) {
         .status => {
@@ -173,12 +199,16 @@ pub fn cmdAuth(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                     },
                 );
             } else {
-                const fido_str = if (has_fido2)
-                    "detected (/dev/hidraw0)"
+                var fido_buf: [64]u8 = undefined;
+                const fido_str = if (fido2_dev) |d|
+                    std.fmt.bufPrint(&fido_buf, "detected ({s})", .{d}) catch
+                        "detected"
                 else
                     "not connected";
-                const tpm_str = if (has_tpm2)
-                    "available (/dev/tpmrm0)"
+                var tpm_buf: [64]u8 = undefined;
+                const tpm_str = if (tpm2_dev) |d|
+                    std.fmt.bufPrint(&tpm_buf, "available ({s})", .{d}) catch
+                        "available"
                 else
                     "not detected";
                 printFmt(

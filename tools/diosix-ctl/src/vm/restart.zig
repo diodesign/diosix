@@ -24,14 +24,18 @@ const pkg_policy = @import("../pkg/policy.zig");
 const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const tw_canary = @import("../tripwire/canary.zig");
+const tw_ids = @import("../tripwire/ids.zig");
 const vm = @import("../vm.zig");
-const fdt_patch = @import("fdt_patch.zig");
 const owned = @import("owned.zig");
+const vm_passthrough = @import("passthrough.zig");
+pub const media_mod = @import("restart/media.zig");
 pub const state = @import("restart/state.zig");
 const run_policy = @import("run/policy.zig");
 const vm_stage = @import("stage.zig");
 
 pub const SavedGuest = state.SavedGuest;
+pub const ValidatedRestartMedia = media_mod.ValidatedRestartMedia;
+pub const prevalidateRestartMedia = media_mod.prevalidateRestartMedia;
 pub const captureGuest = state.captureGuest;
 pub const buildExactChildGrantReq = state.buildExactChildGrantReq;
 
@@ -70,6 +74,12 @@ fn applyPreBootPolicies(
     };
     if (inject_key and !saved.trusted) {
         try tw_canary.stageChildCanaries(allocator, client, new_cid);
+        const opts = state.buildRestartRunOpts(saved);
+        if (eff_net_mode != .none and
+            run_policy.shouldSeedIdsHeartbeatOnSpawn(opts))
+        {
+            tw_ids.recordChildSpawnForIds(allocator, new_cid);
+        }
     }
     net.applyVmNetConfig(
         allocator,
@@ -181,62 +191,22 @@ fn launchRestartedGuest(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     saved: *const SavedGuest,
+    media: *const ValidatedRestartMedia,
     sys_cfg: sysconfig.SystemConfig,
 ) !void {
-    const img_ref: []const u8 = if (saved.image.len > 0)
-        saved.image
-    else if (saved.disk.len > 0 or saved.cdrom.len > 0)
-        "guest-shim"
+    const kernel_data = media.swapped_shim orelse media.elf_data;
+    const shim_payload = if (media.extra_payload.len > 0)
+        media.extra_payload
     else
-        "default";
-    const elf_data = (try vm_stage.resolveElfImage(img_ref)) orelse
-        return error.ImageNotFound;
-    defer common.unmapBinaryFile(elf_data);
-    var swapped_shim: ?[]u8 = null;
-    defer if (swapped_shim) |s| common.unmapBinaryFile(s);
-    var extra_payload: []const u8 = &.{};
-    if (!std.mem.eql(u8, img_ref, "guest-shim") and
-        loader.requiresShimBoot(img_ref, elf_data))
-    {
-        if (vm_stage.resolveElfImage("guest-shim") catch null) |sd| {
-            extra_payload = elf_data;
-            swapped_shim = sd;
-        }
-    }
-    const kernel_data = swapped_shim orelse elf_data;
-    const dtb_data = fdt_patch.loadHostOrCustomDtb(null);
-    defer common.unmapBinaryFile(dtb_data);
+        media.media_data;
 
-    var media_data: []u8 = &.{};
-    const mpath = if (saved.cdrom.len > 0) saved.cdrom else saved.disk;
-    if (extra_payload.len == 0 and mpath.len > 0) {
-        media_data = common.readBinaryFile(
-            mpath,
-            common.MAX_MEDIA_FILE_SIZE,
-        ) catch &.{};
-    }
-    defer common.unmapBinaryFile(media_data);
-    const shim_payload = if (extra_payload.len > 0)
-        extra_payload
-    else
-        media_data;
-
-    const arch = loader.checkGuestArch(kernel_data, saved.target_arch) orelse
-        return error.ArchMismatch;
-    const ram_mb = common.parseMemorySizeMb(saved.ram);
-    const ram_bytes = try std.math.mul(usize, ram_mb, 1024 * 1024);
-    const ram_pages = (try std.math.mul(usize, ram_mb, common.KB_PER_MB)) /
-        common.PAGE_SIZE_KB;
-    const quota_mb = @max(ram_mb, saved.ram_quota_mb);
-    const quota_pages = (try std.math.mul(usize, quota_mb, common.KB_PER_MB)) /
-        common.PAGE_SIZE_KB;
     const eff_pcpu = vm_stage.checkChildResourceQuota(
         client,
         saved.name,
         saved.vcpus,
-        ram_mb,
+        media.ram_mb,
         @as(usize, saved.pcpu_quota_pct orelse 0),
-        quota_mb,
+        media.quota_mb,
     ) orelse return error.QuotaExceeded;
 
     const eff_net = net.parseNetMode(saved.net_mode) orelse .local;
@@ -256,7 +226,7 @@ fn launchRestartedGuest(
         0,
         &.{},
         &.{},
-        @backingInt(arch),
+        @backingInt(media.arch),
         run_flags,
     );
     errdefer {
@@ -267,12 +237,12 @@ fn launchRestartedGuest(
 
     try client.setQuotaWithPcpu(
         new_cid,
-        quota_pages,
+        media.quota_pages,
         saved.vcpus,
         run_policy.computeDepthQuota(opts),
         run_policy.computeDescendantQuota(opts),
         eff_pcpu,
-        ram_pages,
+        media.ram_pages,
     );
 
     const def_ip: ?[]u8 = if (saved.ip.len > 0)
@@ -304,11 +274,9 @@ fn launchRestartedGuest(
         }
     }
 
-    const is_shim = std.mem.eql(u8, img_ref, "guest-shim") or
-        swapped_shim != null;
     const ip_auto = run_policy.buildIpAutoconfig(
         allocator,
-        is_shim,
+        media.is_shim,
         eff_net,
         final_ip,
         saved.upstream_cid,
@@ -317,34 +285,47 @@ fn launchRestartedGuest(
     );
     defer if (ip_auto) |ipa| allocator.free(ipa);
 
-    const base_gpa: usize = switch (arch) {
+    const default_base_gpa: usize = switch (media.arch) {
         .x86_64 => 0,
         .aarch64 => 0x40000000,
         .riscv64, .riscv32 => 0xe0000000,
     };
+    const base_gpa = try vm_passthrough.configureChildPassthrough(
+        client,
+        new_cid,
+        saved.dma_trusted,
+        media.mmios[0..media.mmio_count],
+        media.irqs[0..media.irq_count],
+        default_base_gpa,
+    );
     _ = try loader.loadGuestImageViaForeignMapping(
         client,
         new_cid,
         kernel_data,
-        dtb_data,
+        media.dtb_data,
         shim_payload,
         .{
+            .initrd_data = media.initrd_data,
             .cmdline = saved.cmdline,
-            .is_shim_boot = is_shim,
+            .is_shim_boot = media.is_shim,
             .ip_autoconfig = ip_auto,
+            .keep_fdt_prefixes = media.keep_fdt[0..media.keep_fdt_count],
+            .kernel_sha384 = media.kernel_sha384,
+            .initrd_sha384 = media.initrd_sha384,
             .start_vcpus = true,
+            .propagate_dev_mode = saved.propagate_dev_mode,
         },
         base_gpa,
-        ram_bytes,
+        media.ram_bytes,
         saved.vcpus,
     );
 
-    const ram_lbl = try allocator.print("{d} MB", .{ram_mb});
+    const ram_lbl = try allocator.print("{d} MB", .{media.ram_mb});
     defer allocator.free(ram_lbl);
     common.saveGuestRegistry(
         new_cid,
         saved.name,
-        img_ref,
+        media.img_ref,
         saved.vcpus,
         ram_lbl,
         saved.disk,
@@ -379,7 +360,7 @@ pub fn cmdRestart(
     if (std.meta.stringToEnum(TargetAlias, target_str)) |alias| {
         if (alias == .parent or alias == .@"0") {
             common.printStr("Error: Cannot restart parent VM (CID 0).\n");
-            return;
+            return common.failExit();
         }
     }
 
@@ -402,7 +383,7 @@ pub fn cmdRestart(
             // DSX-050: fail closed on info/manifest read error BEFORE stop.
             saved_opt = captureGuest(&strings, client, entry) catch |err| {
                 common.printApiError("Capture live VM policy", err);
-                return err;
+                return common.failExit();
             };
             break;
         }
@@ -413,18 +394,26 @@ pub fn cmdRestart(
             "Error: Child VM '{s}' is not registered; refusing restart.\n",
             .{target_str},
         );
-        return;
+        return common.failExit();
     };
 
-    if (!(try vm.cmdStop(client, args))) return;
+    // GAP-051: validate image, media, DTB, digests & passthrough BEFORE stop.
+    var media = prevalidateRestartMedia(&saved, sys_cfg) catch |err| {
+        common.printApiError("Validate guest boot media before restart", err);
+        return common.failExit();
+    };
+    defer media.deinit();
+
+    if (!(try vm.cmdStop(client, args))) return common.failExit();
     common.printStr("Restarting guest VM with preserved policies...\n");
-    launchRestartedGuest(alloc, client, &saved, sys_cfg) catch |err| {
+    launchRestartedGuest(alloc, client, &saved, &media, sys_cfg) catch |err| {
         common.printApiError("Restart guest VM", err);
-        return err;
+        return common.failExit();
     };
 }
 
 test "vm/restart: TargetAlias and long registry capture" {
+    _ = media_mod;
     _ = state;
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(
@@ -481,5 +470,15 @@ test "vm/restart: TargetAlias and long registry capture" {
     try std.testing.expectError(
         error.DeviceNotFound,
         applyPreBootPolicies(a, &client, 6, &stew, "10.0.3.6", .local),
+    );
+    // GAP-051: prevalidateRestartMedia fails closed on missing image.
+    var missing = stew;
+    missing.image = "/nonexistent/diosix-missing-image.elf";
+    try std.testing.expectError(
+        error.ImageNotFound,
+        prevalidateRestartMedia(
+            &missing,
+            sysconfig.SystemConfig.initDefaults(),
+        ),
     );
 }

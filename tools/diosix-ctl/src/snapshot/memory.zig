@@ -13,7 +13,9 @@ const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const loader = @import("../loader.zig");
+const disk = @import("../storage/disk.zig");
 const snap_auth = @import("auth.zig");
+const snap_io = @import("io.zig");
 
 const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
@@ -21,17 +23,12 @@ pub const SNAP_MEM_MAGIC = "DSXMEM01";
 pub const SNAP_RECORD_HDR_LEN: usize = 12;
 pub const PAGE_BYTES: usize = 4096;
 pub const CHUNK_BYTES: usize = 2 * 1024 * 1024;
-pub const GUEST_BASE_GPA: usize = 0xe000_0000;
+pub const GUEST_BASE_GPA: usize = snap_io.GUEST_BASE_GPA;
 pub const MAX_SNAPSHOT_RAM_BYTES: usize = 4 * @as(usize, 1024) * 1024 * 1024;
 
-pub const SavedVmMeta = struct {
-    cid: usize = 0,
-    vcpus: usize = 1,
-    ram_mb: usize = 256,
-    base_gpa: usize = GUEST_BASE_GPA,
-    pcpu_quota_pct: u32 = 25,
-    saved_pages: usize = 0,
-};
+pub const SavedVmMeta = snap_io.SavedVmMeta;
+pub const isForensicMemPath = snap_io.isForensicMemPath;
+pub const parseSnapMetadata = snap_io.parseSnapMetadata;
 
 pub fn isPageAllZero(page: []const u8) bool {
     for (page) |b| {
@@ -64,8 +61,7 @@ pub fn queryTargetVmMeta(
             )) {
                 meta.cid = entry.cid;
                 meta.vcpus = entry.vcpus;
-                const mb = common.parseMemorySizeMb(entry.ram);
-                if (mb > 0) meta.ram_mb = mb;
+                if (disk.parseDiskSizeMb(entry.ram)) |mb| meta.ram_mb = mb;
                 break;
             }
         }
@@ -215,8 +211,7 @@ pub fn dumpChildRamPages(
             return error.NoSpaceLeft;
         }
     }
-    const is_forensic = std.mem.indexOf(u8, mem_path, "forensic") != null;
-    const max_dump_bytes: usize = if (is_forensic)
+    const max_dump_bytes: usize = if (isForensicMemPath(mem_path))
         snap_auth.MAX_FORENSIC_DUMP_BYTES
     else
         MAX_SNAPSHOT_RAM_BYTES;
@@ -281,12 +276,12 @@ pub fn dumpChildRamPages(
     return saved_pages;
 }
 
-/// Restores saved physical RAM pages from `mem_path` into child `cid`,
-/// zero-scrubbing dirty pages outside the sparse snapshot first.
-pub fn restoreChildRamPages(
+/// Restores verified physical RAM bytes into child `cid`, zero-scrubbing dirty
+/// pages outside the sparse snapshot first.
+pub fn restoreChildRamPagesFromBytes(
     client: *api.DiosixClient,
     cid: usize,
-    mem_path: []const u8,
+    data: []const u8,
     base_gpa: usize,
     ram_mb: usize,
 ) !usize {
@@ -295,9 +290,6 @@ pub fn restoreChildRamPages(
     {
         return 0;
     }
-
-    const data = try common.readBinaryFile(mem_path, MAX_SNAPSHOT_RAM_BYTES);
-    defer common.unmapBinaryFile(data);
 
     const validated = try validateSnapshotMemBytes(data, base_gpa, ram_mb);
     const eff_base = validated.eff_base;
@@ -387,54 +379,25 @@ pub fn restoreChildRamPages(
     return restored_pages;
 }
 
-/// Parses `cid`, `vcpus`, `ram_mb`, `base_gpa`, and `pcpu_quota_pct`.
-pub fn parseSnapMetadata(content: []const u8) SavedVmMeta {
-    const SnapKey = enum {
-        cid,
-        vcpus,
-        ram_mb,
-        base_gpa,
-        pcpu_quota_pct,
-        saved_pages,
-    };
-    var meta = SavedVmMeta{};
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |raw| {
-        const line = common.trimAscii(raw);
-        if (line.len == 0 or line[0] == '#' or line[0] == '[') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = common.trimAscii(line[0..eq]);
-        const val = common.unquoteToml(line[eq + 1 ..]);
-        if (std.meta.stringToEnum(SnapKey, key)) |k| switch (k) {
-            .cid => meta.cid = std.fmt.parseInt(usize, val, 10) catch 0,
-            .vcpus => meta.vcpus = std.fmt.parseInt(usize, val, 10) catch 1,
-            .ram_mb => meta.ram_mb = std.fmt.parseInt(usize, val, 10) catch 256,
-            .base_gpa => {
-                meta.base_gpa =
-                    std.fmt.parseInt(usize, val, 0) catch GUEST_BASE_GPA;
-            },
-            .pcpu_quota_pct => {
-                meta.pcpu_quota_pct =
-                    std.fmt.parseInt(u32, val, 10) catch 25;
-            },
-            .saved_pages => {
-                meta.saved_pages = std.fmt.parseInt(usize, val, 10) catch 0;
-            },
-        };
-    }
-    return meta;
-}
-
-test "snapshot/memory: DSX-048 rejects wrapping gpa_off & misaligned base" {
+test "snapshot/memory: DSX-048 bounds, forensic cap & metadata parsing" {
     _ = snap_auth;
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
+    const t = std.testing;
     var page: [PAGE_BYTES]u8 = @splat(0);
-    try testing.expect(isPageAllZero(&page));
+    try t.expect(isPageAllZero(&page));
     page[123] = 1;
-    try testing.expect(!isPageAllZero(&page));
+    try t.expect(!isPageAllZero(&page));
 
-    // Craft `.mem` with gpa_off = 0xffff_ffff_ffff_f000 (wraps + PAGE_BYTES).
+    try t.expect(isForensicMemPath(
+        "/var/lib/diosix/snapshots/w_forensic-c2.snap.mem",
+    ));
+    try t.expect(!isForensicMemPath(
+        "/var/lib/diosix/snapshots/forensic-vm_s1.snap.mem",
+    ));
+    try t.expect(!isForensicMemPath(
+        "/var/lib/diosix/snapshots/web_forensic.snap.mem",
+    ));
+
     var bad_mem: [SNAP_MEM_MAGIC.len + SNAP_RECORD_HDR_LEN + PAGE_BYTES]u8 =
         @splat(0);
     @memcpy(bad_mem[0..SNAP_MEM_MAGIC.len], SNAP_MEM_MAGIC);
@@ -450,16 +413,15 @@ test "snapshot/memory: DSX-048 rejects wrapping gpa_off & misaligned base" {
         @intCast(PAGE_BYTES),
         .little,
     );
-    try testing.expectError(
+    try t.expectError(
         error.InvalidSnapshot,
         validateSnapshotMemBytes(&bad_mem, GUEST_BASE_GPA, 256),
     );
-    // Unaligned and wrapping base_gpa MUST fail.
-    try testing.expectError(
+    try t.expectError(
         error.InvalidSnapshot,
         validateSnapshotMemBytes(SNAP_MEM_MAGIC, GUEST_BASE_GPA + 1, 256),
     );
-    try testing.expectError(
+    try t.expectError(
         error.InvalidSnapshot,
         validateSnapshotMemBytes(
             SNAP_MEM_MAGIC,
@@ -471,6 +433,8 @@ test "snapshot/memory: DSX-048 rejects wrapping gpa_off & misaligned base" {
 
     const sample =
         \\[snapshot]
+        \\target = "web_prod"
+        \\snap_id = "cp-1"
         \\cid = 3
         \\vcpus = 4
         \\ram_mb = 512
@@ -478,9 +442,11 @@ test "snapshot/memory: DSX-048 rejects wrapping gpa_off & misaligned base" {
         \\saved_pages = 18
     ;
     const meta = parseSnapMetadata(sample);
-    try testing.expectEqual(@as(usize, 3), meta.cid);
-    try testing.expectEqual(@as(usize, 4), meta.vcpus);
-    try testing.expectEqual(@as(usize, 512), meta.ram_mb);
-    try testing.expectEqual(@as(u32, 40), meta.pcpu_quota_pct);
-    try testing.expectEqual(@as(usize, 18), meta.saved_pages);
+    try t.expectEqualStrings("web_prod", meta.target);
+    try t.expectEqualStrings("cp-1", meta.snap_id);
+    try t.expectEqual(@as(usize, 3), meta.cid);
+    try t.expectEqual(@as(usize, 4), meta.vcpus);
+    try t.expectEqual(@as(usize, 512), meta.ram_mb);
+    try t.expectEqual(@as(u32, 40), meta.pcpu_quota_pct);
+    try t.expectEqual(@as(usize, 18), meta.saved_pages);
 }

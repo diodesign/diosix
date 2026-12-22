@@ -4,13 +4,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const api = @import("api.zig");
 const common = @import("common.zig");
 const net_http = @import("net/http.zig");
 const pkg = @import("pkg.zig");
 const sysconfig = @import("sysconfig.zig");
 pub const cache = @import("dns/cache.zig");
+pub const canary_cli = @import("dns/canary.zig");
 pub const fanout = @import("dns/fanout.zig");
 pub const inspect = @import("dns/inspect.zig");
 pub const packet = @import("dns/packet.zig");
@@ -24,8 +24,15 @@ pub const transport = @import("dns/transport.zig");
 
 fn cliFail(msg: []const u8) void {
     common.printFmt("Error: {s}\n", .{msg});
-    if (!builtin.is_test) std.process.exit(1);
+    common.failExit();
 }
+
+const ServeFlag = enum {
+    @"--bind",
+    @"--dev",
+    @"--port",
+    @"--daemon",
+};
 
 const DnsSubcmd = enum {
     serve,
@@ -120,16 +127,31 @@ fn cmdAllow(
     var csv: ?[]const u8 = null;
     for (args) |a| {
         const s = std.mem.span(a);
-        if (std.mem.startsWith(u8, s, "-")) continue;
-        if (pos_count == 0) target = s else if (pos_count == 1) csv = s;
+        if (common.isJsonFlag(s)) continue;
+        if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            common.failExit();
+            return;
+        }
+        if (pos_count == 0) {
+            target = s;
+        } else if (pos_count == 1) {
+            csv = s;
+        } else {
+            common.printFmt("Error: Unexpected argument '{s}'.\n", .{s});
+            common.failExit();
+            return;
+        }
         pos_count += 1;
     }
     const tgt = target orelse {
         common.printStr("Usage: dsx dns allow <vm|cid|*> <*|none|csv>\n");
+        common.failExit();
         return;
     };
     const domains = csv orelse {
         common.printStr("Usage: dsx dns allow <vm|cid|*> <*|none|csv>\n");
+        common.failExit();
         return;
     };
     var key_buf: [24]u8 = undefined;
@@ -138,7 +160,7 @@ fn cmdAllow(
     else blk: {
         const cid = pkg.resolveChildTargetCid(tgt) orelse {
             common.printFmt("Error: Unknown child VM '{s}'.\n", .{tgt});
-            if (!builtin.is_test) std.process.exit(1);
+            common.failExit();
             return;
         };
         break :blk std.fmt.bufPrint(&key_buf, "{d}", .{cid}) catch "0";
@@ -154,7 +176,7 @@ fn cmdAllow(
         common.printFmt("Error: Failed to save DNS policy: {s}\n", .{
             @errorName(err),
         });
-        if (!builtin.is_test) std.process.exit(1);
+        common.failExit();
         return;
     };
 
@@ -183,13 +205,29 @@ fn cmdPolicy(
     var target: ?[]const u8 = null;
     for (args) |a| {
         const s = std.mem.span(a);
-        if (!std.mem.startsWith(u8, s, "-") and target == null) target = s;
+        if (common.isJsonFlag(s)) continue;
+        if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            common.failExit();
+            return;
+        }
+        if (target == null) {
+            target = s;
+        } else {
+            common.printFmt("Error: Unexpected argument '{s}'.\n", .{s});
+            common.failExit();
+            return;
+        }
     }
     if (target) |tgt| {
         const cid = if (std.mem.eql(u8, tgt, "*"))
             @as(usize, 0)
         else
-            pkg.resolveChildTargetCid(tgt) orelse 0;
+            pkg.resolveChildTargetCid(tgt) orelse {
+                common.printFmt("Error: Unknown child VM '{s}'.\n", .{tgt});
+                common.failExit();
+                return;
+            };
         var rb: [policy.MAX_POLICY_LIST_BYTES]u8 = undefined;
         const rule = policy.lookupChildRuleBuf(
             sysconfig.DNS_POLICY_PATH,
@@ -231,87 +269,6 @@ fn cmdPolicy(
     }
 }
 
-fn cmdCanary(
-    allocator: std.mem.Allocator,
-    args: []const [*:0]const u8,
-    json_mode: bool,
-) void {
-    var add_dom: ?[]const u8 = null;
-    var rem_dom: ?[]const u8 = null;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const s = std.mem.span(args[i]);
-        if (std.mem.eql(u8, s, "--add") and i + 1 < args.len) {
-            i += 1;
-            add_dom = std.mem.span(args[i]);
-        } else if (std.mem.eql(u8, s, "--remove") and i + 1 < args.len) {
-            i += 1;
-            rem_dom = std.mem.span(args[i]);
-        }
-    }
-    if (add_dom) |d| {
-        policy.addCanaryAtPath(
-            allocator,
-            sysconfig.DNS_CANARIES_PATH,
-            sysconfig.DNS_LOCK_PATH,
-            d,
-        ) catch {
-            cliFail("Invalid or unwriteable canary domain.");
-            return;
-        };
-        if (json_mode) {
-            const de = common.escapeJsonAlloc(allocator, d) catch return;
-            defer allocator.free(de);
-            common.printFmt("{{\"ok\":true,\"added\":\"{s}\"}}\n", .{de});
-        } else {
-            common.printFmt("✓ Added canary domain '{s}'\n", .{d});
-        }
-        return;
-    }
-    if (rem_dom) |d| {
-        const removed = policy.removeCanaryAtPath(
-            allocator,
-            sysconfig.DNS_CANARIES_PATH,
-            sysconfig.DNS_LOCK_PATH,
-            d,
-        ) catch {
-            cliFail("Failed to update canary domains.");
-            return;
-        };
-        if (json_mode) {
-            const de = common.escapeJsonAlloc(allocator, d) catch return;
-            defer allocator.free(de);
-            common.printFmt(
-                "{{\"ok\":true,\"removed\":{},\"domain\":\"{s}\"}}\n",
-                .{ removed, de },
-            );
-        } else {
-            common.printFmt("Canary remove '{s}': {}\n", .{ d, removed });
-        }
-        return;
-    }
-    const list = policy.listCanariesAlloc(
-        allocator,
-        sysconfig.DNS_CANARIES_PATH,
-    ) catch return;
-    defer {
-        for (list) |it| allocator.free(it);
-        allocator.free(list);
-    }
-    if (json_mode) {
-        common.printStr("{\"canaries\":[");
-        for (list, 0..) |c, idx| {
-            if (idx > 0) common.printStr(",");
-            const ce = common.escapeJsonAlloc(allocator, c) catch continue;
-            defer allocator.free(ce);
-            common.printFmt("\"{s}\"", .{ce});
-        }
-        common.printStr("]}\n");
-    } else {
-        for (list) |c| common.printFmt("  {s}\n", .{c});
-    }
-}
-
 pub fn cmdDns(
     client: *api.DiosixClient,
     args: []const [*:0]const u8,
@@ -327,8 +284,9 @@ pub fn cmdDns(
     }
     const sub_raw = std.mem.span(args[0]);
     const sub = std.meta.stringToEnum(DnsSubcmd, sub_raw) orelse {
+        common.printFmt("Error: Unknown dns subcommand '{s}'.\n", .{sub_raw});
         printDnsUsage();
-        return;
+        return common.failExit();
     };
     switch (sub) {
         .serve => {
@@ -339,28 +297,61 @@ pub fn cmdDns(
             var i: usize = 1;
             while (i < args.len) : (i += 1) {
                 const s = std.mem.span(args[i]);
-                if (std.mem.eql(u8, s, "--bind") and i + 1 < args.len) {
-                    i += 1;
-                    bind_ip = std.mem.span(args[i]);
-                } else if (std.mem.eql(u8, s, "--dev") and i + 1 < args.len) {
-                    i += 1;
-                    dev_opt = std.mem.span(args[i]);
-                } else if (std.mem.eql(u8, s, "--port") and i + 1 < args.len) {
-                    i += 1;
-                    const ps = std.mem.span(args[i]);
-                    const pv = std.fmt.parseInt(u16, ps, 10) catch 0;
-                    if (pv == 0) return cliFail("Invalid --port value.");
-                    port = pv;
-                } else if (std.mem.eql(u8, s, "--daemon")) {
-                    daemon = true;
+                if (std.meta.stringToEnum(ServeFlag, s)) |fl| {
+                    switch (fl) {
+                        .@"--bind" => {
+                            if (i + 1 >= args.len) {
+                                return cliFail("Missing value for --bind.");
+                            }
+                            i += 1;
+                            bind_ip = std.mem.span(args[i]);
+                        },
+                        .@"--dev" => {
+                            if (i + 1 >= args.len) {
+                                return cliFail("Missing value for --dev.");
+                            }
+                            i += 1;
+                            dev_opt = std.mem.span(args[i]);
+                        },
+                        .@"--port" => {
+                            if (i + 1 >= args.len) {
+                                return cliFail("Missing value for --port.");
+                            }
+                            i += 1;
+                            const ps = std.mem.span(args[i]);
+                            const pv = std.fmt.parseInt(u16, ps, 10) catch 0;
+                            if (pv == 0) {
+                                return cliFail("Invalid --port value.");
+                            }
+                            port = pv;
+                        },
+                        .@"--daemon" => daemon = true,
+                    }
+                } else if (std.mem.startsWith(u8, s, "-")) {
+                    common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                    return common.failExit();
+                } else {
+                    common.printFmt(
+                        "Error: Unexpected argument '{s}'.\n",
+                        .{s},
+                    );
+                    return common.failExit();
                 }
             }
             server.serveDns(allocator, client, bind_ip, dev_opt, port, daemon);
         },
-        .status => cmdStatus(allocator, json_mode),
+        .status => {
+            for (args[1..]) |a| {
+                const s = std.mem.span(a);
+                if (common.isJsonFlag(s)) continue;
+                common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+                return common.failExit();
+            }
+            cmdStatus(allocator, json_mode);
+        },
         .policy => cmdPolicy(allocator, args[1..], json_mode),
         .allow => cmdAllow(allocator, args[1..], json_mode),
-        .canary => cmdCanary(allocator, args[1..], json_mode),
+        .canary => canary_cli.cmdCanary(allocator, args[1..], json_mode),
         .query => transport.runCliQuery(allocator, args[1..], json_mode),
         .help, .@"--help", .@"-h" => printDnsUsage(),
     }
@@ -368,6 +359,7 @@ pub fn cmdDns(
 
 test "dns: all submodules compile cleanly" {
     _ = cache;
+    _ = canary_cli;
     _ = fanout;
     _ = packet;
     _ = policy;

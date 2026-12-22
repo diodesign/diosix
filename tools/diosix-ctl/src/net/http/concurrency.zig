@@ -69,6 +69,7 @@ pub const ConnLimiter = struct {
 
         if (self.active_total >= self.max_total) return false;
         const cap = self.limitForKey(key);
+        if (cap == 0) return false;
 
         var free_idx: ?usize = null;
         for (&self.slots, 0..) |*s, idx| {
@@ -111,15 +112,6 @@ pub const ConnLimiter = struct {
         defer self.mu.unlock();
         return self.active_total;
     }
-
-    pub fn activeForKey(self: *ConnLimiter, key: usize) usize {
-        self.mu.lock();
-        defer self.mu.unlock();
-        for (self.slots) |s| {
-            if (s.in_use and s.key == key) return s.active;
-        }
-        return 0;
-    }
 };
 
 /// Spawns a detached bounded worker thread for `func(arg)` if the limiter
@@ -157,7 +149,6 @@ test "net/http/concurrency: per-CID cap isolates noisy VM from siblings" {
     try t.expect(lim.tryAcquire(2));
     try t.expect(lim.tryAcquire(2));
     try t.expect(!lim.tryAcquire(2));
-    try t.expectEqual(@as(usize, 2), lim.activeForKey(2));
 
     // Sibling CID 3 and Root CID 0 remain unaffected.
     try t.expect(lim.tryAcquire(3));
@@ -171,4 +162,9 @@ test "net/http/concurrency: per-CID cap isolates noisy VM from siblings" {
     lim.release(3);
     lim.release(0);
     try t.expectEqual(@as(usize, 0), lim.activeCount());
+
+    // GAP-063: cap == 0 must return false immediately without acquiring.
+    var zero_lim = ConnLimiter{ .max_total = 4, .max_per_child_cid = 0 };
+    try t.expect(!zero_lim.tryAcquire(2));
+    try t.expectEqual(@as(usize, 0), zero_lim.activeCount());
 }

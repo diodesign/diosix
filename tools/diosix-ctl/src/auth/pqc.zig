@@ -15,7 +15,6 @@ const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 pub const DEFAULT_PQC_KEY_FILENAME = "passkey_mldsa87";
 pub const SEAL_KEY_FILENAME = seal.SEAL_KEY_FILENAME;
 pub const AUTH_SIGN_DOMAIN = "diosix-auth-sign-v1:";
-pub const MAX_SEED_FILE_BYTES: usize = 4096;
 pub const CHALLENGE_TTL_SEC: i64 = 120;
 pub const CHALLENGE_LOCK_PATH = "/run/diosix/auth-challenge.lock";
 pub const MAX_CHALLENGE_STATE_BYTES: usize = 512;
@@ -43,9 +42,34 @@ const SignOption = enum {
     @"--key",
     @"-k",
     @"--passphrase",
+    @"--passphrase-stdin",
+    @"--stdin",
     @"--json",
     @"-j",
 };
+
+/// Reads a single passphrase line from stdin into `buf`, stripping trailing
+/// CR/LF. Caller MUST `secureZero` `buf` after use.
+pub fn readPassphraseFromStdin(buf: []u8) ![]const u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = std.os.linux.read(
+            std.os.linux.STDIN_FILENO,
+            buf[n..].ptr,
+            1,
+        );
+        const s: isize = @bitCast(rc);
+        if (s < 0) {
+            if (std.os.linux.errno(rc) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (s == 0 or buf[n] == '\n') break;
+        n += 1;
+    }
+    while (n > 0 and buf[n - 1] == '\r') n -= 1;
+    if (n == 0) return error.EmptyPassphrase;
+    return buf[0..n];
+}
 
 fn buildSeedFromEntropy(out_seed: *[MLDSA87.seed_length]u8) !void {
     try common.generateEntropyBytes(out_seed);
@@ -197,7 +221,7 @@ pub fn cmdAuthSign(
     defer alloc.free(def_key);
 
     var key_path: []const u8 = def_key;
-    var passphrase_arg: ?[]const u8 = null;
+    var read_stdin_pass = false;
     var challenge: ?[]const u8 = null;
     var json_mode = initial_json;
     var i: usize = 1;
@@ -205,24 +229,36 @@ pub fn cmdAuthSign(
         const s = std.mem.span(args[i]);
         if (std.meta.stringToEnum(SignOption, s)) |opt| {
             switch (opt) {
-                .@"--key", .@"-k" => if (i + 1 < args.len) {
+                .@"--key", .@"-k" => {
+                    if (i + 1 >= args.len) {
+                        common.printStr("Error: '--key' requires a path.\n");
+                        return common.failExit();
+                    }
                     i += 1;
                     key_path = std.mem.span(args[i]);
                 },
-                .@"--passphrase" => if (i + 1 < args.len) {
-                    i += 1;
-                    passphrase_arg = std.mem.span(args[i]);
+                .@"--passphrase" => {
+                    common.printStr(
+                        "Error: '--passphrase' on argv is forbidden " ++
+                            "(exposes secrets in /proc/cmdline). Use " ++
+                            "'--stdin' or DIOSIX_PASSKEY_PASSPHRASE.\n",
+                    );
+                    return common.failExit();
                 },
+                .@"--passphrase-stdin", .@"--stdin" => read_stdin_pass = true,
                 .@"--json", .@"-j" => json_mode = true,
             }
-        } else if (!std.mem.startsWith(u8, s, "-") and challenge == null) {
+        } else if (std.mem.startsWith(u8, s, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return common.failExit();
+        } else if (challenge == null) {
             challenge = s;
         }
     }
     const chal = challenge orelse {
         common.printStr(
             "Usage: dsx auth sign <challenge> [--key <path>] " ++
-                "[--passphrase <str>] [--json]\n",
+                "[--stdin] [--json]\n",
         );
         return common.failExit();
     };
@@ -232,6 +268,16 @@ pub fn cmdAuthSign(
         );
         return common.failExit();
     }
+
+    var stdin_pass_buf: [256]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &stdin_pass_buf);
+    const passphrase_arg: ?[]const u8 = if (read_stdin_pass)
+        readPassphraseFromStdin(&stdin_pass_buf) catch {
+            common.printStr("Error: Failed to read passphrase from stdin.\n");
+            return common.failExit();
+        }
+    else
+        null;
 
     var seed: [MLDSA87.seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &seed);
@@ -277,42 +323,65 @@ pub fn cmdAuthVerify(
     entries: []const passkey.PasskeyEntry,
     initial_json: bool,
 ) !void {
-    if (args.len < 2) {
+    var json_mode = initial_json;
+    var sig_hex_opt: ?[]const u8 = null;
+    var challenge_override: ?[]const u8 = null;
+    var policy: passkey.VerifyPolicy = .pqc_only;
+    var idx: usize = 1;
+    while (idx < args.len) : (idx += 1) {
+        const span = std.mem.span(args[idx]);
+        if (std.meta.stringToEnum(AuthVerifyOption, span)) |opt| {
+            switch (opt) {
+                .@"--challenge", .@"-c" => {
+                    if (idx + 1 >= args.len) {
+                        common.printStr(
+                            "Error: '--challenge' requires a value.\n",
+                        );
+                        return common.failExit();
+                    }
+                    idx += 1;
+                    challenge_override = std.mem.span(args[idx]);
+                },
+                .@"--policy" => {
+                    if (idx + 1 >= args.len) {
+                        common.printStr(
+                            "Error: '--policy' requires pqc|cnsa|any.\n",
+                        );
+                        return common.failExit();
+                    }
+                    idx += 1;
+                    const pv = std.mem.span(args[idx]);
+                    const pc = std.meta.stringToEnum(PolicyChoice, pv) orelse {
+                        common.printFmt(
+                            "Error: Invalid '--policy' '{s}' " ++
+                                "(expected pqc|cnsa|any).\n",
+                            .{pv},
+                        );
+                        return common.failExit();
+                    };
+                    policy = switch (pc) {
+                        .pqc => .pqc_only,
+                        .cnsa => .cnsa_transition,
+                        .any => .any_enrolled,
+                    };
+                },
+                .@"--allow-classical" => policy = .any_enrolled,
+                .@"--json", .@"-j" => json_mode = true,
+            }
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
+        } else if (sig_hex_opt == null) {
+            sig_hex_opt = span;
+        }
+    }
+    const sig_hex = sig_hex_opt orelse {
         common.printStr(
             "Usage: dsx auth verify <signature-hex> " ++
                 "[--challenge <str>] [--policy pqc|cnsa|any] [--json]\n",
         );
         return common.failExit();
-    }
-    var json_mode = initial_json;
-    const sig_hex = std.mem.span(args[1]);
-    var challenge_override: ?[]const u8 = null;
-    var policy: passkey.VerifyPolicy = .pqc_only;
-    var idx: usize = 2;
-    while (idx < args.len) : (idx += 1) {
-        const span = std.mem.span(args[idx]);
-        if (std.meta.stringToEnum(AuthVerifyOption, span)) |opt| {
-            switch (opt) {
-                .@"--challenge", .@"-c" => if (idx + 1 < args.len) {
-                    idx += 1;
-                    challenge_override = std.mem.span(args[idx]);
-                },
-                .@"--policy" => if (idx + 1 < args.len) {
-                    idx += 1;
-                    const pv = std.mem.span(args[idx]);
-                    if (std.meta.stringToEnum(PolicyChoice, pv)) |pc| {
-                        policy = switch (pc) {
-                            .pqc => .pqc_only,
-                            .cnsa => .cnsa_transition,
-                            .any => .any_enrolled,
-                        };
-                    }
-                },
-                .@"--allow-classical" => policy = .any_enrolled,
-                .@"--json", .@"-j" => json_mode = true,
-            }
-        }
-    }
+    };
 
     const stored = consumeChallengeStateAlloc(allocator) catch {
         common.printStr(
@@ -409,29 +478,21 @@ test "auth/pqc: DSX-037 sealed seed, hedged sig & mandatory domain sep" {
             .pqc_only,
         ),
     );
-
-    // DSX-037: bare challenge (without AUTH_SIGN_DOMAIN) MUST fail even under
-    // `.any_enrolled` for classical Ed25519 keys.
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const ed_kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x31));
-    var ed_b64: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
-    const ed_b64_s = passkey.encodeOpenSshEd25519BlobBase64(
-        ed_kp.public_key.toBytes(),
-        &ed_b64,
-    );
-    const ed_line = try alloc.print("ssh-ed25519 {s} ed@host\n", .{ed_b64_s});
+    const Ed = std.crypto.sign.Ed25519;
+    const kp = try Ed.KeyPair.generateDeterministic(@splat(0x31));
+    var b64: [passkey.ED25519_WIRE_B64_LEN]u8 = undefined;
+    const ed_line = try alloc.print("ssh-ed25519 {s} e\n", .{
+        passkey.encodeOpenSshEd25519BlobBase64(kp.public_key.toBytes(), &b64),
+    });
     defer alloc.free(ed_line);
     const ed_n = passkey.parseAuthorizedPasskeys(ed_line, &entries);
-    const bare_sig = try ed_kp.sign(chal, null);
     var bare_hex: [passkey.ED25519_SIG_HEX_LEN]u8 = undefined;
-    _ = common.bytesToHex(&bare_sig.toBytes(), &bare_hex);
-    try t.expect(
-        (try verifyDomainSeparatedChallenge(
-            alloc,
-            entries[0..ed_n],
-            chal,
-            &bare_hex,
-            .any_enrolled,
-        )) == null,
-    );
+    _ = common.bytesToHex(&(try kp.sign(chal, null)).toBytes(), &bare_hex);
+    try t.expect((try verifyDomainSeparatedChallenge(
+        alloc,
+        entries[0..ed_n],
+        chal,
+        &bare_hex,
+        .any_enrolled,
+    )) == null);
 }

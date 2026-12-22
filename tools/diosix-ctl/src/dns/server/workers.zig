@@ -117,11 +117,12 @@ fn handleTcpDnsClient(
 
     var resp_buf: [packet.MAX_UDP_PACKET]u8 = undefined;
     const tw_before = rt.stats.tripwires_fired.load(.acquire);
-    const resp = server.processWireQuery(
+    const resp = server.processWireQueryWithTransport(
         rt,
         req_buf[0..msg_len],
         caller.cid,
         caller.via_router_eth0,
+        true,
         &resp_buf,
     ) orelse return;
     const rlen_u16: u16 = @intCast(resp.len);
@@ -251,8 +252,7 @@ pub fn serveDns(
     }
     const req_ip = ssh.parseIpv4(bind_ip) orelse {
         common.printFmt("Error: Invalid --bind IPv4 '{s}'.\n", .{bind_ip});
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return common.failExit();
     };
     const is_router = dns_cache.detectSelfRouterMode(client);
     const target = resolveDnsBindTarget(
@@ -265,8 +265,7 @@ pub fn serveDns(
         common.printFmt("dns serve bind target failed: {s}\n", .{
             @errorName(err),
         });
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return common.failExit();
     };
     const udp_fd = transport.bindUdpOnAddr(
         port,
@@ -276,7 +275,7 @@ pub fn serveDns(
         common.printFmt("dns serve UDP :{d} failed: {s}\n", .{
             port, @errorName(err),
         });
-        return;
+        return common.failExit();
     };
     const tcp_fd = net_http.peer.bindTcpOnAddr(
         port,
@@ -287,7 +286,7 @@ pub fn serveDns(
         common.printFmt("dns serve TCP :{d} failed: {s}\n", .{
             port, @errorName(err),
         });
-        return;
+        return common.failExit();
     };
     if (daemon) {
         const am_child = net_http.daemonizeDualServer(
@@ -298,7 +297,8 @@ pub fn serveDns(
         ) catch {
             _ = linux.close(udp_fd);
             _ = linux.close(tcp_fd);
-            return;
+            common.printStr("Error: dns serve daemonize failed.\n");
+            return common.failExit();
         };
         if (!am_child) return;
     } else {

@@ -11,63 +11,107 @@ const sysconfig = @import("../sysconfig.zig");
 const disk = @import("../storage/disk.zig");
 const fetch_mod = @import("fetch.zig");
 const import_mod = @import("import.zig");
+const verify_mod = @import("verify.zig");
 
-pub const cmdImageImport = import_mod.cmdImageImport;
-pub const buildWgetArgv = fetch_mod.buildWgetArgv;
-pub const buildCurlArgv = fetch_mod.buildCurlArgv;
-pub const fetchRemoteFile = fetch_mod.fetchRemoteFile;
-pub const fetchDevBootServerHttp = fetch_mod.fetchDevBootServerHttp;
+pub const PullResult = struct {
+    sha256: [catalog.SHA256_HEX_LEN]u8 = @splat('0'),
+    sha384: [catalog.SHA384_HEX_LEN]u8 = @splat('0'),
+    verified: bool = false,
+    sha256_verified: bool = false,
+    sha384_verified: bool = false,
+};
 
-/// Pulls or stages an image and verifies its SHA-256 or SHA-384 digest
-/// unconditionally (DSX-018: zero bypasses for built-in ELFs).
-pub fn pullRemoteOrStageImage(
+fn createCsprngStageFile(
+    allocator: std.mem.Allocator,
+    dest_path: []const u8,
+) ![:0]u8 {
+    var rnd: [8]u8 = undefined;
+    try common.generateEntropyBytes(&rnd);
+    var rhex: [16]u8 = undefined;
+    _ = common.bytesToHex(&rnd, &rhex);
+    const tmp_z = try allocator.printSentinel(
+        "{s}.part.{s}",
+        .{ dest_path, &rhex },
+        0,
+    );
+    errdefer allocator.free(tmp_z);
+    if (tmp_z.len >= common.MAX_PATH_LEN) return error.PathTooLong;
+
+    const fd_rc = linux.open(
+        tmp_z.ptr,
+        .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        },
+        0o600,
+    );
+    const fd_s: isize = @bitCast(fd_rc);
+    if (fd_s < 0) return error.WriteFailed;
+    _ = linux.close(@intCast(fd_s));
+    return tmp_z;
+}
+
+/// Pulls or stages an image via a CSPRNG `O_CREAT | O_EXCL | O_NOFOLLOW` temp
+/// file, verifies its digest in a single streaming `O_NOFOLLOW` + `S_ISREG`
+/// pass (up to `MAX_MEDIA_FILE_SIZE`), and atomically commits to `dest_path`.
+pub fn pullRemoteOrStageImageDetailed(
     url: []const u8,
     dest_path: []const u8,
     expected_digest: ?[]const u8,
     allow_unverified: bool,
     quiet: bool,
-) !bool {
+) !PullResult {
     if (!catalog.isValidUrl(url)) return error.InvalidUrl;
-
     if (expected_digest) |dig| {
         if (!catalog.isValidDigestHex(dig)) return error.InvalidChecksum;
     } else if (!allow_unverified) {
         return error.MissingExpectedChecksum;
     }
+    var dest_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const dest_z = common.toPathZ(dest_path, &dest_z_buf) orelse
+        return error.PathTooLong;
 
     if (!quiet) {
         common.printFmt("==> Pulling image from {s} ...\n", .{url});
     }
 
     const allocator = std.heap.page_allocator;
-    const tmp_z = try allocator.printSentinel("{s}.part", .{dest_path}, 0);
+    const tmp_z = try createCsprngStageFile(allocator, dest_path);
     defer allocator.free(tmp_z);
-    if (tmp_z.len >= common.MAX_PATH_LEN) return error.PathTooLong;
-    const tmp_path: []const u8 = tmp_z;
-
-    fetchRemoteFile(url, tmp_z.ptr) catch |err| {
+    var committed = false;
+    defer if (!committed) {
         _ = linux.unlink(tmp_z.ptr);
-        return err;
     };
 
-    const content = common.readBinaryFile(
-        tmp_path,
-        common.MAX_ELF_FILE_SIZE * 4,
-    ) catch |err| {
-        _ = linux.unlink(tmp_z.ptr);
-        return err;
-    };
-    defer common.unmapBinaryFile(content);
+    try fetch_mod.fetchRemoteFile(url, tmp_z.ptr);
 
-    var digest_verified = false;
+    const fd = try fetch_mod.openRegularFileNoFollowStrict(
+        tmp_z,
+        common.MAX_MEDIA_FILE_SIZE,
+    );
+    defer _ = linux.close(fd);
+
+    var res = PullResult{};
+    try verify_mod.hashFdDualHex(
+        fd,
+        common.MAX_MEDIA_FILE_SIZE,
+        &res.sha256,
+        &res.sha384,
+    );
+
     if (expected_digest) |dig| {
-        if (!catalog.verifyDigestHex(content, dig)) {
-            _ = linux.unlink(tmp_z.ptr);
-            return error.ChecksumMismatch;
+        try verify_mod.checkComputedDigest(res.sha256, res.sha384, dig);
+        res.verified = true;
+        if (dig.len == catalog.SHA384_HEX_LEN) {
+            res.sha384_verified = true;
+        } else {
+            res.sha256_verified = true;
         }
-        digest_verified = true;
         if (!quiet) {
-            const alg: []const u8 = if (dig.len == catalog.SHA384_HEX_LEN)
+            const alg: []const u8 = if (res.sha384_verified)
                 "SHA-384"
             else
                 "SHA-256";
@@ -78,9 +122,46 @@ pub fn pullRemoteOrStageImage(
         }
     }
 
-    try common.writeFile(dest_path, content);
-    _ = linux.unlink(tmp_z.ptr);
-    return digest_verified;
+    var dst_st: linux.Statx = undefined;
+    const dsx: isize = @bitCast(linux.statx(
+        linux.AT.FDCWD,
+        dest_z.ptr,
+        linux.AT.SYMLINK_NOFOLLOW,
+        .{ .TYPE = true },
+        &dst_st,
+    ));
+    if (dsx == 0 and
+        (!dst_st.mask.TYPE or !linux.S.ISREG(@as(linux.mode_t, dst_st.mode))))
+    {
+        return error.SymlinkNotAllowed;
+    }
+
+    _ = linux.fchmod(fd, 0o644);
+    _ = linux.fsync(fd);
+    if (@as(isize, @bitCast(linux.rename(tmp_z.ptr, dest_z.ptr))) < 0) {
+        return error.WriteFailed;
+    }
+    committed = true;
+    return res;
+}
+
+/// Pulls or stages an image and verifies its SHA-256 or SHA-384 digest
+/// unconditionally (DSX-018: zero bypasses for built-in ELFs).
+pub fn pullRemoteOrStageImage(
+    url: []const u8,
+    dest_path: []const u8,
+    expected_digest: ?[]const u8,
+    allow_unverified: bool,
+    quiet: bool,
+) !bool {
+    const res = try pullRemoteOrStageImageDetailed(
+        url,
+        dest_path,
+        expected_digest,
+        allow_unverified,
+        quiet,
+    );
+    return res.verified;
 }
 
 pub fn cmdImagePull(
@@ -174,6 +255,9 @@ pub fn cmdImagePull(
                 .{ span, exe_name },
             );
             return common.failExit();
+        } else {
+            common.printFmt("Error: Unexpected argument '{s}'.\n", .{span});
+            return common.failExit();
         }
     }
 
@@ -250,43 +334,37 @@ pub fn cmdImagePull(
         return common.failExit();
     }
 
-    const dig_verified = pullRemoteOrStageImage(
+    const pull_res = pullRemoteOrStageImageDetailed(
         resolved_url,
         dest_path,
         verify_dig,
         allow_unverified,
         json_flag,
     ) catch |err| {
-        if (err == error.Interrupted) {
-            common.printStr("\nAborted image pull (interrupted by signal).\n");
-        } else if (err == error.ChecksumMismatch) {
-            common.printStr(
+        switch (err) {
+            error.Interrupted => common.printStr(
+                "\nAborted image pull (interrupted by signal).\n",
+            ),
+            error.ChecksumMismatch => common.printStr(
                 "Error: Cryptographic checksum verification failed!\n",
-            );
-        } else if (err == error.InsecureUrl) {
-            common.printStr(
+            ),
+            error.InsecureUrl => common.printStr(
                 "Error: Plaintext http:// image downloads are rejected.\n",
-            );
-        } else {
-            common.printFmt(
+            ),
+            error.FileTooLarge => common.printStr(
+                "Error: Downloaded image exceeds maximum media size limit.\n",
+            ),
+            error.SymlinkNotAllowed => common.printStr(
+                "Error: Image staging refused symlink target or source.\n",
+            ),
+            else => common.printFmt(
                 "Error: Failed to download '{s}'. Verify HTTPS connectivity " ++
                     "and mirror URL in /etc/diosix/catalog.toml.\n",
                 .{resolved_url},
-            );
+            ),
         }
         return common.failExit();
     };
-
-    var sha_hex: [catalog.SHA256_HEX_LEN]u8 = @splat('0');
-    var sha384_hex: [catalog.SHA384_HEX_LEN]u8 = @splat('0');
-    if (common.readBinaryFile(
-        dest_path,
-        common.MAX_ELF_FILE_SIZE * 4,
-    )) |stored| {
-        defer common.unmapBinaryFile(stored);
-        _ = catalog.computeSha256Hex(stored, &sha_hex);
-        _ = catalog.computeSha384Hex(stored, &sha384_hex);
-    } else |_| {}
 
     if (json_flag) {
         const safe_name = try common.escapeJsonAlloc(allocator, filename);
@@ -296,29 +374,32 @@ pub fn cmdImagePull(
         common.printFmt(
             "{{\"status\":\"ok\",\"image\":\"{s}\",\"path\":\"{s}\"," ++
                 "\"sha256\":\"{s}\",\"sha384\":\"{s}\"," ++
-                "\"sha256_verified\":{s},\"verified\":{s}}}\n",
+                "\"sha256_verified\":{s},\"sha384_verified\":{s}," ++
+                "\"verified\":{s}}}\n",
             .{
                 safe_name,
                 safe_path,
-                &sha_hex,
-                &sha384_hex,
-                if (dig_verified) "true" else "false",
-                if (dig_verified) "true" else "false",
+                &pull_res.sha256,
+                &pull_res.sha384,
+                if (pull_res.sha256_verified) "true" else "false",
+                if (pull_res.sha384_verified) "true" else "false",
+                if (pull_res.verified) "true" else "false",
             },
         );
     } else {
-        const suffix = if (dig_verified) ", verified" else ", unverified";
+        const suffix = if (pull_res.verified) ", verified" else ", unverified";
         common.printFmt(
             "✓ Pulled '{s}' -> {s} (SHA-384: {s}...{s})\n",
-            .{ filename, dest_path, sha384_hex[0..16], suffix },
+            .{ filename, dest_path, pull_res.sha384[0..16], suffix },
         );
     }
 }
 
-test "image_pull: DSX-018 no ELF bypass, HTTPS-only, zero redirects" {
+test "image_pull: DSX-018 CSPRNG stage, verified alg flags & no ELF bypass" {
     std.testing.refAllDecls(@This());
     _ = fetch_mod;
     _ = import_mod;
+    _ = verify_mod;
     const t = std.testing;
 
     try t.expectError(
@@ -340,7 +421,6 @@ test "image_pull: DSX-018 no ELF bypass, HTTPS-only, zero redirects" {
         pullRemoteOrStageImage("https://ok/a.elf", "/tmp/o", null, false, true),
     );
 
-    // Tampered ELF magic must NEVER bypass SHA-256 or SHA-384 verification.
     const td = ".zig-cache/test-dsx018-pull";
     common.ensureDirRecursive(td);
     defer @import("../charter/bundle/reader.zig").unlinkTree(td);
@@ -362,12 +442,27 @@ test "image_pull: DSX-018 no ELF bypass, HTTPS-only, zero redirects" {
     );
     var good_256: [catalog.SHA256_HEX_LEN]u8 = undefined;
     _ = catalog.computeSha256Hex(elf, &good_256);
-    try t.expect(
-        try pullRemoteOrStageImage(url, dst, &good_256, false, true),
+    const r256 = try pullRemoteOrStageImageDetailed(
+        url,
+        dst,
+        &good_256,
+        false,
+        true,
     );
+    try t.expect(
+        r256.verified and r256.sha256_verified and !r256.sha384_verified,
+    );
+
     var good_384: [catalog.SHA384_HEX_LEN]u8 = undefined;
     _ = catalog.computeSha384Hex(elf, &good_384);
+    const r384 = try pullRemoteOrStageImageDetailed(
+        url,
+        dst,
+        &good_384,
+        false,
+        true,
+    );
     try t.expect(
-        try pullRemoteOrStageImage(url, dst, &good_384, false, true),
+        r384.verified and r384.sha384_verified and !r384.sha256_verified,
     );
 }

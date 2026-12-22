@@ -215,6 +215,19 @@ pub fn applyMacAntiSpoofChain(
     }
 }
 
+pub fn flushConntrack(exec: ExecHooks, z_ip: [*:0]const u8) void {
+    if (resolveBinWithHooks(exec, &CONNTRACK_BINS)) |ct_bin| {
+        const ct_src = [_:null]?[*:0]const u8{
+            ct_bin.ptr, "-D", "-s", z_ip, null,
+        };
+        const ct_dst = [_:null]?[*:0]const u8{
+            ct_bin.ptr, "-D", "-d", z_ip, null,
+        };
+        _ = exec.run(&ct_src);
+        _ = exec.run(&ct_dst);
+    }
+}
+
 /// Immediately severs active `ESTABLISHED,RELATED` sessions on WAN revocation
 /// via priority `FORWARD` `DROP` rules AND `conntrack -D` flushing (`DSX-041`).
 pub fn applyRevokeDropAndConntrack(
@@ -254,16 +267,7 @@ pub fn applyRevokeDropAndConntrack(
         return error.FirewallRuleFailed;
     }
 
-    if (resolveBinWithHooks(exec, &CONNTRACK_BINS)) |ct_bin| {
-        const ct_src = [_:null]?[*:0]const u8{
-            ct_bin.ptr, "-D", "-s", z_ip, null,
-        };
-        const ct_dst = [_:null]?[*:0]const u8{
-            ct_bin.ptr, "-D", "-d", z_ip, null,
-        };
-        _ = exec.run(&ct_src);
-        _ = exec.run(&ct_dst);
-    }
+    flushConntrack(exec, z_ip);
 }
 
 pub fn applyPermanentArpNeighbor(

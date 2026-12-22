@@ -8,11 +8,19 @@ const api = @import("api.zig");
 const common = @import("common.zig");
 const manifest = @import("manifest.zig");
 const firewall = @import("net/firewall.zig");
+const policy = @import("net/policy.zig");
 
 pub const applyHostFirewall = firewall.applyHostFirewall;
 pub const updateManifestNetHeaders = firewall.updateManifestNetHeaders;
 pub const transitionGuestRoute = firewall.transitionGuestRoute;
 pub const applyVmNetConfig = firewall.applyVmNetConfig;
+
+pub const NetMode = policy.NetMode;
+pub const parseNetMode = policy.parseNetMode;
+pub const inferDomainNetMode = policy.inferDomainNetMode;
+pub const NetPolicyState = policy.NetPolicyState;
+pub const extractManifestNetPolicy = policy.extractManifestNetPolicy;
+pub const resolveUpstreamCid = policy.resolveUpstreamCid;
 
 const CID_FIRST_CHILD = common.CID_FIRST_CHILD;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
@@ -23,116 +31,6 @@ const printApiError = common.printApiError;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 const matchTarget = common.matchTarget;
-
-pub const NetMode = enum {
-    none,
-    local,
-    wan,
-    router,
-
-    pub fn asStr(self: NetMode) []const u8 {
-        return switch (self) {
-            .none => "none",
-            .local => "local",
-            .wan => "wan",
-            .router => "router",
-        };
-    }
-};
-
-const NetModeAlias = enum {
-    none,
-    isolated,
-    airgap,
-    off,
-    local,
-    host,
-    internal,
-    wan,
-    internet,
-    external,
-    router,
-    gateway,
-    filter,
-};
-
-pub fn parseNetMode(str: []const u8) ?NetMode {
-    const alias = std.meta.stringToEnum(NetModeAlias, str) orelse return null;
-    return switch (alias) {
-        .none, .isolated, .airgap, .off => .none,
-        .local, .host, .internal => .local,
-        .wan, .internet, .external => .wan,
-        .router, .gateway, .filter => .router,
-    };
-}
-
-const IsolatedDomain = enum {
-    @"vault-domain",
-    vault,
-};
-
-pub fn inferDomainNetMode(dom: manifest.DomainSpec) NetMode {
-    for (dom.provides.items) |offer| {
-        if (std.mem.startsWith(u8, offer.service, "net.")) return .router;
-    }
-    for (dom.routes.items) |route| {
-        if (std.mem.startsWith(u8, route.require_pattern, "net.")) return .wan;
-    }
-    if (std.meta.stringToEnum(IsolatedDomain, dom.name) != null) {
-        return .none;
-    }
-    return .local;
-}
-
-pub const NetPolicyState = struct {
-    mode: NetMode = .local,
-    upstream_cid: usize = 0,
-};
-
-pub fn extractManifestNetPolicy(content: []const u8) NetPolicyState {
-    var state = NetPolicyState{};
-    var lines = std.mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |raw_line| {
-        const line = common.trimWhitespace(raw_line);
-        if (std.mem.startsWith(u8, line, "# diosix-net-mode:")) {
-            const val = common.trimWhitespace(line["# diosix-net-mode:".len..]);
-            if (parseNetMode(val)) |m| state.mode = m;
-        } else if (std.mem.startsWith(u8, line, "# diosix-net-upstream-cid:")) {
-            const val = common.trimWhitespace(
-                line["# diosix-net-upstream-cid:".len..],
-            );
-            state.upstream_cid = std.fmt.parseInt(usize, val, 10) catch 0;
-        }
-    }
-    return state;
-}
-
-const ParentViaAlias = enum {
-    parent,
-    root,
-    @"0",
-    @"1",
-};
-
-pub fn resolveUpstreamCid(via_str: []const u8) ?usize {
-    if (via_str.len == 0 or
-        std.meta.stringToEnum(ParentViaAlias, via_str) != null)
-    {
-        return 0;
-    }
-    const parsed_cid = std.fmt.parseInt(usize, via_str, 10) catch 0;
-    if (readBinaryFile(GUEST_REGISTRY_PATH, MAX_MANIFEST_SIZE)) |content| {
-        defer unmapBinaryFile(content);
-        var iter = common.GuestRegistryIter.init(content);
-        while (iter.next()) |entry| {
-            if (matchTarget(via_str, parsed_cid, entry.cid, entry.name)) {
-                return entry.cid;
-            }
-        }
-    } else |_| {}
-    if (parsed_cid >= CID_FIRST_CHILD) return parsed_cid;
-    return null;
-}
 
 const ResolvedGuest = struct {
     cid: usize,
@@ -160,16 +58,18 @@ fn resolveGuestTarget(
                 const sys_cfg = common.loadRuntimeSystemConfig();
                 const ip = if (entry.ip.len > 0)
                     allocator.dupe(u8, entry.ip) catch return null
-                else
+                else if (entry.cid <= 254)
                     allocator.print(
                         "{s}{d}",
                         .{ sys_cfg.subnetPrefix(), entry.cid },
-                    ) catch return null;
+                    ) catch return null
+                else
+                    return null;
                 return .{ .cid = entry.cid, .name = n, .ip = ip };
             }
         }
     } else |_| {}
-    if (parsed_cid >= CID_FIRST_CHILD) {
+    if (parsed_cid >= CID_FIRST_CHILD and parsed_cid <= 254) {
         const sys_cfg = common.loadRuntimeSystemConfig();
         const n = allocator.dupe(u8, target_str) catch return null;
         errdefer allocator.free(n);
@@ -196,10 +96,6 @@ const NetSubcmd = enum {
     @"-h",
 };
 
-const RouteOption = enum {
-    @"--via",
-};
-
 fn printNetUsage() void {
     const exe = common.getExeName();
     printFmt(
@@ -216,7 +112,7 @@ fn printNetUsage() void {
 fn cmdNetStatus(client: *api.DiosixClient) void {
     const allocator = std.heap.page_allocator;
     const m_buf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch {
-        return printStr("Error: Out of memory reading network status.\n");
+        return failStr("Error: Out of memory reading network status.\n");
     };
     defer allocator.free(m_buf);
 
@@ -271,26 +167,28 @@ fn cmdNetStatus(client: *api.DiosixClient) void {
     if (count == 0) printStr("No child VMs running.\n");
 }
 
-fn isModeWithinSelfCeiling(parent_mode: NetMode, req_mode: NetMode) bool {
-    return switch (parent_mode) {
-        .none => req_mode == .none,
-        .local => req_mode == .none or req_mode == .local,
-        .wan, .router => true,
-    };
-}
-
-fn exitErr() void {
-    if (!@import("builtin").is_test) std.process.exit(1);
-}
-
 fn failStr(msg: []const u8) void {
     printStr(msg);
-    exitErr();
+    common.failExit();
 }
 
 fn failApi(ctx: []const u8, err: anyerror) void {
     printApiError(ctx, err);
-    exitErr();
+    common.failExit();
+}
+
+fn checkNoExtraArgs(extra: []const [*:0]const u8) bool {
+    for (extra) |a| {
+        const s = std.mem.span(a);
+        if (std.mem.startsWith(u8, s, "-")) {
+            printFmt("Error: Unknown option '{s}'.\n", .{s});
+        } else {
+            printFmt("Error: Unexpected argument '{s}'.\n", .{s});
+        }
+        common.failExit();
+        return false;
+    }
+    return true;
 }
 
 pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
@@ -300,20 +198,27 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const sub = std.meta.stringToEnum(NetSubcmd, sub_raw) orelse {
         printFmt("Error: Unknown net subcommand '{s}'.\n", .{sub_raw});
         printNetUsage();
-        return exitErr();
+        return common.failExit();
     };
-    if (sub == .status or sub == .list) return cmdNetStatus(client);
+    if (sub == .status or sub == .list) {
+        if (!checkNoExtraArgs(args[1..])) return;
+        return cmdNetStatus(client);
+    }
     if (sub == .help or sub == .@"--help" or sub == .@"-h") {
         return printNetUsage();
     }
     if (args.len < 2 or (sub == .route and args.len < 3)) {
         printNetUsage();
-        return exitErr();
+        return common.failExit();
     }
     const target_str = std.mem.span(args[1]);
+    if (std.mem.startsWith(u8, target_str, "-")) {
+        printFmt("Error: Unknown option '{s}'.\n", .{target_str});
+        return common.failExit();
+    }
     const guest = resolveGuestTarget(allocator, target_str) orelse {
         printFmt("Error: Unknown child VM '{s}'.\n", .{target_str});
-        return exitErr();
+        return common.failExit();
     };
     defer guest.deinit(allocator);
     const m_buf = allocator.alloc(u8, MAX_MANIFEST_SIZE) catch
@@ -323,23 +228,35 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const cur = extractManifestNetPolicy(m_buf[0..m_len]);
 
     if (sub == .route) {
-        var via_str: []const u8 = "";
-        var idx: usize = 2;
-        while (idx < args.len) : (idx += 1) {
-            const s = std.mem.span(args[idx]);
-            if (std.meta.stringToEnum(RouteOption, s) != null and
-                idx + 1 < args.len)
-            {
-                idx += 1;
-                via_str = std.mem.span(args[idx]);
-            } else if (!std.mem.startsWith(u8, s, "-")) {
-                via_str = s;
-            }
-        }
-        const up_cid = resolveUpstreamCid(via_str) orelse {
-            printFmt("Error: Unknown router VM '{s}'.\n", .{via_str});
-            return exitErr();
+        const via_str = policy.parseRouteViaArg(args[2..]) catch |e| {
+            return switch (e) {
+                error.MissingViaTarget, error.MissingViaValue => failStr(
+                    "Error: --via requires an active router VM or 'parent'.\n",
+                ),
+                error.UnknownOption => failStr(
+                    "Error: Unknown option for 'net route'.\n",
+                ),
+                error.UnexpectedArgument => failStr(
+                    "Error: Unexpected extra argument for 'net route'.\n",
+                ),
+            };
         };
+        const up_cid = resolveUpstreamCid(via_str) orelse {
+            printFmt(
+                "Error: '{s}' is not an active router VM (or 'parent').\n",
+                .{via_str},
+            );
+            return common.failExit();
+        };
+        if (up_cid >= CID_FIRST_CHILD and
+            !policy.isActiveRouterVmAtPath(GUEST_REGISTRY_PATH, up_cid))
+        {
+            printFmt(
+                "Error: Target CID {d} is not an active router VM.\n",
+                .{up_cid},
+            );
+            return common.failExit();
+        }
         if (up_cid == guest.cid) {
             return failStr("Error: Cannot route a VM through itself.\n");
         }
@@ -393,35 +310,45 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         }
         return;
     }
-    const mode: NetMode = if (sub == .isolate)
-        .none
-    else if (sub == .revoke or sub == .deny)
-        .local
-    else blk: {
+    const mode: NetMode = if (sub == .isolate) blk: {
+        if (!checkNoExtraArgs(args[2..])) return;
+        break :blk .none;
+    } else if (sub == .revoke or sub == .deny) blk: {
+        if (!checkNoExtraArgs(args[2..])) return;
+        break :blk .local;
+    } else blk: {
+        if (args.len > 3) {
+            if (!checkNoExtraArgs(args[3..])) return;
+        }
         const m_str = if (args.len >= 3) std.mem.span(args[2]) else "wan";
+        if (std.mem.startsWith(u8, m_str, "-")) {
+            printFmt("Error: Unknown option '{s}'.\n", .{m_str});
+            return common.failExit();
+        }
         break :blk parseNetMode(m_str) orelse {
             printFmt("Error: Invalid mode '{s}'.\n", .{m_str});
-            return exitErr();
+            return common.failExit();
         };
     };
     if (sub == .grant or sub == .allow) {
-        const self_info = client.getInfo(common.CID_SELF) catch null;
-        if (self_info) |si| {
-            if (si.has_parent != 0) {
-                const self_mbuf = try allocator.alloc(u8, MAX_MANIFEST_SIZE);
-                defer allocator.free(self_mbuf);
-                const s_pol = if (client.getManifest(
-                    common.CID_SELF,
-                    self_mbuf,
-                )) |s_len|
-                    extractManifestNetPolicy(self_mbuf[0..s_len])
-                else |_|
-                    NetPolicyState{ .mode = .none };
-                if (!isModeWithinSelfCeiling(s_pol.mode, mode)) {
-                    return failStr(
-                        "Error: Mode exceeds this VM's network ceiling.\n",
-                    );
-                }
+        // GAP-061: fail closed on getInfo(CID_SELF) error (never skip ceiling).
+        const si = client.getInfo(common.CID_SELF) catch |e| {
+            return failApi("Query VM network ceiling", e);
+        };
+        if (si.has_parent != 0) {
+            const self_mbuf = try allocator.alloc(u8, MAX_MANIFEST_SIZE);
+            defer allocator.free(self_mbuf);
+            const s_pol = if (client.getManifest(
+                common.CID_SELF,
+                self_mbuf,
+            )) |s_len|
+                extractManifestNetPolicy(self_mbuf[0..s_len])
+            else |_|
+                NetPolicyState{ .mode = .none };
+            if (!policy.isModeWithinSelfCeiling(s_pol.mode, mode)) {
+                return failStr(
+                    "Error: Mode exceeds this VM's network ceiling.\n",
+                );
             }
         }
     }
@@ -465,6 +392,7 @@ pub fn cmdNet(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 test "net: parseNetMode, inferDomainNetMode, and extractManifestNetPolicy" {
     std.testing.refAllDecls(@This());
     _ = firewall;
+    _ = policy;
     _ = @import("net/http.zig");
     const testing = std.testing;
 

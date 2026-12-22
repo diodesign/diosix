@@ -12,81 +12,15 @@ const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
 const restore = @import("snapshot/restore.zig");
 const snap_auth = @import("snapshot/auth.zig");
+const snap_io = @import("snapshot/io.zig");
 const snap_mem = @import("snapshot/memory.zig");
 
-const SNAP_EXT = ".snap";
-
-pub fn resolveSnapshotPath(
-    snap_id: []const u8,
-    out_buf: []u8,
-) ?[]const u8 {
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    const snaps_dir = sys_cfg.snapshotsDir();
-    if (!disk.isSafeNameUnderDir(snap_id, snaps_dir)) {
-        return null;
-    }
-    if (std.mem.startsWith(u8, snap_id, "/")) return snap_id;
-    if (std.mem.endsWith(u8, snap_id, SNAP_EXT)) {
-        return std.fmt.bufPrint(
-            out_buf,
-            "{s}/{s}",
-            .{ snaps_dir, snap_id },
-        ) catch null;
-    }
-    return std.fmt.bufPrint(
-        out_buf,
-        "{s}/{s}.snap",
-        .{ snaps_dir, snap_id },
-    ) catch null;
-}
-
-/// True if `dname` ends with `_<snap_id>.snap`, the name given to snapshots
-/// saved as `<vm>_<snap_id>.snap`.
-fn hasSnapSuffix(dname: []const u8, snap_id: []const u8) bool {
-    if (!std.mem.endsWith(u8, dname, SNAP_EXT)) return false;
-    const stem = dname[0 .. dname.len - SNAP_EXT.len];
-    if (!std.mem.endsWith(u8, stem, snap_id)) return false;
-    return stem.len > snap_id.len and stem[stem.len - snap_id.len - 1] == '_';
-}
-
-/// Resolves an existing snapshot file path given either `(vm_target, snap_id)`
-/// or `(null, snap_id)`, checking `<vm>_<snap_id>.snap`, `<snap_id>.snap`, and
-/// any file in `snaps_dir` ending with `_<snap_id>.snap`.
-pub fn findMatchingSnapshotPathZ(
-    snaps_dir: []const u8,
-    vm_target: ?[]const u8,
-    snap_id: []const u8,
-    out_z_buf: *[common.MAX_PATH_LEN]u8,
-) ?[:0]const u8 {
-    if (!common.isSafeIdentifier(snap_id)) return null;
-    if (vm_target) |vm| {
-        if (!common.isSafeIdentifier(vm)) return null;
-        const cand = std.mem.printSentinel(
-            out_z_buf,
-            "{s}/{s}_{s}.snap",
-            .{ snaps_dir, vm, snap_id },
-            0,
-        ) catch return null;
-        if (common.fileExistsPath(cand.ptr)) return cand;
-        return null;
-    }
-
-    var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    if (resolveSnapshotPath(snap_id, &path_buf)) |exact| {
-        if (common.toPathZ(exact, out_z_buf)) |z| {
-            if (common.fileExistsPath(z.ptr)) return z;
-        }
-    }
-
-    var reader = common.DirReader.open(snaps_dir) orelse return null;
-    defer reader.close();
-    while (reader.nextName()) |dname| {
-        if (hasSnapSuffix(dname, snap_id)) {
-            return disk.joinPathZ(out_z_buf, snaps_dir, dname);
-        }
-    }
-    return null;
-}
+const SNAP_EXT = snap_io.SNAP_EXT;
+pub const resolveSnapshotPath = snap_io.resolveSnapshotPath;
+pub const findMatchingSnapshotPathZ = snap_io.findMatchingSnapshotPathZ;
+pub const extractTargetVmFromSnapFilename =
+    snap_io.extractTargetVmFromSnapFilename;
+const hasSnapSuffix = snap_io.hasSnapSuffix;
 
 pub fn parseTargetAndSnapArgs(
     args: []const [*:0]const u8,
@@ -168,28 +102,74 @@ fn snapSave(
     }
 
     var meta = snap_mem.queryTargetVmMeta(client, target_name);
-    const live = !builtin.is_test and client.dev_fd != null and
-        meta.cid >= common.CID_FIRST_CHILD;
+    if (meta.cid < common.CID_FIRST_CHILD) {
+        common.printFmt(
+            "Error: Target VM '{s}' not found or is not a child VM.\n",
+            .{target_name},
+        );
+        return common.failExit();
+    }
+    meta.target = target_name;
+    meta.snap_id = snap_id;
+
+    restore.enforceSnapshotPolicy(allocator, client, meta.cid) catch |err| {
+        if (err != error.GuestJailed and err != error.GuestContained and
+            err != error.AirGappedVmDenied)
+        {
+            common.printApiError("Check snapshot policy", err);
+        }
+        return common.failExit();
+    };
+
+    executeSnapSave(
+        allocator,
+        client,
+        &meta,
+        target_name,
+        snap_id,
+        snap_path,
+        arch_path,
+        mem_path,
+    ) catch return common.failExit();
+
+    common.printFmt(
+        "✓ Snapshot '{s}' for VM '{s}' saved at {s} ({d} RAM pages).\n",
+        .{ snap_id, target_name, snap_path, meta.saved_pages },
+    );
+}
+
+fn executeSnapSave(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    meta: *snap_mem.SavedVmMeta,
+    target_name: []const u8,
+    snap_id: []const u8,
+    snap_path: []const u8,
+    arch_path: []const u8,
+    mem_path: []const u8,
+) !void {
+    const live = !builtin.is_test and client.dev_fd != null;
     var child_paused = false;
     defer if (live and child_paused) {
         client.snapshotOp(meta.cid, .resume_guest, null) catch {};
     };
     if (live) {
         const arch_st = try allocator.create(api.SnapshotArchState);
-        defer allocator.destroy(arch_st);
+        defer {
+            std.crypto.secureZero(u8, std.mem.asBytes(arch_st));
+            allocator.destroy(arch_st);
+        }
         arch_st.* = .{};
         const arch_bytes = std.mem.asBytes(arch_st);
         client.snapshotOp(meta.cid, .save_arch, arch_bytes) catch |err| {
             common.printApiError("Save VM architectural state", err);
-            if (!builtin.is_test) std.process.exit(1);
-            return;
+            return err;
         };
         child_paused = true;
         // DSX-048: CPU registers/secrets MUST be written mode 0o600.
-        common.writePrivateFile(arch_path, arch_bytes) catch {
+        common.writePrivateFile(arch_path, arch_bytes) catch |err| {
             common.printStr("Error: Failed to write arch snapshot file.\n");
-            if (!builtin.is_test) std.process.exit(1);
-            return;
+            return err;
         };
     }
 
@@ -201,19 +181,17 @@ fn snapSave(
         mem_path,
     ) catch |err| {
         common.printApiError("Dump VM RAM pages", err);
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return err;
     };
 
     const auth_section = snap_auth.formatHostSignedAuthSectionAlloc(
         allocator,
         snap_path,
-        &meta,
+        meta,
         null,
     ) catch |err| {
         common.printApiError("Sign snapshot manifest", err);
-        if (!builtin.is_test) std.process.exit(1);
-        return;
+        return err;
     };
     defer allocator.free(auth_section);
 
@@ -244,15 +222,10 @@ fn snapSave(
     defer allocator.free(snap_header);
 
     // DSX-048: write signed manifest with 0o600 + O_NOFOLLOW.
-    common.writePrivateFile(snap_path, snap_header) catch {
+    common.writePrivateFile(snap_path, snap_header) catch |err| {
         common.printStr("Error: Failed to write snapshot file.\n");
-        return common.failExit();
+        return err;
     };
-
-    common.printFmt(
-        "✓ Snapshot '{s}' for VM '{s}' saved at {s} ({d} RAM pages).\n",
-        .{ snap_id, target_name, snap_path, meta.saved_pages },
-    );
 }
 
 fn snapList(snaps_dir: []const u8, json_mode: bool) void {
@@ -284,10 +257,7 @@ fn snapList(snaps_dir: []const u8, json_mode: bool) void {
                 std.mem.eql(u8, dname, "..") or
                 !std.mem.endsWith(u8, dname, SNAP_EXT)) continue;
 
-            var target_vm: []const u8 = "guest";
-            if (std.mem.indexOfScalar(u8, dname, '_')) |und| {
-                target_vm = dname[0..und];
-            }
+            const target_vm = extractTargetVmFromSnapFilename(dname);
 
             if (json_mode) {
                 var full_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
@@ -443,8 +413,32 @@ pub fn cmdSnapshot(
     };
 
     var json_mode = false;
-    for (args[1..]) |arg| {
-        if (common.isJsonFlag(std.mem.span(arg))) json_mode = true;
+    if (parsed_subcmd == .list or parsed_subcmd == .ls) {
+        for (args[1..]) |arg| {
+            const span = std.mem.span(arg);
+            if (common.isJsonFlag(span)) {
+                json_mode = true;
+            } else if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt(
+                    "Error: Unknown option '{s}' for '{s} snapshot list'.\n",
+                    .{ span, exe_name },
+                );
+                return common.failExit();
+            }
+        }
+    } else if (parsed_subcmd == .restore or parsed_subcmd == .delete or
+        parsed_subcmd == .rm)
+    {
+        for (args[1..]) |arg| {
+            const span = std.mem.span(arg);
+            if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt(
+                    "Error: Unknown option '{s}' for '{s} snapshot {s}'.\n",
+                    .{ span, exe_name, subcmd },
+                );
+                return common.failExit();
+            }
+        }
     }
 
     switch (parsed_subcmd) {
@@ -467,13 +461,22 @@ test "snapshot: resolveSnapshotPath rejects traversal and resolves names" {
     try std.testing.expect(resolveSnapshotPath("../etc/passwd", &buf) == null);
 }
 
-test "snapshot: hasSnapSuffix matches only _<id>.snap names" {
-    try std.testing.expect(hasSnapSuffix("web_snap-1.snap", "snap-1"));
-    try std.testing.expect(hasSnapSuffix("a_b_snap-1.snap", "snap-1"));
-    try std.testing.expect(!hasSnapSuffix("snap-1.snap", "snap-1"));
-    try std.testing.expect(!hasSnapSuffix("web_xsnap-1.snap", "snap-1"));
-    try std.testing.expect(!hasSnapSuffix("web_snap-1.bak", "snap-1"));
-    try std.testing.expect(!hasSnapSuffix(".snap", "snap-1"));
+test "snapshot: hasSnapSuffix & extractTargetVmFromSnapFilename" {
+    const t = std.testing;
+    try t.expect(hasSnapSuffix("web_snap-1.snap", "snap-1"));
+    try t.expect(hasSnapSuffix("a_b_snap-1.snap", "snap-1"));
+    try t.expect(!hasSnapSuffix("snap-1.snap", "snap-1"));
+    try t.expect(!hasSnapSuffix("web_xsnap-1.snap", "snap-1"));
+    try t.expect(!hasSnapSuffix("web_snap-1.bak", "snap-1"));
+    try t.expect(!hasSnapSuffix(".snap", "snap-1"));
+    try t.expectEqualStrings(
+        "web_prod",
+        extractTargetVmFromSnapFilename("web_prod_snap-1.snap"),
+    );
+    try t.expectEqualStrings(
+        "guest",
+        extractTargetVmFromSnapFilename("snap-1.snap"),
+    );
 }
 
 test "snapshot: parseSnapSaveArgs handles positional and --name" {

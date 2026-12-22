@@ -95,6 +95,28 @@ pub fn isValidHttpMethod(method: []const u8) bool {
     return true;
 }
 
+fn isValidHttpVersion(v: []const u8) bool {
+    return std.mem.eql(u8, v, "HTTP/1.1") or std.mem.eql(u8, v, "HTTP/1.0");
+}
+
+pub fn parseHttpStatusLine(hdr: []const u8) !u16 {
+    const le = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
+    const status_line = hdr[0..le];
+    if (hasControlOrCrlf(status_line)) return error.InvalidHttpResponse;
+    var tok = std.mem.splitScalar(u8, status_line, ' ');
+    const ver = tok.next() orelse return error.InvalidHttpResponse;
+    const st_str = tok.next() orelse return error.InvalidHttpResponse;
+    if (!isValidHttpVersion(ver)) return error.InvalidHttpResponse;
+    if (st_str.len != 3) return error.InvalidHttpResponse;
+    for (st_str) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidHttpResponse;
+    }
+    const st = std.fmt.parseInt(u16, st_str, 10) catch
+        return error.InvalidHttpResponse;
+    if (st < 100 or st > 599) return error.InvalidHttpResponse;
+    return st;
+}
+
 pub fn parseContentLengthHeader(headers: []const u8) !?usize {
     return validateAndParseHeaders(headers);
 }
@@ -102,17 +124,32 @@ pub fn parseContentLengthHeader(headers: []const u8) !?usize {
 fn validateAndParseHeaders(headers: []const u8) !?usize {
     var cl_seen: ?usize = null;
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
-    _ = lines.next();
+    const start_line = lines.next() orelse return error.InvalidHttpHeader;
+    if (std.mem.indexOfAny(u8, start_line, "\r\n") != null) {
+        return error.InvalidHttpHeader;
+    }
     while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = common.trimWhitespace(line[0..colon]);
+        if (line.len == 0) return error.InvalidHttpHeader;
+        if (std.mem.indexOfAny(u8, line, "\r\n") != null) {
+            return error.InvalidHttpHeader;
+        }
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse
+            return error.InvalidHttpHeader;
+        const name = line[0..colon];
+        if (name.len == 0) return error.InvalidHttpHeader;
+        for (name) |c| {
+            if (c <= 0x20 or c == 0x7f) return error.InvalidHttpHeader;
+        }
         if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
             return error.UnsupportedTransferEncoding;
         }
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             if (cl_seen != null) return error.InvalidHttpHeader;
-            const val = common.trimWhitespace(line[colon + 1 ..]);
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (val.len == 0) return error.InvalidHttpHeader;
+            for (val) |c| {
+                if (!std.ascii.isDigit(c)) return error.InvalidHttpHeader;
+            }
             const parsed = std.fmt.parseInt(usize, val, 10) catch
                 return error.InvalidHttpHeader;
             cl_seen = parsed;
@@ -129,9 +166,18 @@ pub fn parseHttpRequestBuffer(
     const hdr_bytes = raw_buf[0..hdr_end];
     const line_end = std.mem.indexOf(u8, hdr_bytes, "\r\n") orelse
         hdr_bytes.len;
-    var parts = std.mem.tokenizeScalar(u8, hdr_bytes[0..line_end], ' ');
+    const req_line = hdr_bytes[0..line_end];
+    if (hasControlOrCrlf(req_line)) return error.InvalidHttpRequest;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse return error.InvalidHttpRequest;
     const target = parts.next() orelse return error.InvalidHttpRequest;
+    const version = parts.next() orelse return error.InvalidHttpRequest;
+    if (parts.next() != null) return error.InvalidHttpRequest;
+    if (!isValidHttpMethod(method)) return error.InvalidHttpRequest;
+    if (target.len == 0 or hasControlOrWhitespace(target)) {
+        return error.InvalidHttpRequest;
+    }
+    if (!isValidHttpVersion(version)) return error.InvalidHttpRequest;
     const qmark = std.mem.indexOfScalar(u8, target, '?');
     const path = if (qmark) |qi| target[0..qi] else target;
     const query = if (qmark) |qi| target[qi + 1 ..] else "";
@@ -184,7 +230,9 @@ pub fn readHttpFrame(
     var chunk: [IO_CHUNK_BYTES]u8 = undefined;
     var hdr_end_opt: ?usize = null;
     var cl_opt: ?usize = null;
-    const cap = std.math.add(usize, max_body, MAX_HEADER_BYTES) catch
+    const hdr_cap = std.math.add(usize, MAX_HEADER_BYTES, 4) catch
+        std.math.maxInt(usize);
+    const cap = std.math.add(usize, max_body, hdr_cap) catch
         std.math.maxInt(usize);
     const now_ms = common.nowMonotonicMs();
     const hdr_secs: i64 = @max(1, header_timeout_sec);
@@ -371,6 +419,39 @@ test "net/http: ARP MAC-to-CID, /etc/hosts, and HTTP framing" {
         validateAndParseHeaders(
             "POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8",
         ),
+    );
+    // GAP-063: reject bare LF/CR, leading '+', space before ':', bad versions.
+    try t.expectError(
+        error.InvalidHttpHeader,
+        validateAndParseHeaders(
+            "POST / HTTP/1.1\r\nFoo: bar\nTransfer-Encoding: chunked",
+        ),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        validateAndParseHeaders("POST / HTTP/1.1\r\nContent-Length: +4"),
+    );
+    try t.expectError(
+        error.InvalidHttpHeader,
+        validateAndParseHeaders("POST / HTTP/1.1\r\nContent-Length : 4"),
+    );
+    const bad_ver = try t.allocator.dupe(
+        u8,
+        "GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+    );
+    defer t.allocator.free(bad_ver);
+    try t.expectError(
+        error.InvalidHttpRequest,
+        parseHttpRequestBuffer(bad_ver, bad_ver.len - 4, 0),
+    );
+    const ctl_req = try t.allocator.dupe(
+        u8,
+        "GET /\x01x HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    defer t.allocator.free(ctl_req);
+    try t.expectError(
+        error.InvalidHttpRequest,
+        parseHttpRequestBuffer(ctl_req, ctl_req.len - 4, 0),
     );
     try t.expectError(
         error.InvalidHttpHeader,

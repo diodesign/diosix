@@ -42,10 +42,7 @@ const removeGuestFromRegistry = common.removeGuestFromRegistry;
 const printGuestLine = common.printGuestLine;
 
 const TargetAlias = common.TargetAlias;
-
-fn parseMemorySizeMb(s: []const u8) usize {
-    return common.parseMemorySizeMb(s);
-}
+const PAGES_PER_MB: usize = KB_PER_MB / PAGE_SIZE_KB;
 
 fn readSelfHostname(buf: *[64]u8) []const u8 {
     if (readBinaryFile("/etc/hostname", 256)) |content| {
@@ -60,7 +57,7 @@ pub fn cmdDropTrust(client: *api.DiosixClient) !void {
     printStr("Dropping hardware trust...\n");
     client.dropTrust() catch |err| {
         printApiError("Drop trust", err);
-        return;
+        return common.failExit();
     };
     printStr("Hardware trust successfully relinquished.\n");
 }
@@ -76,7 +73,7 @@ pub fn cmdList(client: *api.DiosixClient) !void {
     const default_ram: usize = 256;
     const ram_mb = if (info_res) |info|
         (if (info.self_ram_pages > 0)
-            ((info.self_ram_pages * PAGE_SIZE_KB) / KB_PER_MB)
+            (info.self_ram_pages / PAGES_PER_MB)
         else
             default_ram)
     else
@@ -146,7 +143,7 @@ pub fn cmdList(client: *api.DiosixClient) !void {
             defer unmapBinaryFile(content);
             var iter = common.GuestRegistryIter.init(content);
             while (iter.next()) |entry| {
-                const c_mb = parseMemorySizeMb(entry.ram);
+                const c_mb = common.parseMemorySizeMb(entry.ram);
                 const child_ram_str = allocator.print(
                     "{d} MB",
                     .{c_mb},
@@ -271,7 +268,12 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
         if (client.dev_fd != null and
             (client.getInfo(target_cid) catch null) == null)
         {
-            net.applyHostFirewall(target_cid, "", .none, 0) catch {};
+            net.applyHostFirewall(
+                target_cid,
+                owned_ip orelse "",
+                .none,
+                0,
+            ) catch {};
             run_policy.purgeChildLifecycleState(
                 std.heap.page_allocator,
                 target_cid,
@@ -281,7 +283,7 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
         printApiError("Stop VM", err);
         return false;
     };
-    net.applyHostFirewall(target_cid, "", .none, 0) catch {};
+    net.applyHostFirewall(target_cid, owned_ip orelse "", .none, 0) catch {};
     run_policy.purgeChildLifecycleState(std.heap.page_allocator, target_cid);
     if (owned_ip) |ip| ssh.pruneKnownHost(ip);
     removeGuestFromRegistry(target_cid);

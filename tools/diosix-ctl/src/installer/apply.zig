@@ -17,6 +17,8 @@ const sysconfig = @import("../sysconfig.zig");
 
 const copyFileIfPresent = inst_seed.copyFileIfPresent;
 const seedKeyFiles = inst_seed.seedKeyFiles;
+const attachLoopDevice = inst_seed.attachLoopDevice;
+pub const partitionSeparator = inst_seed.partitionSeparator;
 pub const seedKeyFilesFromDir = inst_seed.seedKeyFilesFromDir;
 
 const MAX_MOUNTS_BYTES: usize = 64 * 1024;
@@ -96,11 +98,10 @@ fn runSubprocessWithStdinFile(
     if (pid_signed == 0) {
         const in_res = linux.open(stdin_path_z, .{ .ACCMODE = .RDONLY }, 0);
         const in_signed: isize = @bitCast(in_res);
-        if (in_signed >= 0) {
-            const in_fd: i32 = @intCast(in_signed);
-            _ = linux.dup2(in_fd, linux.STDIN_FILENO);
-            if (in_fd > 2) _ = linux.close(in_fd);
-        }
+        if (in_signed < 0) linux.exit(common.SUBPROCESS_EXEC_ERR);
+        const in_fd: i32 = @intCast(in_signed);
+        _ = linux.dup2(in_fd, linux.STDIN_FILENO);
+        if (in_fd > 2) _ = linux.close(in_fd);
         const devnull_res = linux.open(
             sysconfig.DEV_NULL_PATH,
             .{ .ACCMODE = .RDWR },
@@ -170,7 +171,7 @@ fn seedTargetRoot(
     );
     defer allocator.free(receipt_dst);
     if (rec_toml.len > 0) {
-        common.writeFile(receipt_dst, rec_toml) catch {};
+        try common.writeFile(receipt_dst, rec_toml);
     }
 
     const hostname_dst = try allocator.print(
@@ -178,13 +179,13 @@ fn seedTargetRoot(
         .{root_dir},
     );
     defer allocator.free(hostname_dst);
-    common.writeFile(hostname_dst, plan.hostname) catch {};
+    try common.writeFile(hostname_dst, plan.hostname);
 
     const ed_dst = try allocator.print("{s}/state/edition", .{root_dir});
     defer allocator.free(ed_dst);
     const ed_line = try allocator.print("{s}\n", .{plan.edition});
     defer allocator.free(ed_line);
-    common.writeFile(ed_dst, ed_line) catch {};
+    try common.writeFile(ed_dst, ed_line);
 
     if (std.mem.eql(u8, plan.edition, "personal")) {
         const pt_dst = try allocator.print(
@@ -208,7 +209,7 @@ fn seedTargetRoot(
             },
         );
         defer allocator.free(pt_txt);
-        common.writeFile(pt_dst, pt_txt) catch {};
+        try common.writeFile(pt_dst, pt_txt);
     }
 
     const base_elf_dst = try allocator.print(
@@ -217,7 +218,7 @@ fn seedTargetRoot(
     );
     defer allocator.free(base_elf_dst);
     if (!std.mem.eql(u8, base_elf_dst, sysconfig.DEFAULT_GUEST_IMAGE_PATH)) {
-        copyFileIfPresent(sysconfig.DEFAULT_GUEST_IMAGE_PATH, base_elf_dst);
+        try copyFileIfPresent(sysconfig.DEFAULT_GUEST_IMAGE_PATH, base_elf_dst);
     }
 
     const slot_a_elf = try allocator.print(
@@ -225,7 +226,7 @@ fn seedTargetRoot(
         .{root_dir},
     );
     defer allocator.free(slot_a_elf);
-    copyFileIfPresent(sysconfig.DEFAULT_GUEST_IMAGE_PATH, slot_a_elf);
+    try copyFileIfPresent(sysconfig.DEFAULT_GUEST_IMAGE_PATH, slot_a_elf);
     try seedKeyFiles(allocator, root_dir, plan.llm_key_file);
 }
 
@@ -269,18 +270,17 @@ pub fn applyInstallPlan(
 ) !void {
     if (builtin.is_test) return;
 
-    makeDirPath(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
-    if (rec_toml.len > 0) {
-        try common.writeFile(installer.INSTALL_RECEIPT_PATH, rec_toml);
-    }
-
     var target_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const target_z = common.toPathZ(plan.target_disk, &target_z_buf) orelse
         return error.PathTooLong;
+    const is_regular_img = !std.mem.startsWith(
+        u8,
+        plan.target_disk,
+        sysconfig.DEV_DIR_PREFIX,
+    );
 
-    if (!std.mem.startsWith(u8, plan.target_disk, sysconfig.DEV_DIR_PREFIX) and
-        !common.fileExistsPath(target_z.ptr))
-    {
+    if (is_regular_img and !common.fileExistsPath(target_z.ptr)) {
+        makeDirPath(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
         const total_bytes = checkedInstallTotalBytes(
             plan.boot_part_mb,
             plan.state_part_mb,
@@ -316,8 +316,32 @@ pub fn applyInstallPlan(
             plan,
             rec_toml,
         );
+        makeDirPath(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
+        if (rec_toml.len > 0) {
+            try common.writeFile(installer.INSTALL_RECEIPT_PATH, rec_toml);
+        }
         return;
     }
+
+    var loop_dev_owned: ?[:0]u8 = null;
+    const losetup_bin = sysconfig.resolveBin(
+        sysconfig.LOSETUP_BIN,
+        sysconfig.LOSETUP_LOCAL_BIN,
+    );
+    defer if (loop_dev_owned) |ld| {
+        _ = common.runSubprocess(&[_:null]?[*:0]const u8{
+            losetup_bin.ptr, "-d", ld.ptr, null,
+        });
+        allocator.free(ld);
+    };
+    const eff_dev: [:0]const u8 = if (is_regular_img) blk: {
+        if (!common.fileExistsPath(losetup_bin.ptr)) {
+            return error.MissingPartitionTool;
+        }
+        const ld = try attachLoopDevice(allocator, losetup_bin, target_z.ptr);
+        loop_dev_owned = ld;
+        break :blk ld;
+    } else target_z;
 
     const sfdisk_bin = sysconfig.resolveBin(
         sysconfig.SFDISK_BIN,
@@ -339,32 +363,25 @@ pub fn applyInstallPlan(
     try common.writePrivateFile(script_path_z, script);
     defer _ = linux.unlink(script_path_z.ptr);
     const sfdisk_argv = [_:null]?[*:0]const u8{
-        sfdisk_bin.ptr, "--quiet", "--force", target_z.ptr, null,
+        sfdisk_bin.ptr, "--quiet", "--force", eff_dev.ptr, null,
     };
     if (runSubprocessWithStdinFile(&sfdisk_argv, script_path_z.ptr) != 0) {
         return error.PartitionFailed;
     }
 
-    const p_sep: []const u8 = if (std.mem.indexOf(
-        u8,
-        plan.target_disk,
-        "nvme",
-    ) != null or std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null)
-        "p"
-    else
-        "";
+    const p_sep = partitionSeparator(eff_dev);
     var parts: [3][:0]u8 = undefined;
     var p_cnt: usize = 0;
     defer for (parts[0..p_cnt]) |pz| allocator.free(pz);
     for (0..3) |idx| {
         parts[idx] = try allocator.printSentinel(
             "{s}{s}{d}",
-            .{ plan.target_disk, p_sep, idx + 1 },
+            .{ eff_dev, p_sep, idx + 1 },
             0,
         );
         p_cnt += 1;
     }
-    try rescanAndWaitPartitions(target_z.ptr, parts);
+    try rescanAndWaitPartitions(eff_dev.ptr, parts);
 
     const mkfs_vfat = sysconfig.resolveBin(
         sysconfig.MKFS_VFAT_BIN,
@@ -404,6 +421,12 @@ pub fn applyInstallPlan(
         sysconfig.UMOUNT_BIN, mnt_z.ptr, null,
     });
     try seedTargetRoot(allocator, mnt_z, plan, rec_toml);
+
+    // GAP-055: write host install.receipt ONLY after target seeding succeeds.
+    makeDirPath(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
+    if (rec_toml.len > 0) {
+        try common.writeFile(installer.INSTALL_RECEIPT_PATH, rec_toml);
+    }
 }
 
 test "installer/apply: DSX-049 sfdisk & checked total bytes" {
@@ -423,4 +446,7 @@ test "installer/apply: DSX-049 sfdisk & checked total bytes" {
     try testing.expect(
         checkedInstallTotalBytes(std.math.maxInt(usize), 1) == null,
     );
+    try testing.expectEqualStrings("p", partitionSeparator("/dev/loop0"));
+    try testing.expectEqualStrings("p", partitionSeparator("/dev/nvme0n1"));
+    try testing.expectEqualStrings("", partitionSeparator("/dev/vda"));
 }

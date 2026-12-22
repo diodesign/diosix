@@ -5,8 +5,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const common = @import("../common.zig");
 const passkey = @import("../passkey.zig");
 const counters = @import("counters.zig");
+const ecdsa = @import("ecdsa.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
@@ -14,48 +16,13 @@ const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
+pub const extractEcdsaP256FromWireBlob = ecdsa.extractEcdsaP256FromWireBlob;
+
 pub const VerifyPolicy = enum {
     pqc_only,
     cnsa_transition,
     any_enrolled,
 };
-
-const P384_HALF_N = [48]u8{
-    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xe3, 0xb1, 0xa6, 0xc0, 0xfa, 0x1b, 0x96, 0xef,
-    0xac, 0x0d, 0x06, 0xd9, 0x24, 0x58, 0x53, 0xbd,
-    0x76, 0x76, 0x0c, 0xb5, 0x66, 0x62, 0x94, 0xb9,
-};
-
-const P256_HALF_N = [32]u8{
-    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00,
-    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42,
-    0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
-};
-
-fn isLowS(s: []const u8, half_n: []const u8) bool {
-    if (s.len != half_n.len or std.mem.allEqual(u8, s, 0)) return false;
-    return std.mem.order(u8, s, half_n) != .gt;
-}
-
-fn isStrictDerSequence(dec: []const u8) bool {
-    if (dec.len < 8 or dec[0] != 0x30) return false;
-    var off: usize = 1;
-    var seq_len: usize = 0;
-    if (dec[off] & 0x80 == 0) {
-        seq_len = dec[off];
-        off += 1;
-    } else if (dec[off] == 0x81 and off + 1 < dec.len and
-        dec[off + 1] >= 128)
-    {
-        seq_len = dec[off + 1];
-        off += 2;
-    } else return false;
-    return off + seq_len == dec.len and off < dec.len and dec[off] == 0x02;
-}
 
 pub fn isValidMlDsa87Pubkey(
     pk_bytes: *const [passkey.MLDSA87_PUBKEY_LEN]u8,
@@ -65,34 +32,6 @@ pub fn isValidMlDsa87Pubkey(
     defer alloc.destroy(pk_box);
     pk_box.* = MLDSA87.PublicKey.fromBytes(pk_bytes.*) catch return false;
     return true;
-}
-
-pub fn extractEcdsaP256FromWireBlob(
-    wire_blob: []const u8,
-    expected_kt: []const u8,
-    has_sk_app: bool,
-    out_app: ?[]u8,
-    out_app_len: ?*usize,
-) ?[passkey.ECDSA_P256_SEC1_LEN]u8 {
-    var off: usize = 0;
-    const kt = passkey.readWireField(wire_blob, &off) orelse return null;
-    if (!std.mem.eql(u8, kt, expected_kt)) return null;
-    const curve = passkey.readWireField(wire_blob, &off) orelse return null;
-    if (!std.mem.eql(u8, curve, "nistp256")) return null;
-    const sec1 = passkey.readWireField(wire_blob, &off) orelse return null;
-    if (sec1.len != passkey.ECDSA_P256_SEC1_LEN) return null;
-    _ = EcdsaP256.PublicKey.fromSec1(sec1) catch return null;
-    if (has_sk_app) {
-        const app = passkey.readWireField(wire_blob, &off) orelse return null;
-        if (app.len == 0 or app.len > 256) return null;
-        if (out_app) |dst| {
-            if (app.len > dst.len) return null;
-            @memcpy(dst[0..app.len], app);
-            if (out_app_len) |l| l.* = app.len;
-        }
-    }
-    if (off != wire_blob.len) return null;
-    return sec1[0..passkey.ECDSA_P256_SEC1_LEN].*;
 }
 
 fn extractSkEd25519AppFromB64(b64: []const u8, out_app: []u8) ?[]const u8 {
@@ -174,13 +113,8 @@ fn verifyEcdsaP384Challenge(
     var sig_buf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
     const dec = passkey.hexToBytes(signature_hex, &sig_buf) orelse
         return null;
-    const sig = if (isStrictDerSequence(dec))
-        EcdsaP384.Signature.fromDer(dec) catch return null
-    else if (dec.len == passkey.ECDSA_P384_SIG_LEN)
-        EcdsaP384.Signature.fromBytes(dec[0..passkey.ECDSA_P384_SIG_LEN].*)
-    else
-        return null;
-    if (!isLowS(&sig.s, &P384_HALF_N)) return null;
+    const sig = ecdsa.parseEcdsaP384Sig(dec) orelse return null;
+    if (!ecdsa.isLowS(&sig.s, &ecdsa.P384_HALF_N)) return null;
     for (entries, 0..) |entry, idx| {
         if (entry.kind != .ssh_ecdsa_p384) continue;
         if (entry.ecdsa_p384_pubkey) |sec1| {
@@ -201,18 +135,20 @@ fn verifySkChallenge(
     dec: []const u8,
     counter_store_path: ?[]const u8,
 ) ?usize {
-    if (dec.len != 64 + passkey.SK_TRAILER_LEN) return null;
-    const flags = dec[64];
+    if (dec.len < 8 + passkey.SK_TRAILER_LEN) return null;
+    const sig_part = dec[0 .. dec.len - passkey.SK_TRAILER_LEN];
+    const flags = dec[sig_part.len];
     // DSX-037: require both User Presence (UP=0x01) and User Verification
     // (UV=0x04) so physical touch alone without PIN/biometric cannot auth.
     if ((flags & FIDO2_REQUIRED_FLAGS) != FIDO2_REQUIRED_FLAGS) return null;
-    const counter = dec[65..69];
+    const counter = dec[sig_part.len + 1 .. sig_part.len + 5][0..4];
     const counter_val = std.mem.readInt(u32, counter, .big);
     if (counter_val == 0) return null;
     for (entries, 0..) |entry, idx| {
         var app_buf: [256]u8 = undefined;
         var matched = false;
         if (entry.kind == .fido2_ed25519) {
+            if (sig_part.len != 64) continue;
             const pk_bytes = entry.ed25519_pubkey orelse continue;
             const app = extractSkEd25519AppFromB64(
                 entry.base64_blob,
@@ -224,7 +160,7 @@ fn verifySkChallenge(
                 counter,
                 challenge_msg,
             );
-            const sig = Ed25519.Signature.fromBytes(dec[0..64].*);
+            const sig = Ed25519.Signature.fromBytes(sig_part[0..64].*);
             const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch continue;
             if (sig.verify(&sk_msg, pk)) |_| matched = true else |_| {}
         } else if (entry.kind == .fido2_ecdsa) {
@@ -244,19 +180,27 @@ fn verifySkChallenge(
                 counter,
                 challenge_msg,
             );
-            const sig = EcdsaP256.Signature.fromBytes(dec[0..64].*);
-            if (!isLowS(&sig.s, &P256_HALF_N)) continue;
+            const sig = ecdsa.parseFido2EcdsaSig(sig_part) orelse continue;
             const pk = EcdsaP256.PublicKey.fromSec1(&sec1) catch continue;
             if (sig.verify(&sk_msg, pk)) |_| matched = true else |_| {}
         }
         if (matched) {
-            // DSX-037: enforce monotonic signature counter to reject clones
-            // and replayed assertions.
-            const store: ?[]const u8 = counter_store_path orelse
-                if (builtin.is_test)
-                    null
-                else
-                    counters.DEFAULT_FIDO2_COUNTERS_PATH;
+            // DSX-037 / GAP-053: enforce monotonic counter using keysDir().
+            var owned_store: ?[]u8 = null;
+            defer if (owned_store) |os| std.heap.page_allocator.free(os);
+            const store: ?[]const u8 = if (counter_store_path) |sp|
+                sp
+            else if (builtin.is_test)
+                null
+            else blk: {
+                const sys_cfg = common.loadRuntimeSystemConfig();
+                const p = counters.countersPathAlloc(
+                    std.heap.page_allocator,
+                    sys_cfg.keysDir(),
+                ) catch return null;
+                owned_store = p;
+                break :blk p;
+            };
             if (store) |sp| {
                 if (!counters.checkAndAdvanceCounterAtPath(
                     std.heap.page_allocator,
@@ -290,10 +234,12 @@ pub fn verifyChallengeSignatureWithPolicyAndCounters(
     }
     if (policy == .cnsa_transition) return null;
 
-    var raw_buf: [64 + passkey.SK_TRAILER_LEN]u8 = undefined;
+    var raw_buf: [
+        EcdsaP256.Signature.der_encoded_length_max + passkey.SK_TRAILER_LEN
+    ]u8 = undefined;
     const dec = passkey.hexToBytes(signature_hex, &raw_buf) orelse
         return null;
-    if (dec.len == 64 + passkey.SK_TRAILER_LEN) {
+    if (dec.len != passkey.ED25519_SIG_LEN) {
         return verifySkChallenge(
             entries,
             challenge_msg,
@@ -372,6 +318,7 @@ fn subtractOrder384(s: [48]u8) [48]u8 {
 
 test "passkey/verify: CNSA 1.0 ECDSA P-384, low-S, policy & FIDO2 sk envelope" {
     _ = counters;
+    _ = ecdsa;
     testing.refAllDecls(@This());
     const kp = try EcdsaP384.KeyPair.generateDeterministic(@splat(0x3a));
     const sec1 = kp.public_key.toUncompressedSec1();
@@ -409,7 +356,7 @@ test "passkey/verify: CNSA 1.0 ECDSA P-384, low-S, policy & FIDO2 sk envelope" {
     const raw_sig = try kp.sign(chal, null);
     var low_sig = raw_sig;
     var high_sig = raw_sig;
-    if (!isLowS(&low_sig.s, &P384_HALF_N)) {
+    if (!ecdsa.isLowS(&low_sig.s, &ecdsa.P384_HALF_N)) {
         low_sig.s = subtractOrder384(raw_sig.s);
     } else {
         high_sig.s = subtractOrder384(raw_sig.s);

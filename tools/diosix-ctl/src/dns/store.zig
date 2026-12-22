@@ -70,7 +70,9 @@ pub fn addCanaryAtPath(
     var lines = std.mem.splitScalar(u8, old, '\n');
     while (lines.next()) |lr| {
         const ln = common.trimWhitespace(lr);
-        if (ln.len == 0 or std.ascii.eqlIgnoreCase(ln, dom)) continue;
+        if (ln.len == 0) continue;
+        const clean = common.stripTomlComment(ln);
+        if (clean.len > 0 and std.ascii.eqlIgnoreCase(clean, dom)) continue;
         try out.appendSlice(allocator, ln);
         try out.append(allocator, '\n');
     }
@@ -102,7 +104,8 @@ pub fn removeCanaryAtPath(
     while (lines.next()) |lr| {
         const ln = common.trimWhitespace(lr);
         if (ln.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(ln, dom)) {
+        const clean = common.stripTomlComment(ln);
+        if (clean.len > 0 and std.ascii.eqlIgnoreCase(clean, dom)) {
             removed = true;
             continue;
         }
@@ -122,8 +125,8 @@ pub fn setChildAllowlistAtPath(
 ) !void {
     if (key.len == 0 or csv.len == 0 or
         csv.len > policy.MAX_POLICY_LIST_BYTES or
-        std.mem.indexOfAny(u8, key, " \t\r\n") != null or
-        std.mem.indexOfAny(u8, csv, " \t\r\n") != null)
+        std.mem.indexOfAny(u8, key, " \t\r\n#") != null or
+        std.mem.indexOfAny(u8, csv, " \t\r\n#") != null)
     {
         return error.InvalidPolicyRule;
     }
@@ -143,9 +146,12 @@ pub fn setChildAllowlistAtPath(
     while (lines.next()) |lr| {
         const ln = common.trimWhitespace(lr);
         if (ln.len == 0) continue;
-        var it = std.mem.tokenizeScalar(u8, ln, ' ');
-        const k = it.next() orelse continue;
-        if (std.mem.eql(u8, k, key)) continue;
+        const clean = common.stripTomlComment(ln);
+        if (clean.len > 0) {
+            var it = std.mem.tokenizeAny(u8, clean, " \t");
+            const k = it.next() orelse continue;
+            if (std.mem.eql(u8, k, key)) continue;
+        }
         try out.appendSlice(allocator, ln);
         try out.append(allocator, '\n');
     }
@@ -155,12 +161,42 @@ pub fn setChildAllowlistAtPath(
     try common.writePrivateFile(policy_path, out.items);
 }
 
-test "dns/store: validate canary names reject wildcards and enforce locks" {
+test "dns/store: validate canary names, reject '#' & align tab parsing" {
     const t = std.testing;
+    const linux = std.os.linux;
     try t.expect(!isValidCanaryDomain("*"));
     try t.expect(!isValidCanaryDomain("com"));
     try t.expect(!isValidCanaryDomain("bad.*.example.com"));
     try t.expect(isValidCanaryDomain("*.vault.corp.internal"));
     try t.expect(isValidCanaryDomain("secrets.corp.internal"));
+
+    const pol_p = "/tmp/diosix-dns-store-pol.tab";
+    const lk_p = "/tmp/diosix-dns-store.lock";
+    defer {
+        _ = linux.unlink(pol_p);
+        _ = linux.unlink(lk_p);
+    }
+    // GAP-064: reject '#' in key or csv (would be truncated by policy.zig).
+    try t.expectError(
+        error.InvalidPolicyRule,
+        setChildAllowlistAtPath(t.allocator, pol_p, lk_p, "2", "a.com#b"),
+    );
+    try t.expectError(
+        error.InvalidPolicyRule,
+        setChildAllowlistAtPath(t.allocator, pol_p, lk_p, "2#x", "a.com"),
+    );
+    // GAP-064: tab-separated rows match key and are replaced in-place.
+    try common.writePrivateFile(pol_p, "# header\n2\told.example.com\n");
+    try setChildAllowlistAtPath(
+        t.allocator,
+        pol_p,
+        lk_p,
+        "2",
+        "new.example.com",
+    );
+    const updated = try common.readBinaryFile(pol_p, 4096);
+    defer common.unmapBinaryFile(updated);
+    try t.expect(std.mem.indexOf(u8, updated, "old.example.com") == null);
+    try t.expect(std.mem.indexOf(u8, updated, "2 new.example.com") != null);
     std.testing.refAllDecls(@This());
 }

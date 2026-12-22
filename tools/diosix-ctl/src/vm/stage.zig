@@ -9,18 +9,19 @@ const manifest = @import("../manifest.zig");
 const common = @import("../common.zig");
 const loader = @import("../loader.zig");
 const passkey = @import("../passkey.zig");
-const storage = @import("../storage.zig");
 const sysconfig = @import("../sysconfig.zig");
+const vm_disk = @import("disk.zig");
 const owned = @import("owned.zig");
+
+pub const resolveRunDisk = vm_disk.resolveRunDisk;
 
 const CID_SELF = common.CID_SELF;
 const MAX_PATH_LEN = common.MAX_PATH_LEN;
 const MAX_ELF_FILE_SIZE = common.MAX_ELF_FILE_SIZE;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
+const PAGES_PER_MB: usize = common.KB_PER_MB / common.PAGE_SIZE_KB;
 const OwnedStrings = owned.OwnedStrings;
-const printStr = common.printStr;
 const trimWhitespace = common.trimWhitespace;
-const parseMemorySizeMb = common.parseMemorySizeMb;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 const MAX_PUBKEY_FILE_SIZE: usize = 4096;
@@ -32,6 +33,8 @@ const ImageAlias = enum {
     @"diosix-guest-shim.elf",
     cli,
     desktop,
+    steward,
+    @"steward.elf",
     default,
     @"default.elf",
     @"default.bin",
@@ -269,70 +272,6 @@ pub fn copyDomainFields(
         ip_str.* = try strings.dupe(dom.ip);
 }
 
-/// Formats a path into `buf`, reporting overflow instead of truncating.
-fn formatPath(
-    buf: *[MAX_PATH_LEN]u8,
-    comptime fmt: []const u8,
-    args: anytype,
-) error{PathTooLong}![]const u8 {
-    return std.fmt.bufPrint(buf, fmt, args) catch error.PathTooLong;
-}
-
-/// Copies `path` into `buf`, reporting overflow instead of truncating.
-fn copyPath(
-    buf: *[MAX_PATH_LEN]u8,
-    path: []const u8,
-) error{PathTooLong}![]const u8 {
-    return formatPath(buf, "{s}", .{path});
-}
-
-/// Resolves the `--disk` option to a path stored in `final_disk_buf` (or
-/// borrowed from `disk_str`). `final_disk_buf` is also the scratch space the
-/// storage layer provisions disks into.
-pub fn resolveRunDisk(
-    disk_str: ?[]const u8,
-    vm_name: []const u8,
-    final_disk_buf: *[MAX_PATH_LEN]u8,
-) error{ PathTooLong, OutOfMemory }![]const u8 {
-    const sys_cfg = common.loadRuntimeSystemConfig();
-    const disks_dir = sys_cfg.disksDir();
-    const d = disk_str orelse return "";
-    if (std.mem.startsWith(u8, d, "/")) return d;
-    if (d.len > 0 and std.ascii.isDigit(d[0])) {
-        const d_mb = parseMemorySizeMb(d);
-        if (storage.provisionVirtualDisk(vm_name, d_mb, final_disk_buf)) |p| {
-            return p;
-        }
-        return formatPath(
-            final_disk_buf,
-            "{s}/{s}.img",
-            .{ disks_dir, vm_name },
-        );
-    }
-    const disk_base = if (std.mem.endsWith(u8, d, ".img") or
-        std.mem.endsWith(u8, d, ".raw"))
-        d[0 .. d.len - 4]
-    else
-        d;
-    const allocator = std.heap.page_allocator;
-    const test_path = try allocator.print(
-        "{s}/{s}.img",
-        .{ disks_dir, disk_base },
-    );
-    defer allocator.free(test_path);
-    var strings = OwnedStrings.init(allocator);
-    defer strings.deinit();
-    const z_test = try strings.dupe(test_path);
-    if (common.fileExistsPath(z_test.ptr)) {
-        return copyPath(final_disk_buf, test_path);
-    }
-    return storage.provisionVirtualDisk(
-        disk_base,
-        sys_cfg.default_disk_mb,
-        final_disk_buf,
-    ) orelse try copyPath(final_disk_buf, test_path);
-}
-
 pub fn checkChildResourceQuota(
     client: *api.DiosixClient,
     vm_name: []const u8,
@@ -381,14 +320,10 @@ pub fn checkChildResourceQuota(
         return null;
     }
 
-    const self_ram_mb = (info.self_ram_pages * common.PAGE_SIZE_KB) /
-        common.KB_PER_MB;
-    const max_ram_mb = (info.max_ram_pages * common.PAGE_SIZE_KB) /
-        common.KB_PER_MB;
-    const del_ram_mb = (info.delegated_ram_pages * common.PAGE_SIZE_KB) /
-        common.KB_PER_MB;
-    const used_ram_mb = (info.used_ram_pages * common.PAGE_SIZE_KB) /
-        common.KB_PER_MB;
+    const self_ram_mb = info.self_ram_pages / PAGES_PER_MB;
+    const max_ram_mb = info.max_ram_pages / PAGES_PER_MB;
+    const del_ram_mb = info.delegated_ram_pages / PAGES_PER_MB;
+    const used_ram_mb = info.used_ram_pages / PAGES_PER_MB;
     if (max_ram_mb > 0 and max_ram_mb < std.math.maxInt(usize) / 2) {
         const avail_ram_mb =
             max_ram_mb -| @max(self_ram_mb +| del_ram_mb, used_ram_mb);
@@ -436,16 +371,19 @@ pub fn printRunSuccess(
     );
 }
 
-test "vm_stage: resolveRunDisk, formatPath, copyDomainFields & pubkey" {
+test "vm_stage: resolveRunDisk, copyDomainFields, aliases & pubkey" {
+    _ = vm_disk;
     std.testing.refAllDecls(@This());
     var buf: [MAX_PATH_LEN]u8 = undefined;
     try std.testing.expectEqualStrings("", try resolveRunDisk(null, "t", &buf));
-    const too_long: [MAX_PATH_LEN + 1]u8 = @splat('d');
-    try std.testing.expectEqualStrings(
-        "/disks/a.img",
-        try formatPath(&buf, "{s}/{s}.img", .{ "/disks", "a" }),
+    try std.testing.expectEqual(
+        ImageAlias.steward,
+        std.meta.stringToEnum(ImageAlias, "steward").?,
     );
-    try std.testing.expectError(error.PathTooLong, copyPath(&buf, &too_long));
+    try std.testing.expectEqual(
+        ImageAlias.@"steward.elf",
+        std.meta.stringToEnum(ImageAlias, "steward.elf").?,
+    );
 
     var strings = OwnedStrings.init(std.testing.allocator);
     defer strings.deinit();

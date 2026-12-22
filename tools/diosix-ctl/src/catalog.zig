@@ -33,7 +33,6 @@ pub const CatalogEntry = struct {
     sha384: []const u8 = "",
 };
 
-pub const DEFAULT_CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;
 pub const MAX_CATALOG_ENTRIES: usize = 32;
 
 pub const OFFICIAL_CATALOG = [_]CatalogEntry{

@@ -16,47 +16,20 @@ const common = @import("../../common.zig");
 const dns_policy = @import("../../dns/policy.zig");
 const pkg_policy = @import("../../pkg/policy.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const fdt_guest = @import("../fdt_guest.zig");
 const owned = @import("../owned.zig");
 const run_opts = @import("../run_opts.zig");
+pub const sidecar = @import("sidecar.zig");
+
+pub const SavedGuest = sidecar.SavedGuest;
+pub const SidecarPatch = sidecar.SidecarPatch;
+pub const sidecarPath = sidecar.sidecarPath;
+pub const loadSidecarAtPath = sidecar.loadSidecarAtPath;
+pub const saveSidecarAtPath = sidecar.saveSidecarAtPath;
+pub const patchSidecarAtPath = sidecar.patchSidecarAtPath;
 
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const OwnedStrings = owned.OwnedStrings;
-
-/// Guest registry, live M-mode quota, manifest, LLM & DNS state across restart.
-pub const SavedGuest = struct {
-    cid: usize = 0,
-    name: []const u8,
-    image: []const u8 = "",
-    vcpus: usize,
-    ram: []const u8,
-    ram_quota_mb: usize = 0,
-    pcpu_quota_pct: ?u32 = null,
-    max_children: ?usize = null,
-    max_depth: ?usize = null,
-    delegate_stake: bool = false,
-    target_arch: api.TargetArch = .riscv64,
-    disk: []const u8 = "",
-    cdrom: []const u8 = "",
-    ip: []const u8 = "",
-    cmdline: ?[]const u8 = null,
-    trusted: bool = false,
-    confidential: bool = false,
-    steward: bool = false,
-    standby_root: bool = false,
-    leaf: bool = false,
-    net_mode: []const u8 = "",
-    upstream_cid: usize = 0,
-    dns_allow: []const u8 = "",
-    pkg_allow: []const u8 = "",
-    pkg_deny: []const u8 = "",
-    llm_max_tokens: []const u8 = "",
-    llm_max_cost_micros: []const u8 = "",
-    llm_max_thinking: []const u8 = "",
-    llm_rpm: []const u8 = "",
-    llm_tpm: []const u8 = "",
-    agent_mode: []const u8 = "",
-    wipe_ts: []const u8 = "",
-};
 
 fn parseHeaderVal(line: []const u8, pfx: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, line, pfx)) return null;
@@ -104,197 +77,8 @@ pub fn parseManifestIntoSaved(
     }
 }
 
-pub fn sidecarPath(cid: usize, buf: *[common.MAX_PATH_LEN]u8) ?[]const u8 {
-    return std.fmt.bufPrint(
-        buf,
-        "{s}/vm-policy-{d}.toml",
-        .{ sysconfig.RUN_DIOSIX_DIR, cid },
-    ) catch null;
-}
-
-const SidecarKey = enum {
-    pkg_allow,
-    pkg_deny,
-    llm_max_tokens,
-    llm_max_cost_micros,
-    llm_max_thinking,
-    llm_rpm,
-    llm_tpm,
-    agent_mode,
-    dns_allow,
-    wipe_ts,
-    pcpu_quota_pct,
-    ram_quota_mb,
-    max_children,
-    max_depth,
-    delegate_stake,
-    cmdline,
-};
-
-fn fillStrIfEmpty(slot: *[]const u8, s: *OwnedStrings, v: []const u8) void {
-    if (slot.*.len == 0) slot.* = s.dupe(v) catch slot.*;
-}
-
-fn fillOptInt(comptime T: type, slot: *?T, v: []const u8) void {
-    if (slot.* == null) slot.* = std.fmt.parseInt(T, v, 10) catch null;
-}
-
 fn fillU64IfEmpty(slot: *[]const u8, s: *OwnedStrings, v: u64) void {
     if (slot.*.len == 0 and v > 0) slot.* = s.print("{d}", .{v}) catch "";
-}
-
-fn readSidecarNoFollowAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
-    const pz = common.toPathZ(path, &pbuf) orelse return error.PathTooLong;
-    const fd_s: isize = @bitCast(linux.open(pz.ptr, .{
-        .ACCMODE = .RDONLY,
-        .NOFOLLOW = true,
-        .CLOEXEC = true,
-        .NONBLOCK = true,
-    }, 0));
-    if (fd_s < 0) return error.CannotOpenFile;
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-    var st: linux.Statx = undefined;
-    const sx: isize = @bitCast(
-        linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st),
-    );
-    if (sx < 0 or !st.mask.TYPE or !linux.S.ISREG(@as(linux.mode_t, st.mode))) {
-        return error.CannotOpenFile;
-    }
-    const buf = try alloc.alloc(u8, 16384);
-    errdefer alloc.free(buf);
-    var n: usize = 0;
-    while (n < buf.len) {
-        const rc: isize = @bitCast(linux.read(fd, buf[n..].ptr, buf.len - n));
-        if (rc == -@as(isize, @backingInt(linux.E.INTR))) continue;
-        if (rc <= 0) break;
-        n += @intCast(rc);
-    }
-    return alloc.realloc(buf, n) catch buf[0..n];
-}
-
-pub fn loadSidecarAtPath(
-    path: []const u8,
-    strings: *OwnedStrings,
-    saved: *SavedGuest,
-) void {
-    const raw = readSidecarNoFollowAlloc(strings.allocator, path) catch return;
-    defer strings.allocator.free(raw);
-    const f = fillStrIfEmpty;
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    while (it.next()) |rl| {
-        const line = common.trimWhitespace(rl);
-        if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const k = std.meta.stringToEnum(
-            SidecarKey,
-            common.trimWhitespace(line[0..eq]),
-        ) orelse continue;
-        const v = common.trimWhitespace(line[eq + 1 ..]);
-        if (v.len == 0) continue;
-        switch (k) {
-            .pkg_allow => f(&saved.pkg_allow, strings, v),
-            .pkg_deny => f(&saved.pkg_deny, strings, v),
-            .llm_max_tokens => f(&saved.llm_max_tokens, strings, v),
-            .llm_max_cost_micros => f(&saved.llm_max_cost_micros, strings, v),
-            .llm_max_thinking => f(&saved.llm_max_thinking, strings, v),
-            .llm_rpm => f(&saved.llm_rpm, strings, v),
-            .llm_tpm => f(&saved.llm_tpm, strings, v),
-            .agent_mode => f(&saved.agent_mode, strings, v),
-            .dns_allow => f(&saved.dns_allow, strings, v),
-            .wipe_ts => f(&saved.wipe_ts, strings, v),
-            .pcpu_quota_pct => fillOptInt(u32, &saved.pcpu_quota_pct, v),
-            .max_children => fillOptInt(usize, &saved.max_children, v),
-            .max_depth => fillOptInt(usize, &saved.max_depth, v),
-            .ram_quota_mb => if (saved.ram_quota_mb == 0) {
-                saved.ram_quota_mb = std.fmt.parseInt(usize, v, 10) catch 0;
-            },
-            .delegate_stake => if (std.mem.eql(u8, v, "true")) {
-                saved.delegate_stake = true;
-            },
-            .cmdline => if (saved.cmdline == null) {
-                saved.cmdline = strings.dupe(v) catch null;
-            },
-        }
-    }
-}
-
-fn appendSidecarKv(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    key: []const u8,
-    val: []const u8,
-) !void {
-    if (val.len == 0) return;
-    try out.print(allocator, "{s} = ", .{key});
-    for (val) |c| {
-        try out.append(allocator, if (c == '\n' or c == '\r') ' ' else c);
-    }
-    try out.append(allocator, '\n');
-}
-
-pub fn saveSidecarAtPath(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    saved: *const SavedGuest,
-) !void {
-    common.ensurePrivateParentDir(path);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    const pairs = [_]struct { []const u8, []const u8 }{
-        .{ "pkg_allow", saved.pkg_allow },
-        .{ "pkg_deny", saved.pkg_deny },
-        .{ "llm_max_tokens", saved.llm_max_tokens },
-        .{ "llm_max_cost_micros", saved.llm_max_cost_micros },
-        .{ "llm_max_thinking", saved.llm_max_thinking },
-        .{ "llm_rpm", saved.llm_rpm },
-        .{ "llm_tpm", saved.llm_tpm },
-        .{ "agent_mode", saved.agent_mode },
-        .{ "dns_allow", saved.dns_allow },
-        .{ "wipe_ts", saved.wipe_ts },
-        .{ "cmdline", saved.cmdline orelse "" },
-    };
-    for (pairs) |kv| try appendSidecarKv(allocator, &out, kv[0], kv[1]);
-    if (saved.pcpu_quota_pct) |p|
-        try out.print(allocator, "pcpu_quota_pct = {d}\n", .{p});
-    if (saved.ram_quota_mb > 0)
-        try out.print(allocator, "ram_quota_mb = {d}\n", .{saved.ram_quota_mb});
-    if (saved.max_children) |mc|
-        try out.print(allocator, "max_children = {d}\n", .{mc});
-    if (saved.max_depth) |md|
-        try out.print(allocator, "max_depth = {d}\n", .{md});
-    if (saved.delegate_stake)
-        try out.appendSlice(allocator, "delegate_stake = true\n");
-    try common.writePrivateFile(path, out.items);
-}
-
-pub const SidecarPatch = struct {
-    pkg_allow: ?[]const u8 = null,
-    pkg_deny: ?[]const u8 = null,
-    ram_quota_mb: ?usize = null,
-    pcpu_quota_pct: ?u32 = null,
-    max_children: ?usize = null,
-    max_depth: ?usize = null,
-};
-
-/// Read-modify-writes selected sidecar fields while preserving all others.
-pub fn patchSidecarAtPath(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    patch: SidecarPatch,
-) !void {
-    var strings = OwnedStrings.init(allocator);
-    defer strings.deinit();
-    var saved = SavedGuest{ .name = "", .vcpus = 1, .ram = "" };
-    loadSidecarAtPath(path, &strings, &saved);
-    if (patch.pkg_allow) |v| saved.pkg_allow = v;
-    if (patch.pkg_deny) |v| saved.pkg_deny = v;
-    if (patch.ram_quota_mb) |v| saved.ram_quota_mb = v;
-    if (patch.pcpu_quota_pct) |v| saved.pcpu_quota_pct = v;
-    if (patch.max_children) |v| saved.max_children = v;
-    if (patch.max_depth) |v| saved.max_depth = v;
-    try saveSidecarAtPath(allocator, path, &saved);
 }
 
 fn fillLedgerQuotasIntoSaved(
@@ -368,7 +152,9 @@ pub fn captureGuestWithSidecarPath(
             const mb: usize = @intCast(info.self_ram_pages / ppm);
             saved.ram = try strings.print("{d} MB", .{mb});
         }
-        if (info.max_ram_pages >= ppm) {
+        if (info.max_ram_pages >= ppm and
+            info.max_ram_pages < std.math.maxInt(usize) / 2)
+        {
             saved.ram_quota_mb = @intCast(info.max_ram_pages / ppm);
         }
         const mbuf = try alloc.alloc(u8, MAX_MANIFEST_SIZE);
@@ -437,13 +223,152 @@ pub fn buildRestartRunOpts(saved: *const SavedGuest) run_opts.ParsedRunOptions {
         .is_steward = saved.steward,
         .is_standby_root = saved.standby_root,
         .is_leaf = saved.leaf,
+        .dma_trusted = saved.dma_trusted,
+        .dtb_path = saved.dtb_path,
+        .initrd_str = saved.initrd_str,
         .cmdline_str = saved.cmdline,
         .packages_str = pkg_opt,
         .agent_mode_str = am_opt,
     };
 }
 
+pub const RunSidecarExtras = struct {
+    image_path: []const u8 = "",
+    kernel_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
+    initrd_sha384: ?[fdt_guest.SHA384_DIGEST_LEN]u8 = null,
+    propagate_dev_mode: bool = false,
+};
+
+/// Persists initial launch policies and quotas into `/run/diosix/vm-policy-*`
+/// (`0o600`, `O_NOFOLLOW`) so the very first `dsx restart` preserves settings
+/// on Confidential, Steward, Standby Root, and normal VMs (`DSX-050`,
+/// `GAP-051`).
+pub fn saveRunSidecarAtPath(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    path: []const u8,
+    opts: run_opts.ParsedRunOptions,
+    ram_quota_mb: usize,
+    eff_pcpu: usize,
+    llm_entry: ?ledger.ChildQuotaEntry,
+    extras: RunSidecarExtras,
+) !void {
+    var self_pol = pkg_policy.loadGuestManifestPolicy(
+        allocator,
+        client,
+        common.CID_SELF,
+    ) catch pkg_policy.PkgPolicy{};
+    defer self_pol.deinit(allocator);
+
+    var owned_allow: ?[]u8 = null;
+    defer if (owned_allow) |oa| allocator.free(oa);
+    const allow_s: []const u8 = if (opts.packages_str) |p|
+        common.trimWhitespace(p)
+    else if (!self_pol.allow_all) blk: {
+        owned_allow = try pkg_policy.formatCsv(
+            allocator,
+            self_pol.allow.items,
+            "none",
+        );
+        break :blk owned_allow.?;
+    } else "";
+
+    var owned_deny: ?[]u8 = null;
+    defer if (owned_deny) |od| allocator.free(od);
+    const deny_s: []const u8 = if (self_pol.deny.items.len > 0) blk: {
+        owned_deny = try pkg_policy.formatCsv(
+            allocator,
+            self_pol.deny.items,
+            "none",
+        );
+        break :blk owned_deny.?;
+    } else "";
+
+    const mmios_csv = try sidecar.formatMmiosCsvAlloc(
+        allocator,
+        opts.mmios[0..opts.mmio_count],
+    );
+    defer allocator.free(mmios_csv);
+    const irqs_csv = try sidecar.formatIrqsCsvAlloc(
+        allocator,
+        opts.irqs[0..opts.irq_count],
+    );
+    defer allocator.free(irqs_csv);
+    const keep_fdt_csv = try sidecar.formatPrefixesCsvAlloc(
+        allocator,
+        opts.keep_fdt_prefixes[0..opts.keep_fdt_count],
+    );
+    defer allocator.free(keep_fdt_csv);
+    var k_hex: [fdt_guest.SHA384_DIGEST_LEN * 2]u8 = undefined;
+    var i_hex: [fdt_guest.SHA384_DIGEST_LEN * 2]u8 = undefined;
+    const k_hex_s: []const u8 = if (extras.kernel_sha384) |d|
+        common.bytesToHex(&d, &k_hex)
+    else
+        "";
+    const i_hex_s: []const u8 = if (extras.initrd_sha384) |d|
+        common.bytesToHex(&d, &i_hex)
+    else
+        "";
+
+    var strings = OwnedStrings.init(allocator);
+    defer strings.deinit();
+    var saved = SavedGuest{
+        .name = opts.vm_name orelse "",
+        .image = if (extras.image_path.len > 0)
+            extras.image_path
+        else
+            opts.elf_path orelse "",
+        .vcpus = opts.vcpus,
+        .ram = opts.ram_str,
+        .ram_quota_mb = ram_quota_mb,
+        .pcpu_quota_pct = if (eff_pcpu > 0) @intCast(eff_pcpu) else null,
+        .max_children = opts.max_children,
+        .max_depth = opts.max_depth,
+        .delegate_stake = opts.delegate_stake,
+        .cmdline = opts.cmdline_str,
+        .dtb_path = opts.dtb_path,
+        .initrd_str = opts.initrd_str,
+        .kernel_sha384 = k_hex_s,
+        .initrd_sha384 = i_hex_s,
+        .dma_trusted = opts.dma_trusted,
+        .mmios_csv = mmios_csv,
+        .irqs_csv = irqs_csv,
+        .keep_fdt_csv = keep_fdt_csv,
+        .propagate_dev_mode = extras.propagate_dev_mode,
+        .trusted = opts.trusted,
+        .confidential = opts.is_confidential,
+        .steward = opts.is_steward,
+        .standby_root = opts.is_standby_root,
+        .leaf = opts.is_leaf,
+        .pkg_allow = allow_s,
+        .pkg_deny = deny_s,
+        .agent_mode = opts.agent_mode_str orelse "",
+    };
+    if (llm_entry) |ent| {
+        if (ent.max_tokens > 0) {
+            saved.llm_max_tokens = try strings.print("{d}", .{ent.max_tokens});
+        }
+        if (ent.max_cost_micros > 0) {
+            saved.llm_max_cost_micros = try strings.print(
+                "{d}",
+                .{ent.max_cost_micros},
+            );
+        }
+        if (ent.max_thinking.len > 0) {
+            saved.llm_max_thinking = ent.max_thinking;
+        }
+        if (ent.rpm_limit > 0) {
+            saved.llm_rpm = try strings.print("{d}", .{ent.rpm_limit});
+        }
+        if (ent.tpm_limit > 0) {
+            saved.llm_tpm = try strings.print("{d}", .{ent.tpm_limit});
+        }
+    }
+    try saveSidecarAtPath(allocator, path, &saved);
+}
+
 test "vm/restart/state: preserves pkg_deny, cost/RPM/TPM, quotas & sidecar" {
+    _ = sidecar;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     var strings = OwnedStrings.init(t.allocator);

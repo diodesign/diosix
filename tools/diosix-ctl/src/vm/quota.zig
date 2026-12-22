@@ -14,9 +14,9 @@ const restart_state = @import("restart/state.zig");
 const CID_PARENT = common.CID_PARENT;
 const PAGE_SIZE_KB = common.PAGE_SIZE_KB;
 const KB_PER_MB = common.KB_PER_MB;
+const PAGES_PER_MB: usize = KB_PER_MB / PAGE_SIZE_KB;
 const printStr = common.printStr;
 const printApiError = common.printApiError;
-const parseMemorySizeMb = common.parseMemorySizeMb;
 
 const QuotaOption = enum {
     @"--ram",
@@ -82,7 +82,7 @@ pub fn cmdQuota(
 
     if (target_cid == CID_PARENT) {
         printStr("Error: Cannot query or set quotas on parent VM (CID 0).\n");
-        return;
+        return common.failExit();
     }
 
     var i: usize = 2;
@@ -93,35 +93,34 @@ pub fn cmdQuota(
             switch (opt) {
                 .@"--ram" => {
                     if (i + 1 >= argv.len) {
-                        return printStr(
+                        printStr(
                             "Error: Option '--ram' requires a value in MB.\n",
                         );
+                        return common.failExit();
                     }
                     i += 1;
                     const raw_val = std.mem.span(argv[i]);
-                    const mb = std.fmt.parseInt(usize, raw_val, 10) catch blk: {
-                        const parsed = parseMemorySizeMb(raw_val);
-                        if (parsed == 0) {
-                            return printStr(
-                                "Error: Invalid numeric value for '--ram'.\n",
-                            );
-                        }
-                        break :blk parsed;
+                    const mb = common.parseMemorySizeMbStrict(raw_val) orelse {
+                        printStr(
+                            "Error: Invalid numeric value for '--ram'.\n",
+                        );
+                        return common.failExit();
                     };
-                    const ram_kb = std.math.mul(usize, mb, KB_PER_MB) catch {
-                        return printStr(
+                    ram_pages = std.math.mul(usize, mb, PAGES_PER_MB) catch {
+                        printStr(
                             "Error: Requested '--ram' size overflows.\n",
                         );
+                        return common.failExit();
                     };
-                    ram_pages = ram_kb / PAGE_SIZE_KB;
                     ram_quota_mb = mb;
                     has_update = true;
                 },
                 .@"--pcpu", .@"--pcpu-quota" => {
                     if (i + 1 >= argv.len) {
-                        return printStr(
-                            "Error: '--pcpu' requires a percentage (1-90).\n",
+                        printStr(
+                            "Error: '--pcpu' requires a percentage (1-99).\n",
                         );
+                        return common.failExit();
                     }
                     i += 1;
                     const raw_pct = std.mem.trimEnd(
@@ -130,14 +129,16 @@ pub fn cmdQuota(
                         "%",
                     );
                     pcpu_pct = std.fmt.parseInt(usize, raw_pct, 10) catch {
-                        return printStr(
+                        printStr(
                             "Error: Invalid numeric value for '--pcpu'.\n",
                         );
+                        return common.failExit();
                     };
                     if (pcpu_pct == 0 or pcpu_pct > 99) {
-                        return printStr(
+                        printStr(
                             "Error: '--pcpu' must be between 1 and 99%.\n",
                         );
+                        return common.failExit();
                     }
                     has_update = true;
                 },
@@ -147,7 +148,7 @@ pub fn cmdQuota(
                             "Error: '--retained-pcpu' requires a percentage " ++
                                 "(1-99).\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     const raw_ret = std.mem.trimEnd(
@@ -164,21 +165,21 @@ pub fn cmdQuota(
                             "Error: Invalid numeric value for " ++
                                 "'--retained-pcpu'.\n",
                         );
-                        return;
+                        return common.failExit();
                     };
                     if (retained_pcpu_pct == 0 or retained_pcpu_pct > 99) {
                         printStr(
                             "Error: '--retained-pcpu' must be between 1 " ++
                                 "and 99%.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     has_update = true;
                 },
                 .@"--vcpus" => {
                     if (i + 1 >= argv.len) {
                         printStr("Error: Option '--vcpus' requires a value.\n");
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     vcpus = std.fmt.parseInt(
@@ -189,14 +190,20 @@ pub fn cmdQuota(
                         printStr(
                             "Error: Invalid numeric value for '--vcpus'.\n",
                         );
-                        return;
+                        return common.failExit();
                     };
+                    if (vcpus == 0 or vcpus > api.MAX_GUEST_VCPUS) {
+                        printStr(
+                            "Error: '--vcpus' must be between 1 and 4096.\n",
+                        );
+                        return common.failExit();
+                    }
                     has_update = true;
                 },
                 .@"--depth" => {
                     if (i + 1 >= argv.len) {
                         printStr("Error: Option '--depth' requires a value.\n");
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     const parsed_d = std.fmt.parseInt(
@@ -207,7 +214,7 @@ pub fn cmdQuota(
                         printStr(
                             "Error: Invalid numeric value for '--depth'.\n",
                         );
-                        return;
+                        return common.failExit();
                     };
                     depth = if (parsed_d == 0)
                         api.QUOTA_ZERO_SENTINEL
@@ -221,7 +228,7 @@ pub fn cmdQuota(
                         printStr(
                             "Error: Option '--descendants' requires a value.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     const parsed_desc = std.fmt.parseInt(
@@ -233,7 +240,7 @@ pub fn cmdQuota(
                             "Error: Invalid numeric value for " ++
                                 "'--descendants'.\n",
                         );
-                        return;
+                        return common.failExit();
                     };
                     descendants = if (parsed_desc == 0)
                         api.QUOTA_ZERO_SENTINEL
@@ -250,22 +257,20 @@ pub fn cmdQuota(
                     "--descendants.\n",
                 .{flag},
             );
-            return;
+            return common.failExit();
         }
     }
 
     if (!has_update) {
         if (client.getInfo(target_cid)) |info| {
-            const used_ram_mb =
-                (info.used_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
-            const max_ram_mb = if (info.max_ram_pages == std.math.maxInt(usize))
+            const used_ram_mb = info.used_ram_pages / PAGES_PER_MB;
+            const max_ram_mb = if (info.max_ram_pages >=
+                std.math.maxInt(usize) / 2)
                 0
             else
-                (info.max_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
-            const self_ram_mb =
-                (info.self_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
-            const del_ram_mb =
-                (info.delegated_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
+                info.max_ram_pages / PAGES_PER_MB;
+            const self_ram_mb = info.self_ram_pages / PAGES_PER_MB;
+            const del_ram_mb = info.delegated_ram_pages / PAGES_PER_MB;
             const avail_ram_mb = max_ram_mb -| @max(
                 self_ram_mb +| del_ram_mb,
                 used_ram_mb,
@@ -307,7 +312,7 @@ pub fn cmdQuota(
             return;
         } else |err| {
             printApiError("Query quotas", err);
-            return;
+            return common.failExit();
         }
     }
 
@@ -340,7 +345,7 @@ pub fn cmdQuota(
         0,
     ) catch |err| {
         printApiError("Set quota", err);
-        return;
+        return common.failExit();
     };
     if (!builtin.is_test and target_cid >= common.CID_FIRST_CHILD) {
         var sp_buf: [common.MAX_PATH_LEN]u8 = undefined;

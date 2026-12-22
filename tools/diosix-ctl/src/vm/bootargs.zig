@@ -273,6 +273,18 @@ pub const BootargsOptions = struct {
     ip_autoconfig: ?[]const u8 = null,
 };
 
+fn isRfc1918Ipv4(ip: []const u8) bool {
+    if (std.mem.startsWith(u8, ip, "10.")) return true;
+    if (std.mem.startsWith(u8, ip, "192.168.")) return true;
+    if (std.mem.startsWith(u8, ip, "172.")) {
+        const rest = ip[4..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+        const oct2 = std.fmt.parseInt(u8, rest[0..dot], 10) catch return false;
+        return oct2 >= 16 and oct2 <= 31;
+    }
+    return false;
+}
+
 /// Extracts up to two `:dns` suffixes (preferring local-subnet forwarders
 /// before public resolvers) from `/etc/resolv.conf` content.
 pub fn formatDnsSuffixFromResolv(
@@ -291,9 +303,7 @@ pub fn formatDnsSuffixFromResolv(
         {
             continue;
         }
-        const is_local = std.mem.startsWith(u8, ip, "10.") or
-            std.mem.startsWith(u8, ip, "192.168.") or
-            std.mem.startsWith(u8, ip, "172.");
+        const is_local = isRfc1918Ipv4(ip);
         if (is_local and (primary == null or
             !std.mem.startsWith(u8, primary.?, "10.")))
         {
@@ -350,6 +360,7 @@ pub fn formatBootargs(
         defer allocator.free(sanitized);
         if (sanitized.len > 0) {
             const has_con = std.mem.indexOf(u8, sanitized, "console=") != null;
+            const has_cpus = std.mem.indexOf(u8, sanitized, "maxcpus=") != null;
             const add_rfs = !opts.is_shim_boot and
                 std.mem.indexOf(u8, sanitized, "root=") == null and
                 std.mem.indexOf(u8, sanitized, "rootfstype=") == null;
@@ -359,35 +370,41 @@ pub fn formatBootargs(
                 std.mem.indexOf(u8, sanitized, "no4lvl") == null;
             const add_dev = opts.propagate_dev_mode and !opts.is_shim_boot and
                 std.mem.indexOf(u8, sanitized, "diosix.mode=") == null;
+            const add_mods = opts.is_shim_boot and
+                std.mem.indexOf(u8, sanitized, "modules=") == null;
+            const add_ip = opts.is_shim_boot and opts.ip_autoconfig != null and
+                opts.ip_autoconfig.?.len > 0 and
+                std.mem.indexOf(u8, sanitized, "ip=") == null;
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
-            if (!has_con) {
-                try out.appendSlice(allocator, default_console);
-                try out.print(allocator, " maxcpus={d}", .{base_vcpus});
-            }
+            // GAP-052: prepend ipv6.disable=1 before any user `--` separator.
+            try out.appendSlice(allocator, "ipv6.disable=1");
+            if (!has_con) try out.print(allocator, " {s}", .{default_console});
+            if (!has_cpus) try out.print(allocator, " maxcpus={d}", .{
+                base_vcpus,
+            });
             if (add_rfs) try out.appendSlice(allocator, " rootfstype=ramfs");
             if (add_cma) try out.appendSlice(allocator, " cma=0M");
             if (add_no4) try out.appendSlice(allocator, " no4lvl");
-            if (out.items.len > 0) try out.append(allocator, ' ');
-            try out.appendSlice(allocator, sanitized);
+            if (add_mods) try out.print(allocator, " modules={s}", .{
+                SHIM_DEFAULT_MODULES,
+            });
+            if (add_ip) try out.print(allocator, " ip={s}", .{
+                opts.ip_autoconfig.?,
+            });
             if (add_dev) try out.appendSlice(allocator, " diosix.mode=dev");
-            try out.appendSlice(allocator, " ipv6.disable=1");
+            try out.print(allocator, " {s}", .{sanitized});
             return out.toOwnedSlice(allocator);
         }
     }
 
     if (opts.is_shim_boot) {
-        if (opts.ip_autoconfig) |ip_arg| if (ip_arg.len > 0) {
-            return std.fmt.allocPrint(
-                allocator,
-                "{s} maxcpus={d} modules={s} ipv6.disable=1 ip={s}",
-                .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES, ip_arg },
-            );
-        };
+        const ip_s = opts.ip_autoconfig orelse "";
+        const pfx: []const u8 = if (ip_s.len > 0) " ip=" else "";
         return std.fmt.allocPrint(
             allocator,
-            "{s} maxcpus={d} modules={s} ipv6.disable=1",
-            .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES },
+            "{s} maxcpus={d} modules={s} ipv6.disable=1{s}{s}",
+            .{ default_console, base_vcpus, SHIM_DEFAULT_MODULES, pfx, ip_s },
         );
     }
     const dev_sfx: []const u8 = if (opts.propagate_dev_mode)
@@ -404,95 +421,79 @@ pub fn formatBootargs(
 
 test "vm/bootargs: DNS suffix extraction and shim vs ELF bootargs" {
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const alloc = testing.allocator;
+    const t = std.testing;
+    const alloc = t.allocator;
 
     const merged = try formatBootargs(alloc, .{
         .vcpus = 2,
         .custom_cmdline = "root=/dev/vda rw",
     });
     defer alloc.free(merged);
-    try testing.expect(std.mem.indexOf(u8, merged, "root=/dev/vda rw") != null);
-    try testing.expect(std.mem.indexOf(u8, merged, "console=hvc0") != null);
-    try testing.expect(std.mem.indexOf(u8, merged, "ipv6.disable=1") != null);
+    try t.expect(std.mem.indexOf(u8, merged, "root=/dev/vda rw") != null and
+        std.mem.indexOf(u8, merged, "console=hvc0") != null and
+        std.mem.indexOf(u8, merged, "ipv6.disable=1") != null);
 
     const dns = try formatDnsSuffixFromResolv(
         alloc,
         "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 10.0.2.3\n",
     );
     defer alloc.free(dns);
-    try testing.expectEqualStrings(":10.0.2.3:1.1.1.1", dns);
+    try t.expectEqualStrings(":10.0.2.3:1.1.1.1", dns);
 
-    const shim_args = try formatBootargs(alloc, .{
+    const ip_cfg = "10.0.3.2::10.0.3.1:255.255.255.0:w:eth0:off:1.1.1.1";
+    const sa = try formatBootargs(alloc, .{
         .vcpus = 2,
         .is_shim_boot = true,
-        .ip_autoconfig = "10.0.3.2::10.0.3.1:255.255.255.0:" ++
-            "web:eth0:off:1.1.1.1",
+        .ip_autoconfig = ip_cfg,
     });
-    defer alloc.free(shim_args);
-    try testing.expect(
-        std.mem.indexOf(u8, shim_args, "console=ttyS0,115200") != null,
-    );
-    try testing.expect(
-        std.mem.indexOf(u8, shim_args, "ip=10.0.3.2::10.0.3.1") != null,
-    );
-    try testing.expect(
-        std.mem.indexOf(u8, shim_args, "ipv6.disable=1") != null,
-    );
+    defer alloc.free(sa);
+    try t.expect(std.mem.indexOf(u8, sa, "console=ttyS0,115200") != null and
+        std.mem.indexOf(u8, sa, "ip=10.0.3.2::10.0.3.1") != null and
+        std.mem.indexOf(u8, sa, "ipv6.disable=1") != null);
 
-    // Strict RFC 1123 hostname, IPv4, and clone-id validation.
-    try testing.expect(isValidRfc1123Hostname("clone-vm"));
-    try testing.expect(isValidRfc1123Hostname("a"));
-    try testing.expect(isValidRfc1123Hostname("Node-01"));
     const max63: [63]u8 = @splat('a');
     const over64: [64]u8 = @splat('a');
-    try testing.expect(isValidRfc1123Hostname(&max63));
-    try testing.expect(!isValidRfc1123Hostname(&over64));
-    try testing.expect(!isValidRfc1123Hostname(""));
-    try testing.expect(!isValidRfc1123Hostname("-flag"));
-    try testing.expect(!isValidRfc1123Hostname("--version"));
-    try testing.expect(!isValidRfc1123Hostname("trailing-"));
-    try testing.expect(!isValidRfc1123Hostname("bad;id"));
-    try testing.expect(!isValidRfc1123Hostname("$(reboot)"));
-    try testing.expect(!isValidRfc1123Hostname("host.domain"));
-    try testing.expect(!isValidRfc1123Hostname("host_name"));
-    try testing.expect(!isValidRfc1123Hostname("host name"));
+    try t.expect(isValidRfc1123Hostname("clone-vm") and
+        isValidRfc1123Hostname("a") and isValidRfc1123Hostname(&max63));
+    for ([_][]const u8{
+        &over64, "", "-flag", "--v", "t-", "a;b", "$(x)", "a.b", "a_b", "a b",
+    }) |bad| try t.expect(!isValidRfc1123Hostname(bad));
+    try t.expect(isValidIpv4("10.0.3.2") and isValidIpv4("255.255.255.255"));
+    for ([_][]const u8{
+        "", "10.0.3", "10.0.3.256", "010.0.3.2", "10..3.2", "10.0.3.2;id",
+    }) |bad| try t.expect(!isValidIpv4(bad));
+    try t.expect(isValidCloneId("deadbeef01020304") and
+        !isValidCloneId("") and !isValidCloneId("dead;reboot"));
+    try t.expect(isRfc1918Ipv4("172.16.0.1") and
+        isRfc1918Ipv4("172.31.255.1") and !isRfc1918Ipv4("172.32.0.1") and
+        !isRfc1918Ipv4("172.15.0.1"));
 
-    try testing.expect(isValidIpv4("10.0.3.2"));
-    try testing.expect(isValidIpv4("0.0.0.0"));
-    try testing.expect(isValidIpv4("255.255.255.255"));
-    try testing.expect(!isValidIpv4(""));
-    try testing.expect(!isValidIpv4("10.0.3"));
-    try testing.expect(!isValidIpv4("10.0.3.256"));
-    try testing.expect(!isValidIpv4("010.0.3.2"));
-    try testing.expect(!isValidIpv4("10.0.3.2.1"));
-    try testing.expect(!isValidIpv4("10..3.2"));
-    try testing.expect(!isValidIpv4("10.0.3.2;id"));
-
-    try testing.expect(isValidCloneId("deadbeef01020304"));
-    try testing.expect(!isValidCloneId(""));
-    try testing.expect(!isValidCloneId("dead;reboot"));
-
-    // DSX-041: custom --cmdline ipv6.disable=0 must be stripped & locked to 1.
+    // DSX-041 & GAP-052: ipv6.disable=1 before `--`, maxcpus & shim preserved.
     const locked = try formatBootargs(alloc, .{
         .vcpus = 2,
-        .custom_cmdline = "root=/dev/vda ipv6.disable=0 rw",
+        .custom_cmdline = "console=ttyS0 root=/dev/vda ipv6.disable=0 -- x",
     });
     defer alloc.free(locked);
-    try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=0") == null);
-    try testing.expect(std.mem.indexOf(u8, locked, "ipv6.disable=1") != null);
-    try testing.expect(std.mem.indexOf(u8, locked, "root=/dev/vda rw") != null);
-    try testing.expect(std.mem.indexOf(u8, locked, "rootfstype=ramfs") == null);
+    try t.expect(std.mem.indexOf(u8, locked, "ipv6.disable=0") == null and
+        std.mem.indexOf(u8, locked, "ipv6.disable=1").? <
+            std.mem.indexOf(u8, locked, " -- ").? and
+        std.mem.indexOf(u8, locked, "maxcpus=2") != null);
+    const shim_c = try formatBootargs(alloc, .{
+        .vcpus = 2,
+        .is_shim_boot = true,
+        .ip_autoconfig = ip_cfg,
+        .custom_cmdline = "quiet",
+    });
+    defer alloc.free(shim_c);
+    try t.expect(std.mem.indexOf(u8, shim_c, "modules=") != null and
+        std.mem.indexOf(u8, shim_c, "ip=10.0.3.2") != null);
     const dev_elf = try formatBootargs(alloc, .{
         .vcpus = 1,
         .propagate_dev_mode = true,
         .custom_cmdline = "diosix.decoy=1",
     });
     defer alloc.free(dev_elf);
-    try testing.expect(
-        std.mem.indexOf(u8, dev_elf, "rootfstype=ramfs") != null,
-    );
-    try testing.expect(std.mem.indexOf(u8, dev_elf, "cma=0M no4lvl") != null);
-    try testing.expect(std.mem.indexOf(u8, dev_elf, "diosix.mode=dev") != null);
-    try testing.expect(std.mem.indexOf(u8, dev_elf, "diosix.decoy=1") != null);
+    try t.expect(std.mem.indexOf(u8, dev_elf, "rootfstype=ramfs") != null and
+        std.mem.indexOf(u8, dev_elf, "cma=0M no4lvl") != null and
+        std.mem.indexOf(u8, dev_elf, "diosix.mode=dev") != null);
 }

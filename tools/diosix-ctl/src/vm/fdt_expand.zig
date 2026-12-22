@@ -204,9 +204,7 @@ pub fn expandChildDtbCpuNodes(
     writeBeU32(out, 4, new_tot);
     writeBeU32(out, FDT_OFF_DT_STRINGS, new_str);
     if (out.len >= 40 and dtb.len >= 40) writeBeU32(out, 36, new_stsz);
-    if (fdt_guest.ensureChosenRngSeed(allocator, out)) |seeded| {
-        allocator.free(out);
-        return seeded;
-    }
-    return out;
+    defer allocator.free(out);
+    // GAP-046: fail closed if /chosen/rng-seed injection fails.
+    return fdt_guest.ensureChosenRngSeed(allocator, out);
 }

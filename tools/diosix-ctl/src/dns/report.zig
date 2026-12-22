@@ -12,67 +12,24 @@ const net_http = @import("../net/http.zig");
 const registry = @import("../registry.zig");
 const sysconfig = @import("../sysconfig.zig");
 const andon = @import("../tripwire/andon.zig");
-const decoy_policy = @import("../tripwire/decoy/policy.zig");
 const ids = @import("../tripwire/ids.zig");
 const ledger = @import("../tripwire/andon/ledger.zig");
 const fanout = @import("fanout.zig");
 const inspect = @import("inspect.zig");
 const policy = @import("policy.zig");
 const secret_exfil = @import("secret_exfil.zig");
+pub const caller_mod = @import("report/caller.zig");
 pub const stats_mod = @import("report/stats.zig");
 
+pub const CallerIdentity = caller_mod.CallerIdentity;
+pub const resolveRouterEth0ArpCid = caller_mod.resolveRouterEth0ArpCid;
+pub const resolveDnsCaller = caller_mod.resolveDnsCaller;
+pub const lookupChildAllowExternalNet = caller_mod.lookupChildAllowExternalNet;
 pub const DnsStats = stats_mod.DnsStats;
 pub const StatsView = stats_mod.StatsView;
 pub const writeStatsFile = stats_mod.writeStatsFile;
 pub const maybeWriteStatsFile = stats_mod.maybeWriteStatsFile;
 pub const readStatsFile = stats_mod.readStatsFile;
-
-pub const CallerIdentity = struct {
-    cid: usize,
-    via_router_eth0: bool,
-};
-
-pub fn resolveDnsCaller(
-    has_parent: bool,
-    is_router: bool,
-    peer_addr_be: u32,
-) ?CallerIdentity {
-    var ip_buf: [16]u8 = undefined;
-    const ip_s = net_http.formatIpv4(peer_addr_be, &ip_buf);
-    const lo = CallerIdentity{ .cid = 0, .via_router_eth0 = false };
-    if (std.mem.eql(u8, ip_s, "127.0.0.1")) return lo;
-    if (!builtin.is_test) {
-        if (net_http.resolvePeerChildCid(peer_addr_be)) |cid| {
-            return .{ .cid = cid, .via_router_eth0 = false };
-        }
-        // Only child router VMs accept downstream DNS traffic on eth0.
-        if (has_parent and is_router) {
-            if (common.readBinaryFile(
-                sysconfig.PROC_NET_ARP_PATH,
-                65536,
-            )) |arp| {
-                defer common.unmapBinaryFile(arp);
-                if (decoy_policy.resolveDecoyArpCid(arp, ip_s)) |cid| {
-                    return .{ .cid = cid, .via_router_eth0 = true };
-                }
-            } else |_| {}
-        }
-    }
-    return null;
-}
-
-pub fn lookupChildAllowExternalNet(reg_path: []const u8, cid: usize) bool {
-    const reg = common.readBinaryFile(reg_path, common.MAX_MANIFEST_SIZE) catch
-        return false;
-    defer common.unmapBinaryFile(reg);
-    var it = registry.GuestRegistryIter.init(reg);
-    while (it.next()) |e| {
-        if (e.cid != cid) continue;
-        return std.mem.eql(u8, e.net_mode, "wan") or
-            std.mem.eql(u8, e.net_mode, "router");
-    }
-    return false;
-}
 
 pub fn forwardReportToParent(
     allocator: std.mem.Allocator,
@@ -143,6 +100,7 @@ pub fn validateDnsReportCeiling(
         if (e.cid == offender_cid and
             std.mem.eql(u8, e.status, "running") and
             !e.confidential and !e.steward and !e.standby_root and
+            !std.mem.eql(u8, e.trust, "trusted") and
             e.upstream_cid == caller_cid)
         {
             offender_ok = true;
@@ -405,6 +363,7 @@ pub fn handleParentDnsReport(
 }
 
 test "dns/report: router ceiling validation and DSX-090 qname verification" {
+    _ = caller_mod;
     _ = stats_mod;
     _ = linux.mkdir("/tmp/diosix-dns-rep-test", 0o700);
     const reg_p = "/tmp/diosix-dns-rep-test/guests.toml";
@@ -422,7 +381,9 @@ test "dns/report: router ceiling validation and DSX-090 qname verification" {
             "[[guests]]\ncid = 4\nname = \"sib-4\"\nstatus = \"running\"\n" ++
             "upstream_cid = 0\n\n" ++
             "[[guests]]\ncid = 5\nname = \"stew-5\"\nstatus = \"running\"\n" ++
-            "steward = true\nupstream_cid = 2\n",
+            "steward = true\nupstream_cid = 2\n\n" ++
+            "[[guests]]\ncid = 6\nname = \"tr-6\"\nstatus = \"running\"\n" ++
+            "trust = \"trusted\"\nupstream_cid = 2\n",
     );
 
     const t = std.testing;
@@ -437,6 +398,11 @@ test "dns/report: router ceiling validation and DSX-090 qname verification" {
     try t.expectEqual(
         DnsCeilingVerdict.ceiling_denied,
         validateDnsReportCeiling(reg_p, 2, 5),
+    );
+    // GAP-062: trusted children cannot be accused via router DNS reports.
+    try t.expectEqual(
+        DnsCeilingVerdict.ceiling_denied,
+        validateDnsReportCeiling(reg_p, 2, 6),
     );
     try t.expectEqual(
         DnsCeilingVerdict.ceiling_denied,

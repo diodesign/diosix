@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const common = @import("common.zig");
-const console = @import("console.zig");
 const sysconfig = @import("sysconfig.zig");
 const apply = @import("installer/apply.zig");
 
@@ -108,8 +107,11 @@ pub fn isValidHostname(name: []const u8) bool {
 }
 
 /// Parses a declarative `diosix-install.toml` configuration into an
-/// `InstallPlan`.
-pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
+/// `InstallPlan`, preserving `default_seat` unless overridden in TOML.
+pub fn parseInstallConfigTomlWithSeat(
+    content: []const u8,
+    default_seat: []const u8,
+) InstallPlan {
     const ConfigKey = enum {
         mode,
         target_disk,
@@ -129,7 +131,7 @@ pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
         llm_key_file,
     };
 
-    var plan = InstallPlan{ .mode = .expert };
+    var plan = InstallPlan{ .mode = .expert, .seat_profile = default_seat };
     var line_it = std.mem.splitScalar(u8, content, '\n');
     while (line_it.next()) |raw_line| {
         const line = trimAscii(raw_line);
@@ -203,7 +205,11 @@ pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
     return plan;
 }
 
-/// Formats the `/var/lib/diosix/install-receipt.toml` manifest for a completed
+pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
+    return parseInstallConfigTomlWithSeat(content, "desktop-kbd");
+}
+
+/// Formats the `/var/lib/diosix/install.receipt` manifest for a completed
 /// host installation. The caller owns the returned slice.
 pub fn allocInstallReceiptToml(
     allocator: std.mem.Allocator,
@@ -264,7 +270,8 @@ pub fn allocInstallPlanOutput(
 ) ![]u8 {
     const p_sep: []const u8 =
         if (std.mem.indexOf(u8, plan.target_disk, "nvme") != null or
-        std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null)
+        std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null or
+        std.mem.indexOf(u8, plan.target_disk, "loop") != null)
             "p"
         else
             "";
@@ -338,7 +345,7 @@ pub fn allocInstallPlanOutput(
         "✓ Dry-run complete (no block devices modified)."
     else
         "✓ Persistent host installation layout staged " ++
-            "(/var/lib/diosix/install-receipt.toml).";
+            "(/var/lib/diosix/install.receipt).";
 
     const text_fmt =
         "Diosix host installer ({s} mode)\n" ++
@@ -434,6 +441,23 @@ test "parseInstallConfigToml and formatInstallPlanOutput support modes" {
             text_out,
             "/dev/nvme0n1p1 (DIOSIX_BOOT, 512 MB",
         ) != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            text_out,
+            "/var/lib/diosix/install.receipt",
+        ) != null,
+    );
+    const loop_plan = InstallPlan{ .target_disk = "/dev/loop0" };
+    const loop_out = try allocInstallPlanOutput(
+        testing.allocator,
+        loop_plan,
+        true,
+    );
+    defer testing.allocator.free(loop_out);
+    try testing.expect(
+        std.mem.indexOf(u8, loop_out, "\"dev\":\"/dev/loop0p1\"") != null,
     );
 
     const receipt = try allocInstallReceiptToml(testing.allocator, plan);

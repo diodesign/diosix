@@ -74,6 +74,20 @@ fn checkEofOrTooLarge(fd: i32) !void {
 /// `O_NONBLOCK` + `statx(S_ISREG)`, and returns `error.FileTooLarge` on
 /// overflow instead of silently truncating.
 pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
+    return readBinaryFileImpl(path, max_size, false);
+}
+
+/// Like `readBinaryFile`, but passes `O_NOFOLLOW` so symlinks are rejected
+/// (`error.SymlinkNotAllowed`) in addition to non-regular files (`S_ISREG`).
+pub fn readBinaryFileNoFollow(path: []const u8, max_size: usize) ![]u8 {
+    return readBinaryFileImpl(path, max_size, true);
+}
+
+fn readBinaryFileImpl(
+    path: []const u8,
+    max_size: usize,
+    nofollow: bool,
+) ![]u8 {
     if (max_size == 0) return @constCast(&[_]u8{});
     if (path.len == 0) return error.FileNotFound;
     var path_buf: [MAX_PATH_LEN]u8 = undefined;
@@ -83,15 +97,21 @@ pub fn readBinaryFile(path: []const u8, max_size: usize) ![]u8 {
 
     const fd_res = linux.open(
         zpath.ptr,
-        .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true },
+        .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+            .NOFOLLOW = nofollow,
+        },
         0,
     );
     const fd_signed: isize = @bitCast(fd_res);
     if (fd_signed < 0) {
-        return if (linux.errno(fd_res) == .NOENT)
-            error.FileNotFound
-        else
-            error.CannotOpenFile;
+        return switch (linux.errno(fd_res)) {
+            .NOENT => error.FileNotFound,
+            .LOOP => error.SymlinkNotAllowed,
+            else => error.CannotOpenFile,
+        };
     }
     const fd: i32 = @intCast(fd_signed);
     defer _ = linux.close(fd);
@@ -336,6 +356,8 @@ pub fn appendFileLine(path: [*:0]const u8, line: []const u8) !void {
     if (st_rc < 0 or (st.mode & linux.S.IFMT) != linux.S.IFREG) {
         return error.CannotOpenFile;
     }
+    const chmod_rc: isize = @bitCast(linux.fchmod(fd, PRIVATE_FILE_MODE));
+    if (chmod_rc < 0) return error.CannotOpenFile;
 
     const need_nl = line.len == 0 or line[line.len - 1] != '\n';
     var owned: ?[]u8 = null;
@@ -409,4 +431,26 @@ test "DSX-088 & DSX-049: readBinaryFile and appendFileLine safety" {
     const after_sym = try readBinaryFile(tgt, 256);
     defer unmapBinaryFile(after_sym);
     try t.expectEqualStrings("orig\n", after_sym);
+
+    // 5. GAP-047 & GAP-053: readBinaryFileNoFollow rejects symlinks, and
+    // appendFileLine enforces 0o600 via fchmod on pre-existing files.
+    try t.expectError(
+        error.SymlinkNotAllowed,
+        readBinaryFileNoFollow(sym, 256),
+    );
+    const nf_data = try readBinaryFileNoFollow(tgt, 256);
+    defer unmapBinaryFile(nf_data);
+    try t.expectEqualStrings("orig\n", nf_data);
+    try flock.writeFileWithMode(tgt, "loose\n", 0o644);
+    try appendFileLine(tgt, "tight");
+    var st_chk: linux.Statx = undefined;
+    const st_r: isize = @bitCast(linux.statx(
+        linux.AT.FDCWD,
+        tgt,
+        linux.AT.SYMLINK_NOFOLLOW,
+        .{ .MODE = true },
+        &st_chk,
+    ));
+    try t.expect(st_r >= 0);
+    try t.expectEqual(@as(u16, 0o600), st_chk.mode & 0o777);
 }

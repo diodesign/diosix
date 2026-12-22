@@ -236,7 +236,7 @@ pub fn startProfile(
                 "Use 'dsx personal switch <profile>' or 'dsx personal stop'.\n",
             .{ active.profile(), active.cid },
         );
-        return;
+        return common.failExit();
     }
 
     var cfg = try loadEffectiveConfig(allocator);
@@ -247,7 +247,7 @@ pub fn startProfile(
             "Error: Unknown desktop profile '{s}'.\n",
             .{profile_arg.?},
         );
-        return;
+        return common.failExit();
     };
 
     const StartOpt = enum {
@@ -274,22 +274,50 @@ pub fn startProfile(
     var i: usize = 0;
     while (i < extra_args.len) : (i += 1) {
         const s = std.mem.span(extra_args[i]);
-        const opt = std.meta.stringToEnum(StartOpt, s) orelse continue;
+        const opt = std.meta.stringToEnum(StartOpt, s) orelse {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{s});
+            return common.failExit();
+        };
         if (opt == .@"--dma-trusted") {
             prof.dma_trusted = true;
             continue;
         }
-        if (i + 1 >= extra_args.len) continue;
+        if (i + 1 >= extra_args.len) {
+            common.printFmt("Error: Option '{s}' requires a value.\n", .{s});
+            return common.failExit();
+        }
         i += 1;
         const val = std.mem.span(extra_args[i]);
         switch (opt) {
             .@"--image" => prof.image = val,
-            .@"--ram" => prof.ram_mb = std.fmt.parseInt(usize, val, 10) catch
-                common.parseMemorySizeMb(val),
-            .@"--vcpus" => prof.vcpus = std.fmt.parseInt(usize, val, 10) catch
-                prof.vcpus,
-            .@"--pcpu" => prof.cpu_pct = std.fmt.parseInt(usize, val, 10) catch
-                prof.cpu_pct,
+            .@"--ram" => {
+                prof.ram_mb = common.parseMemorySizeMbStrict(val) orelse {
+                    common.printFmt("Error: Invalid '--ram' '{s}'.\n", .{val});
+                    return common.failExit();
+                };
+            },
+            .@"--vcpus" => {
+                const v = std.fmt.parseInt(usize, val, 10) catch {
+                    common.printStr("Error: Invalid '--vcpus' value.\n");
+                    return common.failExit();
+                };
+                if (v == 0 or v > api.MAX_GUEST_VCPUS) {
+                    common.printStr("Error: '--vcpus' must be 1..4096.\n");
+                    return common.failExit();
+                }
+                prof.vcpus = v;
+            },
+            .@"--pcpu" => {
+                const p = std.fmt.parseInt(usize, val, 10) catch {
+                    common.printStr("Error: Invalid '--pcpu' value.\n");
+                    return common.failExit();
+                };
+                if (p == 0 or p > api.MAX_CHILD_PCPU_QUOTA_PCT) {
+                    common.printStr("Error: '--pcpu' must be 1..90.\n");
+                    return common.failExit();
+                }
+                prof.cpu_pct = p;
+            },
             .@"--cmdline" => prof.cmdline = val,
             .@"--unbind" => prof.unbind_platform = val,
             .@"--mmio" => if (extra_mmio_n < extra_mmios.len) {
@@ -323,11 +351,11 @@ pub fn startProfile(
 
     for (mmio_list) |m| _ = vm_passthrough.parseMmioSpec(m) catch {
         common.printFmt("Error: Invalid mmio spec '{s}'.\n", .{m});
-        return;
+        return common.failExit();
     };
     for (irq_list) |q| _ = vm_passthrough.parseIrqSpec(q) catch {
         common.printFmt("Error: Invalid irq spec '{s}'.\n", .{q});
-        return;
+        return common.failExit();
     };
 
     unbindPlatformDevice(prof.unbind_platform);

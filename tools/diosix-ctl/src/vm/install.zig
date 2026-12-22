@@ -10,11 +10,11 @@ const catalog = @import("../catalog.zig");
 const common = @import("../common.zig");
 const storage = @import("../storage.zig");
 const sysconfig = @import("../sysconfig.zig");
+const vm_disk = @import("disk.zig");
 const vm_run = @import("run.zig");
-const restart = @import("restart.zig");
 const owned = @import("owned.zig");
 
-pub const cmdRestart = restart.cmdRestart;
+pub const resolveExistingDiskNoFollow = vm_disk.resolveExistingDiskNoFollow;
 
 const MAX_PATH_LEN = common.MAX_PATH_LEN;
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
@@ -26,7 +26,6 @@ const OOM_MSG = owned.OOM_MSG;
 const INSTALL_RUN_ARGC: usize = 11;
 
 const printStr = common.printStr;
-const parseMemorySizeMb = common.parseMemorySizeMb;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 
@@ -265,17 +264,12 @@ pub fn cmdInstallGuest(
         cli_digest,
         allow_unverified,
     ) catch |err| {
-        if (err == error.UnpinnedCatalogEntry) {
-            printStr(
-                "Error: Catalog entry lacks a pinned SHA-256/SHA-384 digest " ++
-                    "(pass --sha384 <hex> or --allow-unverified).\n",
-            );
-        } else {
-            printStr(
-                "Error: Local ISO requires --sha256/--sha384 <hex> " ++
-                    "(or explicit --allow-unverified).\n",
-            );
-        }
+        printStr(if (err == error.UnpinnedCatalogEntry)
+            "Error: Catalog entry lacks pinned SHA-256/384 " ++
+                "(pass --sha384 or --allow-unverified).\n"
+        else
+            "Error: Local ISO requires --sha256/--sha384 " ++
+                "(or --allow-unverified).\n");
         return common.failExit();
     };
 
@@ -293,16 +287,23 @@ pub fn cmdInstallGuest(
     };
     const final_disk_name = disk_name orelse final_vm_name;
     const disk_mb: usize = if (size_str) |s|
-        parseMemorySizeMb(s)
+        common.parseMemorySizeMbStrict(s) orelse {
+            common.printFmt("Error: Invalid '--size' value '{s}'.\n", .{s});
+            return common.failExit();
+        }
     else if (matched) |e|
         e.default_disk_mb
     else
         sys_cfg.install_default_disk_mb;
     const final_vcpus: usize = vcpus_opt orelse
         (if (matched) |e| e.default_vcpus else 2);
-    const final_ram_str: []const u8 = if (ram_opt) |r|
-        r
-    else if (matched) |e|
+    const final_ram_str: []const u8 = if (ram_opt) |r| blk: {
+        if (common.parseMemorySizeMbStrict(r) == null) {
+            common.printFmt("Error: Invalid '--ram' value '{s}'.\n", .{r});
+            return common.failExit();
+        }
+        break :blk r;
+    } else if (matched) |e|
         strings.print("{d}M", .{e.default_ram_mb}) catch {
             printStr(OOM_MSG);
             return common.failExit();
@@ -320,51 +321,62 @@ pub fn cmdInstallGuest(
     if (verifyCachedIsoNoFollow(full_iso_path, verify_dig)) {} else |err| {
         if (err == error.ChecksumMismatch or err == error.InvalidChecksum) {
             common.printFmt(
-                "Error: Cached ISO '{s}' failed checksum verification! " ++
-                    "Remove the file and re-pull.\n",
+                "Error: Cached ISO '{s}' failed checksum verification.\n",
                 .{full_iso_path},
             );
             return common.failExit();
         }
         if (err != error.FileNotFound) {
             common.printFmt(
-                "Error: Cached ISO '{s}' rejected (symlink or non-regular).\n",
+                "Error: Cached ISO '{s}' rejected (symlink/non-regular).\n",
                 .{full_iso_path},
             );
             return common.failExit();
         }
-        if (matched) |entry| {
-            _ = storage.pullRemoteOrStageImage(
-                entry.url,
-                full_iso_path,
-                verify_dig,
-                allow_unverified,
-                false,
-            ) catch |pull_err| {
-                if (pull_err == error.Interrupted) {
-                    printStr("\nAborted guest installation (interrupted).\n");
-                } else if (pull_err == error.ChecksumMismatch) {
-                    printStr("Error: Checksum verification failed for ISO!\n");
-                } else {
-                    common.printFmt(
-                        "Error: Failed to download ISO from '{s}'.\n",
-                        .{entry.url},
-                    );
-                }
-                return common.failExit();
-            };
-        } else {
+        const entry = matched orelse {
             common.printFmt(
-                "Error: Installer ISO '{s}' not found locally and '{s}' " ++
-                    "is not a known catalog ID.\n",
+                "Error: ISO '{s}' missing and '{s}' unknown in catalog.\n",
                 .{ full_iso_path, os_query },
             );
             return common.failExit();
-        }
+        };
+        _ = storage.pullRemoteOrStageImage(
+            entry.url,
+            full_iso_path,
+            verify_dig,
+            allow_unverified,
+            false,
+        ) catch |pull_err| {
+            if (pull_err == error.Interrupted) {
+                printStr("\nAborted guest installation (interrupted).\n");
+            } else if (pull_err == error.ChecksumMismatch) {
+                printStr("Error: Checksum verification failed for ISO!\n");
+            } else {
+                common.printFmt("Error: Download failed ({s}).\n", .{
+                    entry.url,
+                });
+            }
+            return common.failExit();
+        };
+        verifyCachedIsoNoFollow(full_iso_path, verify_dig) catch {
+            printStr("Error: Downloaded ISO failed post-pull verify.\n");
+            return common.failExit();
+        };
     }
 
     var disk_path_buf: [MAX_PATH_LEN]u8 = undefined;
-    const disk_path = storage.provisionVirtualDisk(
+    const existing = resolveExistingDiskNoFollow(
+        sys_cfg.disksDir(),
+        final_disk_name,
+        &disk_path_buf,
+    ) catch {
+        printStr("Error: Unsafe or symlink target '--disk' path rejected.\n");
+        return common.failExit();
+    };
+    const disk_path = if (existing) |ep| blk: {
+        common.printFmt("Reusing existing virtual disk '{s}'...\n", .{ep});
+        break :blk ep;
+    } else storage.provisionVirtualDisk(
         final_disk_name,
         disk_mb,
         &disk_path_buf,
@@ -388,7 +400,7 @@ pub fn cmdInstallGuest(
 }
 
 fn buildRunArgs(
-    strings: *OwnedStrings,
+    s: *OwnedStrings,
     vm_name: []const u8,
     vcpus: usize,
     ram: []const u8,
@@ -398,21 +410,20 @@ fn buildRunArgs(
     return .{
         "guest-shim",
         "--name",
-        (try strings.dupe(vm_name)).ptr,
+        (try s.dupe(vm_name)).ptr,
         "--vcpus",
-        (try strings.print("{d}", .{vcpus})).ptr,
+        (try s.print("{d}", .{vcpus})).ptr,
         "--ram",
-        (try strings.dupe(ram)).ptr,
+        (try s.dupe(ram)).ptr,
         "--disk",
-        (try strings.dupe(disk)).ptr,
+        (try s.dupe(disk)).ptr,
         "--cdrom",
-        (try strings.dupe(cdrom)).ptr,
+        (try s.dupe(cdrom)).ptr,
     };
 }
 
 test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
     std.testing.refAllDecls(@This());
-    _ = restart;
     const t = std.testing;
     var strings = OwnedStrings.init(t.allocator);
     defer strings.deinit();
@@ -421,28 +432,24 @@ test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
     try t.expectEqualStrings("/i.iso", std.mem.span(args[10]));
 
     const iso_d = "/var/lib/diosix/iso";
-    // Full-path & extensionless-stem queries MUST match pinned catalog entry.
+    const cat = &catalog.OFFICIAL_CATALOG;
     const r_full = try resolveCatalogAndIsoPath(
         &strings,
-        &catalog.OFFICIAL_CATALOG,
+        cat,
         iso_d,
-        "/var/lib/diosix/iso/debian-13.7.0-riscv64-netinst.iso",
+        iso_d ++ "/debian-13.7.0-riscv64-netinst.iso",
     );
-    try t.expect(r_full.matched != null);
     try t.expectEqualStrings("debian-riscv64", r_full.matched.?.id);
     try t.expect(
         (try resolveExpectedInstallDigest(r_full.matched, null, false)) != null,
     );
     const r_stem = try resolveCatalogAndIsoPath(
         &strings,
-        &catalog.OFFICIAL_CATALOG,
+        cat,
         iso_d,
         "debian-13.7.0-riscv64-netinst",
     );
-    try t.expect(r_stem.matched != null);
     try t.expectEqualStrings("debian-riscv64", r_stem.matched.?.id);
-
-    // Uncataloged local ISO MUST fail closed without --allow-unverified.
     try t.expectError(
         error.MissingExpectedChecksum,
         resolveExpectedInstallDigest(null, null, false),
@@ -455,7 +462,6 @@ test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
     try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, bad_cat, "x"));
     try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "../a"));
     try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "/etc"));
-
     var unpinned = catalog.OFFICIAL_CATALOG[0];
     unpinned.sha256 = "";
     unpinned.sha384 = "";
@@ -488,12 +494,7 @@ test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
     try verifyCachedIsoNoFollow(iso_path, &s384);
     try verifyCachedIsoNoFollow(iso_path, null);
     try common.writeFile(iso_path, "DIOSIX-ISO9660-PAYLOAD-DATB");
-    try t.expectError(
-        error.ChecksumMismatch,
-        verifyCachedIsoNoFollow(iso_path, &s256),
-    );
-    try t.expectError(
-        error.ChecksumMismatch,
-        verifyCachedIsoNoFollow(iso_path, &s384),
-    );
+    const cm = error.ChecksumMismatch;
+    try t.expectError(cm, verifyCachedIsoNoFollow(iso_path, &s256));
+    try t.expectError(cm, verifyCachedIsoNoFollow(iso_path, &s384));
 }

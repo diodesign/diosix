@@ -28,6 +28,8 @@ pub const AuthEnrollOption = enum {
     @"--comment",
     @"--key-out",
     @"--passphrase",
+    @"--passphrase-stdin",
+    @"--stdin",
     @"--allow-classical",
     @"--pqc",
     @"--tpm",
@@ -66,7 +68,7 @@ pub fn cmdAuthEnroll(
     var label_arg: []const u8 = "operator@diosix";
     var comment_arg: ?[]const u8 = null;
     var key_out_arg: ?[]const u8 = null;
-    var passphrase_arg: ?[]const u8 = null;
+    var read_stdin_pass = false;
     var allow_classical = false;
     var pqc_mode = false;
     var tpm_mode = false;
@@ -84,7 +86,7 @@ pub fn cmdAuthEnroll(
                         printStr(
                             "Error: Option '--key' requires a public key.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     key_arg = std.mem.span(args[i]);
@@ -94,7 +96,7 @@ pub fn cmdAuthEnroll(
                         printStr(
                             "Error: Option '--file' requires a file path.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     file_arg = std.mem.span(args[i]);
@@ -104,7 +106,7 @@ pub fn cmdAuthEnroll(
                         printStr(
                             "Error: Option '--label' requires a label.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     label_arg = std.mem.span(args[i]);
@@ -114,7 +116,7 @@ pub fn cmdAuthEnroll(
                         printStr(
                             "Error: Option '--comment' requires a value.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     comment_arg = std.mem.span(args[i]);
@@ -124,21 +126,20 @@ pub fn cmdAuthEnroll(
                         printStr(
                             "Error: Option '--key-out' requires a path.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     key_out_arg = std.mem.span(args[i]);
                 },
                 .@"--passphrase" => {
-                    if (i + 1 >= args.len) {
-                        printStr(
-                            "Error: Option '--passphrase' requires a value.\n",
-                        );
-                        return;
-                    }
-                    i += 1;
-                    passphrase_arg = std.mem.span(args[i]);
+                    printStr(
+                        "Error: '--passphrase' on argv is forbidden " ++
+                            "(exposes secrets in /proc/cmdline). Use " ++
+                            "'--stdin' or DIOSIX_PASSKEY_PASSPHRASE.\n",
+                    );
+                    return common.failExit();
                 },
+                .@"--passphrase-stdin", .@"--stdin" => read_stdin_pass = true,
                 .@"--allow-classical" => allow_classical = true,
                 .@"--pqc" => pqc_mode = true,
                 .@"--tpm" => tpm_mode = true,
@@ -146,6 +147,9 @@ pub fn cmdAuthEnroll(
                 .@"--qr" => qr_mode = true,
                 .@"--json", .@"-j" => json_mode = true,
             }
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
         }
     }
 
@@ -189,6 +193,54 @@ pub fn cmdAuthEnroll(
         return;
     }
 
+    const auth_pk_path = try allocator.print(
+        "{s}/authorized_passkeys",
+        .{sys_cfg.keysDir()},
+    );
+    defer allocator.free(auth_pk_path);
+
+    // GAP-053: enforce MAX_PASSKEYS capacity BEFORE creating/overwriting keys.
+    if (readBinaryFile(auth_pk_path, pqc.MAX_AUTHORIZED_PASSKEYS_BYTES)) |raw| {
+        defer unmapBinaryFile(raw);
+        const existing = try allocator.alloc(
+            passkey.PasskeyEntry,
+            passkey.MAX_PASSKEYS,
+        );
+        defer allocator.free(existing);
+        if (passkey.parseAuthorizedPasskeys(raw, existing) >=
+            passkey.MAX_PASSKEYS)
+        {
+            common.printFmt(
+                "Error: Passkey limit ({d}) reached; revoke an existing " ++
+                    "key before enrolling another.\n",
+                .{passkey.MAX_PASSKEYS},
+            );
+            return common.failExit();
+        }
+    } else |err| if (err != error.FileNotFound) {
+        common.printApiError("Read authorized_passkeys", err);
+        return common.failExit();
+    }
+
+    // GAP-053: validate comment/label BEFORE overwriting live private keys.
+    const eff_comment = comment_arg orelse label_arg;
+    if (!passkey.isValidComment(eff_comment) or
+        !passkey.isValidComment(label_arg))
+    {
+        printStr("Error: Invalid characters in '--comment' or '--label'.\n");
+        return common.failExit();
+    }
+
+    var stdin_pass_buf: [256]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &stdin_pass_buf);
+    const passphrase_arg: ?[]const u8 = if (read_stdin_pass)
+        pqc.readPassphraseFromStdin(&stdin_pass_buf) catch {
+            printStr("Error: Failed to read passphrase from stdin.\n");
+            return common.failExit();
+        }
+    else
+        null;
+
     var synth_line: ?[]u8 = null;
     defer if (synth_line) |l| allocator.free(l);
     var file_mapped: ?[]u8 = null;
@@ -212,11 +264,10 @@ pub fn cmdAuthEnroll(
         );
         defer allocator.free(def_pqc);
         const key_dest = key_out_arg orelse def_pqc;
-        const cmt = comment_arg orelse label_arg;
         synth_line = pqc.generatePqcKeyAndLineWithPassphrase(
             allocator,
             key_dest,
-            cmt,
+            eff_comment,
             passphrase_arg,
         ) catch |err| {
             common.printApiError("Generate ML-DSA-87 passkey", err);
@@ -271,12 +322,6 @@ pub fn cmdAuthEnroll(
         common.failExit();
         return;
     }
-
-    const auth_pk_path = try allocator.print(
-        "{s}/authorized_passkeys",
-        .{sys_cfg.keysDir()},
-    );
-    defer allocator.free(auth_pk_path);
 
     // DSX-037: flock-lock both key files to prevent enroll/revoke race.
     try pqc.appendKeyLineLocked(allocator, auth_pk_path, line_to_enroll.?);

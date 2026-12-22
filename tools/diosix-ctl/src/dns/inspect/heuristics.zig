@@ -145,6 +145,13 @@ pub fn isHighEntropyIp6Arpa(qname_raw: []const u8) bool {
     return n >= 24 and shannonEntropy(nibs[0..n]) >= 3.20;
 }
 
+fn hashLowerSlice(h: *std.hash.Fnv1a_64, s: []const u8) void {
+    for (s) |c| {
+        const lc = [1]u8{std.ascii.toLower(c)};
+        h.update(&lc);
+    }
+}
+
 pub fn analyzeDomainStructure(
     qname_raw: []const u8,
     max_label_len: usize,
@@ -161,12 +168,18 @@ pub fn analyzeDomainStructure(
         }
     }
     if (count <= 1) {
+        var lh = std.hash.Fnv1a_64.init();
+        hashLowerSlice(&lh, trimmed);
+        const bh = if (trimmed.len > 0) blk: {
+            const v = lh.final();
+            break :blk if (v == 0) 1 else v;
+        } else 0;
         return .{
             .sub_alnum_len = 0,
             .sub_alnum_ent = 0.0,
             .high_ent_labels = 0,
             .single_label_tunnel = false,
-            .base_hash = std.hash.Fnv1a_64.hash(trimmed),
+            .base_hash = bh,
             .sub_hash = 0,
         };
     }
@@ -206,16 +219,19 @@ pub fn analyzeDomainStructure(
     var base_hasher = std.hash.Fnv1a_64.init();
     for (labels[count - base_n .. count], 0..) |bl, bi| {
         if (bi > 0) base_hasher.update(".");
-        base_hasher.update(bl);
+        hashLowerSlice(&base_hasher, bl);
     }
+    const bh_raw = base_hasher.final();
+    const base_hash: u64 = if (bh_raw == 0) 1 else bh_raw;
     var sub_hash: u64 = 0;
     if (count > base_n) {
         var sh = std.hash.Fnv1a_64.init();
         for (labels[0 .. count - base_n], 0..) |sl, si| {
             if (si > 0) sh.update(".");
-            sh.update(sl);
+            hashLowerSlice(&sh, sl);
         }
-        sub_hash = sh.final();
+        const sh_raw = sh.final();
+        sub_hash = if (sh_raw == 0) 1 else sh_raw;
     }
 
     return .{
@@ -223,12 +239,12 @@ pub fn analyzeDomainStructure(
         .sub_alnum_ent = shannonEntropy(sub_alnum_buf[0..sub_alnum_len]),
         .high_ent_labels = high_labels,
         .single_label_tunnel = single_tunnel,
-        .base_hash = base_hasher.final(),
+        .base_hash = base_hash,
         .sub_hash = sub_hash,
     };
 }
 
-test "dns/inspect/heuristics: exact _acme-challenge & kebab limits" {
+test "dns/inspect/heuristics: exact _acme-challenge, kebab & 2-label hash" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expect(isExemptPrefixLabel("_acme-challenge"));
@@ -239,4 +255,9 @@ test "dns/inspect/heuristics: exact _acme-challenge & kebab limits" {
             "aa-bb-cc-dd-ee-ff-gg-hh-ii-jj-kk-ll-mm-nn-oo-pp-qq-rr",
         ),
     );
+    const s1 = analyzeDomainStructure("Payload01.COM.", 36);
+    const s2 = analyzeDomainStructure("payload01.com", 36);
+    try t.expectEqual(@as(u64, 0), s1.sub_hash);
+    try t.expect(s1.base_hash != 0);
+    try t.expectEqual(s1.base_hash, s2.base_hash);
 }

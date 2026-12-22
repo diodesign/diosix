@@ -8,18 +8,17 @@ const linux = std.os.linux;
 const api = @import("api.zig");
 const catalog = @import("catalog.zig");
 const common = @import("common.zig");
-const net_http = @import("net/http.zig");
 const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
+const image_fetch = @import("image/fetch.zig");
 const image_pull = @import("image/pull.zig");
 const image_import = @import("image/import.zig");
 
-pub const CATALOG_CONFIG_PATH = sysconfig.DEFAULT_CATALOG_CONFIG_PATH;
-pub const fetchRemoteFile = image_pull.fetchRemoteFile;
 pub const pullRemoteOrStageImage = image_pull.pullRemoteOrStageImage;
-pub const cmdImageImport = image_import.cmdImageImport;
 pub const cmdImageVerify = image_import.cmdImageVerify;
 pub const mmapVerifiedNodeImage = image_import.mmapVerifiedNodeImage;
+pub const fetchAndStageStewardNodeImage =
+    image_fetch.fetchAndStageStewardNodeImage;
 
 const SYMLINK_PROBE_BYTES: usize = 1;
 
@@ -141,8 +140,9 @@ fn imageList(
     images_dir: []const u8,
     iso_dir: []const u8,
     active_catalog: []const catalog.CatalogEntry,
+    include_remote: bool,
     json_flag: bool,
-) void {
+) !void {
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
     makeDir(images_dir);
     makeDir(iso_dir);
@@ -152,7 +152,11 @@ fn imageList(
         const allocator = std.heap.page_allocator;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
-        out.append(allocator, '[') catch return;
+        if (include_remote) {
+            try out.appendSlice(allocator, "{\"local\":[");
+        } else {
+            try out.append(allocator, '[');
+        }
         _ = listImagesInDir(
             images_dir,
             iso_dir,
@@ -169,7 +173,20 @@ fn imageList(
             &out,
             &first_json,
         );
-        out.appendSlice(allocator, "]\n") catch return;
+        if (include_remote) {
+            try out.appendSlice(allocator, "],");
+            var aw: std.Io.Writer.Allocating = .init(allocator);
+            defer aw.deinit();
+            try catalog.writeCatalogJson(&aw.writer, active_catalog);
+            const cat_json = aw.written();
+            if (cat_json.len > 1 and cat_json[0] == '{') {
+                try out.appendSlice(allocator, cat_json[1..]);
+            } else {
+                try out.appendSlice(allocator, "\"catalog\":[]}\n");
+            }
+        } else {
+            try out.appendSlice(allocator, "]\n");
+        }
         common.printStr(out.items);
         return;
     }
@@ -198,23 +215,38 @@ fn imageList(
         null,
         &first_json,
     );
+    if (include_remote) {
+        common.printStr("\nRemote catalog:\n");
+        try printCatalog(active_catalog, false);
+    }
 }
 
 fn imageDelete(
+    exe_name: []const u8,
     images_dir: []const u8,
     iso_dir: []const u8,
     args: []const [*:0]const u8,
 ) !void {
     if (args.len < 2) {
         common.printStr("Usage: dsx image delete <name>\n");
-        return;
+        return common.failExit();
+    }
+    for (args[2..]) |arg| {
+        const span = std.mem.span(arg);
+        if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt(
+                "Error: Unknown option '{s}' for '{s} image delete'.\n",
+                .{ span, exe_name },
+            );
+            return common.failExit();
+        }
     }
     const img_name = std.mem.span(args[1]);
     if (!common.isSafeIdentifier(img_name) or
         !catalog.isValidImageName(img_name))
     {
         common.printStr("Error: Invalid image name.\n");
-        return;
+        return common.failExit();
     }
 
     const allocator = std.heap.page_allocator;
@@ -238,7 +270,7 @@ fn imageDelete(
         var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
         const z_path = common.toPathZ(path, &z_buf) orelse {
             disk.reportPathTooLong();
-            return;
+            return common.failExit();
         };
         const un_res = linux.unlink(z_path.ptr);
         const un_signed: isize = @bitCast(un_res);
@@ -248,6 +280,7 @@ fn imageDelete(
         }
     }
     common.printFmt("Error: Image '{s}' not found.\n", .{img_name});
+    common.failExit();
 }
 
 pub fn cmdImage(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
@@ -261,11 +294,11 @@ pub fn cmdImage(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             \\Usage:
             \\  {s} image list [--remote] [--json]       List images/ISOs
             \\  {s} image catalog [--json]               List official catalog
-            \\  {s} image pull <id|url> [options]        Pull & verify SHA-256
-            \\      [--name <name>] [--sha256 <hex>]
+            \\  {s} image pull <id|url> [options]        Pull & verify digest
+            \\      [--name <name>] [--sha256|--sha384 <hex>]
             \\      [--allow-unverified] [--json]
             \\  {s} image import <file> [--name <name>]  Import local image
-            \\  {s} image verify <name> [--sha256 <hex>] Verify image SHA-256
+            \\  {s} image verify <name> [--sha256|--sha384 <hex>] [--json]
             \\  {s} image delete <name>                  Delete repository image
             \\
         , .{ exe_name, exe_name, exe_name, exe_name, exe_name, exe_name });
@@ -307,30 +340,42 @@ pub fn cmdImage(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             "Unknown image subcommand '{s}'. Use '{s} image' for usage.\n",
             .{ subcmd, exe_name },
         );
-        return;
+        return common.failExit();
     };
 
     const RemoteFlag = enum { @"--remote", @"-r" };
     var remote_flag = false;
     var json_flag = false;
-    for (args[1..]) |arg| {
-        const span = std.mem.span(arg);
-        if (common.isJsonFlag(span)) {
-            json_flag = true;
-        } else if (std.meta.stringToEnum(RemoteFlag, span) != null) {
-            remote_flag = true;
+    if (parsed_subcmd == .list or parsed_subcmd == .ls or
+        parsed_subcmd == .catalog)
+    {
+        for (args[1..]) |arg| {
+            const span = std.mem.span(arg);
+            if (common.isJsonFlag(span)) {
+                json_flag = true;
+            } else if (parsed_subcmd != .catalog and
+                std.meta.stringToEnum(RemoteFlag, span) != null)
+            {
+                remote_flag = true;
+            } else if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt(
+                    "Error: Unknown option '{s}' for '{s} image {s}'.\n",
+                    .{ span, exe_name, subcmd },
+                );
+                return common.failExit();
+            }
         }
     }
 
-    const is_list = parsed_subcmd == .list or parsed_subcmd == .ls;
-    if (parsed_subcmd == .catalog or (is_list and remote_flag)) {
-        try printCatalog(active_catalog, json_flag);
-        return;
-    }
-
     switch (parsed_subcmd) {
-        .catalog => unreachable,
-        .list, .ls => imageList(images_dir, iso_dir, active_catalog, json_flag),
+        .catalog => try printCatalog(active_catalog, json_flag),
+        .list, .ls => try imageList(
+            images_dir,
+            iso_dir,
+            active_catalog,
+            remote_flag,
+            json_flag,
+        ),
         .pull, .fetch => {
             try image_pull.cmdImagePull(
                 exe_name,
@@ -351,108 +396,32 @@ pub fn cmdImage(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 json_flag,
             );
         },
-        .delete, .rm => try imageDelete(images_dir, iso_dir, args),
+        .delete, .rm => try imageDelete(exe_name, images_dir, iso_dir, args),
     }
 }
 
-/// Streams `/v1/images/diosix-node.elf` from parent `:8080` into a root-owned
-/// `0644` file under `images_dir` with ELF magic & optional SHA-384 checks so
-/// depth-1 Stewards stage verified leaf images without rootless bypass (C3-2).
-pub fn fetchAndStageStewardNodeImage(
-    parent_ip: u32,
-    images_dir: []const u8,
-    expected_sha384_opt: ?[]const u8,
-) !void {
-    if (image_import.isAgentWritablePath(images_dir)) {
-        return error.UntrustedImagePath;
-    }
-    if (expected_sha384_opt) |exp| {
-        if (exp.len != 96) return error.InvalidExpectedDigest;
-    }
-    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
-    const sfd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
-    if (sfd_s < 0) return error.SocketFailed;
-    const sfd: i32 = @intCast(sfd_s);
-    defer _ = linux.close(sfd);
-    net_http.setSocketTimeouts(sfd, 30);
-
-    var sa = linux.sockaddr.in{
-        .family = linux.AF.INET,
-        .port = std.mem.nativeToBig(u16, sysconfig.DEFAULT_PKG_PORT),
-        .addr = parent_ip,
-        .zero = @splat(0),
-    };
-    if (@as(isize, @bitCast(
-        linux.connect(sfd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in)),
-    )) < 0) return error.ConnectFailed;
-
-    var ip_b: [16]u8 = undefined;
-    var req_b: [192]u8 = undefined;
-    const req = std.fmt.bufPrint(
-        &req_b,
-        "GET /v1/images/diosix-node.elf HTTP/1.1\r\nHost: {s}:{d}\r\n" ++
-            "Connection: close\r\n\r\n",
-        .{ net_http.formatIpv4(parent_ip, &ip_b), sysconfig.DEFAULT_PKG_PORT },
-    ) catch return error.WriteFailed;
-    try net_http.writeAllFd(sfd, req);
-
-    const e_intr: isize = -@as(isize, @backingInt(linux.E.INTR));
-    var hbuf: [4096]u8 = undefined;
-    var pending = try image_import.readHttp200InitialBody(sfd, &hbuf);
-
-    var tbuf: [64]u8 = undefined;
-    const tmp = try image_import.openStagedImageTemp(images_dir, &tbuf);
-    defer _ = linux.close(tmp.dfd);
-    defer _ = linux.close(tmp.wfd);
-    errdefer _ = linux.unlinkat(tmp.dfd, tmp.tmp_z.ptr, 0);
-
-    var hasher = std.crypto.hash.sha2.Sha384.init(.{});
-    var magic: [4]u8 = undefined;
-    var total: usize = 0;
-    var chunk: [8192]u8 = undefined;
-    while (true) {
-        var data: []const u8 = pending;
-        if (pending.len > 0) {
-            pending = "";
-        } else {
-            const rr: isize = @bitCast(
-                linux.recvfrom(sfd, &chunk, chunk.len, 0, null, null),
-            );
-            if (rr == e_intr) continue;
-            if (rr < 0) return error.ReadFailed;
-            if (rr == 0) break;
-            data = chunk[0..@intCast(rr)];
-        }
-        if (data.len > common.MAX_ELF_FILE_SIZE -| total) {
-            return error.InvalidImageSize;
-        }
-        if (total < 4) {
-            const need: usize = @min(4 - total, data.len);
-            @memcpy(magic[total .. total + need], data[0..need]);
-        }
-        hasher.update(data);
-        try net_http.writeAllFd(tmp.wfd, data);
-        total += data.len;
-    }
-    if (total < 4 or !std.mem.eql(u8, &magic, "\x7fELF")) {
-        return error.InvalidElfHeader;
-    }
-    if (expected_sha384_opt) |exp| {
-        var dig: [48]u8 = undefined;
-        hasher.final(&dig);
-        try image_import.verifySha384DigestHex(dig, exp);
-    }
-    try image_import.commitStagedImageTemp(tmp, "diosix-node.elf");
-}
-
-test "image: declarations and image_pull re-exports compile cleanly" {
+test "image: declarations & fetchAndStageStewardNodeImage fail-closed" {
     std.testing.refAllDecls(@This());
+    _ = image_fetch;
     _ = image_pull;
     _ = image_import;
     const t = std.testing;
+    const bad_hex: [96]u8 = @splat('z');
+    try t.expectError(
+        error.MissingExpectedDigest,
+        fetchAndStageStewardNodeImage(0, sysconfig.DEFAULT_IMAGES_DIR, null),
+    );
     try t.expectError(
         error.InvalidExpectedDigest,
         fetchAndStageStewardNodeImage(0, sysconfig.DEFAULT_IMAGES_DIR, "short"),
+    );
+    try t.expectError(
+        error.InvalidExpectedDigest,
+        fetchAndStageStewardNodeImage(
+            0,
+            sysconfig.DEFAULT_IMAGES_DIR,
+            &bad_hex,
+        ),
     );
     try t.expectError(
         error.UntrustedImagePath,

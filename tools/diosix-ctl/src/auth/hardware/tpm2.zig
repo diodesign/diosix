@@ -160,12 +160,24 @@ pub fn collectTpm2RandomBytes(
 }
 
 pub fn transactTpmFd(fd: i32, cmd: []const u8, resp_buf: []u8) ?[]const u8 {
-    const w_rc = linux.write(fd, cmd.ptr, cmd.len);
-    if (@as(isize, @bitCast(w_rc)) != @as(isize, @intCast(cmd.len))) {
-        return null;
+    var written: usize = 0;
+    while (written < cmd.len) {
+        const w_rc = linux.write(fd, cmd.ptr + written, cmd.len - written);
+        const w_s: isize = @bitCast(w_rc);
+        if (w_s < 0) {
+            if (linux.errno(w_rc) == .INTR) continue;
+            return null;
+        }
+        if (w_s == 0) return null;
+        written += @intCast(w_s);
     }
-    const r_rc = linux.read(fd, resp_buf.ptr, resp_buf.len);
-    const r_s: isize = @bitCast(r_rc);
+    var r_s: isize = -1;
+    while (true) {
+        const r_rc = linux.read(fd, resp_buf.ptr, resp_buf.len);
+        r_s = @bitCast(r_rc);
+        if (r_s < 0 and linux.errno(r_rc) == .INTR) continue;
+        break;
+    }
     if (r_s < 10) return null;
     const r_len: usize = @intCast(r_s);
     const total_sz = std.mem.readInt(u32, resp_buf[2..6], .big);
@@ -261,6 +273,7 @@ pub fn buildCreateSealedCmd(
     secret: []const u8,
     out_buf: []u8,
 ) ![]const u8 {
+    if (secret.len > std.math.maxInt(u16) - 4) return error.BufferTooSmall;
     var w = BufWriter{ .buf = out_buf, .pos = 10 };
     try w.writeU32(parent_handle);
     try w.writeEmptyPwSession();
@@ -296,8 +309,8 @@ pub fn parseCreateSealedResp(resp: []const u8) ?SealedParts {
     if (tag != TPM_ST_SESSIONS or rc != TPM_RC_SUCCESS) return null;
     if (total < 18 or total > resp.len) return null;
     const param_sz = std.mem.readInt(u32, resp[10..14], .big);
-    if (14 + @as(usize, param_sz) > total) return null;
-    const params = resp[14 .. 14 + param_sz];
+    if (param_sz > total - 14) return null;
+    const params = resp[14 .. 14 + @as(usize, param_sz)];
     var off: usize = 0;
     const priv = read2B(params, &off) orelse return null;
     const pub_blob = read2B(params, &off) orelse return null;
@@ -336,9 +349,9 @@ pub fn parseUnsealResp(resp: []const u8) ?[]const u8 {
     if (tag != TPM_ST_SESSIONS or rc != TPM_RC_SUCCESS) return null;
     if (total < 16 or total > resp.len) return null;
     const param_sz = std.mem.readInt(u32, resp[10..14], .big);
-    if (14 + @as(usize, param_sz) > total) return null;
+    if (param_sz > total - 14) return null;
     var off: usize = 0;
-    return read2B(resp[14 .. 14 + param_sz], &off);
+    return read2B(resp[14 .. 14 + @as(usize, param_sz)], &off);
 }
 
 pub fn buildFlushContextCmd(handle: u32) [14]u8 {
@@ -411,4 +424,16 @@ test "auth/hardware/tpm2: DSX-116 GetRandom loop & TPM2 packet parsers" {
     const sp = parseCreateSealedResp(cr_resp[0..26]).?;
     try t.expectEqualStrings("PRIV", sp.priv);
     try t.expectEqualStrings("PUBL", sp.pub_blob);
+
+    // GAP-053: reject oversized secret & 32-bit-wrapping param_sz.
+    const big_secret = try t.allocator.alloc(u8, 65532);
+    defer t.allocator.free(big_secret);
+    @memset(big_secret, 0xaa);
+    try t.expectError(
+        error.BufferTooSmall,
+        buildCreateSealedCmd(0x8000_0001, big_secret, &buf),
+    );
+    std.mem.writeInt(u32, cr_resp[10..14], 0xffff_fff2, .big);
+    try t.expect(parseCreateSealedResp(cr_resp[0..26]) == null);
+    try t.expect(parseUnsealResp(cr_resp[0..26]) == null);
 }

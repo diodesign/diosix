@@ -13,11 +13,71 @@ const sysconfig = @import("../sysconfig.zig");
 const disk = @import("../storage/disk.zig");
 const verify_mod = @import("verify.zig");
 
-pub const VerifyResult = verify_mod.VerifyResult;
-pub const verifyImageFile = verify_mod.verifyImageFile;
 pub const cmdImageVerify = verify_mod.cmdImageVerify;
 
 const ImportFlag = enum { @"--name", @"-n" };
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
+
+/// Opens a regular file via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, requiring
+/// `S_ISREG` and `st.size <= max_size` (preserving `FileTooLarge` and
+/// `SymlinkNotAllowed` without masking them as `FileNotFound`).
+pub fn openRegularFileNoFollowStrict(path: []const u8, max_size: usize) !i32 {
+    var pbuf: [common.MAX_PATH_LEN]u8 = undefined;
+    const pz = common.toPathZ(path, &pbuf) orelse return error.PathTooLong;
+    const fl: linux.O = .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    };
+    const rc = linux.open(pz.ptr, fl, 0);
+    const fd_s: isize = @bitCast(rc);
+    if (fd_s < 0) {
+        return switch (linux.errno(rc)) {
+            .LOOP => error.SymlinkNotAllowed,
+            .NOENT => error.FileNotFound,
+            else => error.OpenFailed,
+        };
+    }
+    const fd: i32 = @intCast(fd_s);
+    errdefer _ = linux.close(fd);
+
+    var st: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .TYPE = true, .SIZE = true };
+    const sx: isize = @bitCast(
+        linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st),
+    );
+    if (sx < 0 or !st.mask.TYPE or !st.mask.SIZE) return error.StatFailed;
+    if (!linux.S.ISREG(@as(linux.mode_t, st.mode))) return error.NotRegularFile;
+    if (st.size > max_size) return error.FileTooLarge;
+    return fd;
+}
+
+/// Copies an already-open regular fd to `dst_fd`, failing closed if the source
+/// grows past `max_size` bytes while reading.
+pub fn copyFdBounded(src_fd: i32, dst_fd: i32, max_size: usize) !void {
+    var buf: [STREAM_CHUNK_BYTES]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const rr: isize = @bitCast(linux.read(src_fd, &buf, buf.len));
+        if (rr == E_INTR) continue;
+        if (rr < 0) return error.ReadFailed;
+        if (rr == 0) break;
+        const n: usize = @intCast(rr);
+        if (n > max_size -| total) return error.FileTooLarge;
+        var off: usize = 0;
+        while (off < n) {
+            const wr: isize = @bitCast(
+                linux.write(dst_fd, buf[off..n].ptr, n - off),
+            );
+            if (wr == E_INTR) continue;
+            if (wr <= 0) return error.WriteFailed;
+            off += @intCast(wr);
+        }
+        total += n;
+    }
+}
 
 pub const StagedImageTemp = struct {
     dfd: i32,
@@ -182,33 +242,6 @@ pub fn verifySha384DigestHex(
     }
 }
 
-pub fn readHttp200InitialBody(sfd: i32, hbuf: *[4096]u8) ![]const u8 {
-    const e_intr: isize = -@as(isize, @backingInt(linux.E.INTR));
-    var hlen: usize = 0;
-    while (hlen < hbuf.len) {
-        const rr: isize = @bitCast(linux.recvfrom(
-            sfd,
-            hbuf[hlen..].ptr,
-            hbuf.len - hlen,
-            0,
-            null,
-            null,
-        ));
-        if (rr == e_intr) continue;
-        if (rr <= 0) return error.InvalidHttpResponse;
-        hlen += @intCast(rr);
-        if (std.mem.indexOf(u8, hbuf[0..hlen], "\r\n\r\n")) |sep| {
-            const hdr = hbuf[0..sep];
-            const le = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
-            if (!std.mem.startsWith(u8, hdr[0..le], "HTTP/1.1 200 ")) {
-                return error.UpstreamFailed;
-            }
-            return hbuf[sep + 4 .. hlen];
-        }
-    }
-    return error.InvalidHttpResponse;
-}
-
 /// Finalizes a staged image temp file to root-owned `0644` `basename` without
 /// following symlinks at the target path (DSX-017 / C3-2).
 pub fn commitStagedImageTemp(
@@ -317,24 +350,60 @@ pub fn cmdImageImport(
         return common.failExit();
     }
 
-    if (common.readBinaryFile(
+    const src_fd = openRegularFileNoFollowStrict(
         src_file,
-        common.MAX_ELF_FILE_SIZE * 4,
-    )) |content| {
-        defer common.unmapBinaryFile(content);
-        _ = common.writeFile(dest_path, content) catch {
-            common.printStr("Error: Failed to write image to repository.\n");
-            return common.failExit();
-        };
-    } else |_| {
-        common.printStr("Error: Could not read source image file.\n");
+        common.MAX_MEDIA_FILE_SIZE,
+    ) catch |err| {
+        switch (err) {
+            error.FileTooLarge => common.printStr(
+                "Error: Source image exceeds maximum media size limit.\n",
+            ),
+            error.SymlinkNotAllowed, error.NotRegularFile => common.printStr(
+                "Error: Source image must be a regular file (no symlinks).\n",
+            ),
+            else => common.printStr(
+                "Error: Could not read source image file.\n",
+            ),
+        }
         return common.failExit();
-    }
+    };
+    defer _ = linux.close(src_fd);
+
+    stageAndCommitImport(src_fd, base_dir, filename) catch
+        return common.failExit();
 
     common.printFmt(
         "✓ Image '{s}' successfully imported into {s}.\n",
         .{ filename, dest_path },
     );
+}
+
+fn stageAndCommitImport(
+    src_fd: i32,
+    base_dir: []const u8,
+    filename: []const u8,
+) !void {
+    var tbuf: [64]u8 = undefined;
+    const tmp = openStagedImageTemp(base_dir, &tbuf) catch |err| {
+        common.printStr("Error: Failed to stage image into repository.\n");
+        return err;
+    };
+    defer _ = linux.close(tmp.dfd);
+    defer _ = linux.close(tmp.wfd);
+    var committed = false;
+    defer if (!committed) {
+        _ = linux.unlinkat(tmp.dfd, tmp.tmp_z.ptr, 0);
+    };
+
+    copyFdBounded(src_fd, tmp.wfd, common.MAX_MEDIA_FILE_SIZE) catch |err| {
+        common.printStr("Error: Failed to write image to repository.\n");
+        return err;
+    };
+    commitStagedImageTemp(tmp, filename) catch |err| {
+        common.printStr("Error: Failed to commit image to repository.\n");
+        return err;
+    };
+    committed = true;
 }
 
 test "image/import: option enum & DSX-017 nofollow image verification" {
@@ -382,14 +451,29 @@ test "image/import: option enum & DSX-017 nofollow image verification" {
         error.SymlinkBlocked,
         mmapVerifiedNodeImage(td, "sym.elf", false),
     );
-    const stg2 = try openStagedImageTemp(td, &tb);
-    defer _ = linux.close(stg2.dfd);
-    defer _ = linux.close(stg2.wfd);
-    defer _ = linux.unlinkat(stg2.dfd, stg2.tmp_z.ptr, 0);
+    {
+        const stg2 = try openStagedImageTemp(td, &tb);
+        defer _ = linux.close(stg2.dfd);
+        defer _ = linux.close(stg2.wfd);
+        defer _ = linux.unlinkat(stg2.dfd, stg2.tmp_z.ptr, 0);
+        try t.expectError(
+            error.SymlinkBlocked,
+            commitStagedImageTemp(stg2, "sym.elf"),
+        );
+    }
+
+    // Failed stageAndCommitImport MUST unlink its temp file cleanly.
+    const sfd = try openRegularFileNoFollowStrict(td ++ "/diosix-node.elf", 64);
+    defer _ = linux.close(sfd);
     try t.expectError(
         error.SymlinkBlocked,
-        commitStagedImageTemp(stg2, "sym.elf"),
+        stageAndCommitImport(sfd, td, "sym.elf"),
     );
+    var dr = common.DirReader.open(td).?;
+    defer dr.close();
+    while (dr.nextName()) |ent| {
+        try t.expect(!std.mem.startsWith(u8, ent, ".img-"));
+    }
 
     // Non-ELF and group/world-writable regular files rejected.
     try common.writeFileWithMode(td ++ "/notelf.elf", "plain-text", 0o644);

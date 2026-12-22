@@ -13,20 +13,14 @@ const snapshot = @import("snapshot.zig");
 const disk = @import("storage/disk.zig");
 const seed = @import("storage/seed.zig");
 
-pub const CATALOG_CONFIG_PATH = image.CATALOG_CONFIG_PATH;
-pub const EXT4_SUPERBLOCK_OFFSET = disk.EXT4_SUPERBLOCK_OFFSET;
-pub const EXT4_MAGIC_OFFSET = disk.EXT4_MAGIC_OFFSET;
-pub const EXT4_SUPER_MAGIC = disk.EXT4_SUPER_MAGIC;
-pub const MIB_BYTES = disk.MIB_BYTES;
+const MIB_BYTES = disk.MIB_BYTES;
+const findAttachedGuest = common.findAttachedGuest;
+const detectDiskFormat = disk.detectDiskFormat;
+const resolveDiskPath = disk.resolveDiskPath;
 
-pub const findAttachedGuest = common.findAttachedGuest;
-pub const fetchRemoteFile = image.fetchRemoteFile;
 pub const pullRemoteOrStageImage = image.pullRemoteOrStageImage;
 pub const cmdImage = image.cmdImage;
 pub const cmdSnapshot = snapshot.cmdSnapshot;
-pub const detectDiskFormat = disk.detectDiskFormat;
-pub const resolveDiskPath = disk.resolveDiskPath;
-pub const formatAndSeedDisk = disk.formatAndSeedDisk;
 pub const provisionVirtualDisk = disk.provisionVirtualDisk;
 
 fn listVirtualDisks(json_mode: bool) void {
@@ -165,20 +159,48 @@ fn parseSizeArg(
     return size_str;
 }
 
+fn rejectExtraFlags(
+    exe_name: []const u8,
+    subcmd: []const u8,
+    args: []const [*:0]const u8,
+    start_idx: usize,
+) bool {
+    var idx = start_idx;
+    while (idx < args.len) : (idx += 1) {
+        const span = std.mem.span(args[idx]);
+        if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt(
+                "Error: Unknown option '{s}' for '{s} disk {s}'.\n",
+                .{ span, exe_name, subcmd },
+            );
+            common.failExit();
+            return false;
+        }
+    }
+    return true;
+}
+
 fn diskCreate(exe_name: []const u8, args: []const [*:0]const u8) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx disk create <name> [--size <size>]\n");
-        return;
+        return common.failExit();
     }
     const disk_name = std.mem.span(args[1]);
-    const size_str = (parseSizeArg(
-        exe_name,
-        "create",
-        args,
-        "1GiB",
-    ) catch return).?;
+    const size_str = (parseSizeArg(exe_name, "create", args, "1GiB") catch {
+        return common.failExit();
+    }).?;
 
-    const size_mb = common.parseMemorySizeMb(size_str);
+    const size_mb = disk.parseDiskSizeMb(size_str) orelse {
+        common.printFmt(
+            "Error: Invalid disk size '{s}' (e.g. '1GiB', '512M').\n",
+            .{size_str},
+        );
+        return common.failExit();
+    };
+    if (disk.checkedDiskSizeBytes(size_mb) == null) {
+        common.printStr("Error: Invalid or overflowing disk size.\n");
+        return common.failExit();
+    }
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     if (provisionVirtualDisk(disk_name, size_mb, &path_buf)) |path| {
         common.printFmt(
@@ -186,25 +208,30 @@ fn diskCreate(exe_name: []const u8, args: []const [*:0]const u8) void {
             .{ disk_name, size_mb, path },
         );
     } else {
-        common.printStr("Error: Failed to create virtual disk file.\n");
+        common.printStr(
+            "Error: Failed to create virtual disk (already exists, " ++
+                "attached, or format error).\n",
+        );
+        common.failExit();
     }
 }
 
-fn diskInfo(args: []const [*:0]const u8) void {
+fn diskInfo(exe_name: []const u8, args: []const [*:0]const u8) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx disk info <name>\n");
-        return;
+        return common.failExit();
     }
+    if (!rejectExtraFlags(exe_name, "info", args, 2)) return;
     const disk_name = std.mem.span(args[1]);
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const path = resolveDiskPath(disk_name, &path_buf) orelse {
         common.printStr("Error: Invalid disk name or path.\n");
-        return;
+        return common.failExit();
     };
     var file_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const file_z = common.toPathZ(path, &file_z_buf) orelse {
         disk.reportPathTooLong();
-        return;
+        return common.failExit();
     };
 
     const fd_res = linux.open(
@@ -218,7 +245,7 @@ fn diskInfo(args: []const [*:0]const u8) void {
             "Error: Virtual disk '{s}' not found.\n",
             .{disk_name},
         );
-        return;
+        return common.failExit();
     }
     const file_fd: i32 = @intCast(fd_signed);
     const end_off = linux.lseek(file_fd, 0, linux.SEEK.END);
@@ -241,22 +268,30 @@ fn diskInfo(args: []const [*:0]const u8) void {
     , .{ disk_name, path, size_mb_val, size_bytes, fmt_str, att_str });
 }
 
-fn diskDelete(args: []const [*:0]const u8) void {
+fn diskDelete(exe_name: []const u8, args: []const [*:0]const u8) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx disk delete <name>\n");
-        return;
+        return common.failExit();
     }
+    if (!rejectExtraFlags(exe_name, "delete", args, 2)) return;
     const disk_name = std.mem.span(args[1]);
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const path = resolveDiskPath(disk_name, &path_buf) orelse {
         common.printStr("Error: Invalid disk name or path.\n");
-        return;
+        return common.failExit();
     };
     var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const z_path = common.toPathZ(path, &z_buf) orelse {
         disk.reportPathTooLong();
-        return;
+        return common.failExit();
     };
+
+    var lk = common.FileLock.acquireExclusive(sysconfig.GUESTS_LOCK_PATH) catch
+        {
+            common.printStr("Error: Failed to acquire guest registry lock.\n");
+            return common.failExit();
+        };
+    defer lk.release();
 
     var att_buf: [disk.ATTACHED_LABEL_BYTES]u8 = undefined;
     const att_str = findAttachedGuest(path, &att_buf);
@@ -266,7 +301,7 @@ fn diskDelete(args: []const [*:0]const u8) void {
                 "attached to running VM '{s}'. Stop the VM first.\n",
             .{ disk_name, att_str },
         );
-        return;
+        return common.failExit();
     }
 
     if (@as(isize, @bitCast(linux.unlink(z_path.ptr))) < 0) {
@@ -274,7 +309,7 @@ fn diskDelete(args: []const [*:0]const u8) void {
             "Error: Virtual disk '{s}' not found.\n",
             .{disk_name},
         );
-        return;
+        return common.failExit();
     }
     common.printFmt("✓ Virtual disk '{s}' deleted.\n", .{disk_name});
 }
@@ -282,27 +317,47 @@ fn diskDelete(args: []const [*:0]const u8) void {
 fn diskResize(exe_name: []const u8, args: []const [*:0]const u8) void {
     if (args.len < 2) {
         common.printStr("Usage: dsx disk resize <name> --size <size>\n");
-        return;
+        return common.failExit();
     }
     const disk_name = std.mem.span(args[1]);
-    const size_str = (parseSizeArg(exe_name, "resize", args, null) catch
-        return) orelse {
+    const size_str = (parseSizeArg(exe_name, "resize", args, null) catch {
+        return common.failExit();
+    }) orelse {
         common.printStr(
             "Error: Option '--size <size>' is required for resize.\n",
         );
-        return;
+        return common.failExit();
     };
-    const size_mb = common.parseMemorySizeMb(size_str);
+    const size_mb = disk.parseDiskSizeMb(size_str) orelse {
+        common.printFmt(
+            "Error: Invalid disk size '{s}' (e.g. '2GiB', '1024M').\n",
+            .{size_str},
+        );
+        return common.failExit();
+    };
     const size_bytes = disk.checkedDiskSizeBytes(size_mb) orelse {
         common.printStr("Error: Invalid or overflowing disk size.\n");
-        return;
+        return common.failExit();
     };
 
     var path_buf: [common.MAX_PATH_LEN]u8 = undefined;
     const path = resolveDiskPath(disk_name, &path_buf) orelse {
         common.printStr("Error: Invalid disk name or path.\n");
-        return;
+        return common.failExit();
     };
+    var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    const z_path = common.toPathZ(path, &z_buf) orelse {
+        disk.reportPathTooLong();
+        return common.failExit();
+    };
+
+    var lk = common.FileLock.acquireExclusive(sysconfig.GUESTS_LOCK_PATH) catch
+        {
+            common.printStr("Error: Failed to acquire guest registry lock.\n");
+            return common.failExit();
+        };
+    defer lk.release();
+
     var att_buf: [disk.ATTACHED_LABEL_BYTES]u8 = undefined;
     const att_str = findAttachedGuest(path, &att_buf);
     if (!std.mem.eql(u8, att_str, "-")) {
@@ -311,13 +366,8 @@ fn diskResize(exe_name: []const u8, args: []const [*:0]const u8) void {
                 "attached to running VM '{s}'. Stop the VM first.\n",
             .{ disk_name, att_str },
         );
-        return;
+        return common.failExit();
     }
-    var z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const z_path = common.toPathZ(path, &z_buf) orelse {
-        disk.reportPathTooLong();
-        return;
-    };
 
     disk.resizeVirtualDisk(z_path.ptr, size_bytes) catch |err| {
         switch (err) {
@@ -327,9 +377,12 @@ fn diskResize(exe_name: []const u8, args: []const [*:0]const u8) void {
             error.CannotShrinkDisk => common.printStr(
                 "Error: Shrinking virtual disks is not supported.\n",
             ),
+            error.ResizeFilesystemFailed => common.printStr(
+                "Error: resize2fs failed after extending disk image.\n",
+            ),
             else => common.printStr("Error: Failed to resize virtual disk.\n"),
         }
-        return;
+        return common.failExit();
     };
 
     common.printFmt(
@@ -345,7 +398,7 @@ pub fn cmdDisk(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         common.printFmt(
             \\Usage:
             \\  {s} disk create <name> [--size <size>]  Create virtual disk
-            \\  {s} disk seed <name> [--ip <ip>]        Seed SSH & cloud-init
+            \\  {s} disk seed <name> [--ip <ip>]        Seed guest cloud-init
             \\  {s} disk list [--json]                  List virtual disks
             \\  {s} disk info <name>                    Show disk details
             \\  {s} disk delete <name>                  Delete virtual disk
@@ -373,20 +426,31 @@ pub fn cmdDisk(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
             "Unknown disk subcommand '{s}'. Use '{s} disk' for usage.\n",
             .{ subcmd, exe_name },
         );
-        return;
+        return common.failExit();
     };
 
     var json_mode = false;
-    for (args[1..]) |arg| {
-        if (common.isJsonFlag(std.mem.span(arg))) json_mode = true;
+    if (parsed_subcmd == .list or parsed_subcmd == .ls) {
+        for (args[1..]) |arg| {
+            const span = std.mem.span(arg);
+            if (common.isJsonFlag(span)) {
+                json_mode = true;
+            } else if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt(
+                    "Error: Unknown option '{s}' for '{s} disk list'.\n",
+                    .{ span, exe_name },
+                );
+                return common.failExit();
+            }
+        }
     }
 
     switch (parsed_subcmd) {
         .create, .add => diskCreate(exe_name, args),
         .seed, .provision => seed.cmdDiskSeed(exe_name, args),
         .list, .ls => listVirtualDisks(json_mode),
-        .info => diskInfo(args),
-        .delete, .rm => diskDelete(args),
+        .info => diskInfo(exe_name, args),
+        .delete, .rm => diskDelete(exe_name, args),
         .resize => diskResize(exe_name, args),
     }
 }

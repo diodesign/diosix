@@ -5,14 +5,20 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
 const fence = @import("../agent/fence.zig");
 const net = @import("../net.zig");
 const pkg_policy = @import("../pkg/policy.zig");
 const registry = @import("../registry.zig");
+const sysconfig = @import("../sysconfig.zig");
 const snap_auth = @import("auth.zig");
+const snap_io = @import("io.zig");
 const snap_mem = @import("memory.zig");
+
+pub const validateRestoreRoute = snap_io.validateRestoreRoute;
+pub const isRunningRouterVmAtPath = snap_io.isRunningRouterVmAtPath;
 
 /// Intersects a restored child's network mode against the active parent ceiling
 /// so checkpoint restore cannot resurrect revoked external network access (I1).
@@ -25,6 +31,109 @@ pub fn reattenuateNetMode(
         .local => if (child_mode == .none) .none else .local,
         .wan, .router => child_mode,
     };
+}
+
+fn isChildAirGappedAtPath(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    target_cid: usize,
+    reg_path: []const u8,
+) bool {
+    if (!builtin.is_test and client.dev_fd != null) {
+        if (allocator.alloc(u8, common.MAX_MANIFEST_SIZE)) |mbuf| {
+            defer allocator.free(mbuf);
+            if (client.getManifest(target_cid, mbuf)) |mlen| {
+                const raw = mbuf[0..mlen];
+                if (std.mem.indexOf(u8, raw, "# diosix-net-mode:") != null and
+                    net.extractManifestNetPolicy(raw).mode == .none)
+                {
+                    return true;
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    const reg = common.readBinaryFile(reg_path, common.MAX_MANIFEST_SIZE) catch
+        return false;
+    defer common.unmapBinaryFile(reg);
+    var iter = common.GuestRegistryIter.init(reg);
+    while (iter.next()) |e| {
+        if (e.cid == target_cid and std.mem.eql(u8, e.net_mode, "none")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn queryLiveModeOrJail(
+    client: *api.DiosixClient,
+    cid: usize,
+) ?api.ContainmentMode {
+    if (builtin.is_test or client.dev_fd == null) return null;
+    return if (client.queryContainment(cid)) |ct|
+        ct.effectiveMode()
+    else |_|
+        .jail;
+}
+
+/// Enforces `containment-holds.txt`, M-mode containment, and air-gapped
+/// `--net none` refusal for both `dsx snapshot save` and `restore`.
+pub fn enforceSnapshotPolicyAtPaths(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    target_cid: usize,
+    holds_path: []const u8,
+    lock_path: []const u8,
+    reg_path: []const u8,
+) !void {
+    if (target_cid < common.CID_FIRST_CHILD) return error.InvalidTargetCid;
+    const self_k = queryLiveModeOrJail(client, common.CID_SELF);
+    if (fence.resolveSelfModeWithState(
+        allocator,
+        holds_path,
+        lock_path,
+        self_k,
+    ) != .normal) return error.PermissionDenied;
+
+    const child_k = queryLiveModeOrJail(client, target_cid);
+    const child_mode = fence.resolveCallerModeWithState(
+        allocator,
+        holds_path,
+        lock_path,
+        target_cid,
+        child_k,
+    );
+    if (child_mode != .normal) {
+        common.printFmt(
+            "Error: CID {d} is contained ({s}); release hold first.\n",
+            .{ target_cid, fence.modeName(child_mode) },
+        );
+        return if (child_mode == .jail)
+            error.GuestJailed
+        else
+            error.GuestContained;
+    }
+    if (isChildAirGappedAtPath(allocator, client, target_cid, reg_path)) {
+        common.printFmt(
+            "Error: Snapshots disabled for air-gapped (--net none) CID {d}.\n",
+            .{target_cid},
+        );
+        return error.AirGappedVmDenied;
+    }
+}
+
+pub fn enforceSnapshotPolicy(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    target_cid: usize,
+) !void {
+    return enforceSnapshotPolicyAtPaths(
+        allocator,
+        client,
+        target_cid,
+        sysconfig.CONTAINMENT_HOLDS_PATH,
+        sysconfig.CONTAINMENT_LOCK_PATH,
+        common.GUEST_REGISTRY_PATH,
+    );
 }
 
 /// Computes the attenuated `allow` CSV when restoring a child snapshot under
@@ -49,12 +158,12 @@ pub fn intersectAllowCsvAlloc(
         }
         try kept.append(allocator, p);
     }
-    const csv = try pkg_policy.formatCsv(allocator, kept.items, "none");
-    return csv;
+    return try pkg_policy.formatCsv(allocator, kept.items, "none");
 }
 
 /// Enforces Agent libOS Invariant I1 on `child_cid` after checkpoint restore:
-/// re-attenuates network policy and merges current parent package denylists.
+/// re-attenuates network policy, verifies router upstreams, updates
+/// `guests.toml`, and merges current parent package denylists.
 pub fn reattenuateChildCapabilities(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -99,7 +208,14 @@ pub fn reattenuateChildCapabilities(
         }
     }
 
-    const eff_net = reattenuateNetMode(p_net.mode, c_net.mode);
+    const clamped = reattenuateNetMode(p_net.mode, c_net.mode);
+    const router_ok = isRunningRouterVmAtPath(
+        client,
+        c_net.upstream_cid,
+        common.GUEST_REGISTRY_PATH,
+    );
+    const route = validateRestoreRoute(clamped, c_net.upstream_cid, router_ok);
+
     const ip_opt = if (ip_override == null)
         registry.findGuestIpAlloc(allocator, null, child_cid, null)
     else
@@ -111,13 +227,19 @@ pub fn reattenuateChildCapabilities(
         client,
         child_cid,
         eff_ip,
-        eff_net,
-        c_net.upstream_cid,
+        route.mode,
+        route.upstream_cid,
     ) catch |err| {
         if (!(err == error.PermissionDenied and child_manifest_locked)) {
             return err;
         }
     };
+    common.updateGuestNetModeInRegistry(
+        allocator,
+        child_cid,
+        route.mode.asStr(),
+        route.upstream_cid,
+    );
     if (child_manifest_locked) return;
 
     var self_pkg = pkg_policy.loadGuestManifestPolicy(
@@ -170,33 +292,55 @@ pub fn restoreSnapshotAtPath(
     snap_z: []const u8,
 ) !void {
     const allocator = std.heap.page_allocator;
-    if (!builtin.is_test and client.dev_fd != null and
-        !fence.checkCallerPermitted(allocator, client, common.CID_SELF))
-    {
-        return error.PermissionDenied;
-    }
-
-    const content = try common.readBinaryFile(snap_z, common.MAX_MANIFEST_SIZE);
-    defer common.unmapBinaryFile(content);
+    const content = try snap_auth.readRegularFileNoFollowMapped(
+        snap_z,
+        common.MAX_MANIFEST_SIZE,
+    );
+    defer common.zeroAndUnmapBinaryFile(content);
     const meta = snap_mem.parseSnapMetadata(content);
 
-    // DSX-048: authenticate ML-DSA-87 manifest signature and SHA-384 digests
-    // of `.mem` and `.arch` BEFORE pausing or restoring the child VM.
-    try snap_auth.verifySnapshotAtPath(allocator, snap_z, content, &meta, null);
+    // DSX-048: authenticate signature and load `.mem`/`.arch` ONCE via
+    // O_NOFOLLOW + S_ISREG before pausing or touching child RAM.
+    var payloads = try snap_auth.verifyAndLoadSnapshotAtPath(
+        allocator,
+        snap_z,
+        content,
+        &meta,
+        null,
+    );
+    defer payloads.deinit();
+
+    if (payloads.mem_data) |mem_bytes| {
+        _ = try snap_mem.validateSnapshotMemBytes(
+            mem_bytes,
+            meta.base_gpa,
+            meta.ram_mb,
+        );
+    }
+    if (payloads.arch_data) |arch_bytes| {
+        if (arch_bytes.len != @sizeOf(api.SnapshotArchState)) {
+            return error.InvalidSnapshot;
+        }
+    }
 
     var restored_pages: usize = 0;
     if (meta.cid >= common.CID_FIRST_CHILD and client.dev_fd != null) {
-        const ct = try client.queryContainment(meta.cid);
-        if (ct.effectiveMode() == .jail) {
-            common.printFmt(
-                "Error: CID {d} is jailed; release hold before restore.\n",
-                .{meta.cid},
-            );
-            return error.GuestJailed;
-        }
-        try client.snapshotOp(meta.cid, .pause, null);
+        try enforceSnapshotPolicy(allocator, client, meta.cid);
         const ram_kb = std.math.mul(usize, meta.ram_mb, common.KB_PER_MB) catch
             return error.InvalidRamSize;
+
+        var guest_paused = false;
+        var ram_mutated = false;
+        errdefer if (guest_paused) {
+            if (ram_mutated) {
+                client.terminate(meta.cid, 1) catch {};
+            } else {
+                client.snapshotOp(meta.cid, .resume_guest, null) catch {};
+            }
+        };
+
+        try client.snapshotOp(meta.cid, .pause, null);
+        guest_paused = true;
         try client.setQuotaWithPcpu(
             meta.cid,
             ram_kb / common.PAGE_SIZE_KB,
@@ -206,41 +350,34 @@ pub fn restoreSnapshotAtPath(
             meta.pcpu_quota_pct,
             0,
         );
-        var mem_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        const mem_path = std.fmt.bufPrint(&mem_buf, "{s}.mem", .{snap_z}) catch
-            return error.PathTooLong;
-        restored_pages = try snap_mem.restoreChildRamPages(
-            client,
-            meta.cid,
-            mem_path,
-            meta.base_gpa,
-            meta.ram_mb,
-        );
+        if (payloads.mem_data) |mem_bytes| {
+            ram_mutated = true;
+            restored_pages = try snap_mem.restoreChildRamPagesFromBytes(
+                client,
+                meta.cid,
+                mem_bytes,
+                meta.base_gpa,
+                meta.ram_mb,
+            );
+        }
         try reattenuateChildCapabilities(allocator, client, meta.cid, null);
 
-        var arch_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        const arch_path =
-            std.fmt.bufPrint(&arch_buf, "{s}.arch", .{snap_z}) catch
-                return error.PathTooLong;
-        if (common.readBinaryFile(arch_path, common.MAX_MANIFEST_SIZE)) |raw| {
-            defer common.unmapBinaryFile(raw);
-            if (raw.len != @sizeOf(api.SnapshotArchState)) {
-                return error.InvalidSnapshot;
-            }
+        if (payloads.arch_data) |raw| {
             const arch_st = try allocator.create(api.SnapshotArchState);
-            defer allocator.destroy(arch_st);
+            defer {
+                std.crypto.secureZero(u8, std.mem.asBytes(arch_st));
+                allocator.destroy(arch_st);
+            }
             @memcpy(std.mem.asBytes(arch_st), raw);
             try client.snapshotOp(
                 meta.cid,
                 .restore_arch,
                 std.mem.asBytes(arch_st),
             );
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                try client.snapshotOp(meta.cid, .resume_guest, null);
-            },
-            else => return err,
+        } else {
+            try client.snapshotOp(meta.cid, .resume_guest, null);
         }
+        guest_paused = false;
     }
 
     common.printFmt(
@@ -249,12 +386,68 @@ pub fn restoreSnapshotAtPath(
     );
 }
 
-test "snapshot/restore: I1 net clamp and package intersection" {
+test "snapshot/restore: I1 clamp, router verify, holds & air-gap refusal" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqual(net.NetMode.none, reattenuateNetMode(.none, .wan));
     try t.expectEqual(net.NetMode.local, reattenuateNetMode(.local, .wan));
     try t.expectEqual(net.NetMode.wan, reattenuateNetMode(.wan, .wan));
+
+    // Dead upstream router MUST fail closed to .none, never direct parent 0.
+    const r_dead = validateRestoreRoute(.wan, 5, false);
+    try t.expectEqual(net.NetMode.none, r_dead.mode);
+    try t.expectEqual(@as(usize, 0), r_dead.upstream_cid);
+    const r_ok = validateRestoreRoute(.wan, 5, true);
+    try t.expectEqual(net.NetMode.wan, r_ok.mode);
+    try t.expectEqual(@as(usize, 5), r_ok.upstream_cid);
+
+    const reg_p = "/tmp/diosix-test-snap-restore-reg.toml";
+    const holds_p = "/tmp/diosix-test-snap-restore-holds.txt";
+    const lock_p = "/tmp/diosix-test-snap-restore-holds.lock";
+    for ([_][*:0]const u8{ reg_p, holds_p, lock_p }) |p| _ = linux.unlink(p);
+    defer for ([_][*:0]const u8{ reg_p, holds_p, lock_p }) |p| {
+        _ = linux.unlink(p);
+    };
+    const sample_reg =
+        "[[guest]]\ncid = 2\nname = \"airgap\"\nstatus = \"running\"\n" ++
+        "net_mode = \"none\"\n[[guest]]\ncid = 3\nname = \"gw\"\n" ++
+        "status = \"running\"\nnet_mode = \"router\"\n[[guest]]\n" ++
+        "cid = 4\nname = \"app\"\nstatus = \"running\"\nnet_mode = \"local\"\n";
+    try common.writePrivateFile(reg_p, sample_reg);
+    var cl = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(isRunningRouterVmAtPath(&cl, 3, reg_p));
+    try t.expect(!isRunningRouterVmAtPath(&cl, 4, reg_p));
+    try t.expectError(
+        error.AirGappedVmDenied,
+        enforceSnapshotPolicyAtPaths(
+            t.allocator,
+            &cl,
+            2,
+            holds_p,
+            lock_p,
+            reg_p,
+        ),
+    );
+    try enforceSnapshotPolicyAtPaths(
+        t.allocator,
+        &cl,
+        4,
+        holds_p,
+        lock_p,
+        reg_p,
+    );
+    _ = try fence.recordHoldAtPath(t.allocator, holds_p, lock_p, 4, .jail);
+    try t.expectError(
+        error.GuestJailed,
+        enforceSnapshotPolicyAtPaths(
+            t.allocator,
+            &cl,
+            4,
+            holds_p,
+            lock_p,
+            reg_p,
+        ),
+    );
 
     var self_pol = try pkg_policy.parsePolicy(
         t.allocator,

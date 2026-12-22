@@ -108,16 +108,19 @@ pub fn requiresShimBoot(path: []const u8, data: []const u8) bool {
 /// Computes the target GPA offset in child RAM for staging a `guest-shim`
 /// payload near the top of RAM, leaving `[+2 MiB .. payload_offset]`
 /// maximally contiguous for kernel decompression and guest system memory.
+pub const FlatImageLayout = struct {
+    entry_gpa: usize,
+    end_off: usize,
+};
+
 pub fn computeShimPayloadOffset(
     ram_bytes: usize,
     dtb_offset: usize,
     payload_len: usize,
 ) !?usize {
-    if (payload_len == 0 or
-        dtb_offset <= 0x0080_0000 or
-        SHIM_HEADER_OFFSET + 24 > ram_bytes)
-    {
-        return null;
+    if (payload_len == 0) return null;
+    if (dtb_offset <= 0x0080_0000 or SHIM_HEADER_OFFSET + 24 > ram_bytes) {
+        return error.SegmentOutOfBounds;
     }
     const aligned_len = std.mem.alignForward(usize, payload_len, PAGE_ALIGN);
     const min_needed = std.math.add(
@@ -153,15 +156,46 @@ pub fn writeShimHeader(
     std.mem.writeInt(u64, hdr_page[16..24], payload_len, .little);
 }
 
+fn copyChunkedToChildRam(
+    client: *api.DiosixClient,
+    child_cid: usize,
+    base_gpa: usize,
+    data: []const u8,
+    total_map_sz: usize,
+) !void {
+    var off: usize = 0;
+    while (off < total_map_sz) : (off += LOAD_CHUNK_BYTES) {
+        const chunk_sz = @min(LOAD_CHUNK_BYTES, total_map_sz - off);
+        const map_sz = std.mem.alignForward(usize, chunk_sz, PAGE_ALIGN);
+        const chunk_gpa = std.math.add(usize, base_gpa, off) catch
+            return error.SegmentOutOfBounds;
+        const seg_ram = try client.mapChildMemory(
+            child_cid,
+            chunk_gpa,
+            DEFAULT_PARENT_MAP_GPA,
+            map_sz,
+            MAP_CHILD_RW_FLAGS,
+        );
+        defer client.unmapChildMemory(seg_ram, DEFAULT_PARENT_MAP_GPA) catch {};
+        if (off < data.len) {
+            const copy_len = @min(chunk_sz, data.len - off);
+            @memcpy(seg_ram[0..copy_len], data[off .. off + copy_len]);
+            if (copy_len < map_sz) @memset(seg_ram[copy_len..map_sz], 0);
+        } else {
+            @memset(seg_ram[0..map_sz], 0);
+        }
+    }
+}
+
 /// Loads a flat RISC-V `Image` (`RSC\x05` / `RSCV`) into child RAM via
-/// foreign memory mapping and returns the entry GPA.
+/// foreign memory mapping and returns its entry GPA and end offset.
 pub fn loadFlatImageToChildRam(
     client: *api.DiosixClient,
     child_cid: usize,
     image_data: []const u8,
     base_gpa: usize,
     ram_bytes: usize,
-) !usize {
+) !FlatImageLayout {
     if (!isRiscvFlatImage(image_data)) return error.InvalidElfHeader;
     _ = std.math.add(usize, base_gpa, ram_bytes) catch
         return error.SegmentOutOfBounds;
@@ -194,45 +228,27 @@ pub fn loadFlatImageToChildRam(
     const map_total = aligned_end - text_off;
     const text_base_gpa = std.math.add(usize, base_gpa, text_off) catch
         return error.SegmentOutOfBounds;
-
-    var chunk_off: usize = 0;
-    while (chunk_off < map_total) : (chunk_off += LOAD_CHUNK_BYTES) {
-        const chunk_sz = @min(LOAD_CHUNK_BYTES, map_total - chunk_off);
-        const chunk_gpa = std.math.add(usize, text_base_gpa, chunk_off) catch
-            return error.SegmentOutOfBounds;
-        const seg_ram = try client.mapChildMemory(
-            child_cid,
-            chunk_gpa,
-            DEFAULT_PARENT_MAP_GPA,
-            chunk_sz,
-            MAP_CHILD_RW_FLAGS,
-        );
-        defer client.unmapChildMemory(seg_ram, DEFAULT_PARENT_MAP_GPA) catch {};
-
-        if (chunk_off < image_data.len) {
-            const copy_len = @min(chunk_sz, image_data.len - chunk_off);
-            @memcpy(
-                seg_ram[0..copy_len],
-                image_data[chunk_off .. chunk_off + copy_len],
-            );
-            if (copy_len < chunk_sz) @memset(seg_ram[copy_len..chunk_sz], 0);
-        } else {
-            @memset(seg_ram[0..chunk_sz], 0);
-        }
-    }
+    try copyChunkedToChildRam(
+        client,
+        child_cid,
+        text_base_gpa,
+        image_data,
+        map_total,
+    );
     console.printFmt(
         "[80%] Loaded RISC-V flat Image ({d} KB) at +0x{x}...\n",
         .{ image_data.len / 1024, text_off },
     );
-    return text_base_gpa;
+    return .{ .entry_gpa = text_base_gpa, .end_off = aligned_end };
 }
 
 /// Stages `initrd_data`, `dtb_data`, and `shim_payload` into child RAM and
-/// starts the guest VM.
+/// starts the guest VM, rejecting tiny RAM or overlapping GPA ranges.
 pub fn finalizeChildBootState(
     client: *api.DiosixClient,
     child_cid: usize,
     entry_gpa: usize,
+    kernel_end_off: usize,
     dtb_data: []u8,
     shim_payload: []const u8,
     extras: GuestBootExtras,
@@ -242,14 +258,13 @@ pub fn finalizeChildBootState(
 ) !GuestBootResult {
     _ = std.math.add(usize, base_gpa, ram_bytes) catch
         return error.SegmentOutOfBounds;
-    const dtb_offset = if (ram_bytes > 4 * 1024 * 1024)
-        ram_bytes - (3 * 1024 * 1024)
-    else
-        0;
+    if (ram_bytes <= 4 * 1024 * 1024) return error.SegmentOutOfBounds;
+    const dtb_offset = ram_bytes - (3 * 1024 * 1024);
+    if (kernel_end_off > dtb_offset) return error.SegmentOutOfBounds;
 
     var initrd_start_gpa: u64 = 0;
     var initrd_end_gpa: u64 = 0;
-    if (extras.initrd_data.len > 0 and dtb_offset > PAGE_ALIGN) {
+    if (extras.initrd_data.len > 0) {
         const aligned_initrd_len = std.mem.alignForward(
             usize,
             extras.initrd_data.len,
@@ -260,41 +275,22 @@ pub fn finalizeChildBootState(
             aligned_initrd_len,
             0x0040_0000,
         ) catch return error.SegmentOutOfBounds;
-        if (initrd_need >= dtb_offset) {
-            return error.SegmentOutOfBounds;
-        }
+        if (initrd_need >= dtb_offset) return error.SegmentOutOfBounds;
         const initrd_off = std.mem.alignBackward(
             usize,
             dtb_offset - aligned_initrd_len - PAGE_ALIGN,
             PAGE_ALIGN,
         );
+        if (initrd_off < kernel_end_off) return error.SegmentOutOfBounds;
         const initrd_base_gpa = std.math.add(usize, base_gpa, initrd_off) catch
             return error.SegmentOutOfBounds;
-        var off: usize = 0;
-        while (off < extras.initrd_data.len) : (off += LOAD_CHUNK_BYTES) {
-            const copy_sz = @min(
-                LOAD_CHUNK_BYTES,
-                extras.initrd_data.len - off,
-            );
-            const map_sz = std.mem.alignForward(usize, copy_sz, PAGE_ALIGN);
-            const chunk_gpa = std.math.add(usize, initrd_base_gpa, off) catch
-                return error.SegmentOutOfBounds;
-            const chunk_ram = try client.mapChildMemory(
-                child_cid,
-                chunk_gpa,
-                DEFAULT_PARENT_MAP_GPA,
-                map_sz,
-                MAP_CHILD_RW_FLAGS,
-            );
-            defer client.unmapChildMemory(
-                chunk_ram,
-                DEFAULT_PARENT_MAP_GPA,
-            ) catch {};
-            @memcpy(
-                chunk_ram[0..copy_sz],
-                extras.initrd_data[off .. off + copy_sz],
-            );
-        }
+        try copyChunkedToChildRam(
+            client,
+            child_cid,
+            initrd_base_gpa,
+            extras.initrd_data,
+            extras.initrd_data.len,
+        );
         initrd_start_gpa = @intCast(initrd_base_gpa);
         initrd_end_gpa = std.math.add(
             u64,
@@ -316,138 +312,121 @@ pub fn finalizeChildBootState(
     else
         null;
 
-    var dtb_gpa: usize = 0;
-    if (dtb_data.len > 0) {
-        const expanded = fdt_patch.expandChildDtbCpuNodes(
-            std.heap.page_allocator,
-            dtb_data,
-            vcpus,
-        );
-        defer if (expanded) |exp| std.heap.page_allocator.free(exp);
-        const cpu_dtb = expanded orelse dtb_data;
-        const bootargs_patched = fdt_patch.patchChildDtbWithExclusionsChecked(
-            cpu_dtb,
-            base_gpa,
-            @intCast(ram_bytes),
-            vcpus,
-            extras.keep_fdt_prefixes,
-        );
-
-        var rsv_entries: [2]fdt_guest.MemReserveEntry = @splat(
-            .{ .address = 0, .size = 0 },
-        );
-        var rsv_count: usize = 0;
-        if (maybe_payload_offset) |poff| {
-            const shim_hdr_gpa = std.math.add(
-                usize,
-                base_gpa,
-                SHIM_HEADER_OFFSET,
-            ) catch return error.SegmentOutOfBounds;
-            const payload_gpa = std.math.add(usize, base_gpa, poff) catch
-                return error.SegmentOutOfBounds;
-            rsv_entries[0] = .{
-                .address = @intCast(shim_hdr_gpa),
-                .size = PAGE_ALIGN,
-            };
-            rsv_entries[1] = .{
-                .address = @intCast(payload_gpa),
-                .size = @intCast(
-                    std.mem.alignForward(usize, shim_payload.len, PAGE_ALIGN),
-                ),
-            };
-            rsv_count = 2;
+    if (maybe_payload_offset) |poff| {
+        if (kernel_end_off > SHIM_HEADER_OFFSET or poff < kernel_end_off) {
+            return error.SegmentOutOfBounds;
         }
-
-        const shim_digs = shim_verify.resolveShimVerifiedDigests(
-            extras.is_shim_boot,
-            shim_payload,
-            extras.initrd_data,
-            extras.kernel_sha384,
-            extras.initrd_sha384,
-        );
-        // DSX-087 / DSX-035: inject /chosen bootargs & verified-boot digests.
-        const need_inject = !bootargs_patched or
-            extras.is_shim_boot or
-            extras.cmdline != null or
-            extras.propagate_dev_mode or
-            initrd_start_gpa != 0 or
-            shim_digs.kernel_sha384 != null or
-            shim_digs.initrd_sha384 != null or
-            rsv_count > 0;
-        const injected = if (need_inject)
-            fdt_guest.injectChosenProperties(
-                std.heap.page_allocator,
-                cpu_dtb,
-                .{
-                    .vcpus = vcpus,
-                    .is_shim_boot = extras.is_shim_boot,
-                    .propagate_dev_mode = extras.propagate_dev_mode,
-                    .custom_cmdline = extras.cmdline,
-                    .ip_autoconfig = extras.ip_autoconfig,
-                    .initrd_start = initrd_start_gpa,
-                    .initrd_end = initrd_end_gpa,
-                    .kernel_sha384 = shim_digs.kernel_sha384,
-                    .initrd_sha384 = shim_digs.initrd_sha384,
-                    .reserved_regions = rsv_entries[0..rsv_count],
-                },
-            )
-        else
-            null;
-        defer if (injected) |inj| std.heap.page_allocator.free(inj);
-        const eff_dtb = injected orelse cpu_dtb;
-
-        const dtb_end = std.math.add(usize, dtb_offset, eff_dtb.len) catch
-            return error.SegmentOutOfBounds;
-        if (dtb_end > ram_bytes) return error.SegmentOutOfBounds;
-        dtb_gpa = std.math.add(usize, base_gpa, dtb_offset) catch
-            return error.SegmentOutOfBounds;
-        const dtb_aligned = std.mem.alignBackward(
-            usize,
-            dtb_offset,
-            PAGE_ALIGN,
-        );
-        const dtb_end_aligned = std.mem.alignForward(
-            usize,
-            dtb_end,
-            PAGE_ALIGN,
-        );
-        const dtb_map_sz = dtb_end_aligned - dtb_aligned;
-        const dtb_map_gpa = std.math.add(usize, base_gpa, dtb_aligned) catch
-            return error.SegmentOutOfBounds;
-        const dtb_ram = try client.mapChildMemory(
-            child_cid,
-            dtb_map_gpa,
-            DEFAULT_PARENT_MAP_GPA,
-            dtb_map_sz,
-            MAP_CHILD_RW_FLAGS,
-        );
-        defer client.unmapChildMemory(dtb_ram, DEFAULT_PARENT_MAP_GPA) catch {};
-        const rel_dtb = dtb_offset - dtb_aligned;
-        @memcpy(dtb_ram[rel_dtb .. rel_dtb + eff_dtb.len], eff_dtb);
     }
+
+    if (dtb_data.len == 0) return error.DtbInjectionFailed;
+    const expanded = fdt_patch.expandChildDtbCpuNodes(
+        std.heap.page_allocator,
+        dtb_data,
+        vcpus,
+    ) orelse return error.DtbInjectionFailed;
+    defer std.heap.page_allocator.free(expanded);
+    const bootargs_patched = fdt_patch.patchChildDtbWithExclusionsChecked(
+        expanded,
+        base_gpa,
+        @intCast(ram_bytes),
+        vcpus,
+        extras.keep_fdt_prefixes,
+    );
+
+    var rsv_entries: [2]fdt_guest.MemReserveEntry = @splat(
+        .{ .address = 0, .size = 0 },
+    );
+    var rsv_count: usize = 0;
+    if (maybe_payload_offset) |poff| {
+        const shim_hdr_gpa = std.math.add(
+            usize,
+            base_gpa,
+            SHIM_HEADER_OFFSET,
+        ) catch return error.SegmentOutOfBounds;
+        const payload_gpa = std.math.add(usize, base_gpa, poff) catch
+            return error.SegmentOutOfBounds;
+        rsv_entries[0] = .{
+            .address = @intCast(shim_hdr_gpa),
+            .size = PAGE_ALIGN,
+        };
+        rsv_entries[1] = .{
+            .address = @intCast(payload_gpa),
+            .size = @intCast(
+                std.mem.alignForward(usize, shim_payload.len, PAGE_ALIGN),
+            ),
+        };
+        rsv_count = 2;
+    }
+
+    const shim_digs = shim_verify.resolveShimVerifiedDigests(
+        extras.is_shim_boot,
+        shim_payload,
+        extras.initrd_data,
+        extras.kernel_sha384,
+        extras.initrd_sha384,
+    );
+    // DSX-087 / DSX-035 / GAP-046: fail closed on any DTB injection error.
+    const need_inject = !bootargs_patched or
+        extras.is_shim_boot or
+        extras.cmdline != null or
+        extras.propagate_dev_mode or
+        initrd_start_gpa != 0 or
+        shim_digs.kernel_sha384 != null or
+        shim_digs.initrd_sha384 != null or
+        rsv_count > 0;
+    const injected = if (need_inject)
+        fdt_guest.injectChosenProperties(
+            std.heap.page_allocator,
+            expanded,
+            .{
+                .vcpus = vcpus,
+                .is_shim_boot = extras.is_shim_boot,
+                .propagate_dev_mode = extras.propagate_dev_mode,
+                .custom_cmdline = extras.cmdline,
+                .ip_autoconfig = extras.ip_autoconfig,
+                .initrd_start = initrd_start_gpa,
+                .initrd_end = initrd_end_gpa,
+                .kernel_sha384 = shim_digs.kernel_sha384,
+                .initrd_sha384 = shim_digs.initrd_sha384,
+                .reserved_regions = rsv_entries[0..rsv_count],
+            },
+        ) orelse return error.DtbInjectionFailed
+    else
+        null;
+    defer if (injected) |inj| std.heap.page_allocator.free(inj);
+    const eff_dtb = injected orelse expanded;
+
+    const dtb_end = std.math.add(usize, dtb_offset, eff_dtb.len) catch
+        return error.SegmentOutOfBounds;
+    if (dtb_end > ram_bytes) return error.SegmentOutOfBounds;
+    const dtb_gpa = std.math.add(usize, base_gpa, dtb_offset) catch
+        return error.SegmentOutOfBounds;
+    const dtb_aligned = std.mem.alignBackward(usize, dtb_offset, PAGE_ALIGN);
+    const dtb_end_aligned = std.mem.alignForward(usize, dtb_end, PAGE_ALIGN);
+    const dtb_map_sz = dtb_end_aligned - dtb_aligned;
+    const dtb_map_gpa = std.math.add(usize, base_gpa, dtb_aligned) catch
+        return error.SegmentOutOfBounds;
+    const dtb_ram = try client.mapChildMemory(
+        child_cid,
+        dtb_map_gpa,
+        DEFAULT_PARENT_MAP_GPA,
+        dtb_map_sz,
+        MAP_CHILD_RW_FLAGS,
+    );
+    defer client.unmapChildMemory(dtb_ram, DEFAULT_PARENT_MAP_GPA) catch {};
+    const rel_dtb = dtb_offset - dtb_aligned;
+    @memcpy(dtb_ram[rel_dtb .. rel_dtb + eff_dtb.len], eff_dtb);
 
     if (maybe_payload_offset) |payload_offset| {
         const pay_base_gpa = std.math.add(usize, base_gpa, payload_offset) catch
             return error.SegmentOutOfBounds;
-        var off: usize = 0;
-        while (off < shim_payload.len) : (off += LOAD_CHUNK_BYTES) {
-            const copy_sz = @min(LOAD_CHUNK_BYTES, shim_payload.len - off);
-            const map_sz = std.mem.alignForward(usize, copy_sz, PAGE_ALIGN);
-            const chunk_gpa = std.math.add(usize, pay_base_gpa, off) catch
-                return error.SegmentOutOfBounds;
-            const chunk_ram = try client.mapChildMemory(
-                child_cid,
-                chunk_gpa,
-                DEFAULT_PARENT_MAP_GPA,
-                map_sz,
-                MAP_CHILD_RW_FLAGS,
-            );
-            defer client.unmapChildMemory(
-                chunk_ram,
-                DEFAULT_PARENT_MAP_GPA,
-            ) catch {};
-            @memcpy(chunk_ram[0..copy_sz], shim_payload[off .. off + copy_sz]);
-        }
+        try copyChunkedToChildRam(
+            client,
+            child_cid,
+            pay_base_gpa,
+            shim_payload,
+            shim_payload.len,
+        );
         const hdr_gpa = std.math.add(
             usize,
             base_gpa,
@@ -479,6 +458,7 @@ pub fn finalizeChildBootState(
 
 test "loader/pe: computeShimPayloadOffset, writeShimHeader, and format checks" {
     std.testing.refAllDecls(@This());
+    const t = std.testing;
     var hdr_page: [PAGE_ALIGN]u8 = @splat(0);
     const payload = "test-payload";
     const off = (try computeShimPayloadOffset(
@@ -488,11 +468,30 @@ test "loader/pe: computeShimPayloadOffset, writeShimHeader, and format checks" {
     )).?;
     writeShimHeader(&hdr_page, off, payload.len);
     const magic = std.mem.readInt(u64, hdr_page[0..8], .little);
-    try std.testing.expectEqual(SHIM_HEADER_MAGIC, magic);
+    try t.expectEqual(SHIM_HEADER_MAGIC, magic);
 
     var rsc_hdr: [64]u8 = @splat(0);
     @memcpy(rsc_hdr[56..60], "RSC\x05");
-    try std.testing.expect(isRiscvFlatImage(&rsc_hdr));
-    try std.testing.expect(!requiresShimBoot("Image", &rsc_hdr));
-    try std.testing.expect(requiresShimBoot("installer.iso", &rsc_hdr));
+    try t.expect(isRiscvFlatImage(&rsc_hdr));
+    try t.expect(!requiresShimBoot("Image", &rsc_hdr));
+    try t.expect(requiresShimBoot("installer.iso", &rsc_hdr));
+
+    // GAP-054 & GAP-046: reject tiny RAM and malformed/empty DTB fail-closed.
+    try t.expectError(
+        error.SegmentOutOfBounds,
+        computeShimPayloadOffset(0x0080_0000, 0x0050_0000, payload.len),
+    );
+    var d = api.DiosixClient.init();
+    defer d.deinit();
+    var bad: [64]u8 = @splat(0);
+    const g: usize = 0xe000_0000;
+    const f = finalizeChildBootState;
+    try t.expectError(
+        error.SegmentOutOfBounds,
+        f(&d, 2, g, 0x1000, &bad, &.{}, .{}, g, 4 << 20, 1),
+    );
+    try t.expectError(
+        error.DtbInjectionFailed,
+        f(&d, 2, g, 0x1000, &bad, &.{}, .{}, g, 16 << 20, 1),
+    );
 }

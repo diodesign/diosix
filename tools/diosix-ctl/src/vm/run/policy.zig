@@ -105,92 +105,8 @@ fn isConfidentialLockSkip(
         (opts.is_confidential or opts.is_steward or opts.is_standby_root);
 }
 
-/// Persists initial launch policies and quotas into `/run/diosix/vm-policy-*`
-/// (`0o600`, `O_NOFOLLOW`) so the very first `dsx restart` preserves settings
-/// on Confidential, Steward, Standby Root, and normal VMs (`DSX-050`).
-pub fn saveRunSidecarAtPath(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    path: []const u8,
-    opts: run_opts.ParsedRunOptions,
-    ram_quota_mb: usize,
-    eff_pcpu: usize,
-    llm_entry: ?ledger.ChildQuotaEntry,
-) !void {
-    var self_pol = pkg_policy.loadGuestManifestPolicy(
-        allocator,
-        client,
-        common.CID_SELF,
-    ) catch pkg_policy.PkgPolicy{};
-    defer self_pol.deinit(allocator);
-
-    var owned_allow: ?[]u8 = null;
-    defer if (owned_allow) |oa| allocator.free(oa);
-    const allow_s: []const u8 = if (opts.packages_str) |p|
-        common.trimWhitespace(p)
-    else if (!self_pol.allow_all) blk: {
-        owned_allow = try pkg_policy.formatCsv(
-            allocator,
-            self_pol.allow.items,
-            "none",
-        );
-        break :blk owned_allow.?;
-    } else "";
-
-    var owned_deny: ?[]u8 = null;
-    defer if (owned_deny) |od| allocator.free(od);
-    const deny_s: []const u8 = if (self_pol.deny.items.len > 0) blk: {
-        owned_deny = try pkg_policy.formatCsv(
-            allocator,
-            self_pol.deny.items,
-            "none",
-        );
-        break :blk owned_deny.?;
-    } else "";
-
-    var strings = owned.OwnedStrings.init(allocator);
-    defer strings.deinit();
-    var saved = restart_state.SavedGuest{
-        .name = opts.vm_name orelse "",
-        .vcpus = opts.vcpus,
-        .ram = opts.ram_str,
-        .ram_quota_mb = ram_quota_mb,
-        .pcpu_quota_pct = if (eff_pcpu > 0) @intCast(eff_pcpu) else null,
-        .max_children = opts.max_children,
-        .max_depth = opts.max_depth,
-        .delegate_stake = opts.delegate_stake,
-        .cmdline = opts.cmdline_str,
-        .trusted = opts.trusted,
-        .confidential = opts.is_confidential,
-        .steward = opts.is_steward,
-        .standby_root = opts.is_standby_root,
-        .leaf = opts.is_leaf,
-        .pkg_allow = allow_s,
-        .pkg_deny = deny_s,
-        .agent_mode = opts.agent_mode_str orelse "",
-    };
-    if (llm_entry) |ent| {
-        if (ent.max_tokens > 0) {
-            saved.llm_max_tokens = try strings.print("{d}", .{ent.max_tokens});
-        }
-        if (ent.max_cost_micros > 0) {
-            saved.llm_max_cost_micros = try strings.print(
-                "{d}",
-                .{ent.max_cost_micros},
-            );
-        }
-        if (ent.max_thinking.len > 0) {
-            saved.llm_max_thinking = ent.max_thinking;
-        }
-        if (ent.rpm_limit > 0) {
-            saved.llm_rpm = try strings.print("{d}", .{ent.rpm_limit});
-        }
-        if (ent.tpm_limit > 0) {
-            saved.llm_tpm = try strings.print("{d}", .{ent.tpm_limit});
-        }
-    }
-    try restart_state.saveSidecarAtPath(allocator, path, &saved);
-}
+pub const RunSidecarExtras = restart_state.RunSidecarExtras;
+pub const saveRunSidecarAtPath = restart_state.saveRunSidecarAtPath;
 
 pub fn applyChildPoliciesAndQuotas(
     allocator: std.mem.Allocator,
@@ -202,6 +118,7 @@ pub fn applyChildPoliciesAndQuotas(
     upstream_cid: usize,
     ram_quota_mb: usize,
     eff_pcpu: usize,
+    extras: RunSidecarExtras,
 ) !void {
     const inject_key = !opts.is_confidential and !opts.is_steward and
         !opts.is_standby_root;
@@ -314,6 +231,7 @@ pub fn applyChildPoliciesAndQuotas(
                 ram_quota_mb,
                 eff_pcpu,
                 granted_entry,
+                extras,
             ) catch {};
         }
     }
@@ -366,7 +284,7 @@ fn hasCmdlineToken(cmdline_opt: ?[]const u8, exact: []const u8) bool {
     return false;
 }
 
-fn shouldSeedIdsHeartbeatOnSpawn(opts: run_opts.ParsedRunOptions) bool {
+pub fn shouldSeedIdsHeartbeatOnSpawn(opts: run_opts.ParsedRunOptions) bool {
     if (opts.agent_mode_str) |am| {
         return !std.mem.eql(u8, am, "off");
     }
@@ -435,14 +353,23 @@ test "vm/run/policy: leaf flags and zero sentinel computation" {
         .delegate_stake = true,
         .cmdline_str = "console=ttyS0 quiet",
     };
-    try saveRunSidecarAtPath(t.allocator, &cli, sp, run_o, 512, 25, .{
-        .cid = 2,
-        .max_tokens = 40000,
-        .max_cost_micros = 9500,
-        .max_thinking = "low",
-        .rpm_limit = 6,
-        .tpm_limit = 8000,
-    });
+    try saveRunSidecarAtPath(
+        t.allocator,
+        &cli,
+        sp,
+        run_o,
+        512,
+        25,
+        .{
+            .cid = 2,
+            .max_tokens = 40000,
+            .max_cost_micros = 9500,
+            .max_thinking = "low",
+            .rpm_limit = 6,
+            .tpm_limit = 8000,
+        },
+        .{ .image_path = "/opt/test/conf.elf", .propagate_dev_mode = true },
+    );
 
     // Verify 0o600 permissions on created sidecar.
     var st: linux.Statx = undefined;
@@ -486,4 +413,6 @@ test "vm/run/policy: leaf flags and zero sentinel computation" {
     try t.expectEqualStrings("low", captured.llm_max_thinking);
     try t.expectEqualStrings("6", captured.llm_rpm);
     try t.expectEqualStrings("8000", captured.llm_tpm);
+    try t.expectEqualStrings("/opt/test/conf.elf", captured.image);
+    try t.expect(captured.propagate_dev_mode);
 }

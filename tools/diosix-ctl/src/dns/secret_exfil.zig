@@ -10,6 +10,7 @@ const sysconfig = @import("../sysconfig.zig");
 const canary = @import("../tripwire/canary.zig");
 
 const B32_ALPHA = "abcdefghijklmnopqrstuvwxyz234567";
+const MAX_SCAN_OFFSET: usize = 256;
 
 pub fn encodeBase32Lower(bytes: []const u8, out: []u8) []const u8 {
     var acc: u32 = 0;
@@ -36,7 +37,7 @@ pub fn encodeBase32Lower(bytes: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn normalizeAlnumLower(in: []const u8, out: *[256]u8) []const u8 {
+fn normalizeAlnumLower(in: []const u8, out: []u8) []const u8 {
     var n: usize = 0;
     for (in) |ch| {
         if (std.ascii.isAlphanumeric(ch) and n < out.len) {
@@ -49,32 +50,25 @@ fn normalizeAlnumLower(in: []const u8, out: *[256]u8) []const u8 {
 
 fn hexContains(norm_q: []const u8, raw: []const u8) bool {
     if (raw.len < 8) return false;
-    var hex_buf: [64]u8 = undefined;
+    var hex_buf: [16]u8 = undefined;
     defer std.crypto.secureZero(u8, &hex_buf);
-    const max_off = @min(raw.len - 8, 64);
+    const max_off: usize = @min(raw.len - 8, MAX_SCAN_OFFSET);
     var off: usize = 0;
     while (off <= max_off) : (off += 1) {
-        const rem = raw[off..];
-        const take: usize = @min(rem.len, 8);
-        _ = common.bytesToHex(rem[0..take], hex_buf[0 .. take * 2]);
-        if (std.mem.indexOf(u8, norm_q, hex_buf[0 .. take * 2]) != null) {
-            return true;
-        }
+        _ = common.bytesToHex(raw[off .. off + 8], &hex_buf);
+        if (std.mem.indexOf(u8, norm_q, &hex_buf) != null) return true;
     }
     return false;
 }
 
 fn base32Contains(norm_q: []const u8, raw: []const u8) bool {
     if (raw.len < 10) return false;
-    var b32_buf: [64]u8 = undefined;
+    var b32_buf: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &b32_buf);
-    const max_off = @min(raw.len - 10, 64);
+    const max_off: usize = @min(raw.len - 10, MAX_SCAN_OFFSET);
     var off: usize = 0;
     while (off <= max_off) : (off += 1) {
-        const rem = raw[off..];
-        const take = (@min(rem.len, 20) / 5) * 5;
-        if (take < 10) break;
-        const enc = encodeBase32Lower(rem[0..take], &b32_buf);
+        const enc = encodeBase32Lower(raw[off .. off + 10], &b32_buf);
         if (std.mem.indexOf(u8, norm_q, enc) != null) return true;
     }
     return false;
@@ -143,12 +137,14 @@ pub fn matchesSecretExfil(
         defer parsed.deinit();
         const k = parsed.apiKey();
         if (k.len >= 16) {
-            var kn_buf: [256]u8 = undefined;
+            var kn_buf: [MAX_SCAN_OFFSET + 16]u8 = undefined;
             defer std.crypto.secureZero(u8, &kn_buf);
             const kn = normalizeAlnumLower(k, &kn_buf);
             if (kn.len >= 16) {
                 var off: usize = 0;
-                while (off + 16 <= kn.len and off <= 48) : (off += 1) {
+                while (off + 16 <= kn.len and off <= MAX_SCAN_OFFSET) : (off +=
+                    1)
+                {
                     if (std.mem.indexOf(u8, norm_q, kn[off .. off + 16]) !=
                         null)
                     {
@@ -180,6 +176,53 @@ test "dns/secret_exfil: >24B key base32 and bounded encodeBase32Lower" {
     defer t.allocator.free(q_long);
     try t.expect(
         matchesSecretExfil(q_long, 2, "/tmp/diosix-dns-sec-none", lp_ok),
+    );
+
+    // GAP-060: 10-byte (16-char) Base32 chunk of a >24B secret must be caught.
+    var b32_10: [32]u8 = undefined;
+    const enc10 = encodeBase32Lower(long_key[10..20], &b32_10);
+    try t.expectEqual(@as(usize, 16), enc10.len);
+    const q10 = try t.allocator.print("{s}.cdn.example.com", .{enc10});
+    defer t.allocator.free(q10);
+    try t.expect(
+        matchesSecretExfil(q10, 2, "/tmp/diosix-dns-sec-none", lp_ok),
+    );
+
+    // GAP-060: >80-byte API key tails (raw, hex, Base32) must be caught.
+    const tail_key =
+        "sk-proj-0123456789abcdef0123456789abcdef0123456789abcdef" ++
+        "0123456789abcdef0123456789TailMarkerZ9Q8W7E6R5T4";
+    const lp_tail = "/tmp/diosix-dns-sec-tail-llm";
+    try common.writePrivateFile(lp_tail, "API_KEY=" ++ tail_key ++ "\n");
+    defer _ = std.os.linux.unlink(lp_tail);
+
+    const tail_b32 = encodeBase32Lower(tail_key[84..94], &b32_10);
+    const q_tb32 = try t.allocator.print("{s}.exfil.org", .{tail_b32});
+    defer t.allocator.free(q_tb32);
+    try t.expect(
+        matchesSecretExfil(q_tb32, 2, "/tmp/diosix-dns-sec-none", lp_tail),
+    );
+
+    const q_traw = "tailmarkerz9q8w7e6.exfil.org";
+    try t.expect(
+        matchesSecretExfil(q_traw, 2, "/tmp/diosix-dns-sec-none", lp_tail),
+    );
+
+    var tail_hex: [16]u8 = undefined;
+    _ = common.bytesToHex(tail_key[88..96], &tail_hex);
+    const q_thex = try t.allocator.print("{s}.exfil.org", .{tail_hex});
+    defer t.allocator.free(q_thex);
+    try t.expect(
+        matchesSecretExfil(q_thex, 2, "/tmp/diosix-dns-sec-none", lp_tail),
+    );
+
+    try t.expect(
+        !matchesSecretExfil(
+            "dl-cdn.alpinelinux.org",
+            2,
+            "/tmp/diosix-dns-sec-none",
+            lp_tail,
+        ),
     );
     std.testing.refAllDecls(@This());
 }

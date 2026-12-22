@@ -91,6 +91,7 @@ pub fn allocHostInfo(
             "\"channel\":\"{s}\",\"branch\":\"{s}\",\"commit\":\"{s}\"," ++
             "\"abi\":\"{d}.{d}.{d}\",\"cores\":{d},\"isa\":\"{s}\"," ++
             "\"total_ram_kb\":{d},\"free_ram_kb\":{d}," ++
+            "\"host_timer_freq_hz\":{d}," ++
             "\"hv_reserved_bytes\":{d},\"hv_heap_free_bytes\":{d}," ++
             "\"features\":{d},\"charter_sealed\":{s}}}\n";
         return allocator.print(json_fmt, .{
@@ -108,6 +109,7 @@ pub fn allocHostInfo(
             isa_str,
             info.host_total_ram_kb,
             info.host_free_ram_kb,
+            info.host_timer_freq_hz,
             info.hv_reserved_bytes,
             info.hv_heap_free_bytes,
             info.features,
@@ -179,6 +181,7 @@ test "host: allocHostInfo renders text and JSON without a size cap" {
         .version_minor = 2,
         .version_patch = 1,
         .host_physical_cores = 4,
+        .host_timer_freq_hz = 10_000_000,
     };
     const text = try allocHostInfo(allocator, info, false);
     defer allocator.free(text);
@@ -191,6 +194,9 @@ test "host: allocHostInfo renders text and JSON without a size cap" {
     defer allocator.free(json);
     try std.testing.expect(
         std.mem.indexOf(u8, json, "\"version\":\"26.2.1\"") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, json, "\"host_timer_freq_hz\":10000000") != null,
     );
     try std.testing.expect(std.mem.endsWith(u8, json, "}\n"));
 }

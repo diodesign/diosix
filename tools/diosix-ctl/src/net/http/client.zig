@@ -87,18 +87,15 @@ pub fn httpClientRequestWithTimeout(
             e;
     };
     defer allocator.free(frame.buf);
-    const le = std.mem.indexOf(u8, frame.buf[0..frame.hdr_end], "\r\n") orelse
-        frame.hdr_end;
-    var tok = std.mem.tokenizeScalar(u8, frame.buf[0..le], ' ');
-    _ = tok.next() orelse return error.InvalidHttpResponse;
-    const st_str = tok.next() orelse return error.InvalidHttpResponse;
-    const st = std.fmt.parseInt(u16, st_str, 10) catch
-        return error.InvalidHttpResponse;
+    const st = try net_http.parseHttpStatusLine(frame.buf[0..frame.hdr_end]);
     const raw_body = frame.buf[frame.hdr_end + 4 ..];
     const end_idx: usize = if (frame.content_len_opt) |cl| blk: {
         if (raw_body.len < cl) return error.TruncatedHttpBody;
         break :blk cl;
-    } else raw_body.len;
+    } else blk: {
+        if (raw_body.len > max_resp) return error.ResponseTooLarge;
+        break :blk raw_body.len;
+    };
     return .{
         .status = st,
         .body = try allocator.dupe(u8, raw_body[0..end_idx]),
@@ -209,6 +206,41 @@ test "net/http/client: DSX-089 rejects truncated body & whitespace injection" {
             null,
             "",
             1024,
+            5,
+        ),
+    );
+
+    // GAP-063: body without Content-Length exceeding max_resp is rejected.
+    const thr2 = try std.Thread.spawn(.{}, struct {
+        fn run(srv: i32) void {
+            var psa: linux.sockaddr.in = undefined;
+            var plen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+            const cfd_s: isize = @bitCast(
+                linux.accept4(srv, @ptrCast(&psa), &plen, linux.SOCK.CLOEXEC),
+            );
+            if (cfd_s < 0) return;
+            const cfd: i32 = @intCast(cfd_s);
+            defer _ = linux.close(cfd);
+            var rbuf: [256]u8 = undefined;
+            _ = linux.recvfrom(cfd, &rbuf, rbuf.len, 0, null, null);
+            const big = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" ++
+                "0123456789abcdef0123456789abcdef";
+            _ = linux.sendto(cfd, big.ptr, big.len, 0, null, 0);
+        }
+    }.run, .{lfd});
+    defer thr2.join();
+
+    try t.expectError(
+        error.ResponseTooLarge,
+        httpClientRequestWithTimeout(
+            t.allocator,
+            lo_be,
+            port,
+            "GET",
+            "/over",
+            null,
+            "",
+            16,
             5,
         ),
     );

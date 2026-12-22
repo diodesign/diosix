@@ -29,6 +29,9 @@ pub fn applyHostFirewallWithExec(
     if (ip_str.len > 0 and ssh.parseIpv4(ip_str) == null) {
         return error.InvalidIpAddress;
     }
+    if (ip_str.len == 0 and (cid == 0 or cid > 254)) {
+        return error.InvalidIpAddress;
+    }
     const allocator = std.heap.page_allocator;
     const sys_cfg = common.loadRuntimeSystemConfig();
     const prefix = sys_cfg.subnetPrefix();
@@ -57,13 +60,17 @@ pub fn applyHostFirewallWithExec(
         if (exec.run(&del_argv) != 0) break;
     }
     const grant_wan = (mode == .wan or mode == .router) and upstream_cid == 0;
+    // GAP-064: on teardown/isolation (.none), delete stale FORWARD DROP rules
+    // and flush conntrack without leaving leaked DROP rules behind.
+    const install_drop = (mode != .none) and !grant_wan;
     try rules.applyRevokeDropAndConntrack(
         exec,
         ipt_bin.ptr,
         z_ip.ptr,
         z_subnet.ptr,
-        !grant_wan,
+        install_drop,
     );
+    if (mode == .none) rules.flushConntrack(exec, z_ip.ptr);
     if (grant_wan) {
         const ins_argv = [_:null]?[*:0]const u8{
             ipt_bin.ptr, "-A", "FORWARD",    "-s", z_ip.ptr,
@@ -81,6 +88,7 @@ pub fn applyHostFirewallWithExec(
     };
     _ = exec.run(&rt_del);
     if (mode != .none and upstream_cid >= CID_FIRST_CHILD) {
+        if (upstream_cid > 254) return error.InvalidIpAddress;
         const z_gw = try allocator.printSentinel(
             "{s}{d}",
             .{ prefix, upstream_cid },
@@ -155,6 +163,9 @@ pub fn updateManifestNetHeaders(
     if (ip_str.len > 0 and ssh.parseIpv4(ip_str) == null) {
         return error.InvalidIpAddress;
     }
+    if (ip_str.len == 0 and (cid == 0 or cid > 254)) {
+        return error.InvalidIpAddress;
+    }
     const sys_cfg = common.loadRuntimeSystemConfig();
     const prefix = sys_cfg.subnetPrefix();
     if (!sysconfig_parser.isValidSubnetPrefix(prefix)) {
@@ -162,6 +173,7 @@ pub fn updateManifestNetHeaders(
     }
     const gw_cid: usize =
         if (upstream_cid >= CID_FIRST_CHILD) upstream_cid else 1;
+    if (gw_cid > 254) return error.InvalidIpAddress;
     const fallback_ip = if (ip_str.len == 0)
         try allocator.print("{s}{d}", .{ prefix, cid })
     else
@@ -378,4 +390,67 @@ test "net/firewall: subnet validation & DSX-016 route_sync ordering" {
         &.{ .net_policy, .firewall },
         isolated.log[0..isolated.len],
     );
+
+    // GAP-064: reject cid > 254 for default IPv4; .none cleans up FORWARD DROP
+    // without inserting new leaked DROP rules while still flushing conntrack.
+    const MockFw = struct {
+        saw_ins_drop: bool = false,
+        saw_del_drop: bool = false,
+        saw_ct: bool = false,
+        fn runFn(
+            ctx_opt: ?*anyopaque,
+            argv: [*:null]const ?[*:0]const u8,
+        ) i32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_opt.?));
+            var has_fwd = false;
+            var has_drop = false;
+            var is_ins = false;
+            var is_del = false;
+            var is_ip = false;
+            var is_ct = false;
+            var i: usize = 0;
+            while (argv[i]) |a| : (i += 1) {
+                const s = std.mem.span(a);
+                if (std.mem.eql(u8, s, "FORWARD")) has_fwd = true;
+                if (std.mem.eql(u8, s, "DROP")) has_drop = true;
+                if (std.mem.eql(u8, s, "-I")) is_ins = true;
+                if (std.mem.eql(u8, s, "-D")) is_del = true;
+                if (std.mem.eql(u8, s, "10.0.3.2")) is_ip = true;
+                if (std.mem.indexOf(u8, s, "conntrack") != null) is_ct = true;
+                if (std.mem.eql(u8, s, "-C")) return 0;
+            }
+            if (is_ct) self.saw_ct = true;
+            if (has_fwd and has_drop and is_ip and is_ins) {
+                self.saw_ins_drop = true;
+            }
+            if (has_fwd and has_drop and is_ip and is_del) {
+                self.saw_del_drop = true;
+                return 1;
+            }
+            if (is_del and !is_ct) return 1;
+            return 0;
+        }
+        fn existsFn(_: ?*anyopaque, p: [*:0]const u8) bool {
+            return std.mem.indexOf(u8, std.mem.span(p), "conntrack") != null;
+        }
+        fn writeFn(_: ?*anyopaque, _: [*:0]const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    var mf = MockFw{};
+    const hooks = rules.ExecHooks{
+        .ctx = &mf,
+        .run_fn = MockFw.runFn,
+        .exists_fn = MockFw.existsFn,
+        .write_fn = MockFw.writeFn,
+    };
+    try testing.expectError(
+        error.InvalidIpAddress,
+        applyHostFirewallWithExec(hooks, 255, "", .none, 0),
+    );
+    try applyHostFirewallWithExec(hooks, 2, "10.0.3.2", .none, 0);
+    try testing.expect(mf.saw_del_drop);
+    try testing.expect(!mf.saw_ins_drop);
+    try testing.expect(mf.saw_ct);
+    try applyHostFirewallWithExec(hooks, 256, "10.0.3.50", .none, 0);
 }

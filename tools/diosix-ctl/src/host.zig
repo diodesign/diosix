@@ -57,8 +57,6 @@ const HostInstallOption = enum {
     @"-h",
 };
 
-const JsonFlag = common.JsonFlag;
-
 pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     const exe_name = common.getExeName();
     if (args.len == 0) {
@@ -70,65 +68,68 @@ pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return;
     }
     const subcmd = std.mem.span(args[0]);
-    var json_mode = false;
-    for (args[1..]) |arg| {
-        if (common.isJsonFlag(std.mem.span(arg))) {
-            json_mode = true;
-        }
-    }
-    if (std.meta.stringToEnum(HostSubcommand, subcmd)) |cmd| {
-        switch (cmd) {
-            .info => try cmdHostInfo(client, json_mode),
-            .pqc => try host_pqc.cmdHostPqc(client, json_mode),
-            .install => try cmdHostInstall(args[1..]),
-            .reboot => try cmdReboot(client),
-            .poweroff, .shutdown => try cmdPoweroff(client),
-        }
-    } else {
+    const cmd = std.meta.stringToEnum(HostSubcommand, subcmd) orelse {
         common.printFmt(
-            "Unknown host subcommand '{s}'. " ++
+            "Error: Unknown host subcommand '{s}'. " ++
                 "Use '{s} host <info|pqc|install|reboot|poweroff>'.\n",
             .{ subcmd, exe_name },
         );
+        return common.failExit();
+    };
+    if (cmd == .install) {
+        try cmdHostInstall(client, args[1..]);
+        return;
+    }
+    var json_mode = false;
+    for (args[1..]) |arg| {
+        const span = std.mem.span(arg);
+        if (common.isJsonFlag(span)) {
+            json_mode = true;
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
+        }
+    }
+    switch (cmd) {
+        .info => try cmdHostInfo(client, json_mode),
+        .pqc => try host_pqc.cmdHostPqc(client, json_mode),
+        .install => unreachable,
+        .reboot => try cmdReboot(client),
+        .poweroff, .shutdown => try cmdPoweroff(client),
+    }
+}
+
+fn requireTopLevelHostVm(client: *api.DiosixClient, op: []const u8) bool {
+    if (client.getInfo(1)) |info| {
+        if (info.has_parent != 0) {
+            common.printFmt(
+                "Error: Command '{s}' is only available on a top-level " ++
+                    "host VM (use 'dsx stop self').\n",
+                .{op},
+            );
+            return false;
+        }
+        return true;
+    } else |err| {
+        printApiError("Query VM info", err);
+        return false;
     }
 }
 
 pub fn cmdPoweroff(client: *api.DiosixClient) !void {
-    if (client.getInfo(1)) |info| {
-        if (info.has_parent != 0) {
-            printStr(
-                "Command 'poweroff' is only available on a top-level " ++
-                    "host VM (use 'dsx stop self').\n",
-            );
-            return;
-        }
-    } else |err| {
-        printApiError("Query VM info", err);
-        return;
-    }
+    if (!requireTopLevelHostVm(client, "poweroff")) return common.failExit();
     printStr("Powering off host...\n");
     client.terminate(CID_SELF, 0) catch |err| {
         printApiError("Poweroff", err);
-        return;
+        return common.failExit();
     };
 }
 
 pub fn cmdReboot(client: *api.DiosixClient) !void {
-    if (client.getInfo(1)) |info| {
-        if (info.has_parent != 0) {
-            printStr(
-                "Command 'reboot' is only available on a top-level " ++
-                    "host VM (use 'dsx stop self').\n",
-            );
-            return;
-        }
-    } else |err| {
-        printApiError("Query VM info", err);
-        return;
-    }
+    if (!requireTopLevelHostVm(client, "reboot")) return common.failExit();
     client.terminate(CID_SELF, 1) catch |err| {
         printApiError("Reboot", err);
-        return;
+        return common.failExit();
     };
 }
 
@@ -138,7 +139,7 @@ const MAX_INSTALL_CONFIG_BYTES: usize = 64 * 1024;
 pub fn cmdHostInfo(client: *api.DiosixClient, json_mode: bool) !void {
     const info = client.getHypervisorInfo() catch |err| {
         printApiError("Query host hypervisor info", err);
-        return;
+        return common.failExit();
     };
 
     const allocator = std.heap.page_allocator;
@@ -176,7 +177,10 @@ pub fn validateHostInstallPlan(plan: *const installer.InstallPlan) !void {
     }
 }
 
-pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
+pub fn cmdHostInstall(
+    client: *api.DiosixClient,
+    args: []const [*:0]const u8,
+) !void {
     const exe_name = common.getExeName();
     const allocator = std.heap.page_allocator;
     var mode_opt: installer.InstallMode = .basic;
@@ -204,7 +208,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--mode' requires " ++
                                 "'basic' or 'expert'.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     const m_str = std.mem.span(args[i]);
@@ -213,7 +217,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Invalid installer mode. " ++
                                 "Use '--mode basic' or '--mode expert'.\n",
                         );
-                        return;
+                        return common.failExit();
                     };
                 },
                 .@"--disk", .@"--target", .@"-d" => {
@@ -222,7 +226,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--disk' requires a block " ++
                                 "device path (e.g. /dev/nvme0n1).\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     disk_opt = std.mem.span(args[i]);
@@ -233,7 +237,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--config' requires a path " ++
                                 "to diosix-install.toml.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     config_opt = std.mem.span(args[i]);
@@ -245,7 +249,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--hostname' requires " ++
                                 "a hostname string.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     hostname_opt = std.mem.span(args[i]);
@@ -256,7 +260,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--edition' requires " ++
                                 "'core', 'swarm', or 'personal'.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     const ed = std.mem.span(args[i]);
@@ -264,7 +268,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                         printStr(
                             "Error: '--edition' must be core|swarm|personal.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     edition_opt = ed;
                 },
@@ -274,7 +278,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--personal-image' requires " ++
                                 "an image path.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     personal_img_opt = std.mem.span(args[i]);
@@ -285,7 +289,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                             "Error: Option '--llm-key-file' requires " ++
                                 "a credential file path.\n",
                         );
-                        return;
+                        return common.failExit();
                     }
                     i += 1;
                     llm_key_file_opt = std.mem.span(args[i]);
@@ -300,6 +304,7 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                     common.printFmt(
                         \\Usage: {s} host install [--mode basic|expert]
                         \\  [--disk <dev>] [--config <diosix-install.toml>]
+                        \\  [--hostname <name>]
                         \\  [--edition core|swarm|personal]
                         \\  [--personal-image <path>] [--llm-key-file <path>]
                         \\  [--dma-trusted] [--auto-start] [--stewards]
@@ -309,16 +314,25 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
                     return;
                 },
             }
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
         }
+    }
+
+    // GAP-049: restrict host install to top-level VM (has_parent == 0).
+    if (!requireTopLevelHostVm(client, "host install")) {
+        return common.failExit();
     }
 
     const sys_cfg = loadRuntimeSystemConfig();
     var cfg_mapped: ?[]u8 = null;
     defer if (cfg_mapped) |m| unmapBinaryFile(m);
     var loaded_config_file = false;
+    const detected_seat = detectSeatProfile();
     var plan = installer.InstallPlan{
         .mode = mode_opt,
-        .seat_profile = detectSeatProfile(),
+        .seat_profile = detected_seat,
         .enable_stewards = enable_stewards,
         .standby_root_vm = standby_root,
         .dry_run = dry_run,
@@ -327,7 +341,13 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
     if (config_opt) |cfg_path| {
         if (readBinaryFile(cfg_path, MAX_INSTALL_CONFIG_BYTES)) |cbytes| {
             cfg_mapped = cbytes;
-            plan = installer.parseInstallConfigToml(cbytes);
+            plan = installer.parseInstallConfigTomlWithSeat(
+                cbytes,
+                detected_seat,
+            );
+            plan.mode = mode_opt;
+            if (enable_stewards) plan.enable_stewards = true;
+            if (standby_root) plan.standby_root_vm = true;
             plan.dry_run = dry_run;
             loaded_config_file = true;
         } else |_| {
@@ -335,18 +355,23 @@ pub fn cmdHostInstall(args: []const [*:0]const u8) !void {
             common.failExit();
             return;
         }
-    } else if (readBinaryFile(
-        sys_cfg.installConfigPath(),
-        MAX_INSTALL_CONFIG_BYTES,
-    )) |def_bytes| {
-        cfg_mapped = def_bytes;
-        plan = installer.parseInstallConfigToml(def_bytes);
-        plan.mode = mode_opt;
-        if (enable_stewards) plan.enable_stewards = true;
-        if (standby_root) plan.standby_root_vm = true;
-        plan.dry_run = dry_run;
-        loaded_config_file = true;
-    } else |_| {}
+    } else if (mode_opt == .expert) {
+        if (readBinaryFile(
+            sys_cfg.installConfigPath(),
+            MAX_INSTALL_CONFIG_BYTES,
+        )) |def_bytes| {
+            cfg_mapped = def_bytes;
+            plan = installer.parseInstallConfigTomlWithSeat(
+                def_bytes,
+                detected_seat,
+            );
+            plan.mode = mode_opt;
+            if (enable_stewards) plan.enable_stewards = true;
+            if (standby_root) plan.standby_root_vm = true;
+            plan.dry_run = dry_run;
+            loaded_config_file = true;
+        } else |_| {}
+    }
 
     if (disk_opt) |d| {
         plan.target_disk = d;
@@ -435,4 +460,7 @@ test "host: submodules and DSX-121 install plan validation" {
         error.InvalidPersonalImage,
         validateHostInstallPlan(&trav_plan),
     );
+    // GAP-049: requireTopLevelHostVm fails closed without /dev/diosix.
+    var cli = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(!requireTopLevelHostVm(&cli, "host install"));
 }

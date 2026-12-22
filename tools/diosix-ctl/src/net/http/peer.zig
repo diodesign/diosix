@@ -32,7 +32,6 @@ pub const daemonizeListener = unix.daemonizeListener;
 const LISTEN_BACKLOG: u32 = 32;
 const PROC_READ_MAX: usize = 64 * 1024;
 const ATF_COM_PERM: u32 = 0x06;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 const E_ACCES: isize = -@as(isize, @backingInt(linux.E.ACCES));
 const E_ADDRINUSE: isize = -@as(isize, @backingInt(linux.E.ADDRINUSE));
 

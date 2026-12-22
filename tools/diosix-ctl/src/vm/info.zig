@@ -11,6 +11,7 @@ const host = @import("../host.zig");
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const PAGE_SIZE_KB = common.PAGE_SIZE_KB;
 const KB_PER_MB = common.KB_PER_MB;
+const PAGES_PER_MB: usize = KB_PER_MB / PAGE_SIZE_KB;
 
 const printStr = common.printStr;
 const parseCid = common.parseCid;
@@ -222,13 +223,13 @@ pub fn allocSelfInfo(
     const vcpus = if (info.vcpus > 0) info.vcpus else default_vcpus;
     const default_ram_mb: usize = 256;
     const ram_mb = if (info.self_ram_pages > 0)
-        (info.self_ram_pages * PAGE_SIZE_KB) / KB_PER_MB
+        info.self_ram_pages / PAGES_PER_MB
     else
         default_ram_mb;
     const self_ram_pages = if (info.self_ram_pages > 0)
         info.self_ram_pages
     else
-        (ram_mb * 1024 / 4);
+        (ram_mb * PAGES_PER_MB);
     const pcpu_pct: u32 = if (info.pcpu_quota_pct > 0)
         info.pcpu_quota_pct
     else
@@ -238,12 +239,12 @@ pub fn allocSelfInfo(
     const del_pcpu_pct: u32 = @min(info.delegated_pcpu_pct, max_del_pcpu);
     const ret_pcpu_pct: u32 = pcpu_pct -| del_pcpu_pct;
     const max_ram_mb = if (info.max_ram_pages > 0 and
-        info.max_ram_pages < std.math.maxInt(usize))
-        (info.max_ram_pages * PAGE_SIZE_KB) / KB_PER_MB
+        info.max_ram_pages < std.math.maxInt(usize) / 2)
+        info.max_ram_pages / PAGES_PER_MB
     else
         ram_mb;
-    const del_ram_mb = (info.delegated_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
-    const used_ram_mb = (info.used_ram_pages * PAGE_SIZE_KB) / KB_PER_MB;
+    const del_ram_mb = info.delegated_ram_pages / PAGES_PER_MB;
+    const used_ram_mb = info.used_ram_pages / PAGES_PER_MB;
     const avail_ram_mb = max_ram_mb -| @max(ram_mb +| del_ram_mb, used_ram_mb);
 
     if (json_mode) {
@@ -286,6 +287,13 @@ pub fn allocSelfInfo(
     });
 }
 
+fn isSelfInfoTarget(target_str: ?[]const u8) bool {
+    const t = target_str orelse return true;
+    if (std.mem.eql(u8, t, "1")) return true;
+    const alias = std.meta.stringToEnum(TargetAlias, t) orelse return false;
+    return alias == .self or alias == .root or alias == .current;
+}
+
 pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     var target_str: ?[]const u8 = null;
     var host_mode = false;
@@ -298,7 +306,10 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 .@"--host", .@"-h" => host_mode = true,
                 .@"--json", .@"-j" => json_mode = true,
             }
-        } else if (!std.mem.startsWith(u8, span, "-")) {
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
+        } else {
             target_str = span;
         }
     }
@@ -308,25 +319,22 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
         return;
     }
 
-    const alias_opt = if (target_str) |t|
-        std.meta.stringToEnum(TargetAlias, t)
-    else
-        TargetAlias.self;
-    if (alias_opt != null and (alias_opt.? == .self or alias_opt.? == .root)) {
+    if (isSelfInfoTarget(target_str)) {
         const info = client.getInfo(1) catch |err| {
             printApiError("Query VM info", err);
-            return;
+            return common.failExit();
         };
 
         const allocator = std.heap.page_allocator;
         const out = allocSelfInfo(allocator, info, json_mode) catch {
             printStr(OOM_MSG);
-            return;
+            return common.failExit();
         };
         defer allocator.free(out);
         printStr(out);
     } else {
         const t_str = target_str.?;
+        const alias_opt = std.meta.stringToEnum(TargetAlias, t_str);
         if (alias_opt != null and
             (alias_opt.? == .parent or alias_opt.? == .@"0"))
         {
@@ -334,7 +342,7 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 "Error: Cannot query parent VM (CID 0). Inspection is " ++
                     "restricted to self or direct children.\n",
             );
-            return;
+            return common.failExit();
         }
         const target_cid = parseCid(t_str) catch 0;
         var found = false;
@@ -357,8 +365,7 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                             telemetry = GuestTelemetry.fromInfo(info);
                             if (info.vcpus > 0) vcpus = info.vcpus;
                             if (info.self_ram_pages > 0) {
-                                const mb = (info.self_ram_pages *
-                                    PAGE_SIZE_KB) / KB_PER_MB;
+                                const mb = info.self_ram_pages / PAGES_PER_MB;
                                 ram_s = std.fmt.bufPrint(
                                     &ram_buf,
                                     "{d} MB",
@@ -391,13 +398,13 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
                 const is_trusted_str =
                     if (info.is_trusted != 0) "trusted" else "untrusted";
                 const ram_mb = if (info.self_ram_pages > 0)
-                    (info.self_ram_pages * PAGE_SIZE_KB) / KB_PER_MB
+                    info.self_ram_pages / PAGES_PER_MB
                 else
                     256;
                 const allocator = std.heap.page_allocator;
                 const ram_str = allocator.print("{d} MB", .{ram_mb}) catch {
                     printStr(OOM_MSG);
-                    return;
+                    return common.failExit();
                 };
                 defer allocator.free(ram_str);
                 printGuestDetail(
@@ -418,6 +425,7 @@ pub fn cmdInfo(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
 
         if (!found) {
             printStr("Error: Guest VM not found.\n");
+            return common.failExit();
         }
     }
 }
@@ -430,6 +438,11 @@ test "vm_info: allocSelfInfo handles zero and unknown target_arch safely" {
     try std.testing.expect(
         std.mem.indexOf(u8, out, "\"architecture\":\"riscv64\"") != null,
     );
+    try std.testing.expect(isSelfInfoTarget(null));
+    try std.testing.expect(isSelfInfoTarget("1"));
+    try std.testing.expect(isSelfInfoTarget("current"));
+    try std.testing.expect(isSelfInfoTarget("self"));
+    try std.testing.expect(!isSelfInfoTarget("2"));
 }
 
 test "vm_info: JSON guest detail is never truncated" {

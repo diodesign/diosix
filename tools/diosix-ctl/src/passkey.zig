@@ -251,19 +251,25 @@ pub fn encodeOpenSshSkEd25519BlobBase64(
     return std.base64.standard.Encoder.encode(out_b64, &wire);
 }
 
+/// Validates a passkey comment/label before key generation or file writes.
+pub fn isValidComment(comment: []const u8) bool {
+    for (comment) |ch| {
+        if ((ch < 0x20 and ch != '\t') or ch >= 0x7f) return false;
+        switch (ch) {
+            ';', '|', '&', '`', '$', '<', '>', '\\', '"' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 /// Parses and validates a single OpenSSH / FIDO2 authorized_passkeys line.
 pub fn parsePasskeyLine(raw_line: []const u8) ?PasskeyEntry {
     const line = trimAscii(raw_line);
     if (line.len == 0 or line[0] == '#') return null;
 
-    // Reject control characters or shell injection characters.
-    for (line) |ch| {
-        if (ch < 0x20 or ch >= 0x7f) return null;
-        switch (ch) {
-            ';', '|', '&', '`', '$', '<', '>', '\\', '"' => return null,
-            else => {},
-        }
-    }
+    // Reject control characters (allowing tab delimiters) or shell meta chars.
+    if (!isValidComment(line)) return null;
 
     var it = std.mem.tokenizeAny(u8, line, " \t");
     const key_type = it.next() orelse return null;
@@ -461,4 +467,17 @@ test "parsePasskeyLine validates FIDO2 sk-ssh-ed25519 and ssh-ed25519 keys" {
     );
     defer testing.allocator.free(garbled);
     try testing.expect(parsePasskeyLine(garbled) == null);
+
+    // GAP-053: tab-delimited passkey lines are accepted; unsafe comments fail.
+    const tab_line = try testing.allocator.print(
+        "ssh-ed25519\t{s}\ttab@host",
+        .{b64_str},
+    );
+    defer testing.allocator.free(tab_line);
+    try testing.expectEqualStrings(
+        "tab@host",
+        parsePasskeyLine(tab_line).?.comment,
+    );
+    try testing.expect(!isValidComment("bad;comment"));
+    try testing.expect(isValidComment("good-label@diosix"));
 }

@@ -250,8 +250,15 @@ pub fn parseRunArgs(
                         return null;
                 },
                 .@"--arch", .@"-a" => {
-                    opts.arch_str = takeOpt(args, &i, "--arch") orelse
+                    const arch = takeOpt(args, &i, "--arch") orelse return null;
+                    if (!common.isArch(arch)) {
+                        common.printFmt(
+                            "Error: Invalid '--arch' value '{s}'.\n",
+                            .{arch},
+                        );
                         return null;
+                    }
+                    opts.arch_str = arch;
                 },
                 .@"--net" => {
                     const m_str = takeOpt(args, &i, "--net") orelse return null;
@@ -442,4 +449,13 @@ test "vm/run_opts: parses Phase 3 leaf, stake, and LLM budget flags" {
     try std.testing.expect(!isValidGuestIpv4("0.0.0.0"));
     try std.testing.expect(!isValidGuestIpv4("255.255.255.255"));
     try std.testing.expect(!isValidGuestIpv4("-evil"));
+    try std.testing.expect(
+        parseRunArgs(
+            &.{ "diosix-node", "--arch", "mips" },
+            1,
+            "256 MB",
+            "riscv64",
+            "dsx",
+        ) == null,
+    );
 }

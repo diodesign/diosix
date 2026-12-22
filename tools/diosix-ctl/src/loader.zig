@@ -31,7 +31,6 @@ pub const FDT_MIN_HEADER_SIZE: usize = fdt_patch.FDT_MIN_HEADER_SIZE;
 pub const FDT_ALIGN: usize = fdt_patch.FDT_ALIGN;
 pub const FDT_PROP_HEADER_SIZE: usize = fdt_patch.FDT_PROP_HEADER_SIZE;
 pub const FdtToken = fdt_patch.FdtToken;
-pub const patchChildDtb = fdt_patch.patchChildDtb;
 
 pub const MAX_FOREIGN_MAP_BYTES: usize = 256 * 1024 * 1024;
 pub const LOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -44,9 +43,11 @@ pub const MAP_CHILD_RO_NOALLOC_FLAGS: u64 =
 
 pub const ELF_MAGIC = "\x7fELF";
 pub const ELF_EI_CLASS_OFFSET: usize = 4;
+pub const ELF_EI_DATA_OFFSET: usize = 5;
 pub const ELF_E_MACHINE_OFFSET: usize = 18;
 pub const ELFCLASS32: u8 = 1;
 pub const ELFCLASS64: u8 = 2;
+pub const ELFDATA2LSB: u8 = 1;
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 pub const EM_RISCV: u16 = 243;
@@ -94,28 +95,39 @@ fn readPhdrU64(elf: []const u8, class: u8, off32: usize, off64: usize) u64 {
 }
 
 /// Detects the target architecture (`riscv64`, `riscv32`, `aarch64`, `x86_64`)
-/// from an ELF header.
+/// from a little-endian ELF header, rejecting big-endian or unknown machines.
 pub fn detectElfArch(elf_data: []const u8) ?api.TargetArch {
     if (elf_data.len < ELF32_EHDR_SIZE) return null;
     if (!std.mem.eql(u8, elf_data[0..4], ELF_MAGIC)) return null;
+    if (elf_data[ELF_EI_DATA_OFFSET] != ELFDATA2LSB) return null;
     const class = elf_data[ELF_EI_CLASS_OFFSET];
+    if (class != ELFCLASS32 and class != ELFCLASS64) return null;
     const machine = readLeU16(elf_data, ELF_E_MACHINE_OFFSET);
     return switch (machine) {
         EM_RISCV => if (class == ELFCLASS32) .riscv32 else .riscv64,
-        EM_AARCH64 => .aarch64,
-        EM_X86_64 => .x86_64,
+        EM_AARCH64 => if (class == ELFCLASS64) .aarch64 else null,
+        EM_X86_64 => if (class == ELFCLASS64) .x86_64 else null,
         else => null,
     };
 }
 
 /// Resolves the effective guest architecture from `elf_data` and `req_arch`.
-/// Recognizes `aarch64` and `x86_64` VMs and reports a descriptive error that
-/// those architectures are not yet supported.
+/// Rejects unknown ELF machines/endianness and reports unsupported arches.
 pub fn checkGuestArch(
     elf_data: []const u8,
     req_arch: api.TargetArch,
 ) ?api.TargetArch {
-    const eff_arch = detectElfArch(elf_data) orelse req_arch;
+    const is_elf = elf_data.len >= 4 and
+        std.mem.eql(u8, elf_data[0..4], ELF_MAGIC);
+    const eff_arch = if (is_elf)
+        detectElfArch(elf_data) orelse {
+            console.printStr(
+                "Error: Unsupported or invalid ELF architecture/endianness.\n",
+            );
+            return null;
+        }
+    else
+        req_arch;
     if (eff_arch == .aarch64 or req_arch == .aarch64) {
         console.printStr(
             "Error: Guest VM architecture 'aarch64' is recognized, " ++
@@ -147,7 +159,7 @@ pub fn loadGuestImageViaForeignMapping(
     vcpus: usize,
 ) !GuestBootResult {
     if (pe.isRiscvFlatImage(elf_data)) {
-        const entry_gpa = try pe.loadFlatImageToChildRam(
+        const flat = try pe.loadFlatImageToChildRam(
             client,
             child_cid,
             elf_data,
@@ -157,7 +169,8 @@ pub fn loadGuestImageViaForeignMapping(
         return pe.finalizeChildBootState(
             client,
             child_cid,
-            entry_gpa,
+            flat.entry_gpa,
+            flat.end_off,
             dtb_data,
             shim_payload,
             extras,
@@ -168,6 +181,11 @@ pub fn loadGuestImageViaForeignMapping(
     }
     if (elf_data.len < ELF32_EHDR_SIZE) return error.InvalidElfHeader;
     if (!std.mem.eql(u8, elf_data[0..4], ELF_MAGIC)) {
+        return error.InvalidElfHeader;
+    }
+    const elf_arch = detectElfArch(elf_data) orelse
+        return error.InvalidElfHeader;
+    if (elf_arch != .riscv64 and elf_arch != .riscv32) {
         return error.InvalidElfHeader;
     }
     _ = std.math.add(usize, base_gpa, ram_bytes) catch
@@ -207,22 +225,32 @@ pub fn loadGuestImageViaForeignMapping(
 
     var min_vaddr: u64 = std.math.maxInt(u64);
     var load_seg_total: usize = 0;
+    var entry_in_load = false;
     var i: usize = 0;
     while (i < ph_num) : (i += 1) {
         const ph = elf_data[ph_off + (i * ph_size) ..];
         const p_type = readLeU32(ph, 0);
         const p_vaddr = readPhdrU64(ph, class, ELF32_P_VADDR, ELF64_P_VADDR);
+        const p_memsz = readPhdrU64(ph, class, ELF32_P_MEMSZ, ELF64_P_MEMSZ);
         if (p_type == PT_LOAD) {
             load_seg_total += 1;
             if (p_vaddr < min_vaddr) min_vaddr = p_vaddr;
+            if (p_memsz > 0) {
+                const va_end = std.math.add(u64, p_vaddr, p_memsz) catch
+                    return error.SegmentOutOfBounds;
+                if (entry_point >= p_vaddr and entry_point < va_end) {
+                    entry_in_load = true;
+                }
+            }
         }
     }
-    // DSX-087: reject ELFs with zero PT_LOAD segments.
-    if (load_seg_total == 0) return error.InvalidElfHeader;
+    // DSX-087 / GAP-054: reject ELFs with zero PT_LOAD or out-of-segment entry.
+    if (load_seg_total == 0 or !entry_in_load) return error.InvalidElfHeader;
     if (entry_point < min_vaddr) return error.InvalidElfHeader;
 
     const parent_gpa: usize = DEFAULT_PARENT_MAP_GPA;
 
+    var max_seg_end: usize = 0;
     var seg_idx: usize = 0;
     i = 0;
     while (i < ph_num) : (i += 1) {
@@ -264,6 +292,7 @@ pub fn loadGuestImageViaForeignMapping(
         const aligned_end = std.mem.alignForward(usize, seg_end, 4096);
         const seg_map_sz = aligned_end - aligned_start;
         if (seg_map_sz > MAX_FOREIGN_MAP_BYTES) return error.SegmentOutOfBounds;
+        max_seg_end = @max(max_seg_end, aligned_end);
 
         const rel_start = seg_offset - aligned_start;
         const rel_file_end = rel_start + p_filesz;
@@ -332,6 +361,7 @@ pub fn loadGuestImageViaForeignMapping(
         client,
         child_cid,
         entry_gpa,
+        max_seg_end,
         dtb_data,
         shim_payload,
         extras,
@@ -341,113 +371,103 @@ pub fn loadGuestImageViaForeignMapping(
     );
 }
 
-test "loader: patchChildDtb handles malformed FDT headers safely" {
+test "loader: ELF validation, endianness, e_machine & entry_point checks" {
     std.testing.refAllDecls(@This());
     _ = fdt_patch;
     _ = pe;
-    const malformed_dtb_len: usize = 64;
-    var bad_dtb: [malformed_dtb_len]u8 = @splat(0);
-    patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
+    const t = std.testing;
+    const w16 = struct {
+        fn put(b: []u8, o: usize, v: u16) void {
+            std.mem.writeInt(u16, b[o..][0..2], v, .little);
+        }
+    }.put;
+    const w32 = struct {
+        fn put(b: []u8, o: usize, v: u32) void {
+            std.mem.writeInt(u32, b[o..][0..4], v, .little);
+        }
+    }.put;
+    const w64 = struct {
+        fn put(b: []u8, o: usize, v: u64) void {
+            std.mem.writeInt(u64, b[o..][0..8], v, .little);
+        }
+    }.put;
 
-    std.mem.writeInt(u32, bad_dtb[0..4], FDT_MAGIC_BE, .big);
-    std.mem.writeInt(u32, bad_dtb[8..12], 32, .big);
-    std.mem.writeInt(u32, bad_dtb[12..16], 48, .big);
-    std.mem.writeInt(
-        u32,
-        bad_dtb[32..36],
-        @backingInt(FdtToken.prop),
-        .big,
-    );
-    std.mem.writeInt(u32, bad_dtb[36..40], 0xffff_ffff, .big);
-    patchChildDtb(&bad_dtb, 0x8000_0000, 0x1000_0000, 1);
+    var eh: [ELF64_EHDR_SIZE]u8 = @splat(0);
+    @memcpy(eh[0..4], ELF_MAGIC);
+    eh[ELF_EI_CLASS_OFFSET] = ELFCLASS64;
+    eh[ELF_EI_DATA_OFFSET] = ELFDATA2LSB;
+    w16(&eh, ELF_E_MACHINE_OFFSET, EM_AARCH64);
+    try t.expectEqual(api.TargetArch.aarch64, detectElfArch(&eh).?);
+    try t.expect(checkGuestArch(&eh, .riscv64) == null);
+    w16(&eh, ELF_E_MACHINE_OFFSET, EM_X86_64);
+    try t.expectEqual(api.TargetArch.x86_64, detectElfArch(&eh).?);
+    try t.expect(checkGuestArch(&eh, .riscv64) == null);
 
-    var elf_hdr: [ELF64_EHDR_SIZE]u8 = @splat(0);
-    @memcpy(elf_hdr[0..4], ELF_MAGIC);
-    elf_hdr[ELF_EI_CLASS_OFFSET] = ELFCLASS64;
-    std.mem.writeInt(
-        u16,
-        elf_hdr[ELF_E_MACHINE_OFFSET..][0..2],
-        EM_AARCH64,
-        .little,
-    );
-    try std.testing.expectEqual(
-        api.TargetArch.aarch64,
-        detectElfArch(&elf_hdr).?,
-    );
-    try std.testing.expect(
-        checkGuestArch(&elf_hdr, .riscv64) == null,
-    );
+    // GAP-054: reject unknown e_machine and big-endian ELF.
+    w16(&eh, ELF_E_MACHINE_OFFSET, 8);
+    try t.expect(detectElfArch(&eh) == null);
+    try t.expect(checkGuestArch(&eh, .riscv64) == null);
+    w16(&eh, ELF_E_MACHINE_OFFSET, EM_RISCV);
+    eh[ELF_EI_DATA_OFFSET] = 2; // ELFDATA2MSB
+    try t.expect(detectElfArch(&eh) == null);
+    try t.expect(checkGuestArch(&eh, .riscv64) == null);
 
-    std.mem.writeInt(
-        u16,
-        elf_hdr[ELF_E_MACHINE_OFFSET..][0..2],
-        EM_X86_64,
-        .little,
-    );
-    try std.testing.expectEqual(
-        api.TargetArch.x86_64,
-        detectElfArch(&elf_hdr).?,
-    );
-    try std.testing.expect(
-        checkGuestArch(&elf_hdr, .riscv64) == null,
-    );
-
-    // DSX-087: reject 0-PT_LOAD ELF and overflowing base_gpa + ram_bytes.
-    var no_load_elf: [ELF64_EHDR_SIZE + ELF64_PHDR_SIZE]u8 = @splat(0);
-    @memcpy(no_load_elf[0..4], ELF_MAGIC);
-    no_load_elf[ELF_EI_CLASS_OFFSET] = ELFCLASS64;
-    std.mem.writeInt(
-        u16,
-        no_load_elf[ELF_E_MACHINE_OFFSET..][0..2],
-        EM_RISCV,
-        .little,
-    );
-    std.mem.writeInt(
-        u64,
-        no_load_elf[ELF64_E_PHOFF_OFFSET..][0..8],
-        ELF64_EHDR_SIZE,
-        .little,
-    );
-    std.mem.writeInt(
-        u16,
-        no_load_elf[ELF64_E_PHENTSIZE_OFFSET..][0..2],
-        ELF64_PHDR_SIZE,
-        .little,
-    );
-    std.mem.writeInt(
-        u16,
-        no_load_elf[ELF64_E_PHNUM_OFFSET..][0..2],
-        1,
-        .little,
-    );
-    // p_type = 0 (PT_NULL, not PT_LOAD)
-    var dummy_client = api.DiosixClient.init();
-    defer dummy_client.deinit();
-    try std.testing.expectError(
+    // DSX-087 / GAP-054: reject 0-PT_LOAD, out-of-PT_LOAD entry, and overflow.
+    var img: [ELF64_EHDR_SIZE + ELF64_PHDR_SIZE]u8 = @splat(0);
+    @memcpy(img[0..4], ELF_MAGIC);
+    img[ELF_EI_CLASS_OFFSET] = ELFCLASS64;
+    img[ELF_EI_DATA_OFFSET] = ELFDATA2LSB;
+    w16(&img, ELF_E_MACHINE_OFFSET, EM_RISCV);
+    w64(&img, ELF64_E_PHOFF_OFFSET, ELF64_EHDR_SIZE);
+    w16(&img, ELF64_E_PHENTSIZE_OFFSET, ELF64_PHDR_SIZE);
+    w16(&img, ELF64_E_PHNUM_OFFSET, 1);
+    var cli = api.DiosixClient.init();
+    defer cli.deinit();
+    const g: usize = 0x8000_0000;
+    const r: usize = 0x1000_0000;
+    try t.expectError(
         error.InvalidElfHeader,
         loadGuestImageViaForeignMapping(
-            &dummy_client,
+            &cli,
             2,
-            &no_load_elf,
+            &img,
             &.{},
             &.{},
             .{},
-            0x8000_0000,
-            0x1000_0000,
+            g,
+            r,
             1,
         ),
     );
-    try std.testing.expectError(
+    try t.expectError(
         error.SegmentOutOfBounds,
         loadGuestImageViaForeignMapping(
-            &dummy_client,
+            &cli,
             2,
-            &no_load_elf,
+            &img,
             &.{},
             &.{},
             .{},
             std.math.maxInt(usize) - 0x1000,
-            0x1000_0000,
+            r,
+            1,
+        ),
+    );
+    w32(&img, ELF64_EHDR_SIZE, PT_LOAD);
+    w64(&img, ELF64_EHDR_SIZE + ELF64_P_VADDR, 0x1000);
+    w64(&img, ELF64_EHDR_SIZE + ELF64_P_MEMSZ, 0x1000);
+    w64(&img, ELF_E_ENTRY_OFFSET, 0x3000);
+    try t.expectError(
+        error.InvalidElfHeader,
+        loadGuestImageViaForeignMapping(
+            &cli,
+            2,
+            &img,
+            &.{},
+            &.{},
+            .{},
+            g,
+            r,
             1,
         ),
     );

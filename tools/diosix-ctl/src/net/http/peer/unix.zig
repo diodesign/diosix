@@ -17,8 +17,6 @@ const peer = @import("../peer.zig");
 pub const AGENT_UID: u32 = 1000;
 pub const AGENT_GID: u32 = 1000;
 const LISTEN_BACKLOG: u32 = 32;
-const MAX_RESP_HEADER_BYTES: usize = 16 * 1024;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
 pub const Ucred = extern struct {
     pid: i32 = -1,
@@ -52,13 +50,17 @@ pub fn queryUnixPeerCred(fd: i32) !Ucred {
     return cred;
 }
 
-pub fn resolveUnixPeerCid(fd: i32, allow_local_agent: bool) ?usize {
-    const cred = queryUnixPeerCred(fd) catch return null;
-    return switch (classifyLocalUid(cred.uid)) {
+fn resolvePeerCidFromUid(uid: u32, allow_local_agent: bool) ?usize {
+    return switch (classifyLocalUid(uid)) {
         .root_parent => common.CID_PARENT,
         .local_agent => if (allow_local_agent) common.CID_SELF else null,
         .denied => null,
     };
+}
+
+pub fn resolveUnixPeerCid(fd: i32, allow_local_agent: bool) ?usize {
+    const cred = queryUnixPeerCred(fd) catch return null;
+    return resolvePeerCidFromUid(cred.uid, allow_local_agent);
 }
 
 fn fillUnixSockaddr(sock_path: []const u8) !linux.sockaddr.un {
@@ -204,38 +206,29 @@ pub fn httpUnixClientRequestWithTimeout(
     try net_http.writeAllFd(fd, req_hdr);
     if (req_body.len > 0) try net_http.writeAllFd(fd, req_body);
 
-    var raw: std.ArrayList(u8) = .empty;
-    defer raw.deinit(allocator);
-    const cap = std.math.add(usize, max_resp, MAX_RESP_HEADER_BYTES) catch
-        std.math.maxInt(usize);
-    var chunk: [4096]u8 = undefined;
-    while (true) {
-        const rr: isize = @bitCast(
-            linux.recvfrom(fd, &chunk, chunk.len, 0, null, null),
-        );
-        if (rr == E_INTR) continue;
-        if (rr < 0) return error.ReadFailed;
-        if (rr == 0) break;
-        const n: usize = @intCast(rr);
-        if (raw.items.len + n > cap) return error.ResponseTooLarge;
-        try raw.appendSlice(allocator, chunk[0..n]);
-    }
-    const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse
-        return error.InvalidHttpResponse;
-    const hdr = raw.items[0..sep];
-    const le = std.mem.indexOf(u8, hdr, "\r\n") orelse hdr.len;
-    var tok = std.mem.tokenizeScalar(u8, hdr[0..le], ' ');
-    _ = tok.next() orelse return error.InvalidHttpResponse;
-    const st_s = tok.next() orelse return error.InvalidHttpResponse;
-    const st = std.fmt.parseInt(u16, st_s, 10) catch
-        return error.InvalidHttpResponse;
-    const cl_opt = try net_http.parseContentLengthHeader(hdr);
-    const body = raw.items[sep + 4 ..];
-    const end_idx: usize = if (cl_opt) |cl| blk: {
+    const frame = net_http.readHttpFrame(
+        allocator,
+        fd,
+        max_resp,
+        false,
+        timeout_sec,
+        timeout_sec,
+    ) catch |e| {
+        return if (e == error.InvalidHttpRequest)
+            error.InvalidHttpResponse
+        else
+            e;
+    };
+    defer allocator.free(frame.buf);
+    const st = try net_http.parseHttpStatusLine(frame.buf[0..frame.hdr_end]);
+    const body = frame.buf[frame.hdr_end + 4 ..];
+    const end_idx: usize = if (frame.content_len_opt) |cl| blk: {
         if (body.len < cl) return error.TruncatedHttpBody;
         break :blk cl;
-    } else body.len;
-    if (end_idx > max_resp) return error.ResponseTooLarge;
+    } else blk: {
+        if (body.len > max_resp) return error.ResponseTooLarge;
+        break :blk body.len;
+    };
     return .{ .status = st, .body = try allocator.dupe(u8, body[0..end_idx]) };
 }
 
@@ -264,7 +257,7 @@ pub const DownstreamListener = struct {
         if (port > 0) {
             if (peer.queryIfaceIpv4("diosix0")) |br_ip| {
                 if (br_ip != lo_ip) {
-                    br_fd = peer.bindTcpOnAddr(port, br_ip, "diosix0") catch -1;
+                    br_fd = try peer.bindTcpOnAddr(port, br_ip, "diosix0");
                 }
             }
         }
@@ -320,7 +313,10 @@ pub const DownstreamListener = struct {
                 const cred = queryUnixPeerCred(cfd) catch {
                     return .{ .cfd = cfd, .caller_cid = null };
                 };
-                const cid = resolveUnixPeerCid(cfd, self.allow_local_agent);
+                const cid = resolvePeerCidFromUid(
+                    cred.uid,
+                    self.allow_local_agent,
+                );
                 return .{
                     .cfd = cfd,
                     .caller_cid = cid,
@@ -419,4 +415,52 @@ test "net/http/peer/unix: SO_PEERCRED role mapping & HTTP-over-UDS" {
     try t.expectEqualStrings("{\"ok\":true}", resp.body);
     try t.expectEqual(linux.geteuid(), srv.got_uid);
     try t.expectEqual(linux.getpid(), srv.got_pid);
+
+    // GAP-063: UDS client stops immediately on Content-Length even if peer
+    // keeps the connection open (prevents slow-drip / keep-alive hangs).
+    const HoldSrv = struct {
+        fd: i32,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            const cfd_s: isize = @bitCast(
+                linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC),
+            );
+            if (cfd_s < 0) return;
+            const cfd: i32 = @intCast(cfd_s);
+            defer _ = linux.close(cfd);
+            var rbuf: [256]u8 = undefined;
+            _ = linux.recvfrom(cfd, &rbuf, rbuf.len, 0, null, null);
+            net_http.writeHttpResponse(
+                cfd,
+                200,
+                "OK",
+                "text/plain",
+                "fast",
+            ) catch {};
+            var spins: usize = 0;
+            while (!self.done.load(.acquire) and spins < 200) : (spins += 1) {
+                var ts = linux.timespec{ .sec = 0, .nsec = 10_000_000 };
+                _ = linux.nanosleep(&ts, null);
+            }
+        }
+    };
+    var hsrv = HoldSrv{ .fd = lfd };
+    const hth = try std.Thread.spawn(.{}, HoldSrv.run, .{&hsrv});
+    const t0 = common.nowMonotonicMs();
+    const hresp = try httpUnixClientRequestWithTimeout(
+        t.allocator,
+        sock_p,
+        "GET",
+        "/early",
+        null,
+        "",
+        4096,
+        5,
+    );
+    defer hresp.deinit(t.allocator);
+    const elapsed = common.nowMonotonicMs() -| t0;
+    hsrv.done.store(true, .release);
+    hth.join();
+    try t.expectEqualStrings("fast", hresp.body);
+    try t.expect(elapsed < 1000);
 }

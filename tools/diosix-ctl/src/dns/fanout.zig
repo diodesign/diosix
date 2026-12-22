@@ -10,6 +10,7 @@ pub const MAX_PER_CID_SLOTS: usize = 16;
 pub const MAX_TRACKED_SUBS: usize = 24;
 pub const GLOBAL_CID_SLOTS: usize = 64;
 pub const MAX_GLOBAL_DISTINCT: usize = 32;
+pub const MAX_PTR_DISTINCT: usize = 16;
 pub const MAX_PTR_IP4_PER_MIN: usize = 8;
 pub const MAX_PTR_IP6_PER_MIN: usize = 4;
 pub const TUNNEL_ESCALATION_SLOTS: usize = 64;
@@ -42,7 +43,9 @@ const GlobalCidSlot = struct {
     q_count: u8 = 0,
     ptr4_count: u8 = 0,
     ptr6_count: u8 = 0,
+    ptr_hash_count: u8 = 0,
     hashes: [MAX_GLOBAL_DISTINCT]u64 = @splat(0),
+    ptr_hashes: [MAX_PTR_DISTINCT]u64 = @splat(0),
 };
 
 pub const FanoutTracker = struct {
@@ -107,14 +110,14 @@ pub const FanoutTracker = struct {
 
         const g = self.pickGlobalSlotLocked(cid, now_mono_sec);
         resetGlobalIfExpired(g, cid, now_mono_sec);
-        for (g.hashes[0..g.q_count]) |h| {
+        for (g.ptr_hashes[0..g.ptr_hash_count]) |h| {
             if (h == qhash) {
                 return .{ .triggered = g.ptr_alerted, .emit_alert = false };
             }
         }
-        if (g.q_count < MAX_GLOBAL_DISTINCT) {
-            g.hashes[g.q_count] = qhash;
-            g.q_count += 1;
+        if (g.ptr_hash_count < MAX_PTR_DISTINCT) {
+            g.ptr_hashes[g.ptr_hash_count] = qhash;
+            g.ptr_hash_count += 1;
         }
         if (is_ip6) {
             if (g.ptr6_count < 255) g.ptr6_count += 1;
@@ -185,46 +188,54 @@ pub const FanoutTracker = struct {
         now_mono_sec: i64,
         threshold: usize,
     ) FanoutDecision {
-        if (threshold == 0 or sub_hash == 0) return .{};
+        if (threshold == 0 or (base_hash == 0 and sub_hash == 0)) return .{};
         while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer self.locked.store(false, .release);
 
-        const si = self.pickSlotLocked(cid, base_hash, now_mono_sec);
-        var slot = &self.slots[si];
-        if (!slot.used or slot.cid != cid or slot.base_hash != base_hash or
-            now_mono_sec -| slot.win_start >= 60)
-        {
-            slot.* = .{
-                .used = true,
-                .cid = cid,
-                .base_hash = base_hash,
-                .win_start = now_mono_sec,
-                .last_seen = now_mono_sec,
-                .alerted = false,
-                .sub_count = 0,
-                .subs = @splat(0),
-            };
-        }
-        slot.last_seen = now_mono_sec;
-        for (slot.subs[0..slot.sub_count]) |h| {
-            if (h == sub_hash) {
-                return .{ .triggered = slot.alerted, .emit_alert = false };
+        var slot_alerted = false;
+        if (sub_hash != 0) {
+            const si = self.pickSlotLocked(cid, base_hash, now_mono_sec);
+            var slot = &self.slots[si];
+            if (!slot.used or slot.cid != cid or slot.base_hash != base_hash or
+                now_mono_sec -| slot.win_start >= 60)
+            {
+                slot.* = .{
+                    .used = true,
+                    .cid = cid,
+                    .base_hash = base_hash,
+                    .win_start = now_mono_sec,
+                    .last_seen = now_mono_sec,
+                    .alerted = false,
+                    .sub_count = 0,
+                    .subs = @splat(0),
+                };
             }
+            slot.last_seen = now_mono_sec;
+            for (slot.subs[0..slot.sub_count]) |h| {
+                if (h == sub_hash) {
+                    return .{ .triggered = slot.alerted, .emit_alert = false };
+                }
+            }
+            if (slot.sub_count < MAX_TRACKED_SUBS) {
+                slot.subs[slot.sub_count] = sub_hash;
+                slot.sub_count += 1;
+            }
+            const eff_thr: usize = @min(threshold, MAX_TRACKED_SUBS);
+            if (slot.sub_count >= eff_thr) {
+                const first = !slot.alerted;
+                slot.alerted = true;
+                return .{ .triggered = true, .emit_alert = first };
+            }
+            slot_alerted = slot.alerted;
         }
-        if (slot.sub_count < MAX_TRACKED_SUBS) {
-            slot.subs[slot.sub_count] = sub_hash;
-            slot.sub_count += 1;
-        }
-        const eff_thr: usize = @min(threshold, MAX_TRACKED_SUBS);
-        if (slot.sub_count >= eff_thr) {
-            const first = !slot.alerted;
-            slot.alerted = true;
-            return .{ .triggered = true, .emit_alert = first };
-        }
-        // Global per-CID distinct-query cap across all base domains (DSX-042).
+        // Global per-CID distinct-query cap across all domains, including
+        // 2-label rotation where `sub_hash == 0` (GAP-062 / DSX-042).
         const g = self.pickGlobalSlotLocked(cid, now_mono_sec);
         resetGlobalIfExpired(g, cid, now_mono_sec);
-        const combo_h = base_hash ^ (sub_hash *% 0x9e37_79b9_7f4a_7c15);
+        const combo_h = if (sub_hash != 0)
+            base_hash ^ (sub_hash *% 0x9e37_79b9_7f4a_7c15)
+        else
+            base_hash;
         var seen_g = false;
         for (g.hashes[0..g.q_count]) |h| {
             if (h == combo_h) {
@@ -232,7 +243,13 @@ pub const FanoutTracker = struct {
                 break;
             }
         }
-        if (!seen_g and g.q_count < MAX_GLOBAL_DISTINCT) {
+        if (seen_g) {
+            return .{
+                .triggered = slot_alerted or g.alerted,
+                .emit_alert = false,
+            };
+        }
+        if (g.q_count < MAX_GLOBAL_DISTINCT) {
             g.hashes[g.q_count] = combo_h;
             g.q_count += 1;
         }
@@ -245,7 +262,7 @@ pub const FanoutTracker = struct {
             g.alerted = true;
             return .{ .triggered = true, .emit_alert = first };
         }
-        return .{ .triggered = slot.alerted, .emit_alert = false };
+        return .{ .triggered = slot_alerted or g.alerted, .emit_alert = false };
     }
 };
 
@@ -349,5 +366,31 @@ test "dns/fanout: per-CID isolation latched block and sustained escalation" {
         if (trk.recordPtr(8, p_i, 300, true).triggered) p_hit = true;
     }
     try t.expect(p_hit);
+
+    // GAP-062: 2-label domain rotation (sub_hash == 0) hits global CID cap.
+    var two_lbl_hit = false;
+    var k: u64 = 1;
+    while (k <= 32) : (k += 1) {
+        if (trk.record(11, 9000 + k, 0, 400, 15).triggered) two_lbl_hit = true;
+    }
+    try t.expect(two_lbl_hit);
+    // Repeated single 2-label domain does not trigger global cap.
+    var rep_hit = false;
+    var r: usize = 0;
+    while (r < 40) : (r += 1) {
+        if (trk.record(12, 0xbeef, 0, 400, 15).triggered) rep_hit = true;
+    }
+    try t.expect(!rep_hit);
+
+    // GAP-064: 32 regular queries must not pollute PTR dedup ring.
+    var reg_i: u64 = 1;
+    while (reg_i <= 32) : (reg_i += 1) {
+        _ = trk.record(13, 7000 + reg_i, reg_i, 500, 15);
+    }
+    var ptr_rep: usize = 0;
+    while (ptr_rep < 12) : (ptr_rep += 1) {
+        const pd = trk.recordPtr(13, 0xface, 500, true);
+        try t.expect(!pd.triggered);
+    }
     std.testing.refAllDecls(@This());
 }

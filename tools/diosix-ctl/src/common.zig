@@ -101,6 +101,7 @@ pub const LinuxDirent64 = io.LinuxDirent64;
 pub const DirentIter = io.DirentIter;
 pub const DirReader = io.DirReader;
 pub const readBinaryFile = io.readBinaryFile;
+pub const readBinaryFileNoFollow = io.readBinaryFileNoFollow;
 pub const unmapBinaryFile = io.unmapBinaryFile;
 pub const zeroAndUnmapBinaryFile = io.zeroAndUnmapBinaryFile;
 pub const fileExistsPath = io.fileExistsPath;
@@ -174,26 +175,45 @@ pub fn isSafeStoragePath(path: []const u8, allowed_prefix: []const u8) bool {
     return isSafeStoragePathWithTmp(path, allowed_prefix, builtin.is_test);
 }
 
-pub fn parseMemorySizeMb(str: []const u8) usize {
-    if (str.len == 0) return 256;
+pub fn parseMemorySizeMbStrict(str: []const u8) ?usize {
+    const trimmed = trimAscii(str);
+    if (trimmed.len == 0) return null;
     var num_len: usize = 0;
-    while (num_len < str.len and std.ascii.isDigit(str[num_len])) {
+    while (num_len < trimmed.len and std.ascii.isDigit(trimmed[num_len])) {
         num_len += 1;
     }
-    if (num_len == 0) return 256;
-    const base_val = std.fmt.parseInt(usize, str[0..num_len], 10) catch 256;
-    const unit = str[num_len..];
-
-    if (std.mem.startsWith(u8, unit, "G") or
-        std.mem.startsWith(u8, unit, "g"))
+    if (num_len == 0) return null;
+    const base_val = std.fmt.parseInt(
+        usize,
+        trimmed[0..num_len],
+        10,
+    ) catch return null;
+    if (base_val == 0) return null;
+    const unit = trimAscii(trimmed[num_len..]);
+    if (unit.len == 0 or
+        std.ascii.eqlIgnoreCase(unit, "m") or
+        std.ascii.eqlIgnoreCase(unit, "mb") or
+        std.ascii.eqlIgnoreCase(unit, "mib"))
     {
-        return std.math.mul(usize, base_val, 1024) catch 256;
-    } else if (std.mem.startsWith(u8, unit, "K") or
-        std.mem.startsWith(u8, unit, "k"))
-    {
-        return @max(1, base_val / 1024);
+        return base_val;
     }
-    return base_val;
+    if (std.ascii.eqlIgnoreCase(unit, "g") or
+        std.ascii.eqlIgnoreCase(unit, "gb") or
+        std.ascii.eqlIgnoreCase(unit, "gib"))
+    {
+        return std.math.mul(usize, base_val, 1024) catch return null;
+    }
+    if (std.ascii.eqlIgnoreCase(unit, "k") or
+        std.ascii.eqlIgnoreCase(unit, "kb") or
+        std.ascii.eqlIgnoreCase(unit, "kib"))
+    {
+        return @max(@as(usize, 1), base_val / 1024);
+    }
+    return null;
+}
+
+pub fn parseMemorySizeMb(str: []const u8) usize {
+    return parseMemorySizeMbStrict(str) orelse 256;
 }
 
 pub fn runSubprocess(argv: [*:null]const ?[*:0]const u8) u32 {
@@ -263,6 +283,9 @@ pub fn detectBootMode() []const u8 {
         if (std.mem.indexOf(u8, cmdline, "diosix.mode=install") != null) {
             return "install";
         }
+        if (std.mem.indexOf(u8, cmdline, "diosix.mode=diskless") != null) {
+            return "diskless";
+        }
     } else |_| {}
     return "installed";
 }
@@ -330,6 +353,22 @@ test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     try std.testing.expectEqual(@as(usize, 512), parseMemorySizeMb("512M"));
     try std.testing.expectEqual(@as(usize, 2), parseMemorySizeMb("2048K"));
     try std.testing.expectEqual(@as(usize, 256), parseMemorySizeMb(""));
+    try std.testing.expectEqual(
+        @as(?usize, 4096),
+        parseMemorySizeMbStrict("4G"),
+    );
+    try std.testing.expectEqual(
+        @as(?usize, 512),
+        parseMemorySizeMbStrict("512 MB"),
+    );
+    try std.testing.expect(parseMemorySizeMbStrict("") == null);
+    try std.testing.expect(parseMemorySizeMbStrict("garbage") == null);
+    try std.testing.expect(parseMemorySizeMbStrict("100T") == null);
+    try std.testing.expect(parseMemorySizeMbStrict("0") == null);
+    try std.testing.expect(parseMemorySizeMbStrict("0M") == null);
+    try std.testing.expect(
+        parseMemorySizeMbStrict("99999999999999999999G") == null,
+    );
 
     const t = std.testing;
     const dir = "/var/lib/diosix/disks";

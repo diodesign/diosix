@@ -26,6 +26,24 @@ pub fn matchTarget(
     return std.mem.eql(u8, target_str, entry_name);
 }
 
+/// Matches two disk paths by exact equality or `/` path-boundary basename so
+/// `data.img` never falsely matches `user-data.img` (`GAP-056`).
+pub fn diskPathsMatch(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    if (std.mem.eql(u8, a, b)) return true;
+    const base_a = if (std.mem.lastIndexOfScalar(u8, a, '/')) |s|
+        a[s + 1 ..]
+    else
+        a;
+    const base_b = if (std.mem.lastIndexOfScalar(u8, b, '/')) |s|
+        b[s + 1 ..]
+    else
+        b;
+    return base_a.len > 0 and std.mem.eql(u8, base_a, base_b) and
+        (std.mem.indexOfScalar(u8, a, '/') == null or
+            std.mem.indexOfScalar(u8, b, '/') == null);
+}
+
 pub fn findAttachedGuest(disk_path: []const u8, out_buf: []u8) []const u8 {
     const content = common.readBinaryFile(
         GUEST_REGISTRY_PATH,
@@ -36,10 +54,9 @@ pub fn findAttachedGuest(disk_path: []const u8, out_buf: []u8) []const u8 {
     var iter = GuestRegistryIter.init(content);
     while (iter.next()) |entry| {
         if (entry.disk.len == 0) continue;
-        const matches = std.mem.eql(u8, entry.disk, disk_path) or
-            std.mem.endsWith(u8, disk_path, entry.disk) or
-            std.mem.endsWith(u8, entry.disk, disk_path);
-        if (matches and std.mem.eql(u8, entry.status, "running")) {
+        if (diskPathsMatch(entry.disk, disk_path) and
+            std.mem.eql(u8, entry.status, "running"))
+        {
             // The registry mapping is released on return, so a name that
             // does not fit alongside the CID is copied into `out_buf`.
             return std.fmt.bufPrint(
@@ -51,8 +68,6 @@ pub fn findAttachedGuest(disk_path: []const u8, out_buf: []u8) []const u8 {
     }
     return "-";
 }
-
-const OOM_REGISTRY_MSG = "Error: Out of memory updating guest registry.\n";
 
 const REGISTRY_ENTRY_FMT =
     \\[[guest]]
@@ -335,7 +350,7 @@ pub fn printGuestLine(
     else if (cid == 1)
         "local"
     else
-        "dsx login";
+        "dsx console";
 
     const display_name = if (name.len > 0) name else "guest";
     const pad = namePaddingSpaces(display_name);
@@ -388,6 +403,13 @@ test "registry: matchTarget and GuestRegistryIter" {
     try std.testing.expect(!matchTarget("", 0, 2, "worker"));
     try std.testing.expect(!matchTarget("work", 0, 2, "worker"));
     try std.testing.expect(matchTarget("worker", 0, 2, "worker"));
+    try std.testing.expect(
+        diskPathsMatch("/var/lib/diosix/disks/data.img", "data.img"),
+    );
+    try std.testing.expect(
+        !diskPathsMatch("/var/lib/diosix/disks/user-data.img", "data.img"),
+    );
+    try std.testing.expect(!diskPathsMatch("/a/data.img", "/b/data.img"));
 
     const reg_path = "/tmp/diosix-test-registry.toml";
     const lock_path = "/tmp/diosix-test-registry.lock";

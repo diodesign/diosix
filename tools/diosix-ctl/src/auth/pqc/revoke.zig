@@ -6,6 +6,7 @@
 const std = @import("std");
 const common = @import("../../common.zig");
 const passkey = @import("../../passkey.zig");
+const counters = @import("../../passkey/counters.zig");
 
 pub const MAX_AUTHORIZED_PASSKEYS_BYTES: usize = 256 * 1024;
 
@@ -72,16 +73,28 @@ pub fn cmdAuthRevoke(
     args: []const [*:0]const u8,
     entries: []const passkey.PasskeyEntry,
     auth_pk_path: []const u8,
-    json_mode: bool,
+    initial_json: bool,
 ) void {
-    if (args.len < 2) {
+    var json_mode = initial_json;
+    var target_opt: ?[]const u8 = null;
+    for (args[1..]) |arg| {
+        const span = std.mem.span(arg);
+        if (common.isJsonFlag(span)) {
+            json_mode = true;
+        } else if (std.mem.startsWith(u8, span, "-")) {
+            common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+            return common.failExit();
+        } else if (target_opt == null) {
+            target_opt = span;
+        }
+    }
+    const target = target_opt orelse {
         common.printFmt(
             "Usage: {s} auth revoke <id|fingerprint|label> [--json]\n",
             .{exe_name},
         );
         return common.failExit();
-    }
-    const target = std.mem.span(args[1]);
+    };
     const target_id = std.fmt.parseInt(usize, target, 10) catch 0;
     var match_idx: ?usize = null;
     var match_count: usize = 0;
@@ -129,6 +142,18 @@ pub fn cmdAuthRevoke(
         common.printApiError("Update root authorized_keys", err);
         return common.failExit();
     };
+    const keys_dir = if (std.mem.lastIndexOfScalar(u8, auth_pk_path, '/')) |s|
+        auth_pk_path[0..s]
+    else
+        common.loadRuntimeSystemConfig().keysDir();
+    if (counters.countersPathAlloc(allocator, keys_dir)) |cpath| {
+        defer allocator.free(cpath);
+        counters.purgeCounterAtPath(
+            allocator,
+            cpath,
+            &revoked.fingerprint_hex,
+        ) catch {};
+    } else |_| {}
     if (json_mode) {
         common.printFmt(
             "{{\"status\":\"revoked\",\"fingerprint\":\"{s}\"}}\n",
