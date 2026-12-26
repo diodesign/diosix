@@ -39,8 +39,9 @@ Markdown links and section anchors, and the generated support matrix:
 ```
 
 Whenever you add, split, or remove source files or documentation headings,
-update `build/features.zon` (and `build/features/*.zon`) and regenerate the
-support matrix:
+update the matching feature node in the `build/features/*.zon` shards (listed
+under `feature_files` in `build/features.zon`), then verify the feature graph
+and regenerate the support matrix:
 
 ```bash
 ./scripts/build.sh features
@@ -106,6 +107,22 @@ To build and boot the standalone hybrid GPT live disk image:
 ```
 
 Make sure both unit and integration tests pass before opening a pull request.
+
+### Debugging in QEMU
+
+The M-mode hypervisor does not embed a GNU debugger (GDB) stub; debug it
+through QEMU's built-in GDB server instead. The server stays off by default
+(`-Dqemu-gdb-port=0`), and passing `-Dqemu-gdb-port=1234` binds it to
+`127.0.0.1:1234` only. The `--debug` wrapper flag passes `-Doptimize=Debug` to
+Zig and nothing else, so add the port explicitly when you want to attach:
+
+```bash
+./scripts/build.sh run --debug -Dqemu-gdb-port=1234
+gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote 127.0.0.1:1234"
+```
+
+See [Remote debugging with GDB](build.md#remote-debugging-with-gdb) for more
+examples and common GDB commands.
 
 ---
 

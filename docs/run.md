@@ -75,11 +75,11 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
 
 | Boot mode | Kernel flag | Root & storage lifecycle |
 | :--- | :--- | :--- |
-| **Emulated** | `diosix.mode=dev` | Stages the generated ECDSA P-384 `.zig-cache/dev_id_launcher.pub` key plus the launcher's `diosix.ssh_pubkey=` key (build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys are staged only when `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` is set), gates `hvc0` getty strictly to `dev` mode (with locked `root:!:` in `/etc/shadow`), and mounts root-owned `zig-out/storage.img` read-write for `127.0.0.1:2222` QEMU SSH access. |
+| **Emulated** | `diosix.mode=dev` | Stages the generated elliptic curve digital signature algorithm (ECDSA) P-384 `.zig-cache/dev_id_launcher.pub` key plus the launcher's `diosix.ssh_pubkey=` key (build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys are staged only when `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` is set), opts in to the `hvc0` serial getty (with locked `root:!:` in `/etc/shadow`), and mounts root-owned `zig-out/storage.img` read-write for `127.0.0.1:2222` QEMU SSH access. |
 | **Live** | `diosix.mode=live` | Mounts a writable `tmpfs` (`size=50%`) at `/var/lib/diosix` while keeping the read-only live media at `/run/diosix-live` so you can run `dsx host install`. |
 | **Install** | `diosix.mode=install` | Copies live media into a 768 MiB `tmpfs` at `/var/lib/diosix`, unmounts `/run/diosix-live` so install media can be detached or overwritten, and reports `install` mode for target-disk provisioning. |
 | **Ephemeral** | `diosix.mode=ephemeral` | Copies live media into a 768 MiB `tmpfs` at `/var/lib/diosix` and unmounts `/run/diosix-live` for RAM-only sessions without keeping live media mounted. |
-| **Installed** | `diosix.mode=persistent` | Mounts the ext4 `DIOSIX_DATA` and `DIOSIX_STATE` volumes read-write to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots. |
+| **Installed** | `diosix.mode=persistent` | Mounts the single ext4 `DIOSIX_DATA` volume read-write at `/var/lib/diosix` to retain SSH keys, guest images, virtual disks, `/var/lib/diosix/state/edition`, and `/var/lib/diosix/etc/personal.toml` across reboots; the `DIOSIX_BOOT` and `DIOSIX_STATE` partitions stay reserved and unmounted. |
 | **Diskless** | `diosix.mode=diskless` | Stages verified payloads into `tmpfs` over HTTP from a trivial file transfer protocol (TFTP) or HTTP boot server without touching local storage. |
 
 * Installing onto storage (`dsx host install`) transitions a **Live** or
@@ -102,7 +102,8 @@ three editions (`/etc/diosix/edition`), and runtime kernel command-line flags:
   otherwise stays `off`.
 * Passing `diosix.demo=cli` spawns the built-in interactive `cli-guest` VM at
   boot and writes `/run/diosix/cli_demo_autostart` so interactive console login
-  (or `run_qemu_ssh.sh --cli`) attaches directly to it.
+  (or `run_qemu_ssh.sh --cli`) attaches directly to it. `cli` is the only
+  demo value on mainline.
 
 To try the 640 MiB hybrid GPT live image in QEMU:
 
@@ -139,8 +140,9 @@ tail -f zig-out/serial.log
 ```
 
 The QEMU launchers (`run_qemu_ssh.sh`, `run-qemu.sh`, and `run-diosix.sh`) bind
-SSH port forwarding strictly to `127.0.0.1` and keep QEMU GDB disabled by
-default (`qemu-gdb-port=0`, opt-in bound strictly to `127.0.0.1`). For
+SSH port forwarding strictly to `127.0.0.1` and keep the QEMU GNU debugger
+(GDB) server disabled by default (`qemu-gdb-port=0`, opt-in bound strictly to
+`127.0.0.1`). For
 ephemeral QEMU boots without `--known-hosts <path>` (`DIOSIX_KNOWN_HOSTS`),
 each launcher clears any stale port entry, records the new boot's host key in a
 session `known_hosts` file on the initial readiness probe
@@ -197,6 +199,16 @@ dsx ctrl worker status
 dsx console worker --dump
 ```
 
+SSH is the default and only remote login path. The root VM runs key-only
+Dropbear SSH with password logins disabled, and outside developer mode the
+`hvc0` serial console runs no login prompt at all. Booting with
+`diosix.mode=dev`, which the `run`, `run-cli`, `run-personal`, and `run-tpm`
+build targets pass by default, opts in to an `hvc0` serial getty: the root
+VM's getty still cannot log anyone in because its root password is locked,
+while dev-mode child VMs get a direct shell that only their parent reaches
+through `dsx console`. Production, live, and swarm images booted without
+`diosix.mode=dev` never spawn a serial login prompt.
+
 Any guest VM requiring a user interface can bind a web server or remote service
 inside its own isolated virtual network (`10.0.3.x`), and `dsx net` / parent
 routing policies control which guests reach the host LAN. Teams needing the
@@ -207,11 +219,14 @@ branch (`git checkout gui`).
 
 ## Provisioning a target disk
 
-From a live session, `dsx host install` partitions an NVMe, VirtIO, or SATA
-disk with GPT boot, state, and data partitions and initializes the persistent
-data volume (preserving `/var/lib/diosix/keys/llm.secret` when present, or
-importing `--llm-key-file`). To flash a bootable standalone image onto raw media
-for physical boards, see [Booting on physical RISC-V boards][phys-boards].
+From a live session, `dsx host install` writes a GPT layout to an NVMe,
+VirtIO, or SATA disk and initializes the single persistent `DIOSIX_DATA`
+volume, which holds all host state at `/var/lib/diosix` (preserving
+`/var/lib/diosix/keys/llm.secret` when present, or importing
+`--llm-key-file`). The installer also creates `DIOSIX_BOOT` and `DIOSIX_STATE`
+partitions but leaves them reserved and unmounted. To flash a bootable
+standalone image onto raw media for physical boards, see
+[Booting on physical RISC-V boards][phys-boards].
 
 [phys-boards]: build.md#booting-on-physical-risc-v-boards
 

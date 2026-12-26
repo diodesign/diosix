@@ -1,10 +1,11 @@
 # Diosix GUI architecture
 
 > [!NOTE]
-> Mainline Diosix uses an SSH-first workflow and headless guest images. The
-> native `diosix-gui` compositor and M-mode VirtIO-GPU and VirtIO-Input
-> emulation described here are preserved on the `gui` branch (`git checkout
-> gui`).
+> This page describes the `gui` branch only (`git checkout gui`). Mainline
+> Diosix uses an SSH-first workflow and headless guest images, and it does not
+> include the native `diosix-gui` compositor or the M-mode VirtIO-GPU and
+> VirtIO-Input emulation described here. The mainline
+> [Feature support matrix](support-matrix.md) tracks only mainline features.
 
 ## Overview and execution model
 
@@ -79,8 +80,8 @@ devices directly without an external display server:
 
 ## Compositor internals
 
-For the exact list of source files in each subsystem, see the
-[Feature support matrix](support-matrix.md). Internally, the compositor is
+For the exact list of compositor source files, check out the `gui` branch and
+see its copy of the feature support matrix. Internally, the compositor is
 divided into six subsystems:
 
 * The entrypoint and inter-process communication (IPC) loop initializes display

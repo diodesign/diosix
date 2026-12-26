@@ -105,7 +105,7 @@ boots** (boot mode):
 | **Live** | `diosix.mode=live` | Removable media running in RAM (run `dsx host install` to provision disks) | Live appliance recovery | Hardware discovery & desktop install | Live multi-host onboarding |
 | **Install** | `diosix.mode=install` | Copies live media into 768 MiB `tmpfs` and unmounts media for dedicated target-disk installation | Dedicated disk install | Unattended desktop install | Fleet host provisioning |
 | **Ephemeral** | `diosix.mode=ephemeral` | Copies live media into 768 MiB `tmpfs` and unmounts media for stateless RAM-only runs | Ephemeral appliance session | Temporary desktop tests | Disposable cluster runs |
-| **Installed** | `diosix.mode=persistent` | Post-install disk boot (`DIOSIX_BOOT` A/B, `DIOSIX_STATE`, `DIOSIX_DATA`) | Embedded or single-host hypervisor | `personal.toml` & `auto_start` desktop | Persistent autonomous fleet nodes |
+| **Installed** | `diosix.mode=persistent` | Post-install disk boot with single-volume `DIOSIX_DATA` persistence at `/var/lib/diosix` (`DIOSIX_BOOT` and `DIOSIX_STATE` stay reserved and unmounted) | Embedded or single-host hypervisor | `personal.toml` & `auto_start` desktop | Persistent autonomous fleet nodes |
 | **Diskless** | `diosix.mode=diskless` | Stateless RAM netboot over HTTP from a boot server (no local disk writes) | Stateless embedded hardware tests | Diskless hardware passthrough tests | Ephemeral cluster & hardware-lab workers |
 
 See [Diosix editions](docs/editions.md) and
@@ -149,7 +149,7 @@ dsx snapshot save worker clean-boot
 # 5. Browse SHA-256/SHA-384-verified guest images in the catalog
 dsx image catalog
 
-# 6. Inspect autonomous agent, PQC posture, and multi-host swarm tools
+# 6. Inspect agent, post-quantum cryptography (PQC) posture, and swarm tools
 dsx agent status
 dsx host pqc
 dsx swarm status
@@ -217,8 +217,8 @@ M-mode Hypervisor (Stage-2 / PMP isolation, quotas, L2 virtual switch)
   input-output memory management unit (IOMMU) DMA translation is not yet
   enabled (`hostHasHardwareIommu()` fails closed), `DMA_TRUSTED` passthrough is
   mutually excluded alongside confidential, steward, or standby VMs and sealed
-  charters or missions. The legacy `diosix-gui` compositor lives on the `gui`
-  branch.
+  charters or missions. Mainline builds are headless and SSH-first; the legacy
+  `diosix-gui` compositor and VirtIO-GPU emulation live on the `gui` branch.
 * Dropbear SSH runs strictly on the root VM with all transmission control
   protocol (TCP), agent, and X11 forwarding disabled at compile time and
   explicit non-wildcard interface binds. Inner VMs (`HAS_PARENT=1`) disable
@@ -240,22 +240,28 @@ M-mode Hypervisor (Stage-2 / PMP isolation, quotas, L2 virtual switch)
   (`POST /v1/infer` on `diosix0:8081` and `SO_PEERCRED` Unix domain sockets
   under `/run/diosix/`) with interactive operator chat (`dsx agent chat`).
   In-guest agents default to unprivileged `non-sudoer` mode (`UID 1000` with
-  checked `PR_SET_NO_NEW_PRIVS`), API keys remain root-only on the root VM,
-  pinned models fail closed unless `allow_auto_fallback = true` is explicitly
-  enabled, and parents enforce conserved token/USD budgets, verified `:8080`
-  `/v1/mission/` distribution, and deterministic `principal_contract_breach`
-  checks.
+  checked `PR_SET_NO_NEW_PRIVS`) and request VM, package, and charter changes
+  through a privilege-separated root lifecycle broker on
+  `/run/diosix/lifecycle.sock` that authenticates callers with `SO_PEERCRED`
+  and re-checks every request against policy. API keys remain root-only on the
+  root VM, pinned models fail closed unless `allow_auto_fallback = true` is
+  explicitly enabled, and parents enforce conserved token/USD budgets, verified
+  `:8080` `/v1/mission/` distribution, and deterministic
+  `principal_contract_breach` checks.
 * Separate hosts collaborate over TCP port `8486` (`dsx swarm`) with
   `ML-DSA-87` peer identities, module-lattice key encapsulation mechanism
   (`ML-KEM-1024`) + `AES-256-GCM` proposal envelopes, fleet-wide mission
   dissemination, stake tallying, and deterministic replica sharding. System
   transport layer security (TLS) 1.3 enforces `TLS_AES_256_GCM_SHA384` and
-  Level-5 `SecP384r1MLKEM1024:MLKEM1024` key exchange while keeping CNSA 1.0
-  algorithms alongside `mldsa87` during transition (`tls_cnsa_2_0_strict:
-  false`), and root-VM Dropbear SSH uses hybrid Level-3
-  `mlkem768x25519-sha256` key exchange with CNSA 1.0 P-384 keys (and legacy
-  Alpine APK RSA/SHA-256 compatibility); `dsx host pqc` reports
-  `cnsa_2_0_transition_ready` separately from strict `cnsa_2_0_ready`.
+  offers Level-5 `SecP384r1MLKEM1024` and `MLKEM1024` key exchange first,
+  followed by CNSA 1.0 signatures alongside `mldsa87`. Temporary
+  `X25519MLKEM768` and `ecdsa_secp256r1_sha256` fallbacks come last so
+  external services such as OpenRouter keep working until they meet CNSA 2.0
+  Level 5, after which Diosix reverts to strict Level-5 settings. Root-VM
+  Dropbear SSH uses hybrid Level-3 `mlkem768x25519-sha256` key exchange with
+  CNSA 1.0 P-384 keys (and legacy Alpine APK RSA/SHA-256 compatibility), and
+  `dsx host pqc` reports `cnsa_2_0_transition_ready` separately from strict
+  `cnsa_2_0_ready`.
 * Supply-chain verification enforces mandatory SHA-256/SHA-384 checks on `dsx
   image pull`/`verify` and cached ISOs, immutable catalog URLs, mandatory
   `diosix.sums_digest` on diskless netboots, digest-pinned Dockerfiles, and
@@ -300,7 +306,7 @@ Documentation is split into two tracks depending on what you want to do:
 | [Hypervisor architecture](docs/architecture.md) | Design rationale behind the symmetric self-organizing VM tree, M-mode resource model, headless VirtIO devices, dynamic recompilation, multi-host swarm collaboration, and standby failover. |
 | [Shared interface and ABI](docs/interface.md) | Supervisor binary interface (SBI) hypercalls, C and Zig `libdiosix` API, Linux kernel driver calls, and the virtual MMIO bus map. |
 | [Feature support matrix](docs/support-matrix.md) | Generated map of every hypervisor, emulation, kernel driver, CLI, SDK, and build feature alongside its source files, callers, and documentation links. |
-| [Build system, porting, and debugging](docs/build.md) | Build pipeline caching, declarative layout manifests, position-independent M-mode bootstrap, physical board and network deployment, and GNU debugger (GDB) remote debugging. |
+| [Build system, porting, and debugging](docs/build.md) | Build pipeline caching, declarative layout manifests, position-independent M-mode bootstrap, physical board and network deployment, and QEMU GNU debugger (GDB) debugging. |
 | [Contributor guide](docs/development.md) & [Style guide](docs/style-guide.md) | Memory ownership, concurrency rules, unit and integration testing, calendar versioning (CalVer), and code and prose conventions. |
 
 Community expectations are outlined in the [Code of conduct](docs/conduct.md).

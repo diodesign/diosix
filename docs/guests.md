@@ -50,9 +50,10 @@ proxying at `http://diosix-parent:8081`.
 
 ### How to run them
 
-Inner VMs disable Dropbear SSH (`HAS_PARENT=1`); manage running child nodes via
-`dsx console`, `dsx board`, signed startup scripts, and typed zero-shell
-machine-mode (M-mode) `dsx ctrl` remote procedure calls (RPCs):
+Inner VMs disable Dropbear SSH (`HAS_PARENT=1`), and `dsx ssh` has been removed
+and always fails closed. Manage running child nodes via `dsx console`,
+`dsx board`, signed startup units, and typed zero-shell machine-mode (M-mode)
+`dsx ctrl` remote procedure calls (RPCs):
 
 ```bash
 # Launch a unified node child with package ceiling 'doas' and stake
@@ -110,7 +111,15 @@ computed digests and pin expected payloads explicitly.
 > `VirtioBlk` virtual disk persist only in volatile RAM for the lifetime of
 > that VM run with no automatic host writeback on `dsx stop`. The bootloader
 > shim boots gzip-compressed, ELF, and flat RISC-V kernels or self-contained
-> EFI stubs (full UEFI boot-services loaders are not yet supported).
+> Linux EFI stubs (full UEFI boot-services loaders are not yet supported),
+> and it reads only ISO9660, FAT32, and ext2, ext3, or ext4 media.
+
+The catalog also lists raw `.img` installer media, such as the
+`openbsd-riscv64` entry (`format = "raw"`, file `install79-riscv64.img`).
+`dsx image pull` verifies these images against their pinned digests and
+stores them beside ISOs in `/var/lib/diosix/iso/`, but the shim cannot boot
+them today: it does not read the OpenBSD UFS2 filesystem or provide the full
+UEFI boot services that the OpenBSD loader expects.
 
 ### How to run it
 
@@ -192,6 +201,14 @@ image. Diosix loads 64-bit and 32-bit ELF kernels, flat RISC-V Linux or BSD
 kernel images, and self-contained portable executable (PE) EFI stubs on 64-bit
 RISC-V.
 
+32-bit guests run on the dynamic recompiler, which keeps two strict limits:
+
+* It does not emulate the RISC-V vector extension, so `misa.V` reads as `0`
+  and vector instructions trap as illegal instructions.
+* With paging off (bare mode), the guest reaches only its own RAM and
+  registered memory-mapped input/output (MMIO) ranges. Any other address
+  raises an access fault, with no aliasing of low or high kernel addresses.
+
 ### How to run it
 
 Pass `--initrd` to stage an external initial RAM disk and `--cmdline` to set
@@ -242,6 +259,13 @@ enforces a physical subtree quota:
 
 ### How to use it
 
+A VM can lower its own physical CPU (pCPU) share with `--pcpu` on `self`, but
+it can never raise its own share again; only its parent can. M-mode also caps
+delegation: across all of its children, a parent can hand out at most 90% of
+its own pCPU share, so it always keeps time to manage its subtree. A VM cannot
+lower its own share below what that ceiling needs to cover existing child
+grants.
+
 ```bash
 # Check your current RAM pool, pCPU share, and delegated child quotas
 dsx quota
@@ -249,8 +273,8 @@ dsx quota
 # Give child VM 2 up to 40% of parent pCPU time and a 512 MiB RAM pool
 dsx quota 2 --pcpu 40 --ram 512
 
-# Keep 25% of physical CPU time reserved for the calling VM (self)
-dsx quota self --retained-pcpu 25
+# Lower the calling VM's own pCPU share to 75% (only its parent can raise it)
+dsx quota self --pcpu 75
 ```
 
 ---

@@ -62,7 +62,11 @@ This structure gives the hypervisor three properties:
 * Guest VMs never see global hypervisor IDs, so a child VM has no way to
   address or enumerate siblings, ancestors, or unrelated subtrees.
 * Each parent VM carves child allocations out of its own RAM and physical CPU
-  quota pool, keeping global resource policy out of M-mode.
+  quota pool, keeping global resource policy out of M-mode. `SET_QUOTA`
+  enforces monotonic physical CPU self-lowering on `CID 1` (a VM cannot raise
+  its own ceiling or lower it below already-delegated child shares) and caps
+  total delegated child physical CPU shares at 90% (`MAX_CHILD_PCPU_QUOTA_PCT`),
+  retaining at least 10% for the parent.
 * When any VM exits or crashes, M-mode recursively terminates all of its
   descendants and returns their physical pages to the parent's pool, leaving no
   orphaned guests.
@@ -99,10 +103,11 @@ components:
 * M-mode sanitizes host-supplied `/chosen/bootargs` through a strict `diosix.*`
   allowlist (`mode` accepting `dev`, `live`, `install`, `diskless`,
   `persistent`, or `ephemeral`; `agent_mode` accepting `off`, `root`, `sudoer`,
-  or `non-sudoer`; `ui`, `demo`, `swarm`, `swarm_ip`, `swarm_peers`, `mgmt_ip`,
-  `mgmt_mac`, `boot_server`, `sums_digest`, `ssh_pubkey`, `dev_keys`, `agent`,
-  `decoy`, and `allow_insecure_boot_server`), silently dropping all other
-  tokens before launching the root VM.
+  or `non-sudoer`; `demo` accepting `cli`; `swarm`, `swarm_ip`, `swarm_peers`,
+  `mgmt_ip`, `mgmt_mac`, `boot_server`, `sums_digest`, `ssh_pubkey`,
+  `dev_keys`, `agent`, `decoy`, and `allow_insecure_boot_server`), silently
+  dropping all other tokens—including legacy `diosix.ui`—before launching the
+  root VM.
 * Every descendant VM uses the same `diosix-node.elf` baseline by default,
   shipping Alpine Package Keeper (`apk`), the `dsx` agent suite, and
   `/usr/sbin/diosix-agent-start` hygiene (`root`, `sudoer`, `non-sudoer`), while
@@ -124,8 +129,8 @@ emulated guests through one dispatch path:
 | Aspect | Native H-extension guest (64-bit) | Native PMP fallback (64-bit) | Recompiled guest (32-bit) |
 | :--- | :--- | :--- | :--- |
 | Execution mode | Runs directly in virtual supervisor and virtual user modes. | Runs directly in host S-mode and user mode (U-mode). | Just-in-time (JIT) 64-bit RISC-V blocks with a fallback interpreter. |
-| Memory isolation | Second-stage Sv39x4 paging (2 MiB megapages and 4 KiB demand pages with hardware VMID-tagged TLBs and synchronous `tlb_ack_gen` shootdowns). | Fail-closed per-guest PMP allowlist isolating each untrusted guest strictly to its contiguous RAM block while denying the contiguous M-mode carveout, host UART, and reserved memory. | 4,096-entry software translation lookaside buffer (TLB) walking Sv32 page tables with 4 MiB superpage and bare direct-map RAM clamping. |
-| Memory-mapped input/output (MMIO) | Stage-2 guest page-fault trap and emulate in M-mode; FDT-derived MMIO allowlist/denylist and asymmetric PLIC contexts for passthrough. | Direct physical MMIO for trusted root only (revoked on `DROP_TRUST`); untrusted guests denied host MMIO via NAPOT catch-all. | Routed by software TLB load and store helpers to the virtual bus. |
+| Memory isolation | Second-stage Sv39x4 paging (2 MiB megapages and 4 KiB demand pages with hardware VMID-tagged translation lookaside buffers (TLBs) and synchronous `tlb_ack_gen` shootdowns). | Fail-closed per-guest PMP allowlist isolating each untrusted guest strictly to its contiguous RAM block while denying the contiguous M-mode carveout, host UART, and reserved memory. | 4,096-entry software TLB walking Sv32 page tables with 4 MiB superpage clamping and strict bare-mode RAM and registered memory-mapped input/output (MMIO) bounds. |
+| MMIO | Stage-2 guest page-fault trap and emulate in M-mode; FDT-derived MMIO allowlist/denylist and asymmetric PLIC contexts for passthrough. | Direct physical MMIO for trusted root only (revoked on `DROP_TRUST`); untrusted guests denied host MMIO via NAPOT catch-all. | Routed by software TLB load and store helpers to the virtual bus. |
 | Interrupt delivery | Hardware virtual external, timer, and software interrupt injection. | Delegated S-mode interrupts. | Checked at block boundaries via virtual CLINT and PLIC state. |
 
 ### Stage-2 megapages and contiguous transfers
@@ -190,10 +195,15 @@ software interpreter:
   using 32-bit sign-extending instructions, wrapping 32-bit PC arithmetic,
   strict `OP-FP`/`FMA`/`rm==7` decoder traps, and instruction-fence flushes.
 * Guest virtual addresses (GVAs) resolve through a 4,096-entry direct-mapped
-  software TLB backed by a two-level Sv32 page-table walker that clamps both
-  4 MiB superpages and bare direct-mapped accesses to the guest's physical RAM
-  pages, backed by a per-guest load-reserved/store-conditional (LR/SC)
-  reservation table.
+  `SoftTlb` backed by a two-level Sv32 page-table walker and a per-guest
+  load-reserved/store-conditional (LR/SC) reservation table. In bare mode
+  (`satp.MODE == 0` or M-mode), `SoftTlb` enforces strict guest RAM
+  (`[guest_gpa_base, guest_gpa_base + ram_size)`) and registered MMIO bounds,
+  raising RISC-V instruction, load, or store access-fault causes on
+  out-of-bounds accesses.
+* RV32 emulation does not implement RV32V vector stubs: `misa.V` is `0`,
+  `mstatus.VS` and `sstatus.VS` are hardwired `0`, and all `OPC_OP_V` and
+  vector load/store encodings trap as illegal instructions.
 * Privileged and CSR instructions (including virtualized
   `CYCLE`/`TIME`/`INSTRET` counters and JIT cache flushes on `sfence.vma`,
   `satp`, `sstatus`, self-`RFENCE`, and vCPU reset), cross-page or MMIO memory
@@ -242,20 +252,27 @@ over a shared routing path:
 M-mode stamps outgoing child frames with the sender's assigned media access
 control (MAC) address to prevent spoofing, drops all traffic to and from
 air-gapped VMs, and blocks direct sibling-to-sibling frames unless one sibling
-is configured as the other's upstream router VM. Likewise, both VirtIO socket
-(vsock) packet routing and M-mode Whisper rings enforce strict parent-child
+is configured as the other's upstream router VM via
+`RUN_FLAG_NET_UPSTREAM_SHIFT`. VirtIO-vsock enforces direct parent-child-only
+isolation (`RUN_FLAG_NET_UPSTREAM_SHIFT` routes L2 Ethernet traffic only, never
+sibling vsock), and M-mode whisper rings likewise enforce strict parent-child
 tree edges so autonomous child agents cannot establish covert lateral channels.
 
 Any parent VM serves as a local gateway over `diosix0` (`10.0.3.1/24` at depth
 0, stepping to `10.0.<3+depth>.1/24` in nested subtrees) and local `SO_PEERCRED`
-Unix domain sockets (`/run/diosix/{llm,board,pkg}.sock`), hosting a domain name
-system (DNS) canary guard (`diosix0:53`), a cloud metadata decoy trap
-(`169.254.169.254:80`), an attenuating `apk` package proxy (`diosix0:8080`), a
-large language model (LLM) inference proxy (`diosix0:8081`), a hash-chained
-message board (`diosix0:8485`), and an isolated non-network `diosix-watchdog`
-process for its direct children. Inner VMs disable Dropbear SSH
-(`HAS_PARENT=1`) and accept parent control only via typed zero-shell M-mode
-`dsx ctrl` remote procedure calls (RPCs) and signed startup scripts.
+Unix domain sockets (UDS) at `/run/diosix/{llm,board,pkg,lifecycle}.sock`,
+hosting a domain name system (DNS) canary guard (`diosix0:53`), a cloud
+metadata decoy trap (`169.254.169.254:80`), an attenuating `apk` package proxy
+(`diosix0:8080`), a large language model (LLM) inference proxy
+(`diosix0:8081`), a hash-chained message board (`diosix0:8485`), and an
+isolated non-network `diosix-watchdog` process for its direct children. A
+privilege-separated root lifecycle broker (`/run/diosix/lifecycle.sock`,
+UDS-only, mutual `SO_PEERCRED` verification, zero LLM secrets) mediates
+privileged VM lifecycle, package, charter, and delegation operations for
+`UID 1000` `non-sudoer` agents without granting direct `/dev/diosix` access.
+Inner VMs disable Dropbear SSH (`HAS_PARENT=1`) and accept parent control only
+via typed zero-shell M-mode `dsx ctrl` remote procedure calls (RPCs) and signed
+startup scripts.
 
 ### VirtIO storage and socket devices
 * The VirtIO block device exposes a **volatile RAM-backed** virtual disk
@@ -263,14 +280,17 @@ process for its direct children. Inner VMs disable Dropbear SSH
   with **no automatic writeback** to host files on `dsx stop`) or ISO image
   (read-only). Persistent host storage lives on the root VM's `DIOSIX_DATA`
   volume (`/var/lib/diosix/`).
-* The VirtIO socket device routes strictly parent-child stream packets with
-  hypervisor-verified source CID headers (`reset_gen` checked across resets).
-  Typed zero-shell `dsx ctrl` RPCs use the dedicated M-mode `CTRL_SEND` /
-  `CTRL_RECV` queues so they work identically from root passthrough and nested
-  parent VMs on QEMU and bare metal.
-* Mainline M-mode omits VirtIO-GPU and VirtIO-Input emulation so hosts stay
-  minimal and SSH-first; the legacy zero-copy scanout bridge lives on the `gui`
-  branch while userland tools link directly against `libdiosix`.
+* The VirtIO-vsock device enforces direct parent-child-only isolation with
+  hypervisor-verified source CID headers (`reset_gen` checked across resets);
+  `RUN_FLAG_NET_UPSTREAM_SHIFT` never forwards sibling vsock packets. Typed
+  zero-shell `dsx ctrl` RPCs use the dedicated M-mode `CTRL_SEND` / `CTRL_RECV`
+  queues so they work identically from root passthrough and nested parent VMs
+  on QEMU and bare metal.
+* Mainline Diosix uses a headless, SSH-first architecture: M-mode omits
+  VirtIO-GPU and VirtIO-Input emulation, and mainline builds ship no
+  `diosix-gui`, `linux-desktop` image, or `diosix.ui` boot policy. The native
+  GUI compositor and zero-copy scanout bridge are preserved on the `gui`
+  branch, while userland tools link directly against `libdiosix`.
 
 ### Unified M-mode console rings
 Each guest owns an interrupt-safe 8 KiB transmit ring and 512-byte receive ring

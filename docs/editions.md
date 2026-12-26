@@ -37,6 +37,11 @@ Mainline Diosix uses SSH as its operator interface on the root virtual machine
   network protocols over their isolated virtual network. The legacy native
   desktop compositor (`diosix-gui`) and M-mode VirtIO-GPU scanout bridge remain
   preserved on the `gui` branch (`git checkout gui`).
+* Installed hosts record the seat profile detected at install time, which is
+  `headless-serial` on mainline headless hardware. `dsx host install` reports
+  `desktop-kbd` or `touch-tablet` only when the host exposes a display device
+  (plus a touchscreen for tablets), and expert installation manifests can
+  override it with `seat_profile`.
 
 ---
 
@@ -45,7 +50,7 @@ Mainline Diosix uses SSH as its operator interface on the root virtual machine
 | Edition | Build flag | Included overlays | Startup services | Primary use case |
 | :--- | :--- | :--- | :--- | :--- |
 | **Diosix Core** | `-Dedition=core` | `tools/overlay-common/` | Root-only key-only SSH, `diosix0` switch, `dsx pkg serve`, `diosix-watchdog` | Single-host sandboxes, embedded appliances, and non-agent infrastructure VMs. |
-| **Diosix Swarm** | `-Dedition=swarm` (default) | `tools/overlay-common/` + `tools/overlay-swarm/` | Core services plus `dsx agent proxy`, `dsx board serve`, `dsx swarm`, and `diosix-agent-start` | Headless multi-VM and multi-host self-orchestrating autonomous agent fleets. |
+| **Diosix Swarm** | `-Dedition=swarm` (default) | `tools/overlay-common/` + `tools/overlay-swarm/` | Core services plus `dsx agent proxy`, `dsx board serve`, `dsx swarm`, `diosix-agent-start`, and the lifecycle broker (`dsx agent broker`) | Headless multi-VM and multi-host self-orchestrating autonomous agent fleets. |
 | **Diosix Personal** | `-Dedition=personal` | `tools/overlay-common/` + `tools/overlay-personal/` | Core services plus `/etc/diosix/personal.toml` desktop template | Personal workstation or tablet hardware (such as PineTab-V) running a small management VM and a dedicated desktop guest VM. |
 
 ```mermaid
@@ -64,6 +69,14 @@ flowchart TD
     Q2 -->|"No"| CORE
 ```
 
+Swarm agents run as unprivileged `non-sudoer` processes by default. Before
+starting an agent in `non-sudoer` or `sudoer` mode, `diosix-agent-start`
+launches a root-owned lifecycle broker on `/run/diosix/lifecycle.sock` (mode
+`0660`, group `agent`). The broker identifies each caller from its kernel peer
+credentials, re-checks every VM, package, and charter request against policy
+before acting, and holds no large language model (LLM) credentials, so an
+agent never needs root privileges to manage its children.
+
 ### Editions and boot modes
 
 Every edition runs across six boot modes configured by `diosix.mode=`.
@@ -77,7 +90,7 @@ edition and profiles:
 | **Live** | `diosix.mode=live` | Removable media in RAM; target disks remain unmounted until `dsx host install` | Rescue & appliance staging | Hardware inspection & desktop install | Live fleet node onboarding |
 | **Install** | `diosix.mode=install` | Copies live media into 768 MiB `tmpfs` and unmounts boot media for dedicated disk installation | Dedicated disk install | Unattended desktop install | Fleet node provisioning |
 | **Ephemeral** | `diosix.mode=ephemeral` | Copies live media into 768 MiB `tmpfs` and unmounts boot media for RAM-only sessions | Ephemeral appliance session | Temporary passthrough tests | Disposable cluster runs |
-| **Installed** | `diosix.mode=persistent` | Persistent GPT `DIOSIX_BOOT` (A/B), `DIOSIX_STATE`, and `DIOSIX_DATA` volumes | Dedicated embedded/appliance host | `personal.toml` & `auto_start` workstation | Production autonomous cluster host |
+| **Installed** | `diosix.mode=persistent` | Single-volume `DIOSIX_DATA` persistence at `/var/lib/diosix`; the `DIOSIX_BOOT` and `DIOSIX_STATE` GPT partitions stay reserved and unmounted | Dedicated embedded/appliance host | `personal.toml` & `auto_start` workstation | Production autonomous cluster host |
 | **Diskless** | `diosix.mode=diskless` | Stateless RAM boot staged over HTTP from a network boot server | Automated board testing | Diskless passthrough verification | Ephemeral compute nodes |
 
 To package a self-contained Diosix Swarm fleet image from declarative prompts,
@@ -110,8 +123,8 @@ At boot, `S50diosix` reads `/etc/diosix/edition` (adopting persistent overrides
 from `/var/lib/diosix/state/edition` written by `dsx host install --edition`)
 and records `DIOSIX_EDITION` in `/run/diosix/node-env`. Only `swarm` (or hosts
 booted with explicit `diosix.swarm=1` or `diosix.swarm_ip=` kernel parameters)
-starts the message board, large language model (LLM) proxy, and autonomous agent
-daemons. On `personal` hosts, `S50diosix` symlinks `/etc/diosix/personal.toml`
+starts the message board, LLM proxy, and autonomous agent daemons. On
+`personal` hosts, `S50diosix` symlinks `/etc/diosix/personal.toml`
 to `/var/lib/diosix/etc/personal.toml` when persistent storage is mounted
 (seeding it from `/etc/diosix/personal.toml` first if absent) and launches
 `dsx personal start` at boot whenever `auto_start = true` is configured.

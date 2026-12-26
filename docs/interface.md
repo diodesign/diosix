@@ -58,15 +58,22 @@ A guest VM cannot address siblings, grandparents, or unrelated VM branches.
 ## Standard SBI extensions
 
 Diosix implements seven RISC-V SBI v2.0 extensions alongside legacy SBI v0.1
-(`0x00` through `0x08`):
+(`0x00` through `0x08`). Standard SBI v2.0 dispatch enforces strict `a6` FID
+validation and returns `SBI_ERR_NOT_SUPPORTED` for unknown or unimplemented
+`a6` values on `TIME` (accepts only `SET_TIMER = 0`), `SRST` (accepts only
+`SYSTEM_RESET = 0`), `IPI` (accepts only `SEND_IPI = 0`), and `RFENCE`
+(accepts `REMOTE_FENCE_I = 0`, `REMOTE_SFENCE_VMA = 1`, and
+`REMOTE_SFENCE_VMA_ASID = 2`; `REMOTE_HFENCE_*` FIDs `3` through `6` return
+`SBI_ERR_NOT_SUPPORTED`), while preserving legacy SBI v0.1 calls (`0x00`
+through `0x08`).
 
 | Extension | EID | Purpose |
 | :--- | :--- | :--- |
 | `BASE` | `0x10` | Probes supported SBI extensions, reports the SBI specification version, and returns the Diosix implementation ID (`5`). |
-| `TIME` | `0x54494d45` | Programs the guest timer comparator for timer interrupts. |
-| `IPI` | `0x735049` | Sends inter-processor interrupts across guest virtual CPU (vCPU) cores. |
-| `RFENCE` | `0x52464e43` | Executes remote instruction-cache and page-table fences across guest vCPUs. |
-| `SRST` | `0x53525354` | Reboots or powers off the host (restricted to the top-level VM with no parent VM; triggers standby failover if that VM exits abnormally). |
+| `TIME` | `0x54494d45` | Programs the guest timer comparator for timer interrupts (`a6 = 0` only). |
+| `IPI` | `0x735049` | Sends inter-processor interrupts across guest virtual CPU (vCPU) cores (`a6 = 0` only). |
+| `RFENCE` | `0x52464e43` | Executes remote instruction-cache and page-table fences across guest vCPUs (`a6 = 0..2`; `REMOTE_HFENCE_*` FIDs `3..6` return `SBI_ERR_NOT_SUPPORTED`). |
+| `SRST` | `0x53525354` | Reboots or powers off the host (`a6 = 0` only; restricted to the top-level VM with no parent VM; triggers standby failover if that VM exits abnormally). |
 | `HSM` | `0x48534d` | Starts, stops, and queries secondary vCPU cores via hart state management. |
 | `DBCN` | `0x4442434e` | Reads and writes debug console bytes over M-mode console rings. |
 
@@ -180,7 +187,8 @@ The `flags` bitmask in `struct run_args` accepts:
   access (DMA) writes without an input-output memory management unit (IOMMU)
   target valid guest physical memory cleanly.
 * `RUN_FLAG_NET_UPSTREAM_SHIFT` (`16`, mask `0xffff`): Optional sibling router
-  CID (`>= 2`) through which the child's L2 network and vsock traffic flows.
+  CID (`>= 2`) through which the child's L2 Ethernet network traffic flows
+  (L2 network traffic only; VirtIO-vsock stays strictly parent-child-only).
 
 Returns `SBI_SUCCESS` in `a0` and the child CID in `a1`, or a negative error
 code.
@@ -203,8 +211,12 @@ Updates physical or logical resource quotas on a target VM, taking a GPA
 pointer to `struct quota_args` (`QuotaArgs`) in `a0`:
 
 * A parent VM can update physical quotas (`pcpu_quota_pct` and `max_ram_pages`)
-  on direct children (`>= 2`) at any time, or lower its own quotas (`1`) to
-  sandbox itself. Targeting `0` returns `SBI_ERR_DENIED`.
+  on direct children (`>= 2`) at any time, or lower its own quotas (`CID_SELF`
+  / `1`) to sandbox itself. On `CID_SELF`, `pcpu_quota_pct` updates are
+  strictly monotonic self-lowering: raising `pcpu_quota_pct` above the caller's
+  current ceiling or lowering it below the share needed to back already-
+  delegated child quotas returns `SBI_ERR_DENIED`. Targeting `0` returns
+  `SBI_ERR_DENIED`.
 * A parent VM can delegate up to 90% (`MAX_CHILD_PCPU_QUOTA_PCT`) of its own
   physical CPU quota across all direct children combined, retaining at least
   10% for itself.
@@ -302,7 +314,9 @@ Send, receive, and poll raw Ethernet frames (`14` to `1,536` bytes; minimum
   child).
 * `NET_RECV`: `a0` holds the destination buffer GPA and `a1` the maximum byte
   length; returns copied bytes in `a1`.
-* `NET_POLL`: Returns queued incoming frame count in `a1`.
+* `NET_POLL`: Kernel-only M-mode SBI helper (with no `/dev/diosix` ioctl) that
+  returns the queued incoming frame count in `a1` (the Linux `diosix0` driver
+  drains frames directly via `NET_RECV`).
 
 #### `SEAL_CHARTER` (`FID 19`) and `RATIFY_CHARTER` (`FID 20`)
 * `SEAL_CHARTER`: Queries (`a1 = 0`) or seals (`a1 = 1`) the SHA-384 charter
@@ -372,7 +386,10 @@ through M-mode ring buffers connecting parents with direct child stewards:
 * `GPU_READ_SCANOUT` (`FID 28`), `INPUT_SEND_EVENT` (`FID 29`), and
   `GPU_MAP_SCANOUT` (`FID 30`): Reserved for the `gui` branch's optional
   VirtIO-GPU and VirtIO-Input scanout forwarding; mainline hypervisor builds
-  return `SBI_ERR_NOT_SUPPORTED`.
+  return `SBI_ERR_NOT_SUPPORTED`. Their ABI structs (`GpuScanoutArgs`,
+  `GpuMapScanoutArgs`, `InputEventArgs`) and `SCANOUT_MAP_GPA_BASE` remain
+  defined in `hypervisor/interface/sbi.zig` strictly to preserve `gui`-branch
+  ABI layout compatibility.
 
 #### `SEAL_MISSION` (`FID 31`) and `VOTE_MISSION` (`FID 32`)
 * `SEAL_MISSION`: Reads, verifies, seals, or amends a Principal-signed
@@ -386,10 +403,15 @@ through M-mode ring buffers connecting parents with direct child stewards:
   unratified volume encryption/wipe flags), snapshots each eligible child's
   conserved RAM stake into immutable `sealed_stake_pages`, and—when amending an
   existing sealed Mission—requires both a valid signature and eligible
-  physical-RAM stake supermajority approval. When `a1` is `0`, M-mode reads an
-  optional proposal SHA-384 hash from `a0->charter_hash` (falling back to the
-  last voted proposal or active charter hash if zeroed) and writes the active
-  Mission state, live quorum/standby counts, and vote tally back into `a0`.
+  physical-RAM stake supermajority approval. When `a1` is `0`, root, steward,
+  and voting-stake callers receive the full active Mission state, live
+  quorum/standby counts, and vote tally (reading an optional proposal SHA-384
+  hash from `a0->charter_hash` or falling back to the last voted proposal or
+  active charter hash if zeroed). Non-jailed, non-steward, non-voting leaf VMs
+  receive only a read-only public cryptographic anchor (`charter_hash`,
+  `principal_pubkey`, `version`, `is_sealed`, and `has_pubkey`) with all
+  governance, vote tally, and quorum fields zeroed, whereas `SEAL_CHARTER`
+  still denies non-steward children and `.jail`-contained VMs are denied both.
   Returns `SBI_SUCCESS` or `SBI_ERR_DENIED` on policy, containment, or
   signature rejection.
 * `VOTE_MISSION`: Records a VM's approval or rejection against a candidate
@@ -629,7 +651,7 @@ struct quota_args {
     uint64_t max_vcpus;         /* Logical vCPU count (0 = unchanged) */
     uint64_t max_child_depth;   /* Max depth (0=keep, UINT64_MAX=lock to 0) */
     uint64_t max_descendants;   /* Max kids (0=keep, UINT64_MAX=lock to 0) */
-    uint64_t pcpu_quota_pct;    /* Physical CPU time % (1..90, 0 = unchanged) */
+    uint64_t pcpu_quota_pct;    /* CPU % (1..90 child, 1..100 self, 0=keep) */
     uint64_t logical_ram_pages; /* Logical DTB RAM in 4 KB pages (0 = quota) */
 };
 
@@ -811,6 +833,12 @@ struct snapshot_args {
     uint64_t data_len;   /* Must equal sizeof(SnapshotArchState) = 15,360 */
 };
 
+struct entropy_args {
+    uint64_t data_ptr;   /* User VA (ioctl) for destination entropy buffer */
+    uint64_t len;        /* Requested bytes (1..256) */
+    uint64_t actual_len; /* Output: bytes written by M-mode DRBG */
+};
+
 struct child_summary {
     uint64_t cid;              /* Direct child relative CID (>= 2) */
     uint64_t vcpus;            /* Configured virtual CPUs */
@@ -825,7 +853,7 @@ struct child_summary {
 };
 
 struct list_children_args {
-    uint64_t entries_ptr;    /* GPA pointer to child_summary array */
+    uint64_t entries_ptr;    /* User VA (ioctl) or GPA (SBI) summary array */
     uint32_t max_entries;    /* Capacity in entries (clamped to 64) */
     uint32_t start_index;    /* Zero-based pagination cursor */
     uint32_t returned_count; /* Output: entries written in this call */
@@ -833,6 +861,12 @@ struct list_children_args {
     uint64_t _reserved;
 };
 ```
+
+The reserved GUI scanout and input structures (`GpuScanoutArgs`,
+`GpuMapScanoutArgs`, `InputEventItem`, and `InputEventArgs`) alongside
+`SCANOUT_MAP_GPA_BASE` (`0x2_1000_0000`) remain defined in
+`hypervisor/interface/sbi.zig` for `gui`-branch ABI compatibility while FIDs
+`28` through `30` return `SBI_ERR_NOT_SUPPORTED` on headless mainline builds.
 
 `MissionArgs.flags` (`MissionFlags` / `DIOSIX_MISSION_FLAG_*`) defines four
 bits: `PROTECT_REPLICAS` (`1 << 0`), `FORBID_UNRATIFIED_ENCRYPT` (`1 << 1`),
@@ -895,9 +929,17 @@ hypercalls:
 | `IOCTL_GET_FLOW_STATS` | `0x1026` | Reads per-child TX/RX and lateral-probe flow counters (`CONTAINMENT` op `2`) |
 | `IOCTL_CTRL_SEND` | `0x1027` | Sends typed control RPC payload via `struct console_args` (max 1,536 bytes; `CTRL_SEND`) |
 | `IOCTL_CTRL_RECV` | `0x1028` | Receives typed control RPC payload via `struct console_args` (max 1,536 bytes; `CTRL_RECV`) |
+| `IOCTL_GET_ENTROPY` | `0x1029` | Reads 1..256 fresh DRBG bytes via `struct entropy_args` (`24` bytes; `GET_ENTROPY`, `FID 37`) |
+| `IOCTL_LIST_CHILDREN` | `0x102a` | Enumerates up to 64 direct children via `struct list_children_args` (`32` bytes) and `struct child_summary` (`48` bytes; `LIST_CHILDREN`, `FID 38`) |
 
-Legacy desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved
-and return `-ENOTTY` on mainline Linux guest kernels.
+At the ioctl layer, `list_children_args.entries_ptr` (and
+`entropy_args.data_ptr`) is a user virtual address; the Linux driver allocates
+a temporary kernel bounce buffer, passes the kernel buffer's GPA to M-mode SBI,
+copies results back to userspace, and zeroes the kernel buffer before freeing
+it. `NET_POLL` (`FID 18`) remains a kernel-only M-mode SBI helper with no
+`/dev/diosix` ioctl (`diosix0` drains frames directly via `NET_RECV`). Legacy
+desktop scanout and input ioctls (`0x101b`–`0x101d`) remain reserved and return
+`-ENOTTY` on mainline Linux guest kernels.
 
 ---
 
@@ -929,16 +971,19 @@ Key C API functions:
 | Category | Functions |
 | :--- | :--- |
 | Context lifecycle | `diosix_open()`, `diosix_open_path()`, `diosix_open_status()`, `diosix_close()`, `diosix_fd()`, `diosix_strerror()` |
-| Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()` |
-| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_ctrl_send()`, `diosix_ctrl_recv()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_get_flow_stats()`, `diosix_snapshot_op()` |
+| Telemetry and events | `diosix_get_hv_info()`, `diosix_get_guest_info()`, `diosix_wait_event()`, `diosix_yield()`, `diosix_drop_trust()`, `diosix_get_entropy()` |
+| Child VM control | `diosix_run_guest()`, `diosix_start_guest()`, `diosix_terminate()`, `diosix_set_quota()`, `diosix_list_children()`, `diosix_get_manifest()`, `diosix_set_manifest()`, `diosix_console_read()`, `diosix_console_write()`, `diosix_ctrl_send()`, `diosix_ctrl_recv()`, `diosix_set_net_policy()`, `diosix_map_child_mem()`, `diosix_unmap_child_mem()`, `diosix_map_child_mmio()`, `diosix_query_child_ram()`, `diosix_delegate_child_irq()`, `diosix_get_flow_stats()`, `diosix_snapshot_op()` |
 | Charter and missions | `diosix_seal_charter()`, `diosix_get_charter()`, `diosix_ratify_charter()`, `diosix_ratify_charter_op()`, `diosix_reset_steward()`, `diosix_request_root_failover()`, `diosix_seal_mission()`, `diosix_get_mission()`, `diosix_vote_mission()`, `diosix_whisper_send()`, `diosix_whisper_recv()`, `diosix_containment()` |
 
-Key C constants include `DIOSIX_MAX_CTRL_BYTES` (`1536`),
+Key C constants and structs include `DIOSIX_MAX_CTRL_BYTES` (`1536`),
+`DIOSIX_MAX_ENTROPY_BYTES` (`256`), `DIOSIX_MAX_LIST_CHILDREN_BATCH` (`64`),
 `DIOSIX_SNAPSHOT_ARCH_BYTES` (`15360`), `DIOSIX_MAP_CHILD_READ`,
-`DIOSIX_MAP_CHILD_WRITE`, `DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC`, and
-`DIOSIX_RATIFY_OP_*` (`0` through `8`). The Zig module (`DiosixClient`)
-exposes matching `ctrlSend()`, `ctrlRecv()`, `ratifyCharterOp()`, and
-`MapChildMemFlags` helpers.
+`DIOSIX_MAP_CHILD_WRITE`, `DIOSIX_MAP_CHILD_READ_ONLY_NO_ALLOC`,
+`DIOSIX_RATIFY_OP_*` (`0` through `8`), `struct diosix_entropy_args`,
+`struct diosix_child_summary`, and `struct diosix_list_children_args`. The Zig
+module (`DiosixClient`) exposes matching `getEntropy()`, `listChildren()`,
+`ctrlSend()`, `ctrlRecv()`, `ratifyCharterOp()`, and `MapChildMemFlags`
+helpers.
 
 See [`vm_info.c`](../tools/libdiosix/examples/vm_info.c) for a complete
 example:

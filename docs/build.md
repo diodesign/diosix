@@ -6,8 +6,8 @@ userland library, `diosix-ctl`, the guest bootloader shim, and the embedded
 Linux root virtual machine (VM) from source.
 
 This reference covers host dependencies, build-time configuration files,
-incremental caching, physical board deployment, and remote GNU debugger (GDB)
-debugging.
+incremental caching, physical board deployment, and debugging with the GNU
+debugger (GDB) through QEMU.
 
 ---
 
@@ -103,6 +103,7 @@ Zig:
 | `./scripts/build.sh release` | Packages edition and `libdiosix` software development kit (SDK) release tarballs (`diosix-26.1-<edition>-riscv64.tar.xz` and `libdiosix-26.1-riscv64.tar.xz`) with `SHA384SUMS` and `SHA256SUMS`. |
 | `./scripts/build.sh host-ctl` | Builds the host-native `zig-out/bin/diosix-ctl` binary used to sign and validate swarm appliance bundles. |
 | `./scripts/build.sh swarm-image -Dswarm=swarms/<name>` | Packages a declarative `swarms/<name>/` directory into a bootable hybrid GPT image (`zig-out/<name>-riscv64.img`) and `zig-out/run-<name>.sh` without rebuilding Buildroot. |
+| `./scripts/build.sh --debug` | Passes `-Doptimize=Debug` to Zig and nothing else; QEMU's GDB server stays off unless you also pass `-Dqemu-gdb-port=1234`. |
 | `./scripts/build.sh -h` | Lists all build targets and build-time `-D` options. |
 
 ### Build-time configuration options
@@ -148,14 +149,13 @@ All active Zig `-D` build options (in addition to the eight
 | `-Dqemu-cpu=<model>` | Auto | Overrides the QEMU `-cpu` string (defaults to `rv64,h=...,smstateen=...,sstc=...,v=true`). |
 | `-Dqemu-extra="<args>"` | Unset | Space-separated extra arguments forwarded to QEMU across all QEMU run targets. |
 | `-Dqemu-ssh-port=<port>` | `2222` | Host loopback TCP port (`127.0.0.1`) forwarded to root-VM SSH port `22`. |
-| `-Dqemu-gdb-port=<port>` | `0` | Host loopback TCP port (`127.0.0.1`) for QEMU's GDB server (`0` disables). |
+| `-Dqemu-gdb-port=<port>` | `0` | Host loopback TCP port (`127.0.0.1`) for QEMU's GDB server (`0` disables; `--debug` does not change it). |
 | `-Dtpm=<bool>` | `false` | Starts `scripts/setup_swtpm.sh` and attaches an emulated TPM 2.0 device to QEMU. |
 | `-Dusb-key=<spec>` | Unset | Passes a host USB security key (`vid:pid`, `/dev/hidraw*`, or host device) into QEMU. |
 | `-Dextra-guests=<bool>` | `false` | Also builds the optional `linux-cli.elf` guest image during default builds. |
 | `-Dguest-arch=<arch>` | `riscv64` | Guest Buildroot target architecture (`riscv64` or `riscv32`). |
-| `-Dguest-profile=<profile>` | `node` | Guest Buildroot profile (`node`, `usable`, `minimal`, or `cli`; `riscv32` `minimal` omits Dropbear SSH). |
+| `-Dguest-profile=<profile>` | `node` | Guest Buildroot profile (`node`, `minimal`, or `cli`; `riscv32` `minimal` omits Dropbear SSH). |
 | `-Dguest-config=<path>` | Unset | Explicit Buildroot defconfig path overriding `-Dguest-arch` and `-Dguest-profile`. |
-| `-Dgdb=<bool>` | `false` | Compiles the optional M-mode serial GDB remote serial protocol (RSP) stub into Debug builds. |
 | `-Ddriver-ns16550`, `-Ddriver-clint`, `-Ddriver-sifive-test` | `true` | Compile-time toggles for the built-in M-mode NS16550 universal asynchronous receiver-transmitter (UART), core-local interruptor (CLINT) timer, and SiFive test reset drivers. |
 | `-Dswarm=<dir>`, `-Dswarm-out=<path>` | Unset | Source bundle directory and output hybrid GPT image path for `./scripts/build.sh swarm-image`. |
 
@@ -338,6 +338,13 @@ Run `./scripts/build.sh live-image` to produce physical boot artifacts under
 3. Pass the physical hart ID in register `a0` and the board's DTB host physical
    address (HPA) in register `a1`.
 
+The live and swarm images do not include a UEFI boot application such as
+`BOOTRISCV64.EFI`, because Diosix does not yet ship a real PE32+ EFI stub.
+Their EFI system partition carries `vmdiosix.elf`, `vmdiosix.bin`, the FIT
+source (plus `u-boot.itb` when `mkimage` is installed), and an `extlinux`
+configuration, so boot them from an M-mode loader such as U-Boot SPL rather
+than from UEFI firmware.
+
 ### Network booting physical RISC-V boards
 
 For rapid hardware-in-the-loop (HIL) testing without reflashing SD cards, build
@@ -377,24 +384,25 @@ from [`boot_server.py`](../scripts/hil/boot_server.py).
 
 ## Remote debugging with GDB
 
-Diosix supports both QEMU's built-in GDB TCP server and an optional
-freestanding GDB RSP stub compiled into M-mode.
+Diosix debugs through QEMU's built-in GDB server. The M-mode hypervisor does
+not embed its own GDB stub, so nothing inside Diosix listens for a debugger.
 
 ### Debugging in QEMU over TCP
 
 QEMU's GDB server is **disabled by default** (`-Dqemu-gdb-port=0`) so normal
-builds never open a debugger port. Pass `--debug` (or an explicit
-`-Dqemu-gdb-port=1234`) to `./scripts/build.sh run` to compile with debug
-symbols and bind QEMU's GDB server strictly to `127.0.0.1:1234`:
+builds never open a debugger port. Pass `-Dqemu-gdb-port=1234` to bind QEMU's
+GDB server to `127.0.0.1:1234` only. The `--debug` wrapper flag passes
+`-Doptimize=Debug` to Zig and nothing else, so it never opens the GDB port by
+itself; combine it with an explicit port when you want to attach a debugger:
 
 ```bash
-# Start QEMU with unoptimized symbols and GDB bound strictly to 127.0.0.1:1234
-./scripts/build.sh run --debug
+# Start QEMU with Debug symbols and GDB bound strictly to 127.0.0.1:1234
+./scripts/build.sh run --debug -Dqemu-gdb-port=1234
 
-# Or opt in on a custom loopback port, PMP fallback, or 32-bit guest profile
-./scripts/build.sh run -Dqemu-gdb-port=1234
-./scripts/build.sh run -Dpmp=true --debug
-./scripts/build.sh run -Dguest-arch=riscv32 -Dguest-profile=minimal --debug
+# Combine the loopback GDB port with PMP fallback or a 32-bit guest profile
+./scripts/build.sh run -Dpmp=true -Dqemu-gdb-port=1234
+./scripts/build.sh run -Dguest-arch=riscv32 -Dguest-profile=minimal \
+    -Dqemu-gdb-port=1234
 ```
 
 In a second terminal, attach `gdb` using `vmdiosix` for M-mode hypervisor
@@ -410,19 +418,6 @@ gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote 127.0.0.1:1234"
 > times out waiting for SSH even when the guest boots normally; inspect
 > `zig-out/serial.log` or attach GDB while QEMU is running.
 
-### Debugging over serial RSP
-
-When compiled in Debug mode with `-Dgdb=true` (automatically compiled out in
-Release builds, which keep serial silent), the M-mode serial stub frames debug
-output as RSP packets and polls the physical UART for incoming debugger
-commands. The RSP stub disables thread-1 raw physical RAM reads and writes,
-blocks inspection of confidential or steward guests, and locks out automatically
-once a charter or mission is sealed in M-mode:
-
-```bash
-gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote /dev/ttyUSB0"
-```
-
 ### Common GDB commands
 
 | Task | Command |
@@ -435,7 +430,7 @@ gdb zig-out/guest-riscv64/bin/vmdiosix -ex "target remote /dev/ttyUSB0"
 To dump registers and a backtrace non-interactively:
 
 ```bash
-gdb -batch -ex "target remote localhost:1234" \
+gdb -batch -ex "target remote 127.0.0.1:1234" \
     -ex "bt" -ex "info registers" \
     zig-out/guest-riscv64/bin/diosix-node.elf
 ```

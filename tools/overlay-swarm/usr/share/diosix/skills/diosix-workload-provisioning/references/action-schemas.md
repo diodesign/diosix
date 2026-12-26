@@ -84,9 +84,19 @@ boot by `dsx swarm guest-init`) together with `spawn_vm`, `stop_vm`,
 `delegate_task`, and `sync_http`.
 
 ## 9. `sync_http`
-Reads `GET http://<from_vm>:<port>/kv?key=<key>` and writes sanitized value via
-`GET http://<to_vm>:<port>/kv?key=<key>&val=<val>` (`port >= 1024`, unprotected
-running VMs):
+Copies one key-value (KV) entry between two unprotected running VMs
+(`port >= 1024`):
+
+* The agent reads with `GET http://<from_vm>:<port>/kv?key=<key>`.
+* The agent writes the sanitized value with an authenticated
+  `POST http://<to_vm>:<port>/kv?key=<key>&val=<val>` that carries an
+  `X-Diosix-Kv-Token` header.
+* The agent fetches the target's KV token over M-mode control RPC
+  (`dsx ctrl` `status` or `kv_start`); the token never appears in your JSON.
+* The KV service rejects `POST` writes without a matching token and refuses
+  any write sent as `GET ...&val=...`.
+
+You supply only the fields below:
 ```json
 {
   "action": "sync_http",
