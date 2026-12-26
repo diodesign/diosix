@@ -45,7 +45,6 @@ pub fn computeRootVmVcpuCount(host_cpu_count: usize) usize {
 
 const AllowedKey = enum {
     mode,
-    ui,
     demo,
     swarm,
     swarm_ip,
@@ -70,7 +69,6 @@ const AllowedMode = enum {
     ephemeral,
 };
 const AllowedAgentMode = enum { off, root, sudoer, @"non-sudoer" };
-const AllowedUi = enum { gui, tui, cli };
 const DigestAlg = enum { sha256, sha384 };
 
 fn isSafeArgValue(val: []const u8, hex_only: bool) bool {
@@ -112,7 +110,6 @@ pub fn isAllowedBootarg(tok: []const u8) bool {
     return switch (key) {
         .mode => std.meta.stringToEnum(AllowedMode, val) != null,
         .agent_mode => std.meta.stringToEnum(AllowedAgentMode, val) != null,
-        .ui => std.meta.stringToEnum(AllowedUi, val) != null,
         .demo => std.mem.eql(u8, val, "cli"),
         .swarm,
         .dev_keys,

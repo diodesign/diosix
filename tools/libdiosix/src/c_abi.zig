@@ -455,6 +455,7 @@ pub const pt = @import("c_abi/passthrough.zig");
 pub const ct = @import("c_abi/containment.zig");
 pub const gov = @import("c_abi/governance.zig");
 pub const snap = @import("c_abi/snapshot.zig");
+pub const ch = @import("c_abi/children.zig");
 pub const diosix_map_child_mem = pt.diosix_map_child_mem;
 pub const diosix_unmap_child_mem = pt.diosix_unmap_child_mem;
 pub const diosix_console_read = gov.diosix_console_read;
@@ -469,6 +470,8 @@ comptime {
     _ = &ct.diosix_containment;
     _ = &ct.diosix_get_flow_stats;
     _ = &snap.diosix_snapshot_op;
+    _ = &ch.diosix_get_entropy;
+    _ = &ch.diosix_list_children;
     _ = &gov.diosix_seal_charter;
     _ = &gov.diosix_get_charter;
     _ = &gov.diosix_ratify_charter;

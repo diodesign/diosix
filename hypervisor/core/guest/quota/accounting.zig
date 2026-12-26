@@ -16,11 +16,6 @@ pub fn inheritParentQuotas(p: *const guest_mod.Guest) quota_mod.QuotaSet {
         .max_ram_pages = @atomicLoad(usize, &p.quotas.max_ram_pages, .acquire),
         .max_vcpus = @atomicLoad(usize, &p.quotas.max_vcpus, .acquire),
         .pcpu_quota_pct = @atomicLoad(u32, &p.quotas.pcpu_quota_pct, .acquire),
-        .retained_pcpu_pct = @atomicLoad(
-            u32,
-            &p.quotas.retained_pcpu_pct,
-            .acquire,
-        ),
         .max_child_depth = @atomicLoad(
             usize,
             &p.quotas.max_child_depth,
@@ -366,6 +361,44 @@ pub fn computeParentAvailRamPages(
     return ceil_max -| (own_used +| other_com);
 }
 
+/// Atomically claims `self`'s committed pCPU and RAM quotas from its true
+/// current parent under `p.quota_lock -> self.quota_lock`, retrying if
+/// Standby Root failover reparents `self` concurrently. Returns a refcounted
+/// handle to the parent that was refunded (caller must `releaseRef()`).
+pub fn reclaimCommittedFromParent(self: *guest_mod.Guest) ?*guest_mod.Guest {
+    while (true) {
+        const p = self.acquireParentAllowDying() orelse return null;
+        const p_ql = p.quota_lock.lock();
+        const s_ql = self.quota_lock.lock();
+        if (self.loadParent() != p) {
+            self.quota_lock.unlock(s_ql);
+            p.quota_lock.unlock(p_ql);
+            p.releaseRef();
+            continue;
+        }
+        const my_pcpu = @atomicRmw(
+            u32,
+            &self.quotas.committed_pcpu_pct,
+            .Xchg,
+            0,
+            .acq_rel,
+        );
+        @atomicStore(u32, &self.quotas.pcpu_quota_pct, 0, .release);
+        const my_com = @atomicRmw(
+            usize,
+            &self.quotas.committed_ram_pages,
+            .Xchg,
+            0,
+            .acq_rel,
+        );
+        atomicSubSatU32(&p.quotas.delegated_pcpu_pct, my_pcpu);
+        atomicSubSatUsize(&p.quotas.delegated_ram_pages, my_com);
+        self.quota_lock.unlock(s_ql);
+        p.quota_lock.unlock(p_ql);
+        return p;
+    }
+}
+
 test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
@@ -413,4 +446,23 @@ test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
     try t.expectEqual(@as(usize, 3), c.quotas.used_vcpus);
     c.terminateWithCode(0);
     try t.expectEqual(@as(usize, 0), p.quotas.used_vcpus);
+
+    // GAP-011: Partial addVcore OOM inside setQuota accounts attached vCPUs.
+    var fail_alloc = std.testing.FailingAllocator.init(t.allocator, .{});
+    const fa = fail_alloc.allocator();
+    const root2 =
+        try guest_mod.createGuest(fa, true, true, null, 0, 0, 0, .riscv64);
+    defer root2.deinit();
+    const c2 = try root2.createChild(false, .riscv64, 1);
+    defer c2.deinit();
+    fail_alloc.fail_index = fail_alloc.alloc_index + 2;
+    try t.expectError(
+        error.OutOfMemory,
+        root2.setQuota(.{ .target_cid = c2.local_cid, .max_vcpus = 3 }),
+    );
+    try t.expectEqual(@as(usize, 2), c2.getVcoreCount());
+    try t.expectEqual(
+        @as(usize, 2),
+        @atomicLoad(usize, &root2.quotas.used_vcpus, .acquire),
+    );
 }

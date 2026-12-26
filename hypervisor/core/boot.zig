@@ -287,7 +287,6 @@ pub fn bootCpuInit(cpu_allocator: std.mem.Allocator, dtb: [*]u8) !void {
     root_vm.quotas.max_vcpus = sbi_iface.MAX_GUEST_VCPUS;
     root_vm.quotas.used_vcpus = cpu_count;
     root_vm.quotas.pcpu_quota_pct = 100;
-    root_vm.quotas.retained_pcpu_pct = sbi_iface.DEFAULT_RETAINED_PCPU_PCT;
     root_vm.quotas.delegated_pcpu_pct = 0;
 
     if (root_vm.vcores.start) |vc0_node| {
@@ -376,7 +375,8 @@ test "boot CPU initialization, bootargs forwarding, and resource scaling" {
         "reg",
         try P.fromMultiU64(allocator, &.{ ram_base, ram_size }),
     );
-    const args_p = try P.fromText(allocator, "diosix.mode=dev diosix.ui=gui");
+    const args_p =
+        try P.fromText(allocator, "diosix.mode=dev diosix.ui=gui");
     try host_tree.editProperty("/chosen", "bootargs", args_p);
     const host_blob = try host_tree.toBlob();
     host_tree.deinit();
@@ -401,9 +401,9 @@ test "boot CPU initialization, bootargs forwarding, and resource scaling" {
             const text = try p.asText();
             const has_con = std.mem.indexOf(u8, text, "console=hvc0") != null;
             const has_arg =
-                std.mem.indexOf(u8, text, "diosix.mode=dev diosix.ui=gui") !=
-                null;
-            try testing.expect(has_con and has_arg);
+                std.mem.indexOf(u8, text, "diosix.mode=dev") != null;
+            const has_ui = std.mem.indexOf(u8, text, "diosix.ui=") != null;
+            try testing.expect(has_con and has_arg and !has_ui);
             tree.deinit();
         }
         if (ctx.root_vm) |g| g.deinit();
@@ -411,12 +411,15 @@ test "boot CPU initialization, bootargs forwarding, and resource scaling" {
     }
     system_ctx_ptr.* = null;
 
-    var buf: [32]u8 = undefined;
-    const s1 = sanitizeBootargs(&buf, "  diosix.mode=dev\n\tdiosix.ui=gui  ");
-    try testing.expectEqualStrings("diosix.mode=dev diosix.ui=gui", s1);
+    var buf: [48]u8 = undefined;
+    const s1 = sanitizeBootargs(
+        &buf,
+        "  diosix.mode=dev\n\tdiosix.ui=gui diosix.demo=cli  ",
+    );
+    try testing.expectEqualStrings("diosix.mode=dev diosix.demo=cli", s1);
     const raw2 = "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui";
     const s2 = sanitizeBootargs(&buf, raw2);
-    try testing.expectEqualStrings("diosix.mode=live diosix.ui=tui", s2);
+    try testing.expectEqualStrings("diosix.mode=live", s2);
 
     const mib: usize = 1024 * 1024;
     const gib: usize = 1024 * mib;

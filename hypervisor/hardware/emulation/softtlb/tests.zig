@@ -136,3 +136,102 @@ test "SoftTlb enforces mstatus.MPRV for M-mode loads/stores only" {
         tlb.translateFull(0x0040_0000, false, false, &bus),
     );
 }
+
+test "GAP-116: strict bare-mode bounds raise access faults for OOB addresses" {
+    const testing = std.testing;
+    var ram: [8192]u8 align(4096) = @splat(0);
+    var uart = vuart_mod.VirtualUart{};
+    var timer = vtimer_mod.VirtualTimer{};
+    var pic = vpic_mod.VirtualPlic{};
+    var bus = bus_mod.Bus{ .uart = &uart, .timer = &timer, .pic = &pic };
+
+    var tlb = SoftTlb.init(0x8000_0000, @intFromPtr(&ram), ram.len);
+    tlb.satp = 0; // Bare mode.
+    tlb.privilege_mode = riscv.PRIV_SUPERVISOR;
+
+    const inst_af: u32 = @backingInt(riscv.Cause.instruction_access);
+    const load_af: u32 = @backingInt(riscv.Cause.load_access);
+    const store_af: u32 = @backingInt(riscv.Cause.store_access);
+    const inst_pf: u32 = @backingInt(riscv.Cause.instruction_page_fault);
+    const load_pf: u32 = @backingInt(riscv.Cause.load_page_fault);
+    const store_pf: u32 = @backingInt(riscv.Cause.store_page_fault);
+
+    // 1. Valid RAM [0x8000_0000, 0x8000_2000) succeeds for write/read/fetch.
+    try testing.expectEqual(
+        @as(?u32, null),
+        tlb.writeU32(0x8000_0000, 0x0015_0513, &bus),
+    );
+    const rd_ram = tlb.readU32(0x8000_0000, &bus);
+    try testing.expectEqual(@as(?u32, null), rd_ram.trap);
+    try testing.expectEqual(@as(u32, 0x0015_0513), rd_ram.val);
+    const ft_ram = tlb.fetchU32(0x8000_0000, &bus);
+    try testing.expectEqual(@as(?u32, null), ft_ram.trap);
+    try testing.expectEqual(@as(u32, 0x0015_0513), ft_ram.val);
+
+    // 2. Registered MMIO ranges succeed in bare mode.
+    for ([_]u32{
+        bus_mod.MMIO_UART_BASE,
+        bus_mod.MMIO_VIRTIO_BASE,
+        bus_mod.MMIO_CLINT_BASE,
+        bus_mod.MMIO_PLIC_BASE,
+        bus_mod.MMIO_RTC_BASE,
+    }) |mmio_addr| {
+        const res = tlb.readU32(mmio_addr, &bus);
+        try testing.expectEqual(@as(?u32, null), res.trap);
+    }
+
+    // 3. Out-of-bounds addresses (< guest_gpa_base non-MMIO, >= ram_end,
+    //    and legacy >= 0xc000_0000 aliases) raise RISC-V access faults.
+    const oob_addrs = [_]u32{
+        0x0000_0000,
+        0x0000_1000,
+        0x4000_1000,
+        0x7fff_f000,
+        0x8000_2000,
+        0xc000_0000,
+        0xc000_1000,
+        0xffff_f000,
+    };
+    for (oob_addrs) |addr| {
+        try testing.expectEqual(
+            @as(?u32, inst_af),
+            tlb.fetchU32(addr, &bus).trap,
+        );
+        try testing.expectEqual(
+            @as(?u32, load_af),
+            tlb.readU32(addr, &bus).trap,
+        );
+        try testing.expectEqual(
+            @as(?u32, store_af),
+            tlb.writeU32(addr, 0x1234_5678, &bus),
+        );
+        try testing.expectEqual(
+            @as(?u32, store_af),
+            tlb.amoU32(addr, 1, .add, &bus).trap,
+        );
+        try testing.expectEqual(
+            @as(?u32, load_af),
+            tlb.lrU32(addr, 0, &bus).trap,
+        );
+        try testing.expectEqual(
+            @as(?u32, store_af),
+            tlb.scU32(addr, 1, 0, &bus).trap,
+        );
+    }
+
+    // 4. Sv32 paged mode still raises page faults on unmapped virtual pages.
+    const satp = (1 << softtlb_mod.SV32_SATP_MODE_SHIFT) | 0x80000;
+    _ = tlb.syncCpuState(satp, riscv.PRIV_SUPERVISOR, 0);
+    try testing.expectEqual(
+        @as(?u32, inst_pf),
+        tlb.fetchU32(0xc000_1000, &bus).trap,
+    );
+    try testing.expectEqual(
+        @as(?u32, load_pf),
+        tlb.readU32(0xc000_1000, &bus).trap,
+    );
+    try testing.expectEqual(
+        @as(?u32, store_pf),
+        tlb.writeU32(0xc000_1000, 0xdead_beef, &bus),
+    );
+}

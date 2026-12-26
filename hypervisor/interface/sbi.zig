@@ -272,20 +272,16 @@ pub const RunArgs = extern struct {
     target_arch: u64,
     flags: u64 = 0,
 };
-
 pub const TerminateArgs = extern struct {
     target_id: u64,
     exit_code: u64,
 };
-
 pub const WAIT_EVENT_FLAG_NOHANG: u64 = 1 << 0;
-
 pub const WaitEventArgs = extern struct {
     target_cid: u64,
     flags: u64,
     event: Event = std.mem.zeroes(Event),
 };
-
 pub const QuotaArgs = extern struct {
     target_cid: u64 = 0,
     max_ram_pages: u64 = 0,
@@ -295,16 +291,13 @@ pub const QuotaArgs = extern struct {
     pcpu_quota_pct: u64 = 0,
     logical_ram_pages: u64 = 0,
 };
-
 pub const ManifestArgs = extern struct {
     target_cid: u64,
     data_ptr: u64,
     max_len: u64,
     actual_len: u64 = 0,
 };
-
 pub const MAX_CONSOLE_IO_BYTES: usize = 4096;
-
 pub const ConsoleArgs = extern struct {
     target_cid: u64,
     data_ptr: u64,
@@ -312,6 +305,8 @@ pub const ConsoleArgs = extern struct {
     actual_len: u64 = 0,
 };
 
+// Retained to preserve ABI layout compatibility with the optional `gui`
+// branch; FIDs 28..30 return SBI_ERR_NOT_SUPPORTED on headless mainline.
 pub const MAX_GPU_SCANOUT_PAGES: u32 = 4096;
 pub const SCANOUT_MAP_GPA_BASE: u64 = 0x2_1000_0000;
 pub const SCANOUT_SLOT_BYTES: u64 = 16 * 1024 * 1024;
@@ -380,7 +375,6 @@ pub const InputEventArgs = extern struct {
     _reserved: u32 = 0,
     events: [MAX_INPUT_BATCH_EVENTS]InputEventItem = @splat(.{}),
 };
-
 pub const MapChildMemArgs = extern struct {
     child_id: u64,
     child_gpa: u64,
@@ -388,19 +382,22 @@ pub const MapChildMemArgs = extern struct {
     size: u64,
     flags: u64,
 };
-
 pub const UnmapChildMemArgs = extern struct {
     parent_gpa: u64,
     size: u64,
 };
-
 pub const StartArgs = extern struct {
     child_id: u64,
     entry_point: u64,
     dtb_ptr: u64,
 };
-
-// Debug Console extension function IDs.
+// Standard SBI v2.0 extension function IDs.
+pub const TIME = struct {
+    pub const SET_TIMER = 0;
+};
+pub const IPI = struct {
+    pub const SEND_IPI = 0;
+};
 pub const DBCN = struct {
     pub const CONSOLE_WRITE = 0;
     pub const CONSOLE_READ = 1;

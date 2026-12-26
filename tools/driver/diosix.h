@@ -409,6 +409,7 @@ _Static_assert(
     "guest_info.vcpus offset"
 );
 
+#include "children.h"
 #include "containment.h"
 #include "snapshot.h"
 
@@ -431,6 +432,7 @@ long diosix_ioctl_net_policy(unsigned long arg);
 long diosix_ioctl_whisper(unsigned int cmd, unsigned long arg);
 long diosix_ioctl_ctrl(unsigned int cmd, unsigned long arg);
 long diosix_ioctl_passthrough(unsigned int cmd, unsigned long arg);
+long diosix_ioctl_children(unsigned int cmd, unsigned long arg);
 int init_diosix_net(void);
 void cleanup_diosix_net(void);
 

@@ -20,7 +20,7 @@ pub const DEFAULT_MISA_RV32: u32 =
 pub const MISA_FD_MASK: u32 = @truncate(
     riscv.IsaExtension.f | riscv.IsaExtension.d,
 );
-pub const MSTATUS_VS_MASK_U32: u32 = @truncate(riscv.MSTATUS.VS_MASK);
+const MSTATUS_VS_MASK_U32: u32 = @truncate(riscv.MSTATUS.VS_MASK);
 pub const MSTATUS_FS_MASK_U32: u32 = @truncate(riscv.MSTATUS.FS_MASK);
 pub const MSTATUS_FS_DIRTY_U32: u32 = @truncate(riscv.MSTATUS.FS_DIRTY);
 pub const MSTATUS_UBE_U32: u32 = 1 << 6;
@@ -31,7 +31,6 @@ pub const SSTATUS_WRITABLE_MASK: u32 = @as(
         riscv.MSTATUS.SIE |
             riscv.MSTATUS.SPIE |
             riscv.MSTATUS.SPP |
-            riscv.MSTATUS.VS_MASK |
             riscv.MSTATUS.FS_MASK |
             riscv.MSTATUS.SUM |
             riscv.MSTATUS.MXR,
@@ -77,16 +76,17 @@ fn computeEffectiveMip(self: *const VCpu) u32 {
     return m;
 }
 
-fn maskFpIfDisabled(self: *const VCpu, val: u32) u32 {
-    return if ((self.misa & MISA_FD_MASK) == 0)
-        val & ~MSTATUS_FS_MASK_U32
-    else
-        val;
+fn maskDisabledExtStatus(self: *const VCpu, val: u32) u32 {
+    var masked = val & ~MSTATUS_VS_MASK_U32;
+    if ((self.misa & MISA_FD_MASK) == 0) {
+        masked &= ~MSTATUS_FS_MASK_U32;
+    }
+    return masked;
 }
 
 pub fn readCsr(self: *VCpu, csr: u12) u32 {
     return switch (csr) {
-        riscv.CSR.MSTATUS => maskFpIfDisabled(self, self.mstatus),
+        riscv.CSR.MSTATUS => maskDisabledExtStatus(self, self.mstatus),
         riscv.CSR.MISA => self.misa,
         riscv.CSR.MEDELEG => self.medeleg,
         riscv.CSR.MIDELEG => self.mideleg,
@@ -99,7 +99,7 @@ pub fn readCsr(self: *VCpu, csr: u12) u32 {
         riscv.CSR.MIP => computeEffectiveMip(self),
         riscv.CSR.MCOUNTEREN => self.mcounteren,
 
-        riscv.CSR.SSTATUS => maskFpIfDisabled(
+        riscv.CSR.SSTATUS => maskDisabledExtStatus(
             self,
             self.mstatus & SSTATUS_WRITABLE_MASK,
         ),
@@ -156,7 +156,7 @@ pub fn writeCsr(self: *VCpu, csr: u12, val: u32) void {
             self.mstatus |= MSTATUS_FS_DIRTY_U32;
         },
 
-        riscv.CSR.MSTATUS => self.mstatus = maskFpIfDisabled(self, val),
+        riscv.CSR.MSTATUS => self.mstatus = maskDisabledExtStatus(self, val),
         riscv.CSR.MEDELEG => self.medeleg = val,
         riscv.CSR.MIDELEG => {
             self.mideleg = val;
@@ -175,7 +175,7 @@ pub fn writeCsr(self: *VCpu, csr: u12, val: u32) void {
         riscv.CSR.MIP => @atomicStore(u32, &self.mip, val, .seq_cst),
 
         riscv.CSR.SSTATUS => {
-            const mask = maskFpIfDisabled(self, SSTATUS_WRITABLE_MASK);
+            const mask = maskDisabledExtStatus(self, SSTATUS_WRITABLE_MASK);
             self.mstatus = (self.mstatus & ~mask) | (val & mask);
         },
         riscv.CSR.SIE => {
@@ -314,4 +314,16 @@ test "VCpu CSR SIP write restriction to SSIP and STIMECMP access" {
     cpu.writeCsr(riscv.CSR.STIMECMP, 0x1234_5678);
     cpu.writeCsr(riscv.CSR.STIMECMPH, 0x9abc_def0);
     try testing.expectEqual(@as(u64, 0x9abc_def0_1234_5678), cpu.vstimecmp);
+
+    // mstatus.VS and sstatus.VS remain hardwired 0 (misa.V == 0).
+    cpu.writeCsr(riscv.CSR.MSTATUS, @truncate(riscv.MSTATUS.VS_DIRTY));
+    try testing.expectEqual(
+        @as(u32, 0),
+        cpu.readCsr(riscv.CSR.MSTATUS) & MSTATUS_VS_MASK_U32,
+    );
+    cpu.writeCsr(riscv.CSR.SSTATUS, @truncate(riscv.MSTATUS.VS_DIRTY));
+    try testing.expectEqual(
+        @as(u32, 0),
+        cpu.readCsr(riscv.CSR.SSTATUS) & MSTATUS_VS_MASK_U32,
+    );
 }

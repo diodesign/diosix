@@ -380,3 +380,80 @@ test "DSX-075: ARP reply/unassigned IP, tot_len=0, CID>=255, MAC & ports" {
     net.onVirtioNetTx(child, &unk_mac);
     try t.expectEqual(before_rx + 1, parent.net_rx.getCount());
 }
+
+test "GAP-114: strict parent-child-only VirtIO-vsock isolation" {
+    const t = std.testing;
+    const sv39x4 = @import("../../../hardware/native/cpu/riscv64/sv39x4.zig");
+    scheduler.init();
+    scheduler.initCpu();
+    quota_mod.resetGuestManagerForTest();
+    var phys = try physmem.initForTest(t.allocator, 128);
+    defer phys.deinit();
+    const root = try guest_mod.createGuest(
+        t.allocator,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer root.deinit();
+    const c1 = try root.createChild(false, .riscv64, 1);
+    defer c1.deinit();
+    const c2 = try root.createChild(false, .riscv64, 1);
+    defer c2.deinit();
+    const VirtqDesc = extern struct {
+        addr: u64,
+        len: u32,
+        flags: u16,
+        next: u16,
+    };
+    const VIRTQ_DESC_F_WRITE: u16 = 2;
+    const rx_gpa: usize = 0x8000_0000;
+    const rw = sv39x4.PTEFlags.leaf_rw_user;
+    for ([_]*guest_mod.Guest{ root, c1, c2 }) |g| {
+        const pg = try physmem.allocPage();
+        try g.space.map(rx_gpa, pg, physmem.PageSize, rw);
+        physmem.decrementPageRef(pg);
+        try g.space.writeGuestStruct(VirtqDesc, rx_gpa, .{
+            .addr = rx_gpa + 0x400,
+            .len = 256,
+            .flags = VIRTQ_DESC_F_WRITE,
+            .next = 0,
+        });
+        try g.space.writeGuestStruct(u16, rx_gpa + 0x102, 2);
+        g.vsock.queues[0] = .{
+            .num = 2,
+            .ready = true,
+            .desc_gpa = rx_gpa,
+            .driver_gpa = rx_gpa + 0x100,
+            .device_gpa = rx_gpa + 0x200,
+        };
+    }
+    var hdr = emulation.VirtioVsockHdr{
+        .src_cid = 999,
+        .dst_cid = sbi.CID_PARENT,
+        .src_port = 10,
+        .dst_port = 20,
+        .len = 2,
+        .type = 1,
+        .op = 5,
+        .flags = 0,
+        .buf_alloc = 4096,
+        .fwd_cnt = 0,
+    };
+    try t.expect(net.routeVsockPacket(&c1.vsock, &hdr, "ok"));
+    hdr.dst_cid = c1.local_cid;
+    try t.expect(net.routeVsockPacket(&root.vsock, &hdr, "ok"));
+    hdr.dst_cid = c2.local_cid;
+    try t.expect(!net.routeVsockPacket(&c1.vsock, &hdr, "no"));
+    c1.setNetUpstreamCid(c2.local_cid);
+    try t.expect(!net.routeVsockPacket(&c1.vsock, &hdr, "no"));
+    hdr.dst_cid = sbi.CID_PARENT;
+    try t.expect(!net.routeVsockPacket(&c1.vsock, &hdr, "no"));
+    hdr.dst_cid = c1.local_cid;
+    try t.expect(!net.routeVsockPacket(&root.vsock, &hdr, "no"));
+    try t.expect(!net.routeVsockPacket(&c2.vsock, &hdr, "no"));
+}

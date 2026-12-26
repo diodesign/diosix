@@ -177,7 +177,6 @@ test "DSX-007: promoteStandbyRoot reparents >32 dynamic-bucket children" {
     );
     defer root.deinit();
     root.quotas.pcpu_quota_pct = 10_000;
-    root.quotas.retained_pcpu_pct = 1;
     guest_mod.storeGlobalRootVm(root);
     defer guest_mod.storeGlobalRootVm(null);
 
@@ -210,5 +209,195 @@ test "DSX-007: promoteStandbyRoot reparents >32 dynamic-bucket children" {
         try t.expectEqual(@as(usize, 1), ch.quotas.current_depth);
         try t.expectEqual(ch, standby.getGuestByCid(ch.local_cid).?);
         try t.expect(root.getGuestByCid(prev_cids[i]) == null);
+    }
+}
+
+test "GAP-113: SMP promoteStandbyRoot vs setQuota, terminate & createChild" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    riscv.initMockHardware();
+    pcore.resetForTest();
+    defer pcore.resetForTest();
+    scheduler.init();
+    scheduler.initCpu();
+    quota_mod.resetGuestManagerForTest();
+    var phys = try physmem.initForTest(alloc, 512);
+    defer phys.deinit();
+
+    var iter: usize = 0;
+    while (iter < 32) : (iter += 1) {
+        const root = try guest_mod.createGuest(
+            alloc,
+            true,
+            true,
+            null,
+            0x8000_0000,
+            0,
+            0x1_0000,
+            .riscv64,
+        );
+        defer root.deinit();
+        root.quotas.max_ram_pages = 256;
+        guest_mod.storeGlobalRootVm(root);
+        defer guest_mod.storeGlobalRootVm(null);
+
+        const standby = try root.createChild(true, .riscv64, 1);
+        defer standby.deinit();
+        standby.is_standby_root = true;
+
+        // Pre-existing child under standby collides with c1's CID (2) to
+        // exercise the refcounted `net_upstream_cid` remap pass under races.
+        const stby_sub = try standby.createChild(false, .riscv64, 1);
+        defer stby_sub.deinit();
+
+        const c1 = try root.createChild(false, .riscv64, 1);
+        defer c1.deinit();
+        const c2 = try root.createChild(false, .riscv64, 2);
+        defer c2.deinit();
+        c2.consumeQuota(4, 0);
+        const c3 = try root.createChild(false, .riscv64, 1);
+        defer c3.deinit();
+        c3.setNetUpstreamCid(c1.local_cid);
+
+        const Race = struct {
+            go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            root: *guest_mod.Guest,
+            standby: *guest_mod.Guest,
+            stby_cid: usize,
+            c1_cid: usize,
+            victim: *guest_mod.Guest,
+            extra: std.atomic.Value(?*guest_mod.Guest) =
+                std.atomic.Value(?*guest_mod.Guest).init(null),
+            over_cap: std.atomic.Value(bool) =
+                std.atomic.Value(bool).init(false),
+        };
+        var race = Race{
+            .root = root,
+            .standby = standby,
+            .stby_cid = standby.local_cid,
+            .c1_cid = c1.local_cid,
+            .victim = c2,
+        };
+        const Promoter = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                failover.promoteStandbyRoot(r.root, r.standby) catch {};
+            }
+        };
+        const Dialer = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                for (0..24) |j| {
+                    const pct: u64 = if ((j & 1) == 0) 40 else 20;
+                    r.standby.setQuota(.{
+                        .target_cid = r.c1_cid,
+                        .pcpu_quota_pct = pct,
+                    }) catch {};
+                    r.root.setQuota(.{
+                        .target_cid = r.stby_cid,
+                        .max_ram_pages = 128,
+                    }) catch {};
+                    if (@atomicLoad(
+                        u32,
+                        &r.standby.quotas.delegated_pcpu_pct,
+                        .acquire,
+                    ) > 90) {
+                        r.over_cap.store(true, .release);
+                    }
+                }
+            }
+        };
+        const Killer = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                r.victim.terminateWithCode(0);
+            }
+        };
+        const Spawner = struct {
+            fn run(r: *Race) void {
+                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+                if (r.root.createChild(false, .riscv64, 1)) |ch| {
+                    r.extra.store(ch, .release);
+                } else |_| {}
+            }
+        };
+        const t1 = try std.Thread.spawn(.{}, Promoter.run, .{&race});
+        const t2 = try std.Thread.spawn(.{}, Dialer.run, .{&race});
+        const t3 = try std.Thread.spawn(.{}, Killer.run, .{&race});
+        const t4 = try std.Thread.spawn(.{}, Spawner.run, .{&race});
+        race.go.store(true, .release);
+        t1.join();
+        t2.join();
+        t3.join();
+        t4.join();
+
+        const extra_opt = race.extra.load(.acquire);
+        defer if (extra_opt) |ex| ex.deinit();
+
+        try t.expect(!race.over_cap.load(.acquire));
+        try t.expectEqual(@as(usize, 256), standby.quotas.max_ram_pages);
+        try t.expectEqual(@as(u32, 100), standby.quotas.pcpu_quota_pct);
+        try t.expectEqual(@as(u32, 0), standby.quotas.committed_pcpu_pct);
+        const del = @atomicLoad(
+            u32,
+            &standby.quotas.delegated_pcpu_pct,
+            .acquire,
+        );
+        try t.expect(del <= 90);
+
+        const extra_on_stby = if (extra_opt) |ex|
+            ex.loadParent() == standby
+        else
+            false;
+        const exp_pcpu =
+            @atomicLoad(u32, &stby_sub.quotas.committed_pcpu_pct, .acquire) +
+            @atomicLoad(u32, &c1.quotas.committed_pcpu_pct, .acquire) +
+            @atomicLoad(u32, &c3.quotas.committed_pcpu_pct, .acquire) +
+            if (extra_on_stby)
+                @atomicLoad(
+                    u32,
+                    &extra_opt.?.quotas.committed_pcpu_pct,
+                    .acquire,
+                )
+            else
+                0;
+        try t.expectEqual(exp_pcpu, del);
+        const exp_desc: usize = 3 + @as(usize, @intFromBool(extra_on_stby));
+        try t.expectEqual(
+            exp_desc,
+            @atomicLoad(usize, &standby.quotas.used_descendants, .acquire),
+        );
+        const exp_vcpus: usize = 4 + @as(usize, @intFromBool(extra_on_stby));
+        try t.expectEqual(
+            exp_vcpus,
+            @atomicLoad(usize, &standby.quotas.used_vcpus, .acquire),
+        );
+        try t.expectEqual(
+            @as(usize, 0),
+            @atomicLoad(usize, &standby.quotas.used_ram_pages, .acquire),
+        );
+
+        stby_sub.terminateWithCode(0);
+        c1.terminateWithCode(0);
+        c3.terminateWithCode(0);
+        if (extra_opt) |ex| ex.terminateWithCode(0);
+
+        try t.expectEqual(
+            @as(u32, 0),
+            @atomicLoad(u32, &standby.quotas.delegated_pcpu_pct, .acquire),
+        );
+        try t.expectEqual(
+            @as(usize, 0),
+            @atomicLoad(usize, &standby.quotas.used_descendants, .acquire),
+        );
+        try t.expectEqual(
+            @as(usize, 1),
+            @atomicLoad(usize, &standby.quotas.used_vcpus, .acquire),
+        );
+        try t.expectEqual(
+            @as(usize, 0),
+            @atomicLoad(usize, &standby.quotas.used_ram_pages, .acquire),
+        );
     }
 }

@@ -151,6 +151,55 @@ fn updateSubtreeDepth(g: *guest_mod.Guest, depth: usize) void {
     }
 }
 
+const CidRemap = struct { old_cid: usize, new_cid: usize };
+
+fn copyAtomicUsize(dst: *usize, src: *const usize) void {
+    @atomicStore(usize, dst, @atomicLoad(usize, src, .acquire), .release);
+}
+
+fn tryAssignStaticCidLocked(
+    standby: *guest_mod.Guest,
+    child: *guest_mod.Guest,
+    prev_cid: usize,
+) bool {
+    if (prev_cid < sbi.CID_FIRST_CHILD) return false;
+    const idx = prev_cid - sbi.CID_FIRST_CHILD;
+    if (idx >= lineage.STATIC_CHILD_HANDLES) return false;
+    if (standby.child_static_handles[idx] != null) return false;
+    standby.child_static_handles[idx] = child;
+    child.child_handle_next = null;
+    child.local_cid = prev_cid;
+    return true;
+}
+
+fn remapNetUpstreamList(
+    guests: []*guest_mod.Guest,
+    dyn_remaps: []const CidRemap,
+    stack_remaps: []const CidRemap,
+) void {
+    for (guests) |rg| {
+        if (rg.loadState() != .valid) continue;
+        const up = rg.getNetUpstreamCid();
+        if (up == 0) continue;
+        var mapped = false;
+        for (dyn_remaps) |r| {
+            if (up == r.old_cid) {
+                rg.setNetUpstreamCid(r.new_cid);
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped) {
+            for (stack_remaps) |r| {
+                if (up == r.old_cid) {
+                    rg.setNetUpstreamCid(r.new_cid);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Promote a designated Standby Root VM (`standby`) to replace `old_root` as
 /// the active top-of-tree VM (`CID 1`, `parent = null`, `is_trusted = true`),
 /// transferring FDT-allowlisted host peripheral passthrough authority,
@@ -174,15 +223,27 @@ pub fn promoteStandbyRoot(
             return error.InvalidParam;
         }
 
-        // GAP-015: Block concurrent child creation on `old_root` and `standby`
-        // while counting handle capacity and reparenting `old_root`'s children.
+        // GAP-015: Block concurrent child creation and quota mutations on
+        // `old_root` and `standby` while reparenting.
         old_root.failover_reparenting.store(true, .seq_cst);
         defer old_root.failover_reparenting.store(false, .release);
         standby.failover_reparenting.store(true, .seq_cst);
         defer standby.failover_reparenting.store(false, .release);
 
-        // Pre-verify handle capacity BEFORE mutating any lineage state to
-        // prevent mid-loop split-brain failure.
+        // Quiescence barrier: drain any in-flight `applyQuotaToTarget` or
+        // `createChild` holding `old_root.quota_lock` / `standby.quota_lock`.
+        {
+            const oq = old_root.quota_lock.lock();
+            const sq = standby.quota_lock.lock();
+            const ok = old_root.loadState() == .valid and
+                standby.loadState() == .valid and
+                standby.loadParent() == old_root;
+            standby.quota_lock.unlock(sq);
+            old_root.quota_lock.unlock(oq);
+            if (!ok) return error.InvalidParam;
+        }
+
+        // Pre-verify handle capacity BEFORE mutating any lineage state.
         const need_slots = blk: {
             const s = old_root.tree_lock.lock();
             defer old_root.tree_lock.unlock(s);
@@ -213,13 +274,37 @@ pub fn promoteStandbyRoot(
 
         const inherited_delegate = old_root.loadCanDelegatePassthrough();
         const inherited_passthrough = old_root.loadHostPassthrough();
-        @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
+        // Promote `standby` quotas atomically under `old_root.quota_lock ->
+        // standby.quota_lock`, preserving `standby.quotas.committed_ram_pages`.
+        {
+            const oq = old_root.quota_lock.lock();
+            const sq = standby.quota_lock.lock();
+            defer {
+                standby.quota_lock.unlock(sq);
+                old_root.quota_lock.unlock(oq);
+            }
+            @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
+            const oqu = &old_root.quotas;
+            const squ = &standby.quotas;
+            const stby_pcpu = @atomicRmw(
+                u32,
+                &squ.committed_pcpu_pct,
+                .Xchg,
+                0,
+                .acq_rel,
+            );
+            quota_mod.atomicSubSatU32(&oqu.delegated_pcpu_pct, stby_pcpu);
+            @atomicStore(usize, &squ.current_depth, 0, .release);
+            copyAtomicUsize(&squ.max_ram_pages, &oqu.max_ram_pages);
+            copyAtomicUsize(&squ.max_vcpus, &oqu.max_vcpus);
+            @atomicStore(u32, &squ.pcpu_quota_pct, 100, .release);
+            copyAtomicUsize(&squ.max_child_depth, &oqu.max_child_depth);
+            copyAtomicUsize(&squ.max_descendants, &oqu.max_descendants);
+        }
         standby.storeStandbyRoot(false);
         standby.storeVotingStake(false);
         standby.storeTrusted(true);
         standby.storeCanDelegatePassthrough(inherited_delegate);
-        // DSX-007: transfer host peripheral passthrough authority cleanly
-        // (FDT-allowlisted & critical-MMIO shielded by DSX-010 in fault.zig).
         standby.storeHostPassthrough(inherited_passthrough);
         guest_mod.containment_mod.setGuestContainmentMode(standby, .normal);
         standby.setNetIsolated(false);
@@ -228,100 +313,140 @@ pub fn promoteStandbyRoot(
         standby.local_cid = sbi.CID_SELF;
         standby.vsock.guest_cid = sbi.CID_SELF;
 
-        // DSX-007: preserve `standby.quotas.committed_ram_pages` and existing
-        // subtree accounting rather than zeroing them on promotion.
-        @atomicStore(usize, &standby.quotas.current_depth, 0, .release);
-        @atomicStore(
-            usize,
-            &standby.quotas.max_ram_pages,
-            @atomicLoad(usize, &old_root.quotas.max_ram_pages, .acquire),
-            .release,
-        );
-        @atomicStore(
-            usize,
-            &standby.quotas.max_vcpus,
-            @atomicLoad(usize, &old_root.quotas.max_vcpus, .acquire),
-            .release,
-        );
-        @atomicStore(u32, &standby.quotas.pcpu_quota_pct, 100, .release);
-        @atomicStore(
-            usize,
-            &standby.quotas.max_child_depth,
-            @atomicLoad(usize, &old_root.quotas.max_child_depth, .acquire),
-            .release,
-        );
-        @atomicStore(
-            usize,
-            &standby.quotas.max_descendants,
-            @atomicLoad(usize, &old_root.quotas.max_descendants, .acquire),
-            .release,
-        );
-
-        const CidRemap = struct { old_cid: usize, new_cid: usize };
         var remaps = std.ArrayList(CidRemap).empty;
         defer remaps.deinit(standby.allocator);
         var stack_remaps: [64]CidRemap = undefined;
         var stack_remap_cnt: usize = 0;
-        var first_reparented: ?*GuestNode = null;
 
-        while (blk: {
-            const s = old_root.tree_lock.lock();
-            const n = old_root.children.popStart();
-            old_root.tree_lock.unlock(s);
-            break :blk n;
-        }) |node| {
+        var reparented = std.ArrayList(*guest_mod.Guest).empty;
+        defer {
+            for (reparented.items) |rg| rg.releaseRef();
+            reparented.deinit(standby.allocator);
+        }
+        var stack_rep: [64]*guest_mod.Guest = undefined;
+        var stack_rep_cnt: usize = 0;
+        defer for (stack_rep[0..stack_rep_cnt]) |rg| rg.releaseRef();
+
+        while (true) {
+            const popped = blk: {
+                const s = old_root.tree_lock.lock();
+                defer old_root.tree_lock.unlock(s);
+                const n = old_root.children.popStart() orelse break :blk null;
+                n.contents.child_node = null;
+                break :blk .{
+                    .node = n,
+                    .alive = n.contents.tryAcquireRefAllowDying(),
+                };
+            } orelse break;
+            const node = popped.node;
+            if (!popped.alive) {
+                old_root.allocator.destroy(node);
+                continue;
+            }
             const child = node.contents;
+            defer child.releaseRef();
             const prev_cid = child.local_cid;
 
-            // DSX-007: unlink `child` from `old_root`'s static/dynamic handle
-            // table BEFORE inserting it into `standby`, so `freeChildHandle`
-            // never clobbers `child.child_handle_next` in `standby`'s buckets.
+            // Unlink from `old_root` before inserting into `standby` (DSX-007).
             old_root.freeChildHandle(child);
 
-            const assigned_static = blk: {
-                const s = standby.tree_lock.lock();
-                defer standby.tree_lock.unlock(s);
-                if (prev_cid >= sbi.CID_FIRST_CHILD and
-                    (prev_cid - sbi.CID_FIRST_CHILD) <
-                        lineage.STATIC_CHILD_HANDLES and
-                    standby.child_static_handles[
-                        prev_cid - sbi.CID_FIRST_CHILD
-                    ] == null)
-                {
-                    standby.child_static_handles[
-                        prev_cid - sbi.CID_FIRST_CHILD
-                    ] = child;
-                    child.child_handle_next = null;
-                    child.local_cid = prev_cid;
-                    break :blk true;
-                }
-                break :blk false;
-            };
-            const new_cid = if (assigned_static)
-                prev_cid
-            else
-                lineage.allocChildHandleForFailover(standby, child) catch |e| {
-                    _ = old_root.allocChildHandle(child) catch {};
-                    const s = old_root.tree_lock.lock();
-                    old_root.children.pushStart(node);
-                    old_root.tree_lock.unlock(s);
-                    return e;
-                };
-
-            child.local_cid = new_cid;
-            child.ctrl_rx.clear();
-            @atomicStore(?*guest_mod.Guest, &child.parent, standby, .release);
-            node.next = null;
-            node.previous = null;
+            // Transfer all quotas, parent, handle, and list link atomically
+            // under `standby.quota_lock -> child.quota_lock -> tree_lock`.
+            var ch_pcpu: u32 = 0;
+            var ch_ram: usize = 0;
+            var ch_desc: usize = 0;
+            var ch_vcpus: usize = 0;
+            var ch_used_ram: usize = 0;
+            var new_cid: usize = prev_cid;
+            var skipped = false;
             {
-                const s = standby.tree_lock.lock();
-                standby.children.pushEnd(node);
-                child.child_node = node;
-                if (first_reparented == null) first_reparented = node;
-                standby.tree_lock.unlock(s);
+                const sq = standby.quota_lock.lock();
+                const cq = child.quota_lock.lock();
+                var held = true;
+                defer if (held) {
+                    child.quota_lock.unlock(cq);
+                    standby.quota_lock.unlock(sq);
+                };
+                if (child.loadState() != .valid) {
+                    skipped = true;
+                } else {
+                    const s = standby.tree_lock.lock();
+                    var t_held = true;
+                    defer if (t_held) standby.tree_lock.unlock(s);
+                    const static_ok =
+                        tryAssignStaticCidLocked(standby, child, prev_cid);
+                    const alloc_res = if (static_ok)
+                        prev_cid
+                    else
+                        lineage.allocChildHandleLocked(standby, child, true);
+                    new_cid = alloc_res catch |e| {
+                        standby.tree_lock.unlock(s);
+                        t_held = false;
+                        child.quota_lock.unlock(cq);
+                        standby.quota_lock.unlock(sq);
+                        held = false;
+                        _ = lineage.allocChildHandleForFailover(
+                            old_root,
+                            child,
+                        ) catch {};
+                        const os = old_root.tree_lock.lock();
+                        old_root.children.pushStart(node);
+                        child.child_node = node;
+                        old_root.tree_lock.unlock(os);
+                        return e;
+                    };
+                    child.local_cid = new_cid;
+                    if (new_cid != prev_cid) child.vsock.guest_cid = new_cid;
+                    const GuestPtr = ?*guest_mod.Guest;
+                    @atomicStore(GuestPtr, &child.parent, standby, .release);
+                    const cqu = &child.quotas;
+                    const squ = &standby.quotas;
+                    ch_pcpu =
+                        @atomicLoad(u32, &cqu.committed_pcpu_pct, .acquire);
+                    ch_ram =
+                        @atomicLoad(usize, &cqu.committed_ram_pages, .acquire);
+                    ch_desc =
+                        1 + @atomicLoad(usize, &cqu.used_descendants, .acquire);
+                    ch_vcpus = @atomicLoad(usize, &cqu.used_vcpus, .acquire);
+                    ch_used_ram =
+                        @atomicLoad(usize, &cqu.used_ram_pages, .acquire);
+                    quota_mod.atomicAddU32(&squ.delegated_pcpu_pct, ch_pcpu);
+                    quota_mod.atomicAddUsize(&squ.delegated_ram_pages, ch_ram);
+                    quota_mod.atomicAddUsize(&squ.used_descendants, ch_desc);
+                    quota_mod.atomicAddUsize(&squ.used_vcpus, ch_vcpus);
+                    quota_mod.atomicAddUsize(&squ.used_ram_pages, ch_used_ram);
+                    node.next = null;
+                    node.previous = null;
+                    standby.children.pushEnd(node);
+                    child.child_node = node;
+                }
+            }
+            if (skipped) {
+                old_root.allocator.destroy(node);
+                continue;
+            }
+            {
+                const oq = old_root.quota_lock.lock();
+                defer old_root.quota_lock.unlock(oq);
+                const oqu = &old_root.quotas;
+                quota_mod.atomicSubSatU32(&oqu.delegated_pcpu_pct, ch_pcpu);
+                quota_mod.atomicSubSatUsize(&oqu.delegated_ram_pages, ch_ram);
+                quota_mod.atomicSubSatUsize(&oqu.used_descendants, ch_desc);
+                quota_mod.atomicSubSatUsize(&oqu.used_vcpus, ch_vcpus);
+                quota_mod.atomicSubSatUsize(&oqu.used_ram_pages, ch_used_ram);
+            }
+            child.ctrl_rx.clear();
+            if (child.tryAcquireRefAllowDying()) {
+                reparented.append(standby.allocator, child) catch {
+                    if (stack_rep_cnt < stack_rep.len) {
+                        stack_rep[stack_rep_cnt] = child;
+                        stack_rep_cnt += 1;
+                    } else {
+                        child.releaseRef();
+                    }
+                };
             }
             if (new_cid != prev_cid) {
-                child.vsock.guest_cid = new_cid;
                 remaps.append(
                     standby.allocator,
                     .{ .old_cid = prev_cid, .new_cid = new_cid },
@@ -336,64 +461,23 @@ pub fn promoteStandbyRoot(
                     @import("../sbi/charter.zig").clearStewardVote(prev_cid);
                 }
             }
-
-            const ch_desc = @atomicLoad(
-                usize,
-                &child.quotas.used_descendants,
-                .acquire,
-            );
-            quota_mod.atomicAddUsize(
-                &standby.quotas.used_descendants,
-                1 + ch_desc,
-            );
-            quota_mod.atomicAddUsize(
-                &standby.quotas.used_vcpus,
-                @atomicLoad(usize, &child.quotas.used_vcpus, .acquire),
-            );
-            quota_mod.atomicAddUsize(
-                &standby.quotas.used_ram_pages,
-                @atomicLoad(usize, &child.quotas.used_ram_pages, .acquire),
-            );
-            quota_mod.atomicAddU32(
-                &standby.quotas.delegated_pcpu_pct,
-                @atomicLoad(u32, &child.quotas.pcpu_quota_pct, .acquire),
-            );
-            quota_mod.atomicAddUsize(
-                &standby.quotas.delegated_ram_pages,
-                @atomicLoad(usize, &child.quotas.committed_ram_pages, .acquire),
-            );
         }
 
-        // GAP-015: Remap sibling `net_upstream_cid` across reparented children
-        // when CID collisions occurred during reparenting.
+        // GAP-015: Remap sibling `net_upstream_cid` over refcounted children
+        // (never caching raw `*GuestNode` pointers across lock releases).
         if (remaps.items.len > 0 or stack_remap_cnt > 0) {
-            const s = standby.tree_lock.lock();
-            defer standby.tree_lock.unlock(s);
-            var it = first_reparented;
-            while (it) |n| : (it = n.next) {
-                const up = n.contents.getNetUpstreamCid();
-                if (up == 0) continue;
-                var mapped = false;
-                for (remaps.items) |r| {
-                    if (up == r.old_cid) {
-                        n.contents.setNetUpstreamCid(r.new_cid);
-                        mapped = true;
-                        break;
-                    }
-                }
-                if (!mapped) {
-                    for (stack_remaps[0..stack_remap_cnt]) |r| {
-                        if (up == r.old_cid) {
-                            n.contents.setNetUpstreamCid(r.new_cid);
-                            break;
-                        }
-                    }
-                }
-            }
+            remapNetUpstreamList(
+                reparented.items,
+                remaps.items,
+                stack_remaps[0..stack_remap_cnt],
+            );
+            remapNetUpstreamList(
+                stack_rep[0..stack_rep_cnt],
+                remaps.items,
+                stack_remaps[0..stack_remap_cnt],
+            );
         }
 
-        // DSX-007: recursively normalize current_depth across the entire
-        // promoted tree (both pre-existing standby children & reparented ones).
         updateSubtreeDepth(standby, 0);
 
         _ = guest_mod.casGlobalRootVm(old_root, standby);

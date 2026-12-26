@@ -36,13 +36,11 @@ pub fn allocChildHandleForFailover(
     return allocChildHandleImpl(self, child, true);
 }
 
-fn allocChildHandleImpl(
+pub fn allocChildHandleLocked(
     self: *guest_mod.Guest,
     child: *guest_mod.Guest,
     allow_during_failover: bool,
 ) !usize {
-    const s = self.tree_lock.lock();
-    defer self.tree_lock.unlock(s);
     if (!allow_during_failover and self.failover_reparenting.load(.acquire)) {
         return error.QuotaExceeded;
     }
@@ -92,6 +90,16 @@ fn allocChildHandleImpl(
     }
 
     return error.QuotaExceeded;
+}
+
+fn allocChildHandleImpl(
+    self: *guest_mod.Guest,
+    child: *guest_mod.Guest,
+    allow_during_failover: bool,
+) !usize {
+    const s = self.tree_lock.lock();
+    defer self.tree_lock.unlock(s);
+    return allocChildHandleLocked(self, child, allow_during_failover);
 }
 
 pub fn freeChildHandle(
@@ -234,26 +242,20 @@ pub fn createChild(
     vcpu_count: usize,
 ) !*guest_mod.Guest {
     const num_vcpus = if (vcpu_count > 0) vcpu_count else 1;
-    const max_del_pcpu = quota_mod.maxChildPcpuPct(self);
-    const del_pcpu =
-        @atomicLoad(u32, &self.quotas.delegated_pcpu_pct, .acquire);
+    const child_base_gpa: usize = switch (target_arch) {
+        .riscv64, .riscv32 => guest_mod.CHILD_RV_BASE_GPA,
+        .x86_64, .aarch64 => return error.UnsupportedGuestArchitecture,
+    };
+
     const self_depth = @atomicLoad(usize, &self.quotas.current_depth, .acquire);
-    if (del_pcpu >= max_del_pcpu or
+    if (self.failover_reparenting.load(.acquire) or
+        @atomicLoad(u32, &self.quotas.delegated_pcpu_pct, .acquire) >=
+            quota_mod.maxChildPcpuPct(self) or
         !self.checkQuota(0, 0, self_depth + 1))
     {
         return error.QuotaExceeded;
     }
 
-    const avail_pcpu = max_del_pcpu -| del_pcpu;
-    const init_pcpu_pct: u32 = @max(
-        @as(u32, 1),
-        @min(quota_mod.DEFAULT_CHILD_PCPU_QUOTA_PCT, avail_pcpu),
-    );
-
-    const child_base_gpa: usize = switch (target_arch) {
-        .riscv64, .riscv32 => guest_mod.CHILD_RV_BASE_GPA,
-        .x86_64, .aarch64 => return error.UnsupportedGuestArchitecture,
-    };
     const self_max_ram =
         @atomicLoad(usize, &self.quotas.max_ram_pages, .acquire);
     const child_range_size = std.math.mul(
@@ -262,82 +264,110 @@ pub fn createChild(
         physmem.PageSize,
     ) catch std.math.maxInt(usize);
 
+    // Initialize detached child and all vCores privately before publishing
+    // into `self`'s handle table/children list so concurrent failover or
+    // quota mutations never observe a half-initialized child.
     const child_id = quota_mod.allocGuestId();
     const child = try guest_mod.Guest.init(
         self.allocator,
         child_id,
         is_trusted,
         false,
-        self,
+        null,
         child_base_gpa,
         0,
         child_range_size,
         target_arch,
     );
-    errdefer {
-        var cur_owned: ?*guest_mod.Guest = null;
-        defer if (cur_owned) |a| a.releaseRef();
-        var p_anc: ?*guest_mod.Guest = self;
-        var hops: usize = 0;
-        while (p_anc) |anc| : (hops += 1) {
-            if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
-            quota_mod.atomicSubSatUsize(&anc.quotas.used_descendants, 1);
-            const next = anc.acquireParentAllowDying();
-            if (cur_owned) |prev| prev.releaseRef();
-            cur_owned = next;
-            p_anc = next;
-        }
-        child.deinit();
-    }
-
-    const init_ret_pcpu: u32 = @min(
-        quota_mod.DEFAULT_RETAINED_PCPU_PCT,
-        @max(@as(u32, 1), init_pcpu_pct / 4),
-    );
-    const self_max_vcpus = @atomicLoad(usize, &self.quotas.max_vcpus, .acquire);
-    const self_max_depth =
-        @atomicLoad(usize, &self.quotas.max_child_depth, .acquire);
-    const self_max_desc =
-        @atomicLoad(usize, &self.quotas.max_descendants, .acquire);
-    @atomicStore(usize, &child.quotas.max_ram_pages, self_max_ram, .release);
-    @atomicStore(usize, &child.quotas.max_vcpus, self_max_vcpus, .release);
-    @atomicStore(u32, &child.quotas.pcpu_quota_pct, init_pcpu_pct, .release);
-    @atomicStore(u32, &child.quotas.retained_pcpu_pct, init_ret_pcpu, .release);
-    @atomicStore(
-        usize,
-        &child.quotas.max_child_depth,
-        self_max_depth,
-        .release,
-    );
-    @atomicStore(usize, &child.quotas.current_depth, self_depth + 1, .release);
-    @atomicStore(
-        usize,
-        &child.quotas.max_descendants,
-        self_max_desc -| 1,
-        .release,
-    );
-    quota_mod.atomicAddU32(&self.quotas.delegated_pcpu_pct, init_pcpu_pct);
-    errdefer quota_mod.atomicSubSatU32(
-        &self.quotas.delegated_pcpu_pct,
-        init_pcpu_pct,
-    );
+    errdefer child.deinit();
 
     for (0..num_vcpus) |vc_id| {
         const vc = try child.addVcore(@intCast(vc_id), 0, 0, .normal, null);
         vc.setState(.stopped);
     }
 
-    var cur_owned: ?*guest_mod.Guest = null;
-    defer if (cur_owned) |a| a.releaseRef();
-    var p_opt: ?*guest_mod.Guest = self;
+    const ChildNode = @import("../dsa.zig").LinkedList(*guest_mod.Guest).Node;
+    const node = try self.allocator.create(ChildNode);
+    errdefer self.allocator.destroy(node);
+
+    {
+        const p_ql = self.quota_lock.lock();
+        const c_ql = child.quota_lock.lock();
+        defer {
+            child.quota_lock.unlock(c_ql);
+            self.quota_lock.unlock(p_ql);
+        }
+        if (self.failover_reparenting.load(.acquire) or
+            self.loadState() != .valid)
+        {
+            return error.QuotaExceeded;
+        }
+        const max_del = quota_mod.maxChildPcpuPct(self);
+        const del =
+            @atomicLoad(u32, &self.quotas.delegated_pcpu_pct, .acquire);
+        if (del >= max_del) return error.QuotaExceeded;
+
+        // Hold `self.tree_lock` across handle allocation, device/quota init,
+        // parent pointer store, and list insertion so concurrent
+        // `acquireGuestByCid` never observes a half-initialized child.
+        const t_flags = self.tree_lock.lock();
+        defer self.tree_lock.unlock(t_flags);
+
+        const cid = try allocChildHandleLocked(self, child, false);
+        const pct: u32 = @max(
+            @as(u32, 1),
+            @min(quota_mod.DEFAULT_CHILD_PCPU_QUOTA_PCT, max_del -| del),
+        );
+        const pq = &self.quotas;
+        const cq = &child.quotas;
+        const cur_depth = @atomicLoad(usize, &pq.current_depth, .acquire);
+        @atomicStore(
+            usize,
+            &cq.max_ram_pages,
+            @atomicLoad(usize, &pq.max_ram_pages, .acquire),
+            .release,
+        );
+        @atomicStore(
+            usize,
+            &cq.max_vcpus,
+            @atomicLoad(usize, &pq.max_vcpus, .acquire),
+            .release,
+        );
+        @atomicStore(
+            usize,
+            &cq.max_child_depth,
+            @atomicLoad(usize, &pq.max_child_depth, .acquire),
+            .release,
+        );
+        @atomicStore(usize, &cq.current_depth, cur_depth + 1, .release);
+        @atomicStore(
+            usize,
+            &cq.max_descendants,
+            @atomicLoad(usize, &pq.max_descendants, .acquire) -| 1,
+            .release,
+        );
+        @atomicStore(u32, &cq.pcpu_quota_pct, pct, .release);
+        @atomicStore(u32, &cq.committed_pcpu_pct, pct, .release);
+        @atomicStore(u32, &pq.delegated_pcpu_pct, del +| pct, .release);
+        quota_mod.atomicAddUsize(&pq.used_descendants, 1);
+        quota_mod.atomicAddUsize(&pq.used_vcpus, num_vcpus);
+        child.local_cid = cid;
+        quota_mod.manifest_mod.initVirtualDevices(child);
+        @atomicStore(?*guest_mod.Guest, &child.parent, self, .release);
+        node.* = .{ .next = null, .previous = null, .contents = child };
+        self.children.pushEnd(node);
+        child.child_node = node;
+    }
+
+    // Account strict ancestors (grandparent+); `self` was updated atomically.
+    var p_opt = self.acquireParentAllowDying();
     var hops: usize = 0;
     while (p_opt) |p| : (hops += 1) {
+        defer p.releaseRef();
         if (hops >= quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
+        quota_mod.atomicAddUsize(&p.quotas.used_descendants, 1);
         quota_mod.atomicAddUsize(&p.quotas.used_vcpus, num_vcpus);
-        const next = p.acquireParentAllowDying();
-        if (cur_owned) |prev| prev.releaseRef();
-        cur_owned = next;
-        p_opt = next;
+        p_opt = p.acquireParentAllowDying();
     }
     return child;
 }
@@ -377,24 +407,12 @@ pub fn terminateWithCode(self: *guest_mod.Guest, exit_code: usize) void {
     }
 
     self.stop();
-    @import("../gdb/stub.zig").stub.clearTargetGuest(self);
     passthrough.releaseAllForGuest(self);
     pcore.broadcastIpi();
 
-    const parent_ref = self.acquireParentAllowDying();
+    const parent_ref = quota_mod.reclaimCommittedFromParent(self);
     defer if (parent_ref) |p| p.releaseRef();
     if (parent_ref) |p| {
-        const my_pcpu =
-            @atomicRmw(u32, &self.quotas.pcpu_quota_pct, .Xchg, 0, .acq_rel);
-        const my_com = @atomicRmw(
-            usize,
-            &self.quotas.committed_ram_pages,
-            .Xchg,
-            0,
-            .acq_rel,
-        );
-        quota_mod.atomicSubSatU32(&p.quotas.delegated_pcpu_pct, my_pcpu);
-        quota_mod.atomicSubSatUsize(&p.quotas.delegated_ram_pages, my_com);
         p.security_events.purgeCid(self.local_cid);
         p.ctrl_rx.purgeCid(self.local_cid);
         self.ctrl_rx.clear();

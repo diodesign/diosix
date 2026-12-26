@@ -2,7 +2,7 @@
 //
 // Provides freestanding, allocation-free, bounds-checked parsers for GPT, MBR,
 // ISO9660 (Primary Volume Descriptor + El Torito Boot Record + Directory
-// traversal), FAT32, ext2/ext4, and BSD UFS2 superblock detection.
+// traversal), FAT32, and ext2/3/4 superblock detection.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -73,9 +73,6 @@ pub const FAT32_FILSYSTYPE = "FAT32   ";
 pub const EXT4_SUPERBLOCK_OFFSET: usize = 1024;
 pub const EXT4_MAGIC_OFFSET: usize = EXT4_SUPERBLOCK_OFFSET + 56;
 pub const EXT4_SUPER_MAGIC: u16 = 0xef53;
-pub const UFS2_SUPERBLOCK_OFFSET: usize = 65536;
-pub const UFS2_MAGIC_OFFSET: usize = UFS2_SUPERBLOCK_OFFSET + 1372;
-pub const UFS2_MAGIC: u32 = 0x19540119;
 
 pub const StorageFormat = enum {
     iso9660,
@@ -83,7 +80,6 @@ pub const StorageFormat = enum {
     mbr,
     fat32,
     ext4,
-    ufs2,
     unknown,
 };
 
@@ -147,12 +143,6 @@ pub fn detectStorageFormat(disk_data: []const u8) StorageFormat {
     if (disk_data.len >= EXT4_MAGIC_OFFSET + 2) {
         if (readU16Le(disk_data, EXT4_MAGIC_OFFSET) == EXT4_SUPER_MAGIC) {
             return .ext4;
-        }
-    }
-
-    if (disk_data.len >= UFS2_MAGIC_OFFSET + 4) {
-        if (readU32Le(disk_data, UFS2_MAGIC_OFFSET) == UFS2_MAGIC) {
-            return .ufs2;
         }
     }
 

@@ -1,6 +1,6 @@
 // RV32 Instruction Decoder & Bitfield Unpacker for Diosix Hypervisor.
 //
-// Decodes 32-bit RV32I/M/A/F/D/V instructions and delegates 16-bit RV32C
+// Decodes 32-bit RV32I/M/A/F/D instructions and delegates 16-bit RV32C
 // compressed instruction decompression to rv32c.zig.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
@@ -146,7 +146,7 @@ pub fn decode(raw_code: u32) DecodedInsn {
         encoding.OPC_LOAD_FP => switch (funct3) {
             0x2 => .{ .flw = .{ .rd = rd, .rs1 = rs1, .offset = i_imm } },
             0x3 => .{ .fld = .{ .rd = rd, .rs1 = rs1, .offset = i_imm } },
-            else => .{ .vload = .{ .vd = rd, .rs1 = rs1, .width = funct3 } },
+            else => .{ .unknown = orig_code },
         },
         encoding.OPC_STORE => switch (funct3) {
             0x0 => .{ .sb = .{ .rs1 = rs1, .rs2 = rs2, .offset = s_imm } },
@@ -157,7 +157,7 @@ pub fn decode(raw_code: u32) DecodedInsn {
         encoding.OPC_STORE_FP => switch (funct3) {
             0x2 => .{ .fsw = .{ .rs1 = rs1, .rs2 = rs2, .offset = s_imm } },
             0x3 => .{ .fsd = .{ .rs1 = rs1, .rs2 = rs2, .offset = s_imm } },
-            else => .{ .vstore = .{ .vs3 = rd, .rs1 = rs1, .width = funct3 } },
+            else => .{ .unknown = orig_code },
         },
         encoding.OPC_OP_FP,
         encoding.OPC_MADD,
@@ -214,10 +214,6 @@ pub fn decode(raw_code: u32) DecodedInsn {
             0x0 => if (code == encoding.INSN_PAUSE) .pause else .fence,
             0x1 => .fence_i,
             else => .{ .unknown = orig_code },
-        },
-        encoding.OPC_OP_V => switch (funct3) {
-            0x7 => .{ .vsetvli = .{ .rd = rd, .rs1 = rs1, .vtype = csr_id } },
-            else => .{ .vector_op = .{ .rd = rd, .rs1 = rs1, .rs2 = rs2 } },
         },
         encoding.OPC_AMO => {
             if (funct3 != encoding.FUNCT3_AMO_W) {

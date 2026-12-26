@@ -1,8 +1,8 @@
-// Diosix S-Mode Guest Bootloader Shim — PE32+ EFI Loader & UEFI Table Handoff.
+// Diosix S-Mode Guest Bootloader Shim — Self-Contained PE32+ EFI Stub Loader.
 //
-// Provides freestanding, allocation-free parsing and loading of RISC-V 64
-// PE32+ EFI applications (`.efi`) and minimal UEFI 2.10 System / Boot Services
-// tables with IEEE 802.3 CRC32 header checksums.
+// Provides freestanding, allocation-free parsing and loading of self-contained
+// RISC-V 64 PE32+ Linux EFI stubs (`.efi`) with a minimal UEFI 2.10 System /
+// Boot Services table handoff (not full UEFI boot-services firmware).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT

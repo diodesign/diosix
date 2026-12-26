@@ -90,10 +90,11 @@ for arg in "$@"; do
     fi
 done
 
-# Parse command line arguments for --debug.
+# Parse command line arguments for --debug (QEMU GDB stays opt-in via
+# -Dqemu-gdb-port=1234; default qemu-gdb-port=0).
 for arg in "$@"; do
     if [ "$arg" == "--debug" ]; then
-        BUILD_ARGS+=("-Doptimize=Debug" "-Dgdb=true")
+        BUILD_ARGS+=("-Doptimize=Debug")
     else
         BUILD_ARGS+=("$arg")
     fi

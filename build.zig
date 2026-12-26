@@ -303,7 +303,6 @@ pub fn build(b: *std.Build) !void {
         .{ "compile_ns16550", "driver-ns16550", "NS16550 driver", true },
         .{ "compile_clint", "driver-clint", "CLINT timer driver", true },
         .{ "compile_sifive_test", "driver-sifive-test", "SiFive test", true },
-        .{ "enable_gdb", "gdb", "Enable embedded GDB RSP stub", false },
     }) |opt| {
         const val = optBool(b, opt[1], opt[2], opt[3]);
         hypervisor_options.addOption(bool, opt[0], val);

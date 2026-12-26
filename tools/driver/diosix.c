@@ -362,6 +362,10 @@ static long diosix_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     case IOCTL_DELEGATE_CHILD_IRQ:
         return diosix_ioctl_passthrough(cmd, arg);
 
+    case IOCTL_GET_ENTROPY:
+    case IOCTL_LIST_CHILDREN:
+        return diosix_ioctl_children(cmd, arg);
+
     default:
         return diosix_ioctl_governance(file, cmd, arg);
     }

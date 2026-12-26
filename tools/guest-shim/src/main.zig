@@ -1,7 +1,7 @@
 // Diosix Freestanding S-Mode Guest Bootloader Shim Entry Point.
 //
-// Boots S/U-mode guest kernels (Linux, FreeBSD, OpenBSD, NetBSD, QNX, Haiku)
-// from attached installer ISO media or local virtual disks.
+// Boots S/U-mode RISC-V kernels (ELF, flat Image, gzip, or self-contained
+// Linux EFI stubs) from staged ISO9660, FAT32, or ext2/3/4 media.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT

@@ -1,7 +1,7 @@
-// Privileged CSR, Trap-Return, Floating-Point & Vector Interpreter Helpers.
+// Privileged CSR, Trap-Return, and Floating-Point Interpreter Helpers.
 //
-// Executes guest RV32 CSR accesses, SRET/MRET privilege transitions,
-// floating-point (F/D) memory operations, and vector (V) memory operations.
+// Executes guest RV32 CSR accesses, SRET/MRET privilege transitions, and
+// floating-point (F/D) memory operations.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -32,7 +32,6 @@ pub inline fn execRemS(num: i32, den: i32) u32 {
     return @bitCast(@rem(num, den));
 }
 
-pub const VREG_BYTES: u32 = 32;
 pub const CSR_PRIV_SHIFT: u4 = 8;
 pub const CSR_PRIV_MASK: u12 = 0x3;
 pub const CSR_ACCESS_SHIFT: u4 = 10;
@@ -256,43 +255,6 @@ pub fn execFpStore(
         }
     }
     return true;
-}
-
-pub fn execVecMem(
-    self: anytype,
-    pc_before: u32,
-    next_pc: u32,
-    rs1: u5,
-    vreg: u5,
-    is_store: bool,
-) void {
-    if ((self.vcpu.mstatus & vcpu_mod.MSTATUS_VS_MASK_U32) == 0) {
-        self.trap(CAUSE_ILLEGAL_INSN, pc_before, 0);
-        return;
-    }
-    const base_vaddr = u32Gpr(self, rs1);
-    const count: u32 = @min(
-        if (self.vcpu.vl == 0) VREG_BYTES else self.vcpu.vl,
-        VREG_BYTES,
-    );
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (is_store) {
-            const byte = self.vcpu.vregs[vreg][i];
-            if (self.tlb.writeU8(base_vaddr +% i, byte, self.bus)) |cause| {
-                self.trap(cause, pc_before, base_vaddr +% i);
-                return;
-            }
-        } else {
-            const res = self.tlb.readU8(base_vaddr +% i, self.bus);
-            if (res.trap) |cause| {
-                self.trap(cause, pc_before, base_vaddr +% i);
-                return;
-            }
-            self.vcpu.vregs[vreg][i] = @truncate(res.val);
-        }
-    }
-    self.vcpu.pc = next_pc;
 }
 
 test "checkCsrAccess privilege and read-only enforcement" {

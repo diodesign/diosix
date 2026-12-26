@@ -20,12 +20,43 @@ pub const BITS_PER_BYTE: u5 = 8;
 
 const TRAP_INST_MISALIGNED: u32 =
     @backingInt(riscv.Cause.instruction_alignment);
+const TRAP_INST_ACCESS_FAULT: u32 =
+    @backingInt(riscv.Cause.instruction_access);
 const TRAP_LOAD_MISALIGNED: u32 = @backingInt(riscv.Cause.load_alignment);
+const TRAP_LOAD_ACCESS_FAULT: u32 = @backingInt(riscv.Cause.load_access);
 const TRAP_STORE_MISALIGNED: u32 = @backingInt(riscv.Cause.store_alignment);
+const TRAP_STORE_ACCESS_FAULT: u32 = @backingInt(riscv.Cause.store_access);
 const TRAP_INST_PAGE_FAULT: u32 =
     @backingInt(riscv.Cause.instruction_page_fault);
 const TRAP_LOAD_PAGE_FAULT: u32 = @backingInt(riscv.Cause.load_page_fault);
 const TRAP_STORE_PAGE_FAULT: u32 = @backingInt(riscv.Cause.store_page_fault);
+
+inline fn isBareMode(self: *const SoftTlb, is_exec: bool) bool {
+    const satp_mode = (self.satp >> softtlb_mod.SV32_SATP_MODE_SHIFT) & 1;
+    return satp_mode == 0 or
+        self.effectivePrivilege(is_exec) == riscv.PRIV_MACHINE;
+}
+
+inline fn instFault(self: *const SoftTlb) u32 {
+    return if (isBareMode(self, true))
+        TRAP_INST_ACCESS_FAULT
+    else
+        TRAP_INST_PAGE_FAULT;
+}
+
+inline fn loadFault(self: *const SoftTlb) u32 {
+    return if (isBareMode(self, false))
+        TRAP_LOAD_ACCESS_FAULT
+    else
+        TRAP_LOAD_PAGE_FAULT;
+}
+
+inline fn storeFault(self: *const SoftTlb) u32 {
+    return if (isBareMode(self, false))
+        TRAP_STORE_ACCESS_FAULT
+    else
+        TRAP_STORE_PAGE_FAULT;
+}
 
 pub const AmoOp = enum {
     swap,
@@ -79,7 +110,7 @@ inline fn writeMmioIfPresent(
 pub fn readU8(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     const paddr = self.translateFast(vaddr, false, false) orelse
         (self.translateFull(vaddr, false, false, bus) orelse {
-            return .{ .trap = TRAP_LOAD_PAGE_FAULT };
+            return .{ .trap = loadFault(self) };
         });
     if (readMmioIfPresent(paddr, 1, bus)) |v| {
         return .{ .val = @truncate(v) };
@@ -100,7 +131,7 @@ pub fn readU16(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     }
     const paddr = self.translateFast(vaddr, false, false) orelse
         (self.translateFull(vaddr, false, false, bus) orelse {
-            return .{ .trap = TRAP_LOAD_PAGE_FAULT };
+            return .{ .trap = loadFault(self) };
         });
     if (readMmioIfPresent(paddr, 2, bus)) |v| {
         return .{ .val = @truncate(v) };
@@ -125,7 +156,7 @@ pub fn fetchU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     if (crossesPageBoundary(vaddr, @sizeOf(u32))) {
         const paddr1 = self.translateFast(vaddr, false, true) orelse
             (self.translateFull(vaddr, false, true, bus) orelse {
-                return .{ .trap = TRAP_INST_PAGE_FAULT };
+                return .{ .trap = instFault(self) };
             });
         const p1_ptr: *align(2) const u16 = @ptrFromInt(paddr1);
         const lo: u32 = if (readMmioIfPresent(paddr1, 2, bus)) |v|
@@ -139,7 +170,7 @@ pub fn fetchU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
         }
         const paddr2 = self.translateFast(vaddr +% 2, false, true) orelse
             (self.translateFull(vaddr +% 2, false, true, bus) orelse {
-                return .{ .trap = TRAP_INST_PAGE_FAULT };
+                return .{ .trap = instFault(self) };
             });
         const p2_ptr: *align(2) const u16 = @ptrFromInt(paddr2);
         const hi: u32 = if (readMmioIfPresent(paddr2, 2, bus)) |v|
@@ -150,7 +181,7 @@ pub fn fetchU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     }
     const paddr = self.translateFast(vaddr, false, true) orelse
         (self.translateFull(vaddr, false, true, bus) orelse {
-            return .{ .trap = TRAP_INST_PAGE_FAULT };
+            return .{ .trap = instFault(self) };
         });
     if (readMmioIfPresent(paddr, 4, bus)) |v| {
         return .{ .val = v };
@@ -177,7 +208,7 @@ pub fn readU32(self: *SoftTlb, vaddr: u32, bus: *bus_mod.Bus) AccessResult {
     }
     const paddr = self.translateFast(vaddr, false, false) orelse
         (self.translateFull(vaddr, false, false, bus) orelse {
-            return .{ .trap = TRAP_LOAD_PAGE_FAULT };
+            return .{ .trap = loadFault(self) };
         });
     if (readMmioIfPresent(paddr, 4, bus)) |v| {
         return .{ .val = v };
@@ -220,7 +251,7 @@ inline fn writeTranslatedByte(
 
 pub fn writeU8(self: *SoftTlb, vaddr: u32, val: u8, bus: *bus_mod.Bus) ?u32 {
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
-        return TRAP_STORE_PAGE_FAULT;
+        return storeFault(self);
     writeTranslatedByte(self, paddr, val, bus);
     return null;
 }
@@ -228,15 +259,15 @@ pub fn writeU8(self: *SoftTlb, vaddr: u32, val: u8, bus: *bus_mod.Bus) ?u32 {
 pub fn writeU16(self: *SoftTlb, vaddr: u32, val: u16, bus: *bus_mod.Bus) ?u32 {
     if (crossesPageBoundary(vaddr, @sizeOf(u16))) {
         const paddr0 = translateWriteAddr(self, vaddr, bus) orelse
-            return TRAP_STORE_PAGE_FAULT;
+            return storeFault(self);
         const paddr1 = translateWriteAddr(self, vaddr +% 1, bus) orelse
-            return TRAP_STORE_PAGE_FAULT;
+            return storeFault(self);
         writeTranslatedByte(self, paddr0, @truncate(val), bus);
         writeTranslatedByte(self, paddr1, @truncate(val >> BITS_PER_BYTE), bus);
         return null;
     }
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
-        return TRAP_STORE_PAGE_FAULT;
+        return storeFault(self);
     if (writeMmioIfPresent(paddr, val, 2, bus)) return null;
     if ((paddr & ALIGN16_MASK) == 0) {
         const ptr = @as(*align(2) u16, @ptrFromInt(paddr));
@@ -258,7 +289,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
         var i: u32 = 0;
         while (i < 4) : (i += 1) {
             paddrs[i] = translateWriteAddr(self, vaddr +% i, bus) orelse
-                return TRAP_STORE_PAGE_FAULT;
+                return storeFault(self);
         }
         i = 0;
         while (i < 4) : (i += 1) {
@@ -268,7 +299,7 @@ pub fn writeU32(self: *SoftTlb, vaddr: u32, val: u32, bus: *bus_mod.Bus) ?u32 {
         return null;
     }
     const paddr = translateWriteAddr(self, vaddr, bus) orelse
-        return TRAP_STORE_PAGE_FAULT;
+        return storeFault(self);
     if (writeMmioIfPresent(paddr, val, 4, bus)) return null;
     if ((paddr & ALIGN32_MASK) == 0) {
         const ptr = @as(*align(4) u32, @ptrFromInt(paddr));
@@ -298,7 +329,7 @@ pub fn amoU32(
     }
     const paddr = self.translateFast(vaddr, true, false) orelse
         (self.translateFull(vaddr, true, false, bus) orelse {
-            return .{ .trap = TRAP_STORE_PAGE_FAULT };
+            return .{ .trap = storeFault(self) };
         });
     if (std.math.cast(u32, paddr)) |p32| {
         if (bus.isMmio(p32)) {
@@ -349,7 +380,7 @@ pub fn lrU32(
     }
     const paddr = self.translateFast(vaddr, false, false) orelse
         (self.translateFull(vaddr, false, false, bus) orelse {
-            return .{ .trap = TRAP_LOAD_PAGE_FAULT };
+            return .{ .trap = loadFault(self) };
         });
     if (readMmioIfPresent(paddr, 4, bus)) |v| {
         return .{ .val = v, .paddr = paddr };
@@ -372,7 +403,7 @@ pub fn scU32(
     }
     const paddr = self.translateFast(vaddr, true, false) orelse
         (self.translateFull(vaddr, true, false, bus) orelse {
-            return .{ .trap = TRAP_STORE_PAGE_FAULT };
+            return .{ .trap = storeFault(self) };
         });
     if (!self.getReservationTable().checkAndClearReservation(hart_id, paddr)) {
         return .{ .success = false };

@@ -82,19 +82,23 @@ pub fn handle(
     switch (extension) {
         E.BASE => handleBase(vc, context, function),
         E.TIME, E.LEGACY_SET_TIMER => {
-            const stime = if (vc.exec_path == .emulated)
-                (a0 & RV32_WORD_MASK) |
-                    ((@as(u64, a1) & RV32_WORD_MASK) << RV32_HIGH_SHIFT)
-            else
-                a0;
-            handleTimer(vc, context, stime);
+            if (extension == E.TIME and function != interface.TIME.SET_TIMER) {
+                setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0);
+            } else {
+                const stime = if (vc.exec_path == .emulated)
+                    (a0 & RV32_WORD_MASK) |
+                        ((@as(u64, a1) & RV32_WORD_MASK) << RV32_HIGH_SHIFT)
+                else
+                    a0;
+                handleTimer(vc, context, stime);
+            }
         },
         E.SRST => handleSystemReset(vc, context, function, a0, a1),
         E.HSM => standard.handleHSM(vc, context, function, a0, a1, a2),
         E.DBCN => {
             standard.handleDebugConsole(vc, context, function, a0, a1, a2);
         },
-        E.IPI => standard.handleIPI(vc, context, a0, a1),
+        E.IPI => standard.handleIPI(vc, context, function, a0, a1),
         E.RFENCE => standard.handleRFENCE(vc, context, function, a0, a1),
         E.LEGACY_CONSOLE_PUTCHAR => {
             const b: u8 = @truncate(a0);
@@ -448,6 +452,23 @@ test "parseVersionString and SBI Base extension dispatch" {
     ctx[A6_REG] = 0;
     handle(&vc, &ctx);
     const not_sup: usize = @bitCast(SBI_ERR_NOT_SUPPORTED);
+    try testing.expectEqual(not_sup, ctx[A0_REG]);
+
+    // GAP-112: TIME and SRST reject unknown a6 FIDs with NOT_SUPPORTED.
+    ctx[A7_REG] = interface.EXT.TIME;
+    ctx[A6_REG] = 1;
+    ctx[A0_REG] = 1234;
+    handle(&vc, &ctx);
+    try testing.expectEqual(not_sup, ctx[A0_REG]);
+
+    ctx[A6_REG] = interface.TIME.SET_TIMER;
+    handle(&vc, &ctx);
+    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
+
+    ctx[A7_REG] = interface.EXT.SRST;
+    ctx[A6_REG] = 1;
+    ctx[A0_REG] = interface.SRST.TYPE_SHUTDOWN;
+    handle(&vc, &ctx);
     try testing.expectEqual(not_sup, ctx[A0_REG]);
 
     // DSX-006: LEGACY_CLEAR_IPI clears virtual VSSIP and pending_ipi without

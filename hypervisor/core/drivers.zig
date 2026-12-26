@@ -16,7 +16,6 @@ const FINISHER_RESET: u32 = 0x7777;
 pub const ConsoleDriver = struct {
     name: []const u8,
     putchar: *const fn (c: u8) void,
-    getchar: *const fn () i16,
 };
 
 pub const TimerDriver = struct {
@@ -38,11 +37,6 @@ pub var reset: ?ResetDriver = null;
 // Generic MMIO UART driver implementation (16550, DW-APB 32-bit, SiFive).
 fn ns16550_putchar(c: u8) void {
     if (riscv.uart_base) |base| debug.uartPutchar(base, c);
-}
-
-fn ns16550_getchar() i16 {
-    if (riscv.uart_base) |base| return debug.uartGetchar(base);
-    return -1;
 }
 
 // CLINT timer driver implementation.
@@ -76,7 +70,6 @@ pub fn init() void {
         console = .{
             .name = "NS16550 UART",
             .putchar = ns16550_putchar,
-            .getchar = ns16550_getchar,
         };
     }
 

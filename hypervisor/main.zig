@@ -18,7 +18,6 @@ const pcore = @import("core/pcore.zig");
 const boot = @import("core/boot.zig");
 const status = @import("core/status.zig");
 const config = @import("config");
-const gdb_stub = @import("core/gdb/stub.zig");
 
 // Hardware probing & emulation modules.
 pub const discovery = @import("hardware/native/discovery.zig");
@@ -222,9 +221,6 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
         } else {
             status.maybeEmit(riscv.readTime());
             riscv.setTimer(status.clampTimer(riscv.TIMER_INFINITY));
-            if (pcore.this().cpu_core_id == 0) {
-                gdb_stub.stub.pollSerialInput();
-            }
             riscv.pause(); // WFI — sleep only when no active vcore.
             if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
                 if (ptr.* != 0) ptr.* = 0;
@@ -260,7 +256,6 @@ test {
     _ = @import("core/vm.zig");
     _ = @import("core/sbi.zig");
     _ = @import("core/emulation.zig");
-    _ = @import("core/gdb/rsp.zig");
     _ = debug;
     _ = boot;
     _ = status;
@@ -270,7 +265,6 @@ test {
     _ = scheduler;
     _ = pcore;
     _ = physmem;
-    _ = gdb_stub;
     _ = xint;
     _ = riscv;
     _ = discovery;

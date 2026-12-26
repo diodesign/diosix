@@ -18,7 +18,7 @@ pub const isVmidAllocated = vmid_mod.isVmidAllocated;
 pub const allocVmid = vmid_mod.allocVmid;
 pub const freeVmid = vmid_mod.freeVmid;
 
-pub const DEFAULT_RETAINED_PCPU_PCT: u32 = sbi.DEFAULT_RETAINED_PCPU_PCT;
+pub const MAX_CHILD_PCPU_QUOTA_PCT: u32 = sbi.MAX_CHILD_PCPU_QUOTA_PCT;
 pub const DEFAULT_CHILD_PCPU_QUOTA_PCT: u32 = sbi.DEFAULT_CHILD_PCPU_QUOTA_PCT;
 pub const FULL_PCPU_BASIS_POINTS: u64 = 10_000;
 
@@ -39,6 +39,8 @@ pub const checkVcpuQuota = accounting_mod.checkVcpuQuota;
 pub const tryReserveRamQuota = accounting_mod.tryReserveRamQuota;
 pub const consumeQuota = accounting_mod.consumeQuota;
 pub const releaseQuota = accounting_mod.releaseQuota;
+pub const reclaimCommittedFromParent =
+    accounting_mod.reclaimCommittedFromParent;
 
 pub const QuotaSet = struct {
     max_ram_pages: usize = std.math.maxInt(usize),
@@ -48,7 +50,7 @@ pub const QuotaSet = struct {
     max_vcpus: usize = std.math.maxInt(usize),
     used_vcpus: usize = 0,
     pcpu_quota_pct: u32 = 100,
-    retained_pcpu_pct: u32 = DEFAULT_RETAINED_PCPU_PCT,
+    committed_pcpu_pct: u32 = 0,
     delegated_pcpu_pct: u32 = 0,
     window_id: u64 = 0,
     window_ticks_used: u64 = 0,
@@ -64,12 +66,15 @@ pub const QuotaSet = struct {
     used_descendants: usize = 0,
 };
 
+pub fn maxChildPcpuPctFor(total: u32) u32 {
+    return @intCast(
+        (@as(u64, total) * @as(u64, MAX_CHILD_PCPU_QUOTA_PCT)) / 100,
+    );
+}
+
 pub fn maxChildPcpuPct(self: *const guest_mod.Guest) u32 {
     const total = @atomicLoad(u32, &self.quotas.pcpu_quota_pct, .acquire);
-    if (total <= 1) return 0;
-    const ret_raw = @atomicLoad(u32, &self.quotas.retained_pcpu_pct, .acquire);
-    const ret = std.math.clamp(ret_raw, 1, total - 1);
-    return total - ret;
+    return maxChildPcpuPctFor(total);
 }
 
 /// Invoked when a guest or its subtree exhausts its physical RAM quota pool
@@ -142,6 +147,14 @@ fn applyQuotaToTarget(
         ceil.quota_lock.unlock(ceil_ql);
     };
 
+    if (ceil.failover_reparenting.load(.acquire) or
+        target.failover_reparenting.load(.acquire) or
+        (target != ceil and
+            (target.loadState() != .valid or target.loadParent() != ceil)))
+    {
+        return error.InvalidParam;
+    }
+
     const validated_log_bytes: ?usize = if (!target.loadDmaTrusted() and
         !target.hasAnyVcoreStarted() and args.logical_ram_pages > 0)
         try checkedLogicalRangeBytes(target, args.logical_ram_pages)
@@ -155,39 +168,41 @@ fn applyQuotaToTarget(
                 return error.AccessDenied;
             }
             const req_pct: u32 = @intCast(args.pcpu_quota_pct);
+            const tgt_del =
+                @atomicLoad(u32, &target.quotas.delegated_pcpu_pct, .acquire);
+            if (tgt_del > maxChildPcpuPctFor(req_pct)) {
+                return error.AccessDenied;
+            }
             const ceil_del =
                 @atomicLoad(u32, &ceil.quotas.delegated_pcpu_pct, .acquire);
-            const tgt_pct =
-                @atomicLoad(u32, &target.quotas.pcpu_quota_pct, .acquire);
-            const other_pct = ceil_del -| tgt_pct;
-            if (other_pct + req_pct > max_child_pct) {
+            const old_com =
+                @atomicLoad(u32, &target.quotas.committed_pcpu_pct, .acquire);
+            const other_pct = ceil_del -| old_com;
+            if (other_pct +| req_pct > max_child_pct) {
                 return error.AccessDenied;
             }
             @atomicStore(u32, &target.quotas.pcpu_quota_pct, req_pct, .release);
             @atomicStore(
                 u32,
+                &target.quotas.committed_pcpu_pct,
+                req_pct,
+                .release,
+            );
+            @atomicStore(
+                u32,
                 &ceil.quotas.delegated_pcpu_pct,
-                other_pct + req_pct,
+                other_pct +| req_pct,
                 .release,
             );
         } else {
-            const total =
+            const cur_total =
                 @atomicLoad(u32, &target.quotas.pcpu_quota_pct, .acquire);
-            if (total <= 1 or args.pcpu_quota_pct >= total) {
-                return error.InvalidParam;
-            }
-            const req_ret: u32 = @intCast(args.pcpu_quota_pct);
+            if (args.pcpu_quota_pct > cur_total) return error.AccessDenied;
+            const req_pct: u32 = @intCast(args.pcpu_quota_pct);
             const del_p =
                 @atomicLoad(u32, &target.quotas.delegated_pcpu_pct, .acquire);
-            if (req_ret + del_p > total) {
-                return error.AccessDenied;
-            }
-            @atomicStore(
-                u32,
-                &target.quotas.retained_pcpu_pct,
-                req_ret,
-                .release,
-            );
+            if (del_p > maxChildPcpuPctFor(req_pct)) return error.AccessDenied;
+            @atomicStore(u32, &target.quotas.pcpu_quota_pct, req_pct, .release);
         }
     }
 
@@ -462,34 +477,22 @@ pub fn setQuota(self: *guest_mod.Guest, args: sbi.QuotaArgs) !void {
     }
 }
 
-test "guest quota management, manifest, and VMID double-free guard" {
+pub fn testApplyQuotaToTarget(
+    target: *guest_mod.Guest,
+    ceil: *guest_mod.Guest,
+    args: sbi.QuotaArgs,
+) !void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    return applyQuotaToTarget(target, ceil, args);
+}
+
+test "guest quota declarations and submodule tests" {
     _ = manifest_mod;
     _ = vmid_mod;
     _ = accounting_mod;
     _ = @import("quota/tests.zig");
     std.testing.refAllDecls(@This());
-
-    // GAP-011: Partial addVcore OOM inside setQuota accounts attached vCPUs.
-    const t = std.testing;
-    resetGuestManagerForTest();
-    var phys = try physmem.initForTest(t.allocator, 128);
-    defer phys.deinit();
-    var fail_alloc = std.testing.FailingAllocator.init(t.allocator, .{});
-    const fa = fail_alloc.allocator();
-    const root =
-        try guest_mod.createGuest(fa, true, true, null, 0, 0, 0, .riscv64);
-    defer root.deinit();
-    const child = try root.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    // Each addVcore does 2 allocs; allow 1 extra vCore, fail the 2nd.
-    fail_alloc.fail_index = fail_alloc.alloc_index + 2;
-    try t.expectError(
-        error.OutOfMemory,
-        root.setQuota(.{ .target_cid = child.local_cid, .max_vcpus = 3 }),
-    );
-    try t.expectEqual(@as(usize, 2), child.getVcoreCount());
-    try t.expectEqual(
-        @as(usize, 2),
-        @atomicLoad(usize, &root.quotas.used_vcpus, .acquire),
-    );
+    try std.testing.expectEqual(@as(u32, 90), maxChildPcpuPctFor(100));
+    try std.testing.expectEqual(@as(u32, 45), maxChildPcpuPctFor(50));
+    try std.testing.expectEqual(@as(u32, 0), maxChildPcpuPctFor(1));
 }

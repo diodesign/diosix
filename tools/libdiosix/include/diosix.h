@@ -26,8 +26,10 @@ extern "C" {
 #define DIOSIX_HOST_CPU_ISA_LEN     32
 #define DIOSIX_BUILD_DESC_LEN       192
 #define DIOSIX_MAX_CONSOLE_IO_BYTES 4096
-#define DIOSIX_MAX_WHISPER_BYTES    1536
-#define DIOSIX_MAX_CTRL_BYTES       1536
+#define DIOSIX_MAX_WHISPER_BYTES       1536
+#define DIOSIX_MAX_CTRL_BYTES          1536
+#define DIOSIX_MAX_ENTROPY_BYTES       256
+#define DIOSIX_MAX_LIST_CHILDREN_BATCH 64
 
 #define DIOSIX_CHARTER_HASH_LEN     48
 #define DIOSIX_MISSION_PUBKEY_LEN   2592
@@ -262,6 +264,14 @@ typedef struct diosix_mission_vote_args {
 #define DIOSIX_SNAPSHOT_ARCH_BYTES      15360ULL
 #define DIOSIX_SNAPSHOT_ARCH_MAX_BYTES  32768ULL
 
+#define DIOSIX_CHILD_SUMMARY_FLAG_TRUSTED      (1U << 0)
+#define DIOSIX_CHILD_SUMMARY_FLAG_STEWARD      (1U << 1)
+#define DIOSIX_CHILD_SUMMARY_FLAG_STANDBY_ROOT (1U << 2)
+#define DIOSIX_CHILD_SUMMARY_FLAG_CONFIDENTIAL (1U << 3)
+#define DIOSIX_CHILD_SUMMARY_FLAG_NET_ISOLATED (1U << 4)
+#define DIOSIX_CHILD_SUMMARY_FLAG_NET_ROUTER   (1U << 5)
+#define DIOSIX_CHILD_SUMMARY_FLAG_DMA_TRUSTED  (1U << 6)
+
 typedef struct diosix_containment_args {
     uint64_t target_cid;
     uint8_t mode;
@@ -283,6 +293,34 @@ typedef struct diosix_flow_stats_args {
     uint16_t distinct_peers;
     uint16_t upward_syn_probes;
 } diosix_flow_stats_args_t;
+
+typedef struct diosix_entropy_args {
+    uint64_t data_ptr;
+    uint64_t len;
+    uint64_t actual_len;
+} diosix_entropy_args_t;
+
+typedef struct diosix_child_summary {
+    uint64_t cid;
+    uint64_t vcpus;
+    uint64_t ram_pages;
+    uint64_t upstream_cid;
+    uint32_t pcpu_quota_pct;
+    uint32_t flags;
+    uint32_t assigned_ipv4;
+    uint8_t target_arch;
+    uint8_t containment_mode;
+    uint8_t _reserved[2];
+} diosix_child_summary_t;
+
+typedef struct diosix_list_children_args {
+    uint64_t entries_ptr;
+    uint32_t max_entries;
+    uint32_t start_index;
+    uint32_t returned_count;
+    uint32_t total_count;
+    uint64_t _reserved;
+} diosix_list_children_args_t;
 
 typedef struct diosix_ctx diosix_ctx_t;
 
@@ -373,6 +411,11 @@ int diosix_get_flow_stats(diosix_ctx_t *ctx, uint64_t target_cid,
                           diosix_flow_stats_args_t *out_stats);
 int diosix_snapshot_op(diosix_ctx_t *ctx, uint64_t target_cid, uint64_t op,
                        void *arch_buf, size_t arch_len);
+int diosix_get_entropy(diosix_ctx_t *ctx, void *buf, size_t len,
+                       size_t *out_len);
+int diosix_list_children(diosix_ctx_t *ctx, uint32_t start_index,
+                         diosix_child_summary_t *entries, size_t max_entries,
+                         size_t *out_returned, size_t *out_total);
 
 #ifdef __cplusplus
 }

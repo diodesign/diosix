@@ -126,12 +126,9 @@ pub const PRIV_MACHINE: u2 = riscv.PRIV_MACHINE;
 
 pub const GPR_COUNT: usize = 32;
 pub const FPREG_COUNT: usize = 32;
-pub const VREG_COUNT: usize = 32;
-pub const VREG_BYTES: usize = 32;
 
 pub const DEFAULT_MISA_RV32 = csr_mod.DEFAULT_MISA_RV32;
 pub const MISA_FD_MASK = csr_mod.MISA_FD_MASK;
-pub const MSTATUS_VS_MASK_U32 = csr_mod.MSTATUS_VS_MASK_U32;
 pub const MSTATUS_FS_MASK_U32 = csr_mod.MSTATUS_FS_MASK_U32;
 pub const MSTATUS_FS_DIRTY_U32 = csr_mod.MSTATUS_FS_DIRTY_U32;
 pub const MSTATUS_UBE_U32 = csr_mod.MSTATUS_UBE_U32;
@@ -183,9 +180,6 @@ pub const VCpu = extern struct {
     _pad5: u8 = 0,
     _pad6: u16 = 0,
     last_sepc_when_stvec_zero: u32 = 0,
-    vregs: [VREG_COUNT][VREG_BYTES]u8 =
-        std.mem.zeroes([VREG_COUNT][VREG_BYTES]u8),
-    vl: u32 = VREG_BYTES,
     fpregs: [FPREG_COUNT]u64 = std.mem.zeroes([FPREG_COUNT]u64),
     fcsr: u32 = 0,
 
@@ -301,7 +295,7 @@ pub const VCpu = extern struct {
         std.debug.assert(@offsetOf(VCpu, "exit_addr") == 304);
         std.debug.assert(@offsetOf(VCpu, "time_offset") == 312);
         std.debug.assert(@offsetOf(VCpu, "res_gen_ptr") == 320);
-        std.debug.assert(SSTATUS_WRITABLE_MASK == 0x800de762);
+        std.debug.assert(SSTATUS_WRITABLE_MASK == 0x800de162);
     }
 
     pub fn setMipBit(self: *VCpu, bit: u5) void {

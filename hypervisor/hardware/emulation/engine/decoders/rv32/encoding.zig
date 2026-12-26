@@ -1,6 +1,6 @@
 // RV32 Instruction Encoding Constants, Types, and Immediate Helpers.
 //
-// Shared definitions for RV32I/M/A/F/D/V/C instruction decoding.
+// Shared definitions for RV32I/M/A/F/D/C instruction decoding.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -27,7 +27,6 @@ pub const OPC_MSUB: u32 = 0x47;
 pub const OPC_NMSUB: u32 = 0x4b;
 pub const OPC_NMADD: u32 = 0x4f;
 pub const OPC_OP_FP: u32 = 0x53;
-pub const OPC_OP_V: u32 = 0x57;
 pub const OPC_BRANCH: u32 = 0x63;
 pub const OPC_JALR: u32 = 0x67;
 pub const OPC_JAL: u32 = 0x6f;
@@ -297,12 +296,6 @@ pub const Instruction = union(enum) {
     fsw: StoreType,
     fsd: StoreType,
     fp_op: FpOpType,
-
-    // Vector instructions.
-    vsetvli: struct { rd: u5, rs1: u5, vtype: u12 },
-    vload: struct { vd: u5, rs1: u5, width: u3 },
-    vstore: struct { vs3: u5, rs1: u5, width: u3 },
-    vector_op: struct { rd: u5, rs1: u5, rs2: u5 },
 
     unknown: u32,
 };

@@ -250,18 +250,24 @@ test "boot policy UART discovery via stdout-path and aliases" {
 
 test "DSX-076: sanitizeBootargs sums_digest and allow_insecure_boot_server" {
     const testing = std.testing;
-    var buf: [32]u8 = undefined;
+    var buf: [48]u8 = undefined;
     try testing.expectEqualStrings(
-        "diosix.mode=dev diosix.ui=gui",
-        policy.sanitizeBootargs(&buf, "  diosix.mode=dev\n\tdiosix.ui=gui  "),
-    );
-    try testing.expectEqualStrings(
-        "diosix.mode=live diosix.ui=tui",
+        "diosix.mode=dev diosix.demo=cli",
         policy.sanitizeBootargs(
             &buf,
-            "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui",
+            "  diosix.mode=dev\n\tdiosix.ui=gui  diosix.demo=cli  ",
         ),
     );
+    try testing.expectEqualStrings(
+        "diosix.mode=live diosix.swarm=1",
+        policy.sanitizeBootargs(
+            &buf,
+            "diosix.mode=live\x1b[2J  \x7fdiosix.ui=tui diosix.swarm=1",
+        ),
+    );
+    try testing.expect(!policy.isAllowedBootarg("diosix.ui=gui"));
+    try testing.expect(!policy.isAllowedBootarg("diosix.ui=tui"));
+    try testing.expect(!policy.isAllowedBootarg("diosix.ui=cli"));
 
     const sha256_hex =
         "0123456789abcdef0123456789abcdef" ++

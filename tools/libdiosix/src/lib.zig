@@ -10,6 +10,7 @@ const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
 const ct = @import("containment.zig");
 const snap = @import("snapshot.zig");
+const ch = @import("children.zig");
 
 pub const DEFAULT_DEVICE_PATH: [*:0]const u8 = "/dev/diosix";
 
@@ -84,6 +85,13 @@ pub const WAIT_EVENT_SECURITY_TRAP_FLAG =
 pub const SnapshotOp = snap.SnapshotOp;
 pub const SnapshotArgs = snap.SnapshotArgs;
 pub const SnapshotArchState = snap.SnapshotArchState;
+pub const MAX_ENTROPY_BYTES = ch.MAX_ENTROPY_BYTES;
+pub const MAX_LIST_CHILDREN_BATCH = ch.MAX_LIST_CHILDREN_BATCH;
+pub const ChildSummaryFlags = ch.ChildSummaryFlags;
+pub const ChildSummary = ch.ChildSummary;
+pub const ListChildrenArgs = ch.ListChildrenArgs;
+pub const EntropyArgs = ch.EntropyArgs;
+pub const ListChildrenResult = ch.ListChildrenResult;
 pub const ChildRamRange = pt.ChildRamRange;
 
 // IOCTL command definitions for /dev/diosix.
@@ -122,6 +130,8 @@ pub const IOCTL_GET_FLOW_STATS: u32 = ct.IOCTL_GET_FLOW_STATS;
 pub const IOCTL_CTRL_SEND: u32 = IOCTL_BASE + 39;
 pub const IOCTL_CTRL_RECV: u32 = IOCTL_BASE + 40;
 pub const IOCTL_SNAPSHOT: u32 = snap.IOCTL_SNAPSHOT;
+pub const IOCTL_GET_ENTROPY: u32 = ch.IOCTL_GET_ENTROPY;
+pub const IOCTL_LIST_CHILDREN: u32 = ch.IOCTL_LIST_CHILDREN;
 pub const MAX_CTRL_BYTES: usize = 1536;
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
@@ -429,6 +439,8 @@ pub const DiosixClient = struct {
     pub const setContainmentMode = ct.setContainmentMode;
     pub const queryFlowStats = ct.queryFlowStats;
     pub const snapshotOp = snap.snapshotOp;
+    pub const getEntropy = ch.getEntropy;
+    pub const listChildren = ch.listChildren;
 };
 
 test "api: DiosixClient error mapping and checkIoctlRc" {
@@ -436,6 +448,7 @@ test "api: DiosixClient error mapping and checkIoctlRc" {
     _ = pt;
     _ = ct;
     _ = snap;
+    _ = ch;
     std.testing.refAllDecls(@This());
 
     var missing_c = DiosixClient{ .dev_fd = null, .open_err = -2 };

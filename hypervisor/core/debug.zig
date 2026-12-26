@@ -26,18 +26,15 @@ pub var panic_mode: bool = false;
 
 pub const UART = struct {
     // 16550 UART Register Offsets.
-    pub const RBR = 0; // Receiver Buffer Register (read).
     pub const THR = 0; // Transmitter Holding Register (write).
     pub const LSR = 5; // Line Status Register.
 
     // LSR Bitmasks.
-    pub const LSR_DR = 0x01; // Data Ready.
     pub const LSR_THRE = 0x20; // Transmitter Holding Register Empty.
 };
 
 const UART_MAX_TX_SPINS: usize = 100_000;
 const SIFIVE_UART_TXDATA: usize = 0x00;
-const SIFIVE_UART_RXDATA: usize = 0x04;
 const SIFIVE_UART_FULL_MASK: u32 = 0x8000_0000;
 
 fn mmioReadU8Reg(base: usize, off: usize, shift: u3, width: u8) u8 {
@@ -87,24 +84,6 @@ pub fn uartPutchar(base: usize, c: u8) void {
     mmioWriteU8Reg(base, UART.THR, shift, width, c);
 }
 
-pub fn uartGetchar(base: usize) i16 {
-    if (riscv.uart_is_sifive) {
-        const rx =
-            @as(*const volatile u32, @ptrFromInt(base + SIFIVE_UART_RXDATA));
-        const val: u32 = rx.*;
-        if ((val & SIFIVE_UART_FULL_MASK) == 0) {
-            return @intCast(val & 0xff);
-        }
-        return -1;
-    }
-    const shift = riscv.uart_reg_shift;
-    const width = riscv.uart_reg_io_width;
-    if ((mmioReadU8Reg(base, UART.LSR, shift, width) & UART.LSR_DR) != 0) {
-        return @as(i16, mmioReadU8Reg(base, UART.RBR, shift, width));
-    }
-    return -1;
-}
-
 pub fn hw_putchar(c: u8) void {
     if (comptime builtin.mode != .debug or builtin.is_test) return;
     if (drivers.console) |drv| {
@@ -112,16 +91,6 @@ pub fn hw_putchar(c: u8) void {
     } else {
         const uart = riscv.uart_base orelse DEFAULT_UART_BASE;
         uartPutchar(uart, c);
-    }
-}
-
-pub fn hw_getchar() i16 {
-    if (comptime builtin.mode != .debug or builtin.is_test) return -1;
-    if (drivers.console) |drv| {
-        return drv.getchar();
-    } else {
-        const uart = riscv.uart_base orelse DEFAULT_UART_BASE;
-        return uartGetchar(uart);
     }
 }
 
@@ -213,48 +182,9 @@ pub fn printf(comptime format: []const u8, args: anytype) void {
     basic_writer.print(format, args) catch {};
 }
 
-/// Streams a single byte directly to the host UART in Debug builds.
-pub fn putchar(c: u8) void {
-    if (comptime builtin.mode != .debug) return;
-    if (@atomicLoad(bool, &panic_mode, .acquire)) {
-        hw_putchar(c);
-        return;
-    }
-    acquireConsole();
-    defer releaseConsole();
-    hw_putchar(c);
-}
-
-/// Streams a raw byte slice directly to the host UART in Debug builds.
-pub fn write(s: []const u8) void {
-    if (comptime builtin.mode != .debug) return;
-    if (@atomicLoad(bool, &panic_mode, .acquire)) {
-        for (s) |c| hw_putchar(c);
-        return;
-    }
-    acquireConsole();
-    defer releaseConsole();
-    for (s) |c| hw_putchar(c);
-}
-
-/// Reads a single byte from the host UART in Debug builds, or `-1`.
-pub fn getchar() i16 {
-    if (comptime builtin.mode != .debug) return -1;
-    if (@atomicLoad(bool, &panic_mode, .acquire)) {
-        return hw_getchar();
-    }
-    acquireConsole();
-    defer releaseConsole();
-    return hw_getchar();
-}
-
-test "debug UART register TX/RX and Debug-mode gating" {
+test "debug UART register TX and Debug-mode gating" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
-    if (comptime builtin.mode != .debug) {
-        try testing.expectEqual(@as(i16, -1), getchar());
-        try testing.expectEqual(@as(i16, -1), hw_getchar());
-    }
 
     const saved_sh = riscv.uart_reg_shift;
     const saved_w = riscv.uart_reg_io_width;
@@ -266,20 +196,15 @@ test "debug UART register TX/RX and Debug-mode gating" {
     }
 
     var dw_regs: [8]u32 align(64) = @splat(0);
-    dw_regs[UART.LSR] = UART.LSR_THRE | UART.LSR_DR;
+    dw_regs[UART.LSR] = UART.LSR_THRE;
     riscv.uart_is_sifive = false;
     riscv.uart_reg_shift = 2;
     riscv.uart_reg_io_width = 4;
     uartPutchar(@intFromPtr(&dw_regs), 'Z');
     try testing.expectEqual(@as(u32, 'Z'), dw_regs[0]);
-    try testing.expectEqual(@as(i16, 'Z'), uartGetchar(@intFromPtr(&dw_regs)));
 
     var sf_regs: [4]u32 align(64) = @splat(0);
     riscv.uart_is_sifive = true;
     uartPutchar(@intFromPtr(&sf_regs), 'Q');
     try testing.expectEqual(@as(u32, 'Q'), sf_regs[0]);
-    sf_regs[1] = 'R';
-    try testing.expectEqual(@as(i16, 'R'), uartGetchar(@intFromPtr(&sf_regs)));
-    sf_regs[1] = SIFIVE_UART_FULL_MASK;
-    try testing.expectEqual(@as(i16, -1), uartGetchar(@intFromPtr(&sf_regs)));
 }

@@ -14,7 +14,6 @@ const guest = @import("guest.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const debug = @import("debug.zig");
 const pcore = @import("pcore.zig");
-const gdb_stub = @import("gdb/stub.zig");
 const emulation_native = @import("emulation");
 pub const VCpu = emulation_native.VCpu;
 pub const SoftTlb = emulation_native.SoftTlb;
@@ -421,7 +420,6 @@ pub fn run(vc: *vcore.VirtualCore) bool {
         riscv.TIMESLICE_TICKS;
     const host_t = emulation_native.vcpu.readHostTime();
     vcpu_ptr.slice_deadline = @max(@as(u64, 1), host_t +| remaining);
-    gdb_stub.stub.setActiveVcore(vc);
 
     if (@atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel)) {
         vcpu_ptr.setMipBit(sbi.MIP_SSIP_BIT);

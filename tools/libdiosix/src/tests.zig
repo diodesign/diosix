@@ -10,6 +10,7 @@ const gov = @import("governance.zig");
 const pt = @import("passthrough.zig");
 const ct = @import("containment.zig");
 const snap = @import("snapshot.zig");
+const ch = @import("children.zig");
 const c_abi = @import("c_abi.zig");
 
 test "libdiosix: wire submodules" {
@@ -18,17 +19,21 @@ test "libdiosix: wire submodules" {
     _ = pt;
     _ = ct;
     _ = snap;
+    _ = ch;
     _ = c_abi;
+    _ = @import("tests/children.zig");
     std.testing.refAllDecls(lib);
     std.testing.refAllDecls(gov);
     std.testing.refAllDecls(pt);
     std.testing.refAllDecls(ct);
     std.testing.refAllDecls(snap);
+    std.testing.refAllDecls(ch);
     std.testing.refAllDecls(c_abi);
     std.testing.refAllDecls(c_abi.pt);
     std.testing.refAllDecls(c_abi.ct);
     std.testing.refAllDecls(c_abi.gov);
     std.testing.refAllDecls(c_abi.snap);
+    std.testing.refAllDecls(c_abi.ch);
 }
 
 comptime {

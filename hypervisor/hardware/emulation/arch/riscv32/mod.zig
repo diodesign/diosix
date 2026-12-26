@@ -52,8 +52,7 @@ pub fn initRegisters(
             riscv.MSTATUS.MPIE |
             riscv.MSTATUS.SPIE |
             riscv.MSTATUS.TW |
-            riscv.MSTATUS.FS_DIRTY |
-            riscv.MSTATUS.VS_DIRTY,
+            riscv.MSTATUS.FS_DIRTY,
     );
     vcpu.time = riscv.readTime();
 }
@@ -85,6 +84,14 @@ test "riscv32 arch register initialization and accessors" {
     var cpu = VCpu{};
     initRegisters(&cpu, 0x80000000, 0x82200000, 3);
     try testing.expectEqual(@as(u32, 0x80000000), readPC(&cpu));
+    try testing.expectEqual(
+        @as(u32, 0),
+        cpu.mstatus & @as(u32, @truncate(riscv.MSTATUS.VS_MASK)),
+    );
+    try testing.expectEqual(
+        @as(u32, 0),
+        cpu.misa & @as(u32, @truncate(riscv.IsaExtension.v)),
+    );
     try testing.expectEqual(
         @as(u32, 3),
         readGpr(&cpu, @truncate(@backingInt(riscv.Register.a0))),

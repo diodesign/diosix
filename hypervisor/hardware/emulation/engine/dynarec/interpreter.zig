@@ -21,7 +21,6 @@ const execCsr = sys.execCsr;
 const execAmo = mem.execAmo;
 const execFpLoad = sys.execFpLoad;
 const execFpStore = sys.execFpStore;
-const execVecMem = sys.execVecMem;
 
 pub const SHIFT_MASK_32: u32 = 0x1f;
 pub const WORD_BITS: u6 = 32;
@@ -295,33 +294,6 @@ pub fn executeDecoded(
             if (!csrI(self, pc_before, d, d.uimm != 0, .clear)) return true;
         },
 
-        .vsetvli => |d| {
-            if ((vcpu.mstatus & vcpu_mod.MSTATUS_VS_MASK_U32) == 0) {
-                self.trap(sys.CAUSE_ILLEGAL_INSN, pc_before, 0);
-                return true;
-            }
-            const req = if (d.rs1 != 0) u32Gpr(self, d.rs1) else sys.VREG_BYTES;
-            vcpu.vl = @min(req, sys.VREG_BYTES);
-            if (d.rd != 0) vcpu.setGpr(d.rd, vcpu.vl);
-            vcpu.pc = next_pc;
-            return true;
-        },
-        .vload => |d| {
-            execVecMem(self, pc_before, next_pc, d.rs1, d.vd, false);
-            return true;
-        },
-        .vstore => |d| {
-            execVecMem(self, pc_before, next_pc, d.rs1, d.vs3, true);
-            return true;
-        },
-        .vector_op => {
-            self.last_fault_pc = pc_before;
-            self.last_fault_cause = sys.CAUSE_ILLEGAL_INSN;
-            self.last_fault_val = raw_insn;
-            self.trap(sys.CAUSE_ILLEGAL_INSN, pc_before, raw_insn);
-            return true;
-        },
-
         .lr_w => |d| {
             mem.execLrW(self, pc_before, next_pc, d);
             return true;
@@ -448,7 +420,7 @@ pub fn executeDecoded(
     return true;
 }
 
-test "interpreter u32Gpr, i32Gpr, and vector_op illegal instruction trap" {
+test "interpreter u32Gpr, i32Gpr, and RVV illegal instruction traps" {
     std.testing.refAllDecls(@This());
     _ = sys;
     _ = mem;
@@ -457,7 +429,6 @@ test "interpreter u32Gpr, i32Gpr, and vector_op illegal instruction trap" {
     var vcpu = vcpu_mod.VCpu{
         .id = 0,
         .pc = 0x8000_0000,
-        .mstatus = vcpu_mod.MSTATUS_VS_MASK_U32,
     };
     vcpu.setGpr(10, 0xffff_fffe);
 
@@ -488,13 +459,26 @@ test "interpreter u32Gpr, i32Gpr, and vector_op illegal instruction trap" {
     try std.testing.expectEqual(@as(u32, 0xffff_fffe), u32Gpr(&env, 10));
     try std.testing.expectEqual(@as(i32, -2), i32Gpr(&env, 10));
 
-    // Verify vector_op injects CAUSE_ILLEGAL_INSN.
-    const vec_dec = decoder_rv32.DecodedInsn{
-        .insn = .{ .vector_op = .{ .rd = 5, .rs1 = 5, .rs2 = 5 } },
-        .len = 4,
+    // Verify vsetvli, OPC_OP_V arithmetic, and non-flw/fld LOAD_FP/STORE_FP
+    // encodings all decode to .unknown and inject CAUSE_ILLEGAL_INSN.
+    const illegal_rvv = [_]u32{
+        0x0005_7557, // vsetvli a0, a0, e8, m1
+        0x0200_0057, // vadd.vv v0, v0, v0 (OPC_OP_V)
+        0x0205_0007, // vle8.v v0, (a0) (LOAD_FP funct3=0)
+        0x0205_5007, // vle16.v v0, (a0) (LOAD_FP funct3=5)
+        0x0205_0027, // vse8.v v0, (a0) (STORE_FP funct3=0)
+        0x0205_6027, // vse32.v v0, (a0) (STORE_FP funct3=6)
     };
-    try std.testing.expect(
-        executeDecoded(&env, vec_dec, 0x0200_0057, 0x8000_0000),
-    );
-    try std.testing.expectEqual(sys.CAUSE_ILLEGAL_INSN, env.last_fault_cause);
+    for (illegal_rvv) |raw| {
+        env.last_fault_cause = 0;
+        env.last_fault_val = 0;
+        const dec = decoder_rv32.decode(raw);
+        try std.testing.expect(dec.insn == .unknown);
+        try std.testing.expect(executeDecoded(&env, dec, raw, 0x8000_0000));
+        try std.testing.expectEqual(
+            sys.CAUSE_ILLEGAL_INSN,
+            env.last_fault_cause,
+        );
+        try std.testing.expectEqual(raw, env.last_fault_val);
+    }
 }

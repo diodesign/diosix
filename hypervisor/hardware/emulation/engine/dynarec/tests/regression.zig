@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const decoder_rv32 = @import("../../decoders/rv32.zig");
 const rv64 = @import("../../emitters/rv64.zig");
 const block_mod = @import("../block.zig");
 const softtlb_mod = @import("../../../softtlb.zig");
@@ -17,7 +18,8 @@ const vsock_mod = @import("../../../devices/vsock.zig");
 const engine_mod = @import("../engine.zig");
 const riscv = @import("interface").riscv;
 
-const LOAD_PF: u32 = @backingInt(riscv.Cause.load_page_fault);
+const LOAD_AF: u32 = @backingInt(riscv.Cause.load_access);
+const ILL_CAUSE: u32 = @backingInt(riscv.Cause.illegal_instruction);
 const MSTATUS_FS_CLEAN_U32: u32 = 2 << 13;
 
 fn readWord(buf: []const u8, off: usize) u32 {
@@ -60,10 +62,10 @@ test "GAP-020: integer load targeting x0 faults and triggers MMIO side effect" {
     }
     try t.expect(saw_lw_t1);
 
-    // 2. Unmapped address (0x0) must raise load_page_fault with x0 == 0.
+    // 2. Unmapped bare-mode address (0x0) must raise load_access with x0 == 0.
     vcpu.setGpr(10, 0x0000_0000);
     try t.expect(eng.step());
-    try t.expectEqual(LOAD_PF, vcpu.scause);
+    try t.expectEqual(LOAD_AF, vcpu.scause);
     try t.expectEqual(@as(u32, 0x0000_0000), vcpu.stval);
     try t.expectEqual(@as(u64, 0), vcpu.getGpr(0));
 
@@ -231,4 +233,93 @@ test "GAP-025: Engine.run sets and clears MIP_SEIP strictly per hart" {
     vcpu0.pc = 0x8000_0000;
     _ = eng0.run(&vcpu0, 1);
     try t.expect((vcpu0.getMip() & riscv.MIP.SEIP) == 0);
+}
+
+test "GAP-115: RV32V encodings trap as illegal while flw/fld/fsw/fsd work" {
+    const t = std.testing;
+    var ram: [4096]u8 align(4096) = @splat(0);
+    var vcpu = vcpu_mod.VCpu{
+        .id = 0,
+        .pc = 0x8000_0000,
+        .privilege_mode = vcpu_mod.PRIV_SUPERVISOR,
+        .mstatus = vcpu_mod.MSTATUS_FS_DIRTY_U32,
+        .medeleg = 0xffff,
+        .stvec = 0x8000_0f00,
+    };
+    var tlb = softtlb_mod.SoftTlb.init(0x8000_0000, @intFromPtr(&ram), ram.len);
+    var uart = vuart_mod.VirtualUart{};
+    var timer = vtimer_mod.VirtualTimer{};
+    var pic = vpic_mod.VirtualPlic{};
+    var bus = bus_mod.Bus{ .uart = &uart, .timer = &timer, .pic = &pic };
+    const eng = try t.allocator.create(engine_mod.Engine);
+    defer t.allocator.destroy(eng);
+    var jit: [8192]u8 align(4096) = @splat(0);
+    eng.initOnPtr(&jit, &vcpu, &tlb, &bus);
+
+    const opc_op_v: u32 = 0x57;
+    const opc_load_fp: u32 = 0x07;
+    const opc_store_fp: u32 = 0x27;
+
+    // 1. ALL OPC_OP_V encodings (funct3 0..7, incl. vsetvli) trap illegal.
+    for (0..8) |f3| {
+        const raw: u32 = (@as(u32, @intCast(f3)) << 12) |
+            (10 << 15) | (10 << 7) | opc_op_v;
+        try t.expect(decoder_rv32.decode(raw).insn == .unknown);
+        std.mem.writeInt(u32, ram[0..4], raw, .little);
+        eng.cache.flush();
+        vcpu.pc = 0x8000_0000;
+        vcpu.scause = 0;
+        vcpu.stval = 0;
+        try t.expectError(
+            error.CannotTranslate,
+            eng.translateBlock(0x8000_0000),
+        );
+        try t.expect(eng.step());
+        try t.expectEqual(ILL_CAUSE, vcpu.scause);
+        try t.expectEqual(raw, vcpu.stval);
+    }
+
+    // 2. ALL non-flw/fld LOAD_FP & STORE_FP funct3 values trap illegal.
+    for ([_]u32{ 0, 1, 4, 5, 6, 7 }) |f3| {
+        for ([_]u32{ opc_load_fp, opc_store_fp }) |opc| {
+            const raw: u32 = (f3 << 12) | (10 << 15) | (1 << 7) | opc;
+            try t.expect(decoder_rv32.decode(raw).insn == .unknown);
+            std.mem.writeInt(u32, ram[0..4], raw, .little);
+            eng.cache.flush();
+            vcpu.pc = 0x8000_0000;
+            vcpu.scause = 0;
+            vcpu.stval = 0;
+            try t.expectError(
+                error.CannotTranslate,
+                eng.translateBlock(0x8000_0000),
+            );
+            try t.expect(eng.step());
+            try t.expectEqual(ILL_CAUSE, vcpu.scause);
+            try t.expectEqual(raw, vcpu.stval);
+        }
+    }
+
+    // 3. Valid flw/fsw/fld/fsd still decode and execute cleanly.
+    const fsw_insn: u32 = (1 << 20) | (10 << 15) | (2 << 12) | opc_store_fp;
+    const flw_insn: u32 = (10 << 15) | (2 << 12) | (2 << 7) | opc_load_fp;
+    const fsd_insn: u32 = (3 << 20) | (10 << 15) | (3 << 12) | opc_store_fp;
+    const fld_insn: u32 = (10 << 15) | (3 << 12) | (4 << 7) | opc_load_fp;
+    std.mem.writeInt(u32, ram[0..4], fsw_insn, .little);
+    std.mem.writeInt(u32, ram[4..8], flw_insn, .little);
+    std.mem.writeInt(u32, ram[8..12], fsd_insn, .little);
+    std.mem.writeInt(u32, ram[12..16], fld_insn, .little);
+
+    vcpu.setGpr(10, 0x8000_0100);
+    vcpu.fpregs[1] = 0xffff_ffff_3f80_0000; // 1.0f NaN-boxed.
+    vcpu.fpregs[2] = 0;
+    vcpu.fpregs[3] = 0x4009_21fb_5444_2d18; // pi (f64).
+    vcpu.fpregs[4] = 0;
+    vcpu.scause = 0;
+    vcpu.pc = 0x8000_0000;
+    for (0..4) |_| {
+        try t.expect(eng.step());
+        try t.expectEqual(@as(u32, 0), vcpu.scause);
+    }
+    try t.expectEqual(@as(u64, 0xffff_ffff_3f80_0000), vcpu.fpregs[2]);
+    try t.expectEqual(@as(u64, 0x4009_21fb_5444_2d18), vcpu.fpregs[4]);
 }

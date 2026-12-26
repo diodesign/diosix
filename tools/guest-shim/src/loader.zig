@@ -1,13 +1,12 @@
-// Diosix S-Mode Guest Bootloader Shim — Multi-OS Format & Storage Parser.
+// Diosix S-Mode Guest Bootloader Shim — Kernel Format & Storage Parser.
 //
 // Provides freestanding, allocation-free, bounds-checked parsers and loaders
-// for booting any S/U-mode guest OS (Linux, FreeBSD, OpenBSD, NetBSD, QNX,
-// Haiku, or custom microkernels) from installer ISOs or virtual disks:
-//   - Executable formats: ELF64, ELF32, RISC-V flat Image ("RSC\x05"), and
-//     PE32+ EFI applications (.efi) with a minimal EFI_SYSTEM_TABLE handoff.
+// for booting S/U-mode RISC-V kernels from staged ISO9660 or virtual disks:
+//   - Executable formats: ELF64, ELF32, RISC-V flat Image ("RSC\x05"), gzip,
+//     and self-contained Linux PE32+ EFI stubs with a minimal table handoff.
 //   - Partition & filesystem structures: GPT, MBR, ISO9660 (Primary Volume
-//     Descriptor + El Torito Boot Record + Root Directory traversal), FAT32,
-//     ext2/ext4, and BSD UFS2 superblock detection (in `storage.zig`).
+//     Descriptor + El Torito Boot Record + Directory traversal), FAT32, and
+//     ext2/3/4 (in `storage.zig` and `fs.zig`).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT

@@ -183,31 +183,25 @@
         },
     },
     .{
-        .id = "mmode-debug-gdb",
-        .name = "M-mode serial console and optional GDB RSP stub",
+        .id = "mmode-debug-console",
+        .name = "M-mode serial debug console and reset drivers",
         .layer = .m_mode,
-        .status = .partial,
+        .status = .active,
         .files = .{
             "hypervisor/core/debug.zig",
             "hypervisor/core/drivers.zig",
-            "hypervisor/core/gdb/stub.zig",
-            "hypervisor/core/gdb/rsp.zig",
-            "hypervisor/core/gdb/packets.zig",
-            "hypervisor/core/gdb/breakpoints.zig",
-            "hypervisor/core/gdb/tests.zig",
         },
         .summary =
-        \\Crash-safe 8-bit 16550 debug console, SiFive test reset driver,
-        \\and optional serial RSP packet framing and UART polling (exception
-        \\trap hooks remain unwired).
+        \\Crash-safe 8-bit 16550 debug console and SiFive test reset driver
+        \\for Debug-build M-mode diagnostics (Release builds emit zero bytes).
         ,
         .activated_by = .{
             "mmode-main-loop",
             "mmode-rootvm-boot",
         },
         .docs = .{
+            "docs/build.md#runtime-fdt-hardware-discovery",
             "docs/build.md#remote-debugging-with-gdb",
-            "docs/build.md#debugging-over-serial-rsp",
         },
     },
     .{

@@ -115,9 +115,14 @@ fn sendIpiToTargetVcore(target_vc: *vcore.VirtualCore, broadcast: bool) void {
 pub fn handleIPI(
     vc: *vcore.VirtualCore,
     context: *riscv.ThreadContext,
+    function: usize,
     hart_mask: usize,
     hart_mask_base: usize,
 ) void {
+    if (function != interface.IPI.SEND_IPI) {
+        sbi_core.setResult(vc, context, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
+        return;
+    }
     const g = vc.getGuest();
     const base: usize = if (vc.exec_path == .emulated)
         (hart_mask_base & sbi_core.RV32_WORD_MASK)
@@ -221,6 +226,17 @@ pub fn handleRFENCE(
     hart_mask: usize,
     hart_mask_base: usize,
 ) void {
+    const R = interface.RFENCE;
+    switch (function) {
+        R.REMOTE_FENCE_I,
+        R.REMOTE_SFENCE_VMA,
+        R.REMOTE_SFENCE_VMA_ASID,
+        => {},
+        else => {
+            sbi_core.setResult(vc, context, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
+            return;
+        },
+    }
     const g = vc.getGuest();
     const is_bcast = hart_mask_base == std.math.maxInt(usize) or
         (vc.exec_path == .emulated and
@@ -455,4 +471,27 @@ test "DSX-074: legacy & native RFENCE scoped to caller harts + VS-stage" {
     lvc1.servicePendingGuestFences();
     try t.expectEqual(fi_before + 1, vcore.test_fence_i_count);
     try t.expect(!lvc1.pending_fence_i.load(.acquire));
+
+    // GAP-112: IPI and RFENCE reject unknown a6 FIDs with NOT_SUPPORTED.
+    const not_sup: usize = @bitCast(sbi_core.SBI_ERR_NOT_SUPPORTED);
+    dispatch.resetTestIpiCounters();
+    ctx[sbi_core.A7_REG] = interface.EXT.IPI;
+    ctx[sbi_core.A6_REG] = 1;
+    ctx[sbi_core.A0_REG] = 0b10;
+    ctx[sbi_core.A1_REG] = 0;
+    sbi_core.handle(lvc0, &ctx);
+    try t.expectEqual(not_sup, ctx[sbi_core.A0_REG]);
+    try t.expectEqual(@as(usize, 0), dispatch.test_ipi_sent_count);
+
+    ctx[sbi_core.A7_REG] = interface.EXT.RFENCE;
+    for ([_]usize{
+        interface.RFENCE.REMOTE_HFENCE_GVMA_VMID,
+        interface.RFENCE.REMOTE_HFENCE_VVMA,
+        99,
+    }) |bad_fid| {
+        ctx[sbi_core.A6_REG] = bad_fid;
+        sbi_core.handle(lvc0, &ctx);
+        try t.expectEqual(not_sup, ctx[sbi_core.A0_REG]);
+        try t.expectEqual(@as(usize, 0), dispatch.test_ipi_sent_count);
+    }
 }

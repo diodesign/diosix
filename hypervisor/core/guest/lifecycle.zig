@@ -279,16 +279,8 @@ pub fn destroyStorage(self: *Guest) void {
         }
     }
 
-    if (acquireParentAllowDying(self)) |p| {
+    if (quota_mod.reclaimCommittedFromParent(self)) |p| {
         defer releaseRef(p);
-        quota_mod.atomicSubSatU32(
-            &p.quotas.delegated_pcpu_pct,
-            self.quotas.pcpu_quota_pct,
-        );
-        quota_mod.atomicSubSatUsize(
-            &p.quotas.delegated_ram_pages,
-            self.quotas.committed_ram_pages,
-        );
         p.freeChildHandle(self);
         var detached: ?*dsa.LinkedList(*Guest).Node = null;
         {

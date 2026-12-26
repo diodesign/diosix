@@ -39,9 +39,9 @@ pub const WORD_BITS: u6 = 32;
 pub const ALIGN64_MASK: usize = @alignOf(u64) - 1;
 pub const ALIGN32_MASK: usize = @alignOf(u32) - 1;
 
-/// Encodes translation-affecting and FP/Vec enable state bits from `mstatus`
-/// (`SUM`, `MXR`, `MPRV`, `FS != 0`, `VS != 0`) and `fcsr` (`frm <= 4`) into
-/// a compact cache key.
+/// Encodes translation-affecting and FP enable state bits from `mstatus`
+/// (`SUM`, `MXR`, `MPRV`, `FS != 0`) and `fcsr` (`frm <= 4`) into a compact
+/// cache key.
 pub inline fn computeStateKey(mstatus: u32, fcsr: u32) u8 {
     const riscv = @import("interface").riscv;
     var key: u8 = 0;
@@ -49,8 +49,7 @@ pub inline fn computeStateKey(mstatus: u32, fcsr: u32) u8 {
     if ((mstatus & @as(u32, @truncate(riscv.MSTATUS.MXR))) != 0) key |= 1 << 1;
     if ((mstatus & @as(u32, @truncate(riscv.MSTATUS.MPRV))) != 0) key |= 1 << 2;
     if ((mstatus & vcpu_mod.MSTATUS_FS_MASK_U32) != 0) key |= 1 << 3;
-    if ((mstatus & vcpu_mod.MSTATUS_VS_MASK_U32) != 0) key |= 1 << 4;
-    if (vcpu_mod.isFcsrFrmValid(fcsr)) key |= 1 << 5;
+    if (vcpu_mod.isFcsrFrmValid(fcsr)) key |= 1 << 4;
     return key;
 }
 

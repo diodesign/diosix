@@ -30,28 +30,13 @@ const SV32_SUPERPAGE_MASK = softtlb_mod.SV32_SUPERPAGE_MASK;
 const SV32_SATP_MODE_SHIFT = softtlb_mod.SV32_SATP_MODE_SHIFT;
 const SV32_SATP_PPN_MASK = softtlb_mod.SV32_SATP_PPN_MASK;
 
-pub const KERNEL_HIGH_VADDR_BASE: u32 = 0xc000_0000;
-pub const KERNEL_LOW_VADDR_BASE: u32 = 0x4000_0000;
-
+/// Bare-mode physical address validation (`satp.MODE == 0` or M-mode).
+/// Permits strictly guest RAM `[guest_gpa_base, guest_gpa_base + ram_size)`
+/// and registered MMIO ranges; all other addresses return `null` so the
+/// caller injects a RISC-V access fault.
 pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
-    if (vaddr < PAGE_SIZE) return null; // NULL pointer dereference traps.
-    if (bus_mod.Bus.isMmioAddr(vaddr)) {
-        return vaddr; // MMIO physical address directly.
-    }
-
-    const gpa: usize = if (vaddr >= KERNEL_HIGH_VADDR_BASE)
-        self.guest_gpa_base +% (vaddr -% KERNEL_HIGH_VADDR_BASE)
-    else if (vaddr >= KERNEL_LOW_VADDR_BASE and vaddr < self.guest_gpa_base)
-        self.guest_gpa_base +% (vaddr -% KERNEL_LOW_VADDR_BASE)
-    else if (vaddr < self.guest_gpa_base)
-        self.guest_gpa_base +% vaddr
-    else
-        vaddr;
-
-    if (self.guest_hpa_base > 0 and gpa >= self.guest_gpa_base and
-        (gpa - self.guest_gpa_base) < self.guest_ram_size)
-    {
-        if (self.translateGpaToHpa(gpa)) |hpa| {
+    if (self.translateGpaToHpa(vaddr)) |hpa| {
+        if (!self.isMprvActive()) {
             const page = vaddr >> PAGE_SHIFT;
             var raw_flags: u8 = PTE.VRWX;
             if (self.privilege_mode == riscv.PRIV_USER) raw_flags |= PTE.U;
@@ -61,8 +46,11 @@ pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
                 .flags = self.effectiveEntryFlags(raw_flags),
                 .epoch = self.epoch,
             };
-            return hpa;
         }
+        return hpa;
+    }
+    if (bus_mod.Bus.isMmioAddr(vaddr)) {
+        return vaddr;
     }
     return null;
 }
@@ -357,20 +345,51 @@ pub fn translateFull(
     return final_hpa;
 }
 
-test "SoftTlb walk fallbackIdentity MMIO and RAM mapping" {
+test "SoftTlb walk fallbackIdentity strict bare-mode RAM and MMIO bounds" {
     const testing = std.testing;
     testing.refAllDecls(@This());
 
     var tlb = SoftTlb.init(0x8000_0000, 0xe000_0000, 0x1000_0000);
-    try testing.expect(fallbackIdentity(&tlb, 0x0000_0100) == null);
+    // Valid guest RAM and registered MMIO succeed.
+    try testing.expectEqual(
+        @as(?usize, 0xe000_1000),
+        fallbackIdentity(&tlb, 0x8000_1000),
+    );
     try testing.expectEqual(
         @as(?usize, 0x1000_0000),
         fallbackIdentity(&tlb, 0x1000_0000),
     );
     try testing.expectEqual(
-        @as(?usize, 0xe000_1000),
-        fallbackIdentity(&tlb, 0xc000_1000),
+        @as(?usize, 0x0c00_0000),
+        fallbackIdentity(&tlb, 0x0c00_0000),
     );
+    try testing.expectEqual(
+        @as(?usize, 0x0200_0000),
+        fallbackIdentity(&tlb, 0x0200_0000),
+    );
+    try testing.expectEqual(
+        @as(?usize, 0x0010_1000),
+        fallbackIdentity(&tlb, 0x0010_1000),
+    );
+
+    // Non-MMIO addresses < guest_gpa_base, >= ram_end, and >= 0xc000_0000
+    // MUST return null (no legacy aliasing).
+    const invalid_addrs = [_]u32{
+        0x0000_0100,
+        0x0000_1000,
+        0x4000_1000,
+        0x7fff_f000,
+        0x9000_0000,
+        0xc000_0000,
+        0xc000_1000,
+        0xffff_f000,
+    };
+    for (invalid_addrs) |addr| {
+        try testing.expectEqual(
+            @as(?usize, null),
+            fallbackIdentity(&tlb, addr),
+        );
+    }
 }
 
 test "DSX-009: 4 MiB Sv32 superpage clamps ContiguousRegion to guest RAM" {
