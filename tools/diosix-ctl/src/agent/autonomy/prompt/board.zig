@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../../api.zig");
 const board_policy = @import("../../../board/store/policy.zig");
+const broker = @import("../../broker.zig");
 const cfg_mod = @import("../../config.zig");
 const common = @import("../../../common.zig");
 const net_http = @import("../../../net/http.zig");
@@ -109,13 +111,16 @@ pub fn runDelegateTask(
     target_vm: []const u8,
     body_in: []const u8,
 ) bool {
-    const cid = resolveChildCidByName(target_vm) orelse return false;
     if (body_in.len == 0 or
         body_in.len > board_policy.DEFAULT_MAX_BODY_BYTES or
         board_policy.hasUnsafeBodyControlChars(body_in))
     {
         return false;
     }
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.delegateTask(allocator, target_vm, body_in);
+    }
+    const cid = resolveChildCidByName(target_vm) orelse return false;
     const b_esc = common.escapeJsonAlloc(allocator, body_in) catch return false;
     defer allocator.free(b_esc);
     const req = allocator.print(
@@ -171,58 +176,21 @@ pub fn resolveDoasPrefix() ?[*:0]const u8 {
         null;
 }
 
-fn hasOnlyFlags(args: []const []const u8, allowed: []const []const u8) bool {
-    for (args) |tok| {
-        var ok = false;
-        for (allowed) |a| {
-            if (std.mem.eql(u8, tok, a)) ok = true;
-        }
-        if (!ok) return false;
-    }
-    return true;
-}
-
-/// Strictly allowlists read-only `dsx` audit subcommands eligible for `doas`
-/// elevation in `.sudoer` mode (never mutators, `--init`, or `--file`).
+/// Delegates to the canonical `broker.inspect.classify` classifier so
+/// read-only elevation policy cannot drift across modules (GAP-102).
 pub fn isReadOnlyElevatedDsxArgv(argv: []const []const u8) bool {
-    if (argv.len < 3) return false;
+    if (argv.len < 2) return false;
     const DsxPath = enum {
         @"/usr/sbin/dsx",
         @"/usr/bin/dsx",
         @"/usr/sbin/diosix-ctl",
     };
     if (std.meta.stringToEnum(DsxPath, argv[0]) == null) return false;
-    const j_only = [_][]const u8{ "--json", "-j" };
-    const fim_f = [_][]const u8{ "--check", "--json", "-j" };
-    const ids_f = [_][]const u8{ "--status", "--json", "-j" };
-    const Top = enum { tripwire, charter, swarm };
-    const top = std.meta.stringToEnum(Top, argv[1]) orelse return false;
-    return switch (top) {
-        .tripwire => blk: {
-            const Sub = enum { check, events, status, fim, ids };
-            const s = std.meta.stringToEnum(Sub, argv[2]) orelse
-                break :blk false;
-            break :blk switch (s) {
-                .check, .events, .status => hasOnlyFlags(argv[3..], &j_only),
-                .fim => hasOnlyFlags(argv[3..], &fim_f),
-                .ids => hasOnlyFlags(argv[3..], &ids_f),
-            };
-        },
-        .charter => blk: {
-            const Sub = enum { status, contract, audit };
-            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
-            break :blk hasOnlyFlags(argv[3..], &j_only);
-        },
-        .swarm => blk: {
-            const Sub = enum { resources, status };
-            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
-            break :blk hasOnlyFlags(argv[3..], &j_only);
-        },
-    };
+    return broker.inspect.classify(argv[1..]) == .needs_root;
 }
 
 /// Applies token, USD, or thinking-tier budget grants to an authorized child
-/// VM via `dsx agent grant`.
+/// VM via lifecycle broker (UID 1000) or `dsx agent grant` (UID 0).
 pub fn runGrantQuotaCaptured(
     allocator: std.mem.Allocator,
     tgt: []const u8,
@@ -232,6 +200,15 @@ pub fn runGrantQuotaCaptured(
 ) capture.ActionResult {
     if (!isSafeChildName(tgt)) {
         return capture.makeResult(allocator, false, 1, "", "unsafe target");
+    }
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.grantQuota(
+            allocator,
+            tgt,
+            tokens,
+            budget_usd,
+            max_thinking,
+        );
     }
     const dsx_bin = sysconfig.resolveDsxBin();
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
@@ -258,10 +235,6 @@ pub fn runGrantQuotaCaptured(
 
     var argv: [12:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
-    if (resolveDoasPrefix()) |dp| {
-        argv[0] = dp;
-        argc = 1;
-    }
     for ([_][*:0]const u8{ dsx_bin.ptr, "agent", "grant", tgt_z.ptr }) |a| {
         argv[argc] = a;
         argc += 1;

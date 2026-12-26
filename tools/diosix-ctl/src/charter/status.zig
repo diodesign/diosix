@@ -11,7 +11,7 @@ const common = @import("../common.zig");
 const deploy_mod = @import("status/deploy.zig");
 const ops = @import("ops.zig");
 
-pub const cmdCharterDeploy = deploy_mod.cmdCharterDeploy;
+pub const cmdCharterDeployWithTrust = deploy_mod.cmdCharterDeployWithTrust;
 
 const MAX_MANIFEST_SIZE = common.MAX_MANIFEST_SIZE;
 const printStr = common.printStr;

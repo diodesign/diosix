@@ -328,6 +328,16 @@ case "$1" in
     mkdir -p "${STATE_DIR}/images" "${STATE_DIR}/iso"
     rm -f "${STATE_DIR}/images/micro-guest."* \
         "${STATE_DIR}/iso/micro-guest."* 2>/dev/null || true
+    # GAP-122: Boot-boundary cleanup of legacy agent files relocated out of
+    # UID-1000-writable /var/lib/diosix/agent into root-owned cache.
+    if [ -d "${STATE_DIR}/agent" ] && [ ! -L "${STATE_DIR}/agent" ]; then
+        for leg_f in "${STATE_DIR}/agent/resolved_models.toml" \
+            "${STATE_DIR}/agent/harness_overlay.json"; do
+            if [ -f "$leg_f" ] || [ -L "$leg_f" ]; then
+                rm -f "$leg_f" 2>/dev/null || true
+            fi
+        done
+    fi
     old_elf="${STATE_DIR}/images/diosix-linux.elf"
     old_base="${STATE_DIR}/images/diosix-base-linux.elf"
     guest_elf="${STATE_DIR}/images/diosix-node.elf"

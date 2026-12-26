@@ -318,7 +318,11 @@ test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
         unlinkTree(dst);
     }
     common.ensurePrivateDir(src ++ "/keys");
-    common.ensurePrivateDir(src ++ "/charter/bundle");
+    common.ensurePrivateDir(src ++ "/charter/bundle/prompts/stewards");
+    common.ensurePrivateDir(src ++ "/charter/bundle/prompts/units");
+    common.ensurePrivateDir(src ++ "/charter/bundle/skills/db-ops/references");
+    common.ensurePrivateDir(src ++ "/charter/bundle/startup/stewards");
+    common.ensurePrivateDir(src ++ "/charter/bundle/startup/units");
     common.ensurePrivateDir(dst);
 
     try common.writePrivateFile(
@@ -341,6 +345,34 @@ test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
     );
     try common.writeFile(src ++ "/charter/bundle/INSTRUCTIONS.md", "# Do\n");
     try common.writeFile(src ++ "/charter/bundle/RULES.md", "# Rules\n");
+    try common.writeFile(
+        src ++ "/charter/bundle/prompts/stewards/ops-steward.md",
+        "Steward prompt\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/prompts/units/edge-http.md",
+        "Unit prompt\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/skills/db-ops/SKILL.md",
+        "---\nname: db-ops\n---\nOps\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/skills/db-ops/references/runbook.md",
+        "# Runbook\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/startup/root.sh",
+        "#!/bin/sh\necho root\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/startup/stewards/ops-steward.sh",
+        "#!/bin/sh\necho steward\n",
+    );
+    try common.writeFile(
+        src ++ "/charter/bundle/startup/units/edge-http.sh",
+        "#!/bin/sh\necho unit\n",
+    );
     try common.writeFile(src ++ "/charter/bundle/charter.sig", "BOGUS\n");
 
     const kem_seed: [envelope.KEM_SEED_BYTES]u8 = @splat(0x44);
@@ -404,7 +436,7 @@ test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
         ),
     );
 
-    // Valid Standby Root promotion restores passkeys, secrets & charter bundle.
+    // Valid Standby Root promotion restores passkeys, secrets & full bundle.
     const res = try openAndRestoreFailoverBundle(
         alloc,
         bundle,
@@ -413,7 +445,7 @@ test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
         3,
         dst,
     );
-    try t.expectEqual(@as(usize, 8), res.restored_files);
+    try t.expectEqual(@as(usize, 15), res.restored_files);
     try t.expectEqual(@as(u64, 3), res.failover_epoch);
     const got_pk = try common.readBinaryFile(
         dst ++ "/keys/authorized_passkeys",
@@ -424,6 +456,24 @@ test "swarm/failover: DSX-007 v2 signcrypted bundle, epoch & recipient check" {
         "ssh-mldsa87@diosix.org TESTKEY op@diosix\n",
         got_pk,
     );
+    const got_stew = try common.readBinaryFile(
+        dst ++ "/charter/bundle/prompts/stewards/ops-steward.md",
+        256,
+    );
+    defer common.unmapBinaryFile(got_stew);
+    try t.expectEqualStrings("Steward prompt\n", got_stew);
+    const got_skill = try common.readBinaryFile(
+        dst ++ "/charter/bundle/skills/db-ops/references/runbook.md",
+        256,
+    );
+    defer common.unmapBinaryFile(got_skill);
+    try t.expectEqualStrings("# Runbook\n", got_skill);
+    const got_unit_sh = try common.readBinaryFile(
+        dst ++ "/charter/bundle/startup/units/edge-http.sh",
+        256,
+    );
+    defer common.unmapBinaryFile(got_unit_sh);
+    try t.expectEqualStrings("#!/bin/sh\necho unit\n", got_unit_sh);
     try t.expectError(
         error.FileNotFound,
         common.readBinaryFile(dst ++ "/charter/bundle/charter.sig", 64),

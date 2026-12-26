@@ -16,7 +16,7 @@ const build_guests = @import("scripts/guests.zig");
 const build_features = @import("scripts/features/steps.zig");
 
 const Edition = enum { core, swarm, personal };
-const GuestProfile = enum { node, usable, minimal, cli };
+const GuestProfile = enum { node, minimal, cli };
 
 const hypervisor_conf_text = @embedFile(layout.metadata.hypervisor_conf);
 

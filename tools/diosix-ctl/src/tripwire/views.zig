@@ -111,17 +111,21 @@ pub fn cmdCheckOrFim(
         common.failExit();
 }
 
-fn cmdCheckOrFimImpl(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
+pub const CheckOrFimOpts = struct {
+    want_init: bool = false,
+    self_act: bool = false,
+    self_jail: bool = false,
+    periodic: bool = false,
+};
+
+/// Parses `dsx tripwire check` / `dsx tripwire fim` flags fail-closed,
+/// rejecting unknown options and disallowing `--self-act`/`--self-jail`/
+/// `--periodic` on `fim` and `--init` on `check` (GAP-122).
+pub fn parseCheckOrFimFlags(
     is_fim: bool,
     args: []const [*:0]const u8,
-    json_mode: bool,
-) !void {
-    var want_init = false;
-    var self_act = false;
-    var self_jail = false;
-    var periodic = false;
+) !CheckOrFimOpts {
+    var opts = CheckOrFimOpts{};
     for (args) |a| {
         const s = std.mem.span(a);
         const f = std.meta.stringToEnum(CheckFlag, s) orelse {
@@ -129,21 +133,62 @@ fn cmdCheckOrFimImpl(
             return error.UnknownFlag;
         };
         switch (f) {
-            .@"--init" => want_init = true,
-            .@"--self-act" => self_act = true,
-            .@"--self-jail" => {
-                self_act = true;
-                self_jail = true;
+            .@"--init" => {
+                if (!is_fim) {
+                    printStr("tripwire check: '--init' is valid only on fim\n");
+                    return error.UnsupportedFlag;
+                }
+                opts.want_init = true;
             },
-            .@"--periodic" => periodic = true,
-            else => {},
+            .@"--self-act" => {
+                if (is_fim) {
+                    printStr(
+                        "tripwire fim: '--self-act' is not supported " ++
+                            "(use 'tripwire check --self-act')\n",
+                    );
+                    return error.UnsupportedFlag;
+                }
+                opts.self_act = true;
+            },
+            .@"--self-jail" => {
+                if (is_fim) {
+                    printStr(
+                        "tripwire fim: '--self-jail' is not supported " ++
+                            "(use 'tripwire check --self-jail')\n",
+                    );
+                    return error.UnsupportedFlag;
+                }
+                opts.self_act = true;
+                opts.self_jail = true;
+            },
+            .@"--periodic" => {
+                if (is_fim) {
+                    printStr(
+                        "tripwire fim: '--periodic' is valid only on check\n",
+                    );
+                    return error.UnsupportedFlag;
+                }
+                opts.periodic = true;
+            },
+            .@"--json", .@"-j", .@"--check" => {},
         }
     }
-    if (periodic and !is_fim) {
+    return opts;
+}
+
+fn cmdCheckOrFimImpl(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    is_fim: bool,
+    args: []const [*:0]const u8,
+    json_mode: bool,
+) !void {
+    const opts = try parseCheckOrFimFlags(is_fim, args);
+    if (opts.periodic and !is_fim) {
         fim.runPeriodicSelfDefense(allocator, client);
         return;
     }
-    if (is_fim and want_init) {
+    if (is_fim and opts.want_init) {
         const cnt = fim.initBaselineAtConfig(allocator, .{}) catch |e| {
             common.printApiError("Initialize FIM baseline", e);
             return e;
@@ -161,8 +206,8 @@ fn cmdCheckOrFimImpl(
         allocator,
         client,
         .{},
-        self_act,
-        self_jail,
+        opts.self_act,
+        opts.self_jail,
     ) catch |e| {
         common.printApiError("Run FIM check", e);
         return e;
@@ -253,13 +298,30 @@ fn cmdEventsImpl(allocator: std.mem.Allocator, json_mode: bool) !void {
     if (!res.chain_valid) return error.InvalidEventChain;
 }
 
-test "tripwire/views: decls compile & TTY control bytes stripped" {
+test "tripwire/views: fail-closed flags, fim gating & TTY sanitization" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqual(
         CheckFlag.@"--self-jail",
         std.meta.stringToEnum(CheckFlag, "--self-jail").?,
     );
+    const bad = [_][*:0]const u8{"--bogus"};
+    try t.expectError(error.UnknownFlag, parseCheckOrFimFlags(false, &bad));
+    try t.expectError(error.UnknownFlag, parseCheckOrFimFlags(true, &bad));
+    const sa = [_][*:0]const u8{"--self-act"};
+    const sj = [_][*:0]const u8{"--self-jail"};
+    const init_f = [_][*:0]const u8{"--init"};
+    try t.expectError(error.UnsupportedFlag, parseCheckOrFimFlags(true, &sa));
+    try t.expectError(error.UnsupportedFlag, parseCheckOrFimFlags(true, &sj));
+    try t.expectError(
+        error.UnsupportedFlag,
+        parseCheckOrFimFlags(false, &init_f),
+    );
+    const ok_chk = try parseCheckOrFimFlags(false, &sj);
+    try t.expect(ok_chk.self_act and ok_chk.self_jail);
+    const ok_fim = try parseCheckOrFimFlags(true, &init_f);
+    try t.expect(ok_fim.want_init);
+
     const s = sanitizeTtyAlloc(t.allocator, "a\x1b[31m\x7fb");
     defer freeSanitizedTty(t.allocator, s);
     try t.expect(std.mem.indexOfScalar(u8, s, 0x1b) == null);

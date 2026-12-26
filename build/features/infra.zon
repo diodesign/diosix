@@ -39,7 +39,6 @@
             "scripts/lib/harden_buildroot_rootfs.sh",
             "boot/riscv64-linux-node.config",
             "boot/riscv64-linux-cli.config",
-            "boot/riscv64-linux-usable.config",
             "boot/riscv32-linux-minimal.config",
             "boot/dropbear-localoptions.h",
             "boot/patches/dropbear/0001-respect-localoptions-ecc-256.patch",
@@ -158,7 +157,6 @@
             "scripts/test_swarm_appliances.py",
             "scripts/test_swarm_compiler.py",
             "scripts/bench_hypervisor.py",
-            "scripts/demo_external_guests.py",
         },
         .summary =
         \\Dedicated multi-component host test suites covering dynamic

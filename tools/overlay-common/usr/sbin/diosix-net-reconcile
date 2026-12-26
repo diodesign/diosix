@@ -136,6 +136,9 @@ diosix_purge_clone_state() {
     rm -rf "${STATE_DIR}/agent" "${RUN_DIR}/agent/state" 2>/dev/null || true
     rm -f "${RUN_DIR}/agent/containment-holds.txt" \
         "${RUN_DIR}/agent/containment-holds.lock" "${RUN_DIR}/agent/mode" \
+        "${RUN_DIR}/lifecycle.pid" "${RUN_DIR}/lifecycle.lock" \
+        "${RUN_DIR}/lifecycle.sock" "${RUN_DIR}/lifecycle-alert-seq" \
+        "${RUN_DIR}/swarm-task-seeded" "${RUN_DIR}/last-wipe-ts.txt" \
         "${STATE_DIR}/agent-voted.txt" "${RUN_DIR}/startup-ran" \
         "${RUN_DIR}/verified-startup.sh" "${RUN_DIR}/host.diosixrc" \
         "${RUN_DIR}/board.jsonl" "${RUN_DIR}"/board.jsonl.[1-8] \
@@ -345,10 +348,13 @@ diosix_stop_dsx_daemons() {
     keep_cw="${1:-0}"
     [ -x /usr/sbin/diosix-agent-start ] && \
         /usr/sbin/diosix-agent-start --stop >/dev/null 2>&1 || true
+    [ -x "$DSX_BIN" ] && \
+        "$DSX_BIN" agent broker stop >/dev/null 2>&1 || true
     pids="${RUN_DIR}/board.pid ${RUN_DIR}/pkg-proxy.pid ${RUN_DIR}/dns.pid"
     pids="${pids} ${RUN_DIR}/decoy.pid ${RUN_DIR}/llm-proxy.pid"
     pids="${pids} ${RUN_DIR}/vsock-ctrl.pid ${RUN_DIR}/kv.pid"
     pids="${pids} ${RUN_DIR}/kv-service.pid ${RUN_DIR}/agent/agent.pid"
+    pids="${pids} ${RUN_DIR}/lifecycle.pid"
     pids="${pids} ${RUN_DIR}/swarm.pid ${RUN_DIR}/watchdog.pid"
     [ "$keep_cw" -eq 0 ] && pids="${pids} ${RUN_DIR}/diosix-clone-watch.pid"
     for pidf in $pids; do
@@ -383,6 +389,10 @@ diosix_stop_dsx_daemons() {
         esac
         rm -f "$pidf"
     done
+    [ -S "${RUN_DIR}/lifecycle.sock" ] && \
+        rm -f "${RUN_DIR}/lifecycle.sock" 2>/dev/null || true
+    rm -f "${RUN_DIR}/lifecycle.lock" "${RUN_DIR}/lifecycle.pid" \
+        2>/dev/null || true
 }
 
 diosix_start_dsx_daemons() {
@@ -452,6 +462,10 @@ diosix_start_dsx_daemons() {
                     IFS="$old_ifs"; set +f
                 ) &
             fi
+        fi
+        if [ "$hp" -eq 0 ] || \
+           { [ "$is_router" -eq 0 ] && [ "${is_leaf:-0}" -eq 0 ]; }; then
+            "$DSX_BIN" agent broker --daemon >/dev/null 2>&1 || true
         fi
         [ -x /usr/sbin/diosix-agent-start ] && \
             /usr/sbin/diosix-agent-start --auto >/dev/null 2>&1 || true

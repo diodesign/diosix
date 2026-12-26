@@ -201,6 +201,39 @@ fn reloadVerifiedUnitScript(
     return execVerifiedScriptBytes(bytes);
 }
 
+pub fn formatKvTokenCtrlJsonAlloc(
+    allocator: std.mem.Allocator,
+    op_name: []const u8,
+    ok: bool,
+    kv_running_opt: ?bool,
+    kv_token_opt: ?[]const u8,
+) ![]u8 {
+    if (kv_running_opt) |running| {
+        if (running) {
+            if (kv_token_opt) |tok| {
+                return allocator.print(
+                    "{{\"ok\":true,\"op\":\"{s}\",\"kv_running\":true," ++
+                        "\"kv_token\":\"{s}\"}}\n",
+                    .{ op_name, tok },
+                );
+            }
+        }
+        return allocator.print(
+            "{{\"ok\":true,\"op\":\"{s}\",\"kv_running\":{}}}\n",
+            .{ op_name, running },
+        );
+    }
+    if (ok) {
+        if (kv_token_opt) |tok| {
+            return allocator.print(
+                "{{\"ok\":true,\"op\":\"{s}\",\"kv_token\":\"{s}\"}}\n",
+                .{ op_name, tok },
+            );
+        }
+    }
+    return allocator.print("{{\"ok\":{},\"op\":\"{s}\"}}\n", .{ ok, op_name });
+}
+
 fn appendReqIdSuffix(
     allocator: std.mem.Allocator,
     base_json: []const u8,
@@ -236,18 +269,45 @@ pub fn handleCtrlRequestAlloc(
                 "\"uptime_sec\":{d}}}\n",
             .{common.nowMonotonicSec()},
         ),
-        .status => try allocator.print(
-            "{{\"ok\":true,\"op\":\"status\",\"kv_running\":{}}}\n",
-            .{net_http.isPidFileRunning(sysconfig.KV_PID_PATH) != null},
-        ),
+        .status => blk: {
+            const running = net_http.isPidFileRunning(
+                sysconfig.KV_PID_PATH,
+            ) != null;
+            const tok_opt = if (running)
+                kv_service.ensureKvTokenAlloc(allocator)
+            else
+                null;
+            defer if (tok_opt) |tok| {
+                std.crypto.secureZero(u8, tok);
+                allocator.free(tok);
+            };
+            break :blk try formatKvTokenCtrlJsonAlloc(
+                allocator,
+                "status",
+                true,
+                running,
+                tok_opt,
+            );
+        },
         .kv_start => blk: {
             const started = if (kv_service.startKvServerDaemon(null))
                 true
             else |_|
                 false;
-            break :blk try allocator.print(
-                "{{\"ok\":{},\"op\":\"kv_start\"}}\n",
-                .{started},
+            const tok_opt = if (started)
+                kv_service.ensureKvTokenAlloc(allocator)
+            else
+                null;
+            defer if (tok_opt) |tok| {
+                std.crypto.secureZero(u8, tok);
+                allocator.free(tok);
+            };
+            break :blk try formatKvTokenCtrlJsonAlloc(
+                allocator,
+                "kv_start",
+                started,
+                null,
+                tok_opt,
             );
         },
         .kv_stop => try allocator.print(
@@ -270,27 +330,6 @@ pub fn handleCtrlRequestAlloc(
     };
     defer allocator.free(base);
     return appendReqIdSuffix(allocator, base, v.req.req_id);
-}
-
-pub fn handleCtrlConnection(
-    allocator: std.mem.Allocator,
-    cfd: i32,
-    peer_cid: u32,
-) void {
-    const raw = if (peer_cid == common.CID_PARENT)
-        ctrl.readLineBoundedAlloc(allocator, cfd) catch {
-            net_http.writeAllFd(
-                cfd,
-                "{\"ok\":false,\"error\":\"read_failed\"}\n",
-            ) catch {};
-            return;
-        }
-    else
-        "";
-    defer if (peer_cid == common.CID_PARENT) allocator.free(raw);
-    const resp = handleCtrlRequestAlloc(allocator, raw, peer_cid) catch return;
-    defer allocator.free(resp);
-    net_http.writeAllFd(cfd, resp) catch {};
 }
 
 fn daemonizeCtrlServer() !bool {
@@ -372,7 +411,10 @@ pub fn runCtrlServer(client: *api.DiosixClient, daemon: bool) !void {
             rx_buf[0..n],
             common.CID_PARENT,
         ) catch continue;
-        defer allocator.free(resp);
+        defer {
+            std.crypto.secureZero(u8, resp);
+            allocator.free(resp);
+        }
         _ = client.ctrlSend(common.CID_PARENT, resp) catch {};
     }
 }
@@ -381,57 +423,21 @@ test "agent/vsock_ctrl/server: rejects non-parent peer_cid and serves health" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
 
-    var p1: [2]i32 = undefined;
-    try t.expectEqual(@as(isize, 0), @as(
-        isize,
-        @bitCast(linux.socketpair(
-            linux.AF.UNIX,
-            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
-            0,
-            &p1,
-        )),
-    ));
-    defer {
-        _ = linux.close(p1[0]);
-        _ = linux.close(p1[1]);
-    }
-    handleCtrlConnection(t.allocator, p1[0], 2);
-    var rbuf: [256]u8 = undefined;
-    const n1: isize = @bitCast(linux.read(p1[1], &rbuf, rbuf.len));
-    try t.expect(n1 > 0);
-    try t.expect(
-        std.mem.indexOf(
-            u8,
-            rbuf[0..@intCast(n1)],
-            "unauthorized_peer_cid",
-        ) != null,
+    const r1 = try handleCtrlRequestAlloc(
+        t.allocator,
+        "{\"op\":\"health\"}",
+        2,
     );
+    defer t.allocator.free(r1);
+    try t.expect(std.mem.indexOf(u8, r1, "unauthorized_peer_cid") != null);
 
-    var p2: [2]i32 = undefined;
-    try t.expectEqual(@as(isize, 0), @as(
-        isize,
-        @bitCast(linux.socketpair(
-            linux.AF.UNIX,
-            linux.SOCK.STREAM | linux.SOCK.CLOEXEC,
-            0,
-            &p2,
-        )),
-    ));
-    defer {
-        _ = linux.close(p2[0]);
-        _ = linux.close(p2[1]);
-    }
-    try net_http.writeAllFd(p2[1], "{\"op\":\"health\"}\n");
-    handleCtrlConnection(t.allocator, p2[0], common.CID_PARENT);
-    const n2: isize = @bitCast(linux.read(p2[1], &rbuf, rbuf.len));
-    try t.expect(n2 > 0);
-    try t.expect(
-        std.mem.indexOf(
-            u8,
-            rbuf[0..@intCast(n2)],
-            "\"status\":\"healthy\"",
-        ) != null,
+    const r2 = try handleCtrlRequestAlloc(
+        t.allocator,
+        "{\"op\":\"health\"}\n",
+        common.CID_PARENT,
     );
+    defer t.allocator.free(r2);
+    try t.expect(std.mem.indexOf(u8, r2, "\"status\":\"healthy\"") != null);
 
     const tagged = try handleCtrlRequestAlloc(
         t.allocator,
@@ -443,4 +449,26 @@ test "agent/vsock_ctrl/server: rejects non-parent peer_cid and serves health" {
     try t.expect(!ctrl.responseMatchesReqId(t.allocator, tagged, 43));
     try t.expect(execVerifiedScriptBytes("exit 0\n"));
     try t.expect(!execVerifiedScriptBytes("exit 3\n"));
+
+    const ks = try formatKvTokenCtrlJsonAlloc(
+        t.allocator,
+        "kv_start",
+        true,
+        null,
+        "0123456789abcdef0123456789abcdef",
+    );
+    defer t.allocator.free(ks);
+    try t.expect(
+        std.mem.indexOf(u8, ks, "\"kv_token\":\"0123456789abcdef") != null,
+    );
+    const st_r = try formatKvTokenCtrlJsonAlloc(
+        t.allocator,
+        "status",
+        true,
+        true,
+        "fedcba9876543210fedcba9876543210",
+    );
+    defer t.allocator.free(st_r);
+    try t.expect(std.mem.indexOf(u8, st_r, "\"kv_running\":true") != null);
+    try t.expect(std.mem.indexOf(u8, st_r, "\"kv_token\":\"fedcba") != null);
 }

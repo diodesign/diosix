@@ -339,6 +339,7 @@ pub fn writeTarEntryForTest(
     name: []const u8,
     content: []const u8,
 ) !void {
+    if (!@import("builtin").is_test) @compileError("test-only helper");
     var hdr: [TAR_BLOCK_BYTES]u8 = @splat(0);
     @memcpy(hdr[0..name.len], name);
     _ = try std.fmt.bufPrint(hdr[124..136], "{o:0>11}", .{content.len});
@@ -349,6 +350,7 @@ pub fn writeTarEntryForTest(
 }
 
 pub fn gzipBytesForTest(alloc: std.mem.Allocator, data: []const u8) ![]u8 {
+    if (!@import("builtin").is_test) @compileError("test-only helper");
     var aw = try std.Io.Writer.Allocating.initCapacity(alloc, 4096);
     defer aw.deinit();
     var win: [std.compress.flate.max_window_len]u8 = undefined;

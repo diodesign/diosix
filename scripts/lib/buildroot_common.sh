@@ -238,7 +238,7 @@ stage_builtin_guest_images() {
 
         local kernel_dir
         kernel_dir="$(dirname "$kernel_elf")"
-        for extra_elf in linux-cli.elf linux-desktop.elf; do
+        for extra_elf in linux-cli.elf; do
             if [ -f "${kernel_dir}/${extra_elf}" ]; then
                 "$strip_tool" -s "${kernel_dir}/${extra_elf}" \
                     -o "$staging_dir/images/${extra_elf}" 2>/dev/null || \
@@ -256,7 +256,7 @@ stage_builtin_guest_images() {
     local src_cat="tools/overlay-common/etc/diosix/catalog.toml"
     local dst_cat="$staging_dir/manifests/catalog.toml"
     if [ -f "$src_cat" ] && command -v sha256sum >/dev/null 2>&1; then
-        local h_node="" h_cli="" h_desk=""
+        local h_node="" h_cli=""
         if [ -f "$staging_dir/images/diosix-node.elf" ]; then
             h_node=$(sha256sum "$staging_dir/images/diosix-node.elf" \
                 | awk '{print $1}')
@@ -265,16 +265,11 @@ stage_builtin_guest_images() {
             h_cli=$(sha256sum "$staging_dir/images/linux-cli.elf" \
                 | awk '{print $1}')
         fi
-        if [ -f "$staging_dir/images/linux-desktop.elf" ]; then
-            h_desk=$(sha256sum "$staging_dir/images/linux-desktop.elf" \
-                | awk '{print $1}')
-        fi
-        awk -v hn="$h_node" -v hc="$h_cli" -v hd="$h_desk" '
+        awk -v hn="$h_node" -v hc="$h_cli" '
             /^url = "file:\/\/\/var\/lib\/diosix\/images\// {
                 cur = ""
                 if ($0 ~ /diosix-node\.elf"$/) cur = hn
                 else if ($0 ~ /linux-cli\.elf"$/) cur = hc
-                else if ($0 ~ /linux-desktop\.elf"$/) cur = hd
                 print
                 next
             }

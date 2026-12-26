@@ -20,7 +20,6 @@ pub const SWARM_HEADER_TIMEOUT_SEC: i64 = 5;
 
 const MAX_TRACKED_IPS: usize = 64;
 const MAX_SIGNED_CACHE_SLOTS: usize = 8;
-const LOOPBACK_IPV4_BE: u32 = std.mem.nativeToBig(u32, 0x7f00_0001);
 
 const IpSlot = struct {
     ip_be: u32 = 0,
@@ -72,11 +71,8 @@ pub const SwarmLimiter = struct {
             slot.req_count = 0;
         }
         if (slot.active_conns >= MAX_CONNS_PER_IP) return false;
-        if (ip_be != LOOPBACK_IPV4_BE and
-            slot.req_count >= MAX_REQS_PER_IP_WINDOW)
-        {
-            return false;
-        }
+        // GAP-110: enforce per-IP rate limits uniformly (no 127.0.0.1 bypass).
+        if (slot.req_count >= MAX_REQS_PER_IP_WINDOW) return false;
         slot.req_count += 1;
         slot.active_conns += 1;
         self.total_active += 1;
@@ -236,15 +232,14 @@ fn buildPublicDiscoveryJson(
     );
 }
 
-/// Returns true iff `peer_ip_be` is loopback (`127.0.0.1`) or matches an
-/// actively tracked, non-stale enrolled peer endpoint in `peers_path`.
+/// Returns true iff `peer_ip_be` matches an actively tracked, non-stale
+/// enrolled peer endpoint in `peers_path` (no `127.0.0.1` loopback exemption).
 pub fn isEnrolledPeerIpAtPathNow(
     allocator: std.mem.Allocator,
     peers_path: []const u8,
     peer_ip_be: u32,
     now_ts: i64,
 ) bool {
-    if (peer_ip_be == LOOPBACK_IPV4_BE) return true;
     const parsed = protocol.loadPeersAtPathAlloc(allocator, peers_path) catch
         return false;
     defer parsed.deinit();
@@ -277,23 +272,7 @@ pub fn isEnrolledPeerIp(allocator: std.mem.Allocator, peer_ip_be: u32) bool {
     );
 }
 
-/// Parses optional `?proposal=<96-lower-hex>` query parameter on
-/// `/v1/swarm/tally`. Returns `error.InvalidProposalHash` on malformed query.
-pub fn parseTallyProposalQuery(
-    path: []const u8,
-) !?[api.CHARTER_HASH_LEN]u8 {
-    if (std.mem.eql(u8, path, "/v1/swarm/tally")) return null;
-    const pfx = "/v1/swarm/tally?proposal=";
-    if (!std.mem.startsWith(u8, path, pfx)) return error.UnknownEndpoint;
-    const hex = path[pfx.len..];
-    var out: [api.CHARTER_HASH_LEN]u8 = undefined;
-    if (!@import("../envelope/keys.zig").decodeFixedHex(hex, &out)) {
-        return error.InvalidProposalHash;
-    }
-    return out;
-}
-
-test "DSX-095: per-IP rate limit, concurrency caps, and tally query parser" {
+test "DSX-095 & GAP-110: rate limit, concurrency caps, no loopback bypass" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
 
@@ -317,18 +296,14 @@ test "DSX-095: per-IP rate limit, concurrency caps, and tally query parser" {
     try t.expect(lim.tryAcquireAt(wan_ip, 2000 + RATE_WINDOW_SEC * 1000));
     lim.release(wan_ip);
 
-    // Proposal hash query parsing enforces strict lowercase 96-hex.
-    try t.expect((try parseTallyProposalQuery("/v1/swarm/tally")) == null);
-    var good_path: [25 + 96]u8 = undefined;
-    @memcpy(good_path[0..25], "/v1/swarm/tally?proposal=");
-    @memset(good_path[25..], 'a');
-    const ph = (try parseTallyProposalQuery(&good_path)).?;
-    try t.expectEqual(@as(u8, 0xaa), ph[0]);
-    good_path[25] = 'A';
-    try t.expectError(
-        error.InvalidProposalHash,
-        parseTallyProposalQuery(&good_path),
-    );
+    // GAP-110: 127.0.0.1 loopback MUST NOT bypass per-IP rate limits.
+    const lo_ip = std.mem.nativeToBig(u32, 0x7f00_0001);
+    var lo_lim = SwarmLimiter{};
+    for (0..MAX_REQS_PER_IP_WINDOW) |_| {
+        try t.expect(lo_lim.tryAcquireAt(lo_ip, 3000));
+        lo_lim.release(lo_ip);
+    }
+    try t.expect(!lo_lim.tryAcquireAt(lo_ip, 3000));
 
     // Full limiter table MUST NOT evict unexpired slots.
     var full_lim = SwarmLimiter{};
@@ -347,7 +322,7 @@ test "DSX-095: per-IP rate limit, concurrency caps, and tally query parser" {
     );
     full_lim.release(extra_ip);
 
-    // Stale peer IP MUST NOT be considered enrolled.
+    // Stale peer IP & unenrolled 127.0.0.1 MUST NOT be considered enrolled.
     const pf = ".zig-cache/test-limit-stale-peers.json";
     _ = std.os.linux.unlink(pf);
     defer _ = std.os.linux.unlink(pf);
@@ -358,4 +333,5 @@ test "DSX-095: per-IP rate limit, concurrency caps, and tally query parser" {
     const peer_ip = std.mem.nativeToBig(u32, 0x0a00_0237);
     try t.expect(isEnrolledPeerIpAtPathNow(t.allocator, pf, peer_ip, 1050));
     try t.expect(!isEnrolledPeerIpAtPathNow(t.allocator, pf, peer_ip, 1500));
+    try t.expect(!isEnrolledPeerIpAtPathNow(t.allocator, pf, lo_ip, 1050));
 }

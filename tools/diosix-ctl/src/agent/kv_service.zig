@@ -185,8 +185,9 @@ fn readConfinedKvValueAlloc(
     };
 }
 
-/// Handles one KV HTTP request on `cfd`. Writes require either an authorized
-/// peer IP (`peer_write_ok`) or a matching `X-Diosix-Kv-Token` header.
+/// Handles one KV HTTP request on `cfd`. State mutations require `POST` or
+/// `PUT` AND a matching `X-Diosix-Kv-Token` header even from `parent_ip`
+/// (GAP-122); state-mutating `GET ?key=...&val=...` is unconditionally denied.
 pub fn handleKvHttpClient(
     allocator: std.mem.Allocator,
     cfd: i32,
@@ -194,6 +195,7 @@ pub fn handleKvHttpClient(
     peer_write_ok: bool,
     token_opt: ?[]const u8,
 ) void {
+    _ = peer_write_ok;
     const req = net_http.readHttpRequest(
         allocator,
         cfd,
@@ -201,9 +203,10 @@ pub fn handleKvHttpClient(
     ) catch return writeKvText(cfd, 400, "Bad Request", "malformed_http\n");
     defer req.deinit(allocator);
 
-    if (!std.mem.eql(u8, req.method, "GET") and
-        !std.mem.eql(u8, req.method, "POST"))
-    {
+    const is_get = std.mem.eql(u8, req.method, "GET");
+    const is_write_method = std.mem.eql(u8, req.method, "POST") or
+        std.mem.eql(u8, req.method, "PUT");
+    if (!is_get and !is_write_method) {
         return writeKvText(
             cfd,
             405,
@@ -217,23 +220,20 @@ pub fn handleKvHttpClient(
         return writeKvText(cfd, 400, "Bad Request", "invalid_key\n");
     }
 
-    if (extractQueryParam(req.query, "val")) |val| {
-        var auth_ok = peer_write_ok;
-        if (!auth_ok) {
-            if (token_opt) |tok| {
-                if (tok.len > 0) {
-                    if (extractHeaderVal(
-                        req.headersSlice(),
-                        "X-Diosix-Kv-Token",
-                    )) |hdr_tok| {
-                        auth_ok = constTimeEql(tok, hdr_tok);
-                    }
-                }
-            }
-        }
-        if (!auth_ok) {
+    const query_val = extractQueryParam(req.query, "val");
+    if (is_get and query_val != null) {
+        return writeKvText(cfd, 405, "Method Not Allowed", "use_post_or_put\n");
+    }
+    if (is_write_method) {
+        const hdr_tok = extractHeaderVal(
+            req.headersSlice(),
+            "X-Diosix-Kv-Token",
+        ) orelse "";
+        const tok = token_opt orelse "";
+        if (tok.len == 0 or !constTimeEql(tok, hdr_tok)) {
             return writeKvText(cfd, 403, "Forbidden", "unauthorized_write\n");
         }
+        const val = query_val orelse common.trimWhitespace(req.body);
         if (!isSafeKvValue(val)) {
             return writeKvText(cfd, 400, "Bad Request", "invalid_value\n");
         }
@@ -262,7 +262,7 @@ pub fn handleKvHttpClient(
     }
 }
 
-fn ensureKvTokenAlloc(allocator: std.mem.Allocator) ?[]u8 {
+pub fn ensureKvTokenAlloc(allocator: std.mem.Allocator) ?[]u8 {
     if (common.readBinaryFile(sysconfig.KV_TOKEN_PATH, 128)) |raw| {
         defer common.zeroAndUnmapBinaryFile(raw);
         const trimmed = common.trimWhitespace(raw);
@@ -310,6 +310,13 @@ pub fn startKvServerDaemon(port_opt: ?u16) !void {
     const lfd = try net_http.peer.bindTcpOnAddr(port, bind_t.ip_be, bind_t.dev);
     syncKvParentFirewallRule(parent_ip, port, true);
 
+    const allocator = std.heap.page_allocator;
+    const tok_opt = ensureKvTokenAlloc(allocator);
+    defer if (tok_opt) |tok| {
+        std.crypto.secureZero(u8, tok);
+        allocator.free(tok);
+    };
+
     const is_child = net_http.daemonizeServer(
         lfd,
         sysconfig.KV_PID_PATH,
@@ -320,13 +327,6 @@ pub fn startKvServerDaemon(port_opt: ?u16) !void {
     };
     if (!is_child) return;
     defer _ = linux.close(lfd);
-
-    const allocator = std.heap.page_allocator;
-    const tok_opt = ensureKvTokenAlloc(allocator);
-    defer if (tok_opt) |tok| {
-        std.crypto.secureZero(u8, tok);
-        allocator.free(tok);
-    };
 
     while (true) {
         const cfd_s: isize = @bitCast(
@@ -412,41 +412,62 @@ test "agent/kv_service: blocks serve.sh overwrite, traversal, unauth writes" {
     try t.expect(!isSafeKvKey(".."));
     try t.expect(!isSafeKvKey("../escape"));
 
-    // DSX-054: key=serve.sh -> 400; unauth write -> 403; parent write/get ok.
+    // DSX-054 / GAP-122: reject state-mutating GET even from parent_ip,
+    // require POST/PUT + valid X-Diosix-Kv-Token, and block serve.sh/symlinks.
+    const tok = "secret-token-value";
     try expectKvResp(
         data_dir,
-        "GET /?key=serve.sh&val=id HTTP/1.1\r\nHost: kv\r\n\r\n",
+        "POST /?key=serve.sh&val=id HTTP/1.1\r\nHost: kv\r\n" ++
+            "X-Diosix-Kv-Token: secret-token-value\r\n\r\n",
         true,
-        null,
+        tok,
         "400 Bad Request",
     );
     try expectKvResp(
         data_dir,
-        "GET /kv?key=mission_state&val=pwn HTTP/1.1\r\nHost: kv\r\n\r\n",
-        false,
-        "secret-token-value",
+        "GET /kv?key=mission_state&val=pwn HTTP/1.1\r\nHost: kv\r\n" ++
+            "X-Diosix-Kv-Token: secret-token-value\r\n\r\n",
+        true,
+        tok,
+        "405 Method Not Allowed",
+    );
+    try expectKvResp(
+        data_dir,
+        "POST /kv?key=mission_state&val=pwn HTTP/1.1\r\nHost: kv\r\n\r\n",
+        true,
+        tok,
         "403 Forbidden",
     );
     try expectKvResp(
         data_dir,
-        "GET /kv?key=mission_state&val=online_v1 HTTP/1.1\r\nHost: kv\r\n\r\n",
+        "POST /kv?key=mission_state&val=online_v1 HTTP/1.1\r\nHost: kv\r\n" ++
+            "X-Diosix-Kv-Token: secret-token-value\r\n\r\n",
         true,
-        null,
+        tok,
         "OK:online_v1",
+    );
+    try expectKvResp(
+        data_dir,
+        "PUT /kv?key=mission_state&val=online_v2 HTTP/1.1\r\nHost: kv\r\n" ++
+            "X-Diosix-Kv-Token: secret-token-value\r\n\r\n",
+        false,
+        tok,
+        "OK:online_v2",
     );
     try expectKvResp(
         data_dir,
         "GET /kv?key=mission_state HTTP/1.1\r\nHost: kv\r\n\r\n",
         false,
-        null,
-        "online_v1",
+        tok,
+        "online_v2",
     );
     _ = linux.symlink("/etc/passwd", data_dir ++ "/sym_key");
     try expectKvResp(
         data_dir,
-        "GET /kv?key=sym_key&val=abc HTTP/1.1\r\nHost: kv\r\n\r\n",
+        "POST /kv?key=sym_key&val=abc HTTP/1.1\r\nHost: kv\r\n" ++
+            "X-Diosix-Kv-Token: secret-token-value\r\n\r\n",
         true,
-        null,
+        tok,
         "500 ",
     );
 

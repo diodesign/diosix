@@ -115,7 +115,7 @@ fn disseminateImpl(
         return e;
     };
     ops.savePendingCharterFile(content);
-    const lo = @import("../../ssh.zig").parseIpv4("127.0.0.1") orelse 0;
+    const lo = common.parseIpv4("127.0.0.1") orelse 0;
     ops.postProposalToBoard(alloc, lo, port, content, parsed) catch |e| {
         common.printApiError("Post Charter proposal to local board", e);
         return e;

@@ -8,13 +8,17 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const api = @import("../../api.zig");
+const broker = @import("../broker.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 const registry = @import("../../registry.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
+const vsock_ctrl = @import("../vsock_ctrl.zig");
 const capture = @import("capture.zig");
 const prompt_mod = @import("prompt.zig");
 
@@ -64,55 +68,11 @@ fn isDsxBinaryPath(prog: []const u8) bool {
     return std.meta.stringToEnum(DsxPath, prog) != null;
 }
 
-fn hasOnlySafeReadFlags(args: []const []const u8) bool {
-    for (args) |tok| {
-        if (std.mem.eql(u8, tok, "--json") or std.mem.eql(u8, tok, "-j")) {
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
-/// Strictly restricts `run_cmd` `dsx` invocations to non-mutating inspection
-/// subcommands so prompt-injected agents cannot invoke `dsx run/stop/set-key`.
+/// Strictly restricts `run_cmd` `dsx` invocations to the canonical read-only
+/// classifier in `broker.inspect.classify` (DSX-096 / GAP-102).
 pub fn isAllowedReadOnlyDsxRunArgv(argv: []const []const u8) bool {
     if (argv.len < 2 or !isDsxBinaryPath(argv[0])) return false;
-    if (prompt_mod.isReadOnlyElevatedDsxArgv(argv)) return true;
-    const Top = enum { list, ps, ls, info, agent, board, host, manifest };
-    const top = std.meta.stringToEnum(Top, argv[1]) orelse return false;
-    return switch (top) {
-        .list, .ps, .ls => hasOnlySafeReadFlags(argv[2..]),
-        .info => blk: {
-            if (argv.len == 2) break :blk true;
-            if (argv.len == 3) {
-                break :blk hasOnlySafeReadFlags(argv[2..]) or
-                    common.isValidVmIdentifier(argv[2]);
-            }
-            if (argv.len == 4) {
-                break :blk common.isValidVmIdentifier(argv[2]) and
-                    hasOnlySafeReadFlags(argv[3..]);
-            }
-            break :blk false;
-        },
-        .agent => blk: {
-            if (argv.len < 3) break :blk false;
-            const Sub = enum { status, models, quota, skills };
-            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
-            break :blk hasOnlySafeReadFlags(argv[3..]);
-        },
-        .board => blk: {
-            if (argv.len < 3) break :blk false;
-            const Sub = enum { list, ls, status };
-            _ = std.meta.stringToEnum(Sub, argv[2]) orelse break :blk false;
-            break :blk hasOnlySafeReadFlags(argv[3..]);
-        },
-        .host => argv.len >= 3 and std.mem.eql(u8, argv[2], "info") and
-            hasOnlySafeReadFlags(argv[3..]),
-        .manifest => argv.len == 4 and
-            std.mem.eql(u8, argv[2], "show") and
-            std.mem.eql(u8, argv[3], "--hv"),
-    };
+    return broker.inspect.classify(argv[1..]) != null;
 }
 
 pub fn validateArgvExec(
@@ -152,6 +112,16 @@ pub fn runExecvCmdCaptured(
             "",
             "exec argv rejected by policy",
         );
+    }
+
+    if (isDsxBinaryPath(argv_slice[0]) and !builtin.is_test and
+        linux.geteuid() != 0)
+    {
+        if (broker.inspect.classify(argv_slice[1..]) == .needs_root) {
+            if (broker.client.isSocketPresent()) {
+                return broker.client.inspectDsx(allocator, argv_slice[1..]);
+            }
+        }
     }
 
     var c_ptrs: [MAX_ARGV_ITEMS + 2:null]?[*:0]const u8 = @splat(null);
@@ -219,8 +189,147 @@ pub fn sanitizeKvValue(raw: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
+pub fn parseKvTokenFromCtrlJsonAlloc(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+) ?[]u8 {
+    const Resp = struct {
+        ok: bool = false,
+        kv_token: []const u8 = "",
+    };
+    const p = std.json.parseFromSlice(Resp, allocator, raw_json, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
+    defer p.deinit();
+    if (!p.value.ok or p.value.kv_token.len < 16 or
+        !isSafeKvToken(p.value.kv_token)) return null;
+    return allocator.dupe(u8, p.value.kv_token) catch null;
+}
+
+fn queryChildCtrlRawAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    vm_name: []const u8,
+    ctrl_op: []const u8,
+) ?[]u8 {
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        var res = broker.client.childCtrl(allocator, vm_name, ctrl_op, "");
+        defer {
+            if (res.stdout.len > 0) std.crypto.secureZero(u8, res.stdout);
+            res.deinit(allocator);
+        }
+        if (!res.ok) return null;
+        return allocator.dupe(u8, res.stdout) catch null;
+    }
+    const op = std.meta.stringToEnum(vsock_ctrl.CtrlOp, ctrl_op) orelse
+        return null;
+    const cid = vsock_ctrl.resolvePermittedChildCid(client, vm_name) catch
+        return null;
+    return vsock_ctrl.sendChildCtrlRpcToCid(
+        allocator,
+        client,
+        cid,
+        .{ .op = op },
+    ) catch null;
+}
+
+fn fetchChildKvTokenAlloc(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    vm_name: []const u8,
+) ?[]u8 {
+    for ([_][]const u8{ "status", "kv_start" }) |op_s| {
+        const raw = queryChildCtrlRawAlloc(
+            allocator,
+            client,
+            vm_name,
+            op_s,
+        ) orelse continue;
+        defer {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+        }
+        if (parseKvTokenFromCtrlJsonAlloc(allocator, raw)) |tok| return tok;
+    }
+    return null;
+}
+
+/// Sends an authenticated `POST` to a child KV service with
+/// `X-Diosix-Kv-Token` (GAP-122).
+pub fn httpPostKvWithToken(
+    allocator: std.mem.Allocator,
+    ip_be: u32,
+    port: u16,
+    path: []const u8,
+    token: []const u8,
+    max_resp: usize,
+) !net_http.HttpResponse {
+    if (path.len == 0 or net_http.hasControlOrWhitespace(path) or
+        token.len == 0 or net_http.hasControlOrCrlf(token))
+    {
+        return error.InvalidHttpHeader;
+    }
+    const stype = linux.SOCK.STREAM | linux.SOCK.CLOEXEC;
+    const fd_s: isize = @bitCast(linux.socket(linux.AF.INET, stype, 0));
+    if (fd_s < 0) return error.SocketFailed;
+    const fd: i32 = @intCast(fd_s);
+    defer _ = linux.close(fd);
+    net_http.setSocketTimeouts(fd, 15);
+    var addr: linux.sockaddr.in = .{
+        .family = linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = ip_be,
+        .zero = @splat(0),
+    };
+    const cs: isize = @bitCast(
+        linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)),
+    );
+    if (cs < 0) return error.ConnectFailed;
+
+    var host_buf: [16]u8 = undefined;
+    const host_ip = net_http.formatIpv4(ip_be, &host_buf);
+    const req_hdr = try allocator.print(
+        "POST {s} HTTP/1.1\r\nHost: {s}:{d}\r\nX-Diosix-Kv-Token: {s}\r\n" ++
+            "Content-Length: 0\r\nConnection: close\r\n\r\n",
+        .{ path, host_ip, port, token },
+    );
+    defer {
+        std.crypto.secureZero(u8, req_hdr);
+        allocator.free(req_hdr);
+    }
+    try net_http.writeAllFd(fd, req_hdr);
+
+    const frame = net_http.readHttpFrame(
+        allocator,
+        fd,
+        max_resp,
+        false,
+        15,
+        15,
+    ) catch |e| return if (e == error.InvalidHttpRequest)
+        error.InvalidHttpResponse
+    else
+        e;
+    defer allocator.free(frame.buf);
+    const st = try net_http.parseHttpStatusLine(frame.buf[0..frame.hdr_end]);
+    const raw_body = frame.buf[frame.hdr_end + 4 ..];
+    const end_idx: usize = if (frame.content_len_opt) |cl| blk: {
+        if (raw_body.len < cl) return error.TruncatedHttpBody;
+        break :blk cl;
+    } else blk: {
+        if (raw_body.len > max_resp) return error.ResponseTooLarge;
+        break :blk raw_body.len;
+    };
+    return .{
+        .status = st,
+        .body = try allocator.dupe(u8, raw_body[0..end_idx]),
+    };
+}
+
 pub fn runSyncHttp(
     allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
     from_vm: []const u8,
     to_vm: []const u8,
     port: u16,
@@ -255,29 +364,31 @@ pub fn runSyncHttp(
     const val = sanitizeKvValue(get_resp.body, &clean_buf);
     if (val.len == 0 or std.mem.eql(u8, val, "NOT_FOUND")) return true;
 
+    const kv_tok = fetchChildKvTokenAlloc(allocator, client, to_vm) orelse
+        return false;
+    defer {
+        std.crypto.secureZero(u8, kv_tok);
+        allocator.free(kv_tok);
+    }
+
     const put_path = allocator.print(
         "/kv?key={s}&val={s}",
         .{ key, val },
     ) catch return false;
     defer allocator.free(put_path);
-    const put_resp = net_http.httpClientRequest(
+    const put_resp = httpPostKvWithToken(
         allocator,
         to_ip,
         port,
-        "GET",
         put_path,
-        null,
-        "",
+        kv_tok,
         MAX_KV_VAL_BYTES,
     ) catch return false;
     defer put_resp.deinit(allocator);
     return put_resp.status < 400;
 }
 
-pub fn isProtectedGuestEntry(e: registry.GuestRegistryEntry) bool {
-    return e.confidential or e.steward or e.standby_root or
-        std.mem.eql(u8, e.trust, "trusted");
-}
+pub const isProtectedGuestEntry = registry.isProtectedGuestEntry;
 
 /// Returns true only when `tgt` is a live, unprotected workload VM.
 pub fn isChildControlTargetPermitted(
@@ -344,27 +455,11 @@ test "agent/autonomy/exec: rejects shells, wget, apk, and mutating dsx argv" {
     try t.expect(isSafeKvToken("mission_state"));
 
     const stop_reg =
-        \\[[guest]]
-        \\cid = 2
-        \\name = "kv-1"
-        \\status = "running"
-        \\[[guest]]
-        \\cid = 3
-        \\name = "vault"
-        \\confidential = true
-        \\[[guest]]
-        \\cid = 4
-        \\name = "stw"
-        \\steward = true
-        \\[[guest]]
-        \\cid = 5
-        \\name = "stby"
-        \\standby_root = true
-        \\[[guest]]
-        \\cid = 6
-        \\name = "drv"
-        \\trust = "trusted"
-    ;
+        "[[guest]]\ncid = 2\nname = \"kv-1\"\nstatus = \"running\"\n" ++
+        "[[guest]]\ncid = 3\nname = \"vault\"\nconfidential = true\n" ++
+        "[[guest]]\ncid = 4\nname = \"stw\"\nsteward = true\n" ++
+        "[[guest]]\ncid = 5\nname = \"stby\"\nstandby_root = true\n" ++
+        "[[guest]]\ncid = 6\nname = \"drv\"\ntrust = \"trusted\"\n";
     try t.expectEqual(
         @as(?bool, null),
         isStopTargetPermitted(stop_reg, "none"),
@@ -381,16 +476,20 @@ test "agent/autonomy/exec: rejects shells, wget, apk, and mutating dsx argv" {
         try t.expect(!isChildControlTargetPermitted(stop_reg, nm));
     }
 
-    const ro = prompt_mod.isReadOnlyElevatedDsxArgv;
-    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--json" }));
-    try t.expect(ro(&.{ "/usr/bin/dsx", "tripwire", "events", "--json" }));
-    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--check" }));
-    try t.expect(ro(&.{ "/usr/sbin/dsx", "charter", "status", "--json" }));
-    try t.expect(ro(&.{ "/usr/sbin/dsx", "swarm", "resources", "--json" }));
-    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--init" }));
-    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--periodic" }));
-    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "ids", "--scan" }));
-    try t.expect(!ro(&.{ "/usr/sbin/dsx", "charter", "status", "--file" }));
-    try t.expect(!ro(&.{ "/usr/sbin/dsx", "host", "poweroff" }));
-    try t.expect(!ro(&.{ "/bin/sh", "-c", "id" }));
+    // GAP-122: kv_token parsing and authenticated POST header validation.
+    const tok_ok = parseKvTokenFromCtrlJsonAlloc(
+        t.allocator,
+        "{\"ok\":true,\"op\":\"kv_start\"," ++
+            "\"kv_token\":\"0123456789abcdef0123456789abcdef\"}\n",
+    ).?;
+    defer t.allocator.free(tok_ok);
+    try t.expectEqualStrings("0123456789abcdef0123456789abcdef", tok_ok);
+    try t.expect(parseKvTokenFromCtrlJsonAlloc(
+        t.allocator,
+        "{\"ok\":false,\"kv_token\":\"0123456789abcdef0123456789abcdef\"}",
+    ) == null);
+    try t.expectError(
+        error.InvalidHttpHeader,
+        httpPostKvWithToken(t.allocator, 0x0100007f, 8088, "/kv", "", 1024),
+    );
 }

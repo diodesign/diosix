@@ -55,7 +55,7 @@ fn printDnsUsage() void {
         \\  serve [--bind IP] [--dev IF] [--port 53] [--daemon]
         \\  status [--json]                           Show DNS stats & upstream
         \\  policy [<vm|cid|*>] [--json]              Show domain allowlists
-        \\  allow <vm|cid|*> <*|none|csv> [--json]    Set child allowlist
+        \\  allow <vm|cid|*> <none|csv> [--json]      Set child allowlist
         \\  canary <--list|--add D|--remove D>        Manage canary domains
         \\  query <domain> [--server IP] [--tcp]      Test live DNS resolution
         \\
@@ -117,6 +117,19 @@ fn cmdStatus(allocator: std.mem.Allocator, json_mode: bool) void {
     }
 }
 
+/// Rejects wildcard `"*"` tokens in DNS allowlists upfront (`DSX-042`) so
+/// operators never save a rule that child VMs fail closed on at query time.
+pub fn validateAllowlistCsv(csv_raw: []const u8) !void {
+    const csv = common.trimWhitespace(csv_raw);
+    if (csv.len == 0) return error.InvalidPolicyRule;
+    if (std.mem.eql(u8, csv, "*")) return error.WildcardAllowlistDenied;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |tok_raw| {
+        const tok = common.trimWhitespace(tok_raw);
+        if (std.mem.eql(u8, tok, "*")) return error.WildcardAllowlistDenied;
+    }
+}
+
 fn cmdAllow(
     allocator: std.mem.Allocator,
     args: []const [*:0]const u8,
@@ -145,12 +158,26 @@ fn cmdAllow(
         pos_count += 1;
     }
     const tgt = target orelse {
-        common.printStr("Usage: dsx dns allow <vm|cid|*> <*|none|csv>\n");
+        common.printStr("Usage: dsx dns allow <vm|cid|*> <none|csv>\n");
         common.failExit();
         return;
     };
     const domains = csv orelse {
-        common.printStr("Usage: dsx dns allow <vm|cid|*> <*|none|csv>\n");
+        common.printStr("Usage: dsx dns allow <vm|cid|*> <none|csv>\n");
+        common.failExit();
+        return;
+    };
+    validateAllowlistCsv(domains) catch |err| {
+        switch (err) {
+            error.WildcardAllowlistDenied => common.printStr(
+                "Error: Wildcard '*' DNS allowlist is denied (DSX-042); " ++
+                    "child VMs require explicit domain allowlists " ++
+                    "(e.g. 'alpinelinux.org') or 'none'.\n",
+            ),
+            error.InvalidPolicyRule => common.printStr(
+                "Error: DNS allowlist cannot be empty.\n",
+            ),
+        }
         common.failExit();
         return;
     };
@@ -357,7 +384,7 @@ pub fn cmdDns(
     }
 }
 
-test "dns: all submodules compile cleanly" {
+test "dns: all submodules compile and wildcard allowlist fails closed" {
     _ = cache;
     _ = canary_cli;
     _ = fanout;
@@ -370,5 +397,21 @@ test "dns: all submodules compile cleanly" {
     _ = store;
     _ = transport;
     _ = server;
+    const t = std.testing;
+    try t.expectError(
+        error.WildcardAllowlistDenied,
+        validateAllowlistCsv("*"),
+    );
+    try t.expectError(
+        error.WildcardAllowlistDenied,
+        validateAllowlistCsv(" * "),
+    );
+    try t.expectError(
+        error.WildcardAllowlistDenied,
+        validateAllowlistCsv("alpinelinux.org,*"),
+    );
+    try t.expectError(error.InvalidPolicyRule, validateAllowlistCsv("   "));
+    try validateAllowlistCsv("none");
+    try validateAllowlistCsv("alpinelinux.org,*.example.com");
     std.testing.refAllDecls(@This());
 }

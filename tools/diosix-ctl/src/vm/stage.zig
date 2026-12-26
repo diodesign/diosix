@@ -32,7 +32,6 @@ const ImageAlias = enum {
     @"guest-shim.bin",
     @"diosix-guest-shim.elf",
     cli,
-    desktop,
     steward,
     @"steward.elf",
     default,
@@ -69,29 +68,25 @@ pub fn resolveElfImage(elf_path: []const u8) error{OutOfMemory}!?[]u8 {
     if (std.meta.stringToEnum(ImageAlias, elf_path)) |alias| {
         switch (alias) {
             .cli => query = "linux-cli.elf",
-            .desktop => query = "linux-desktop.elf",
             .@"guest-shim",
             .@"guest-shim.elf",
             .@"guest-shim.bin",
             .@"diosix-guest-shim.elf",
             => {
-                for (sysconfig.GUEST_SHIM_PATHS) |shim_cand| {
-                    if (readBinaryFile(shim_cand, MAX_ELF_FILE_SIZE)) |data| {
-                        return data;
-                    } else |_| {}
-                }
+                if (readBinaryFile(
+                    sysconfig.GUEST_SHIM_PATH,
+                    MAX_ELF_FILE_SIZE,
+                )) |data| {
+                    return data;
+                } else |_| {}
             },
             else => {
-                const default_paths = [_][]const u8{
-                    loader.DEFAULT_GUEST_IMAGE_PATH,
-                    sysconfig.LEGACY_GUEST_IMAGE_PATH,
-                    loader.FALLBACK_GUEST_IMAGE_PATH,
-                };
-                for (default_paths) |cand| {
-                    if (readBinaryFile(cand, MAX_ELF_FILE_SIZE)) |data| {
-                        return data;
-                    } else |_| {}
-                }
+                if (readBinaryFile(
+                    sysconfig.DEFAULT_GUEST_IMAGE_PATH,
+                    MAX_ELF_FILE_SIZE,
+                )) |data| {
+                    return data;
+                } else |_| {}
             },
         }
     }
@@ -299,11 +294,7 @@ pub fn checkChildResourceQuota(
         info.pcpu_quota_pct
     else
         100;
-    const min_ret: usize = @min(
-        pcpu_q -| 1,
-        api.DEFAULT_RETAINED_PCPU_PCT,
-    );
-    const max_pcpu: usize = pcpu_q -| min_ret;
+    const max_pcpu: usize = (pcpu_q * api.MAX_CHILD_PCPU_QUOTA_PCT) / 100;
     const del_pcpu: usize = @min(@as(usize, info.delegated_pcpu_pct), max_pcpu);
     const avail_pcpu: usize = max_pcpu -| del_pcpu;
     const eff_pcpu: usize = if (req_pcpu_pct > 0)
@@ -383,6 +374,9 @@ test "vm_stage: resolveRunDisk, copyDomainFields, aliases & pubkey" {
     try std.testing.expectEqual(
         ImageAlias.@"steward.elf",
         std.meta.stringToEnum(ImageAlias, "steward.elf").?,
+    );
+    try std.testing.expect(
+        std.meta.stringToEnum(ImageAlias, "desktop") == null,
     );
 
     var strings = OwnedStrings.init(std.testing.allocator);

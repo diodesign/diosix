@@ -20,7 +20,7 @@ const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 const printErr = ops.printErr;
 
-const ManifestSubcommand = enum { show, validate, prune, set, resolve, route };
+const ManifestSubcommand = enum { show, validate, prune, set, resolve };
 const ManifestResolveOption = enum { @"--manifest", @"-m" };
 
 fn isSystemManifestText(content: []const u8) bool {
@@ -29,8 +29,7 @@ fn isSystemManifestText(content: []const u8) bool {
         const line = common.trimWhitespace(raw);
         if (line.len == 0 or line[0] == '#') continue;
         if (std.mem.eql(u8, line, "[system]") or
-            std.mem.startsWith(u8, line, "[domains.") or
-            std.mem.startsWith(u8, line, "[subtrees."))
+            std.mem.startsWith(u8, line, "[domains."))
         {
             return true;
         }
@@ -183,7 +182,7 @@ fn cmdManifestImpl(
                 .{target_cid},
             );
         },
-        .resolve, .route => {
+        .resolve => {
             if (args.len < 2) {
                 printFmt(
                     "Usage: {s} manifest resolve <service_alias> " ++
@@ -235,8 +234,12 @@ test "manifest/cmd: subcommand enums & comment-insensitive [system] check" {
         ManifestSubcommand.prune,
         std.meta.stringToEnum(ManifestSubcommand, "prune").?,
     );
+    try std.testing.expect(
+        std.meta.stringToEnum(ManifestSubcommand, "route") == null,
+    );
     try std.testing.expect(!isSystemManifestText(
         "# [system] mentioned in comment\n[vm]\nname = \"w1\"\n",
     ));
+    try std.testing.expect(!isSystemManifestText("[subtrees.legacy]\n"));
     try std.testing.expect(isSystemManifestText("[system]\nversion = \"1\"\n"));
 }

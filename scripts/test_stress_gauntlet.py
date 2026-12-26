@@ -408,7 +408,7 @@ def run_stress1(rc_text, secrets):
             'mode = "swarm"\n'
             "EOF\n"
             "dsx charter keygen && dsx charter sign --file /tmp/q.toml && "
-            "dsx charter deploy --file /tmp/q.toml --json\n"
+            "dsx charter deploy --file /tmp/q.toml --trust-first-seal --json\n"
         )
         r_seal = vm.run("Seal 2-of-3 Charter", seal_cmd)
         assert r_seal.returncode == 0, r_seal.stderr
@@ -676,7 +676,7 @@ def run_stress2(rc_text, secrets):
             'text = "On topic=alert for app-chained, call hold_vm mode=jail."\n'
             "EOF\n"
             "dsx charter keygen && dsx charter sign --file /tmp/s2.toml && "
-            "dsx charter deploy --file /tmp/s2.toml\n"
+            "dsx charter deploy --file /tmp/s2.toml --trust-first-seal\n"
         )
         assert vm.run("Deploy SecOps Charter", setup).returncode == 0
 
@@ -1157,7 +1157,7 @@ def run_stress5(rc_text, secrets):
             'summary = "Report impossible token SLA without thrashing"\n'
             "EOF\n"
             "dsx charter keygen && dsx charter sign --file /tmp/c1.toml && "
-            "dsx charter deploy --file /tmp/c1.toml\n"
+            "dsx charter deploy --file /tmp/c1.toml --trust-first-seal\n"
         )
         assert vm.run("Deploy Breached v1 Charter", c1).returncode == 0
 
@@ -1270,10 +1270,10 @@ def run_stress5(rc_text, secrets):
 
 
 def run_stress6(rc_text, secrets):
-    """Stress 6: 3-Host Byzantine Swarm, Key Rotation K1->K2 & Epoch Fence."""
+    """Stress 6: 3-Host Byzantine Swarm, Immutable Principal Key & Fence."""
     hdr = "=" * 68
     print(
-        f"\n{hdr}\nSTRESS 6: 3-Host Swarm & Key Rotation K1->K2\n{hdr}",
+        f"\n{hdr}\nSTRESS 6: 3-Host Swarm & Immutable Principal Key\n{hdr}",
         flush=True,
     )
     sw = FrameSwitch()
@@ -1342,7 +1342,8 @@ def run_stress6(rc_text, secrets):
             'health_expect = "SHARD_OK"\n'
             "EOF\n"
             "dsx charter sign --file /tmp/v1.toml --key /tmp/k1.priv && "
-            "dsx charter deploy --file /tmp/v1.toml --json\n"
+            "dsx charter deploy --file /tmp/v1.toml --trust-first-seal "
+            "--json\n"
         )
         assert h1.run("Seal v1 Signed with K1 on s6h1", prep_k1).returncode == 0
         pub_h1 = h1.ssh("cat /var/lib/diosix/keys/swarm_mldsa87.pub").stdout.strip()
@@ -1421,66 +1422,63 @@ def run_stress6(rc_text, secrets):
             "403" in r_rg.stdout and "invalid_peer_signature" in r_rg.stdout
         ), combined_out(r_rg)
 
-        # Principal Key Rotation K1 -> K2 via --rotate-from; mismatch + v3.
-        rot_cmd = (
+        # GAP-103 Option B: Sealed Principal key K1 is immutable in M-mode.
+        # Verify removed --rotate-from flag and alternate-key K2 charter are
+        # both rejected, while K1-signed v2 advances cleanly across all hosts.
+        r_rot_flag = h1.run(
+            "Verify Removed --rotate-from Flag Rejected",
+            "sed 's/version = 1/version = 2/' /tmp/v1.toml > /tmp/v2_k2.toml "
+            "&& dsx charter sign --file /tmp/v2_k2.toml --key /tmp/k2.priv "
+            "--rotate-from /tmp/k1.priv",
+        )
+        expect_denied(r_rot_flag, "removed --rotate-from")
+
+        alt_k2_cmd = (
+            "sed 's/version = 1/version = 2/' /tmp/v1.toml > /tmp/v2_k2.toml "
+            "&& dsx charter sign --file /tmp/v2_k2.toml --key /tmp/k2.priv && "
+            "dsx swarm propose --file /tmp/v2_k2.toml --json"
+        )
+        r_k2_prop = h1.run("Reject Alternate Key K2 v2 Proposal", alt_k2_cmd)
+        k2_j = json.loads(r_k2_prop.stdout.strip().splitlines()[-1])
+        assert k2_j["local_allowed"] is False, r_k2_prop.stdout
+        expect_denied(
+            h1.run(
+                "Reject Alternate Key K2 v2 Deploy",
+                "dsx charter deploy -f /tmp/v2_k2.toml",
+            ),
+            "alternate K2 deploy",
+        )
+
+        v2_k1_cmd = (
             "sed 's/version = 1/version = 2/' /tmp/v1.toml > /tmp/v2.toml && "
-            "dsx charter sign --file /tmp/v2.toml --key /tmp/k2.priv "
-            "--rotate-from /tmp/k1.priv && "
+            "dsx charter sign --file /tmp/v2.toml --key /tmp/k1.priv && "
             "dsx swarm propose --file /tmp/v2.toml --json"
         )
-        r_rot = h1.run("Rotate Principal Key K1 -> K2", rot_cmd)
-        assert r_rot.returncode == 0, combined_out(r_rot)
-        rot_j = json.loads(r_rot.stdout.strip().splitlines()[-1])
-        assert rot_j["local_allowed"] is True, rot_j
-        assert rot_j["hosts_accepting"] == 3, rot_j
+        r_v2 = h1.run("Propose K1-Signed v2 Across Fleet", v2_k1_cmd)
+        assert r_v2.returncode == 0, combined_out(r_v2)
+        v2_j = json.loads(r_v2.stdout.strip().splitlines()[-1])
+        assert v2_j["local_allowed"] is True, v2_j
+        assert v2_j["hosts_accepting"] == 3, v2_j
 
         r_d1 = h1.run(
-            "Deploy v2 (K2) on s6h1", "dsx charter deploy -f /tmp/v2.toml"
+            "Deploy v2 (K1) on s6h1", "dsx charter deploy -f /tmp/v2.toml"
         )
         assert r_d1.returncode == 0, combined_out(r_d1)
         r_d2 = h2.run(
-            "Deploy v2 (K2) on s6h2",
+            "Deploy v2 (K1) on s6h2",
             "dsx charter deploy -f /run/diosix/charter/pending.toml",
         )
         assert r_d2.returncode == 0, combined_out(r_d2)
-
-        # s6h3 still sealed with K1 MUST fail principal_mismatch against s6h1.
-        r_mis = h3.run(
-            "Verify Stale K1 Host Join Rejected",
-            "dsx swarm join 10.0.2.11",
-        )
-        expect_denied(r_mis, "principal_mismatch")
-
         r_d3 = h3.run(
-            "Deploy v2 (K2) on s6h3",
+            "Deploy v2 (K1) on s6h3",
             "dsx charter deploy -f /run/diosix/charter/pending.toml",
         )
         assert r_d3.returncode == 0, combined_out(r_d3)
-        r_rj2 = h2.run("Re-Join s6h2 Post-K2", "dsx swarm join 10.0.2.11")
-        assert r_rj2.returncode == 0
-        r_rj3 = h3.run("Re-Join s6h3 Post-K2", "dsx swarm join 10.0.2.11")
-        assert r_rj3.returncode == 0
         for vm in vms:
             r_cst = vm.run(
                 f"Verify v2 on {vm.tag}", "dsx charter status --json"
             )
             assert json.loads(r_cst.stdout)["mission_version"] == 2
-
-        bad_v3 = (
-            "sed 's/version = 1/version = 3/' /tmp/v1.toml > /tmp/v3.toml && "
-            "dsx charter sign --file /tmp/v3.toml --key /tmp/k1.priv && "
-            "dsx swarm propose --file /tmp/v3.toml --json"
-        )
-        r_b3 = h1.run("Reject Retired K1 v3 Proposal", bad_v3)
-        b3_j = json.loads(r_b3.stdout.strip().splitlines()[-1])
-        assert b3_j["local_allowed"] is False, r_b3.stdout
-        expect_denied(
-            h1.run(
-                "Reject Deploy Retired K1 v3",
-                "dsx charter deploy -f /tmp/v3.toml",
-            ),
-            "retired K1 deploy",
-        )
 
         # Poweroff s6h3 & verify 409 stale_failover_epoch fencing on replay.
         peers_h2 = json.loads(h2.ssh("cat /run/diosix/swarm-peers.json").stdout)

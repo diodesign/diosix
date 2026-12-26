@@ -422,4 +422,59 @@ test "GAP-010: SEAL_MISSION syncs custom Steward quorum and standby counts" {
     try t.expectEqual(@as(u16, 4), c_snap.quorum_required);
     try t.expectEqual(@as(u16, 5), c_snap.quorum_total);
     try t.expectEqual(@as(u16, 2), c_snap.standby_replicas);
+
+    // Non-jailed non-Steward non-voting leaf reads ONLY the public
+    // cryptographic anchor; all governance/tally/quorum fields stay zero.
+    const leaf = try spawnTestMissionGuest(alloc, false, root, 32);
+    defer leaf.deinit();
+    leaf.has_voting_stake = false;
+    var lvc = vcore.VirtualCore.init(0, leaf, 0x8000_0000, 0, .normal);
+
+    const out = try alloc.create(interface.MissionArgs);
+    defer alloc.destroy(out);
+    out.* = .{};
+    @memset(&out.charter_hash, 0xee);
+    try writeTestMission(leaf, out);
+
+    mission.handleSealMission(&lvc, &ctx, 0x8000_0000, 0);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
+    try leaf.space.copyFromGuest(std.mem.asBytes(out), 0x8000_0000);
+    try t.expectEqual(@as(u8, 1), out.is_sealed);
+    try t.expectEqual(@as(u8, 1), out.has_pubkey);
+    try t.expectEqual(@as(u32, 1), out.version);
+    try t.expectEqualSlices(u8, &m_box.charter_hash, &out.charter_hash);
+    try t.expectEqualSlices(
+        u8,
+        &m_box.principal_pubkey,
+        &out.principal_pubkey,
+    );
+    try t.expectEqual(@as(u32, 0), out.stake_quorum_pct);
+    try t.expectEqual(@as(u32, 0), out.max_stepdown_pct);
+    try t.expectEqual(@as(u16, 0), out.quorum_required);
+    try t.expectEqual(@as(u16, 0), out.quorum_total);
+    try t.expectEqual(@as(u16, 0), out.standby_replicas);
+    try t.expectEqual(@as(u64, 0), out.eligible_stake_pages);
+
+    // Root still receives full governance/quorum view.
+    mission.handleSealMission(&rvc, &ctx, 0x8000_0000, 0);
+    try t.expectEqual(@as(usize, 0), ctx[a0i]);
+    try root.space.copyFromGuest(std.mem.asBytes(out), 0x8000_0000);
+    try t.expectEqual(@as(u32, 67), out.stake_quorum_pct);
+    try t.expectEqual(@as(u16, 4), out.quorum_required);
+    try t.expectEqual(@as(u16, 5), out.quorum_total);
+
+    // Non-Steward leaf is still denied SEAL_CHARTER (isSelfVerifiedSteward).
+    const denied_r: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
+    charter.handleSealCharter(&lvc, &ctx, 0x8000_0000, 0);
+    try t.expectEqual(denied_r, ctx[a0i]);
+
+    // Jailed leaf is strictly denied even the read-only anchor.
+    @atomicStore(
+        u8,
+        &leaf.containment_mode,
+        @backingInt(interface.ContainmentMode.jail),
+        .release,
+    );
+    mission.handleSealMission(&lvc, &ctx, 0x8000_0000, 0);
+    try t.expectEqual(denied_r, ctx[a0i]);
 }

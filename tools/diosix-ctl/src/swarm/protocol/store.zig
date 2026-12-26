@@ -1,4 +1,4 @@
-// Swarm Peer Store Persistence, Workload Sharding & Proposal-Bound Tally.
+// Swarm Peer Store Persistence, Workload Sharding & Fleet Stake Summary.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -138,11 +138,6 @@ pub fn upsertPeerRecordAtPath(
         defer allocator.free(pp_e);
         const cs_e = try common.escapeJsonAlloc(allocator, r.charter_sha384);
         defer allocator.free(cs_e);
-        const vh_e = try common.escapeJsonAlloc(
-            allocator,
-            r.voted_proposal_hash,
-        );
-        defer allocator.free(vh_e);
         const es_e = try common.escapeJsonAlloc(allocator, r.enroll_sig);
         defer allocator.free(es_e);
         const sg_e = try common.escapeJsonAlloc(allocator, r.signature);
@@ -151,7 +146,6 @@ pub fn upsertPeerRecordAtPath(
             "{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
                 "\"endpoint\":\"{s}\",\"principal_pubkey\":\"{s}\"," ++
                 "\"charter_version\":{d},\"charter_sha384\":\"{s}\"," ++
-                "\"voted_proposal_hash\":\"{s}\"," ++
                 "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
                 "\"rejected_stake_pages\":{d},\"last_seen_ts\":{d}," ++
                 "\"local_seen_ts\":{d},\"failover_epoch\":{d}," ++
@@ -163,7 +157,6 @@ pub fn upsertPeerRecordAtPath(
                 pp_e,
                 r.charter_version,
                 cs_e,
-                vh_e,
                 r.eligible_stake_pages,
                 r.approved_stake_pages,
                 r.rejected_stake_pages,
@@ -295,13 +288,12 @@ pub fn aggregateFleetTallyAtPath(
     client: *api.DiosixClient,
     peers_path: []const u8,
     self_pubkey_hex: []const u8,
-    proposal_hash: ?[api.CHARTER_HASH_LEN]u8,
     now_ts: i64,
 ) FleetTally {
     var tally = FleetTally{};
     var expected_pk_hex_buf: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
     var expected_pk_hex: ?[]const u8 = null;
-    if (client.getMission(proposal_hash)) |m| {
+    if (client.getMission(null)) |m| {
         tally.eligible_stake_pages +|= m.eligible_stake_pages;
         tally.approved_stake_pages +|= m.approved_stake_pages;
         tally.rejected_stake_pages +|= m.rejected_stake_pages;
@@ -312,12 +304,6 @@ pub fn aggregateFleetTallyAtPath(
             );
         }
     } else |_| {}
-
-    var prop_hex_buf: [api.CHARTER_HASH_LEN * 2]u8 = undefined;
-    const prop_hex_opt: ?[]const u8 = if (proposal_hash) |ph|
-        common.bytesToHex(&ph, &prop_hex_buf)
-    else
-        null;
 
     const parsed = loadPeersAtPathAlloc(allocator, peers_path) catch
         return tally;
@@ -349,19 +335,8 @@ pub fn aggregateFleetTallyAtPath(
         );
         tally.live_hosts += 1;
         tally.eligible_stake_pages +|= clamped.eligible;
-        // DSX-059: bind remote peer approvals/rejections strictly to the
-        // signed `voted_proposal_hash` matching `proposal_hash`.
-        const vote_matches = if (prop_hex_opt) |want|
-            enroll.isValidHexOfLen(
-                p.voted_proposal_hash,
-                api.CHARTER_HASH_LEN * 2,
-            ) and std.mem.eql(u8, p.voted_proposal_hash, want)
-        else
-            p.voted_proposal_hash.len == 0;
-        if (vote_matches) {
-            tally.approved_stake_pages +|= clamped.approved;
-            tally.rejected_stake_pages +|= clamped.rejected;
-        }
+        tally.approved_stake_pages +|= clamped.approved;
+        tally.rejected_stake_pages +|= clamped.rejected;
     }
     return tally;
 }
@@ -370,19 +345,17 @@ pub fn aggregateFleetTally(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     self_pubkey_hex: []const u8,
-    proposal_hash: ?[api.CHARTER_HASH_LEN]u8,
 ) FleetTally {
     return aggregateFleetTallyAtPath(
         allocator,
         client,
         sysconfig.SWARM_PEERS_PATH,
         self_pubkey_hex,
-        proposal_hash,
         common.nowUnixSec(),
     );
 }
 
-test "DSX-012 & DSX-059: Sybil dedup, sharding & proposal_hash tally" {
+test "DSX-012 & DSX-013: Sybil dedup, sharding & fleet stake summary" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const alloc = t.allocator;
@@ -394,10 +367,6 @@ test "DSX-012 & DSX-059: Sybil dedup, sharding & proposal_hash tally" {
     defer _ = std.os.linux.unlink(lp);
 
     const now: i64 = 2000;
-    const prop_a: [api.CHARTER_HASH_LEN]u8 = @splat(0xaa);
-    const prop_b: [api.CHARTER_HASH_LEN]u8 = @splat(0xbb);
-    var prop_a_hex: [api.CHARTER_HASH_LEN * 2]u8 = undefined;
-    _ = common.bytesToHex(&prop_a, &prop_a_hex);
 
     // 1. DSX-012: mixed-case node_pubkey is rejected by upsertPeerRecordAtPath.
     try t.expectError(
@@ -410,12 +379,11 @@ test "DSX-012 & DSX-059: Sybil dedup, sharding & proposal_hash tally" {
         }, now),
     );
 
-    // 2. Insert peer voting for Proposal A.
+    // 2. Insert valid peer record.
     try upsertPeerRecordAtPath(alloc, pp, lp, .{
         .node_pubkey = "deadbeef01",
         .endpoint = "10.0.2.11:8486",
         .principal_pubkey = "1122",
-        .voted_proposal_hash = &prop_a_hex,
         .eligible_stake_pages = 100,
         .approved_stake_pages = 80,
         .rejected_stake_pages = 10,
@@ -423,51 +391,33 @@ test "DSX-012 & DSX-059: Sybil dedup, sharding & proposal_hash tally" {
         .local_seen_ts = now,
     }, now);
 
-    // 3. Even if an on-disk store contains a mixed-case duplicate, tally &
-    // sharding deduplicate and exclude self case-insensitively.
+    // 3. Tally & sharding deduplicate and exclude self case-insensitively.
     var client = api.DiosixClient.init();
     defer client.deinit();
-    const tally_a = aggregateFleetTallyAtPath(
+    const tally = aggregateFleetTallyAtPath(
         alloc,
         &client,
         pp,
         "aabbcc",
-        prop_a,
         now,
     );
-    try t.expectEqual(@as(usize, 2), tally_a.live_hosts);
-    try t.expectEqual(@as(u64, 100), tally_a.eligible_stake_pages);
-    try t.expectEqual(@as(u64, 80), tally_a.approved_stake_pages);
-    try t.expectEqual(@as(u64, 10), tally_a.rejected_stake_pages);
+    try t.expectEqual(@as(usize, 2), tally.live_hosts);
+    try t.expectEqual(@as(u64, 100), tally.eligible_stake_pages);
+    try t.expectEqual(@as(u64, 80), tally.approved_stake_pages);
+    try t.expectEqual(@as(u64, 10), tally.rejected_stake_pages);
 
-    // 4. DSX-059: querying Proposal B MUST exclude Proposal A's votes while
-    // retaining live peer eligible_stake_pages in the denominator.
-    const tally_b = aggregateFleetTallyAtPath(
-        alloc,
-        &client,
-        pp,
-        "aabbcc",
-        prop_b,
-        now,
-    );
-    try t.expectEqual(@as(usize, 2), tally_b.live_hosts);
-    try t.expectEqual(@as(u64, 100), tally_b.eligible_stake_pages);
-    try t.expectEqual(@as(u64, 0), tally_b.approved_stake_pages);
-    try t.expectEqual(@as(u64, 0), tally_b.rejected_stake_pages);
-
-    // 5. DSX-012: self-exclusion is case-insensitive.
+    // 4. DSX-012: self-exclusion is case-insensitive.
     const tally_self = aggregateFleetTallyAtPath(
         alloc,
         &client,
         pp,
         "DEADBEEF01",
-        prop_a,
         now,
     );
     try t.expectEqual(@as(usize, 1), tally_self.live_hosts);
     try t.expectEqual(@as(u64, 0), tally_self.approved_stake_pages);
 
-    // 6. DSX-013: computeLocalUnitTarget filters mismatched principal_pubkey.
+    // 5. DSX-013: computeLocalUnitTarget filters mismatched principal_pubkey.
     const shard_match = computeLocalUnitTargetAtPath(
         alloc,
         pp,

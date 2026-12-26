@@ -129,18 +129,20 @@ pub fn resolveVerifyTarget(
     active_catalog: []const catalog.CatalogEntry,
 ) VerifyTarget {
     if (catalog.findEntryInSlice(active_catalog, query)) |entry| {
-        const is_iso = std.mem.eql(u8, entry.format, "iso9660") or
-            std.mem.endsWith(u8, entry.filename, ".iso");
+        const is_media = catalog.isInstallerMediaFormat(
+            entry.format,
+            entry.filename,
+        );
         return .{
             .filename = entry.filename,
-            .base_dir = if (is_iso) iso_dir else images_dir,
+            .base_dir = if (is_media) iso_dir else images_dir,
             .pinned_digest = catalog.pinnedDigest(entry),
         };
     }
-    const is_iso = std.mem.endsWith(u8, query, ".iso");
+    const is_media = catalog.isInstallerMediaFormat("", query);
     return .{
         .filename = query,
-        .base_dir = if (is_iso) iso_dir else images_dir,
+        .base_dir = if (is_media) iso_dir else images_dir,
         .pinned_digest = null,
     };
 }
@@ -356,4 +358,14 @@ test "image/verify: DSX-018 fail-closed, O_NOFOLLOW & catalog resolution" {
     );
     try t.expectEqualStrings("/var/lib/diosix/iso", resolved.base_dir);
     try t.expect(resolved.pinned_digest != null);
+
+    const obsd = resolveVerifyTarget(
+        "openbsd",
+        "/var/lib/diosix/images",
+        "/var/lib/diosix/iso",
+        &catalog.OFFICIAL_CATALOG,
+    );
+    try t.expectEqualStrings("install79-riscv64.img", obsd.filename);
+    try t.expectEqualStrings("/var/lib/diosix/iso", obsd.base_dir);
+    try t.expect(obsd.pinned_digest != null);
 }

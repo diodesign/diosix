@@ -7,6 +7,7 @@ const std = @import("std");
 const api = @import("../../api.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const capture = @import("../../agent/autonomy/capture.zig");
+const trusted_file = @import("../../agent/broker/trusted_file.zig");
 const board_client = @import("../../board/client.zig");
 const charter = @import("../../charter.zig");
 const charter_ops = @import("../../charter/ops.zig");
@@ -177,9 +178,10 @@ pub fn seedApplianceRootMissionIfReady(
     defer resp.deinit(allocator);
     if (resp.status < 400) {
         common.ensureParentDir(sysconfig.SWARM_TASK_SEEDED_STAMP_PATH);
-        common.writeFile(
+        trusted_file.writeRootOwnedAtomic(
             sysconfig.SWARM_TASK_SEEDED_STAMP_PATH,
             "ok\n",
+            0o644,
         ) catch {};
     }
 }

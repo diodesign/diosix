@@ -21,7 +21,6 @@ const manifest = @import("../manifest.zig");
 const net = @import("../net.zig");
 const net_http = @import("../net/http.zig");
 const pkg_policy = @import("../pkg/policy.zig");
-const ssh = @import("../ssh.zig");
 const sysconfig = @import("../sysconfig.zig");
 const tw_canary = @import("../tripwire/canary.zig");
 const tw_ids = @import("../tripwire/ids.zig");
@@ -251,7 +250,6 @@ fn launchRestartedGuest(
         try allocator.print("{s}{d}", .{ sys_cfg.subnetPrefix(), new_cid });
     defer if (def_ip) |ip| allocator.free(ip);
     const final_ip = def_ip orelse saved.ip;
-    ssh.pruneKnownHost(final_ip);
 
     try applyPreBootPolicies(
         allocator,

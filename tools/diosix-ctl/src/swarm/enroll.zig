@@ -79,11 +79,6 @@ pub fn validatePeerRecordFields(
     if (!isValidHexOfLen(rec.charter_sha384, api.CHARTER_HASH_LEN * 2)) {
         return false;
     }
-    if (rec.voted_proposal_hash.len != 0 and
-        !isValidHexOfLen(rec.voted_proposal_hash, api.CHARTER_HASH_LEN * 2))
-    {
-        return false;
-    }
     if (!isValidHexOfLen(rec.signature, api.MISSION_SIG_LEN * 2)) {
         return false;
     }

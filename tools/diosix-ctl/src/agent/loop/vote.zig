@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
+const broker = @import("../broker.zig");
 const cfg_mod = @import("../config.zig");
 const charter = @import("../../charter.zig");
 const charter_crypto = @import("../../charter/crypto.zig");
@@ -15,7 +17,6 @@ const gateway = @import("../gateway.zig");
 const history = @import("history.zig");
 const net_http = @import("../../net/http.zig");
 const proc = @import("proc.zig");
-const prompt_mod = @import("../autonomy/prompt.zig");
 const ssh = @import("../../ssh.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const vote_diff = @import("vote/diff.zig");
@@ -25,7 +26,6 @@ pub const redirectDaemonStdio = proc.redirectDaemonStdio;
 pub const formatCharterDiffAlloc = vote_diff.formatCharterDiffAlloc;
 pub const sanitizePromptField = vote_diff.sanitizePromptField;
 
-const PENDING_VOTE_PATH = sysconfig.AGENT_WORK_DIR ++ "/pending-vote.toml";
 const MAX_RULES_BYTES: usize = 64 * 1024;
 const MAX_BOARD_LIST_BYTES: usize = 512 * 1024;
 
@@ -161,32 +161,21 @@ fn consultAgentBrain(
     return parseVoteDecisionAnswer(allocator, res.answer);
 }
 
-fn runDoasCharterVote(
-    toml_bytes: []const u8,
-    flag: [*:0]const u8,
-) bool {
-    const dp = prompt_mod.resolveDoasPrefix() orelse return false;
-    common.ensureParentDir(PENDING_VOTE_PATH);
-    // DSX-094: write pending-vote.toml with mode 0600 (never 0644) and unlink
-    // immediately after the vote subprocess finishes.
-    common.writePrivateFile(PENDING_VOTE_PATH, toml_bytes) catch return false;
-    defer {
-        var zb: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(PENDING_VOTE_PATH, &zb)) |z| _ = linux.unlink(z.ptr);
+pub fn evaluateProposalForVote(
+    client: *api.DiosixClient,
+    parsed: *const charter.ParsedCharter,
+    active_opt: ?*const charter.ParsedCharter,
+) charter.AmendmentCheckResult {
+    if (client.dev_fd != null) {
+        return charter_ops.evaluateProposalAgainstState(client, parsed);
     }
-    const dsx_bin = sysconfig.resolveDsxBin();
-    const argv = [_:null]?[*:0]const u8{
-        dp,
-        dsx_bin.ptr,
-        "charter",
-        "vote",
-        "--file",
-        PENDING_VOTE_PATH,
-        flag,
-        "--json",
-        null,
-    };
-    return spawnLoggedSubprocess(&argv) == 0;
+    const pinned: ?[api.MISSION_PUBKEY_LEN]u8 = if (active_opt) |act|
+        act.decodePrincipalPubkey() orelse charter_ops.loadPinnedPrincipalKey()
+    else
+        charter_ops.loadPinnedPrincipalKey();
+    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned) |*pk| pk else null;
+    return charter_ops.evaluateProposalWithPinnedKey(client, parsed, pk_ptr);
 }
 
 pub fn processParentBoardProposals(
@@ -252,8 +241,10 @@ pub fn processParentBoardProposals(
             )) {
                 continue;
             }
-        } else if (client.dev_fd == null and parsed.version == 1) {
-            if (runDoasCharterVote(prop.value.toml, "--auto")) {
+        } else if (!builtin.is_test and linux.geteuid() != 0 and
+            parsed.version == 1)
+        {
+            if (broker.client.voteCharter(allocator, prop.value.toml, "auto")) {
                 if (charter_ops.loadActiveCharterFileInto(adopted)) {
                     if (std.mem.eql(
                         u8,
@@ -314,7 +305,11 @@ pub fn processParentBoardProposals(
 
         // Deterministic constitutional guardrail vetoes before LLM brain runs.
         // Fail closed (abstain without recording vote) on gateway/parse error.
-        const chk = charter_ops.evaluateProposalAgainstState(client, parsed);
+        const chk = evaluateProposalForVote(
+            client,
+            parsed,
+            if (has_active) active else null,
+        );
         const mode: charter_ops.VoteMode = if (!chk.allowed)
             .reject
         else switch (consultAgentBrain(allocator, client, parsed)) {
@@ -322,12 +317,11 @@ pub fn processParentBoardProposals(
             .approve => .approve,
             .none => continue,
         };
-        if (client.dev_fd == null) {
-            const flag: [*:0]const u8 = if (mode == .approve)
-                "--approve"
-            else
-                "--reject";
-            if (!runDoasCharterVote(prop.value.toml, flag)) continue;
+        if (!builtin.is_test and linux.geteuid() != 0) {
+            const dec_s = if (mode == .approve) "approve" else "reject";
+            if (!broker.client.voteCharter(allocator, prop.value.toml, dec_s)) {
+                continue;
+            }
         } else {
             _ = charter_ops.castMissionVote(
                 allocator,
@@ -400,4 +394,49 @@ test "agent/loop/vote: StepReport defaults and proposal JSON decoding" {
             "{\"decision\":\"approve\",\"rogue\":1}",
         ),
     );
+
+    // Non-root Stewards without /etc/diosix/principal.pub pin against active
+    // Charter's M-mode-verified Principal pubkey (never self-embedded key).
+    const seed1 = "51515151515151515151515151515151" ++
+        "51515151515151515151515151515151";
+    const seed2 = "52525252525252525252525252525252" ++
+        "52525252525252525252525252525252";
+    const base_v1 = "[charter]\nversion = 1\nmin_stewards = 1\n";
+    const base_v2 = "[charter]\nversion = 2\nmin_stewards = 1\n";
+    const s1 = try charter_crypto.signCharterContent(
+        t.allocator,
+        base_v1,
+        seed1,
+        null,
+    );
+    defer t.allocator.free(s1);
+    const s2_ok = try charter_crypto.signCharterContent(
+        t.allocator,
+        base_v2,
+        seed1,
+        null,
+    );
+    defer t.allocator.free(s2_ok);
+    const s2_bad = try charter_crypto.signCharterContent(
+        t.allocator,
+        base_v2,
+        seed2,
+        null,
+    );
+    defer t.allocator.free(s2_bad);
+
+    const p1 = try t.allocator.create(charter.ParsedCharter);
+    defer t.allocator.destroy(p1);
+    try charter.parseCharterTomlInto(s1, p1);
+    const p2_ok = try t.allocator.create(charter.ParsedCharter);
+    defer t.allocator.destroy(p2_ok);
+    try charter.parseCharterTomlInto(s2_ok, p2_ok);
+    const p2_bad = try t.allocator.create(charter.ParsedCharter);
+    defer t.allocator.destroy(p2_bad);
+    try charter.parseCharterTomlInto(s2_bad, p2_bad);
+
+    var no_dev = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(evaluateProposalForVote(&no_dev, p2_ok, p1).allowed);
+    try t.expect(!evaluateProposalForVote(&no_dev, p2_bad, p1).allowed);
+    try t.expect(!evaluateProposalForVote(&no_dev, p2_ok, null).allowed);
 }

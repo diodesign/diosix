@@ -66,7 +66,8 @@ pub fn resolveSafeIsoPath(
     {
         return error.UnsafePath;
     }
-    const needs_ext = !std.mem.endsWith(u8, os_query, ".iso");
+    const needs_ext = !std.mem.endsWith(u8, os_query, ".iso") and
+        !std.mem.endsWith(u8, os_query, ".img");
     const ext: []const u8 = if (needs_ext) ".iso" else "";
     if (std.mem.startsWith(u8, os_query, "/")) {
         if (!common.isSafeStoragePath(os_query, iso_dir)) {
@@ -280,7 +281,9 @@ pub fn cmdInstallGuest(
             full_iso_path[s + 1 ..]
         else
             full_iso_path;
-        break :blk if (std.mem.endsWith(u8, base, ".iso") and base.len > 4)
+        const is_ext = std.mem.endsWith(u8, base, ".iso") or
+            std.mem.endsWith(u8, base, ".img");
+        break :blk if (is_ext and base.len > 4)
             base[0 .. base.len - 4]
         else
             base;
@@ -347,14 +350,16 @@ pub fn cmdInstallGuest(
             allow_unverified,
             false,
         ) catch |pull_err| {
-            if (pull_err == error.Interrupted) {
-                printStr("\nAborted guest installation (interrupted).\n");
-            } else if (pull_err == error.ChecksumMismatch) {
-                printStr("Error: Checksum verification failed for ISO!\n");
-            } else {
-                common.printFmt("Error: Download failed ({s}).\n", .{
+            switch (pull_err) {
+                error.Interrupted => printStr(
+                    "\nAborted guest installation (interrupted).\n",
+                ),
+                error.ChecksumMismatch => printStr(
+                    "Error: Checksum verification failed for ISO!\n",
+                ),
+                else => common.printFmt("Error: Download failed ({s}).\n", .{
                     entry.url,
-                });
+                }),
             }
             return common.failExit();
         };
@@ -433,68 +438,59 @@ test "vm_install: DSX-106 path/stem matching, O_NOFOLLOW & fail-closed checks" {
 
     const iso_d = "/var/lib/diosix/iso";
     const cat = &catalog.OFFICIAL_CATALOG;
-    const r_full = try resolveCatalogAndIsoPath(
-        &strings,
-        cat,
-        iso_d,
-        iso_d ++ "/debian-13.7.0-riscv64-netinst.iso",
-    );
+    const deb_p = iso_d ++ "/debian-13.7.0-riscv64-netinst.iso";
+    const r_full = try resolveCatalogAndIsoPath(&strings, cat, iso_d, deb_p);
     try t.expectEqualStrings("debian-riscv64", r_full.matched.?.id);
-    try t.expect(
-        (try resolveExpectedInstallDigest(r_full.matched, null, false)) != null,
-    );
-    const r_stem = try resolveCatalogAndIsoPath(
-        &strings,
-        cat,
-        iso_d,
-        "debian-13.7.0-riscv64-netinst",
-    );
+    const d_dig = try resolveExpectedInstallDigest(r_full.matched, null, false);
+    try t.expect(d_dig != null);
+    const deb_s = "debian-13.7.0-riscv64-netinst";
+    const r_stem = try resolveCatalogAndIsoPath(&strings, cat, iso_d, deb_s);
     try t.expectEqualStrings("debian-riscv64", r_stem.matched.?.id);
-    try t.expectError(
-        error.MissingExpectedChecksum,
-        resolveExpectedInstallDigest(null, null, false),
-    );
+    const r_ob = try resolveCatalogAndIsoPath(&strings, cat, iso_d, "openbsd");
+    const ob_p = iso_d ++ "/install79-riscv64.img";
+    try t.expectEqualStrings("openbsd-riscv64", r_ob.matched.?.id);
+    try t.expectEqualStrings(ob_p, r_ob.full_iso_path);
+    const r_oi = try resolveCatalogAndIsoPath(&strings, cat, iso_d, ob_p);
+    try t.expectEqualStrings("openbsd-riscv64", r_oi.matched.?.id);
+    const ob_dig = try resolveExpectedInstallDigest(r_ob.matched, null, false);
+    try t.expect(ob_dig != null);
+    const miss_e = error.MissingExpectedChecksum;
+    try t.expectError(miss_e, resolveExpectedInstallDigest(null, null, false));
     try t.expect((try resolveExpectedInstallDigest(null, null, true)) == null);
 
     var bad_cat = catalog.OFFICIAL_CATALOG[0];
     bad_cat.filename = "../escape.iso";
-    const err_p = error.UnsafePath;
-    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, bad_cat, "x"));
-    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "../a"));
-    try t.expectError(err_p, resolveSafeIsoPath(&strings, iso_d, null, "/etc"));
-    var unpinned = catalog.OFFICIAL_CATALOG[0];
-    unpinned.sha256 = "";
-    unpinned.sha384 = "";
-    try t.expectError(
-        error.UnpinnedCatalogEntry,
-        resolveExpectedInstallDigest(unpinned, null, false),
-    );
+    const ep = error.UnsafePath;
+    try t.expectError(ep, resolveSafeIsoPath(&strings, iso_d, bad_cat, "x"));
+    try t.expectError(ep, resolveSafeIsoPath(&strings, iso_d, null, "../a"));
+    try t.expectError(ep, resolveSafeIsoPath(&strings, iso_d, null, "/etc"));
+    var unpin = catalog.OFFICIAL_CATALOG[0];
+    unpin.sha256 = "";
+    unpin.sha384 = "";
+    const up_e = error.UnpinnedCatalogEntry;
+    try t.expectError(up_e, resolveExpectedInstallDigest(unpin, null, false));
 
     const td = ".zig-cache/test-dsx106-iso";
     common.ensureDirRecursive(td);
     defer @import("../charter/bundle/reader.zig").unlinkTree(td);
-    const iso_path = td ++ "/cached.iso";
+    const iso_p = td ++ "/cached.iso";
     const orig = "DIOSIX-ISO9660-PAYLOAD-DATA";
-    try common.writeFile(iso_path, orig);
-    const sym_path = td ++ "/link.iso";
-    _ = linux.unlink(sym_path);
-    try t.expectEqual(
-        @as(isize, 0),
-        @as(isize, @bitCast(linux.symlink("cached.iso", sym_path))),
-    );
-    try t.expectError(
-        error.SymlinkNotAllowed,
-        verifyCachedIsoNoFollow(sym_path, null),
-    );
+    try common.writeFile(iso_p, orig);
+    const sym_p = td ++ "/link.iso";
+    _ = linux.unlink(sym_p);
+    const sym_rc: isize = @bitCast(linux.symlink("cached.iso", sym_p));
+    try t.expectEqual(@as(isize, 0), sym_rc);
+    const sl = error.SymlinkNotAllowed;
+    try t.expectError(sl, verifyCachedIsoNoFollow(sym_p, null));
     var s256: [catalog.SHA256_HEX_LEN]u8 = undefined;
     var s384: [catalog.SHA384_HEX_LEN]u8 = undefined;
     _ = catalog.computeSha256Hex(orig, &s256);
     _ = catalog.computeSha384Hex(orig, &s384);
-    try verifyCachedIsoNoFollow(iso_path, &s256);
-    try verifyCachedIsoNoFollow(iso_path, &s384);
-    try verifyCachedIsoNoFollow(iso_path, null);
-    try common.writeFile(iso_path, "DIOSIX-ISO9660-PAYLOAD-DATB");
+    try verifyCachedIsoNoFollow(iso_p, &s256);
+    try verifyCachedIsoNoFollow(iso_p, &s384);
+    try verifyCachedIsoNoFollow(iso_p, null);
+    try common.writeFile(iso_p, "DIOSIX-ISO9660-PAYLOAD-DATB");
     const cm = error.ChecksumMismatch;
-    try t.expectError(cm, verifyCachedIsoNoFollow(iso_path, &s256));
-    try t.expectError(cm, verifyCachedIsoNoFollow(iso_path, &s384));
+    try t.expectError(cm, verifyCachedIsoNoFollow(iso_p, &s256));
+    try t.expectError(cm, verifyCachedIsoNoFollow(iso_p, &s384));
 }

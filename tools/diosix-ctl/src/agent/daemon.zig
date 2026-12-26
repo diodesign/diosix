@@ -7,16 +7,19 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../api.zig");
+const broker = @import("broker.zig");
 const cfg_mod = @import("config.zig");
 const common = @import("../common.zig");
+const fence = @import("fence.zig");
 const loop = @import("loop.zig");
 const net_http = @import("../net/http.zig");
 const pkg_mission = @import("../pkg/mission.zig");
 const swarm_proto = @import("../swarm/protocol.zig");
 const sysconfig = @import("../sysconfig.zig");
-const tripwire_fim = @import("../tripwire/fim.zig");
+pub const doas = @import("daemon/doas.zig");
 pub const fs = @import("daemon/fs.zig");
 
+pub const DOAS_AGENT_CONF = doas.DOAS_AGENT_CONF;
 pub const chownAndChmodPathNoFollow = fs.chownAndChmodPathNoFollow;
 const chownAndChmodBestEffort = fs.chownAndChmodBestEffort;
 const chownDirContents = fs.chownDirContents;
@@ -24,24 +27,6 @@ const chownDirContents = fs.chownDirContents;
 pub const AGENT_UID: linux.uid_t = 1000;
 pub const AGENT_GID: linux.gid_t = 1000;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
-
-pub const DOAS_AGENT_CONF =
-    "permit nopass agent as root cmd /usr/sbin/dsx args list\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args list --json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args info\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args info --json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args agent status\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args agent status " ++
-    "--json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args agent quota\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args agent quota --json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args board list\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args board list --json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args charter status\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args charter status " ++
-    "--json\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args charter audit\n" ++
-    "permit nopass agent as root cmd /usr/sbin/dsx args manifest show --hv\n";
 
 /// Reads the persisted daemon/step user mode from `/run/diosix/agent/mode`.
 pub fn readRecordedMode() ?cfg_mod.AgentUserMode {
@@ -94,44 +79,6 @@ fn ensureLogFilePrepared() void {
     );
 }
 
-fn syncDoasPolicy(mode: cfg_mod.AgentUserMode) void {
-    var conf_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    const conf_z = common.toPathZ(
-        sysconfig.DOAS_AGENT_CONF_PATH,
-        &conf_buf,
-    ) orelse return;
-
-    if (mode == .sudoer) {
-        common.ensureParentDir(sysconfig.DOAS_AGENT_CONF_PATH);
-        common.writePrivateFile(
-            sysconfig.DOAS_AGENT_CONF_PATH,
-            DOAS_AGENT_CONF,
-        ) catch {};
-        chownAndChmodBestEffort(
-            sysconfig.DOAS_AGENT_CONF_PATH,
-            0,
-            0,
-            0o600,
-            false,
-        );
-        tripwire_fim.syncManagedFileInBaseline(
-            std.heap.page_allocator,
-            sysconfig.DOAS_AGENT_CONF_PATH,
-        );
-        chownAndChmodBestEffort(sysconfig.DOAS_BIN_PATH, 0, 0, 0o4755, false);
-        return;
-    }
-
-    _ = linux.unlink(conf_z.ptr);
-    tripwire_fim.syncManagedFileInBaseline(
-        std.heap.page_allocator,
-        sysconfig.DOAS_AGENT_CONF_PATH,
-    );
-    if (mode == .@"non-sudoer") {
-        chownAndChmodBestEffort(sysconfig.DOAS_BIN_PATH, 0, 0, 0o0755, false);
-    }
-}
-
 /// Ensures agent directories, log permissions, mode file, and `doas` policy.
 pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     if (builtin.is_test or linux.geteuid() != 0) return;
@@ -151,16 +98,6 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
         0o750,
         true,
     );
-    // Remove legacy cache & harness inside UID-1000-writable dir (DSX-052/063).
-    var leg_buf: [common.MAX_PATH_LEN]u8 = undefined;
-    for ([_][]const u8{
-        sysconfig.LEGACY_AGENT_MODELS_CACHE_PATH,
-        sysconfig.LEGACY_AGENT_HARNESS_PATH,
-    }) |leg_p| {
-        if (common.toPathZ(leg_p, &leg_buf)) |lz| {
-            _ = linux.unlink(lz.ptr);
-        }
-    }
     chownDirContents(sysconfig.AGENT_WORK_DIR, AGENT_UID, AGENT_GID);
     chownAndChmodBestEffort(
         sysconfig.AGENT_MODELS_CACHE_PATH,
@@ -198,7 +135,7 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     chownAndChmodBestEffort(sysconfig.NODE_PUBKEY_PATH, 0, 0, 0o644, false);
     var tmp_cl = api.DiosixClient.init();
     defer tmp_cl.deinit();
-    loop.consumeSelfWipeDirective(std.heap.page_allocator, &tmp_cl);
+    _ = fence.consumeSelfWipeDirective(std.heap.page_allocator, &tmp_cl);
     chownDirContents(sysconfig.AGENT_STATE_DIR, AGENT_UID, AGENT_GID);
     if (net_http.isHasParent(&tmp_cl)) {
         pkg_mission.syncFromParentMission(std.heap.page_allocator, &tmp_cl);
@@ -212,7 +149,12 @@ pub fn prepareAgentEnvironment(mode: cfg_mod.AgentUserMode) void {
     common.writeFileWithMode(sysconfig.AGENT_MODE_PATH, mode_line, 0o644) catch
         {};
     chownAndChmodBestEffort(sysconfig.AGENT_MODE_PATH, 0, 0, 0o644, false);
-    syncDoasPolicy(mode);
+    doas.syncDoasPolicy(mode);
+    if (mode == .root) {
+        _ = broker.stopBrokerDaemon();
+    } else if (mode == .@"non-sudoer" or mode == .sudoer) {
+        broker.ensureBrokerDaemonStarted();
+    }
 }
 
 fn dropToAgentUserCore(
@@ -372,6 +314,7 @@ pub fn cmdStop(json_f: bool) void {
 }
 
 test "agent/daemon: least-privilege defaults, doas policy, & nofollow" {
+    _ = doas;
     _ = fs;
     std.testing.refAllDecls(@This());
     const t = std.testing;

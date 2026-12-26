@@ -388,7 +388,6 @@ pub fn cmdClearKeyImpl(client: *api.DiosixClient, json_f: bool) !void {
     };
     const aux_paths = [_][]const u8{
         sysconfig.AGENT_MODELS_CACHE_PATH,
-        sysconfig.LEGACY_AGENT_MODELS_CACHE_PATH,
         sysconfig.STAGED_HOST_RC_PATH,
     };
     for (aux_paths) |p| {

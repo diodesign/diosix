@@ -71,7 +71,9 @@ fn isDiskMountedAt(disk_path: []const u8, req_mnt: ?[]const u8) bool {
     return false;
 }
 
-/// Formats the GPT `sfdisk` script for the 3-partition Diosix host layout.
+/// Formats the GPT `sfdisk` script: partitions 1 and 2 (`DIOSIX_BOOT` and
+/// `DIOSIX_STATE`) are reserved unmounted partitions, while partition 3
+/// (`DIOSIX_DATA`) holds the single-volume persistent `/var/lib/diosix` root.
 pub fn allocSfdiskScript(
     allocator: std.mem.Allocator,
     plan: installer.InstallPlan,
@@ -261,8 +263,10 @@ fn rescanAndWaitPartitions(target_z: [*:0]const u8, parts: [3][:0]u8) !void {
 }
 
 /// Applies `plan` to `plan.target_disk`, partitioning and formatting unmounted
-/// block devices or image files and seeding the A/B boot slots, state
-/// directory, and base guest image.
+/// block devices or image files and seeding the single-volume `DIOSIX_DATA`
+/// root (`boot/slot_a`, `boot/slot_b`, `state`, `charter`, `keys`, `images`,
+/// `disks`, `iso`, `install.receipt`), consistent with `diosix-stage-storage`.
+/// `DIOSIX_BOOT` and `DIOSIX_STATE` are formatted as reserved empty partitions.
 pub fn applyInstallPlan(
     allocator: std.mem.Allocator,
     plan: installer.InstallPlan,

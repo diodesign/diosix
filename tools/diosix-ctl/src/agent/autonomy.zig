@@ -235,7 +235,13 @@ pub fn executePlanPrompt(
             }
             if (std.mem.eql(u8, op_s, "noop")) continue;
             executed_action = true;
-            var res = actions.executeActionDetailed(allocator, client, act);
+            const alert_seq: u64 = if (ceiling_opt != null) seq else 0;
+            var res = actions.executeActionWithContext(
+                allocator,
+                client,
+                act,
+                alert_seq,
+            );
             defer res.deinit(allocator);
             il.recordAction(op_s, res.ok);
             obs.record(turn + 1, op_s, tgt, &res);

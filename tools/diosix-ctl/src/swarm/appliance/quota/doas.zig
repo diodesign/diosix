@@ -1,11 +1,16 @@
-// Doas-Elevated Host Resource Snapshot Discovery for UID 1000 Agents.
+// Broker- & Doas-Elevated Host Resource Snapshot Discovery for UID 1000 Agents.
+//
+// Queries `/run/diosix/lifecycle.sock` (`POST /v1/lifecycle/inspect` with
+// `["swarm", "resources", "--json"]`) FIRST, falling back to `doas` ONLY when
+// the broker socket is absent and `DOAS_BIN_PATH` exists in `.sudoer` mode.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const api = @import("../../../api.zig");
+const broker_client = @import("../../../agent/broker/client.zig");
 const capture = @import("../../../agent/autonomy/capture.zig");
+const common = @import("../../../common.zig");
 const sysconfig = @import("../../../sysconfig.zig");
 const quota = @import("../quota.zig");
 
@@ -43,7 +48,7 @@ pub fn parseDoasResourcesJson(
     const pq = if (v.pcpu_quota_pct > 0) v.pcpu_quota_pct else 100;
     const ret_eff = @min(
         pq -| 1,
-        @max(api.DEFAULT_RETAINED_PCPU_PCT, v.retained_pcpu_pct),
+        @max(quota.minRetainedPcpuPct(pq), v.retained_pcpu_pct),
     );
     const max_del = pq -| ret_eff;
     const del_eff = if (v.delegated_pcpu_pct > 0 or
@@ -69,8 +74,31 @@ pub fn parseDoasResourcesJson(
     };
 }
 
+fn isSudoerAgentMode() bool {
+    const raw = common.readBinaryFile(sysconfig.AGENT_MODE_PATH, 64) catch
+        return false;
+    defer common.unmapBinaryFile(raw);
+    return std.mem.eql(u8, common.trimWhitespace(raw), "sudoer");
+}
+
 pub fn discoverViaDoasSnapshot() ?quota.HostResourceSnapshot {
     const alloc = std.heap.page_allocator;
+    if (broker_client.isSocketPresent()) {
+        var bres = broker_client.inspectDsx(
+            alloc,
+            &.{ "swarm", "resources", "--json" },
+        );
+        defer bres.deinit(alloc);
+        if (bres.ok and bres.stdout.len > 0) {
+            return parseDoasResourcesJson(alloc, bres.stdout);
+        }
+        return null;
+    }
+    if (!isSudoerAgentMode() or
+        !common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
+    {
+        return null;
+    }
     const dsx_bin = sysconfig.resolveDsxBin();
     const argv = [_:null]?[*:0]const u8{
         sysconfig.DOAS_BIN_PATH, dsx_bin.ptr, "swarm", "resources", "--json",

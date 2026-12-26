@@ -29,7 +29,6 @@ const SignOption = enum {
     @"-b",
     @"--key",
     @"-k",
-    @"--rotate-from",
     @"--out",
     @"-o",
     @"--json",
@@ -138,7 +137,6 @@ fn signImpl(
     var file_path = default_file;
     var bundle_dir: ?[]const u8 = null;
     var key_path: []const u8 = sysconfig.PRINCIPAL_PRIVKEY_PATH;
-    var rotate_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
     var json_f = json_mode;
     var i: usize = arg_start;
@@ -155,7 +153,6 @@ fn signImpl(
             .@"--file", .@"-f" => file_path = try requireOptVal(args, &i, s),
             .@"--bundle", .@"-b" => bundle_dir = try requireOptVal(args, &i, s),
             .@"--key", .@"-k" => key_path = try requireOptVal(args, &i, s),
-            .@"--rotate-from" => rotate_path = try requireOptVal(args, &i, s),
             .@"--out", .@"-o" => out_path = try requireOptVal(args, &i, s),
             .@"--json", .@"-j" => json_f = true,
         }
@@ -166,7 +163,7 @@ fn signImpl(
             alloc,
             bdir,
             key_path,
-            rotate_path,
+            null,
         ) catch |e| {
             common.printApiError("Sign mission bundle", e);
             return e;
@@ -215,20 +212,11 @@ fn signImpl(
     };
     defer common.zeroAndUnmapBinaryFile(key_raw);
 
-    const old_raw = if (rotate_path) |rp|
-        common.readBinaryFile(rp, 4096) catch |e| {
-            common.printApiError("Read previous Principal seed", e);
-            return e;
-        }
-    else
-        null;
-    defer if (old_raw) |oraw| common.zeroAndUnmapBinaryFile(oraw);
-
     const signed = crypto.signCharterContent(
         alloc,
         content,
         key_raw,
-        old_raw,
+        null,
     ) catch |e| {
         common.printApiError("Sign Charter TOML", e);
         return e;
@@ -418,9 +406,12 @@ pub fn cmdCharterVerify(
 
 test "charter/sign: option enums and pubkey strict validation" {
     std.testing.refAllDecls(@This());
+    try std.testing.expect(
+        std.meta.stringToEnum(SignOption, "--rotate-from") == null,
+    );
     try std.testing.expectEqual(
-        SignOption.@"--rotate-from",
-        std.meta.stringToEnum(SignOption, "--rotate-from").?,
+        SignOption.@"--key",
+        std.meta.stringToEnum(SignOption, "--key").?,
     );
     try std.testing.expectEqual(
         VerifyOption.@"--against",

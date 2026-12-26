@@ -161,6 +161,7 @@ pub fn resolveRunCdromPath(
     }
     if (!common.isSafeIdentifier(c)) return error.UnsafePath;
     const has_ext = std.mem.endsWith(u8, c, ".iso") or
+        std.mem.endsWith(u8, c, ".img") or
         std.mem.endsWith(u8, c, ".raw");
     const ext: []const u8 = if (has_ext) "" else ".iso";
     const joined = try allocator.print("{s}/{s}{s}", .{ iso_dir, c, ext });
@@ -229,4 +230,14 @@ test "vm/disk: GAP-047 & GAP-056 safe disk, cdrom, symlink & existing checks" {
         &owned_cd,
     );
     try t.expectEqualStrings(td ++ "/alpine.iso", ok_cd);
+
+    var owned_img: ?[]u8 = null;
+    defer if (owned_img) |p| t.allocator.free(p);
+    const ok_img = try resolveRunCdromPath(
+        t.allocator,
+        "install79-riscv64.img",
+        td,
+        &owned_img,
+    );
+    try t.expectEqualStrings(td ++ "/install79-riscv64.img", ok_img);
 }

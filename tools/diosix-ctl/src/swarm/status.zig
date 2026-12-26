@@ -62,7 +62,6 @@ fn statusImpl(
         allocator,
         client,
         &id.pubkey_hex,
-        null,
     );
     const pid = net_http.isPidFileRunning(sysconfig.SWARM_PID_PATH);
     var ip_buf: [16]u8 = undefined;

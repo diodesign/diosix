@@ -26,9 +26,8 @@ test "manifest: TOML parsing and capability attenuation roundtrip" {
         \\[domains.sys]
         \\name = "sys-supervisor"
         \\image = "/boot/sys-supervisor.elf"
-        \\harts = [0, 1]
+        \\vcpus = 2
         \\ram = "2GiB"
-        \\grant_devices = ["0000:00:01.0", "0000:00:02.0"]
         \\can_provide = ["net.*", "gui.*", "fs.*"]
         \\provides = [
         \\  { service = "net.wan", channel = "shmem", type = "ethernet" },

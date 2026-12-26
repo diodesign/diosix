@@ -22,6 +22,7 @@ pub const kv_service = @import("agent/kv_service.zig");
 pub const sim = @import("agent/sim.zig");
 pub const skills = @import("agent/skills.zig");
 pub const vsock_ctrl = @import("agent/vsock_ctrl.zig");
+pub const broker = @import("agent/broker.zig");
 
 const AgentSubcmd = enum {
     status,
@@ -40,6 +41,7 @@ const AgentSubcmd = enum {
     sim,
     evolve,
     proxy,
+    broker,
     step,
     start,
     stop,
@@ -83,6 +85,7 @@ fn printAgentUsage() void {
         \\  {s} agent sim [status|show|evolve]    Inspect or evolve SIM memory
         \\  {s} agent evolve [opts] [--json]      Alias for `agent sim evolve`
         \\  {s} agent proxy [--port 8081] [-d]    Serve :8081 thinking gateway
+        \\  {s} agent broker [--daemon|--ping]    UID 0 UDS lifecycle broker
         \\  {s} agent step [--mode M] [--json]    Run one autonomous step
         \\  {s} agent start [--mode M] [-i S]     Start background agent daemon
         \\  {s} agent stop [--json]               Stop background agent daemon
@@ -92,6 +95,7 @@ fn printAgentUsage() void {
     , .{
         exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
         exe, exe, exe, exe, exe, exe, exe, exe, exe, exe,
+        exe,
     });
 }
 
@@ -231,6 +235,7 @@ pub fn cmdAgent(
             common.printApiError("Start agent LLM proxy", e);
             admin.failExit();
         },
+        .broker => broker.cmdBroker(allocator, args, json_f),
         .step => {
             const eff = blk: {
                 const has_p = @import("net/http.zig").isHasParent(client);
@@ -354,6 +359,7 @@ test "agent: subcommand enum and submodule declarations compile" {
     _ = sim;
     _ = skills;
     _ = vsock_ctrl;
+    _ = broker;
     try std.testing.expectEqual(
         AgentSubcmd.grant,
         std.meta.stringToEnum(AgentSubcmd, "grant").?,

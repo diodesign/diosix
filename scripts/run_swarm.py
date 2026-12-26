@@ -217,7 +217,7 @@ def run_self_test(kernel, storage_img):
         run_cmd(
             h1,
             p1,
-            "dsx charter deploy --file /tmp/v1.toml --json",
+            "dsx charter deploy --file /tmp/v1.toml --trust-first-seal --json",
             r'"status":"sealed"',
             r'"mode":"mission"',
         )

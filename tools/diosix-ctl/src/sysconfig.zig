@@ -30,8 +30,13 @@ pub const BOARD_LOG_PATH = "/var/log/diosix-board.log";
 pub const CHARTER_PENDING_PATH = "/run/diosix/charter/pending.toml";
 pub const CHARTER_BUNDLE_LOCK_PATH = "/run/diosix/charter/bundle.lock";
 pub const SWARM_BOOTSTRAP_STAMP_PATH = "/run/diosix/swarm-bootstrapped";
-pub const SWARM_TASK_SEEDED_STAMP_PATH =
-    "/run/diosix/agent/state/swarm-task-seeded";
+pub const SWARM_TASK_SEEDED_STAMP_PATH = "/run/diosix/swarm-task-seeded";
+pub const LIFECYCLE_SOCK_PATH = "/run/diosix/lifecycle.sock";
+pub const LIFECYCLE_PID_PATH = "/run/diosix/lifecycle.pid";
+pub const LIFECYCLE_LOCK_PATH = "/run/diosix/lifecycle.lock";
+pub const LIFECYCLE_ALERT_SEQ_PATH = "/run/diosix/lifecycle-alert-seq";
+pub const LIFECYCLE_LOG_PATH = "/var/log/diosix-lifecycle.log";
+pub const LAST_WIPE_TS_PATH = "/run/diosix/last-wipe-ts.txt";
 pub const CHILD_STARTUP_STAMP_PATH = "/run/diosix/startup-ran";
 pub const CHILD_VERIFIED_STARTUP_PATH = "/run/diosix/verified-startup.sh";
 pub const STARTUP_LOG_PATH = "/var/log/diosix-startup.log";
@@ -77,7 +82,6 @@ pub const VSOCK_CTRL_PID_PATH = "/run/diosix/vsock-ctrl.pid";
 pub const VSOCK_CTRL_LOG_PATH = "/var/log/diosix-ctrl.log";
 pub const CTRL_LOCK_PATH = "/run/diosix/ctrl.lock";
 pub const VAR_LOG_DIOSIX_PREFIX = "/var/log/diosix";
-pub const VSOCK_CTRL_PORT: u32 = 8490;
 
 // System configuration paths (/etc/diosix & /etc).
 pub const PERSONAL_CONFIG_PATH = "/etc/diosix/personal.toml";
@@ -135,13 +139,9 @@ pub const AGENT_CHAT_SUMMARY_PATH =
 pub const AGENT_OBS_DIR = "/var/lib/diosix/agent/obs";
 pub const AGENT_MODELS_CACHE_PATH =
     "/var/lib/diosix/cache/resolved_models.toml";
-pub const LEGACY_AGENT_MODELS_CACHE_PATH =
-    "/var/lib/diosix/agent/resolved_models.toml";
 pub const AGENT_SIM_PATH = "/var/lib/diosix/agent/sim.json";
 pub const AGENT_HARNESS_PATH =
     "/var/lib/diosix/cache/harness_overlay.json";
-pub const LEGACY_AGENT_HARNESS_PATH =
-    "/var/lib/diosix/agent/harness_overlay.json";
 pub const AGENT_EVOLVE_TRACE_PATH =
     "/var/lib/diosix/agent/evolve_traces.jsonl";
 pub const INSTALL_RECEIPT_PATH = "/var/lib/diosix/install.receipt";
@@ -194,21 +194,10 @@ pub const ROOT_KNOWN_HOSTS_PATH = "/root/.ssh/known_hosts";
 // Boot, shim, and default guest image paths.
 pub const GUEST_SHIM_DIR = "/usr/share/diosix";
 pub const GUEST_SHIM_PATH = "/usr/share/diosix/guest-shim.bin";
-pub const GUEST_SHIM_PATHS = [_][]const u8{
-    "/boot/guest-shim.bin",
-    "/usr/share/diosix/guest-shim.bin",
-    "zig-out/bin/guest-shim.bin",
-};
 pub const DEFAULT_GUEST_IMAGE_PATH =
     "/var/lib/diosix/images/diosix-node.elf";
 pub const DEFAULT_CLI_IMAGE_PATH =
     "/var/lib/diosix/images/linux-cli.elf";
-pub const DEFAULT_DESKTOP_IMAGE_PATH =
-    "/var/lib/diosix/images/linux-desktop.elf";
-pub const LEGACY_GUEST_IMAGE_PATH =
-    "/var/lib/diosix/images/diosix-base-linux.elf";
-pub const FALLBACK_GUEST_IMAGE_PATH = "/boot/guest-default.bin";
-pub const FALLBACK_GUEST_ISO_PATH = "/boot/guest-default.iso";
 
 // Kernel, procfs, sysfs, and device nodes.
 pub const SYS_FIRMWARE_FDT_PATH = "/sys/firmware/fdt";

@@ -9,7 +9,6 @@ const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
 const gateway = @import("../gateway.zig");
 const ledger = @import("../ledger.zig");
-const manifest = @import("../../manifest.zig");
 const net_http = @import("../../net/http.zig");
 const pkg = @import("../../pkg.zig");
 
@@ -132,32 +131,7 @@ pub fn cmdQuota(
     cmdQuotaImpl(allocator, client, args, json_f) catch failExit();
 }
 
-pub fn updateManifestLlmDirectives(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    target_cid: usize,
-    entry: ledger.ChildQuotaEntry,
-) !void {
-    const tok_s = try allocator.print("{d}", .{entry.max_tokens});
-    defer allocator.free(tok_s);
-    const cost_s = try allocator.print("{d}", .{entry.max_cost_micros});
-    defer allocator.free(cost_s);
-    const rpm_s = try allocator.print("{d}", .{entry.rpm_limit});
-    defer allocator.free(rpm_s);
-    const tpm_s = try allocator.print("{d}", .{entry.tpm_limit});
-    defer allocator.free(tpm_s);
-
-    try manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
-        .{ .prefix = "# diosix-llm-max-tokens:", .value = tok_s },
-        .{ .prefix = "# diosix-llm-max-cost-micros:", .value = cost_s },
-        .{
-            .prefix = "# diosix-llm-max-thinking:",
-            .value = entry.max_thinking,
-        },
-        .{ .prefix = "# diosix-llm-rpm:", .value = rpm_s },
-        .{ .prefix = "# diosix-llm-tpm:", .value = tpm_s },
-    });
-}
+pub const updateManifestLlmDirectives = ledger.grant.updateManifestQuotaHeaders;
 
 fn cmdGrantImpl(
     allocator: std.mem.Allocator,

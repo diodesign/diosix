@@ -278,10 +278,20 @@ pub fn commitStagedImageTemp(
     }
 }
 
-pub fn cmdImageImport(
-    exe_name: []const u8,
-    args: []const [*:0]const u8,
-) !void {
+/// Resolves the repository directory for `image import` (`isoDir` vs
+/// `imagesDir`) using the shared installer-media classifier.
+pub fn resolveImportBaseDir(
+    filename: []const u8,
+    images_dir: []const u8,
+    iso_dir: []const u8,
+) []const u8 {
+    return if (catalog.isInstallerMediaFormat("", filename))
+        iso_dir
+    else
+        images_dir;
+}
+
+pub fn cmdImageImport(exe_name: []const u8, args: []const [*:0]const u8) !void {
     const sys_cfg = common.loadRuntimeSystemConfig();
     if (args.len < 2) {
         common.printStr("Usage: dsx image import <file> [--name <name>]\n");
@@ -294,9 +304,7 @@ pub fn cmdImageImport(
         const span = std.mem.span(args[idx]);
         if (std.meta.stringToEnum(ImportFlag, span)) |_| {
             if (idx + 1 >= args.len) {
-                common.printStr(
-                    "Error: Option '--name' requires a filename.\n",
-                );
+                common.printStr("Error: '--name' requires a filename.\n");
                 return common.failExit();
             }
             idx += 1;
@@ -311,26 +319,11 @@ pub fn cmdImageImport(
         }
     }
 
-    const is_iso = std.mem.endsWith(u8, src_file, ".iso") or
-        (custom_name != null and std.mem.endsWith(u8, custom_name.?, ".iso"));
-    const base_dir: []const u8 =
-        if (is_iso) sys_cfg.isoDir() else sys_cfg.imagesDir();
-
-    _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
-    {
-        var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
-        if (common.toPathZ(base_dir, &dir_z_buf)) |dz| {
-            _ = linux.mkdir(dz.ptr, 0o755);
-        }
-    }
-
-    const filename: []const u8 = if (custom_name) |cname| cname else blk: {
-        if (std.mem.lastIndexOfScalar(u8, src_file, '/')) |slash| {
-            break :blk src_file[slash + 1 ..];
-        }
-        break :blk src_file;
-    };
-
+    const filename: []const u8 = custom_name orelse
+        if (std.mem.lastIndexOfScalar(u8, src_file, '/')) |slash|
+            src_file[slash + 1 ..]
+        else
+            src_file;
     if (!catalog.isValidImageName(filename)) {
         common.printStr(
             "Error: Invalid destination image filename " ++
@@ -339,11 +332,19 @@ pub fn cmdImageImport(
         return common.failExit();
     }
 
-    const allocator = std.heap.page_allocator;
-    const dest_path = try allocator.print(
-        "{s}/{s}",
-        .{ base_dir, filename },
+    const base_dir = resolveImportBaseDir(
+        filename,
+        sys_cfg.imagesDir(),
+        sys_cfg.isoDir(),
     );
+    _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
+    var dir_z_buf: [common.MAX_PATH_LEN]u8 = undefined;
+    if (common.toPathZ(base_dir, &dir_z_buf)) |dz| {
+        _ = linux.mkdir(dz.ptr, 0o755);
+    }
+
+    const allocator = std.heap.page_allocator;
+    const dest_path = try allocator.print("{s}/{s}", .{ base_dir, filename });
     defer allocator.free(dest_path);
     if (dest_path.len >= common.MAX_PATH_LEN) {
         disk.reportPathTooLong();
@@ -486,4 +487,11 @@ test "image/import: option enum & DSX-017 nofollow image verification" {
         error.InsecureImagePermissions,
         mmapVerifiedNodeImage(td, "loose.elf", false),
     );
+    const id = "/var/lib/diosix/images";
+    const sd = "/var/lib/diosix/iso";
+    try t.expectEqualStrings(
+        sd,
+        resolveImportBaseDir("install79-riscv64.img", id, sd),
+    );
+    try t.expectEqualStrings(id, resolveImportBaseDir("node.elf", id, sd));
 }

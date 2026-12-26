@@ -28,23 +28,20 @@ const QuotaOption = enum {
     @"--descendants",
 };
 
-/// Validates `--pcpu` vs `--retained-pcpu` against `target_cid` so colliding
-/// or mismatched flags never silently drop quotas (DSX-121).
-pub fn resolvePcpuQuotaArg(
-    target_cid: usize,
-    pcpu_pct: usize,
-    retained_pcpu_pct: usize,
-) !usize {
-    if (pcpu_pct > 0 and retained_pcpu_pct > 0) {
-        return error.CollidingQuotaFlags;
+/// Validates `--pcpu` against `target_cid`. Self (`CID_SELF`) may
+/// monotonically lower its own `pcpu_quota_pct` (`1..100`), while children are
+/// bounded by M-mode's `MAX_CHILD_PCPU_QUOTA_PCT` (`1..90`) ceiling.
+pub fn resolvePcpuQuotaArg(target_cid: usize, pcpu_pct: usize) !usize {
+    if (pcpu_pct == 0) return 0;
+    if (target_cid == common.CID_PARENT) return error.InvalidTargetCid;
+    if (target_cid == common.CID_SELF) {
+        if (pcpu_pct > 100) return error.PcpuQuotaOutOfRange;
+        return pcpu_pct;
     }
-    if (retained_pcpu_pct > 0 and target_cid != common.CID_SELF) {
-        return error.RetainedPcpuSelfOnly;
+    if (pcpu_pct > api.MAX_CHILD_PCPU_QUOTA_PCT) {
+        return error.ChildPcpuExceedsCeiling;
     }
-    if (pcpu_pct > 0 and target_cid == common.CID_SELF) {
-        return error.ChildPcpuFlagOnSelf;
-    }
-    return if (retained_pcpu_pct > 0) retained_pcpu_pct else pcpu_pct;
+    return pcpu_pct;
 }
 
 pub fn persistQuotaSidecarAtPath(
@@ -72,7 +69,6 @@ pub fn cmdQuota(
     var ram_pages: usize = 0;
     var ram_quota_mb: ?usize = null;
     var pcpu_pct: usize = 0;
-    var retained_pcpu_pct: usize = 0;
     var vcpus: usize = 0;
     var depth: u64 = 0;
     var depth_val: ?usize = null;
@@ -118,7 +114,8 @@ pub fn cmdQuota(
                 .@"--pcpu", .@"--pcpu-quota" => {
                     if (i + 1 >= argv.len) {
                         printStr(
-                            "Error: '--pcpu' requires a percentage (1-99).\n",
+                            "Error: '--pcpu' requires a percentage " ++
+                                "(1-100 for self, 1-90 for children).\n",
                         );
                         return common.failExit();
                     }
@@ -134,47 +131,21 @@ pub fn cmdQuota(
                         );
                         return common.failExit();
                     };
-                    if (pcpu_pct == 0 or pcpu_pct > 99) {
+                    if (pcpu_pct == 0 or pcpu_pct > 100) {
                         printStr(
-                            "Error: '--pcpu' must be between 1 and 99%.\n",
+                            "Error: '--pcpu' must be between 1 and 100%.\n",
                         );
                         return common.failExit();
                     }
                     has_update = true;
                 },
                 .@"--retained-pcpu" => {
-                    if (i + 1 >= argv.len) {
-                        printStr(
-                            "Error: '--retained-pcpu' requires a percentage " ++
-                                "(1-99).\n",
-                        );
-                        return common.failExit();
-                    }
-                    i += 1;
-                    const raw_ret = std.mem.trimEnd(
-                        u8,
-                        std.mem.span(argv[i]),
-                        "%",
+                    printStr(
+                        "Error: '--retained-pcpu' has been removed; use " ++
+                            "'dsx quota self --pcpu <1-100>' to lower self " ++
+                            "pCPU quota (M-mode reserves 10% headroom).\n",
                     );
-                    retained_pcpu_pct = std.fmt.parseInt(
-                        usize,
-                        raw_ret,
-                        10,
-                    ) catch {
-                        printStr(
-                            "Error: Invalid numeric value for " ++
-                                "'--retained-pcpu'.\n",
-                        );
-                        return common.failExit();
-                    };
-                    if (retained_pcpu_pct == 0 or retained_pcpu_pct > 99) {
-                        printStr(
-                            "Error: '--retained-pcpu' must be between 1 " ++
-                                "and 99%.\n",
-                        );
-                        return common.failExit();
-                    }
-                    has_update = true;
+                    return common.failExit();
                 },
                 .@"--vcpus" => {
                     if (i + 1 >= argv.len) {
@@ -253,8 +224,7 @@ pub fn cmdQuota(
         } else if (std.mem.startsWith(u8, flag, "-")) {
             common.printFmt(
                 "Error: Unknown option '{s}'. Available: --pcpu, " ++
-                    "--retained-pcpu, --ram, --vcpus, --depth, " ++
-                    "--descendants.\n",
+                    "--ram, --vcpus, --depth, --descendants.\n",
                 .{flag},
             );
             return common.failExit();
@@ -280,11 +250,10 @@ pub fn cmdQuota(
                 info.pcpu_quota_pct
             else
                 100;
-            const min_ret: u32 = @min(
-                pcpu_q -| 1,
-                api.DEFAULT_RETAINED_PCPU_PCT,
+            const max_del: u32 = @intCast(
+                (@as(u64, pcpu_q) *
+                    @as(u64, api.MAX_CHILD_PCPU_QUOTA_PCT)) / 100,
             );
-            const max_del: u32 = pcpu_q -| min_ret;
             const del_pcpu: u32 = @min(info.delegated_pcpu_pct, max_del);
             const ret_pcpu: u32 = pcpu_q -| del_pcpu;
 
@@ -316,20 +285,18 @@ pub fn cmdQuota(
         }
     }
 
-    const eff_pcpu_arg = resolvePcpuQuotaArg(
-        target_cid,
-        pcpu_pct,
-        retained_pcpu_pct,
-    ) catch |err| {
+    const eff_pcpu_arg = resolvePcpuQuotaArg(target_cid, pcpu_pct) catch |err| {
         switch (err) {
-            error.CollidingQuotaFlags => printStr(
-                "Error: Cannot combine '--pcpu' and '--retained-pcpu'.\n",
+            error.InvalidTargetCid => printStr(
+                "Error: Cannot set pCPU quota on parent VM (CID 0).\n",
             ),
-            error.RetainedPcpuSelfOnly => printStr(
-                "Error: '--retained-pcpu' applies only to 'self' (CID 1).\n",
+            error.PcpuQuotaOutOfRange => printStr(
+                "Error: Self '--pcpu' quota must be between 1 and 100%.\n",
             ),
-            error.ChildPcpuFlagOnSelf => printStr(
-                "Error: Use '--retained-pcpu' instead of '--pcpu' for self.\n",
+            error.ChildPcpuExceedsCeiling => common.printFmt(
+                "Error: Child '--pcpu' quota cannot exceed {d}% " ++
+                    "(M-mode retains 10% parent headroom).\n",
+                .{api.MAX_CHILD_PCPU_QUOTA_PCT},
             ),
         }
         common.failExit();
@@ -370,29 +337,37 @@ test "vm/quota: QuotaOption enum parses expected CLI flags" {
         std.meta.stringToEnum(QuotaOption, "--ram").?,
     );
     try std.testing.expectEqual(
-        QuotaOption.@"--retained-pcpu",
-        std.meta.stringToEnum(QuotaOption, "--retained-pcpu").?,
+        QuotaOption.@"--pcpu",
+        std.meta.stringToEnum(QuotaOption, "--pcpu").?,
     );
-    // DSX-121: reject colliding or mismatched --pcpu / --retained-pcpu flags.
-    try std.testing.expectError(
-        error.CollidingQuotaFlags,
-        resolvePcpuQuotaArg(2, 40, 20),
-    );
-    try std.testing.expectError(
-        error.RetainedPcpuSelfOnly,
-        resolvePcpuQuotaArg(2, 0, 20),
-    );
-    try std.testing.expectError(
-        error.ChildPcpuFlagOnSelf,
-        resolvePcpuQuotaArg(common.CID_SELF, 40, 0),
+    // Self allows 1..100; children enforce M-mode MAX_CHILD_PCPU_QUOTA_PCT.
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        try resolvePcpuQuotaArg(common.CID_SELF, 0),
     );
     try std.testing.expectEqual(
-        @as(usize, 40),
-        try resolvePcpuQuotaArg(2, 40, 0),
+        @as(usize, 50),
+        try resolvePcpuQuotaArg(common.CID_SELF, 50),
     );
     try std.testing.expectEqual(
-        @as(usize, 20),
-        try resolvePcpuQuotaArg(common.CID_SELF, 0, 20),
+        @as(usize, 100),
+        try resolvePcpuQuotaArg(common.CID_SELF, 100),
+    );
+    try std.testing.expectError(
+        error.PcpuQuotaOutOfRange,
+        resolvePcpuQuotaArg(common.CID_SELF, 101),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 90),
+        try resolvePcpuQuotaArg(2, 90),
+    );
+    try std.testing.expectError(
+        error.ChildPcpuExceedsCeiling,
+        resolvePcpuQuotaArg(2, 91),
+    );
+    try std.testing.expectError(
+        error.InvalidTargetCid,
+        resolvePcpuQuotaArg(common.CID_PARENT, 50),
     );
 
     // DSX-050: quota updates persist to sidecar without dropping other fields.

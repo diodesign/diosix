@@ -91,21 +91,25 @@ fn waitForSealedAnchor(client: *api.DiosixClient) !SealedAnchor {
     }
     var attempt: usize = 0;
     while (attempt < 150) : (attempt += 1) {
+        var out = SealedAnchor{};
         if (client.getCharter()) |hv_c| {
-            if (hv_c.is_sealed != 0) {
-                var out = SealedAnchor{ .hash = hv_c.charter_hash };
-                if (client.getMission(null)) |hv_m| {
-                    if (hv_m.is_sealed != 0 and hv_m.has_pubkey != 0) {
-                        out.pk = hv_m.principal_pubkey;
-                    }
-                } else |_| {}
-                if (out.pk == null) {
-                    out.pk = charter_ops.loadPinnedPrincipalKey();
-                }
-                if (out.pk == null) return error.MissingPinnedPrincipal;
-                return out;
+            if (hv_c.is_sealed != 0) out.hash = hv_c.charter_hash;
+        } else |_| {}
+        // Non-Steward leaf VMs receive PermissionDenied on getCharter();
+        // query M-mode getMission(null) directly for the sealed hash & key.
+        if (client.getMission(null)) |hv_m| {
+            if (hv_m.is_sealed != 0) {
+                if (out.hash == null) out.hash = hv_m.charter_hash;
+                if (hv_m.has_pubkey != 0) out.pk = hv_m.principal_pubkey;
             }
         } else |_| {}
+        if (out.hash != null) {
+            if (out.pk == null) {
+                out.pk = charter_ops.loadPinnedPrincipalKey();
+            }
+            if (out.pk == null) return error.MissingPinnedPrincipal;
+            return out;
+        }
         var ts: linux.timespec = .{ .sec = 0, .nsec = RETRY_SLEEP_NS };
         _ = linux.nanosleep(&ts, null);
     }

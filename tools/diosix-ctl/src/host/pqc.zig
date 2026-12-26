@@ -17,7 +17,6 @@ pub const hasLineStartingWith = audit.hasLineStartingWith;
 pub const checkDropbearBinaryPqcOnly = audit.checkDropbearBinaryPqcOnly;
 pub const auditOpenSslConfPqc = audit.auditOpenSslConfPqc;
 pub const checkOpenSslConfPqc = audit.checkOpenSslConfPqc;
-pub const countKeyInventory = audit.countKeyInventory;
 pub const evaluateReadiness = audit.evaluateReadiness;
 
 const DROPBEAR_PID_PATHS = [_][]const u8{
@@ -144,6 +143,9 @@ pub fn gatherPqcPosture(client: *api.DiosixClient) PqcPosture {
         const oa = auditOpenSslConfPqc(cnf);
         out.tls_pqc_enforced = oa.transition_ok;
         out.tls_cnsa_2_0_strict = oa.strict_cnsa_2_0;
+        out.tls_hybrid_x25519mlkem768_fallback =
+            oa.tls_hybrid_x25519mlkem768_fallback;
+        out.tls_sigalg_p256_fallback = oa.tls_sigalg_p256_fallback;
     } else |_| {}
 
     if (client.dev_fd != null and abi_ok) {
@@ -192,6 +194,28 @@ pub fn gatherPqcPosture(client: *api.DiosixClient) PqcPosture {
 
 pub fn cmdHostPqc(client: *api.DiosixClient, json_mode: bool) !void {
     const p = gatherPqcPosture(client);
+    const tls_fb_poam_json: []const u8 =
+        if (p.tls_hybrid_x25519mlkem768_fallback and
+        p.tls_sigalg_p256_fallback)
+            ",\"tls_group_level3_x25519mlkem768_fallback\"" ++
+                ",\"tls_sigalg_p256_transition_fallback\""
+        else if (p.tls_hybrid_x25519mlkem768_fallback)
+            ",\"tls_group_level3_x25519mlkem768_fallback\""
+        else if (p.tls_sigalg_p256_fallback)
+            ",\"tls_sigalg_p256_transition_fallback\""
+        else
+            "";
+    const tls_mode_str: []const u8 = if (p.tls_cnsa_2_0_strict)
+        "strict CNSA 2.0 Level-5"
+    else if (p.tls_hybrid_x25519mlkem768_fallback and
+        p.tls_sigalg_p256_fallback)
+        "hybrid transition (X25519MLKEM768 + P-256 sig fallback)"
+    else if (p.tls_hybrid_x25519mlkem768_fallback)
+        "hybrid transition (X25519MLKEM768 fallback)"
+    else if (p.tls_pqc_enforced)
+        "CNSA 2.0 Level-5 KEX (CNSA 1.0 sig fallback)"
+    else
+        "non-compliant";
     if (json_mode) {
         const kex_str: []const u8 = if (p.ssh_kex_pqc_only)
             "mlkem768x25519-sha256"
@@ -203,6 +227,9 @@ pub fn cmdHostPqc(client: *api.DiosixClient, json_mode: bool) !void {
                 "\"ssh_kex_pqc_only\":{},\"ssh_host_key_p384\":{}," ++
                 "\"ssh_mgmt_key_p384\":{},\"tls_pqc_enforced\":{}," ++
                 "\"tls_cnsa_2_0_strict\":{}," ++
+                "\"tls_hybrid_transition_fallback\":{}," ++
+                "\"tls_sigalg_p256_fallback\":{}," ++
+                "\"tls_posture\":\"{s}\"," ++
                 "\"mission_alg\":\"ML-DSA-87+SHA-384\"," ++
                 "\"mission_pqc_abi\":{},\"mission_sealed\":{}," ++
                 "\"swarm_alg\":\"ML-DSA-87+ML-KEM-1024+AES-256-GCM\"," ++
@@ -212,7 +239,7 @@ pub fn cmdHostPqc(client: *api.DiosixClient, json_mode: bool) !void {
                 "\"classical_residual_keys\":{d}," ++
                 "\"poam_gaps\":[\"ssh_kex_level3_mlkem768x25519\"," ++
                 "\"ietf_ssh_auth_pending_mldsa87\"," ++
-                "\"linux_kernel_monolithic_no_mod_sig\"]}}\n",
+                "\"linux_kernel_monolithic_no_mod_sig\"{s}]}}\n",
             .{
                 p.cnsa_2_0_ready,
                 p.cnsa_2_0_transition_ready,
@@ -222,31 +249,50 @@ pub fn cmdHostPqc(client: *api.DiosixClient, json_mode: bool) !void {
                 p.ssh_mgmt_key_p384,
                 p.tls_pqc_enforced,
                 p.tls_cnsa_2_0_strict,
+                p.tls_hybrid_x25519mlkem768_fallback,
+                p.tls_sigalg_p256_fallback,
+                tls_mode_str,
                 p.mission_pqc_abi,
                 p.mission_sealed,
                 p.swarm_mldsa87_present,
                 p.swarm_mlkem1024_present,
                 p.cnsa_enrolled_keys,
                 p.classical_residual_keys,
+                tls_fb_poam_json,
             },
         );
         return;
     }
 
+    const tls_fb_poam_txt: []const u8 =
+        if (p.tls_hybrid_x25519mlkem768_fallback and
+        p.tls_sigalg_p256_fallback)
+            ",\n                         " ++
+                "tls_group_level3_x25519mlkem768_fallback,\n" ++
+                "                         " ++
+                "tls_sigalg_p256_transition_fallback (POA&M temporary)"
+        else if (p.tls_hybrid_x25519mlkem768_fallback)
+            ",\n                         " ++
+                "tls_group_level3_x25519mlkem768_fallback (POA&M temporary)"
+        else if (p.tls_sigalg_p256_fallback)
+            ",\n                         " ++
+                "tls_sigalg_p256_transition_fallback (POA&M temporary)"
+        else
+            "";
     common.printFmt(
         \\=== Diosix NSA CNSA 2.0 / PQC Posture ===
         \\  CNSA 2.0 strict      : {}
         \\  CNSA 2.0 transition  : {}
         \\  SSH KEX PQC-only     : {} (mlkem768x25519-sha256, Level-3 gap)
         \\  SSH keys (CNSA 1.0)  : host_p384={} mgmt_p384={}
-        \\  TLS 1.3 + RFC 10024  : enforced={} strict_cnsa2={}
+        \\  TLS 1.3 + RFC 10024  : enforced={} strict_cnsa2={} ({s})
         \\  M-mode root of trust : {} (ML-DSA-87 + SHA-384, sealed={})
         \\  Swarm :8486 mesh     : ML-DSA-87 + ML-KEM-1024 + AES-256-GCM
         \\    Node keys on disk  : mldsa87={} mlkem1024={}
         \\  Action 6 inventory   : cnsa={d} classical_residual={d}
         \\  Action 6 POA&M gaps  : ssh_kex_level3_mlkem768x25519,
         \\                         ietf_ssh_auth_pending_mldsa87,
-        \\                         linux_kernel_monolithic_no_mod_sig
+        \\                         linux_kernel_monolithic_no_mod_sig{s}
         \\
     , .{
         p.cnsa_2_0_ready,
@@ -256,12 +302,14 @@ pub fn cmdHostPqc(client: *api.DiosixClient, json_mode: bool) !void {
         p.ssh_mgmt_key_p384,
         p.tls_pqc_enforced,
         p.tls_cnsa_2_0_strict,
+        tls_mode_str,
         p.mission_pqc_abi,
         p.mission_sealed,
         p.swarm_mldsa87_present,
         p.swarm_mlkem1024_present,
         p.cnsa_enrolled_keys,
         p.classical_residual_keys,
+        tls_fb_poam_txt,
     });
 }
 

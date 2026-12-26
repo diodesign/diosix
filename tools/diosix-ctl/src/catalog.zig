@@ -22,7 +22,7 @@ pub const CatalogEntry = struct {
     title: []const u8,
     tier: []const u8, // "steward" (Tier 1) or "leaf" (Tier 2).
     os_family: []const u8,
-    format: []const u8, // "elf" or "iso9660".
+    format: []const u8, // "elf", "iso9660", or "raw".
     arch: []const u8,
     default_vcpus: usize,
     default_ram_mb: usize,
@@ -67,22 +67,6 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .url = "file://" ++ sysconfig.DEFAULT_CLI_IMAGE_PATH,
         .sha256 = "1def75165762557dfbd46b86183839c1" ++
             "62f312c9688e5545ae3ef585903ddccd",
-    },
-    .{
-        .id = "linux-desktop",
-        .alias = "desktop",
-        .title = "Diosix Linux Desktop (Weston)",
-        .tier = "leaf",
-        .os_family = "linux",
-        .format = "elf",
-        .arch = "riscv64",
-        .default_vcpus = 2,
-        .default_ram_mb = 512,
-        .default_disk_mb = 1024,
-        .filename = "linux-desktop.elf",
-        .url = "file://" ++ sysconfig.DEFAULT_DESKTOP_IMAGE_PATH,
-        .sha256 = "6a461802451bb2183fee369d783326c9" ++
-            "d6740863ee5118c300470068822b2e57",
     },
     .{
         .id = "steward",
@@ -157,12 +141,12 @@ pub const OFFICIAL_CATALOG = [_]CatalogEntry{
         .title = "OpenBSD 7.9 RISC-V 64-bit official installer",
         .tier = "leaf",
         .os_family = "openbsd",
-        .format = "iso9660",
+        .format = "raw",
         .arch = "riscv64",
         .default_vcpus = 2,
         .default_ram_mb = 1024,
         .default_disk_mb = 4096,
-        .filename = "install79-riscv64.iso",
+        .filename = "install79-riscv64.img",
         .url = "https://cdn.openbsd.org/pub/OpenBSD/7.9/riscv64/install79.img",
         .sha256 = "3bfa301468f6ec8087cf35cdf8760390" ++
             "a5eb7c2f83faceee8d97328adb4e025d",
@@ -296,6 +280,13 @@ pub const ImageMetadata = struct {
     format: []const u8,
 };
 
+/// True when a catalog format or filename is guest installer media (`isoDir`).
+pub fn isInstallerMediaFormat(fmt: []const u8, name: []const u8) bool {
+    return std.mem.eql(u8, fmt, "iso9660") or std.mem.eql(u8, fmt, "raw") or
+        std.mem.endsWith(u8, name, ".iso") or
+        std.mem.endsWith(u8, name, ".img");
+}
+
 /// Infers `tier`, `os_family`, and `format` for a local repository image or ISO
 /// so `dsx image list` columns align directly with `dsx image catalog`.
 pub fn inferImageMetadata(
@@ -303,16 +294,18 @@ pub fn inferImageMetadata(
     is_iso_dir: bool,
     entries: []const CatalogEntry,
 ) ImageMetadata {
-    if (findEntryInSlice(entries, filename)) |entry| {
+    if (findEntryInSlice(entries, filename)) |e| {
         return .{
-            .tier = entry.tier,
-            .os_family = entry.os_family,
-            .format = entry.format,
+            .tier = e.tier,
+            .os_family = e.os_family,
+            .format = e.format,
         };
     }
-
-    const is_iso = std.mem.endsWith(u8, filename, ".iso") or is_iso_dir;
-    const fmt: []const u8 = if (is_iso) "iso9660" else "elf";
+    const is_img = std.mem.endsWith(u8, filename, ".img");
+    const is_iso = std.mem.endsWith(u8, filename, ".iso") or
+        (is_iso_dir and !is_img);
+    const fmt: []const u8 =
+        if (is_img) "raw" else if (is_iso) "iso9660" else "elf";
 
     const ImageMetadataEntry = struct {
         id: []const u8,
@@ -343,7 +336,8 @@ pub fn inferImageMetadata(
         }
     }
 
-    const os_family: []const u8 = if (is_iso) "generic" else "linux";
+    const os_family: []const u8 =
+        if (is_iso or is_img) "generic" else "linux";
     return .{ .tier = "leaf", .os_family = os_family, .format = fmt };
 }
 
@@ -490,4 +484,10 @@ test "catalog: findEntryInSlice, immutable URL enforcement & TOML parsing" {
     const n = parseCatalogToml(toml, &out);
     try t.expectEqual(@as(usize, 1), n);
     try t.expectEqualStrings("good-ver", out[0].id);
+
+    try t.expect(isInstallerMediaFormat("raw", "install79-riscv64.img"));
+    try t.expect(isInstallerMediaFormat("", "custom.img"));
+    try t.expect(!isInstallerMediaFormat("elf", "diosix-node.elf"));
+    const img_m = inferImageMetadata("custom-bsd.img", true, &OFFICIAL_CATALOG);
+    try t.expectEqualStrings("raw", img_m.format);
 }

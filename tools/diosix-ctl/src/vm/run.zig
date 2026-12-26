@@ -12,7 +12,6 @@ const net = @import("../net.zig");
 const pkg_policy = @import("../pkg/policy.zig");
 const run_policy = @import("run/policy.zig");
 const run_verify = @import("run/verify.zig");
-const ssh = @import("../ssh.zig");
 const clone = @import("clone.zig");
 const vm_disk = @import("disk.zig");
 const vm_stage = @import("stage.zig");
@@ -364,7 +363,6 @@ pub fn cmdRun(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     };
     defer if (default_ip) |ip| allocator.free(ip);
     const final_ip: []const u8 = default_ip orelse opts.ip_str;
-    ssh.pruneKnownHost(final_ip);
 
     const propagate_dev = !@import("builtin").is_test and
         std.mem.eql(u8, common.detectBootMode(), "dev") and

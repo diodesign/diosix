@@ -112,7 +112,6 @@ pub fn isSubcmdValueFlag(span: []const u8) bool {
         @"--pub",
         @"--key",
         @"-k",
-        @"--rotate-from",
         @"--out",
         @"-o",
         @"--against",
@@ -165,6 +164,43 @@ pub fn checkCommonOnlyFlags(
     return true;
 }
 
+pub const DeployOption = enum {
+    @"--json",
+    @"-j",
+    @"--file",
+    @"-f",
+    @"--bundle",
+    @"-b",
+    @"--trust-first-seal",
+};
+
+/// Validates `dsx charter deploy` flags and returns whether
+/// `--trust-first-seal` was explicitly supplied (or `null` on error).
+pub fn parseDeployTrustFlag(
+    args: []const [*:0]const u8,
+    arg_start: usize,
+) ?bool {
+    var trust_first_seal = false;
+    var i: usize = arg_start;
+    while (i < args.len) : (i += 1) {
+        const span = std.mem.span(args[i]);
+        const opt = std.meta.stringToEnum(DeployOption, span) orelse {
+            if (std.mem.startsWith(u8, span, "-")) {
+                common.printFmt("Error: Unknown option '{s}'.\n", .{span});
+                ops.failExit();
+                return null;
+            }
+            continue;
+        };
+        switch (opt) {
+            .@"--json", .@"-j" => {},
+            .@"--file", .@"-f", .@"--bundle", .@"-b" => i += 1,
+            .@"--trust-first-seal" => trust_first_seal = true,
+        }
+    }
+    return trust_first_seal;
+}
+
 pub fn printCharterHelp(exe_name: []const u8) void {
     common.printFmt(
         \\Usage: {s} charter <subcmd> [options]
@@ -174,10 +210,11 @@ pub fn printCharterHelp(exe_name: []const u8) void {
         \\  contract [--file <path>] [--json]    Audit bilateral contract
         \\  keygen [--priv P] [--pub Q] [--json] Generate Principal keypair
         \\  sign --file <path>|--bundle <dir>    Sign Charter or Bundle
-        \\      [--key K] [--rotate-from R] [--out O] [--json]
+        \\      [--key K] [--out O] [--json]
         \\  verify --file <path>|--bundle <dir>  Verify sig & bundle SHA-384
         \\      [--against A] [--pubkey HEX] [--json]
         \\  deploy --file <path>|--bundle <dir>  Seal Charter or Bundle
+        \\      [--trust-first-seal] [--json]
         \\  disseminate [--file <path>] [--port P] [--json]
         \\  vote [--file <path>] [--approve|--reject|--auto] [--port P]
         \\  propose <action> [options] [--json]  Evaluate proposal
@@ -202,6 +239,17 @@ test "charter/cmd/parse: parses ratify ops and proposal actions" {
         charter.ProposalAction.root_failover,
         parseProposalAction("promote-standby-root").?,
     );
-    try t.expect(isSubcmdValueFlag("--rotate-from"));
+    try t.expect(!isSubcmdValueFlag("--rotate-from"));
+    try t.expect(isSubcmdValueFlag("--key"));
     try t.expect(!isSubcmdValueFlag("--json"));
+    try t.expectEqual(
+        DeployOption.@"--trust-first-seal",
+        std.meta.stringToEnum(DeployOption, "--trust-first-seal").?,
+    );
+    const args = [_][*:0]const u8{
+        "--file",
+        "/etc/diosix/charter.toml",
+        "--trust-first-seal",
+    };
+    try t.expectEqual(@as(?bool, true), parseDeployTrustFlag(&args, 0));
 }

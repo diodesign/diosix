@@ -173,7 +173,6 @@ test {
         @import("../registry.zig"),
         @import("../snapshot.zig"),
         @import("../snapshot/restore.zig"),
-        @import("../ssh/sync.zig"),
         @import("../storage/disk.zig"),
         @import("../sysconfig/parser.zig"),
         @import("../tripwire.zig"),

@@ -130,8 +130,6 @@ def build_esp_image(tmp_dir, objcopy_bin, hv_bin, swarm_name, esp_mb=240):
             str(esp_img),
             "::/extlinux",
             "::/boot",
-            "::/EFI",
-            "::/EFI/BOOT",
         ]
     )
 
@@ -152,15 +150,8 @@ def build_esp_image(tmp_dir, objcopy_bin, hv_bin, swarm_name, esp_mb=240):
         ]
     )
     run_cmd(["mcopy", "-i", str(esp_img), str(hv_bin), "::/boot/vmdiosix.elf"])
-    run_cmd(
-        [
-            "mcopy",
-            "-i",
-            str(esp_img),
-            str(hv_bin),
-            "::/EFI/BOOT/BOOTRISCV64.EFI",
-        ]
-    )
+    # Do not copy raw ELF vmdiosix to ::/EFI/BOOT/BOOTRISCV64.EFI until a real
+    # PE32+ EFI stub exists.
     run_cmd(
         ["mcopy", "-i", str(esp_img), str(flat_bin), "::/boot/vmdiosix.bin"]
     )

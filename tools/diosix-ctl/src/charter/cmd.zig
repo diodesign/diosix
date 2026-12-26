@@ -15,7 +15,6 @@ const status = @import("status.zig");
 const sysconfig = @import("../sysconfig.zig");
 
 pub const cmdCharterStatus = status.cmdCharterStatus;
-pub const cmdCharterDeploy = status.cmdCharterDeploy;
 pub const cmdCharterPropose = status.cmdCharterPropose;
 pub const cmdCharterAudit = status.cmdCharterAudit;
 pub const parseProposalAction = parse_mod.parseProposalAction;
@@ -155,8 +154,17 @@ pub fn cmdCharter(
             );
         },
         .deploy, .seal => {
-            if (!checkCommonOnlyFlags(args, arg_start, true)) return;
-            cmdCharterDeploy(client, file_path, bundle_dir, json_mode);
+            const trust_first = parse_mod.parseDeployTrustFlag(
+                args,
+                arg_start,
+            ) orelse return;
+            status.cmdCharterDeployWithTrust(
+                client,
+                file_path,
+                bundle_dir,
+                json_mode,
+                trust_first,
+            );
         },
         .keygen => sign.cmdCharterKeygen(args, arg_start, json_mode),
         .sign => sign.cmdCharterSign(args, arg_start, file_path, json_mode),

@@ -23,6 +23,7 @@ pub const MAX_ARCHIVE_SEGMENTS: usize = 8;
 
 pub const RateLimitDecision = rate_limit.RateLimitDecision;
 pub const PerCidRateLimiter = rate_limit.PerCidRateLimiter;
+pub const checkPersistedAt = rate_limit.checkPersistedAt;
 pub const checkNonJailRateLimit = rate_limit.checkNonJailRateLimit;
 
 pub const StoredEvent = struct {

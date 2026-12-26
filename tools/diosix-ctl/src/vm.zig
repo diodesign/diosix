@@ -7,7 +7,6 @@ const std = @import("std");
 const api = @import("api.zig");
 const common = @import("common.zig");
 const net = @import("net.zig");
-const ssh = @import("ssh.zig");
 const vm_info = @import("vm/info.zig");
 const vm_run = @import("vm/run.zig");
 const run_policy = @import("vm/run/policy.zig");
@@ -285,7 +284,6 @@ pub fn cmdStop(client: *api.DiosixClient, args: []const [*:0]const u8) !bool {
     };
     net.applyHostFirewall(target_cid, owned_ip orelse "", .none, 0) catch {};
     run_policy.purgeChildLifecycleState(std.heap.page_allocator, target_cid);
-    if (owned_ip) |ip| ssh.pruneKnownHost(ip);
     removeGuestFromRegistry(target_cid);
 
     common.printFmt(

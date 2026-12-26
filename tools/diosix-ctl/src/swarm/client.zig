@@ -40,7 +40,6 @@ pub fn freeJoinResponse(alloc: std.mem.Allocator, r: JoinResponse) void {
     alloc.free(r.peer.endpoint);
     alloc.free(r.peer.principal_pubkey);
     alloc.free(r.peer.charter_sha384);
-    alloc.free(r.peer.voted_proposal_hash);
     alloc.free(r.peer.enroll_sig);
     alloc.free(r.peer.signature);
     alloc.free(r.active_toml);
@@ -180,8 +179,6 @@ pub fn processJoinResponseAtPaths(
     errdefer allocator.free(prin_pk_d);
     const sha_d = try allocator.dupe(u8, p_rec.charter_sha384);
     errdefer allocator.free(sha_d);
-    const vh_d = try allocator.dupe(u8, p_rec.voted_proposal_hash);
-    errdefer allocator.free(vh_d);
     const es_d = try allocator.dupe(u8, p_rec.enroll_sig);
     errdefer allocator.free(es_d);
     const sig_d = try allocator.dupe(u8, p_rec.signature);
@@ -197,7 +194,6 @@ pub fn processJoinResponseAtPaths(
             .principal_pubkey = prin_pk_d,
             .charter_version = p_rec.charter_version,
             .charter_sha384 = sha_d,
-            .voted_proposal_hash = vh_d,
             .eligible_stake_pages = p_rec.eligible_stake_pages,
             .approved_stake_pages = p_rec.approved_stake_pages,
             .rejected_stake_pages = p_rec.rejected_stake_pages,
@@ -339,7 +335,7 @@ test "DSX-013: join client rejects unenrolled responder & key mismatch" {
         "{{\"peer\":{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
             "\"endpoint\":\"10.0.2.44:8486\",\"principal_pubkey\":\"\"," ++
             "\"charter_version\":0,\"charter_sha384\":\"{s}\"," ++
-            "\"voted_proposal_hash\":\"\",\"eligible_stake_pages\":500," ++
+            "\"eligible_stake_pages\":500," ++
             "\"approved_stake_pages\":500,\"rejected_stake_pages\":0," ++
             "\"last_seen_ts\":{d},\"failover_epoch\":0,\"enroll_sig\":\"\"," ++
             "\"signature\":\"{s}\"}},\"active_toml\":\"\"}}",

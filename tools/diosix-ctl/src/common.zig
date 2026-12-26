@@ -110,11 +110,41 @@ pub const appendFileLine = io.appendFileLine;
 pub fn parseCid(str: []const u8) !usize {
     if (std.meta.stringToEnum(TargetAlias, str)) |alias| {
         return switch (alias) {
-            .self, .current => CID_SELF,
-            .parent, .root, .@"0" => CID_PARENT,
+            .self, .root, .current => CID_SELF,
+            .parent, .@"0" => CID_PARENT,
         };
     }
     return std.fmt.parseInt(usize, str, 10);
+}
+
+/// Parses a dotted-quad IPv4 address into network-order `u32` bytes.
+pub fn parseIpv4(s: []const u8) ?u32 {
+    var parts: [4]u8 = undefined;
+    var part_idx: usize = 0;
+    var cur_val: u32 = 0;
+    var has_digits = false;
+
+    for (s) |c| {
+        if (c >= '0' and c <= '9') {
+            cur_val = cur_val * 10 + (c - '0');
+            if (cur_val > 255) return null;
+            has_digits = true;
+        } else if (c == '.') {
+            if (!has_digits or part_idx >= 3) return null;
+            parts[part_idx] = @intCast(cur_val);
+            part_idx += 1;
+            cur_val = 0;
+            has_digits = false;
+        } else {
+            return null;
+        }
+    }
+    if (!has_digits or part_idx != 3) return null;
+    parts[3] = @intCast(cur_val);
+    return @as(u32, parts[0]) |
+        (@as(u32, parts[1]) << 8) |
+        (@as(u32, parts[2]) << 16) |
+        (@as(u32, parts[3]) << 24);
 }
 
 pub fn isArch(str: []const u8) bool {
@@ -346,8 +376,18 @@ test "common: parseCid, parseMemorySizeMb, and isSafeStoragePath" {
     _ = output;
 
     try std.testing.expectEqual(CID_SELF, try parseCid("self"));
+    try std.testing.expectEqual(CID_SELF, try parseCid("root"));
+    try std.testing.expectEqual(CID_SELF, try parseCid("current"));
     try std.testing.expectEqual(CID_PARENT, try parseCid("parent"));
+    try std.testing.expectEqual(CID_PARENT, try parseCid("0"));
     try std.testing.expectEqual(@as(usize, 5), try parseCid("5"));
+
+    try std.testing.expect(parseIpv4("127.0.0.1") != null);
+    try std.testing.expect(parseIpv4("10.0.3.2") != null);
+    try std.testing.expect(parseIpv4("256.0.0.1") == null);
+    try std.testing.expect(parseIpv4("10.0.3") == null);
+    try std.testing.expect(parseIpv4("10.0.3.1.2") == null);
+    try std.testing.expect(parseIpv4("") == null);
 
     try std.testing.expectEqual(@as(usize, 4096), parseMemorySizeMb("4G"));
     try std.testing.expectEqual(@as(usize, 512), parseMemorySizeMb("512M"));

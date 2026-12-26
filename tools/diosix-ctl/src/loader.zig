@@ -12,8 +12,6 @@ const pe = @import("loader/pe.zig");
 
 pub const GUEST_SHIM_PATH = sysconfig.GUEST_SHIM_PATH;
 pub const DEFAULT_GUEST_IMAGE_PATH = sysconfig.DEFAULT_GUEST_IMAGE_PATH;
-pub const FALLBACK_GUEST_IMAGE_PATH = sysconfig.FALLBACK_GUEST_IMAGE_PATH;
-pub const FALLBACK_GUEST_ISO_PATH = sysconfig.FALLBACK_GUEST_ISO_PATH;
 
 pub const SHIM_HEADER_OFFSET: usize = pe.SHIM_HEADER_OFFSET;
 pub const SHIM_HEADER_MAGIC: u64 = pe.SHIM_HEADER_MAGIC;

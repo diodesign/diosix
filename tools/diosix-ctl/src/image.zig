@@ -68,7 +68,7 @@ fn listImagesInDir(
 
         const size_mb = disk.fileSizeBytes(file_z.ptr) / disk.MIB_BYTES;
         const is_iso = !only_elf and
-            (std.mem.endsWith(u8, dname, ".iso") or
+            (catalog.isInstallerMediaFormat("", dname) or
                 std.mem.eql(u8, dir_path, iso_dir));
         const meta = catalog.inferImageMetadata(
             dname,
@@ -221,6 +221,26 @@ fn imageList(
     }
 }
 
+pub const DeleteTarget = struct {
+    base_dir: []const u8,
+    has_ext: bool,
+};
+
+pub fn resolveDeleteTarget(
+    img_name: []const u8,
+    images_dir: []const u8,
+    iso_dir: []const u8,
+) DeleteTarget {
+    const is_media = catalog.isInstallerMediaFormat("", img_name);
+    const has_ext = is_media or
+        std.mem.endsWith(u8, img_name, ".elf") or
+        std.mem.endsWith(u8, img_name, ".bin");
+    return .{
+        .base_dir = if (is_media) iso_dir else images_dir,
+        .has_ext = has_ext,
+    };
+}
+
 fn imageDelete(
     exe_name: []const u8,
     images_dir: []const u8,
@@ -250,19 +270,15 @@ fn imageDelete(
     }
 
     const allocator = std.heap.page_allocator;
-    const is_iso = std.mem.endsWith(u8, img_name, ".iso");
-    const has_ext = is_iso or
-        std.mem.endsWith(u8, img_name, ".elf") or
-        std.mem.endsWith(u8, img_name, ".bin");
-    const base_dir = if (is_iso) iso_dir else images_dir;
-    const exts = if (has_ext)
+    const target = resolveDeleteTarget(img_name, images_dir, iso_dir);
+    const exts = if (target.has_ext)
         &[_][]const u8{""}
     else
         &[_][]const u8{ "", ".elf", ".bin" };
 
     for (exts) |ext| {
         const path = try allocator.print("{s}/{s}{s}", .{
-            base_dir,
+            target.base_dir,
             img_name,
             ext,
         });
@@ -427,4 +443,16 @@ test "image: declarations & fetchAndStageStewardNodeImage fail-closed" {
         error.UntrustedImagePath,
         fetchAndStageStewardNodeImage(0, sysconfig.AGENT_WORK_DIR, null),
     );
+
+    const img_d = "/var/lib/diosix/images";
+    const iso_d = "/var/lib/diosix/iso";
+    const obsd = resolveDeleteTarget("install79-riscv64.img", img_d, iso_d);
+    try t.expectEqualStrings(iso_d, obsd.base_dir);
+    try t.expect(obsd.has_ext);
+    const deb = resolveDeleteTarget("debian.iso", img_d, iso_d);
+    try t.expectEqualStrings(iso_d, deb.base_dir);
+    try t.expect(deb.has_ext);
+    const node = resolveDeleteTarget("diosix-node", img_d, iso_d);
+    try t.expectEqualStrings(img_d, node.base_dir);
+    try t.expect(!node.has_ext);
 }

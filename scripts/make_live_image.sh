@@ -70,7 +70,7 @@ log_step "[1/4] Generating EFI System Partition (FAT32, ${ESP_SIZE_MB}MB)..."
 truncate -s "${ESP_SIZE_MB}M" "$ESP_IMG"
 mkfs.vfat -F 32 -n "ESP_BOOT" "$ESP_IMG" >/dev/null
 
-mmd -i "$ESP_IMG" "::/extlinux" "::/boot" "::/EFI" "::/EFI/BOOT"
+mmd -i "$ESP_IMG" "::/extlinux" "::/boot"
 
 # Create standard extlinux.conf with Live, CLI, Installer, and Host entries.
 EXTLINUX_CONF="$TMP_DIR/extlinux.conf"
@@ -103,7 +103,8 @@ EOF
 
 mcopy -i "$ESP_IMG" "$EXTLINUX_CONF" "::/extlinux/extlinux.conf"
 mcopy -i "$ESP_IMG" "$HYPERVISOR_BIN" "::/boot/vmdiosix.elf"
-mcopy -i "$ESP_IMG" "$HYPERVISOR_BIN" "::/EFI/BOOT/BOOTRISCV64.EFI"
+# Do not copy raw ELF vmdiosix to ::/EFI/BOOT/BOOTRISCV64.EFI until a real
+# PE32+ EFI stub exists.
 
 # Extract flat M-mode binary (vmdiosix.bin) and U-Boot SPL FIT descriptor
 # (vmdiosix.its / u-boot.itb) so U-Boot SPL on physical RISC-V boards

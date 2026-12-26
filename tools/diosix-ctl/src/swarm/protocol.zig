@@ -10,7 +10,6 @@ const common = @import("../common.zig");
 pub const enroll = @import("enroll.zig");
 const envelope = @import("envelope.zig");
 const fencing = @import("fencing.zig");
-const ssh = @import("../ssh.zig");
 const store = @import("protocol/store.zig");
 const sysconfig = @import("../sysconfig.zig");
 
@@ -36,7 +35,6 @@ pub const SwarmPeerRecord = struct {
     principal_pubkey: []const u8 = "",
     charter_version: u32 = 0,
     charter_sha384: []const u8 = "",
-    voted_proposal_hash: []const u8 = "",
     eligible_stake_pages: u64 = 0,
     approved_stake_pages: u64 = 0,
     rejected_stake_pages: u64 = 0,
@@ -61,7 +59,7 @@ pub fn buildPeerSignPreimage(
     rec: *const SwarmPeerRecord,
 ) ![]u8 {
     return allocator.print(
-        "diosix-swarm-mldsa87-v3:{s}:{s}:{s}:{s}:{d}:{s}:{s}:{d}:{d}:{d}:" ++
+        "diosix-swarm-mldsa87-v3:{s}:{s}:{s}:{s}:{d}:{s}:{d}:{d}:{d}:" ++
             "{d}:{d}",
         .{
             rec.node_pubkey,
@@ -70,7 +68,6 @@ pub fn buildPeerSignPreimage(
             rec.principal_pubkey,
             rec.charter_version,
             rec.charter_sha384,
-            rec.voted_proposal_hash,
             rec.eligible_stake_pages,
             rec.approved_stake_pages,
             rec.rejected_stake_pages,
@@ -108,7 +105,7 @@ pub fn detectLocalAdvertiseIp(
             const end = std.mem.indexOfAny(u8, after, " \t\r\n/") orelse
                 after.len;
             const ip_str = after[0..end];
-            if (ssh.parseIpv4(ip_str) != null) {
+            if (common.parseIpv4(ip_str) != null) {
                 const n = @min(ip_str.len, 15);
                 @memcpy(out_buf[0..n], ip_str[0..n]);
                 return out_buf[0..n];
@@ -151,12 +148,11 @@ pub fn detectLocalAdvertiseIp(
     return "127.0.0.1";
 }
 
-pub fn buildSignedSelfRecordJsonForProposal(
+pub fn buildSignedSelfRecordJson(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     port: u16,
     peer_ip_be: ?u32,
-    proposal_hash_opt: ?[api.CHARTER_HASH_LEN]u8,
 ) ![]u8 {
     const id = try ensureNodeIdentity();
     const kem = try envelope.ensureKemIdentity();
@@ -166,7 +162,7 @@ pub fn buildSignedSelfRecordJsonForProposal(
     defer allocator.free(ep);
 
     var m_args = std.mem.zeroes(api.MissionArgs);
-    if (client.getMission(proposal_hash_opt)) |mi| {
+    if (client.getMission(null)) |mi| {
         m_args = mi;
     } else |_| {}
     var pk_hex: [api.MISSION_PUBKEY_LEN * 2]u8 = undefined;
@@ -176,12 +172,6 @@ pub fn buildSignedSelfRecordJsonForProposal(
     } else "";
     var h_hex: [api.CHARTER_HASH_LEN * 2]u8 = @splat('0');
     _ = common.bytesToHex(&m_args.charter_hash, &h_hex);
-
-    var voted_hex_buf: [api.CHARTER_HASH_LEN * 2]u8 = undefined;
-    const voted_slice: []const u8 = if (proposal_hash_opt) |ph|
-        common.bytesToHex(&ph, &voted_hex_buf)
-    else
-        "";
 
     var failover_ep: u64 = 0;
     if (client.getCharter()) |hv_c| {
@@ -198,7 +188,6 @@ pub fn buildSignedSelfRecordJsonForProposal(
         .principal_pubkey = p_pk_slice,
         .charter_version = if (m_args.is_sealed != 0) m_args.version else 0,
         .charter_sha384 = &h_hex,
-        .voted_proposal_hash = voted_slice,
         .eligible_stake_pages = m_args.eligible_stake_pages,
         .approved_stake_pages = m_args.approved_stake_pages,
         .rejected_stake_pages = m_args.rejected_stake_pages,
@@ -217,7 +206,6 @@ pub fn buildSignedSelfRecordJsonForProposal(
         "{{\"node_pubkey\":\"{s}\",\"kem_pubkey\":\"{s}\"," ++
             "\"endpoint\":\"{s}\",\"principal_pubkey\":\"{s}\"," ++
             "\"charter_version\":{d},\"charter_sha384\":\"{s}\"," ++
-            "\"voted_proposal_hash\":\"{s}\"," ++
             "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
             "\"rejected_stake_pages\":{d},\"last_seen_ts\":{d}," ++
             "\"failover_epoch\":{d},\"enroll_sig\":\"{s}\"," ++
@@ -229,7 +217,6 @@ pub fn buildSignedSelfRecordJsonForProposal(
             rec.principal_pubkey,
             rec.charter_version,
             rec.charter_sha384,
-            rec.voted_proposal_hash,
             rec.eligible_stake_pages,
             rec.approved_stake_pages,
             rec.rejected_stake_pages,
@@ -238,21 +225,6 @@ pub fn buildSignedSelfRecordJsonForProposal(
             es_esc,
             &sig_hex,
         },
-    );
-}
-
-pub fn buildSignedSelfRecordJson(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    port: u16,
-    peer_ip_be: ?u32,
-) ![]u8 {
-    return buildSignedSelfRecordJsonForProposal(
-        allocator,
-        client,
-        port,
-        peer_ip_be,
-        null,
     );
 }
 

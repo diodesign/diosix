@@ -134,7 +134,6 @@ pub fn parseChildManifest(
                         cid,
                         parent_cid,
                         vcpus,
-                        harts,
                         ram,
                         disk,
                         storage_size,
@@ -164,7 +163,7 @@ pub fn parseChildManifest(
                                 10,
                             ) catch 0;
                         },
-                        .vcpus, .harts => {
+                        .vcpus => {
                             manifest.vcpus = std.fmt.parseInt(
                                 usize,
                                 val_tok.val,

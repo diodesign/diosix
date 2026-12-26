@@ -14,7 +14,6 @@ const std = @import("std");
 const linux = std.os.linux;
 const api = @import("../api.zig");
 const common = @import("../common.zig");
-const net_http = @import("../net/http.zig");
 const registry = @import("../registry.zig");
 const sysconfig = @import("../sysconfig.zig");
 const sysconfig_parser = @import("../sysconfig/parser.zig");
@@ -24,9 +23,7 @@ pub const MAX_CTRL_FRAME_BYTES: usize = 1536;
 const CTRL_TIMEOUT_MS: i64 = 5000;
 const CTRL_POLL_NS: isize = 10 * 1_000_000;
 const CTRL_MAX_STALE_DRAIN: usize = 32;
-const E_INTR: isize = -@as(isize, @backingInt(linux.E.INTR));
 
-pub const handleCtrlConnection = server.handleCtrlConnection;
 pub const handleCtrlRequestAlloc = server.handleCtrlRequestAlloc;
 pub const runCtrlServer = server.runCtrlServer;
 
@@ -222,30 +219,6 @@ pub fn responseMatchesReqId(
     ) catch return false;
     defer p.deinit();
     return p.value.req_id == want_id;
-}
-
-pub fn readLineBoundedAlloc(
-    allocator: std.mem.Allocator,
-    fd: i32,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var buf: [512]u8 = undefined;
-    while (out.items.len < MAX_CTRL_FRAME_BYTES) {
-        const rc: isize = @bitCast(
-            linux.recvfrom(fd, &buf, buf.len, 0, null, null),
-        );
-        if (rc == E_INTR) continue;
-        if (rc < 0) return error.ReadFailed;
-        if (rc == 0) break;
-        const n: usize = @intCast(rc);
-        if (out.items.len + n > MAX_CTRL_FRAME_BYTES) {
-            return error.FrameTooLarge;
-        }
-        try out.appendSlice(allocator, buf[0..n]);
-        if (std.mem.indexOfScalar(u8, out.items, '\n') != null) break;
-    }
-    return out.toOwnedSlice(allocator);
 }
 
 pub fn sendChildCtrlRpcToCid(

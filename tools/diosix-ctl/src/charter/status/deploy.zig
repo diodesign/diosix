@@ -20,61 +20,42 @@ const printApiError = common.printApiError;
 const readBinaryFile = common.readBinaryFile;
 const unmapBinaryFile = common.unmapBinaryFile;
 
-/// Evaluates constitutional amendment and anti-ransomware invariants for a
-/// signed `deploy --file` while preserving TOFS on fresh unsealed hosts.
+/// Evaluates constitutional amendment, Principal key pinning, and
+/// anti-ransomware invariants for a signed `deploy --file` (GAP-118).
+pub fn evaluateSignedFileDeployWithTrust(
+    client: *api.DiosixClient,
+    parsed: *const charter.ParsedCharter,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    trust_first_seal: bool,
+) amend.AmendmentCheckResult {
+    return ops.evaluateProposalWithTrustPolicy(
+        client,
+        parsed,
+        pinned_pk_opt,
+        trust_first_seal,
+    );
+}
+
 pub fn evaluateSignedFileDeploy(
     client: *api.DiosixClient,
     parsed: *const charter.ParsedCharter,
+    trust_first_seal: bool,
 ) amend.AmendmentCheckResult {
-    const alloc = std.heap.page_allocator;
-    var has_mmode = false;
-    var mmode_info = std.mem.zeroes(api.MissionArgs);
-    if (client.getMission(null)) |mi| {
-        mmode_info = mi;
-        has_mmode = mi.is_sealed != 0;
-    } else |err| {
-        if (client.dev_fd != null and err != error.NotSupported) {
-            return .{
-                .allowed = false,
-                .reason = "Failed to query M-mode Mission state",
-            };
-        }
-    }
+    return ops.evaluateDeployAgainstState(client, parsed, trust_first_seal);
+}
 
-    if (has_mmode) {
-        return ops.evaluateProposalAgainstState(client, parsed);
+/// Enforces `/etc/diosix/principal.pub` pinning and `--trust-first-seal`
+/// for unsigned `deploy --file` requests (GAP-118).
+pub fn evaluateUnsignedFileDeployTrust(
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    trust_first_seal: bool,
+) !void {
+    if (pinned_pk_opt != null) {
+        return error.PinnedPrincipalRequiresSignedCharter;
     }
-
-    const pinned = ops.loadPinnedPrincipalKey();
-    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
-        if (pinned) |*pk| pk else null;
-    if (!crypto.verifyCharterSignature(parsed, pk_ptr)) {
-        return .{
-            .allowed = false,
-            .reason = if (pk_ptr != null)
-                "Invalid ML-DSA-87 signature for pinned Principal"
-            else
-                "Invalid ML-DSA-87 signature over Charter",
-        };
+    if (!trust_first_seal) {
+        return error.UnpinnedPrincipalDenied;
     }
-
-    const active = alloc.create(charter.ParsedCharter) catch return .{
-        .allowed = false,
-        .reason = "Out of memory loading active charter",
-    };
-    defer alloc.destroy(active);
-    if (ops.loadActiveCharterFileInto(active)) {
-        return amend.verifyCharterAmendment(active, parsed);
-    }
-    if (parsed.wipe_volumes or
-        (parsed.forbid_unratified_encryption and parsed.encrypt_volumes))
-    {
-        return .{
-            .allowed = false,
-            .reason = "Ransomware guard blocks unratified volume mutation",
-        };
-    }
-    return .{ .allowed = true, .reason = "Signature and invariants valid" };
 }
 
 fn rollbackActiveCharter(prev_active: ?[]u8) void {
@@ -94,8 +75,9 @@ fn deploySignedFile(
     content: []const u8,
     parsed: *const charter.ParsedCharter,
     json_mode: bool,
+    trust_first_seal: bool,
 ) !void {
-    const chk = evaluateSignedFileDeploy(client, parsed);
+    const chk = evaluateSignedFileDeploy(client, parsed, trust_first_seal);
     if (!chk.allowed) {
         printFmt(
             "Error: Constitutional amendment rejected: {s}\n",
@@ -166,6 +148,7 @@ fn deployFileImpl(
     client: *api.DiosixClient,
     file_path: []const u8,
     json_mode: bool,
+    trust_first_seal: bool,
 ) !void {
     const content = readBinaryFile(file_path, MAX_MANIFEST_SIZE) catch |err| {
         printApiError("Read Constitutional Charter", err);
@@ -183,13 +166,38 @@ fn deployFileImpl(
         return err;
     };
     if (parsed.hasPrincipalPubkey()) {
-        return deploySignedFile(allocator, client, content, parsed, json_mode);
+        return deploySignedFile(
+            allocator,
+            client,
+            content,
+            parsed,
+            json_mode,
+            trust_first_seal,
+        );
     }
 
     if (common.trimWhitespace(parsed.principalPubkeyRaw()).len > 0) {
         printStr("Error: Invalid Principal public key in Charter TOML.\n");
         return error.InvalidPrincipalPubkey;
     }
+    const pinned_pk = ops.loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned_pk) |*pk| pk else null;
+    evaluateUnsignedFileDeployTrust(pinned_ptr, trust_first_seal) catch |err| {
+        if (err == error.PinnedPrincipalRequiresSignedCharter) {
+            printStr(
+                "Error: Pinned Principal key (/etc/diosix/principal.pub) " ++
+                    "requires a signed Mission Charter.\n",
+            );
+        } else {
+            printStr(
+                "Error: Unpinned unsigned deploy denied " ++
+                    "(provision /etc/diosix/principal.pub or pass " ++
+                    "--trust-first-seal).\n",
+            );
+        }
+        return err;
+    };
     if (client.getMission(null)) |hm| {
         if (hm.is_sealed != 0) {
             printStr("Error: Refuse unsigned deploy over sealed Mission.\n");
@@ -259,27 +267,29 @@ fn deployFileImpl(
     }
 }
 
-pub fn cmdCharterDeploy(
+pub fn cmdCharterDeployWithTrust(
     client: *api.DiosixClient,
     file_path: []const u8,
     bundle_dir: ?[]const u8,
     json_mode: bool,
+    trust_first_seal: bool,
 ) void {
     if (bundle_dir) |bdir| {
-        charter.bundle.deployBundleDir(
+        charter.bundle.deployBundleDirWithTrust(
             std.heap.page_allocator,
             client,
             bdir,
             json_mode,
+            trust_first_seal,
         );
         return;
     }
-    deployFileImpl(client, file_path, json_mode) catch {
+    deployFileImpl(client, file_path, json_mode, trust_first_seal) catch {
         ops.failExit();
     };
 }
 
-test "charter/status/deploy: signed deploy blocks ransomware pre-seal" {
+test "charter/status/deploy: GAP-118 pinning, trust-first-seal & ransomware" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const seed: [crypto.PRIV_SEED_BYTES]u8 = @splat(0x63);
@@ -307,8 +317,64 @@ test "charter/status/deploy: signed deploy blocks ransomware pre-seal" {
     defer t.allocator.destroy(parsed);
     try charter.parseCharterTomlInto(signed, parsed);
 
-    var client = api.DiosixClient.init();
-    defer client.deinit();
-    const res = evaluateSignedFileDeploy(&client, parsed);
-    try t.expect(!res.allowed);
+    var client = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    try t.expect(
+        !evaluateSignedFileDeployWithTrust(&client, parsed, null, false)
+            .allowed,
+    );
+    try t.expect(
+        !evaluateSignedFileDeployWithTrust(&client, parsed, null, true)
+            .allowed,
+    );
+
+    const clean_toml =
+        \\[charter]
+        \\id = "deploy-clean"
+        \\version = 1
+    ;
+    const clean_s = try crypto.signCharterContent(
+        t.allocator,
+        clean_toml,
+        &seed_hex,
+        null,
+    );
+    defer t.allocator.free(clean_s);
+    const clean_p = try t.allocator.create(charter.ParsedCharter);
+    defer t.allocator.destroy(clean_p);
+    try charter.parseCharterTomlInto(clean_s, clean_p);
+
+    // GAP-118: fail closed without principal.pub unless --trust-first-seal.
+    try t.expect(
+        !evaluateSignedFileDeployWithTrust(&client, clean_p, null, false)
+            .allowed,
+    );
+    try t.expect(
+        evaluateSignedFileDeployWithTrust(&client, clean_p, null, true).allowed,
+    );
+    const right_pk = clean_p.decodePrincipalPubkey().?;
+    try t.expect(
+        evaluateSignedFileDeployWithTrust(&client, clean_p, &right_pk, false)
+            .allowed,
+    );
+    var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0xaa);
+    try t.expect(
+        !evaluateSignedFileDeployWithTrust(&client, clean_p, &wrong_pk, true)
+            .allowed,
+    );
+
+    // Unsigned --file must fail closed when principal.pub is pinned (even with
+    // --trust-first-seal) and require --trust-first-seal on unpinned hosts.
+    try t.expectError(
+        error.PinnedPrincipalRequiresSignedCharter,
+        evaluateUnsignedFileDeployTrust(&right_pk, false),
+    );
+    try t.expectError(
+        error.PinnedPrincipalRequiresSignedCharter,
+        evaluateUnsignedFileDeployTrust(&right_pk, true),
+    );
+    try t.expectError(
+        error.UnpinnedPrincipalDenied,
+        evaluateUnsignedFileDeployTrust(null, false),
+    );
+    try evaluateUnsignedFileDeployTrust(null, true);
 }

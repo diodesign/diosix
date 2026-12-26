@@ -8,11 +8,37 @@ const linux = std.os.linux;
 const api = @import("../../api.zig");
 const cfg_mod = @import("../config.zig");
 const common = @import("../../common.zig");
+const manifest = @import("../../manifest.zig");
 const store = @import("store.zig");
 
 const ThinkingLevel = cfg_mod.ThinkingLevel;
 pub const ChildQuotaEntry = store.ChildQuotaEntry;
 pub const ChildGrantReq = store.ChildGrantReq;
+
+pub const ExistingAllocation = struct {
+    max_tokens: u64 = 0,
+    max_cost_micros: u64 = 0,
+};
+
+/// Reads a child VM's current token and cost allocations from the ledger.
+pub fn readChildAllocation(
+    allocator: std.mem.Allocator,
+    target_cid: usize,
+    custom_path: ?[]const u8,
+) !ExistingAllocation {
+    if (target_cid < common.CID_FIRST_CHILD) return error.InvalidChildCid;
+    var lk = try store.acquireLock(allocator, custom_path);
+    defer lk.release();
+    var ml = try store.readManagedLedger(allocator, custom_path);
+    defer ml.deinit(allocator);
+    if (ml.findChild(target_cid)) |ex| {
+        return .{
+            .max_tokens = ex.max_tokens,
+            .max_cost_micros = ex.max_cost_micros,
+        };
+    }
+    return .{};
+}
 
 /// Delegates or updates conserved LLM token/USD quotas for a direct child VM.
 pub fn grantChildQuota(
@@ -22,6 +48,32 @@ pub fn grantChildQuota(
     has_parent: bool,
     target_cid: usize,
     req: ChildGrantReq,
+    custom_path: ?[]const u8,
+) !ChildQuotaEntry {
+    return grantChildQuotaWithCaps(
+        allocator,
+        client,
+        cfg,
+        has_parent,
+        target_cid,
+        req,
+        null,
+        null,
+        custom_path,
+    );
+}
+
+/// Delegates quotas while optionally enforcing per-child share caps atomically
+/// under the ledger lock (preventing concurrent `+` delta cap bypasses).
+pub fn grantChildQuotaWithCaps(
+    allocator: std.mem.Allocator,
+    client: ?*api.DiosixClient,
+    cfg: *const cfg_mod.AgentConfig,
+    has_parent: bool,
+    target_cid: usize,
+    req: ChildGrantReq,
+    max_tokens_cap: ?u64,
+    max_cost_cap: ?u64,
     custom_path: ?[]const u8,
 ) !ChildQuotaEntry {
     if (target_cid < common.CID_FIRST_CHILD) return error.InvalidChildCid;
@@ -63,6 +115,14 @@ pub fn grantChildQuota(
     else
         entry.max_cost_micros;
 
+    if (max_tokens_cap) |cap| {
+        if (req.tokens != null and new_tok > cap) return error.ShareCapExceeded;
+    }
+    if (max_cost_cap) |cap| {
+        if (req.cost_micros != null and new_cost > cap) {
+            return error.ShareCapExceeded;
+        }
+    }
     if (new_tok > avail_tok or new_cost > avail_cost) {
         return error.QuotaExceeded;
     }
@@ -103,6 +163,35 @@ pub fn grantChildQuota(
 
     try store.writeManagedLedger(allocator, &ml, custom_path);
     return entry.*;
+}
+
+/// Writes child quota headers into the child's hypervisor manifest, returning
+/// any error (callers on locked Stewards may ignore `PermissionDenied`).
+pub fn updateManifestQuotaHeaders(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    target_cid: usize,
+    entry: ChildQuotaEntry,
+) !void {
+    const tok_s = try allocator.print("{d}", .{entry.max_tokens});
+    defer allocator.free(tok_s);
+    const cost_s = try allocator.print("{d}", .{entry.max_cost_micros});
+    defer allocator.free(cost_s);
+    const rpm_s = try allocator.print("{d}", .{entry.rpm_limit});
+    defer allocator.free(rpm_s);
+    const tpm_s = try allocator.print("{d}", .{entry.tpm_limit});
+    defer allocator.free(tpm_s);
+
+    try manifest.upsertManifestHeaders(allocator, client, target_cid, &.{
+        .{ .prefix = "# diosix-llm-max-tokens:", .value = tok_s },
+        .{ .prefix = "# diosix-llm-max-cost-micros:", .value = cost_s },
+        .{
+            .prefix = "# diosix-llm-max-thinking:",
+            .value = entry.max_thinking,
+        },
+        .{ .prefix = "# diosix-llm-rpm:", .value = rpm_s },
+        .{ .prefix = "# diosix-llm-tpm:", .value = tpm_s },
+    });
 }
 
 test "agent/ledger/grant: conservation and ceiling validation" {

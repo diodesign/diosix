@@ -32,9 +32,14 @@ test "findEntryInSlice resolves Steward and S/U-mode Guest OS entries" {
     try testing.expectEqualStrings("linux-cli", cli_vm.id);
     try testing.expectEqualStrings("linux-cli.elf", cli_vm.filename);
 
-    const desktop_vm = findEntryInSlice(&OFFICIAL_CATALOG, "desktop").?;
-    try testing.expectEqualStrings("linux-desktop", desktop_vm.id);
-    try testing.expectEqualStrings("linux-desktop.elf", desktop_vm.filename);
+    try testing.expect(findEntryInSlice(&OFFICIAL_CATALOG, "desktop") == null);
+    try testing.expect(
+        findEntryInSlice(&OFFICIAL_CATALOG, "linux-desktop") == null,
+    );
+
+    const openbsd = findEntryInSlice(&OFFICIAL_CATALOG, "openbsd").?;
+    try testing.expectEqualStrings("raw", openbsd.format);
+    try testing.expectEqualStrings("install79-riscv64.img", openbsd.filename);
 
     const debian = findEntryInSlice(&OFFICIAL_CATALOG, "debian").?;
     try testing.expectEqualStrings("debian-riscv64", debian.id);

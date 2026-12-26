@@ -25,6 +25,7 @@ from test_cto_demos import (  # noqa: E402
 
 
 def charter_bundle_cmd(ver):
+    tfs = " --trust-first-seal" if ver == 1 else ""
     return (
         "rm -rf /tmp/simch && mkdir -p /tmp/simch/skills\n"
         "cat <<'EOF' > /tmp/simch/charter.toml\n"
@@ -41,7 +42,7 @@ def charter_bundle_cmd(ver):
         "Verify file writes before finishing.\n"
         "EOF\n"
         "dsx charter sign --bundle /tmp/simch && "
-        "dsx charter deploy --bundle /tmp/simch\n"
+        f"dsx charter deploy --bundle /tmp/simch{tfs}\n"
     )
 
 

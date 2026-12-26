@@ -15,6 +15,11 @@ pub const GuestSecurityFlags = iter_mod.GuestSecurityFlags;
 pub const GuestRegistryEntry = iter_mod.GuestRegistryEntry;
 pub const GuestRegistryIter = iter_mod.GuestRegistryIter;
 
+pub fn isProtectedGuestEntry(e: GuestRegistryEntry) bool {
+    return e.confidential or e.steward or e.standby_root or
+        std.mem.eql(u8, e.trust, "trusted");
+}
+
 pub fn matchTarget(
     target_str: []const u8,
     target_cid: usize,

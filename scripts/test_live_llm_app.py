@@ -77,7 +77,18 @@ def spawn_single_host(kernel, disk_fmt, disk_path):
 
 def kv_put(h, p, vm_name, key, val):
     awk_ip = CHILD_IP_AWK.format(name=vm_name).replace(r"\$", "$")
-    inner = f'IP=$({awk_ip}); wget -qO- "http://$IP:8088/kv?key={key}&val={val}"'
+    tok_cmd = nested_console_shell_cmd(vm_name, "cat /run/diosix/kv.token")
+    _, tok_out = run_child_console_pexpect(
+        h, p, "app-steward", tok_cmd, timeout=45
+    )
+    m = re.search(r"([0-9a-fA-F]{32,})", tok_out)
+    assert m, f"Missing KV token for {vm_name}: {tok_out!r}"
+    tok = m.group(1)
+    inner = (
+        f"IP=$({awk_ip}); "
+        f"wget --post-data='{val}' --header='X-Diosix-Kv-Token: {tok}' "
+        f'-qO- "http://$IP:8088/kv?key={key}&val={val}"'
+    )
     _, out = run_child_console_pexpect(h, p, "app-steward", inner, timeout=45)
     assert f"OK:{val}" in out, out
 
@@ -290,7 +301,7 @@ def run_suite(kernel, storage_img, api_key):
         run_cmd(
             h,
             p,
-            "dsx charter deploy --file /tmp/v1.toml --json",
+            "dsx charter deploy --file /tmp/v1.toml --trust-first-seal --json",
             r'"status":"sealed"',
         )
         write_charter(h, p, "/tmp/ransom.toml", 2, 0, 0, "true")

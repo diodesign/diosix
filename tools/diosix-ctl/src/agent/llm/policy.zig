@@ -1,66 +1,11 @@
-// Offline Deterministic Policy Brain & Closed-Loop Task/Repair Planners.
-//
-// Uses typed, non-shell M-mode `child_ctrl` RPCs (`kv_start`) rather
-// than inner-VM SSH or shell-based KV scripts (DSX-016 / DSX-054).
+// Offline Deterministic Policy Brain (Fail-Closed Without Configured LLM).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
 const common = @import("../../common.zig");
-
-fn formatKvDeployPlanJson(allocator: std.mem.Allocator) ![]u8 {
-    return allocator.dupe(
-        u8,
-        "{\"summary\":\"Deployed replicated KV cluster\"," ++
-            "\"actions\":[" ++
-            "{\"action\":\"spawn_vm\",\"name\":\"kv-1\",\"ram\":\"128M\"," ++
-            "\"leaf\":true}," ++
-            "{\"action\":\"spawn_vm\",\"name\":\"kv-2\",\"ram\":\"128M\"," ++
-            "\"leaf\":true}," ++
-            "{\"action\":\"spawn_vm\",\"name\":\"edge-mon\"," ++
-            "\"ram\":\"128M\",\"leaf\":true,\"tokens\":\"8000\"," ++
-            "\"budget_usd\":\"0.05\",\"max_thinking\":\"low\"}," ++
-            "{\"action\":\"child_ctrl\",\"target\":\"kv-1\"," ++
-            "\"ctrl_op\":\"kv_start\"}," ++
-            "{\"action\":\"child_ctrl\",\"target\":\"kv-2\"," ++
-            "\"ctrl_op\":\"kv_start\"}" ++
-            "]}",
-    );
-}
-
-fn detectFailedReplica(prompt_body: []const u8) []const u8 {
-    const tail = if (std.mem.indexOf(u8, prompt_body, "ALERT_REPAIR:")) |i|
-        prompt_body[i..]
-    else
-        prompt_body;
-    if (std.mem.indexOf(u8, tail, "kv-2") != null) return "kv-2";
-    return "kv-1";
-}
-
-fn formatAlertRepairPlanJson(
-    allocator: std.mem.Allocator,
-    prompt_body: []const u8,
-) ![]u8 {
-    const failed = detectFailedReplica(prompt_body);
-    const peer: []const u8 = if (std.mem.eql(u8, failed, "kv-1"))
-        "kv-2"
-    else
-        "kv-1";
-    return allocator.print(
-        "{{\"summary\":\"Repaired failed replica {s} from peer {s}\"," ++
-            "\"actions\":[" ++
-            "{{\"action\":\"stop_vm\",\"target\":\"{s}\"}}," ++
-            "{{\"action\":\"spawn_vm\",\"name\":\"{s}\",\"ram\":\"128M\"," ++
-            "\"leaf\":true}}," ++
-            "{{\"action\":\"child_ctrl\",\"target\":\"{s}\"," ++
-            "\"ctrl_op\":\"kv_start\"}}," ++
-            "{{\"action\":\"sync_http\",\"from_vm\":\"{s}\"," ++
-            "\"to_vm\":\"{s}\",\"port\":8088," ++
-            "\"key\":\"mission_state\"}}]}}",
-        .{ failed, peer, failed, failed, failed, peer, failed },
-    );
-}
+const sysconfig = @import("../../sysconfig.zig");
 
 fn formatPolicyTaskPlanJson(
     allocator: std.mem.Allocator,
@@ -86,25 +31,9 @@ fn formatPolicyTaskPlanJson(
             );
         }
     }
-    if (std.mem.indexOf(u8, prompt_body, "ALERT_REPAIR:") != null) {
-        return formatAlertRepairPlanJson(allocator, prompt_body);
-    }
-    if (std.mem.indexOf(u8, prompt_body, "DEPLOY_KV_CLUSTER") != null) {
-        return formatKvDeployPlanJson(allocator);
-    }
 
-    var path: []const u8 = "/var/lib/diosix/agent/task-output.txt";
-    if (std.mem.indexOf(u8, prompt_body, "/tmp/")) |idx| {
-        var end = idx;
-        while (end < prompt_body.len) : (end += 1) {
-            const c = prompt_body[end];
-            if (c <= ' ' or c == '"' or c == '\'' or c == '\\' or c == ')') {
-                break;
-            }
-        }
-        if (end > idx + 5) path = prompt_body[idx..end];
-    }
-    const p_esc = try common.escapeJsonAlloc(allocator, path);
+    const out_path = sysconfig.AGENT_WORK_DIR ++ "/task-output.txt";
+    const p_esc = try common.escapeJsonAlloc(allocator, out_path);
     defer allocator.free(p_esc);
     return allocator.print(
         "{{\"summary\":\"Executed autonomous node task plan\"," ++
@@ -121,19 +50,16 @@ pub fn evaluatePolicyBrain(
     model_name: []const u8,
     prompt_body: []const u8,
 ) ![]u8 {
-    const is_plan =
-        std.mem.indexOf(u8, prompt_body, "TASK_PLAN:") != null or
-        std.mem.indexOf(u8, prompt_body, "ALERT_REPAIR:") != null;
+    const is_plan = std.mem.indexOf(u8, prompt_body, "TASK_PLAN:") != null;
     const content_json = if (is_plan)
         try formatPolicyTaskPlanJson(allocator, prompt_body)
     else blk: {
         // DSX-094: offline policy mode must NEVER rubber-stamp Charter
-        // amendment votes. Fail closed unless an authenticated evaluator or
-        // operator explicitly approves.
+        // amendment votes or run hardcoded demo repair plans.
         break :blk try allocator.dupe(
             u8,
             "{\"decision\":\"reject\",\"summary\":" ++
-                "\"Offline policy mode fails closed on Charter votes\"}",
+                "\"Offline policy mode fails closed without configured LLM\"}",
         );
     };
     defer allocator.free(content_json);
@@ -150,19 +76,22 @@ pub fn evaluatePolicyBrain(
     );
 }
 
-test "agent/llm/policy: emits typed child_ctrl KV deploy and repair JSON" {
+test "agent/llm/policy: strips hardcoded KV demos and fails closed on votes" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
+
+    // GAP-122: hardcoded DEPLOY_KV_CLUSTER / ALERT_REPAIR / /tmp demo plans
+    // are stripped from production policy brain.
     const r1 = try evaluatePolicyBrain(
         t.allocator,
         "policy-v1",
-        "DEPLOY_KV_CLUSTER TASK_PLAN: start kv",
+        "DEPLOY_KV_CLUSTER TASK_PLAN: write /tmp/evil.txt",
     );
     defer t.allocator.free(r1);
-    try t.expect(std.mem.indexOf(u8, r1, "child_ctrl") != null);
-    try t.expect(std.mem.indexOf(u8, r1, "kv_start") != null);
-    try t.expect(std.mem.indexOf(u8, r1, "ssh_child") == null);
-    try t.expect(std.mem.indexOf(u8, r1, "serve.sh") == null);
+    try t.expect(std.mem.indexOf(u8, r1, "kv-1") == null);
+    try t.expect(std.mem.indexOf(u8, r1, "kv_start") == null);
+    try t.expect(std.mem.indexOf(u8, r1, "/tmp/evil.txt") == null);
+    try t.expect(std.mem.indexOf(u8, r1, "AUTONOMOUS_OK") != null);
 
     const r2 = try evaluatePolicyBrain(
         t.allocator,
@@ -170,11 +99,17 @@ test "agent/llm/policy: emits typed child_ctrl KV deploy and repair JSON" {
         "ALERT_REPAIR: replica kv-2 unresponsive",
     );
     defer t.allocator.free(r2);
-    try t.expect(
-        std.mem.indexOf(u8, r2, "Repaired failed replica kv-2") != null,
+    try t.expect(std.mem.indexOf(u8, r2, "kv-2") == null);
+    try t.expect(std.mem.indexOf(u8, r2, "reject") != null);
+
+    const r_sk = try evaluatePolicyBrain(
+        t.allocator,
+        "policy-v1",
+        "TASK_PLAN: READ_SKILL:mesh-health check node",
     );
-    try t.expect(std.mem.indexOf(u8, r2, "child_ctrl") != null);
-    try t.expect(std.mem.indexOf(u8, r2, "ssh_child") == null);
+    defer t.allocator.free(r_sk);
+    try t.expect(std.mem.indexOf(u8, r_sk, "read_skill") != null);
+    try t.expect(std.mem.indexOf(u8, r_sk, "mesh-health") != null);
 
     // DSX-094: offline policy brain fails closed on Charter review prompts.
     const r3 = try evaluatePolicyBrain(

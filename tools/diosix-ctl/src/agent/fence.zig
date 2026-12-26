@@ -13,9 +13,11 @@ const pkg = @import("../pkg.zig");
 const sysconfig = @import("../sysconfig.zig");
 const quota = @import("admin/quota.zig");
 pub const store = @import("fence/store.zig");
+pub const wipe = @import("fence/wipe.zig");
 
-pub const AGENT_WIPE_TS_PREFIX = "# diosix-agent-wipe-ts:";
-pub const LAST_WIPE_TS_PATH = sysconfig.AGENT_STATE_DIR ++ "/last-wipe-ts.txt";
+pub const AGENT_WIPE_TS_PREFIX = wipe.AGENT_WIPE_TS_PREFIX;
+pub const LAST_WIPE_TS_PATH = wipe.LAST_WIPE_TS_PATH;
+pub const consumeSelfWipeDirective = wipe.consumeSelfWipeDirective;
 
 pub const HoldRecord = store.HoldRecord;
 pub const modeName = store.modeName;
@@ -398,6 +400,7 @@ pub fn cmdRelease(
 
 test "agent/fence: CLI declaration and mode string helpers" {
     _ = store;
+    _ = wipe;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expectEqualStrings("jail", modeName(.jail));

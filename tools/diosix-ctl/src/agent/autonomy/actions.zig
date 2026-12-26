@@ -4,7 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
 const api = @import("../../api.zig");
+const broker = @import("../broker.zig");
 const common = @import("../../common.zig");
 const exec = @import("exec.zig");
 const fence = @import("../fence.zig");
@@ -182,7 +185,6 @@ pub fn parseTaskPlanAlloc(
 
 pub const isSafeAgentWritePath = fs.isSafeAgentWritePath;
 pub const writeConfinedUnderDirNoFollow = fs.writeConfinedUnderDirNoFollow;
-pub const isInstallPkgAllowedByPolicy = fs.isInstallPkgAllowedByPolicy;
 pub const isSafeChildName = prompt_mod.isSafeChildName;
 pub const isSafeBudgetToken = prompt_mod.isSafeBudgetToken;
 pub const isChildControlTargetPermitted = exec.isChildControlTargetPermitted;
@@ -220,6 +222,14 @@ fn runChildCtrl(
     if (op == .reload_unit and !common.isValidVmIdentifier(a.unit)) {
         return failRes(allocator, "invalid ctrl unit");
     }
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.childCtrl(
+            allocator,
+            tgt,
+            a.ctrl_op,
+            if (op == .reload_unit) a.unit else "",
+        );
+    }
     const cid = vsock_ctrl.resolvePermittedChildCid(client, tgt) catch
         return failRes(allocator, "ctrl target denied");
     const resp = vsock_ctrl.sendChildCtrlRpcToCid(allocator, client, cid, .{
@@ -235,6 +245,15 @@ pub fn executeActionDetailed(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     a: TaskActionJson,
+) capture.ActionResult {
+    return executeActionWithContext(allocator, client, a, 0);
+}
+
+pub fn executeActionWithContext(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    a: TaskActionJson,
+    repair_alert_seq: u64,
 ) capture.ActionResult {
     const op_str = if (a.action.len > 0) a.action else a.op;
     const kind = std.meta.stringToEnum(ActionKind, op_str) orelse
@@ -257,12 +276,18 @@ pub fn executeActionDetailed(
             client,
             if (a.package.len > 0) a.package else a.pkg,
         ),
-        .spawn_vm => vm_ops.runSpawnVm(allocator, client, a),
+        .spawn_vm => vm_ops.runSpawnVmWithAlertSeq(
+            allocator,
+            client,
+            a,
+            repair_alert_seq,
+        ),
         .stop_vm => vm_ops.runStopVm(allocator, a),
         .hold_vm => vm_ops.runHoldVm(allocator, a),
         .run_cmd => exec.runExecvCmdCaptured(allocator, client, a.argv),
         .sync_http => okBoolRes(allocator, exec.runSyncHttp(
             allocator,
+            client,
             a.from_vm,
             a.to_vm,
             a.port,
@@ -358,4 +383,66 @@ test "agent/autonomy/actions: confined write, pkg allowlist & zero ssh_child" {
     try t.expectEqualStrings("kv-2", pp.value.actions[0].name);
     try t.expectEqualStrings("0", pp.value.actions[0].tokens);
     try t.expectEqual(@as(u16, 8088), pp.value.actions[0].port);
+
+    // GAP-122: live loopback POST + X-Diosix-Kv-Token against kv_service.
+    const kv_svc = @import("../kv_service.zig");
+    const net_http = @import("../../net/http.zig");
+    const kv_dir = ".zig-cache/test-actions-kv-sync";
+    common.ensureDirRecursive(kv_dir);
+    defer @import("../../charter/bundle/reader.zig").unlinkTree(kv_dir);
+    const lo_be: u32 = @bitCast([4]u8{ 127, 0, 0, 1 });
+    const lfd = try net_http.peer.bindTcpOnAddr(0, lo_be, null);
+    defer _ = linux.close(lfd);
+    var sa: linux.sockaddr.in = undefined;
+    var slen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try t.expectEqual(
+        @as(isize, 0),
+        @as(isize, @bitCast(linux.getsockname(lfd, @ptrCast(&sa), &slen))),
+    );
+    const port = std.mem.bigToNative(u16, sa.port);
+    const tok = "0123456789abcdef0123456789abcdef";
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn run(srv: i32, dir: []const u8, tk: []const u8) void {
+            var n: usize = 0;
+            while (n < 2) : (n += 1) {
+                const cfd_s: isize = @bitCast(
+                    linux.accept4(srv, null, null, linux.SOCK.CLOEXEC),
+                );
+                if (cfd_s < 0) return;
+                const cfd: i32 = @intCast(cfd_s);
+                defer _ = linux.close(cfd);
+                kv_svc.handleKvHttpClient(
+                    std.heap.page_allocator,
+                    cfd,
+                    dir,
+                    true,
+                    tk,
+                );
+            }
+        }
+    }.run, .{ lfd, kv_dir, tok });
+    defer thr.join();
+
+    const r_bad = try exec.httpPostKvWithToken(
+        t.allocator,
+        lo_be,
+        port,
+        "/kv?key=k1&val=v1",
+        "wrong-token-value-00000000000000",
+        1024,
+    );
+    defer r_bad.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 403), r_bad.status);
+
+    const r_ok = try exec.httpPostKvWithToken(
+        t.allocator,
+        lo_be,
+        port,
+        "/kv?key=k1&val=v1",
+        tok,
+        1024,
+    );
+    defer r_ok.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 200), r_ok.status);
+    try t.expectEqualStrings("OK:v1\n", r_ok.body);
 }

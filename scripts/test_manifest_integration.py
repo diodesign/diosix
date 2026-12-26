@@ -155,7 +155,7 @@ def run_integration_test():
             r"Service (?:resolution|Resolution):",
             r"gui\.display",
             r"gui\.wayland",
-            r"gui",
+            r"sys",
             timeout=10,
         )
         run(
@@ -170,15 +170,31 @@ def run_integration_test():
         # 8. Hypervisor Manifest Staging (`SET_MANIFEST` / `GET_MANIFEST`).
         print("\n==> [8/19] Testing SET_MANIFEST / GET_MANIFEST...")
         run(
-            "dsx manifest set 1 /tmp/sys-child.toml",
-            r"Manifest successfully staged in hypervisor for CID 1",
+            "dsx manifest set 1 /tmp/sys-child.toml 2>&1 || echo SELF_DENIED",
+            r"Manifest staging requires a child CID",
             timeout=10,
         )
         run(
-            "dsx manifest show --cid 1 --hv",
+            "dsx run linux-guest --name manifest-target "
+            "--vcpus 1 --ram 128M",
+            r"Child VM 'manifest-target' \(CID 2, 1 vCPUs, 128 MB RAM, "
+            r"IP: 10\.0\.3\.\d+\) started in background\.",
+            timeout=60,
+        )
+        run(
+            "dsx manifest set 2 /tmp/sys-child.toml",
+            r"Manifest successfully staged in hypervisor for CID 2",
+            timeout=10,
+        )
+        run(
+            "dsx manifest show --cid 2 --hv",
             r"\[vm\]",
             r"sys-domain",
             timeout=10,
+        )
+        run(
+            "dsx stop manifest-target",
+            r"Child VM 'manifest-target' \(CID 2\) terminated\.",
         )
         print("✓ Staged and queried manifest in hypervisor memory via SBI.")
 
@@ -190,7 +206,7 @@ def run_integration_test():
             r"dsx run <image\|name>",
             r"dsx ctrl <vm\|cid> <op>",
             r"dsx console <name\|cid>",
-            r"dsx host info",
+            r"dsx host <info\|pqc\|install\|reboot\|poweroff>",
             timeout=10,
         )
         print("✓ CLI commands and help interface verified.")
@@ -225,20 +241,39 @@ def run_integration_test():
         # 12. VM State Snapshot Management (`dsx snapshot`).
         print("\n==> [12/19] Testing VM State Snapshots (`dsx snapshot`)...")
         run(
-            "dsx snapshot save root checkpoint-1",
-            r"Snapshot 'checkpoint-1' for VM 'root' saved at "
-            r"/var/lib/diosix/snapshots/root_checkpoint-1\.snap"
-            r"(?:\s*\(\d+ RAM pages\))?\.",
+            "dsx snapshot save root checkpoint-1 2>&1 || echo SNAP_SELF_DENIED",
+            r"not found or is not a child VM",
         )
-        run("dsx snapshot list", r"root_checkpoint-1\.snap\s+root\s+saved")
+        run(
+            "dsx run linux-guest --name snap-target --vcpus 1 --ram 128M",
+            r"Child VM 'snap-target' \(CID \d+, 1 vCPUs, 128 MB RAM, "
+            r"IP: 10\.0\.3\.\d+\) started in background\.",
+            timeout=60,
+        )
+        run(
+            "dsx snapshot save snap-target checkpoint-1",
+            r"Snapshot 'checkpoint-1' for VM 'snap-target' saved at "
+            r"/var/lib/diosix/snapshots/snap-target_checkpoint-1\.snap"
+            r"(?:\s*\(\d+ RAM pages\))?\.",
+            timeout=30,
+        )
+        run(
+            "dsx snapshot list",
+            r"snap-target_checkpoint-1\.snap\s+snap-target\s+saved",
+        )
         run(
             "dsx snapshot restore checkpoint-1",
             r"VM state restored from snapshot 'checkpoint-1'"
             r"(?:\s*\(\d+ RAM pages\))?\.",
+            timeout=30,
         )
         run(
             "dsx snapshot delete checkpoint-1",
             r"Snapshot 'checkpoint-1' deleted\.",
+        )
+        run(
+            "dsx stop snap-target",
+            r"Child VM 'snap-target' \(CID \d+\) terminated\.",
         )
         print("✓ VM state snapshot save, list, restore, and delete verified.")
 
@@ -271,15 +306,20 @@ def run_integration_test():
             r"Image 'test-installer\.elf' successfully imported into "
             r"/var/lib/diosix/images/test-installer\.elf\.",
         )
+        run(
+            f"dsx image import {base_img} --name test-media.img",
+            r"Image 'test-media\.img' successfully imported into "
+            r"/var/lib/diosix/iso/test-media\.img\.",
+        )
         run("dsx image list", r"test-installer\.elf\s+leaf\s+linux\s+elf")
         run(
             "dsx run test-installer --name installer-job "
             "--disk install-target "
-            f"--cdrom {base_img} "
+            "--cdrom test-media.img "
             "--vcpus 1 --ram 128M",
             r"Child VM 'installer-job' \(CID \d+, 1 vCPUs, 128 MB RAM, "
             r"Disk: /var/lib/diosix/disks/install-target\.img, "
-            r"CD-ROM: /var/lib/diosix/images/diosix-node\.elf, "
+            r"CD-ROM: /var/lib/diosix/iso/test-media\.img, "
             r"IP: 10\.0\.3\.\d+\) started in background\.",
             timeout=60,
         )
@@ -287,7 +327,7 @@ def run_integration_test():
             "dsx info installer-job",
             r"Storage disk\s+:\s+/var/lib/diosix/disks/install-target\.img",
             r"CD-ROM media\s+:\s+"
-            r"/var/lib/diosix/images/diosix-node\.elf",
+            r"/var/lib/diosix/iso/test-media\.img",
         )
         run(
             "dsx stop installer-job",
@@ -296,6 +336,10 @@ def run_integration_test():
         run(
             "dsx image delete test-installer.elf",
             r"Image 'test-installer\.elf' deleted\.",
+        )
+        run(
+            "dsx image delete test-media.img",
+            r"Image 'test-media\.img' deleted\.",
         )
         run(
             "dsx disk delete install-target",

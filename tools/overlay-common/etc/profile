@@ -25,8 +25,9 @@ if [ -t 0 ] && [ -f /run/diosix/cli_demo_autostart ] && \
     [ "${#DEMO_VM}" -le 63 ] || DEMO_VM=""
     if [ -n "$DEMO_VM" ] && command -v dsx >/dev/null 2>&1; then
         echo ""
-        echo "==> Attaching to guest VM '${DEMO_VM}' (log in as 'root';" \
-            "press Ctrl+] to return to parent VM)..."
+        echo "==> Attaching to guest VM '${DEMO_VM}' (root password is" \
+            "locked; use SSH with an enrolled key or diosix.mode=dev" \
+            "with 'dsx console'; press Ctrl+] to return to parent VM)..."
         dsx console "$DEMO_VM" || true
     fi
 fi

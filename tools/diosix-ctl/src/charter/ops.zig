@@ -137,10 +137,11 @@ pub fn postProposalToBoard(
     if (resp.status >= 400) return error.BoardRejected;
 }
 
-pub fn evaluateProposalWithPinnedKey(
+pub fn evaluateProposalWithTrustPolicy(
     client: *api.DiosixClient,
     proposed: *const charter.ParsedCharter,
     pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    trust_first_seal: bool,
 ) amend.AmendmentCheckResult {
     const alloc = std.heap.page_allocator;
     // DSX-038: reject unsigned proposals unconditionally.
@@ -210,16 +211,29 @@ pub fn evaluateProposalWithPinnedKey(
             }
         }
     } else {
-        // DSX-038: unsealed or non-root paths MUST verify strictly against a
-        // pinned Principal public key (fail closed if none is configured).
-        const pinned = pinned_pk_opt orelse return .{
-            .allowed = false,
-            .reason = "Unpinned Charter verification denied",
-        };
-        if (!crypto.verifyCharterSignature(proposed, pinned)) {
+        // DSX-038 / GAP-118: unsealed hosts require /etc/diosix/principal.pub
+        // unless `--trust-first-seal` was explicitly passed on deploy.
+        if (pinned_pk_opt) |pinned| {
+            if (!crypto.verifyCharterSignature(proposed, pinned)) {
+                return .{
+                    .allowed = false,
+                    .reason = "Invalid ML-DSA-87 signature for pinned " ++
+                        "Principal",
+                };
+            }
+        } else if (trust_first_seal) {
+            if (!crypto.verifyCharterSignature(proposed, null)) {
+                return .{
+                    .allowed = false,
+                    .reason = "Invalid ML-DSA-87 signature over Charter",
+                };
+            }
+        } else {
             return .{
                 .allowed = false,
-                .reason = "Invalid ML-DSA-87 signature for pinned Principal",
+                .reason = "Unpinned Charter verification denied " ++
+                    "(pin /etc/diosix/principal.pub or pass " ++
+                    "--trust-first-seal)",
             };
         }
     }
@@ -243,6 +257,19 @@ pub fn evaluateProposalWithPinnedKey(
     return .{ .allowed = true, .reason = "Signature and invariants valid" };
 }
 
+pub fn evaluateProposalWithPinnedKey(
+    client: *api.DiosixClient,
+    proposed: *const charter.ParsedCharter,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+) amend.AmendmentCheckResult {
+    return evaluateProposalWithTrustPolicy(
+        client,
+        proposed,
+        pinned_pk_opt,
+        false,
+    );
+}
+
 pub fn evaluateProposalAgainstState(
     client: *api.DiosixClient,
     proposed: *const charter.ParsedCharter,
@@ -250,7 +277,23 @@ pub fn evaluateProposalAgainstState(
     const pinned = loadPinnedPrincipalKey();
     const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
         if (pinned) |*pk| pk else null;
-    return evaluateProposalWithPinnedKey(client, proposed, pinned_ptr);
+    return evaluateProposalWithTrustPolicy(client, proposed, pinned_ptr, false);
+}
+
+pub fn evaluateDeployAgainstState(
+    client: *api.DiosixClient,
+    proposed: *const charter.ParsedCharter,
+    trust_first_seal: bool,
+) amend.AmendmentCheckResult {
+    const pinned = loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned) |*pk| pk else null;
+    return evaluateProposalWithTrustPolicy(
+        client,
+        proposed,
+        pinned_ptr,
+        trust_first_seal,
+    );
 }
 
 pub fn postVoteReceiptToParent(
@@ -392,7 +435,12 @@ test "charter/ops: DSX-038 rejects unsigned & unpinned proposals" {
         "[charter]\nid = \"unsigned\"\nversion = 1\n",
         unsigned,
     );
-    const r_uns = evaluateProposalWithPinnedKey(&client, unsigned, null);
+    const r_uns = evaluateProposalWithTrustPolicy(
+        &client,
+        unsigned,
+        null,
+        false,
+    );
     try t.expect(!r_uns.allowed);
 
     // 2. Self-signed proposal without pinned key MUST fail closed.
@@ -411,14 +459,36 @@ test "charter/ops: DSX-038 rejects unsigned & unpinned proposals" {
     try charter.parseCharterTomlInto(signed_toml, signed_p);
 
     try t.expect(
-        !evaluateProposalWithPinnedKey(&client, signed_p, null).allowed,
+        !evaluateProposalWithTrustPolicy(&client, signed_p, null, false)
+            .allowed,
+    );
+    try t.expect(
+        evaluateProposalWithTrustPolicy(&client, signed_p, null, true).allowed,
     );
     var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0xaa);
     try t.expect(
-        !evaluateProposalWithPinnedKey(&client, signed_p, &wrong_pk).allowed,
+        !evaluateProposalWithTrustPolicy(
+            &client,
+            signed_p,
+            &wrong_pk,
+            false,
+        ).allowed,
+    );
+    try t.expect(
+        !evaluateProposalWithTrustPolicy(
+            &client,
+            signed_p,
+            &wrong_pk,
+            true,
+        ).allowed,
     );
     const right_pk = signed_p.decodePrincipalPubkey().?;
     try t.expect(
-        evaluateProposalWithPinnedKey(&client, signed_p, &right_pk).allowed,
+        evaluateProposalWithTrustPolicy(
+            &client,
+            signed_p,
+            &right_pk,
+            false,
+        ).allowed,
     );
 }

@@ -1,9 +1,8 @@
-// Bounded Steward VM Spawn, Stop & Quarantine Hold Actions.
+// Bounded Steward VM Spawn, Stop & Quarantine Hold Actions (Broker-Backed).
 //
 // Enforces pinned/verified local catalog images in `/var/lib/diosix/images/`
-// (rejecting `/tmp/`, `/var/lib/diosix/agent/`, plaintext `http://` downloads,
-// `--net wan`, `sudoer`/`root`, and `leaf=false` on LLM-initiated spawns,
-// DSX-017).
+// (DSX-017) and routes privileged VM lifecycle actions from UID 1000 agents
+// through `/run/diosix/lifecycle.sock` (GAP-102).
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -12,26 +11,26 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../../api.zig");
+const broker = @import("../../broker.zig");
 const cfg_mod = @import("../../config.zig");
 const charter = @import("../../../charter.zig");
 const charter_ops = @import("../../../charter/ops.zig");
 const common = @import("../../../common.zig");
 const pkg_policy = @import("../../../pkg/policy.zig");
-const skills = @import("../../skills.zig");
 const sysconfig = @import("../../../sysconfig.zig");
 const actions = @import("../actions.zig");
 const capture = @import("../capture.zig");
 const exec = @import("../exec.zig");
-const prompt_mod = @import("../prompt.zig");
 
-const resolveDoasPrefix = prompt_mod.resolveDoasPrefix;
 const resolveDsxBin = sysconfig.resolveDsxBin;
 const isSafeChildName = actions.isSafeChildName;
 const isSafeBudgetToken = actions.isSafeBudgetToken;
 const failRes = actions.failRes;
 const okBoolRes = actions.okBoolRes;
 
-const DEFAULT_IMAGE_BASENAME = "diosix-node.elf";
+pub const extractAllowedCatalogImageBasename =
+    broker.trusted_file.extractAllowedCatalogImageBasename;
+pub const verifyCatalogImageFile = broker.trusted_file.verifyCatalogImageFile;
 
 pub const ValidatedSpawnSpec = struct {
     image_basename: []const u8,
@@ -39,13 +38,7 @@ pub const ValidatedSpawnSpec = struct {
     net: []const u8,
 };
 
-/// Validates an autonomous LLM `spawn_vm` request strictly (DSX-017):
-/// - `leaf` MUST be `true` and `delegate_stake` MUST be `false`.
-/// - `mode` MUST be `""` or `"non-sudoer"` (rejects `sudoer`/`root`/`off`).
-/// - `net` MUST be `""`, `"local"`, or `"none"` (rejects `wan`/`router`).
-/// - `image` MUST be empty, a safe `.elf` basename, or the exact canonical
-///   `/var/lib/diosix/images/<basename>.elf` path (rejects `/tmp/`,
-///   `/var/lib/diosix/agent/`, `http://`, `https://`, `..`).
+/// Validates an autonomous LLM `spawn_vm` request strictly (DSX-017).
 pub fn validateAutonomousSpawnSpec(
     a: actions.TaskActionJson,
 ) !ValidatedSpawnSpec {
@@ -79,97 +72,6 @@ pub fn validateAutonomousSpawnSpec(
     return .{ .image_basename = img_base, .ram = ram, .net = net_mode };
 }
 
-pub fn extractAllowedCatalogImageBasename(req_img: []const u8) ![]const u8 {
-    if (req_img.len == 0) return DEFAULT_IMAGE_BASENAME;
-    if (std.mem.startsWith(u8, req_img, "http://") or
-        std.mem.startsWith(u8, req_img, "https://"))
-    {
-        return error.RemoteImageUrlDenied;
-    }
-    if (req_img[0] == '-' or std.mem.indexOf(u8, req_img, "..") != null) {
-        return error.InvalidImagePath;
-    }
-    const img_pfx = sysconfig.DEFAULT_IMAGES_DIR ++ "/";
-    const base = if (std.mem.startsWith(u8, req_img, img_pfx))
-        req_img[img_pfx.len..]
-    else if (std.mem.indexOfScalar(u8, req_img, '/') != null)
-        return error.UnconfinedImagePath
-    else
-        req_img;
-    if (!common.isSafeIdentifier(base) or !std.mem.endsWith(u8, base, ".elf")) {
-        return error.InvalidImagePath;
-    }
-    return base;
-}
-
-/// Verifies that an image file under `images_dir` is a root-owned, non-group/
-/// non-world-writable regular file (no symlinks) and, when `expected_sha384`
-/// is provided, matches its SHA-384 digest cleanly.
-pub fn verifyCatalogImageFile(
-    images_dir: []const u8,
-    basename: []const u8,
-    expected_sha384_opt: ?[]const u8,
-    require_root_owner: bool,
-) !void {
-    const dfd = try skills.openDirNoFollow(linux.AT.FDCWD, images_dir);
-    defer _ = linux.close(dfd);
-    var bbuf: [256]u8 = undefined;
-    const bz = common.toPathZ(basename, &bbuf) orelse return error.PathTooLong;
-    const rc = linux.openat(
-        dfd,
-        bz.ptr,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true },
-        0,
-    );
-    const fd_s: isize = @bitCast(rc);
-    if (fd_s < 0) {
-        return if (linux.errno(rc) == .LOOP)
-            error.SymlinkBlocked
-        else
-            error.ImageNotFound;
-    }
-    const fd: i32 = @intCast(fd_s);
-    defer _ = linux.close(fd);
-
-    var st: linux.Statx = undefined;
-    const sx: isize = @bitCast(linux.statx(
-        fd,
-        "",
-        linux.AT.EMPTY_PATH,
-        .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true },
-        &st,
-    ));
-    if (sx < 0 or !st.mask.TYPE or !st.mask.MODE or !st.mask.UID) {
-        return error.StatFailed;
-    }
-    if (!linux.S.ISREG(@as(linux.mode_t, st.mode))) return error.NotRegularFile;
-    if ((st.mode & 0o022) != 0) return error.InsecureImagePermissions;
-    if (require_root_owner and st.uid != 0) return error.UntrustedImageOwner;
-    if (st.size == 0 or st.size > common.MAX_ELF_FILE_SIZE) {
-        return error.InvalidImageSize;
-    }
-
-    if (expected_sha384_opt) |exp_hex| {
-        if (exp_hex.len != 96) return error.InvalidExpectedDigest;
-        var hasher = std.crypto.hash.sha2.Sha384.init(.{});
-        var chunk: [8192]u8 = undefined;
-        while (true) {
-            const rr: isize = @bitCast(linux.read(fd, &chunk, chunk.len));
-            if (rr == -@as(isize, @backingInt(linux.E.INTR))) continue;
-            if (rr < 0) return error.ReadFailed;
-            if (rr == 0) break;
-            hasher.update(chunk[0..@intCast(rr)]);
-        }
-        var digest: [48]u8 = undefined;
-        hasher.final(&digest);
-        var got_hex: [96]u8 = undefined;
-        _ = common.bytesToHex(&digest, &got_hex);
-        if (!std.ascii.eqlIgnoreCase(&got_hex, exp_hex)) {
-            return error.ImageDigestMismatch;
-        }
-    }
-}
-
 fn findPinnedCharterImageDigestAlloc(
     allocator: std.mem.Allocator,
     basename: []const u8,
@@ -192,10 +94,38 @@ pub fn runSpawnVm(
     client: *api.DiosixClient,
     a: actions.TaskActionJson,
 ) capture.ActionResult {
+    return runSpawnVmWithAlertSeq(allocator, client, a, 0);
+}
+
+pub fn runSpawnVmWithAlertSeq(
+    allocator: std.mem.Allocator,
+    client: *api.DiosixClient,
+    a: actions.TaskActionJson,
+    repair_alert_seq: u64,
+) capture.ActionResult {
     _ = client;
     const spec = validateAutonomousSpawnSpec(a) catch |e| {
         return failRes(allocator, @errorName(e));
     };
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.spawnVm(allocator, .{
+            .name = a.name,
+            .image = spec.image_basename,
+            .ram = spec.ram,
+            .ram_quota = a.ram_quota,
+            .vcpus = a.vcpus,
+            .packages = a.packages,
+            .net = spec.net,
+            .mode = "non-sudoer",
+            .leaf = true,
+            .delegate_stake = false,
+            .tokens = a.tokens,
+            .budget_usd = a.budget_usd,
+            .max_thinking = a.max_thinking,
+            .repair_alert_seq = repair_alert_seq,
+        });
+    }
+
     const pinned_hex = findPinnedCharterImageDigestAlloc(
         allocator,
         spec.image_basename,
@@ -259,10 +189,6 @@ pub fn runSpawnVm(
 
     var argv: [36:null]?[*:0]const u8 = @splat(null);
     var argc: usize = 0;
-    if (resolveDoasPrefix()) |dp| {
-        argv[argc] = dp;
-        argc += 1;
-    }
     const base_args = [_][*:0]const u8{
         dsx_bin.ptr,  "run",     img_z.ptr, "--name",       name_z.ptr,
         "--ram",      ram_z.ptr, "--leaf",  "--pcpu",       "10",
@@ -311,6 +237,9 @@ pub fn runStopVm(
 ) capture.ActionResult {
     const tgt = if (a.target.len > 0) a.target else a.name;
     if (!isSafeChildName(tgt)) return failRes(allocator, "invalid target");
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.stopVm(allocator, tgt);
+    }
     const reg_raw = common.readBinaryFile(
         sysconfig.GUEST_REGISTRY_PATH,
         common.MAX_MANIFEST_SIZE,
@@ -326,12 +255,6 @@ pub fn runStopVm(
     const tgt_z = allocator.printSentinel("{s}", .{tgt}, 0) catch
         return failRes(allocator, "oom");
     defer allocator.free(tgt_z);
-    if (resolveDoasPrefix()) |dp| {
-        const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-            dp, dsx_bin.ptr, "stop", tgt_z.ptr, null,
-        };
-        return capture.spawnCapturedSubprocess(allocator, argv, true);
-    }
     const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
         dsx_bin.ptr, "stop", tgt_z.ptr, null,
     };
@@ -364,6 +287,9 @@ pub fn runHoldVm(
     if (!isValidHoldMode(mode_s)) {
         return failRes(allocator, "invalid hold mode");
     }
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.holdVm(allocator, tgt, mode_s);
+    }
 
     const reg_raw = common.readBinaryFile(
         sysconfig.GUEST_REGISTRY_PATH,
@@ -381,19 +307,10 @@ pub fn runHoldVm(
     const mode_z = allocator.printSentinel("{s}", .{mode_s}, 0) catch
         return failRes(allocator, "oom");
     defer allocator.free(mode_z);
-    var argv: [8:null]?[*:0]const u8 = @splat(null);
-    var argc: usize = 0;
-    if (resolveDoasPrefix()) |dp| {
-        argv[argc] = dp;
-        argc += 1;
-    }
-    argv[argc] = dsx_bin.ptr;
-    argv[argc + 1] = "agent";
-    argv[argc + 2] = "hold";
-    argv[argc + 3] = tgt_z.ptr;
-    argv[argc + 4] = "--mode";
-    argv[argc + 5] = mode_z.ptr;
-    argv[argc + 6] = "--json";
+    const argv = [_:null]?[*:0]const u8{
+        dsx_bin.ptr, "agent", "hold", tgt_z.ptr, "--mode", mode_z.ptr, "--json",
+        null,
+    };
     return capture.spawnCapturedSubprocess(allocator, &argv, true);
 }
 
@@ -401,8 +318,6 @@ test "agent/autonomy/actions/vm_ops: DSX-017 spawn & image verification" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
 
-    // DSX-017: reject arbitrary ELF paths, agent-writable staging, HTTP URLs,
-    // wan, sudoer/root, non-leaf, and delegate_stake.
     try t.expectError(
         error.UnconfinedImagePath,
         validateAutonomousSpawnSpec(.{ .name = "w1", .image = "/tmp/x.elf" }),
@@ -452,7 +367,6 @@ test "agent/autonomy/actions/vm_ops: DSX-017 spawn & image verification" {
     try t.expectEqualStrings("diosix-node.elf", ok_s.image_basename);
     try t.expectEqualStrings("local", ok_s.net);
 
-    // Verify SHA-384 digest + symlink rejection on catalog image.
     const td = ".zig-cache/test-vmops-img";
     common.ensureDirRecursive(td);
     defer @import("../../../charter/bundle/reader.zig").unlinkTree(td);

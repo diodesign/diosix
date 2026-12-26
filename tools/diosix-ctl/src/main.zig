@@ -43,7 +43,7 @@ pub const KB_PER_MB = common.KB_PER_MB;
 
 pub const formatVersionChannel = host.formatVersionChannel;
 pub const sanitizeJsonStr = common.sanitizeJsonStr;
-pub const parseIpv4 = ssh.parseIpv4;
+pub const parseIpv4 = common.parseIpv4;
 
 const printStr = common.printStr;
 const printFmt = common.printFmt;
@@ -117,8 +117,7 @@ fn resolveQuotaTargetCid(span: []const u8) ?usize {
                 );
                 return null;
             },
-            .self, .current => CID_SELF,
-            .root => CID_PARENT,
+            .self, .root, .current => CID_SELF,
         };
     }
     if (parseCid(span)) |cid| {
@@ -395,6 +394,10 @@ test "help text is formatted in full and is not truncated" {
     try std.testing.expectEqual(
         @as(?usize, CID_SELF),
         resolveQuotaTargetCid("current"),
+    );
+    try std.testing.expectEqual(
+        @as(?usize, CID_SELF),
+        resolveQuotaTargetCid("root"),
     );
     try std.testing.expectEqual(@as(?usize, null), resolveQuotaTargetCid("0"));
 }

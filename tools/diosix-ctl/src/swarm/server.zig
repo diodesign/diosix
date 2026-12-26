@@ -59,58 +59,6 @@ fn handleGetStatus(
         {};
 }
 
-fn handleGetTally(
-    allocator: std.mem.Allocator,
-    client: *api.DiosixClient,
-    cfd: i32,
-    port: u16,
-    peer_ip_be: u32,
-    req_path: []const u8,
-) void {
-    // DSX-095: require enrolled peer IP (or loopback) for fleet stake tallies.
-    if (!limit.isEnrolledPeerIp(allocator, peer_ip_be)) {
-        return writeJsonErr(cfd, 403, "Forbidden", "peer_not_enrolled");
-    }
-    const prop_hash = limit.parseTallyProposalQuery(req_path) catch |e| {
-        if (e == error.InvalidProposalHash) {
-            return writeJsonErr(cfd, 400, "Bad Request", "invalid_proposal");
-        }
-        return writeJsonErr(cfd, 404, "Not Found", "unknown_endpoint");
-    };
-    const rec_json = protocol.buildSignedSelfRecordJsonForProposal(
-        allocator,
-        client,
-        port,
-        peer_ip_be,
-        prop_hash,
-    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "sign_fail");
-    defer allocator.free(rec_json);
-
-    const id = protocol.ensureNodeIdentity() catch
-        return writeJsonErr(cfd, 500, "Internal Server Error", "id_fail");
-    const tally = protocol.aggregateFleetTally(
-        allocator,
-        client,
-        &id.pubkey_hex,
-        prop_hash,
-    );
-    const body = allocator.print(
-        "{{\"self\":{s},\"live_hosts\":{d}," ++
-            "\"eligible_stake_pages\":{d},\"approved_stake_pages\":{d}," ++
-            "\"rejected_stake_pages\":{d}}}\n",
-        .{
-            rec_json,
-            tally.live_hosts,
-            tally.eligible_stake_pages,
-            tally.approved_stake_pages,
-            tally.rejected_stake_pages,
-        },
-    ) catch return writeJsonErr(cfd, 500, "Internal Server Error", "oom");
-    defer allocator.free(body);
-    net_http.writeHttpResponse(cfd, 200, "OK", "application/json", body) catch
-        {};
-}
-
 fn handlePostJoin(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
@@ -234,18 +182,6 @@ pub fn handleSwarmClient(
         std.mem.eql(u8, req.path, "/v1/swarm/status"))
     {
         return handleGetStatus(allocator, client, cfd, port, peer_ip_be);
-    }
-    if (std.mem.eql(u8, req.method, "GET") and
-        std.mem.startsWith(u8, req.path, "/v1/swarm/tally"))
-    {
-        return handleGetTally(
-            allocator,
-            client,
-            cfd,
-            port,
-            peer_ip_be,
-            req.path,
-        );
     }
     if (std.mem.eql(u8, req.method, "POST") and
         std.mem.eql(u8, req.path, "/v1/swarm/join"))

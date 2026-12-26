@@ -253,4 +253,17 @@ test "autonomy/prompt: builds system prompt cleanly with rules & XML" {
     try t.expect(!isAllowedReportBoardTopic("charter"));
     try t.expect(!isAllowedReportBoardTopic("contract"));
     try t.expect(!runReportBoard(t.allocator, &client, "task", "", "x", 0));
+
+    const ro = isReadOnlyElevatedDsxArgv;
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--json" }));
+    try t.expect(ro(&.{ "/usr/bin/dsx", "tripwire", "events", "--json" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--check" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "charter", "status", "--json" }));
+    try t.expect(ro(&.{ "/usr/sbin/dsx", "swarm", "resources", "--json" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "fim", "--init" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "check", "--periodic" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "tripwire", "ids", "--scan" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "charter", "status", "--file" }));
+    try t.expect(!ro(&.{ "/usr/sbin/dsx", "host", "poweroff" }));
+    try t.expect(!ro(&.{ "/bin/sh", "-c", "id" }));
 }

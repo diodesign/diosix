@@ -93,10 +93,7 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
-    if (g.hasParent() and !g.loadSteward() and !g.loadVotingStake()) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
+    const full_view = !g.hasParent() or g.loadSteward() or g.loadVotingStake();
 
     const io_args = g.allocator.create(interface.MissionArgs) catch {
         reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
@@ -110,14 +107,16 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
             return;
         }
-        g.space.copyFromGuest(std.mem.asBytes(io_args), a0) catch {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            return;
-        };
-        req_hash = io_args.charter_hash;
+        if (full_view) {
+            g.space.copyFromGuest(std.mem.asBytes(io_args), a0) catch {
+                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+                return;
+            };
+            req_hash = io_args.charter_hash;
+        }
     }
 
-    io_args.* = .{};
+    io_args.* = std.mem.zeroes(interface.MissionArgs);
     const root = acquireTreeRoot(g) orelse {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
@@ -128,36 +127,40 @@ fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
         const guard = mission_manager.acquire();
         defer guard.release();
         const st = guard.get();
-        const tgt_hash = if (!isZeroBytes(&req_hash))
-            req_hash
-        else if (!isZeroBytes(&st.last_voted_proposal_hash))
-            st.last_voted_proposal_hash
-        else
-            st.charter_hash;
-        const tally = tallyTreeMissionVotes(
-            root,
-            tgt_hash,
-            st.sealed_guest_id_floor,
-            st.sealed,
-        );
         io_args.charter_hash = st.charter_hash;
         io_args.principal_pubkey = st.principal_pubkey;
         io_args.version = st.version;
-        io_args.min_total_replicas = st.min_total_replicas;
-        io_args.flags = st.flags;
-        io_args.stake_quorum_pct = st.stake_quorum_pct;
-        io_args.max_stepdown_pct = st.max_stepdown_pct;
         io_args.is_sealed = if (st.sealed) 1 else 0;
         io_args.has_pubkey = if (st.has_pubkey) 1 else 0;
-        io_args.eligible_stake_pages = tally.eligible_stake_pages;
-        io_args.approved_stake_pages = tally.approved_stake_pages;
-        io_args.rejected_stake_pages = tally.rejected_stake_pages;
-        io_args.voter_count = tally.voter_count;
+        if (full_view) {
+            const tgt_hash = if (!isZeroBytes(&req_hash))
+                req_hash
+            else if (!isZeroBytes(&st.last_voted_proposal_hash))
+                st.last_voted_proposal_hash
+            else
+                st.charter_hash;
+            const tally = tallyTreeMissionVotes(
+                root,
+                tgt_hash,
+                st.sealed_guest_id_floor,
+                st.sealed,
+            );
+            io_args.min_total_replicas = st.min_total_replicas;
+            io_args.flags = st.flags;
+            io_args.stake_quorum_pct = st.stake_quorum_pct;
+            io_args.max_stepdown_pct = st.max_stepdown_pct;
+            io_args.eligible_stake_pages = tally.eligible_stake_pages;
+            io_args.approved_stake_pages = tally.approved_stake_pages;
+            io_args.rejected_stake_pages = tally.rejected_stake_pages;
+            io_args.voter_count = tally.voter_count;
+        }
     }
-    const c_snap = charter.state.snapshotArgs();
-    io_args.quorum_required = @truncate(c_snap.quorum_required);
-    io_args.quorum_total = @truncate(c_snap.quorum_total);
-    io_args.standby_replicas = @truncate(c_snap.standby_replicas);
+    if (full_view) {
+        const c_snap = charter.state.snapshotArgs();
+        io_args.quorum_required = @truncate(c_snap.quorum_required);
+        io_args.quorum_total = @truncate(c_snap.quorum_total);
+        io_args.standby_replicas = @truncate(c_snap.standby_replicas);
+    }
     if (a0 != 0) {
         g.space.copyToGuest(a0, std.mem.asBytes(io_args)) catch {
             reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);

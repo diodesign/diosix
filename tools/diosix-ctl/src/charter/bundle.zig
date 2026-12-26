@@ -107,8 +107,9 @@ pub fn signBundleDir(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
     priv_key_path: []const u8,
-    rotate_path: ?[]const u8,
+    legacy_rotate_opt: ?[]const u8,
 ) !charter_mod.ParsedCharter {
+    if (legacy_rotate_opt != null) return error.PrincipalRotationUnsupported;
     const root_fd = try skills.openDirNoFollow(linux.AT.FDCWD, dir_path);
     defer _ = linux.close(root_fd);
 
@@ -117,11 +118,6 @@ pub fn signBundleDir(
 
     const key_raw = try common.readBinaryFile(priv_key_path, 4096);
     defer common.zeroAndUnmapBinaryFile(key_raw);
-    const old_raw = if (rotate_path) |rp|
-        try common.readBinaryFile(rp, 4096)
-    else
-        null;
-    defer if (old_raw) |oraw| common.zeroAndUnmapBinaryFile(oraw);
 
     const with_bundle = try rewriteTomlWithBundleSection(
         allocator,
@@ -134,7 +130,7 @@ pub fn signBundleDir(
         allocator,
         with_bundle,
         key_raw,
-        old_raw,
+        null,
     );
     defer allocator.free(signed);
 
@@ -152,11 +148,52 @@ pub fn signBundleDir(
     return parsed.*;
 }
 
+/// Verifies a mission bundle against M-mode's sealed key, a pinned Principal
+/// key (`/etc/diosix/principal.pub`), or explicit `--trust-first-seal` on an
+/// unsealed host (GAP-118). Fails closed on unsealed hosts without either.
+pub fn validateBundleDeployTrust(
+    client: *api.DiosixClient,
+    bundle: *const LoadedBundle,
+    pinned_pk_opt: ?*const [api.MISSION_PUBKEY_LEN]u8,
+    trust_first_seal: bool,
+    parsed: *charter_mod.ParsedCharter,
+) !void {
+    var pub_override: ?[api.MISSION_PUBKEY_LEN]u8 = null;
+    if (client.getMission(null)) |cur_m| {
+        if (cur_m.is_sealed != 0 and cur_m.has_pubkey != 0) {
+            pub_override = cur_m.principal_pubkey;
+        }
+    } else |err| {
+        if (client.dev_fd != null and err != error.NotSupported) {
+            return err;
+        }
+    }
+    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pub_override) |*pk|
+            pk
+        else if (pinned_pk_opt) |ppk|
+            ppk
+        else if (trust_first_seal)
+            null
+        else
+            return error.UnpinnedPrincipalDenied;
+
+    try verifyBundleInMemoryInto(bundle, pk_ptr, parsed);
+    const chk = ops.evaluateProposalWithTrustPolicy(
+        client,
+        parsed,
+        pinned_pk_opt,
+        trust_first_seal,
+    );
+    if (!chk.allowed) return error.ConstitutionalViolation;
+}
+
 fn deployBundleDirImpl(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     dir_path: []const u8,
     json_mode: bool,
+    trust_first_seal: bool,
 ) !void {
     common.ensureParentDir(sysconfig.CHARTER_BUNDLE_LOCK_PATH);
     var lock = common.FileLock.acquireExclusive(
@@ -173,38 +210,32 @@ fn deployBundleDirImpl(
     };
     defer bundle.deinit(allocator);
 
-    var pub_override: ?[api.MISSION_PUBKEY_LEN]u8 = null;
-    if (client.getMission(null)) |cur_m| {
-        if (cur_m.is_sealed != 0 and cur_m.has_pubkey != 0) {
-            pub_override = cur_m.principal_pubkey;
-        }
-    } else |err| {
-        if (client.dev_fd != null and err != error.NotSupported) {
-            common.printApiError("Query M-mode Mission state", err);
-            return err;
-        }
-    }
-    const pk_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
-        if (pub_override) |*pk| pk else null;
-
     const parsed = allocator.create(charter_mod.ParsedCharter) catch |err| {
         common.printStr("Error: Out of memory verifying bundle.\n");
         return err;
     };
     defer allocator.destroy(parsed);
-    verifyBundleInMemoryInto(&bundle, pk_ptr, parsed) catch |err| {
-        common.printApiError("Verify signed mission bundle", err);
+
+    const pinned = ops.loadPinnedPrincipalKey();
+    const pinned_ptr: ?*const [api.MISSION_PUBKEY_LEN]u8 =
+        if (pinned) |*pk| pk else null;
+    validateBundleDeployTrust(
+        client,
+        &bundle,
+        pinned_ptr,
+        trust_first_seal,
+        parsed,
+    ) catch |err| {
+        if (err == error.UnpinnedPrincipalDenied) {
+            common.printStr(
+                "Error: Unpinned bundle deploy denied: configure " ++
+                    "/etc/diosix/principal.pub or pass --trust-first-seal.\n",
+            );
+        } else {
+            common.printApiError("Verify signed mission bundle", err);
+        }
         return err;
     };
-
-    const chk = ops.evaluateProposalAgainstState(client, parsed);
-    if (!chk.allowed) {
-        common.printFmt(
-            "Error: Constitutional amendment rejected: {s}\n",
-            .{chk.reason},
-        );
-        return error.ConstitutionalViolation;
-    }
 
     // DSX-121: stage, activate with rollback backup, and persist active
     // Charter BEFORE irreversible M-mode sealing so disk errors never leave
@@ -290,13 +321,20 @@ fn deployBundleDirImpl(
     }
 }
 
-pub fn deployBundleDir(
+pub fn deployBundleDirWithTrust(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     dir_path: []const u8,
     json_mode: bool,
+    trust_first_seal: bool,
 ) void {
-    deployBundleDirImpl(allocator, client, dir_path, json_mode) catch {
+    deployBundleDirImpl(
+        allocator,
+        client,
+        dir_path,
+        json_mode,
+        trust_first_seal,
+    ) catch {
         ops.failExit();
     };
 }
@@ -362,6 +400,36 @@ test "charter/bundle: zero-TOCTOU sign, verify, symlink & tamper rejection" {
     defer b1.deinit(alloc);
     const v_parsed = try verifyBundleInMemory(&b1, null);
     try t.expectEqualStrings("db-ops", v_parsed.findUnit("db").?.skills());
+
+    // GAP-118: unsealed bundle deploy fails closed without principal.pub
+    // unless `--trust-first-seal` is explicitly passed; pinned key wins.
+    var unsealed_cli = api.DiosixClient{ .dev_fd = null, .open_err = null };
+    const chk_parsed = try alloc.create(charter_mod.ParsedCharter);
+    defer alloc.destroy(chk_parsed);
+    try t.expectError(
+        error.UnpinnedPrincipalDenied,
+        validateBundleDeployTrust(&unsealed_cli, &b1, null, false, chk_parsed),
+    );
+    try validateBundleDeployTrust(&unsealed_cli, &b1, null, true, chk_parsed);
+    const right_pk = v_parsed.decodePrincipalPubkey().?;
+    try validateBundleDeployTrust(
+        &unsealed_cli,
+        &b1,
+        &right_pk,
+        false,
+        chk_parsed,
+    );
+    var wrong_pk: [api.MISSION_PUBKEY_LEN]u8 = @splat(0xbb);
+    try t.expectError(
+        error.InvalidBundleSignature,
+        validateBundleDeployTrust(
+            &unsealed_cli,
+            &b1,
+            &wrong_pk,
+            true,
+            chk_parsed,
+        ),
+    );
 
     // Tamper INSTRUCTIONS.md -> digest mismatch.
     try common.writeFile(bdir ++ "/INSTRUCTIONS.md", "# Evil overwrite\n");

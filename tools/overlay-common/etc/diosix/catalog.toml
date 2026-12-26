@@ -48,21 +48,6 @@ url = "file:///var/lib/diosix/images/linux-cli.elf"
 sha256 = "1def75165762557dfbd46b86183839c162f312c9688e5545ae3ef585903ddccd"
 
 [[image]]
-id = "linux-desktop"
-alias = "desktop"
-title = "Diosix Linux Desktop (Weston)"
-tier = "leaf"
-os_family = "linux"
-format = "elf"
-arch = "riscv64"
-default_vcpus = 2
-default_ram_mb = 512
-default_disk_mb = 1024
-filename = "linux-desktop.elf"
-url = "file:///var/lib/diosix/images/linux-desktop.elf"
-sha256 = "6a461802451bb2183fee369d783326c9d6740863ee5118c300470068822b2e57"
-
-[[image]]
 id = "steward"
 alias = "steward-riscv64"
 title = "Diosix tier-1 autonomic steward VM (whisper collective node)"
@@ -128,12 +113,12 @@ alias = "openbsd"
 title = "OpenBSD 7.9 RISC-V 64-bit official installer"
 tier = "leaf"
 os_family = "openbsd"
-format = "iso9660"
+format = "raw"
 arch = "riscv64"
 default_vcpus = 2
 default_ram_mb = 1024
 default_disk_mb = 4096
-filename = "install79-riscv64.iso"
+filename = "install79-riscv64.img"
 url = "https://cdn.openbsd.org/pub/OpenBSD/7.9/riscv64/install79.img"
 sha256 = "3bfa301468f6ec8087cf35cdf8760390a5eb7c2f83faceee8d97328adb4e025d"
 

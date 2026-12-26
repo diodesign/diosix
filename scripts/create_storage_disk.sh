@@ -114,7 +114,7 @@ the Diosix hypervisor and Root VM (trusted host supervisor), mounted at
 
 Directory structure:
   /var/lib/diosix/images/    - Built-in guest OS images (diosix-node.elf,
-                               optional linux-cli.elf / linux-desktop.elf)
+                               optional linux-cli.elf)
   /var/lib/diosix/apk/       - Offline Alpine riscv64 .apk seed mirror
   /var/lib/diosix/iso/       - Guest OS installer and live ISO images
   /var/lib/diosix/manifests/ - Declarative domain manifests (system.toml)

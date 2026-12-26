@@ -55,7 +55,6 @@ pub const DomainSpec = struct {
     initrd: []const u8 = "",
     cmdline: []const u8 = "",
     ip: []const u8 = "",
-    pci_devices: std.ArrayList([]const u8) = .empty,
     can_provide: std.ArrayList([]const u8) = .empty,
     can_require: std.ArrayList([]const u8) = .empty,
     provides: std.ArrayList(ServiceOffer) = .empty,
@@ -66,7 +65,6 @@ pub const DomainSpec = struct {
     }
 
     pub fn deinit(self: *DomainSpec, allocator: std.mem.Allocator) void {
-        self.pci_devices.deinit(allocator);
         self.can_provide.deinit(allocator);
         self.can_require.deinit(allocator);
         self.provides.deinit(allocator);
@@ -118,8 +116,6 @@ pub const ChildManifest = struct {
     disk: []const u8 = "",
     storage_size: []const u8 = "",
     cdrom: []const u8 = "",
-    initrd: []const u8 = "",
-    cmdline: []const u8 = "",
     ip: []const u8 = "",
     required: std.ArrayList(ServiceRequirement) = .empty,
     provided: std.ArrayList(ServiceOffer) = .empty,
@@ -246,7 +242,6 @@ fn applyDomainKey(
         name,
         image,
         vcpus,
-        harts,
         ram,
         disk,
         storage_size,
@@ -262,8 +257,6 @@ fn applyDomainKey(
         append,
         ip,
         address,
-        pci_devices,
-        grant_devices,
         can_provide,
         can_require,
         provides,
@@ -273,17 +266,9 @@ fn applyDomainKey(
     switch (dk) {
         .name => dom.name = try manifest.addString(val_tok.val),
         .image => dom.image = try manifest.addString(val_tok.val),
-        .vcpus, .harts => {
+        .vcpus => {
             if (val_tok.tag == .ident) {
                 dom.vcpus = std.fmt.parseInt(usize, val_tok.val, 10) catch 1;
-            } else if (val_tok.tag == .bracket_open) {
-                var count: usize = 0;
-                while (true) {
-                    const el = lexer.next();
-                    if (el.tag == .bracket_close or el.tag == .eof) break;
-                    if (el.tag != .comma and el.tag != .newline) count += 1;
-                }
-                dom.vcpus = if (count > 0) count else 1;
             }
         },
         .ram => dom.ram = try manifest.addString(val_tok.val),
@@ -301,9 +286,6 @@ fn applyDomainKey(
             dom.cmdline = try manifest.addString(val_tok.val);
         },
         .ip, .address => dom.ip = try manifest.addString(val_tok.val),
-        .pci_devices, .grant_devices => if (val_tok.tag == .bracket_open) {
-            try parseStringList(allocator, lexer, manifest, &dom.pci_devices);
-        },
         .can_provide => if (val_tok.tag == .bracket_open) {
             try parseStringList(allocator, lexer, manifest, &dom.can_provide);
         },
@@ -344,9 +326,7 @@ pub fn parseSystemManifest(
             }
             const sec_str = try manifest.addString(sec_name.items);
             current_section = sec_str;
-            if (std.mem.startsWith(u8, sec_str, "domains.") or
-                std.mem.startsWith(u8, sec_str, "subtrees."))
-            {
+            if (std.mem.startsWith(u8, sec_str, "domains.")) {
                 const dot_pos = std.mem.indexOf(u8, sec_str, ".").?;
                 const dname = sec_str[dot_pos + 1 ..];
                 current_domain_name = dname;

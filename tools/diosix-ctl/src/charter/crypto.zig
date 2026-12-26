@@ -200,20 +200,20 @@ fn insertSignatureLine(
     return error.MissingCharterSection;
 }
 
-/// Sign a `charter.toml` document with `priv_seed_hex` (or rotate keys by
-/// signing the new `principal_pubkey` with `old_priv_seed_hex_opt`).
+/// Sign a `charter.toml` document with `priv_seed_hex`. Sealed Principal keys
+/// are permanently immutable in M-mode (`DSX-022`); passing a non-null
+/// rotation seed fails closed with `error.PrincipalRotationUnsupported`.
 pub fn signCharterContent(
     allocator: std.mem.Allocator,
     content: []const u8,
     priv_seed_hex: []const u8,
-    old_priv_seed_hex_opt: ?[]const u8,
+    legacy_rotate_opt: ?[]const u8,
 ) ![]u8 {
+    if (legacy_rotate_opt != null) return error.PrincipalRotationUnsupported;
     const SignScratch = struct {
-        new_seed: [PRIV_SEED_BYTES]u8,
-        old_seed: [PRIV_SEED_BYTES]u8,
-        new_kp: MLDSA87.KeyPair,
-        sign_kp: MLDSA87.KeyPair,
-        new_pk: [interface.MISSION_PUBKEY_LEN]u8,
+        seed: [PRIV_SEED_BYTES]u8,
+        kp: MLDSA87.KeyPair,
+        pk: [interface.MISSION_PUBKEY_LEN]u8,
         pk_hex: [PUBKEY_HEX_LEN]u8,
         parsed: ParsedCharter,
         margs: interface.MissionArgs,
@@ -223,23 +223,16 @@ pub fn signCharterContent(
     };
     const sc = try allocator.create(SignScratch);
     defer {
-        std.crypto.secureZero(u8, &sc.new_seed);
-        std.crypto.secureZero(u8, &sc.old_seed);
-        std.crypto.secureZero(u8, std.mem.asBytes(&sc.new_kp.secret_key));
-        std.crypto.secureZero(u8, std.mem.asBytes(&sc.sign_kp.secret_key));
+        std.crypto.secureZero(u8, &sc.seed);
+        std.crypto.secureZero(u8, std.mem.asBytes(&sc.kp.secret_key));
         allocator.destroy(sc);
     }
 
-    try decodeSeedHexInto(priv_seed_hex, &sc.new_seed);
-    sc.new_kp = try MLDSA87.KeyPair.generateDeterministic(sc.new_seed);
-    sc.new_pk = sc.new_kp.public_key.toBytes();
-    sc.sign_kp = sc.new_kp;
-    if (old_priv_seed_hex_opt) |old_hex| {
-        try decodeSeedHexInto(old_hex, &sc.old_seed);
-        sc.sign_kp = try MLDSA87.KeyPair.generateDeterministic(sc.old_seed);
-    }
+    try decodeSeedHexInto(priv_seed_hex, &sc.seed);
+    sc.kp = try MLDSA87.KeyPair.generateDeterministic(sc.seed);
+    sc.pk = sc.kp.public_key.toBytes();
 
-    _ = common.bytesToHex(&sc.new_pk, &sc.pk_hex);
+    _ = common.bytesToHex(&sc.pk, &sc.pk_hex);
     const unsigned = try buildUnsignedWithPubkey(
         allocator,
         content,
@@ -250,7 +243,7 @@ pub fn signCharterContent(
     try charter_mod.parseCharterTomlInto(unsigned, &sc.parsed);
     sc.margs = try sc.parsed.toMissionArgs(false);
     interface.buildMissionSignMessageInto(&sc.margs, &sc.msg);
-    const sig = try sc.sign_kp.sign(&sc.msg, null);
+    const sig = try sc.kp.sign(&sc.msg, null);
     sc.sig_bytes = sig.toBytes();
     _ = common.bytesToHex(&sc.sig_bytes, &sc.sig_hex);
 
@@ -285,7 +278,7 @@ pub fn verifyCharterSignature(
     return true;
 }
 
-test "charter/crypto: sign, verify, tamper rejection, and key rotation" {
+test "charter/crypto: sign, verify, tamper rejection, and immutable key" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const seed1: [PRIV_SEED_BYTES]u8 = @splat(0x31);
@@ -319,19 +312,11 @@ test "charter/crypto: sign, verify, tamper rejection, and key rotation" {
     try t.expect(verifyCharterSignature(p1, null));
     try t.expect(verifyCharterSignature(p1, &pk1_bytes));
 
-    // Rotating to seed2 signed by seed1 verifies against old key kp1.
-    const rotated = try signCharterContent(
-        t.allocator,
-        raw,
-        &s2_hex,
-        &s1_hex,
+    // DSX-022: sealed Principal keys are permanently immutable (no rotation).
+    try t.expectError(
+        error.PrincipalRotationUnsupported,
+        signCharterContent(t.allocator, raw, &s2_hex, &s1_hex),
     );
-    defer t.allocator.free(rotated);
-    const p_rot = try t.allocator.create(ParsedCharter);
-    defer t.allocator.destroy(p_rot);
-    p_rot.* = try charter_mod.parseCharterToml(rotated);
-    try t.expect(verifyCharterSignature(p_rot, &pk1_bytes));
-    try t.expect(!verifyCharterSignature(p_rot, null));
 
     // Tampering goal/version invalidates signature.
     const tampered = try std.mem.replaceOwned(

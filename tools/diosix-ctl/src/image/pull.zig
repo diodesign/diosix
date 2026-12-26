@@ -164,6 +164,21 @@ pub fn pullRemoteOrStageImage(
     return res.verified;
 }
 
+/// Resolves the destination directory (`isoDir()` vs `imagesDir()`) using the
+/// shared installer-media classifier so pull, verify, and install-guest agree.
+pub fn resolvePullBaseDir(
+    matched_entry: ?catalog.CatalogEntry,
+    filename: []const u8,
+    images_dir: []const u8,
+    iso_dir: []const u8,
+) []const u8 {
+    const fmt = if (matched_entry) |e| e.format else "";
+    return if (catalog.isInstallerMediaFormat(fmt, filename))
+        iso_dir
+    else
+        images_dir;
+}
+
 pub fn cmdImagePull(
     exe_name: []const u8,
     args: []const [*:0]const u8,
@@ -309,11 +324,12 @@ pub fn cmdImagePull(
     }
 
     const sys_cfg = common.loadRuntimeSystemConfig();
-    const is_iso = std.mem.endsWith(u8, filename, ".iso") or
-        (matched_entry != null and
-            std.mem.eql(u8, matched_entry.?.format, "iso9660"));
-    const base_dir: []const u8 =
-        if (is_iso) sys_cfg.isoDir() else sys_cfg.imagesDir();
+    const base_dir = resolvePullBaseDir(
+        matched_entry,
+        filename,
+        sys_cfg.imagesDir(),
+        sys_cfg.isoDir(),
+    );
 
     _ = linux.mkdir(sysconfig.VAR_LIB_DIOSIX_DIR, 0o755);
     {
@@ -464,5 +480,19 @@ test "image_pull: DSX-018 CSPRNG stage, verified alg flags & no ELF bypass" {
     );
     try t.expect(
         r384.verified and r384.sha384_verified and !r384.sha256_verified,
+    );
+
+    const cat = &catalog.OFFICIAL_CATALOG;
+    const img_d = "/var/lib/diosix/images";
+    const iso_d = "/var/lib/diosix/iso";
+    const obsd = catalog.findEntryInSlice(cat, "openbsd").?;
+    try t.expectEqualStrings(
+        iso_d,
+        resolvePullBaseDir(obsd, obsd.filename, img_d, iso_d),
+    );
+    const node = catalog.findEntryInSlice(cat, "diosix-node").?;
+    try t.expectEqualStrings(
+        img_d,
+        resolvePullBaseDir(node, node.filename, img_d, iso_d),
     );
 }

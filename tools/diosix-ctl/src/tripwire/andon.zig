@@ -312,6 +312,7 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     const ev_k = "/tmp/dsx-test-tw-events.jsonl.key";
     const ev_lk = "/tmp/dsx-test-tw-events.jsonl.lock";
     const ev_rot = "/tmp/dsx-test-tw-events.jsonl.1";
+    const ev_rl = ev_p ++ ".rl";
     const lk_p = "/tmp/dsx-test-tw.lock";
     const h_p = "/tmp/dsx-test-tw-holds.txt";
     const hl_p = "/tmp/dsx-test-tw-holds.lock";
@@ -319,7 +320,7 @@ test "tripwire/andon: SHA-384 event chain append, verify & tamper check" {
     const bp_p = "/tmp/dsx-test-tw-board-pol.toml";
     const r_p = "/tmp/dsx-test-tw-reg.toml";
     const cleanup = [_][]const u8{
-        ev_p, ev_k, ev_lk, ev_rot, lk_p, h_p, hl_p, b_p, bp_p, r_p,
+        ev_p, ev_k, ev_lk, ev_rot, ev_rl, lk_p, h_p, hl_p, b_p, bp_p, r_p,
     };
     fence.wipeStatePaths(&cleanup);
     defer fence.wipeStatePaths(&cleanup);

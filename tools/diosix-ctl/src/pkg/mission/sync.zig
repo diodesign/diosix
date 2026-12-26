@@ -50,11 +50,16 @@ fn querySyncAnchor(client: *api.DiosixClient) !SyncAnchor {
         if (client.getCharter()) |hv_c| {
             if (hv_c.is_sealed != 0) out.hash = hv_c.charter_hash;
         } else |e| {
-            if (e != error.NotSupported) return e;
+            // Non-Steward leaf VMs receive PermissionDenied on getCharter()
+            // and fall through to M-mode getMission(null) (read-only).
+            if (e != error.NotSupported and e != error.PermissionDenied) {
+                return e;
+            }
         }
         if (client.getMission(null)) |hv_m| {
-            if (hv_m.is_sealed != 0 and hv_m.has_pubkey != 0) {
-                out.pk = hv_m.principal_pubkey;
+            if (hv_m.is_sealed != 0) {
+                if (out.hash == null) out.hash = hv_m.charter_hash;
+                if (hv_m.has_pubkey != 0) out.pk = hv_m.principal_pubkey;
             }
         } else |e| {
             if (e != error.NotSupported) return e;
@@ -62,8 +67,8 @@ fn querySyncAnchor(client: *api.DiosixClient) !SyncAnchor {
         if (out.hash == null and out.pk == null) return error.UnsealedCharter;
         return out;
     }
-    // Non-root UID 1000 fallback: pin against local sealed active Charter or
-    // `/etc/diosix/principal.pub` (never trust arbitrary self-signed keys).
+    // Non-root UID 1000 fallback: pin strictly against the sealed local
+    // ACTIVE_CHARTER_STATE_PATH (never trust unpinned self-signed keys).
     if (common.readBinaryFile(
         sysconfig.ACTIVE_CHARTER_STATE_PATH,
         common.MAX_MANIFEST_SIZE,

@@ -10,12 +10,23 @@ const api = @import("../../api.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
-const sysconfig = @import("../../sysconfig.zig");
 const doas_mod = @import("quota/doas.zig");
 const spec = @import("spec.zig");
 
 const PAGE_KB: u64 = common.PAGE_SIZE_KB;
 const KB_MB: u64 = common.KB_PER_MB;
+
+/// Maximum child pCPU share permitted by M-mode (90% of `total_pct`, GAP-113).
+pub fn maxDelegablePcpuPct(total_pct: u32) u32 {
+    return @intCast(
+        (@as(u64, total_pct) * @as(u64, api.MAX_CHILD_PCPU_QUOTA_PCT)) / 100,
+    );
+}
+
+/// Minimum retained pCPU share corresponding to the 90% delegation ceiling.
+pub fn minRetainedPcpuPct(total_pct: u32) u32 {
+    return total_pct -| maxDelegablePcpuPct(total_pct);
+}
 
 pub const HostResourceSnapshot = struct {
     host_pcpus: u32 = 1,
@@ -30,7 +41,7 @@ pub const HostResourceSnapshot = struct {
     max_vcpus: u32 = 1,
     used_vcpus: u32 = 1,
     pcpu_quota_pct: u32 = 100,
-    retained_pcpu_pct: u32 = api.DEFAULT_RETAINED_PCPU_PCT,
+    retained_pcpu_pct: u32 = minRetainedPcpuPct(100),
     delegated_pcpu_pct: u32 = 0,
     from_hypervisor: bool = false,
 };
@@ -110,14 +121,11 @@ pub fn buildHostResourceSnapshot(
             si.pcpu_quota_pct
         else
             100;
-        const ret_min: u32 = @min(
-            snap.pcpu_quota_pct -| 1,
-            api.DEFAULT_RETAINED_PCPU_PCT,
-        );
+        const ret_min: u32 = minRetainedPcpuPct(snap.pcpu_quota_pct);
         snap.retained_pcpu_pct = ret_min;
         snap.delegated_pcpu_pct = @min(
             si.delegated_pcpu_pct,
-            snap.pcpu_quota_pct -| ret_min,
+            maxDelegablePcpuPct(snap.pcpu_quota_pct),
         );
 
         const self_mb = (si.self_ram_pages * PAGE_KB) / KB_MB;
@@ -149,8 +157,7 @@ pub fn buildHostResourceSnapshot(
 /// Discovers true physical host cores, RAM headroom, and Root quota ceiling.
 pub fn discoverHostResources(client: *api.DiosixClient) HostResourceSnapshot {
     if (client.dev_fd == null and !builtin.is_test and
-        linux.geteuid() != 0 and !net_http.isHasParent(client) and
-        common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
+        linux.geteuid() != 0 and !net_http.isHasParent(client))
     {
         if (doas_mod.discoverViaDoasSnapshot()) |doas_snap| return doas_snap;
     }

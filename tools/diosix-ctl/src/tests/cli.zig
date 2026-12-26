@@ -11,7 +11,6 @@ const charter = main.charter;
 const sysconfig = main.sysconfig;
 const common = main.common;
 const loader = main.loader;
-const ssh = main.ssh;
 const installer = main.installer;
 const vm = main.vm;
 const host = main.host;
@@ -184,14 +183,6 @@ test "loader canonical paths and SHIM_HEADER_MAGIC are configured" {
         sysconfig.DEFAULT_GUEST_IMAGE_PATH,
         loader.DEFAULT_GUEST_IMAGE_PATH,
     );
-    try testing.expectEqualStrings(
-        sysconfig.FALLBACK_GUEST_IMAGE_PATH,
-        loader.FALLBACK_GUEST_IMAGE_PATH,
-    );
-    try testing.expectEqualStrings(
-        sysconfig.FALLBACK_GUEST_ISO_PATH,
-        loader.FALLBACK_GUEST_ISO_PATH,
-    );
     try testing.expectEqual(
         @as(u64, 0x4d49_4853_5853_4f44),
         loader.SHIM_HEADER_MAGIC,
@@ -298,10 +289,8 @@ test "security validators enforce strict path and SSH argument bounds" {
         !common.isSafeStoragePath("/var/lib/diosix/disks", disks_dir),
     );
 
-    try testing.expect(ssh.isValidSshUsername("root"));
-    try testing.expect(!ssh.isValidSshUsername("-oProxyCommand=id"));
-    try testing.expect(ssh.isValidSshIp("10.0.3.2"));
-    try testing.expect(!ssh.isValidSshIp("-oLocalCommand=id"));
+    try testing.expect(common.parseIpv4("10.0.3.2") != null);
+    try testing.expect(common.parseIpv4("-oLocalCommand=id") == null);
 
     testing.refAllDecls(@This());
 }

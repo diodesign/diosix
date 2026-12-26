@@ -2,8 +2,9 @@
 //
 // Supports Basic Guided Mode (3-step wizard: Target Disk -> Passkey ->
 // Partition & Install) and Expert Declarative Mode (`--config
-// diosix-install.toml`) with A/B boot slot layout, strict device path
-// validation, and JSON output for Operator Agents.
+// diosix-install.toml`) with single-volume `DIOSIX_DATA` persistence (and
+// reserved unmounted `DIOSIX_BOOT`/`DIOSIX_STATE` GPT partitions), strict
+// device path validation, and JSON output for Operator Agents.
 //
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -12,9 +13,12 @@ const std = @import("std");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const apply = @import("installer/apply.zig");
+const format = @import("installer/format.zig");
 
 pub const INSTALL_RECEIPT_PATH = sysconfig.INSTALL_RECEIPT_PATH;
 pub const applyInstallPlan = apply.applyInstallPlan;
+pub const allocInstallReceiptToml = format.allocInstallReceiptToml;
+pub const allocInstallPlanOutput = format.allocInstallPlanOutput;
 pub const DEFAULT_BOOT_PART_MB: usize = 256;
 pub const DEFAULT_STATE_PART_MB: usize = 512;
 
@@ -43,7 +47,7 @@ pub const InstallPlan = struct {
     mode: InstallMode = .basic,
     target_disk: []const u8 = sysconfig.DEFAULT_TARGET_DISK,
     hostname: []const u8 = "diosix-host",
-    seat_profile: []const u8 = "desktop-kbd",
+    seat_profile: []const u8 = "headless-serial",
     boot_part_mb: usize = DEFAULT_BOOT_PART_MB,
     state_part_mb: usize = DEFAULT_STATE_PART_MB,
     active_slot: []const u8 = "slot_a",
@@ -206,184 +210,7 @@ pub fn parseInstallConfigTomlWithSeat(
 }
 
 pub fn parseInstallConfigToml(content: []const u8) InstallPlan {
-    return parseInstallConfigTomlWithSeat(content, "desktop-kbd");
-}
-
-/// Formats the `/var/lib/diosix/install.receipt` manifest for a completed
-/// host installation. The caller owns the returned slice.
-pub fn allocInstallReceiptToml(
-    allocator: std.mem.Allocator,
-    plan: InstallPlan,
-) ![]u8 {
-    if (!common.isSafeTomlBasicStr(plan.target_disk) or
-        !common.isSafeTomlBasicStr(plan.hostname) or
-        !common.isSafeTomlBasicStr(plan.seat_profile) or
-        !common.isSafeTomlBasicStr(plan.edition) or
-        !common.isSafeTomlBasicStr(plan.personal_image))
-    {
-        return error.InvalidConfigValue;
-    }
-    return allocator.print(
-        \\# Diosix Host Installation Receipt
-        \\[install]
-        \\mode = "{s}"
-        \\target_disk = "{s}"
-        \\hostname = "{s}"
-        \\seat_profile = "{s}"
-        \\boot_part_mb = {d}
-        \\state_part_mb = {d}
-        \\active_slot = "{s}"
-        \\standby_slot = "{s}"
-        \\enable_stewards = {s}
-        \\standby_root_vm = {s}
-        \\edition = "{s}"
-        \\personal_image = "{s}"
-        \\personal_dma_trusted = {s}
-        \\personal_auto_start = {s}
-        \\
-    ,
-        .{
-            plan.mode.label(),
-            plan.target_disk,
-            plan.hostname,
-            plan.seat_profile,
-            plan.boot_part_mb,
-            plan.state_part_mb,
-            plan.active_slot,
-            plan.standby_slot,
-            if (plan.enable_stewards) "true" else "false",
-            if (plan.standby_root_vm) "true" else "false",
-            plan.edition,
-            plan.personal_image,
-            if (plan.personal_dma_trusted) "true" else "false",
-            if (plan.personal_auto_start) "true" else "false",
-        },
-    );
-}
-
-/// Formats the human-readable or JSON output for `dsx host install`. The
-/// caller owns the returned slice.
-pub fn allocInstallPlanOutput(
-    allocator: std.mem.Allocator,
-    plan: InstallPlan,
-    json_mode: bool,
-) ![]u8 {
-    const p_sep: []const u8 =
-        if (std.mem.indexOf(u8, plan.target_disk, "nvme") != null or
-        std.mem.indexOf(u8, plan.target_disk, "mmcblk") != null or
-        std.mem.indexOf(u8, plan.target_disk, "loop") != null)
-            "p"
-        else
-            "";
-    if (json_mode) {
-        const disk_e = try common.escapeJsonAlloc(allocator, plan.target_disk);
-        defer allocator.free(disk_e);
-        const host_e = try common.escapeJsonAlloc(allocator, plan.hostname);
-        defer allocator.free(host_e);
-        const seat_e = try common.escapeJsonAlloc(
-            allocator,
-            plan.seat_profile,
-        );
-        defer allocator.free(seat_e);
-        const ed_e = try common.escapeJsonAlloc(allocator, plan.edition);
-        defer allocator.free(ed_e);
-        const img_e = try common.escapeJsonAlloc(
-            allocator,
-            plan.personal_image,
-        );
-        defer allocator.free(img_e);
-        const json_fmt =
-            "{{\"status\":\"{s}\",\"mode\":\"{s}\",\"target_disk\":\"{s}\"," ++
-            "\"hostname\":\"{s}\",\"seat_profile\":\"{s}\"," ++
-            "\"partitions\":[" ++
-            "{{\"label\":\"DIOSIX_BOOT\",\"dev\":\"{s}{s}1\"," ++
-            "\"size_mb\":{d},\"slots\":[\"{s}\",\"{s}\"]}}," ++
-            "{{\"label\":\"DIOSIX_STATE\",\"dev\":\"{s}{s}2\"," ++
-            "\"size_mb\":{d}}}," ++
-            "{{\"label\":\"DIOSIX_DATA\",\"dev\":\"{s}{s}3\"," ++
-            "\"size_mb\":\"remaining\"}}]," ++
-            "\"enable_stewards\":{s},\"standby_root_vm\":{s}," ++
-            "\"edition\":\"{s}\",\"personal_image\":\"{s}\"," ++
-            "\"personal_dma_trusted\":{s},\"personal_auto_start\":{s}}}\n";
-        return allocator.print(
-            json_fmt,
-            .{
-                if (plan.dry_run) "dry_run" else "installed",
-                plan.mode.label(),
-                disk_e,
-                host_e,
-                seat_e,
-                disk_e,
-                p_sep,
-                plan.boot_part_mb,
-                plan.active_slot,
-                plan.standby_slot,
-                disk_e,
-                p_sep,
-                plan.state_part_mb,
-                disk_e,
-                p_sep,
-                if (plan.enable_stewards) "true" else "false",
-                if (plan.standby_root_vm) "true" else "false",
-                ed_e,
-                img_e,
-                if (plan.personal_dma_trusted) "true" else "false",
-                if (plan.personal_auto_start) "true" else "false",
-            },
-        );
-    }
-
-    const steward_str = if (plan.enable_stewards)
-        "enabled (Root -> Stewards -> Leafs)"
-    else
-        "optional (Root -> Leafs default)";
-    const standby_str = if (plan.standby_root_vm)
-        "enabled (warm failover replica)"
-    else
-        "disabled";
-    const status_str = if (plan.dry_run)
-        "✓ Dry-run complete (no block devices modified)."
-    else
-        "✓ Persistent host installation layout staged " ++
-            "(/var/lib/diosix/install.receipt).";
-
-    const text_fmt =
-        "Diosix host installer ({s} mode)\n" ++
-        "  Target disk      : {s}\n" ++
-        "  Hostname         : {s}\n" ++
-        "  Seat profile     : {s}\n" ++
-        "  GPT partition 1  : {s}{s}1 (DIOSIX_BOOT, {d} MB, " ++
-        "A/B slots: {s} + {s})\n" ++
-        "  GPT partition 2  : {s}{s}2 (DIOSIX_STATE, {d} MB, " ++
-        "passkeys & charter)\n" ++
-        "  GPT partition 3  : {s}{s}3 (DIOSIX_DATA, remaining capacity, " ++
-        "VM images & disks)\n" ++
-        "  Steward tier     : {s}\n" ++
-        "  Standby Root VM  : {s}\n" ++
-        "{s}\n";
-
-    return allocator.print(
-        text_fmt,
-        .{
-            plan.mode.label(),
-            plan.target_disk,
-            plan.hostname,
-            plan.seat_profile,
-            plan.target_disk,
-            p_sep,
-            plan.boot_part_mb,
-            plan.active_slot,
-            plan.standby_slot,
-            plan.target_disk,
-            p_sep,
-            plan.state_part_mb,
-            plan.target_disk,
-            p_sep,
-            steward_str,
-            standby_str,
-            status_str,
-        },
-    );
+    return parseInstallConfigTomlWithSeat(content, "headless-serial");
 }
 
 // -----------------------------------------------------------------------------
@@ -394,6 +221,7 @@ const testing = std.testing;
 test "isValidBlockDevicePath accepts valid devices and rejects bad paths" {
     testing.refAllDecls(@This());
     _ = apply;
+    _ = format;
     try testing.expect(isValidBlockDevicePath("/dev/vda"));
     try testing.expect(isValidBlockDevicePath("/dev/nvme0n1"));
     try testing.expect(isValidBlockDevicePath("/dev/mmcblk0"));
@@ -433,13 +261,49 @@ test "parseInstallConfigToml and formatInstallPlanOutput support modes" {
         std.mem.indexOf(u8, json_out, "\"enable_stewards\":true") != null,
     );
 
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            json_out,
+            "\"storage_layout\":\"single_volume_diosix_data\"",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            json_out,
+            "\"role\":\"reserved_empty\",\"mounted\":false",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            json_out,
+            "\"role\":\"persistent_root\",\"mounted\":true",
+        ) != null,
+    );
+
     const text_out = try allocInstallPlanOutput(testing.allocator, plan, false);
     defer testing.allocator.free(text_out);
     try testing.expect(
         std.mem.indexOf(
             u8,
             text_out,
-            "/dev/nvme0n1p1 (DIOSIX_BOOT, 512 MB",
+            "/dev/nvme0n1p1 (DIOSIX_BOOT, 512 MB, reserved vfat, unmounted)",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            text_out,
+            "/dev/nvme0n1p2 (DIOSIX_STATE, 1024 MB, reserved ext4, unmounted)",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            text_out,
+            "mounted at /var/lib/diosix; slots slot_a+slot_b",
         ) != null,
     );
     try testing.expect(

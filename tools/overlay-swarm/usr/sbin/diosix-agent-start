@@ -8,9 +8,11 @@
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-RUN_AGENT="/run/diosix/agent"
+RUN_DIOSIX="/run/diosix"
+RUN_AGENT="${RUN_DIOSIX}/agent"
 PID_FILE="${RUN_AGENT}/agent.pid"
 MODE_FILE="${RUN_AGENT}/mode"
+BROKER_PID_FILE="${RUN_DIOSIX}/lifecycle.pid"
 AGENT_CONF="/etc/diosix/agent.toml"
 
 DSX_BIN=""
@@ -65,17 +67,27 @@ fi
 
 if [ "$ACTION" = "status" ]; then
     CUR_MODE=$(cat "$MODE_FILE" 2>/dev/null || echo "unknown")
+    AGENT_LINE="agent: stopped mode=${CUR_MODE}"
     if [ -r "$PID_FILE" ]; then
         PID=$(awk '{print $1; exit}' "$PID_FILE" 2>/dev/null || true)
         case "$PID" in ''|*[!0-9]*) PID="" ;; esac
         if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
             UID_VAL=$(awk '/^Uid:/{print $2}' "/proc/${PID}/status" \
                 2>/dev/null || echo "?")
-            echo "agent: running pid=${PID} uid=${UID_VAL} mode=${CUR_MODE}"
-            exit 0
+            AGENT_LINE="agent: running pid=${PID} uid=${UID_VAL}"
+            AGENT_LINE="${AGENT_LINE} mode=${CUR_MODE}"
         fi
     fi
-    echo "agent: stopped mode=${CUR_MODE}"
+    BROKER_LINE="broker: stopped"
+    if [ -r "$BROKER_PID_FILE" ]; then
+        BPID=$(awk '{print $1; exit}' "$BROKER_PID_FILE" 2>/dev/null || true)
+        case "$BPID" in ''|*[!0-9]*) BPID="" ;; esac
+        if [ -n "$BPID" ] && [ -d "/proc/${BPID}" ]; then
+            BROKER_LINE="broker: running pid=${BPID}"
+        fi
+    fi
+    echo "$AGENT_LINE"
+    echo "$BROKER_LINE"
     exit 0
 fi
 
@@ -123,5 +135,17 @@ case "$MODE" in
         exit 1
         ;;
 esac
+
+if [ "$MODE" = "non-sudoer" ] || [ "$MODE" = "sudoer" ]; then
+    if ! "$DSX_BIN" agent broker --ping >/dev/null 2>&1; then
+        "$DSX_BIN" agent broker --daemon >/dev/null 2>&1 || true
+        tries=0
+        while [ "$tries" -lt 20 ]; do
+            "$DSX_BIN" agent broker --ping >/dev/null 2>&1 && break
+            sleep 0.1 2>/dev/null || usleep 100000 2>/dev/null || break
+            tries=$((tries + 1))
+        done
+    fi
+fi
 
 exec "$DSX_BIN" agent start --mode "$MODE" --interval "$INTERVAL" >/dev/null

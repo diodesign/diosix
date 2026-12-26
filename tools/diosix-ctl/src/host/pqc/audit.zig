@@ -5,10 +5,18 @@
 
 const std = @import("std");
 const common = @import("../../common.zig");
+pub const keys = @import("keys.zig");
+
+pub const hasLineStartingWith = keys.hasLineStartingWith;
+pub const isValidExactHex = keys.isValidExactHex;
+pub const checkDropbearBinaryPqcOnly = keys.checkDropbearBinaryPqcOnly;
+pub const KeyInventory = keys.KeyInventory;
 
 pub const OpenSslAudit = struct {
     transition_ok: bool = false,
     strict_cnsa_2_0: bool = false,
+    tls_hybrid_x25519mlkem768_fallback: bool = false,
+    tls_sigalg_p256_fallback: bool = false,
 };
 
 pub const PqcPosture = struct {
@@ -20,6 +28,8 @@ pub const PqcPosture = struct {
     ssh_mgmt_key_p384: bool = false,
     tls_pqc_enforced: bool = false,
     tls_cnsa_2_0_strict: bool = false,
+    tls_hybrid_x25519mlkem768_fallback: bool = false,
+    tls_sigalg_p256_fallback: bool = false,
     mission_pqc_abi: bool = false,
     mission_sealed: bool = false,
     swarm_mldsa87_present: bool = false,
@@ -29,57 +39,6 @@ pub const PqcPosture = struct {
     cnsa_2_0_transition_ready: bool = false,
     cnsa_2_0_ready: bool = false,
 };
-
-pub fn hasLineStartingWith(content: []const u8, prefix: []const u8) bool {
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |raw| {
-        const line = common.trimWhitespace(raw);
-        if (std.mem.startsWith(u8, line, prefix)) return true;
-    }
-    return false;
-}
-
-pub fn isValidExactHex(raw: []const u8, expected_len: usize) bool {
-    const s = common.trimWhitespace(raw);
-    if (s.len != expected_len) return false;
-    for (s) |c| {
-        if (!std.ascii.isHex(c)) return false;
-    }
-    return true;
-}
-
-pub fn checkDropbearBinaryPqcOnly(bin: []const u8) bool {
-    if (std.mem.indexOf(u8, bin, "mlkem768x25519-sha256\x00") == null) {
-        return false;
-    }
-    if (std.mem.indexOf(u8, bin, "aes256-gcm@openssh.com\x00") == null) {
-        return false;
-    }
-    const forbidden =
-        "sntrup761x25519-sha512@openssh.com\x00\n" ++
-        "curve25519-sha256\x00\necdh-sha2-nistp256\x00\n" ++
-        "ecdh-sha2-nistp384\x00\necdh-sha2-nistp521\x00\n" ++
-        "diffie-hellman-group1-sha1\x00\n" ++
-        "diffie-hellman-group14-sha1\x00\n" ++
-        "diffie-hellman-group14-sha256\x00\n" ++
-        "diffie-hellman-group16-sha512\x00\n" ++
-        "diffie-hellman-group18-sha512\x00\n" ++
-        "aes128-ctr\x00\naes128-cbc\x00\naes128-gcm@openssh.com\x00\n" ++
-        "chacha20-poly1305@openssh.com\x00\naes256-cbc\x00\n" ++
-        "3des-cbc\x00\nhmac-sha1\x00\nhmac-sha1-96\x00\n" ++
-        "hmac-sha2-256\x00\nssh-ed25519\x00\n" ++
-        "sk-ssh-ed25519@openssh.com\x00\necdsa-sha2-nistp256\x00\n" ++
-        "sk-ecdsa-sha2-nistp256@openssh.com\x00\n" ++
-        "streamlocal-forward@openssh.com\x00\ntcpip-forward\x00\n" ++
-        "direct-tcpip\x00\nauth-agent-req@openssh.com\x00\n" ++
-        "x11-req\x00\nzlib@openssh.com\x00\nssh-rsa\x00\n" ++
-        "rsa-sha2-256\x00\nrsa-sha2-512\x00\nssh-dss\x00";
-    var fit = std.mem.splitScalar(u8, forbidden, '\n');
-    while (fit.next()) |algo| {
-        if (std.mem.indexOf(u8, bin, algo) != null) return false;
-    }
-    return true;
-}
 
 fn auditCiphersuites(val: []const u8) bool {
     var count: usize = 0;
@@ -93,39 +52,69 @@ fn auditCiphersuites(val: []const u8) bool {
     return count > 0;
 }
 
-fn auditGroups(val: []const u8) struct { trans: bool, strict: bool } {
+const GroupAuditResult = struct {
+    trans: bool = false,
+    strict: bool = false,
+    x25519_fallback: bool = false,
+};
+
+fn auditGroups(val: []const u8) GroupAuditResult {
+    var first_is_level5 = false;
+    var first_is_secp384_mlkem1024 = false;
+    var seen_any = false;
     var has_level5 = false;
     var has_level3 = false;
     var it = std.mem.splitScalar(u8, val, ':');
     while (it.next()) |raw| {
         const tok = common.trimWhitespace(raw);
         if (tok.len == 0) continue;
-        if (std.mem.eql(u8, tok, "SecP384r1MLKEM1024") or
-            std.mem.eql(u8, tok, "MLKEM1024"))
-        {
+        const is_secp = std.mem.eql(u8, tok, "SecP384r1MLKEM1024");
+        const is_l5 = is_secp or std.mem.eql(u8, tok, "MLKEM1024");
+        const is_l3 = std.mem.eql(u8, tok, "X25519MLKEM768");
+        if (!seen_any) {
+            seen_any = true;
+            first_is_level5 = is_l5;
+            first_is_secp384_mlkem1024 = is_secp;
+        }
+        if (is_l5) {
             has_level5 = true;
-        } else if (std.mem.eql(u8, tok, "X25519MLKEM768")) {
+        } else if (is_l3) {
             has_level3 = true;
         } else {
-            return .{ .trans = false, .strict = false };
+            return .{};
         }
     }
+    const trans = has_level5 and first_is_level5 and
+        (!has_level3 or first_is_secp384_mlkem1024);
     return .{
-        .trans = has_level5,
-        .strict = has_level5 and !has_level3,
+        .trans = trans,
+        .strict = trans and !has_level3,
+        .x25519_fallback = trans and has_level3,
     };
 }
 
-fn auditSignatureAlgorithms(
-    val: []const u8,
-) struct { trans: bool, strict: bool } {
+const SigAuditResult = struct {
+    trans: bool = false,
+    strict: bool = false,
+    p256_fallback: bool = false,
+};
+
+fn auditSignatureAlgorithms(val: []const u8) SigAuditResult {
+    var seen_any = false;
+    var first_is_mldsa87 = false;
     var has_mldsa87 = false;
     var has_transition_sig = false;
+    var has_p256_fallback = false;
     var it = std.mem.splitScalar(u8, val, ':');
     while (it.next()) |raw| {
         const tok = common.trimWhitespace(raw);
         if (tok.len == 0) continue;
-        if (std.mem.eql(u8, tok, "mldsa87")) {
+        const is_mldsa87 = std.mem.eql(u8, tok, "mldsa87");
+        if (!seen_any) {
+            seen_any = true;
+            first_is_mldsa87 = is_mldsa87;
+        }
+        if (is_mldsa87) {
             has_mldsa87 = true;
         } else if (std.mem.eql(u8, tok, "ecdsa_secp384r1_sha384") or
             std.mem.eql(u8, tok, "ecdsa_secp521r1_sha512") or
@@ -133,13 +122,18 @@ fn auditSignatureAlgorithms(
             std.mem.eql(u8, tok, "rsa_pss_rsae_sha512"))
         {
             has_transition_sig = true;
+        } else if (std.mem.eql(u8, tok, "ecdsa_secp256r1_sha256")) {
+            has_transition_sig = true;
+            has_p256_fallback = true;
         } else {
-            return .{ .trans = false, .strict = false };
+            return .{};
         }
     }
+    const trans = has_mldsa87 and (!has_p256_fallback or first_is_mldsa87);
     return .{
-        .trans = has_mldsa87,
-        .strict = has_mldsa87 and !has_transition_sig,
+        .trans = trans,
+        .strict = trans and !has_transition_sig,
+        .p256_fallback = trans and has_p256_fallback,
     };
 }
 
@@ -252,8 +246,10 @@ pub fn auditOpenSslConfPqc(conf: []const u8) OpenSslAudit {
     var ciphers_ok = false;
     var grp_trans = false;
     var grp_strict = false;
+    var grp_x25519_fb = false;
     var sig_trans = false;
     var sig_strict = false;
+    var sig_p256_fb = false;
     var bad_chacha_prio = false;
     var in_target_sect = false;
     var saw_target_sect = false;
@@ -278,10 +274,12 @@ pub fn auditOpenSslConfPqc(conf: []const u8) OpenSslAudit {
             const gr = auditGroups(val);
             grp_trans = gr.trans;
             grp_strict = gr.strict;
+            grp_x25519_fb = gr.x25519_fallback;
         } else if (std.mem.eql(u8, key, "SignatureAlgorithms")) {
             const sr = auditSignatureAlgorithms(val);
             sig_trans = sr.trans;
             sig_strict = sr.strict;
+            sig_p256_fb = sr.p256_fallback;
         } else if (std.mem.eql(u8, key, "Options")) {
             if (std.mem.indexOf(u8, val, "PrioritizeChaCha") != null) {
                 bad_chacha_prio = true;
@@ -295,105 +293,13 @@ pub fn auditOpenSslConfPqc(conf: []const u8) OpenSslAudit {
     return .{
         .transition_ok = trans,
         .strict_cnsa_2_0 = trans and grp_strict and sig_strict,
+        .tls_hybrid_x25519mlkem768_fallback = trans and grp_x25519_fb,
+        .tls_sigalg_p256_fallback = trans and sig_p256_fb,
     };
 }
 
 pub fn checkOpenSslConfPqc(conf: []const u8) bool {
     return auditOpenSslConfPqc(conf).transition_ok;
-}
-
-fn isCnsaKeyType(kt: []const u8) bool {
-    return std.mem.eql(u8, kt, "ssh-mldsa87@diosix.org") or
-        std.mem.eql(u8, kt, "ecdsa-sha2-nistp384") or
-        std.mem.eql(u8, kt, "ecdsa-sha2-nistp521");
-}
-
-fn isClassicalKeyType(kt: []const u8) bool {
-    return std.mem.startsWith(u8, kt, "ssh-") or
-        std.mem.startsWith(u8, kt, "sk-") or
-        std.mem.startsWith(u8, kt, "ecdsa-");
-}
-
-fn nextOpenSshToken(line: []const u8, pos: *usize) ?[]const u8 {
-    while (pos.* < line.len and
-        (line[pos.*] == ' ' or line[pos.*] == '\t')) : (pos.* += 1)
-    {}
-    if (pos.* >= line.len) return null;
-    const start = pos.*;
-    var in_quote = false;
-    while (pos.* < line.len) : (pos.* += 1) {
-        const c = line[pos.*];
-        if (in_quote) {
-            if (c == '\\' and pos.* + 1 < line.len) {
-                pos.* += 1;
-            } else if (c == '"') {
-                in_quote = false;
-            }
-        } else {
-            if (c == '"') {
-                in_quote = true;
-            } else if (c == ' ' or c == '\t') {
-                break;
-            }
-        }
-    }
-    return line[start..pos.*];
-}
-
-pub const KeyInventory = struct {
-    seen: [256][16]u8 = undefined,
-    seen_len: usize = 0,
-    cnsa: usize = 0,
-    classical: usize = 0,
-
-    fn markSeen(self: *KeyInventory, kt: []const u8, blob: []const u8) bool {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(kt);
-        h.update(" ");
-        h.update(blob);
-        var dig: [32]u8 = undefined;
-        h.final(&dig);
-        const fp = dig[0..16].*;
-        for (self.seen[0..self.seen_len]) |prev| {
-            if (std.mem.eql(u8, &prev, &fp)) return false;
-        }
-        if (self.seen_len < self.seen.len) {
-            self.seen[self.seen_len] = fp;
-            self.seen_len += 1;
-        }
-        return true;
-    }
-
-    pub fn ingest(self: *KeyInventory, content: []const u8) void {
-        var it = std.mem.splitScalar(u8, content, '\n');
-        while (it.next()) |raw| {
-            const line = common.trimWhitespace(raw);
-            if (line.len == 0 or line[0] == '#') continue;
-            var pos: usize = 0;
-            const first = nextOpenSshToken(line, &pos) orelse continue;
-            const kt = if (isCnsaKeyType(first) or isClassicalKeyType(first))
-                first
-            else
-                nextOpenSshToken(line, &pos) orelse continue;
-            const blob = nextOpenSshToken(line, &pos) orelse "";
-            if (isCnsaKeyType(kt)) {
-                if (self.markSeen(kt, blob)) self.cnsa += 1;
-            } else if (isClassicalKeyType(kt)) {
-                if (self.markSeen(kt, blob)) self.classical += 1;
-            }
-        }
-    }
-};
-
-pub fn countKeyInventory(
-    content: []const u8,
-    cnsa_cnt: *usize,
-    classical_cnt: *usize,
-) void {
-    var inv = KeyInventory{};
-    inv.ingest(content);
-    cnsa_cnt.* += inv.cnsa;
-    classical_cnt.* += inv.classical;
 }
 
 /// Computes `cnsa_2_0_transition_ready` and strict `cnsa_2_0_ready` honestly.
@@ -415,7 +321,9 @@ pub fn evaluateReadiness(out: *PqcPosture) void {
         out.ssh_auth_mldsa87;
 }
 
-test "host/pqc/audit: DSX-085 & GAP-050 strict activation, Dropbear & keys" {
+test "host/pqc/audit: DSX-085, GAP-050 & GAP-111 TLS transition checks" {
+    _ = keys;
+    std.testing.refAllDecls(@This());
     const t = std.testing;
     const hdr = "openssl_conf=i\n[i]\nssl_conf=s\n[s]\nsystem_default=d\n[d]\n";
     const da = auditOpenSslConfPqc(hdr ++
@@ -428,7 +336,42 @@ test "host/pqc/audit: DSX-085 & GAP-050 strict activation, Dropbear & keys" {
         "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
         "Groups=SecP384r1MLKEM1024:MLKEM1024\nSignatureAlgorithms=mldsa87\n";
     const sa = auditOpenSslConfPqc(strict_cnf);
-    try t.expect(sa.transition_ok and sa.strict_cnsa_2_0);
+    try t.expect(sa.transition_ok and sa.strict_cnsa_2_0 and
+        !sa.tls_hybrid_x25519mlkem768_fallback);
+
+    // GAP-111: SecP384r1MLKEM1024 preferred + X25519MLKEM768 & P-256 sig
+    // transition fallbacks pass transition (not strict); reversed order or
+    // classical groups / RSA-SHA256 fail closed.
+    const hybrid_tr = auditOpenSslConfPqc(hdr ++
+        "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
+        "Groups=SecP384r1MLKEM1024:MLKEM1024:X25519MLKEM768\n" ++
+        "SignatureAlgorithms=mldsa87:ecdsa_secp384r1_sha384:" ++
+        "ecdsa_secp256r1_sha256\n");
+    try t.expect(hybrid_tr.transition_ok and !hybrid_tr.strict_cnsa_2_0 and
+        hybrid_tr.tls_hybrid_x25519mlkem768_fallback and
+        hybrid_tr.tls_sigalg_p256_fallback);
+    try t.expect(!checkOpenSslConfPqc(hdr ++
+        "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
+        "Groups=SecP384r1MLKEM1024:MLKEM1024\n" ++
+        "SignatureAlgorithms=ecdsa_secp256r1_sha256:mldsa87\n"));
+    try t.expect(!checkOpenSslConfPqc(hdr ++
+        "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
+        "Groups=SecP384r1MLKEM1024:MLKEM1024\n" ++
+        "SignatureAlgorithms=mldsa87:rsa_pss_rsae_sha256\n"));
+    for ([_][]const u8{
+        "X25519MLKEM768:SecP384r1MLKEM1024",
+        "X25519MLKEM768",
+        "SecP384r1MLKEM1024:X25519",
+        "SecP384r1MLKEM1024:P-256",
+    }) |bad_g| {
+        const c = try t.allocator.print(
+            "{s}MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
+                "Groups={s}\nSignatureAlgorithms=mldsa87\n",
+            .{ hdr, bad_g },
+        );
+        defer t.allocator.free(c);
+        try t.expect(!checkOpenSslConfPqc(c));
+    }
 
     // GAP-050: missing activation chain, sectionless, >2048B line fail closed.
     const body = "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
@@ -448,34 +391,6 @@ test "host/pqc/audit: DSX-085 & GAP-050 strict activation, Dropbear & keys" {
     try t.expect(!checkOpenSslConfPqc(hdr ++
         "MinProtocol=TLSv1.3\nCiphersuites=TLS_AES_256_GCM_SHA384\n" ++
         "Groups=MLKEM1024\nSignatureAlgorithms=mldsa87:mldsa65\n"));
-
-    const ok_db = "x\x00mlkem768x25519-sha256\x00aes256-gcm@openssh.com\x00";
-    try t.expect(checkDropbearBinaryPqcOnly(ok_db));
-    try t.expect(!checkDropbearBinaryPqcOnly("mlkem768x25519-sha256\x00"));
-    for ([_][]const u8{
-        "aes128-gcm@openssh.com\x00",
-        "hmac-sha2-256\x00",
-        "ssh-ed25519\x00",
-        "tcpip-forward\x00",
-        "streamlocal-forward@openssh.com\x00",
-        "diffie-hellman-group18-sha512\x00",
-        "zlib@openssh.com\x00",
-    }) |bad| {
-        var buf: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{s}{s}", .{ ok_db, bad }) catch
-            unreachable;
-        try t.expect(!checkDropbearBinaryPqcOnly(s));
-    }
-
-    var inv = KeyInventory{};
-    inv.ingest(
-        "no-port-forwarding,command=\"/bin/a b\" ssh-ed25519 AAAABBB c1\n" ++
-            "ecdsa-sha2-nistp384 AAAACCC c2\n",
-    );
-    inv.ingest("ecdsa-sha2-nistp384 AAAACCC c2-dup\n");
-    try t.expect(inv.cnsa == 1 and inv.classical == 1);
-    try t.expect(isValidExactHex("0123abcd", 8));
-    try t.expect(!isValidExactHex("0123abzz", 8));
 
     var p = PqcPosture{
         .mission_pqc_abi = true,

@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
+const trusted_file = @import("broker/trusted_file.zig");
 pub const byom = @import("config/byom.zig");
 pub const parser = @import("config/parser.zig");
 
@@ -309,6 +311,36 @@ pub fn loadBaseAgentConfig(
     return cfg;
 }
 
+/// Loads `/etc/diosix/agent.toml` via root-owned open and resolves provider
+/// metadata without ever opening `llm.secret` or scraping env secrets.
+pub fn loadAgentConfigNoSecretsAtPath(
+    path: []const u8,
+    has_parent: bool,
+    require_root: bool,
+) AgentConfig {
+    const alloc = std.heap.page_allocator;
+    var cfg = blk: {
+        const raw = trusted_file.readRootOwnedAlloc(
+            alloc,
+            path,
+            common.MAX_MANIFEST_SIZE,
+            require_root,
+        ) catch break :blk AgentConfig.initDefaults();
+        defer alloc.free(raw);
+        break :blk parseAgentToml(raw);
+    };
+    resolveProvider(&cfg, has_parent);
+    return cfg;
+}
+
+pub fn loadAgentConfigNoSecrets(has_parent: bool) AgentConfig {
+    return loadAgentConfigNoSecretsAtPath(
+        sysconfig.DEFAULT_AGENT_CONFIG_PATH,
+        has_parent,
+        !builtin.is_test,
+    );
+}
+
 pub fn loadAgentConfig(
     allocator: std.mem.Allocator,
     has_parent: bool,
@@ -378,4 +410,22 @@ test "agent/config: parses tiers, secret files, and cost math" {
     try t.expectEqualStrings(DEFAULT_LOCAL_LLM_URL, cfg_local.endpoint());
     const lc = cfg_local.computeCostMicros(.high, 5000, 1000);
     try t.expectEqual(@as(u64, 0), lc);
+
+    // GAP-102: loadAgentConfigNoSecrets never loads llm.secret or env keys.
+    const td = ".zig-cache/test-agent-cfg-nosec";
+    common.ensureDirRecursive(td);
+    defer @import("../charter/bundle/reader.zig").unlinkTree(td);
+    const cfg_p = td ++ "/agent.toml";
+    try common.writeFileWithMode(
+        cfg_p,
+        "[agent]\nroot_token_budget = 424242\nuser_mode = \"non-sudoer\"\n",
+        0o644,
+    );
+    var ns = loadAgentConfigNoSecretsAtPath(cfg_p, false, false);
+    defer ns.deinit();
+    try t.expectEqual(@as(u64, 424242), ns.root_token_budget);
+    try t.expect(!ns.has_openrouter_key);
+    try t.expect(!ns.has_opencode_key);
+    try t.expect(!ns.secret_file_loaded);
+    try t.expectEqualStrings("", ns.apiKey());
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../api.zig");
+const broker_client = @import("../../agent/broker/client.zig");
 const loop_proc = @import("../../agent/loop/proc.zig");
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
@@ -88,6 +89,10 @@ pub fn runPeriodicSelfDefense(
     client: *api.DiosixClient,
 ) void {
     if (!builtin.is_test and linux.geteuid() != 0) {
+        if (broker_client.isSocketPresent()) {
+            _ = broker_client.selfSync(allocator);
+            return;
+        }
         if (!isNonSudoerAgentMode() and
             common.fileExistsPath(sysconfig.DOAS_BIN_PATH))
         {

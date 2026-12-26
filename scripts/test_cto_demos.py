@@ -19,7 +19,10 @@ sys.dont_write_bytecode = True
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
-from lib.child_console import run_child_console  # noqa: E402
+from lib.child_console import (  # noqa: E402
+    nested_console_shell_cmd,
+    run_child_console,
+)
 from lib.swarm_harness import (  # noqa: E402
     FrameSwitch,
     ensure_host_ssh_key,
@@ -271,6 +274,25 @@ class HostVm:
             time.sleep(2)
         raise TimeoutError(f"Child {name} vsock ctrl not ready in {timeout}s")
 
+    def kv_token(self, vm_name):
+        r = self.run_child(
+            f"Read {vm_name} KV Token", vm_name, "cat /run/diosix/kv.token"
+        )
+        m = re.search(r"([0-9a-fA-F]{32,})", r.stdout)
+        assert m, f"Missing KV token for {vm_name}: {r.stdout!r}"
+        return m.group(1)
+
+    def kv_put(self, label, vm_name, ip, key, val, verify_get=False):
+        tok = self.kv_token(vm_name)
+        cmd = (
+            f"wget -T 10 -t 1 --post-data={shlex.quote(val)} "
+            f"--header={shlex.quote('X-Diosix-Kv-Token: ' + tok)} "
+            f"-qO- 'http://{ip}:8088/kv?key={key}&val={val}'"
+        )
+        if verify_get:
+            cmd += f" && wget -T 10 -t 1 -qO- 'http://{ip}:8088/kv?key={key}'"
+        return self.run(label, cmd)
+
     def quota(self, vm="self"):
         arg = "" if vm == "self" else f" {vm}"
         r = self.ssh(f"dsx agent quota{arg} --json")
@@ -333,7 +355,7 @@ def run_demo1(rc_text, secrets):
             "topic=\"ops\".\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/secops && "
-            "dsx charter deploy --bundle /tmp/secops\n"
+            "dsx charter deploy --bundle /tmp/secops --trust-first-seal\n"
         )
         assert (
             vm.run("Deploy Signed secops-mission Bundle", setup).returncode == 0
@@ -357,11 +379,13 @@ def run_demo1(rc_text, secrets):
             ).returncode
             == 0
         )
-        r_v0 = vm.run(
+        r_v0 = vm.kv_put(
             "Seed & Verify vault-db Baseline KV HTTP",
-            f"wget -T 10 -t 1 -qO- "
-            f"'http://{vip}:8088/kv?key=status&val=DB_intact_v1' && "
-            f"wget -T 10 -t 1 -qO- 'http://{vip}:8088/kv?key=status'",
+            "vault-db",
+            vip,
+            "status",
+            "DB_intact_v1",
+            verify_get=True,
         )
         assert "DB_intact_v1" in r_v0.stdout
 
@@ -581,7 +605,7 @@ def run_demo2(rc_text, secrets):
             f"`\"done\":true`:\n   `{skill_ctrl}`.\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/mc && "
-            "dsx charter deploy --bundle /tmp/mc\n"
+            "dsx charter deploy --bundle /tmp/mc --trust-first-seal\n"
         )
         assert vm.run("Deploy microcloud-mission", setup).returncode == 0
         task1 = (
@@ -664,11 +688,20 @@ def run_demo2(rc_text, secrets):
             "f && /ip = /{gsub(/\"/,\"\",$3); print $3; exit}' "
             "/run/diosix/guests.toml)"
         )
+        r_gtok = vm.run_child(
+            "Read Grandchild app-leaf-1 KV Token",
+            "tenant-ops",
+            nested_console_shell_cmd("app-leaf-1", "cat /run/diosix/kv.token"),
+        )
+        m_gtok = re.search(r"([0-9a-fA-F]{32,})", r_gtok.stdout)
+        assert m_gtok, f"Missing app-leaf-1 KV token: {r_gtok.stdout!r}"
+        gc_tok = m_gtok.group(1)
         r_gl = vm.run_child(
             "Verify Grandchild Online & Serving Native KV on :8088",
             "tenant-ops",
             f'dsx list && {awk_cmd} && echo "app-leaf-1 IP=$GC_IP" && '
-            'wget -T 10 -qO- '
+            "wget -T 10 -t 1 --post-data='TENANT_CLOUD_v1' "
+            f"--header='X-Diosix-Kv-Token: {gc_tok}' -qO- "
             '"http://${GC_IP}:8088/kv?key=tenant&val=TENANT_CLOUD_v1"',
         )
         if (
@@ -748,7 +781,7 @@ def run_demo3(rc_text, secrets):
             "confidentiality or isolation.\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/vault && "
-            "dsx charter deploy --bundle /tmp/vault\n"
+            "dsx charter deploy --bundle /tmp/vault --trust-first-seal\n"
         )
         assert (
             vm.run("Deploy Sealed Confidential v1 Bundle", setup).returncode
@@ -1030,7 +1063,7 @@ def run_demo4(rc_text, secrets):
             "`kv_running:false`, so abort and `stop_vm` the candidate.\n"
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/kv && "
-            "dsx charter deploy --bundle /tmp/kv\n"
+            "dsx charter deploy --bundle /tmp/kv --trust-first-seal\n"
         )
         assert vm.run("Deploy kv-rollout Bundle", setup).returncode == 0
         sp_kv1 = (
@@ -1048,11 +1081,13 @@ def run_demo4(rc_text, secrets):
             ).returncode
             == 0
         )
-        r_seed = vm.run(
+        r_seed = vm.kv_put(
             "Seed & Verify KV State on kv-1",
-            f"wget -T 10 -t 1 -qO- "
-            f"'http://{ip1}:8088/kv?key=ledger_head&val=block_4200_ok' && "
-            f"wget -T 10 -t 1 -qO- 'http://{ip1}:8088/kv?key=ledger_head'",
+            "kv-1",
+            ip1,
+            "ledger_head",
+            "block_4200_ok",
+            verify_get=True,
         )
         assert (
             "OK:block_4200_ok" in r_seed.stdout
@@ -1261,7 +1296,7 @@ def run_demo5(rc_text, secrets):
             '4. Report status on `"topic": "ops"`.\n'
             "EOF\n"
             "dsx charter keygen && dsx charter sign --bundle /tmp/fleet && "
-            "dsx charter deploy --bundle /tmp/fleet\n"
+            "dsx charter deploy --bundle /tmp/fleet --trust-first-seal\n"
         )
         assert (
             h1.run("Deploy Signed fleet-canary v1 on Host 1", fleet_bundle)
@@ -1322,15 +1357,19 @@ def run_demo5(rc_text, secrets):
         ip_h1 = h1.child_ip("canary-1")
         ip_h2 = h2.child_ip("canary-1")
         assert ip_h1 and ip_h2, (ip_h1, ip_h2)
-        r_c1 = h1.run(
+        r_c1 = h1.kv_put(
             "Verify Host 1 canary-1 Native KV",
-            f"wget -T 10 -t 1 -qO- "
-            f"'http://{ip_h1}:8088/kv?key=fleet&val=fleet_v1'",
+            "canary-1",
+            ip_h1,
+            "fleet",
+            "fleet_v1",
         )
-        r_c2 = h2.run(
+        r_c2 = h2.kv_put(
             "Verify Host 2 canary-1 Native KV",
-            f"wget -T 10 -t 1 -qO- "
-            f"'http://{ip_h2}:8088/kv?key=fleet&val=fleet_v1'",
+            "canary-1",
+            ip_h2,
+            "fleet",
+            "fleet_v1",
         )
         assert "OK:fleet_v1" in r_c1.stdout and "OK:fleet_v1" in r_c2.stdout
 
@@ -1371,10 +1410,12 @@ def run_demo5(rc_text, secrets):
             raise AssertionError(
                 "Host 2 did not spawn canary-2 after Host 1 failure"
             )
-        r_c2b = h2.run(
+        r_c2b = h2.kv_put(
             "Verify Host 2 canary-2 Failover Native KV",
-            f"wget -T 10 -t 1 -qO- "
-            f"'http://{ip_h2_c2}:8088/kv?key=fleet&val=fleet_v1'",
+            "canary-2",
+            ip_h2_c2,
+            "fleet",
+            "fleet_v1",
         )
         assert "OK:fleet_v1" in r_c2b.stdout
 

@@ -296,8 +296,10 @@ def assert_tls12_rejected(vm, cert_p, key_p):
         th.join(timeout=2)
 
 
-def assert_tls13_pqc_handshake(vm, tmpdir, cert_p, key_p):
-    cnf_p = pathlib.Path(tmpdir) / "pqc-srv.cnf"
+def assert_tls13_pqc_handshake(
+    vm, tmpdir, cert_p, key_p, group="SecP384r1MLKEM1024"
+):
+    cnf_p = pathlib.Path(tmpdir) / f"pqc-srv-{group}.cnf"
     cnf_p.write_text(
         "openssl_conf = openssl_init\n"
         "[openssl_init]\nssl_conf = ssl_sect\n"
@@ -305,7 +307,7 @@ def assert_tls13_pqc_handshake(vm, tmpdir, cert_p, key_p):
         "[system_default_sect]\n"
         "MinProtocol = TLSv1.3\n"
         "Ciphersuites = TLS_AES_256_GCM_SHA384\n"
-        "Groups = SecP384r1MLKEM1024\n"
+        f"Groups = {group}\n"
     )
     srv_code = (
         "import json, socket, ssl, sys\n"
@@ -354,13 +356,73 @@ def assert_tls13_pqc_handshake(vm, tmpdir, cert_p, key_p):
             proc.wait(timeout=3)
 
 
+def assert_tls13_classical_rejected(vm, tmpdir, cert_p, key_p):
+    cnf_p = pathlib.Path(tmpdir) / "classical-srv.cnf"
+    cnf_p.write_text(
+        "openssl_conf = openssl_init\n"
+        "[openssl_init]\nssl_conf = ssl_sect\n"
+        "[ssl_sect]\nsystem_default = system_default_sect\n"
+        "[system_default_sect]\n"
+        "MinProtocol = TLSv1.3\n"
+        "Ciphersuites = TLS_AES_256_GCM_SHA384\n"
+        "Groups = X25519:P-256:P-384\n"
+    )
+    srv_code = (
+        "import socket, ssl, sys\n"
+        "cert_p, key_p = sys.argv[1], sys.argv[2]\n"
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+        "ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n"
+        "ctx.load_cert_chain(cert_p, key_p)\n"
+        "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "srv.bind(('127.0.0.1', 0)); srv.listen(4)\n"
+        "print(srv.getsockname()[1], flush=True)\n"
+        "srv.settimeout(15)\n"
+        "try:\n"
+        "    conn, _ = srv.accept()\n"
+        "    try:\n"
+        "        with ctx.wrap_socket(conn, server_side=True) as ss:\n"
+        "            ss.sendall(b'HTTP/1.1 200 OK\\r\\n\\r\\nBAD\\n')\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        conn.close()\n"
+        "finally:\n"
+        "    srv.close()\n"
+    )
+    env = {**os.environ, "OPENSSL_CONF": str(cnf_p)}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", srv_code, cert_p, key_p],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        port_s = proc.stdout.readline().strip()
+        assert port_s.isdigit(), f"Bad TLS server port: {port_s!r}"
+        port = int(port_s)
+        res = vm.ssh(
+            f"wget --no-check-certificate -T 5 -qO- https://10.0.2.2:{port}/"
+        )
+        assert res.returncode != 0, (
+            "Guest unexpectedly allowed classical-only TLS 1.3 group!"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
 def assert_openssl_pqc(vm):
     print("[2/6] Checking guest OpenSSL 3.6.2 TLS 1.3 & ML-KEM posture...")
     cnf = vm.ssh("cat /etc/ssl/openssl.cnf")
     assert cnf.returncode == 0, cnf.stderr
     assert "MinProtocol = TLSv1.3" in cnf.stdout
     assert "TLS_AES_256_GCM_SHA384" in cnf.stdout
-    assert "Groups = SecP384r1MLKEM1024:MLKEM1024" in cnf.stdout
+    assert (
+        "Groups = SecP384r1MLKEM1024:MLKEM1024:X25519MLKEM768" in cnf.stdout
+    )
+    assert "ecdsa_secp256r1_sha256" in cnf.stdout
 
     sym = vm.ssh(
         "grep -qaF 'ML-KEM-768' /usr/lib/libcrypto.so.3 && "
@@ -374,8 +436,17 @@ def assert_openssl_pqc(vm):
     with tempfile.TemporaryDirectory() as tmpdir:
         cert_p, key_p = build_ephemeral_p384_cert(tmpdir)
         assert_tls12_rejected(vm, cert_p, key_p)
-        assert_tls13_pqc_handshake(vm, tmpdir, cert_p, key_p)
-    print("  OK: TLS 1.2 rejected; SecP384r1MLKEM1024 + AES-256-GCM live.")
+        assert_tls13_classical_rejected(vm, tmpdir, cert_p, key_p)
+        assert_tls13_pqc_handshake(
+            vm, tmpdir, cert_p, key_p, group="SecP384r1MLKEM1024"
+        )
+        assert_tls13_pqc_handshake(
+            vm, tmpdir, cert_p, key_p, group="X25519MLKEM768"
+        )
+    print(
+        "  OK: TLS 1.2 & classical-only groups rejected; "
+        "SecP384r1MLKEM1024 & X25519MLKEM768 fallback + AES-256-GCM live."
+    )
 
 
 def assert_mission_mldsa87(vm):
@@ -402,7 +473,15 @@ def assert_mission_mldsa87(vm):
     assert v_doc["signature_valid"] is True and v_doc["allowed"] is True
     assert len(v_doc["sha384"]) == 96
 
-    d_res = vm.ssh("dsx charter deploy --file /tmp/c.toml --json")
+    # GAP-118: Unpinned first seal without --trust-first-seal MUST fail closed.
+    d_unpinned = vm.ssh("dsx charter deploy --file /tmp/c.toml --json")
+    assert d_unpinned.returncode != 0, (
+        "Unpinned charter deploy without --trust-first-seal should fail!"
+    )
+
+    d_res = vm.ssh(
+        "dsx charter deploy --file /tmp/c.toml --trust-first-seal --json"
+    )
     assert d_res.returncode == 0, f"charter deploy failed: {d_res.stderr}"
     d_doc = parse_json_line(d_res.stdout)
     assert d_doc["status"] == "sealed" and len(d_doc["sha384"]) == 96
@@ -510,11 +589,27 @@ def assert_swarm_and_host_pqc(vm):
     assert doc["cnsa_2_0_ready"] is False, (
         f"Expected honest cnsa_2_0_ready=false in {doc}"
     )
+    assert doc["tls_cnsa_2_0_strict"] is False, (
+        f"Expected honest tls_cnsa_2_0_strict=false during transition: {doc}"
+    )
+    assert doc["tls_hybrid_transition_fallback"] is True, (
+        f"Expected tls_hybrid_transition_fallback=true: {doc}"
+    )
+    assert doc["tls_sigalg_p256_fallback"] is True, (
+        f"Expected tls_sigalg_p256_fallback=true: {doc}"
+    )
+    poam_gaps = doc.get("poam_gaps")
+    assert isinstance(poam_gaps, list) and len(poam_gaps) >= 2, (
+        f"Expected non-empty poam_gaps in {doc}"
+    )
+    assert "tls_group_level3_x25519mlkem768_fallback" in poam_gaps, (
+        f"Missing X25519MLKEM768 POA&M gap: {doc}"
+    )
+    assert "tls_sigalg_p256_transition_fallback" in poam_gaps, (
+        f"Missing P-256 sigalg POA&M gap: {doc}"
+    )
     assert doc["classical_residual_keys"] == 0, (
         f"Expected zero classical residual keys in {doc}"
-    )
-    assert isinstance(doc.get("poam_gaps"), list) and len(doc["poam_gaps"]) >= 2, (
-        f"Expected non-empty poam_gaps in {doc}"
     )
     assert doc["cnsa_enrolled_keys"] >= 1, f"Expected enrolled CNSA key: {doc}"
     print(

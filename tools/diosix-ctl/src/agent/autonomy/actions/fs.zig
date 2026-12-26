@@ -8,13 +8,13 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const api = @import("../../../api.zig");
-const charter = @import("../../../charter.zig");
-const charter_ops = @import("../../../charter/ops.zig");
+const broker = @import("../../broker.zig");
 const common = @import("../../../common.zig");
 const net_http = @import("../../../net/http.zig");
-const pkg_policy = @import("../../../pkg/policy.zig");
+const pkg_install = @import("../../../pkg/install.zig");
 const skills = @import("../../skills.zig");
 const sysconfig = @import("../../../sysconfig.zig");
 const capture = @import("../capture.zig");
@@ -134,10 +134,8 @@ pub fn isSafeAgentWritePath(path: []const u8) bool {
     for ([_][]const u8{
         sysconfig.AGENT_SIM_PATH,
         sysconfig.AGENT_HARNESS_PATH,
-        sysconfig.LEGACY_AGENT_HARNESS_PATH,
         sysconfig.AGENT_EVOLVE_TRACE_PATH,
         sysconfig.AGENT_MODELS_CACHE_PATH,
-        sysconfig.LEGACY_AGENT_MODELS_CACHE_PATH,
         sysconfig.CONTRACT_STATE_PATH,
         sysconfig.AGENT_CHAT_HISTORY_PATH,
         sysconfig.AGENT_CHAT_SUMMARY_PATH,
@@ -275,83 +273,29 @@ pub fn runWriteFile(
     return capture.makeResult(allocator, true, 0, path, "");
 }
 
-pub fn isInstallPkgAllowedByPolicy(
-    pkg_name: []const u8,
-    allow_csv: []const u8,
-    deny_csv: []const u8,
-) bool {
-    if (!pkg_policy.isValidPkgName(pkg_name)) return false;
-    var d_it = std.mem.splitScalar(u8, deny_csv, ',');
-    while (d_it.next()) |raw| {
-        const d = common.trimWhitespace(raw);
-        if (d.len > 0 and std.mem.eql(u8, d, pkg_name)) return false;
-    }
-    var a_it = std.mem.splitScalar(u8, allow_csv, ',');
-    while (a_it.next()) |raw| {
-        const a = common.trimWhitespace(raw);
-        if (a.len == 0 or std.mem.eql(u8, a, "*") or
-            std.mem.eql(u8, a, "none")) continue;
-        if (std.mem.eql(u8, a, pkg_name)) return true;
-    }
-    return false;
-}
-
 pub fn runInstallPkg(
     allocator: std.mem.Allocator,
     client: *api.DiosixClient,
     pkg_name: []const u8,
 ) capture.ActionResult {
-    if (!pkg_policy.isValidPkgName(pkg_name)) {
+    if (!pkg_install.isValidInstallPkgName(pkg_name)) {
         return capture.makeResult(allocator, false, 1, "", "invalid pkg");
     }
-    var allowed = false;
-    if (pkg_policy.loadGuestManifestPolicy(
-        allocator,
-        client,
-        common.CID_SELF,
-    )) |mp_val| {
-        var mp = mp_val;
-        defer mp.deinit(allocator);
-        if (!mp.allow_all and mp.allow.items.len > 0) {
-            if (!pkg_policy.containsPkg(mp.deny.items, pkg_name) and
-                pkg_policy.containsPkg(mp.allow.items, pkg_name))
-            {
-                allowed = true;
-            }
-        }
-    } else |_| {}
-    if (!allowed) {
-        const active = allocator.create(charter.ParsedCharter) catch
-            return capture.makeResult(allocator, false, 1, "", "oom");
-        defer allocator.destroy(active);
-        if (charter_ops.loadActiveCharterFileInto(active)) {
-            for (active.units[0..active.unit_count]) |*u| {
-                if (isInstallPkgAllowedByPolicy(pkg_name, u.packages(), "")) {
-                    allowed = true;
-                    break;
-                }
-            }
-        }
+    if (!builtin.is_test and linux.geteuid() != 0) {
+        return broker.client.installPkg(allocator, pkg_name);
     }
-    if (!allowed) {
-        return capture.makeResult(
-            allocator,
-            false,
-            1,
-            "",
-            "pkg denied by charter allowlist",
-        );
-    }
+    pkg_install.isInstallPermitted(allocator, client, pkg_name) catch |e| {
+        return capture.makeResult(allocator, false, 1, "", @errorName(e));
+    };
     const pz = allocator.printSentinel("{s}", .{pkg_name}, 0) catch
         return capture.makeResult(allocator, false, 1, "", "oom");
     defer allocator.free(pz);
-    const argv: [*:null]const ?[*:0]const u8 = &[_:null]?[*:0]const u8{
-        "/sbin/apk", "add", "--no-cache", pz.ptr, null,
-    };
-    return capture.spawnCapturedSubprocess(allocator, argv, true);
+    const argv = pkg_install.buildApkAddArgv(pz.ptr);
+    return capture.spawnCapturedSubprocess(allocator, &argv, true);
 }
 
 test "agent/autonomy/actions/fs: blocks symlinks & enforces pkg allowlist" {
+    _ = pkg_install;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     try t.expect(isSafeAgentReadPath("/var/lib/diosix/agent/chat_summary.md"));
@@ -361,11 +305,6 @@ test "agent/autonomy/actions/fs: blocks symlinks & enforces pkg allowlist" {
         !isSafeAgentWritePath("/var/lib/diosix/agent/diosix-node.elf"),
     );
     try t.expect(!isSafeAgentWritePath("/tmp/evil.elf"));
-
-    try t.expect(isInstallPkgAllowedByPolicy("jq", "jq,ca-certificates", ""));
-    try t.expect(!isInstallPkgAllowedByPolicy("curl", "jq", ""));
-    try t.expect(!isInstallPkgAllowedByPolicy("curl", "*", ""));
-    try t.expect(!isInstallPkgAllowedByPolicy("jq", "jq", "jq"));
 
     const td = ".zig-cache/test-fs-confined";
     common.ensureDirRecursive(td);
