@@ -26,6 +26,7 @@ jobs:
     env:
       DOCKER_IMG: diosix-release-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
       DOCKER_VOL: diosix-release-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_CACHE_VOL: diosix-release-zig-cache-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -45,24 +46,43 @@ jobs:
             test ! -e /diosix/.git
             test ! -e /diosix/.diosixrc
             test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+            CBMC_VER="$(cbmc --version | awk "{print \$1}")"
+            python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split(\".\")[:3]); assert v >= (6, 8, 0), v" "$CBMC_VER"
+            command -v goto-cc >/dev/null
           '
 
       - name: Verify formatting and unit tests
         run: |
-          docker run --rm "$DOCKER_IMG" sh -ec '
-            zig fmt --check build.zig build hypervisor tools scripts
-            ./scripts/build.sh test --summary all
-          '
+          docker volume rm -f "$DOCKER_VOL" "$DOCKER_CACHE_VOL" >/dev/null 2>&1 || true
+          docker volume create "$DOCKER_VOL" >/dev/null
+          docker volume create "$DOCKER_CACHE_VOL" >/dev/null
+          docker run --rm \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              zig fmt --check build.zig build.zig.zon build hypervisor proofs tools scripts
+              ./scripts/build.sh test --summary all --system /opt/zig-pkgs
+            '
+
+      - name: Run mandatory full formal verification suite
+        run: |
+          docker run --rm \
+            -e DIOSIX_GIT_REVISION="${GITHUB_SHA::7}" \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              ./scripts/build.sh verify-full --summary all --system /opt/zig-pkgs
+            '
 
       - name: Build editions, live images, and standalone release bundles
         run: |
-          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
-          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
+            -e DIOSIX_GIT_REVISION="${GITHUB_SHA::7}" \
             -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
             "$DOCKER_IMG" sh -ec '
               for ed in core personal swarm; do
-                ./scripts/build.sh -Dedition="$ed"
+                ./scripts/build.sh -Dedition="$ed" --system /opt/zig-pkgs
                 ./scripts/package_release.sh riscv64 "$ed"
               done
             '
@@ -78,10 +98,11 @@ jobs:
           rm -rf dist && mkdir -p dist
           CID=$(docker create -v "${DOCKER_VOL}:/zig-out" "$DOCKER_IMG")
           docker cp "${CID}:/zig-out/release/." dist/
+          docker cp "${CID}:/zig-out/verify/VERIFY-REPORT.json" dist/VERIFY-REPORT.json
           docker rm -f "$CID"
           (
             cd dist
-            sha384sum *.tar.xz > SHA384SUMS
+            sha384sum *.tar.xz VERIFY-REPORT.json > SHA384SUMS
             sha384sum -c SHA384SUMS
             for f in *.tar.xz.sha256; do sha256sum -c "$f"; done
             for f in *.tar.xz.sha384; do sha384sum -c "$f"; done
@@ -96,14 +117,15 @@ jobs:
             dist/*.tar.xz
             dist/*.tar.xz.sha256
             dist/*.tar.xz.sha384
+            dist/VERIFY-REPORT.json
             dist/SHA384SUMS
           if-no-files-found: error
           retention-days: 7
 
-      - name: Clean up Docker image and run-scoped build volume
+      - name: Clean up Docker image and run-scoped build volumes
         if: always()
         run: |
-          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker volume rm -f "$DOCKER_VOL" "$DOCKER_CACHE_VOL" >/dev/null 2>&1 || true
           docker rmi "$DOCKER_IMG" || true
 
   publish-release:
@@ -134,6 +156,7 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.xz
+            dist/VERIFY-REPORT.json
             dist/SHA384SUMS
 
       - name: Publish GitHub Release assets
@@ -144,11 +167,11 @@ jobs:
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sha384 \
-              dist/SHA384SUMS --clobber
+              dist/VERIFY-REPORT.json dist/SHA384SUMS --clobber
           else
             gh release create "$TAG_NAME" \
               dist/*.tar.xz dist/*.tar.xz.sha256 dist/*.tar.xz.sha384 \
-              dist/SHA384SUMS \
+              dist/VERIFY-REPORT.json dist/SHA384SUMS \
               --title "Diosix ${TAG_NAME}" \
               --generate-notes
           fi

@@ -1,0 +1,24 @@
+.{
+    .name = .diosix,
+    .version = "26.1.0",
+    .fingerprint = 0x6996e16fcba4ca76,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ziguard = .{
+            .url = "https://github.com/diodesign/ziguard/archive/refs/tags/v26.2.0.tar.gz",
+            .hash = "ziguard-26.2.0-ZFspIYHqCADQml80CL_hEVVvotqs4ZykA2wj5OkaBRns",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "boot",
+        "hypervisor",
+        "proofs",
+        "scripts",
+        "tools",
+        "VERSION",
+        "LICENSE.md",
+    },
+}

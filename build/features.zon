@@ -19,6 +19,7 @@
         "build",
         "dockerfiles",
         "hypervisor",
+        "proofs",
         "scripts",
         "swarms",
         "tools",
@@ -26,6 +27,7 @@
 
     .tracked_files = .{
         "build.zig",
+        "build.zig.zon",
     },
 
     .matrix_path = "docs/support-matrix.md",
@@ -54,8 +56,12 @@
         "README.md",
         "CONTRIBUTORS.md",
         "LICENSE.md",
+        "proofs/README.md",
         "tools/overlay-swarm/etc/diosix/constitution.md",
     },
+
+    .proofs_root = "proofs",
+    .proofs_zon = "build/proofs.zon",
 
     .feature_files = .{
         "build/features/hypervisor.zon",

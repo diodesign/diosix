@@ -56,6 +56,7 @@
         .name = "RV32-to-RV64 JIT dynamic binary recompiler",
         .layer = .s_mode_emulation,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/hardware/emulation/softtlb.zig",
             "hypervisor/hardware/emulation/softtlb/ops.zig",
@@ -80,6 +81,7 @@
             "hypervisor/hardware/emulation/engine/dynarec/interpreter/sys.zig",
             "hypervisor/hardware/emulation/engine/dynarec/tests/regression.zig",
             "hypervisor/hardware/emulation/engine/dynarec/tests/security.zig",
+            "proofs/emulation/engine/decoders/rv32.zig",
         },
         .summary =
         \\32-bit to 64-bit RISC-V basic-block JIT translator, Sv32 software
@@ -165,6 +167,7 @@
         .name = "Freestanding S-mode guest bootloader shim",
         .layer = .guest_firmware,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/guest-shim/linker.ld",
             "tools/guest-shim/src/main.zig",
@@ -176,6 +179,8 @@
             "tools/guest-shim/src/gzip.zig",
             "tools/guest-shim/src/fdt.zig",
             "tools/guest-shim/src/efi.zig",
+            "proofs/guest-shim/loader.zig",
+            "proofs/guest-shim/fdt.zig",
         },
         .summary =
         \\Freestanding S-mode firmware that reads staged in-RAM media, scans

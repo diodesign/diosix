@@ -11,7 +11,7 @@ set -eo pipefail
 # Gather deterministic, scrubbed build metadata (DSX-125).
 # Never embed developer username or hostname unless explicitly opted in.
 GIT_BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || echo "unknown")
-GIT_REVISION=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+GIT_REVISION="${DIOSIX_GIT_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")}"
 ZIG_VERSION=$(zig version 2>/dev/null || echo "unknown")
 if [ "${DIOSIX_INCLUDE_BUILD_HOST:-0}" = "1" ]; then
     HOST_USER=$(whoami 2>/dev/null || echo "diosix")
@@ -49,12 +49,75 @@ has_flag() {
     local prefix="$1"
     shift
     for a in "$@"; do
+        [ "$a" = "--" ] && break
         case "$a" in
             "${prefix}="*) return 0 ;;
         esac
     done
     return 1
 }
+
+has_rss_or_jobs_flag() {
+    for a in "$@"; do
+        [ "$a" = "--" ] && break
+        case "$a" in
+            --maxrss|--maxrss=*|-j|-j[0-9]*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+has_pos_arg() {
+    local target="$1"
+    shift
+    for a in "$@"; do
+        [ "$a" = "--" ] && break
+        if [ "$a" = "$target" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+compute_default_maxrss() {
+    local mem_bytes=0
+    if [ -r /proc/meminfo ]; then
+        local mem_kb
+        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+        case "$mem_kb" in
+            ''|*[!0-9]*) ;;
+            *) mem_bytes=$((mem_kb * 1024)) ;;
+        esac
+    fi
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+        local cg_max
+        cg_max=$(tr -d ' \t\r\n' < /sys/fs/cgroup/memory.max 2>/dev/null || true)
+        case "$cg_max" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$cg_max" -gt 0 ] && { [ "$mem_bytes" -eq 0 ] || [ "$cg_max" -lt "$mem_bytes" ]; }; then
+                    mem_bytes="$cg_max"
+                fi
+                ;;
+        esac
+    fi
+    if [ "$mem_bytes" -gt 0 ]; then
+        echo $(( (mem_bytes * 65) / 100 ))
+    fi
+}
+
+# Reject --skip-oom-steps unconditionally so memory pressure fails closed
+# rather than silently dropping formal verification steps.
+for arg in "$@"; do
+    [ "$arg" = "--" ] && break
+    case "$arg" in
+        --skip-oom-steps|--skip-oom-steps=*)
+            echo "Error: '--skip-oom-steps' is disallowed in Diosix " \
+                "(memory pressure must fail closed, never skip proofs)." >&2
+            exit 2
+            ;;
+    esac
+done
 
 BUILD_ARGS=()
 add_conf_opt() {
@@ -83,17 +146,35 @@ add_conf_opt "-Dstatus-interval-sec" "${DIOSIX_STATUS_INTERVAL_SEC:-}" \
     "STATUS_INTERVAL_SEC" "$@"
 
 # Default run-personal to Personal edition unless -Dedition= is explicit.
-for arg in "$@"; do
-    if [ "$arg" = "run-personal" ] && ! has_flag "-Dedition" "$@"; then
-        BUILD_ARGS+=("-Dedition=personal")
-        break
+if has_pos_arg "run-personal" "$@" && ! has_flag "-Dedition" "$@"; then
+    BUILD_ARGS+=("-Dedition=personal")
+fi
+
+# Auto-budget --maxrss to 65% of effective host/cgroup RAM when neither
+# --maxrss nor -j is passed (overrideable via DIOSIX_MAXRSS).
+if ! has_rss_or_jobs_flag "$@"; then
+    MAXRSS_VAL="${DIOSIX_MAXRSS:-$(compute_default_maxrss)}"
+    if [ -n "$MAXRSS_VAL" ]; then
+        BUILD_ARGS+=("--maxrss" "$MAXRSS_VAL")
     fi
-done
+fi
+
+# Allow local co-development with a sibling ziguard checkout ONLY when CI is
+# unset and not building a release.
+if [ -n "${DIOSIX_ZIGUARD_FORK:-}" ] && \
+   [ -z "${CI:-}" ] && [ -z "${GITHUB_ACTIONS:-}" ] && \
+   ! has_pos_arg "release" "$@"; then
+    BUILD_ARGS+=("--fork=${DIOSIX_ZIGUARD_FORK}")
+fi
 
 # Parse command line arguments for --debug (QEMU GDB stays opt-in via
 # -Dqemu-gdb-port=1234; default qemu-gdb-port=0).
+PAST_DDASH=0
 for arg in "$@"; do
-    if [ "$arg" == "--debug" ]; then
+    if [ "$PAST_DDASH" -eq 0 ] && [ "$arg" = "--" ]; then
+        PAST_DDASH=1
+        BUILD_ARGS+=("$arg")
+    elif [ "$PAST_DDASH" -eq 0 ] && [ "$arg" == "--debug" ]; then
         BUILD_ARGS+=("-Doptimize=Debug")
     else
         BUILD_ARGS+=("$arg")

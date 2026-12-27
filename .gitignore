@@ -1,6 +1,7 @@
 # Zig compiler cache and build output directories.
 .zig-cache/
 zig-out/
+zig-pkg/
 
 # Standalone compiled binaries, raw dumps, disk/ISO images, and temp files.
 *.elf

@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
+const proofs = @import("proofs.zig");
 
 const FeatureManifest = model.FeatureManifest;
 const DocHeading = model.DocHeading;
@@ -357,6 +358,7 @@ pub fn verifyModel(
         }
     }
 
+    try proofs.checkAssurance(arena, manifest, &errors);
     return errors.toOwnedSlice(arena);
 }
 

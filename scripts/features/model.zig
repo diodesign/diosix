@@ -47,11 +47,26 @@ pub const Status = enum {
     }
 };
 
+pub const Assurance = enum {
+    tested,
+    bounded_proof,
+    inductive_proof,
+
+    pub fn label(self: Assurance) []const u8 {
+        return switch (self) {
+            .tested => "Tested",
+            .bounded_proof => "Bounded proof",
+            .inductive_proof => "Inductive proof",
+        };
+    }
+};
+
 pub const FeatureNode = struct {
     id: []const u8,
     name: []const u8,
     layer: Layer,
     status: Status,
+    assurance: Assurance = .tested,
     files: []const []const u8,
     summary: []const u8,
     activated_by: []const []const u8 = &.{},
@@ -68,6 +83,8 @@ pub const FeatureManifest = struct {
     markdown_dirs: []const []const u8 = &.{},
     markdown_files: []const []const u8 = &.{},
     feature_files: []const []const u8 = &.{},
+    proofs_root: []const u8 = "proofs",
+    proofs_zon: []const u8 = "",
     features: []const FeatureNode = &.{},
 };
 

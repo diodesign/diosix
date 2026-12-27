@@ -14,6 +14,7 @@ const layout = @import("build/layout.zon");
 const build_qemu = @import("scripts/qemu.zig");
 const build_guests = @import("scripts/guests.zig");
 const build_features = @import("scripts/features/steps.zig");
+const build_verify = @import("scripts/verify.zig");
 
 const Edition = enum { core, swarm, personal };
 const GuestProfile = enum { node, minimal, cli };
@@ -353,13 +354,25 @@ pub fn build(b: *std.Build) !void {
         "project_version",
         @embedFile(layout.metadata.version_file),
     );
+    const git_revision = optStr(
+        b,
+        "git_revision",
+        "Current git rev",
+        "unknown",
+    );
+    const zig_version = optStr(
+        b,
+        "zig_version",
+        "Current zig version",
+        "unknown",
+    );
+    metadata.addOption([]const u8, "git_revision", git_revision);
+    metadata.addOption([]const u8, "zig_version", zig_version);
     for ([_][2][]const u8{
         .{ "git_branch", "Current git branch" },
-        .{ "git_revision", "Current git rev" },
         .{ "build_date", "Build date" },
         .{ "build_user", "Build user" },
         .{ "build_hostname", "Build host" },
-        .{ "zig_version", "Current zig version" },
     }) |m| {
         const val = optStr(b, m[0], m[1], "unknown");
         metadata.addOption([]const u8, m[0], val);
@@ -367,14 +380,20 @@ pub fn build(b: *std.Build) !void {
     metadata.addOption([]const u8, "cpu_arch", layout.default_arch);
     linkMetadataObj(b, vmdiosix, layout.metadata.object_name, metadata);
 
+    const verify_steps = try build_verify.registerVerifySteps(b, .{
+        .hypervisor_options = hypervisor_options,
+        .git_revision = git_revision,
+        .zig_version = zig_version,
+    });
+
     const dest_override: std.Build.InstallDir = .{
         .custom = b.fmt(layout.rootvm.install_dir_fmt, .{guest_arch_opt}),
     };
     const install_opts: std.Build.Step.InstallArtifact.Options =
         .{ .dest_dir = .{ .override = dest_override } };
-    b.getInstallStep().dependOn(
-        &b.addInstallArtifact(vmdiosix, install_opts).step,
-    );
+    const install_vmdiosix = b.addInstallArtifact(vmdiosix, install_opts);
+    install_vmdiosix.step.dependOn(verify_steps.fast);
+    b.getInstallStep().dependOn(&install_vmdiosix.step);
 
     const guest_shim = b.addExecutable(.{
         .name = layout.guest_shim.name,
@@ -425,6 +444,7 @@ pub fn build(b: *std.Build) !void {
         .qemu_usb_key_opt = qemu_usb_key_opt,
         .qemu_ssh_port = qemu_ssh_port,
         .qemu_gdb_port = qemu_gdb_port,
+        .verify_full_step = verify_steps.full,
     });
 
     // Run all unit tests on the host system.
@@ -444,6 +464,7 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    test_step.dependOn(verify_steps.fast);
     inline for (layout.tests.host_suites) |suite| {
         const run_t = addHostTestStep(
             b,

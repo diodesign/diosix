@@ -67,9 +67,7 @@ pub const QuotaSet = struct {
 };
 
 pub fn maxChildPcpuPctFor(total: u32) u32 {
-    return @intCast(
-        (@as(u64, total) * @as(u64, MAX_CHILD_PCPU_QUOTA_PCT)) / 100,
-    );
+    return sbi.maxChildPcpuPctFor(total);
 }
 
 pub fn maxChildPcpuPct(self: *const guest_mod.Guest) u32 {

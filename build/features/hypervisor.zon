@@ -120,6 +120,7 @@
         .name = "Physical buddy allocator and stage-2/PMP isolation",
         .layer = .m_mode,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/core/alloc.zig",
             "hypervisor/core/atomic.zig",
@@ -137,6 +138,8 @@
             "hypervisor/hardware/native/cpu/riscv64/sv39x4/megapage.zig",
             "hypervisor/hardware/native/cpu/riscv64/sv39x4/tests.zig",
             "hypervisor/hardware/native/cpu/riscv64/pmp.zig",
+            "proofs/hypervisor/core/physmem/regions.zig",
+            "proofs/hypervisor/hardware/native/cpu/riscv64/sv39x4.zig",
         },
         .summary =
         \\Per-core slab heap, interrupt-safe spinlocks, physical buddy page
@@ -364,6 +367,7 @@
         .name = "Shared SBI, ELF, and RISC-V ABI definitions",
         .layer = .interface,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/interface/lib.zig",
             "hypervisor/interface/sbi.zig",
@@ -374,6 +378,9 @@
             "hypervisor/interface/sbi/snapshot.zig",
             "hypervisor/interface/elf.zig",
             "hypervisor/interface/riscv.zig",
+            "proofs/interface/governance.zig",
+            "proofs/interface/containment.zig",
+            "proofs/interface/quota.zig",
         },
         .summary =
         \\Shared freestanding module defining SBI extension and function IDs,

@@ -29,6 +29,8 @@ jobs:
     env:
       DOCKER_IMG: diosix-ubuntu-${{ github.run_id }}-${{ github.run_attempt }}
       DOCKER_VOL: diosix-ubuntu-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_CACHE_VOL: diosix-ubuntu-zig-cache-${{ github.run_id }}-${{ github.run_attempt }}
+      MAXRSS: ${{ runner.environment == 'github-hosted' && '10G' || '20G' }}
     steps:
       - name: Reclaim disk space on ephemeral GitHub-hosted runners
         if: runner.environment == 'github-hosted'
@@ -52,22 +54,58 @@ jobs:
             test ! -e /diosix/.git
             test ! -e /diosix/.diosixrc
             test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+            CBMC_VER="$(cbmc --version | awk "{print \$1}")"
+            python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split(\".\")[:3]); assert v >= (6, 8, 0), v" "$CBMC_VER"
+            command -v goto-cc >/dev/null
           '
 
       - name: Check formatting and run unit and feature-graph tests
         run: |
-          docker run --rm "$DOCKER_IMG" sh -ec '
-            zig fmt --check build.zig build hypervisor tools scripts
-            ./scripts/build.sh test --summary all
-          '
+          docker volume create "$DOCKER_VOL" >/dev/null
+          docker volume create "$DOCKER_CACHE_VOL" >/dev/null
+          docker run --rm \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              zig fmt --check build.zig build.zig.zon build hypervisor proofs tools scripts
+              ./scripts/build.sh test --summary all --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
+            '
+
+      - name: Run full formal verification suite (verify-full)
+        run: |
+          docker run --rm \
+            -e DIOSIX_GIT_REVISION="${GITHUB_SHA::7}" \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              ./scripts/build.sh verify-full --summary all --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
+            '
+
+      - name: Export formal verification report
+        if: always()
+        run: |
+          docker image inspect "$DOCKER_IMG" >/dev/null 2>&1 || exit 0
+          mkdir -p verify-report-ubuntu
+          CID=$(docker create -v "${DOCKER_VOL}:/zig-out" "$DOCKER_IMG")
+          docker cp "${CID}:/zig-out/verify/VERIFY-REPORT.json" verify-report-ubuntu/VERIFY-REPORT.json 2>/dev/null || true
+          docker rm -f "$CID" >/dev/null 2>&1 || true
+
+      - name: Upload formal verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-ubuntu
+          path: verify-report-ubuntu/VERIFY-REPORT.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build hypervisor, root VM, and live disk image
         run: |
-          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
             -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
             "$DOCKER_IMG" sh -ec '
-              ./scripts/build.sh
+              ./scripts/build.sh --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
               ./scripts/make_live_image.sh
               python3 -B -c "if True:
                 import re, shutil, subprocess
@@ -108,10 +146,10 @@ jobs:
               python3 -B scripts/test_tripwires_wave3.py
             '
 
-      - name: Clean up Docker image and run-scoped volume
+      - name: Clean up Docker image and run-scoped volumes
         if: always()
         run: |
-          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker volume rm -f "$DOCKER_VOL" "$DOCKER_CACHE_VOL" >/dev/null 2>&1 || true
           docker rmi "$DOCKER_IMG" || true
 
   fedora-build:
@@ -125,6 +163,8 @@ jobs:
     env:
       DOCKER_IMG: diosix-fedora-${{ github.run_id }}-${{ github.run_attempt }}
       DOCKER_VOL: diosix-fedora-zig-out-${{ github.run_id }}-${{ github.run_attempt }}
+      DOCKER_CACHE_VOL: diosix-fedora-zig-cache-${{ github.run_id }}-${{ github.run_attempt }}
+      MAXRSS: ${{ runner.environment == 'github-hosted' && '10G' || '20G' }}
     steps:
       - name: Reclaim disk space on ephemeral GitHub-hosted runners
         if: runner.environment == 'github-hosted'
@@ -148,22 +188,58 @@ jobs:
             test ! -e /diosix/.git
             test ! -e /diosix/.diosixrc
             test -z "$(find /diosix -maxdepth 3 \( -name "*.key" -o -name "*.secret" \) 2>/dev/null)"
+            CBMC_VER="$(cbmc --version | awk "{print \$1}")"
+            python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].split(\".\")[:3]); assert v >= (6, 8, 0), v" "$CBMC_VER"
+            command -v goto-cc >/dev/null
           '
 
       - name: Check formatting and run unit and feature-graph tests
         run: |
-          docker run --rm "$DOCKER_IMG" sh -ec '
-            zig fmt --check build.zig build hypervisor tools scripts
-            ./scripts/build.sh test --summary all
-          '
+          docker volume create "$DOCKER_VOL" >/dev/null
+          docker volume create "$DOCKER_CACHE_VOL" >/dev/null
+          docker run --rm \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              zig fmt --check build.zig build.zig.zon build hypervisor proofs tools scripts
+              ./scripts/build.sh test --summary all --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
+            '
+
+      - name: Run full formal verification suite (verify-full)
+        run: |
+          docker run --rm \
+            -e DIOSIX_GIT_REVISION="${GITHUB_SHA::7}" \
+            -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
+            "$DOCKER_IMG" sh -ec '
+              ./scripts/build.sh verify-full --summary all --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
+            '
+
+      - name: Export formal verification report
+        if: always()
+        run: |
+          docker image inspect "$DOCKER_IMG" >/dev/null 2>&1 || exit 0
+          mkdir -p verify-report-fedora
+          CID=$(docker create -v "${DOCKER_VOL}:/zig-out" "$DOCKER_IMG")
+          docker cp "${CID}:/zig-out/verify/VERIFY-REPORT.json" verify-report-fedora/VERIFY-REPORT.json 2>/dev/null || true
+          docker rm -f "$CID" >/dev/null 2>&1 || true
+
+      - name: Upload formal verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-fedora
+          path: verify-report-fedora/VERIFY-REPORT.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Build hypervisor, root VM, and live disk image
         run: |
-          docker volume create "$DOCKER_VOL" >/dev/null
           docker run --rm \
             -v "${DOCKER_VOL}:/diosix/zig-out" \
+            -v "${DOCKER_CACHE_VOL}:/diosix/.zig-cache" \
             "$DOCKER_IMG" sh -ec '
-              ./scripts/build.sh
+              ./scripts/build.sh --maxrss "'"$MAXRSS"'" --system /opt/zig-pkgs
               ./scripts/make_live_image.sh
               python3 -B -c "if True:
                 import re, shutil, subprocess
@@ -204,8 +280,8 @@ jobs:
               python3 -B scripts/test_tripwires_wave3.py
             '
 
-      - name: Clean up Docker image and run-scoped volume
+      - name: Clean up Docker image and run-scoped volumes
         if: always()
         run: |
-          docker volume rm -f "$DOCKER_VOL" >/dev/null 2>&1 || true
+          docker volume rm -f "$DOCKER_VOL" "$DOCKER_CACHE_VOL" >/dev/null 2>&1 || true
           docker rmi "$DOCKER_IMG" || true

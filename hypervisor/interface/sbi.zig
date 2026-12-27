@@ -108,6 +108,13 @@ pub const DEFAULT_RETAINED_PCPU_PCT: u32 = 10;
 pub const DEFAULT_CHILD_PCPU_QUOTA_PCT: u32 = 20;
 pub const MAX_GUEST_VCPUS: u32 = 4096;
 
+pub fn maxChildPcpuPctFor(total: u32) u32 {
+    return @intCast((@as(u64, total) * MAX_CHILD_PCPU_QUOTA_PCT) / 100);
+}
+pub fn minRetainedPcpuPct(total: u32) u32 {
+    return total -| maxChildPcpuPctFor(total);
+}
+
 pub const DEFAULT_VERSION_MAJOR: u16 = 26;
 pub const DEFAULT_VERSION_MINOR: u16 = 1;
 pub const DEFAULT_VERSION_PATCH: u16 = 0;
@@ -187,14 +194,12 @@ pub const EventType = enum(u32) {
     child_memory_pressure = 4,
     child_security_trap = 5,
 };
-
 pub const Event = extern struct {
     cid: u64,
     event_type: u32,
     exit_code: u32,
     _reserved: u64 = 0,
 };
-
 pub const RunFlags = struct {
     pub const TRUSTED: u64 = 1 << 0;
     pub const STEWARD: u64 = 1 << 1;
@@ -209,13 +214,10 @@ pub const RunFlags = struct {
     pub const VALID_MASK: u64 =
         0xff | (NET_UPSTREAM_MASK << NET_UPSTREAM_SHIFT);
 };
-
 pub const QUOTA_ZERO_SENTINEL: u64 = std.math.maxInt(u64);
-
 pub const NetPolicyFlags = struct {
     pub const ISOLATED: u64 = 1 << 0;
 };
-
 pub const NetPolicyArgs = extern struct {
     target_cid: u64,
     flags: u64 = 0,
@@ -323,7 +325,6 @@ pub const GpuScanoutFlags = struct {
     pub const CURSOR_SHAPE_UPDATED: u32 = 1 << 5;
     pub const UNMAP: u32 = 1 << 6;
 };
-
 pub const GpuScanoutArgs = extern struct {
     target_cid: u64,
     pixels_ptr: u64 = 0,
@@ -335,7 +336,6 @@ pub const GpuScanoutArgs = extern struct {
     flags: u32 = 0,
     frame_seq: u64 = 0,
 };
-
 pub const GpuMapScanoutArgs = extern struct {
     target_cid: u64,
     cursor_pixels_ptr: u64 = 0,
@@ -360,15 +360,12 @@ pub const GpuMapScanoutArgs = extern struct {
     frame_seq: u64 = 0,
     cursor_seq: u64 = 0,
 };
-
 pub const MAX_INPUT_BATCH_EVENTS: usize = 32;
-
 pub const InputEventItem = extern struct {
     type: u16 = 0,
     code: u16 = 0,
     value: u32 = 0,
 };
-
 pub const InputEventArgs = extern struct {
     target_cid: u64,
     count: u32,
@@ -463,32 +460,38 @@ test "SBI interface structures and extension IDs" {
     _ = passthrough;
     _ = snapshot;
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
+    const eq = std.testing.expectEqual;
 
-    try testing.expectEqual(
-        @as(usize, 10),
-        @offsetOf(HypervisorInfo, "version_patch"),
-    );
-    try testing.expectEqual(@as(usize, 80), @sizeOf(CharterArgs));
-    try testing.expectEqual(@as(usize, 48), @sizeOf(ChildSummary));
-    try testing.expectEqual(@as(usize, 32), @sizeOf(ListChildrenArgs));
+    try eq(@as(usize, 10), @offsetOf(HypervisorInfo, "version_patch"));
+    try eq(@as(usize, 80), @sizeOf(CharterArgs));
+    try eq(@as(usize, 48), @sizeOf(ChildSummary));
+    try eq(@as(usize, 32), @sizeOf(ListChildrenArgs));
 
     // Verify Extension IDs and Function IDs.
-    try testing.expectEqual(@as(usize, 0x10), EXT.BASE);
-    try testing.expectEqual(@as(usize, 0x0a000005), EXT.DIOSIX);
-    try testing.expectEqual(@as(usize, 0x4442434e), EXT.DBCN);
-    try testing.expectEqual(@as(usize, 0x48534d), EXT.HSM);
-    try testing.expectEqual(@as(usize, 0x53525354), EXT.SRST);
-    try testing.expectEqual(@as(usize, 19), DIOSIX.SEAL_CHARTER);
-    try testing.expectEqual(@as(usize, 24), DIOSIX.REQUEST_ROOT_FAILOVER);
-    try testing.expectEqual(@as(usize, 30), DIOSIX.GPU_MAP_SCANOUT);
-    try testing.expectEqual(@as(usize, 33), DIOSIX.MAP_CHILD_MMIO);
-    try testing.expectEqual(@as(usize, 34), DIOSIX.DELEGATE_CHILD_IRQ);
-    try testing.expectEqual(@as(usize, 37), DIOSIX.GET_ENTROPY);
-    try testing.expectEqual(@as(usize, 38), DIOSIX.LIST_CHILDREN);
-    try testing.expectEqual(@as(usize, 39), DIOSIX.CTRL_SEND);
-    try testing.expectEqual(@as(usize, 40), DIOSIX.CTRL_RECV);
-    try testing.expectEqual(@as(u64, 1 << 7), RunFlags.DMA_TRUSTED);
-    try testing.expectEqual(@as(u64, 1 << 5), HypervisorFeature.RELEASE_STABLE);
-    try testing.expectEqual(@as(u64, 1 << 6), HypervisorFeature.CHARTER_SEALED);
+    const d = DIOSIX;
+    const ids = [_][2]usize{
+        .{ 0x10, EXT.BASE },              .{ 0x0a000005, EXT.DIOSIX },
+        .{ 0x4442434e, EXT.DBCN },        .{ 0x48534d, EXT.HSM },
+        .{ 0x53525354, EXT.SRST },        .{ 19, d.SEAL_CHARTER },
+        .{ 24, d.REQUEST_ROOT_FAILOVER }, .{ 30, d.GPU_MAP_SCANOUT },
+        .{ 33, d.MAP_CHILD_MMIO },        .{ 34, d.DELEGATE_CHILD_IRQ },
+        .{ 37, d.GET_ENTROPY },           .{ 38, d.LIST_CHILDREN },
+        .{ 39, d.CTRL_SEND },             .{ 40, d.CTRL_RECV },
+    };
+    for (ids) |p| try eq(p[0], p[1]);
+    try eq(@as(u64, 1 << 7), RunFlags.DMA_TRUSTED);
+    try eq(@as(u64, 1 << 5), HypervisorFeature.RELEASE_STABLE);
+    try eq(@as(u64, 1 << 6), HypervisorFeature.CHARTER_SEALED);
+
+    // Verify shared GAP-113 pCPU delegation helpers.
+    const cases = [_][3]u32{
+        .{ 0, 0, 0 },   .{ 1, 0, 1 },
+        .{ 50, 45, 5 }, .{ 100, 90, 10 },
+    };
+    for (cases) |c| {
+        try eq(c[1], maxChildPcpuPctFor(c[0]));
+        try eq(c[2], minRetainedPcpuPct(c[0]));
+    }
+    const max_u32 = std.math.maxInt(u32);
+    try eq(max_u32, maxChildPcpuPctFor(max_u32) + minRetainedPcpuPct(max_u32));
 }

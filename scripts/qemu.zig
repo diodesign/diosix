@@ -131,6 +131,7 @@ pub const QemuConfig = struct {
     qemu_usb_key_opt: ?[]const u8,
     qemu_ssh_port: u16 = 2222,
     qemu_gdb_port: u16 = 0,
+    verify_full_step: *std.Build.Step,
 };
 
 pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
@@ -265,6 +266,7 @@ pub fn registerQemuSteps(b: *std.Build, cfg: QemuConfig) !void {
     release_cmd.setEnvironmentVariable("DIOSIX_SKIP_LIVE_BUILD", "1");
     release_cmd.addFileInput(b.path(layout.qemu.release_script));
     release_cmd.step.dependOn(&create_live_cmd.step);
+    release_cmd.step.dependOn(cfg.verify_full_step);
     release_cmd.stdio = .inherit;
     b.step("release", "Build edition release bundle and libdiosix SDK")
         .dependOn(&release_cmd.step);

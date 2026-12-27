@@ -123,6 +123,32 @@
         .zon_path = "build/features.zon",
     },
 
+    .verify = .{
+        .proofs_zon = "build/proofs.zon",
+        .hypervisor_verify_root = "hypervisor/verify.zig",
+        .shim_verify_root = "tools/guest-shim/src/loader.zig",
+        .preflight_name = "diosix-verify-preflight",
+        .preflight_root = "scripts/verify/preflight.zig",
+        .preflight_out_name = "verify-preflight.json",
+        .report_name = "diosix-verify-report",
+        .report_root = "scripts/verify/report.zig",
+        .report_install_dir = "verify",
+        .report_filename = "VERIFY-REPORT.json",
+        .ziguard_dep_name = "ziguard",
+        .ziguard_exe_name = "ziguard",
+        .ziguard_lib_root = "src/lib.zig",
+        .ziguard_lib_submodules = .{
+            "src/lib/panic.zig",
+            "src/lib/allocator.zig",
+        },
+        .ziguard_shim_header = "shim/cbmc.h",
+        .cbmc_bin = "cbmc",
+        .goto_cc_bin = "goto-cc",
+        .opt_debug = "Debug",
+        .opt_release_safe = "ReleaseSafe",
+        .preflight_max_rss_mb = 512,
+    },
+
     .swarm_appliance = .{
         .host_ctl_name = "diosix-ctl",
         .host_ctl_bin = "zig-out/bin/diosix-ctl",
@@ -175,6 +201,20 @@
             .{
                 .name = "diosix-features-unit-tests",
                 .root = "scripts/features.zig",
+                .with_interface = false,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
+            },
+            .{
+                .name = "diosix-verify-preflight-unit-tests",
+                .root = "scripts/verify/preflight.zig",
+                .with_interface = false,
+                .with_libdiosix = false,
+                .with_c_diosix = false,
+            },
+            .{
+                .name = "diosix-verify-report-unit-tests",
+                .root = "scripts/verify/report.zig",
                 .with_interface = false,
                 .with_libdiosix = false,
                 .with_c_diosix = false,

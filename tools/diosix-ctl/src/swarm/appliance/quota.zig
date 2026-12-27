@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const sbi = @import("interface").sbi;
 const api = @import("../../api.zig");
 const agent_cfg = @import("../../agent/config.zig");
 const common = @import("../../common.zig");
@@ -18,14 +19,12 @@ const KB_MB: u64 = common.KB_PER_MB;
 
 /// Maximum child pCPU share permitted by M-mode (90% of `total_pct`, GAP-113).
 pub fn maxDelegablePcpuPct(total_pct: u32) u32 {
-    return @intCast(
-        (@as(u64, total_pct) * @as(u64, api.MAX_CHILD_PCPU_QUOTA_PCT)) / 100,
-    );
+    return sbi.maxChildPcpuPctFor(total_pct);
 }
 
 /// Minimum retained pCPU share corresponding to the 90% delegation ceiling.
 pub fn minRetainedPcpuPct(total_pct: u32) u32 {
-    return total_pct -| maxDelegablePcpuPct(total_pct);
+    return sbi.minRetainedPcpuPct(total_pct);
 }
 
 pub const HostResourceSnapshot = struct {

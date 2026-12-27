@@ -429,6 +429,7 @@
         .name = "Autonomous node agent and parent LLM proxy (`dsx agent`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/agent.zig",
             "tools/diosix-ctl/src/agent/admin.zig",
@@ -524,6 +525,7 @@
             "tools/diosix-ctl/src/agent/skills/loader.zig",
             "tools/diosix-ctl/src/agent/vsock_ctrl.zig",
             "tools/diosix-ctl/src/agent/vsock_ctrl/server.zig",
+            "proofs/diosix-ctl/agent/broker/target.zig",
         },
         .summary =
         \\Autonomous VM reconciliation loop defaulting to non-sudoer UID 1000,
@@ -664,6 +666,7 @@
         .name = "Parent & router DNS canary and exfiltration guard (`dsx dns`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/dns.zig",
             "tools/diosix-ctl/src/dns/cache.zig",
@@ -684,6 +687,7 @@
             "tools/diosix-ctl/src/dns/store.zig",
             "tools/diosix-ctl/src/dns/transport.zig",
             "tools/diosix-ctl/src/dns/transport/cli.zig",
+            "proofs/diosix-ctl/dns/policy.zig",
         },
         .summary =
         \\Parent and router DNS resolver proxy (`diosix0:53`) enforcing per-child

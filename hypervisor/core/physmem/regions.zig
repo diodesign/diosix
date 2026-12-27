@@ -20,7 +20,10 @@ pub const Region = struct {
 
     pub fn overlaps(self: Region, other: Region) bool {
         if (self.size == 0 or other.size == 0) return false;
-        return self.base < other.end() and other.base < self.end();
+        return if (self.base < other.base)
+            (other.base - self.base) < self.size
+        else
+            (self.base - other.base) < other.size;
     }
 };
 
@@ -184,4 +187,19 @@ test "DSX-077: isMmio partial RAM overlap, getRamBase guard, & M-mode" {
     try testing.expect(isHypervisorMemory(hv_base - PageSize, 2 * PageSize));
     try testing.expect(isHypervisorMemory(hv_base, max_u - 10));
     try testing.expect(!isHypervisorMemory(hv_base, 0));
+}
+
+test "Region.overlaps handles top-of-address-space boundary" {
+    const testing = std.testing;
+    const max_u = std.math.maxInt(usize);
+    const top_byte = Region{ .base = max_u, .size = 1 };
+    const top_page = Region{ .base = max_u - 0xfff, .size = 0x1000 };
+    const below_top = Region{ .base = max_u - 0x1fff, .size = 0x1000 };
+
+    try testing.expect(top_byte.overlaps(top_byte));
+    try testing.expect(top_byte.overlaps(top_page));
+    try testing.expect(top_page.overlaps(top_byte));
+    try testing.expect(top_page.overlaps(top_page));
+    try testing.expect(!below_top.overlaps(top_page));
+    try testing.expect(!top_page.overlaps(below_top));
 }

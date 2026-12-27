@@ -5,6 +5,7 @@
 
 const std = @import("std");
 pub const model = @import("features/model.zig");
+pub const proofs = @import("features/proofs.zig");
 pub const verify = @import("features/verify.zig");
 pub const matrix = @import("features/matrix.zig");
 pub const links = @import("features/links.zig");
@@ -112,12 +113,23 @@ pub fn main(init: std.process.Init) !void {
 
     const cwd = std.Io.Dir.cwd();
     const manifest = try loadManifest(gpa, arena, cwd, io, zon_path);
+    const proofs_manifest = try proofs.loadManifest(
+        gpa,
+        arena,
+        cwd,
+        io,
+        manifest.proofs_zon,
+    );
 
     try verify.verifyWorkspace(gpa, arena, cwd, io, manifest);
+    if (proofs_manifest) |pm| {
+        try proofs.verifyWorkspace(gpa, arena, cwd, io, manifest, pm);
+    }
 
     const rendered = try matrix.renderSupportMatrix(
         arena,
         manifest,
+        proofs_manifest,
         zon_path,
         tool_path,
     );
@@ -166,6 +178,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     std.testing.refAllDecls(@This());
     _ = model;
+    _ = proofs;
     _ = verify;
     _ = matrix;
     _ = links;

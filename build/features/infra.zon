@@ -10,6 +10,7 @@
         .status = .active,
         .files = .{
             "build.zig",
+            "build.zig.zon",
             "build/layout.zon",
             "scripts/build.sh",
             "scripts/guests.zig",
@@ -106,6 +107,8 @@
             "build/features/infra.zon",
             "scripts/features.zig",
             "scripts/features/model.zig",
+            "scripts/features/proofs.zig",
+            "scripts/features/proofs/ast.zig",
             "scripts/features/verify.zig",
             "scripts/features/links.zig",
             "scripts/features/links/parse.zig",
@@ -123,6 +126,32 @@
         .docs = .{
             "docs/build.md#declarative-build-configuration",
             "docs/development.md#unit-testing",
+        },
+    },
+    .{
+        .id = "formal-verification",
+        .name = "Formal verification pipeline and proof registry",
+        .layer = .build_infra,
+        .status = .active,
+        .files = .{
+            "build/proofs.zon",
+            "scripts/verify.zig",
+            "scripts/verify/preflight.zig",
+            "scripts/verify/report.zig",
+            "hypervisor/verify.zig",
+            "proofs/README.md",
+        },
+        .summary =
+        \\Declarative ziguard/CBMC proof manifest, preflight version and
+        \\negative-control canary checks, JSON receipt aggregation, and
+        \\hypervisor verification-surface facade.
+        ,
+        .activated_by = .{
+            "build-zig-pipeline",
+        },
+        .docs = .{
+            "docs/development.md#testing-and-verification",
+            "docs/build.md#build-process-and-dependencies",
         },
     },
     .{

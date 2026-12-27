@@ -9,6 +9,7 @@ RUN dnf update -y && dnf install -y \
     bc \
     bison \
     ca-certificates \
+    cbmc \
     cmake \
     cpio \
     curl \
@@ -49,6 +50,9 @@ RUN dnf update -y && dnf install -y \
     xz \
     && dnf clean all \
     && qemu-system-riscv64 --version \
+    && CBMC_VER="$(cbmc --version | awk '{print $1}')" \
+    && python3 -c 'import sys; v=tuple(int(x) for x in sys.argv[1].split(".")[:3]); assert v >= (6, 8, 0), f"CBMC {v} < 6.8.0"' "$CBMC_VER" \
+    && command -v goto-cc >/dev/null \
     && python3 -c "import pexpect, cryptography" \
     && (command -v llvm-objdump >/dev/null || command -v riscv64-linux-gnu-objdump >/dev/null) \
     && for cmd in sfdisk mkfs.vfat mcopy mmd mke2fs mkimage ssh-keygen fakeroot; \
@@ -87,12 +91,24 @@ RUN case "$(uname -m)" in \
 # Create dedicated non-root builder user (DSX-105: never build as root).
 RUN groupadd --gid 1001 builder \
     && useradd --uid 1001 --gid 1001 --create-home --shell /bin/bash builder \
-    && mkdir -p /diosix /diosix/zig-out /diosix/.zig-cache \
-    && chown -R builder:builder /diosix
+    && mkdir -p /diosix /diosix/zig-out /diosix/.zig-cache /opt/zig-pkgs \
+    && chown -R builder:builder /diosix /opt/zig-pkgs
+
+# Pre-fetch pinned ziguard package as non-root builder for offline builds.
+ARG ZIGUARD_URL="https://github.com/diodesign/ziguard/archive/refs/tags/v26.2.0.tar.gz"
+ARG ZIGUARD_HASH="ziguard-26.2.0-ZFspIYHqCADQml80CL_hEVVvotqs4ZykA2wj5OkaBRns"
+USER builder
+RUN curl -fsSL "$ZIGUARD_URL" -o /tmp/ziguard.tar.gz \
+    && ACTUAL_HASH="$(zig fetch /tmp/ziguard.tar.gz)" \
+    && test "$ACTUAL_HASH" = "$ZIGUARD_HASH" \
+    && mkdir -p "/opt/zig-pkgs/${ZIGUARD_HASH}" \
+    && tar -xzf /tmp/ziguard.tar.gz --strip-components=1 \
+        -C "/opt/zig-pkgs/${ZIGUARD_HASH}" \
+    && test -f "/opt/zig-pkgs/${ZIGUARD_HASH}/build.zig" \
+    && rm -f /tmp/ziguard.tar.gz
 
 WORKDIR /diosix
 COPY --chown=builder:builder . .
-USER builder
 
 # Default command builds the default QEMU target system.
 CMD ["./scripts/build.sh"]

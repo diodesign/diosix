@@ -174,21 +174,28 @@ pub const KernelLoadResult = struct {
 };
 
 inline fn readU16Le(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
+    return @as(u16, buf[off]) | (@as(u16, buf[off + 1]) << 8);
 }
 
 inline fn readU32Le(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
+    return @as(u32, buf[off]) |
+        (@as(u32, buf[off + 1]) << 8) |
+        (@as(u32, buf[off + 2]) << 16) |
+        (@as(u32, buf[off + 3]) << 24);
 }
 
 inline fn readU64Le(buf: []const u8, off: usize) u64 {
-    return std.mem.readInt(u64, buf[off..][0..8], .little);
+    return @as(u64, readU32Le(buf, off)) |
+        (@as(u64, readU32Le(buf, off + 4)) << 32);
+}
+
+inline fn hasElfMagic(buf: []const u8) bool {
+    return buf[0] == ELF_MAGIC[0] and buf[1] == ELF_MAGIC[1] and
+        buf[2] == ELF_MAGIC[2] and buf[3] == ELF_MAGIC[3];
 }
 
 pub fn detectKernelFormat(data: []const u8) KernelFormat {
-    if (data.len >= ELF64_EHDR_SIZE and
-        std.mem.eql(u8, data[0..ELF_MAGIC.len], ELF_MAGIC))
-    {
+    if (data.len >= ELF64_EHDR_SIZE and hasElfMagic(data)) {
         return switch (data[ELF_EI_CLASS]) {
             ELF_CLASS_64 => .elf64,
             ELF_CLASS_32 => .elf32,
@@ -260,9 +267,7 @@ pub fn loadElfKernel(
     elf_data: []const u8,
     dest_buf: []u8,
 ) BootLoaderError!KernelLoadResult {
-    if (elf_data.len < ELF32_EHDR_SIZE or
-        !std.mem.eql(u8, elf_data[0..ELF_MAGIC.len], ELF_MAGIC))
-    {
+    if (elf_data.len < ELF32_EHDR_SIZE or !hasElfMagic(elf_data)) {
         return error.InvalidElfHeader;
     }
 
@@ -364,7 +369,7 @@ pub fn loadElfKernel(
         const p_fsz: usize = @intCast(ph.filesz);
         const seg_off: usize = @intCast(ph.vaddr - min_vaddr);
         if (p_fsz > 0) {
-            @memcpy(
+            @memmove(
                 dest_buf[seg_off .. seg_off + p_fsz],
                 elf_data[p_off .. p_off + p_fsz],
             );

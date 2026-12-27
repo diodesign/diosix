@@ -16,6 +16,12 @@ cd "$REPO_ROOT"
 # shellcheck source=scripts/lib/buildroot_common.sh
 . "${SCRIPT_DIR}/lib/buildroot_common.sh"
 
+if [ -n "${DIOSIX_ZIGUARD_FORK:-}" ]; then
+    log_err "DIOSIX_ZIGUARD_FORK is disallowed during release packaging."
+    exit 2
+fi
+unset DIOSIX_ZIGUARD_FORK
+
 ARCH="${1:-riscv64}"
 EDITION="${2:-swarm}"
 RELEASE_ROOT="${3:-zig-out/release}"
@@ -49,8 +55,61 @@ SDK_ARCHIVE_PATH="${RELEASE_ROOT}/${SDK_NAME}.tar.xz"
 HV_BIN="zig-out/guest-${ARCH}/bin/vmdiosix"
 ROOTVM_ELF="zig-out/guest-${ARCH}/bin/diosix-node.elf"
 LIVE_IMG="zig-out/diosix-live-${ARCH}.img"
+VERIFY_REPORT="zig-out/verify/VERIFY-REPORT.json"
 
 log_banner "Release Packager (${BUNDLE_NAME})"
+
+check_verify_report() {
+    local report_path="$1"
+    local expected_rev="${DIOSIX_GIT_REVISION:-}"
+    if [ -z "$expected_rev" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        expected_rev="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    fi
+    python3 -B - "$report_path" "$expected_rev" <<'PY'
+import json, os, sys
+
+path, expected_rev = sys.argv[1], sys.argv[2]
+if not os.path.isfile(path):
+    sys.exit(1)
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+
+schema_ver = data.get("schema_version")
+if type(schema_ver) is not int or schema_ver != 1:
+    sys.exit(1)
+summary = data.get("summary")
+if not isinstance(summary, dict):
+    sys.exit(1)
+failed = summary.get("failed")
+total = summary.get("total_harnesses")
+passed = summary.get("passed")
+if not (type(total) is int and type(passed) is int and type(failed) is int):
+    sys.exit(1)
+if failed != 0 or total <= 0 or passed != total:
+    sys.exit(1)
+rev = data.get("git_revision")
+if not isinstance(rev, str) or not rev:
+    sys.exit(1)
+if expected_rev and rev != expected_rev:
+    sys.exit(1)
+PY
+}
+
+if ! check_verify_report "$VERIFY_REPORT"; then
+    log_step "Verification receipt missing or stale; running verify-full..."
+    if [ -d /opt/zig-pkgs ]; then
+        ./scripts/build.sh verify-full --system /opt/zig-pkgs
+    else
+        ./scripts/build.sh verify-full
+    fi
+    if ! check_verify_report "$VERIFY_REPORT"; then
+        log_err "Invalid or stale formal verification report (${VERIFY_REPORT})."
+        exit 1
+    fi
+fi
 
 if [ ! -f "$HV_BIN" ] || [ ! -f "$ROOTVM_ELF" ]; then
     log_err "Missing artifacts ($HV_BIN). Run './scripts/build.sh' first."
@@ -60,7 +119,11 @@ fi
 if [ ! -f "${SDK_SRC_DIR}/lib/libdiosix.a" ] || \
    [ ! -f "${SDK_SRC_DIR}/lib/libdiosix.so" ]; then
     log_step "Building libdiosix SDK (${SDK_SRC_DIR})..."
-    ./scripts/build.sh sdk -Dguest-arch="${ARCH}"
+    if [ -d /opt/zig-pkgs ]; then
+        ./scripts/build.sh sdk -Dguest-arch="${ARCH}" --system /opt/zig-pkgs
+    else
+        ./scripts/build.sh sdk -Dguest-arch="${ARCH}"
+    fi
 fi
 
 if [ "${DIOSIX_SKIP_LIVE_BUILD:-0}" = "1" ] && [ -f "$LIVE_IMG" ]; then
@@ -76,6 +139,7 @@ mkdir -p "$STAGE_DIR"
 
 cp "$HV_BIN" "${STAGE_DIR}/vmdiosix"
 cp "$LIVE_IMG" "${STAGE_DIR}/diosix-live-${ARCH}.img"
+cp "$VERIFY_REPORT" "${STAGE_DIR}/VERIFY-REPORT.json"
 
 printf '#!/usr/bin/env bash\nARCH="%s"\n' "$ARCH" > "${STAGE_DIR}/run-diosix.sh"
 cat <<'EOF' >> "${STAGE_DIR}/run-diosix.sh"
@@ -385,7 +449,9 @@ Contents:
                               - diosix-node.elf (${EDITION} Alpine node image)
                               - Alpine riscv64 .apk seed mirror + manifests
   run-diosix.sh             Headless SSH-first QEMU launcher
+  VERIFY-REPORT.json        Formal verification receipt (ziguard + CBMC)
   SHA256SUMS                SHA-256 integrity manifest
+  SHA384SUMS                SHA-384 integrity manifest
 
 1. Prerequisites
 ----------------
@@ -415,6 +481,9 @@ Flash diosix-live-${ARCH}.img to a USB drive or SD card:
 4. Integrity Verification
 -------------------------
   sha256sum -c SHA256SUMS
+  sha384sum -c SHA384SUMS
+  # Inspect formal verification coverage and tool versions:
+  cat VERIFY-REPORT.json
 
 Documentation: https://diosix.org
 EOF
@@ -450,9 +519,9 @@ log_step "[3/4] Generating & verifying SHA256SUMS + SHA384SUMS manifests..."
 (
     cd "$STAGE_DIR"
     sha256sum vmdiosix "diosix-live-${ARCH}.img" \
-        run-diosix.sh README-QUICKSTART.txt > SHA256SUMS
+        run-diosix.sh VERIFY-REPORT.json README-QUICKSTART.txt > SHA256SUMS
     sha384sum vmdiosix "diosix-live-${ARCH}.img" \
-        run-diosix.sh README-QUICKSTART.txt > SHA384SUMS
+        run-diosix.sh VERIFY-REPORT.json README-QUICKSTART.txt > SHA384SUMS
     sha256sum -c SHA256SUMS >/dev/null
     sha384sum -c SHA384SUMS >/dev/null
 )

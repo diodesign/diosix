@@ -21,6 +21,7 @@ tools/overlay-common/etc/diosix/keys/*
 # Ignore local build caches, outputs, disk images, and temp directories.
 .zig-cache/
 zig-out/
+zig-pkg/
 dist/
 tmp/
 *.img

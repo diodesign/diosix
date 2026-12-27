@@ -87,7 +87,7 @@ pub const ROOT_ENTRIES: usize = ROOT_TABLE_SIZE / @sizeOf(PTE); // 2048
 pub const LEVEL_ENTRIES: usize = physmem.PageSize / @sizeOf(PTE); // 512
 pub const DEFAULT_GUEST_DRAM_LIMIT: usize = 512 * 1024 * 1024; // 512 MiB
 
-fn getIdx(gpa: usize, level: u8) usize {
+pub fn getIdx(gpa: usize, level: u8) usize {
     return switch (level) {
         2 => (gpa >> VPN2_SHIFT) & ROOT_VPN_MASK, // 11 bits for root
         1 => (gpa >> VPN1_SHIFT) & VPN_MASK, // 9 bits
