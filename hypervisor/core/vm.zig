@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const atomic = @import("atomic.zig");
+const hal = @import("hal.zig");
 const pcore = @import("pcore.zig");
 const physmem = @import("physmem.zig");
 const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
@@ -351,7 +352,7 @@ pub const GuestSpace = struct {
             const new_hgatp = if (self.paging) |*pt| pt.hgatp(vmid) else 0;
             if (riscv.readHgatp() != new_hgatp) {
                 riscv.writeHgatp(new_hgatp);
-                if (vmid == 0 or riscv.csr.hgatp_vmid_max == 0) {
+                if (vmid == 0 or hal.getHgatpVmidMax() == 0) {
                     riscv.hfenceGvma();
                 }
             }

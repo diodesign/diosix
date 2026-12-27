@@ -42,6 +42,18 @@ pub fn handleDiosix(
 ) void {
     const g = vc.getGuest();
     if (!g.hasParent()) guest.containment_mod.recordRootHeartbeat();
+    const dec = guest.containment_mod.checkDiosixCall(g, function, a1);
+    if (!dec.allowed) {
+        if (dec.record_trap) {
+            guest.tripwire_mod.recordUntrustedSbiViolation(g, function, 0);
+        }
+        const code = if (dec.not_supported)
+            sbi_core.SBI_ERR_NOT_SUPPORTED
+        else
+            sbi_core.SBI_ERR_DENIED;
+        reply(vc, ctx, code, 0);
+        return;
+    }
     const D = interface.DIOSIX;
     switch (function) {
         D.TERMINATE => lifecycle.handleTerminate(vc, ctx, g, a0, a1),
@@ -85,11 +97,6 @@ pub fn handleDiosix(
         D.START => lifecycle.handleStart(vc, ctx, g, a0),
         D.NET_SEND => ipc.handleNetSend(vc, ctx, g, a0, a1, a2),
         D.NET_RECV => {
-            // Deny silently when jailed so `diosix_net_rx` does not spam traps.
-            if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
             const max_len: usize = @min(a1, guest.MAX_PACKET_LEN);
             if (g.net_rx.popToGuest(&g.space, a0, max_len)) |copy_len| {
                 reply(vc, ctx, sbi_core.SBI_SUCCESS, copy_len);
@@ -97,13 +104,7 @@ pub fn handleDiosix(
                 reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
             }
         },
-        D.NET_POLL => {
-            if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            reply(vc, ctx, sbi_core.SBI_SUCCESS, g.net_rx.getCount());
-        },
+        D.NET_POLL => reply(vc, ctx, sbi_core.SBI_SUCCESS, g.net_rx.getCount()),
         D.SEAL_CHARTER => charter.handleSealCharter(vc, ctx, a0, a1),
         D.RATIFY_CHARTER => charter.handleRatifyCharter(vc, ctx, a0),
         D.WHISPER_SEND => charter.handleWhisperSend(vc, ctx, a0, a1, a2),

@@ -101,12 +101,12 @@ pub fn handleTerminate(
 }
 
 pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.RUN,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.RUN,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -368,12 +368,12 @@ pub fn handleRun(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
 pub const handleSetQuota = @import("quota.zig").handleSetQuota;
 
 pub fn handleStart(vc: *VCore, ctx: *ThreadCtx, g: *Guest, a0: usize) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.START,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.START,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

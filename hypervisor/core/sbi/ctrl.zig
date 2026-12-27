@@ -48,12 +48,12 @@ pub fn handleCtrlSend(
     a1: usize,
     a2: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.CTRL_SEND,
-            a2,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.CTRL_SEND,
+        0,
+        a2,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -129,7 +129,12 @@ pub fn handleCtrlRecv(
     a2: usize,
 ) void {
     // Deny silently when jailed so background ctrl daemons cannot spam traps.
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.CTRL_RECV,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

@@ -45,12 +45,12 @@ pub fn handleConsoleRead(
     g: *guest.Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.CONSOLE_READ,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.CONSOLE_READ,
+        0,
+        0,
+    )) {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -141,12 +141,12 @@ pub fn handleConsoleWrite(
     g: *guest.Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.CONSOLE_WRITE,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.CONSOLE_WRITE,
+        0,
+        0,
+    )) {
         sbi_core.setResult(vc, context, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

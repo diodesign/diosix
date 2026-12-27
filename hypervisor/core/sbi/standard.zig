@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../hal.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("../vcore.zig");
 const scheduler = @import("../scheduler.zig");
@@ -420,7 +421,8 @@ test "DSX-074: legacy & native RFENCE scoped to caller harts + VS-stage" {
     lvc0.setRunningCpu(0);
 
     dispatch.resetTestIpiCounters();
-    riscv.csr.test_hfence_gvma_all_count = 0;
+    const g_all = &hal.mock.state.hfence_gvma_all_count;
+    g_all.store(0, .release);
     vcore.test_hfence_vvma_count = 0;
     vcore.test_fence_i_count = 0;
 
@@ -431,7 +433,7 @@ test "DSX-074: legacy & native RFENCE scoped to caller harts + VS-stage" {
     try t.expectEqual(@as(usize, 0), ctx[sbi_core.A0_REG]);
     try t.expectEqual(@as(usize, 0), dispatch.test_ipi_sent_count);
     try t.expectEqual(@as(u64, 0), dispatch.test_ipi_target_mask);
-    try t.expectEqual(@as(usize, 0), riscv.csr.test_hfence_gvma_all_count);
+    try t.expectEqual(@as(usize, 0), g_all.load(.acquire));
     try t.expectEqual(@as(usize, 1), vcore.test_hfence_vvma_count);
     try t.expect(!rvc.pending_vfence.load(.acquire));
 

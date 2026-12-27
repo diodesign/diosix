@@ -14,7 +14,40 @@ const sbi_core = @import("../../sbi.zig");
 const charter = @import("../charter.zig");
 const ipc = @import("../ipc.zig");
 const pages = @import("child_mem/pages.zig");
+pub const aperture = @import("child_mem/aperture.zig");
+pub const gate = @import("child_mem/gate.zig");
 const interface = @import("interface").sbi;
+
+comptime {
+    std.debug.assert(aperture.PAGE_SIZE == physmem.PageSize);
+    std.debug.assert(aperture.MAX_GPA == sv39x4.MAX_GPA);
+    std.debug.assert(
+        aperture.DIOSIX_CHILD_MEM_BASE == sbi_core.DIOSIX_CHILD_MEM_BASE,
+    );
+    std.debug.assert(
+        aperture.DIOSIX_CHILD_MEM_MAX_SIZE ==
+            sbi_core.DIOSIX_CHILD_MEM_MAX_SIZE,
+    );
+    std.debug.assert(
+        aperture.MAX_FOREIGN_MAP_SIZE_BYTES ==
+            sbi_core.MAX_FOREIGN_MAP_SIZE_BYTES,
+    );
+}
+
+inline fn ramWindow(g: *const guest.Guest) aperture.RamWindow {
+    return .{
+        .base_gpa = g.space.base_gpa,
+        .range_size = g.space.range_size,
+        .base_hpa = g.space.base_hpa,
+    };
+}
+
+inline fn guestGate(g: *guest.Guest) gate.GateRef {
+    return .{
+        .revoke_in_progress = &g.foreign_revoke_in_progress,
+        .in_flight = &g.in_flight_foreign_maps,
+    };
+}
 
 inline fn reply(
     vc: *vcore.VirtualCore,
@@ -30,14 +63,7 @@ pub fn overlapsOwnRam(
     gpa_start: usize,
     gpa_end: usize,
 ) bool {
-    if (g.space.range_size == 0) return false;
-    const own_start = g.space.base_gpa;
-    const raw_end = own_start +| g.space.range_size;
-    const own_end: usize = if (g.space.base_hpa != 0)
-        raw_end
-    else
-        @min(raw_end, sbi_core.DIOSIX_CHILD_MEM_BASE);
-    return gpa_start < own_end and gpa_end > own_start;
+    return aperture.overlapsOwnRam(ramWindow(g), gpa_start, gpa_end);
 }
 
 fn isValidParentAperture(
@@ -45,42 +71,40 @@ fn isValidParentAperture(
     p_gpa: usize,
     sz: usize,
 ) bool {
-    if (sz == 0 or sz > sbi_core.MAX_FOREIGN_MAP_SIZE_BYTES or
-        (sz % physmem.PageSize) != 0 or (p_gpa % physmem.PageSize) != 0)
-    {
-        return false;
-    }
-    const p_end = std.math.add(usize, p_gpa, sz) catch return false;
-    const ap_end = sbi_core.DIOSIX_CHILD_MEM_BASE +
-        sbi_core.DIOSIX_CHILD_MEM_MAX_SIZE;
-    return p_end <= sv39x4.MAX_GPA and
-        p_gpa >= sbi_core.DIOSIX_CHILD_MEM_BASE and
-        p_end <= ap_end and
-        !overlapsOwnRam(g, p_gpa, p_end);
+    return aperture.isValidParentAperture(ramWindow(g), p_gpa, sz);
 }
 
 fn isChildForeignMapBlocked(child: *const guest.Guest) bool {
-    if (ipc.isChildConfidentialLocked(child)) return true;
-    if (child.confidential_locking.load(.acquire)) return true;
-    if ((child.loadSteward() or child.loadStandbyRoot()) and
-        charter.isSealingInProgress()) return true;
-    return false;
+    // Load transient barriers before permanent lock/seal flags (reverse of
+    // writer order) so observing barrier == false guarantees the subsequent
+    // lock/seal load sees the published locked state under RVWMO.
+    const sealing = charter.isSealingInProgress();
+    const conf_locking = child.confidential_locking.load(.acquire);
+    const conf_locked = ipc.isChildConfidentialLocked(child);
+    const protected_role = child.loadSteward() or child.loadStandbyRoot();
+    return gate.isBlocked(
+        conf_locked,
+        conf_locking,
+        protected_role,
+        sealing,
+    );
 }
 
 fn enterForeignMapOp(g: *guest.Guest) void {
+    const gr = guestGate(g);
     while (true) {
-        while (g.foreign_revoke_in_progress.load(.acquire) != 0) {
+        while (gr.revokePending()) {
             pcore.serviceLocalStage2Shootdown();
             std.atomic.spinLoopHint();
         }
-        _ = g.in_flight_foreign_maps.fetchAdd(1, .seq_cst);
-        if (g.foreign_revoke_in_progress.load(.seq_cst) == 0) return;
-        _ = g.in_flight_foreign_maps.fetchSub(1, .acq_rel);
+        gr.announce();
+        if (gr.confirmNoRevoke()) return;
+        gr.retract();
     }
 }
 
 fn leaveForeignMapOp(g: *guest.Guest) void {
-    _ = g.in_flight_foreign_maps.fetchSub(1, .acq_rel);
+    guestGate(g).retract();
 }
 
 /// Synchronously unmaps the parent's `DIOSIX_CHILD_MEM_BASE` Stage-2 aperture
@@ -90,18 +114,14 @@ pub fn revokeParentForeignMaps(
     parent: *guest.Guest,
     target_child: ?*guest.Guest,
 ) void {
-    while (parent.foreign_revoke_in_progress.cmpxchgWeak(
-        0,
-        1,
-        .seq_cst,
-        .acquire,
-    ) != null) {
+    const gr = guestGate(parent);
+    while (!gr.tryClaimRevoke()) {
         pcore.serviceLocalStage2Shootdown();
         std.atomic.spinLoopHint();
     }
-    defer _ = parent.foreign_revoke_in_progress.fetchSub(1, .acq_rel);
+    defer gr.releaseRevoke();
 
-    while (parent.in_flight_foreign_maps.load(.seq_cst) != 0) {
+    while (!gr.isDrained()) {
         pcore.serviceLocalStage2Shootdown();
         std.atomic.spinLoopHint();
     }
@@ -133,12 +153,12 @@ pub fn handleMapChildMem(
     g: *guest.Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.MAP_CHILD_MEM,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.MAP_CHILD_MEM,
+        0,
+        0,
+    )) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const margs = g.space.readGuestStruct(
@@ -168,31 +188,19 @@ pub fn handleMapChildMem(
     const sz: usize = @intCast(margs.size);
     const c_gpa: usize = @intCast(margs.child_gpa);
     const p_gpa: usize = @intCast(margs.parent_gpa);
-    if (!isValidParentAperture(g, p_gpa, sz) or
-        (c_gpa % physmem.PageSize) != 0)
-    {
-        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    }
-    const c_end = std.math.add(usize, c_gpa, sz) catch
-        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    const child_ram_end = std.math.add(
-        usize,
-        child.space.base_gpa,
-        child.space.range_size,
-    ) catch child.space.base_gpa;
-    if (c_end > sv39x4.MAX_GPA or
-        c_gpa < child.space.base_gpa or c_end > child_ram_end)
-    {
+    if (!aperture.satisfiesApertureInvariant(
+        ramWindow(g),
+        ramWindow(child),
+        p_gpa,
+        c_gpa,
+        sz,
+        margs.flags,
+    )) {
         return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
     }
 
     const ro_no_alloc =
         (margs.flags & interface.MapChildMemFlags.READ_ONLY_NO_ALLOC) != 0;
-    if ((margs.flags & ~interface.MapChildMemFlags.VALID_MASK) != 0 or
-        (ro_no_alloc and (margs.flags & interface.MapChildMemFlags.WRITE) != 0))
-    {
-        return reply(vc, context, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-    }
     const zero_hpa: usize = if (ro_no_alloc)
         physmem.getSharedZeroPage() catch
             return reply(vc, context, sbi_core.SBI_ERR_FAILED, 0)
@@ -384,6 +392,8 @@ pub fn handleUnmapChildMem(
 
 test "sbi/ipc/child_mem module declarations" {
     _ = pages;
+    _ = aperture;
+    _ = gate;
     _ = @import("child_mem/tests.zig");
     std.testing.refAllDecls(@This());
 }

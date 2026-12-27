@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../hal.zig");
 const physmem = @import("../physmem.zig");
 const pmp = @import("../../hardware/native/cpu/riscv64/pmp.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
@@ -236,7 +237,7 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
     riscv.clint_size = 0x2_0000;
 
     // Non-H-extension host (PMP fallback mode).
-    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    hal.mock.state.misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
     try testing.expect(!riscv.hasHExtension());
 
     var phys_test = try physmem.initForTest(alloc, 64);
@@ -293,7 +294,7 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
     var vc1 = vcore.VirtualCore.init(1, g, trust_hpa, trust_hpa, .normal);
     pcore.static_contexts[1].storeActiveVcore(&vc1);
     g.space.apply(0);
-    try testing.expect(pmp.test_last_applied_had_all_mem.load(.acquire));
+    try testing.expect(hal.mock.pmpHasAllMemRwx());
 
     const Shared = struct {
         gen_before: u64,
@@ -309,11 +310,11 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
                 std.atomic.spinLoopHint();
             }
             std.debug.assert(!st.returned.load(.acquire));
-            const before_cnt = pmp.test_apply_count.load(.acquire);
+            const before_cnt = hal.mock.pmpApplyCount();
             pcore.acknowledgeCoreShootdown(&pcore.static_contexts[1]);
-            const after_cnt = pmp.test_apply_count.load(.acquire);
+            const after_cnt = hal.mock.pmpApplyCount();
             st.remote_had_all.store(
-                pmp.test_last_applied_had_all_mem.load(.acquire),
+                hal.mock.pmpHasAllMemRwx(),
                 .release,
             );
             st.reloaded.store(after_cnt > before_cnt, .release);

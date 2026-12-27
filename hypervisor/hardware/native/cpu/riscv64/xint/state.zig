@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../../../../../core/hal.zig");
 const riscv = @import("../mod.zig");
 pub const fp = @import("fp.zig");
 const interrupt = @import("interrupt.zig");
@@ -263,7 +264,7 @@ pub fn syncGuestStateToHardware(vc: *vcore.VirtualCore) void {
         riscv.writeHcounteren(riscv.MCOUNTEREN.DEFAULT_COUNTERS);
         riscv.restoreVsState(gs);
         const vmid_isolated =
-            vc.guest.vmid != 0 and riscv.csr.hgatp_vmid_max > 0;
+            vc.guest.vmid != 0 and hal.getHgatpVmidMax() > 0;
         const flushed = pcore.serviceLocalStage2ShootdownChecked();
         if (!flushed and ms.hgatp != old_hgatp and !vmid_isolated) {
             riscv.hfenceGvma();
@@ -399,25 +400,25 @@ test "state: save and restore hstatus, FP, and Vector registers per vCore" {
     );
     defer g2.deinit();
     var vc_g2 = vcore.VirtualCore.init(0, g2, 0x80000000, 0x80001000, .normal);
-    const all_cnt = &riscv.csr.test_hfence_gvma_all_count;
-    all_cnt.* = 0;
+    const all_cnt = &hal.mock.state.hfence_gvma_all_count;
+    all_cnt.store(0, .release);
     _ = pcore.this().takeGstageDirty();
     try testing.expect(g.vmid != 0 and g2.vmid != 0 and g.vmid != g2.vmid);
     syncGuestStateToHardware(&vc_g2);
     syncGuestStateToHardware(&vc0);
-    try testing.expectEqual(@as(usize, 0), all_cnt.*);
+    try testing.expectEqual(@as(usize, 0), all_cnt.load(.acquire));
 
     pcore.this().markGstageDirty();
     syncGuestStateToHardware(&vc_g2);
-    try testing.expectEqual(@as(usize, 1), all_cnt.*);
+    try testing.expectEqual(@as(usize, 1), all_cnt.load(.acquire));
 
-    riscv.csr.hgatp_vmid_max = 0;
+    hal.setHgatpVmidMax(0);
     syncGuestStateToHardware(&vc0);
-    try testing.expectEqual(@as(usize, 2), all_cnt.*);
+    try testing.expectEqual(@as(usize, 2), all_cnt.load(.acquire));
 
     // Non-H-extension syncGuestStateToHardware must advance tlb_ack_gen.
-    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
-    defer riscv.csr.resetMockCsrs();
+    hal.mock.state.misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    defer hal.mock.reset();
     const non_h_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
     syncGuestStateToHardware(&vc0);
     try testing.expectEqual(
@@ -426,7 +427,7 @@ test "state: save and restore hstatus, FP, and Vector registers per vCore" {
     );
 
     // GAP-008: non-passthrough pending_vseip folds cleanly into hvip.
-    riscv.csr.resetMockCsrs();
+    hal.mock.reset();
     vc0.getNativeMachine().hvip = riscv.HVIP.VSSIP;
     vc0.pending_vseip.store(true, .release);
     syncGuestStateToHardware(&vc0);

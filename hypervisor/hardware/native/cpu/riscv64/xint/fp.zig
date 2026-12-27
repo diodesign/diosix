@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config");
+const hal = @import("../../../../../core/hal.zig");
 const riscv = @import("../mod.zig");
 const vcore = @import("../../../../../core/vcore.zig");
 
@@ -89,8 +90,8 @@ pub fn probeHostFpAndVector() void {
 
 /// Helper for host unit tests to simulate arbitrary host `misa` and `vlenb`.
 pub fn configureHostFpVecForTest(misa: usize, vlenb: usize) void {
-    if (!builtin.is_test) return;
-    riscv.csr.test_misa = misa;
+    if (comptime hal.backend != .mock) return;
+    hal.mock.state.misa = misa;
     riscv.riscv_guest_fs_supported =
         (misa & (riscv.IsaExtension.f | riscv.IsaExtension.d)) != 0;
     riscv.riscv_host_vlenb = vlenb;

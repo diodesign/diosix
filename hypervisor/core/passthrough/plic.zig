@@ -208,14 +208,12 @@ pub fn handleDelegateChildIrq(
     args_gpa: usize,
 ) void {
     const parent = vc.getGuest();
+    const cmod = guest_mod.containment_mod;
+    const fid = interface.DIOSIX.DELEGATE_CHILD_IRQ;
     if (!(parent.loadTrusted() and parent.loadCanDelegatePassthrough()) or
-        guest_mod.containment_mod.effectiveContainmentMode(parent) != .normal)
+        !cmod.checkDiosixCall(parent, fid, 0).allowed)
     {
-        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
-            parent,
-            interface.DIOSIX.DELEGATE_CHILD_IRQ,
-            0,
-        );
+        guest_mod.tripwire_mod.recordUntrustedSbiViolation(parent, fid, 0);
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     const F = interface.IrqPassFlags;

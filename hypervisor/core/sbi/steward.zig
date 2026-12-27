@@ -30,9 +30,16 @@ pub fn handleWhisperSend(
     a2: usize,
 ) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail or
-        (g.hasParent() and !g.loadSteward()))
-    {
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.WHISPER_SEND,
+        0,
+        a2,
+    )) {
+        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    if (g.hasParent() and !g.loadSteward()) {
         guest.tripwire_mod.recordUntrustedSbiViolation(
             g,
             interface.DIOSIX.WHISPER_SEND,
@@ -133,7 +140,12 @@ pub fn handleWhisperSend(
 
 pub fn handleWhisperRecv(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.WHISPER_RECV,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -147,12 +159,12 @@ pub fn handleWhisperRecv(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.RESET_STEWARD,
-            a0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.RESET_STEWARD,
+        0,
+        a0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -233,12 +245,12 @@ pub fn handleResetSteward(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleRequestRootFailover(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.REQUEST_ROOT_FAILOVER,
-            a0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.REQUEST_ROOT_FAILOVER,
+        0,
+        a0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

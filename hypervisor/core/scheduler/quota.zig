@@ -176,12 +176,12 @@ pub fn effectiveSubtreeShareBp(g: *const guest.Guest) u64 {
 /// Computes the effective pCPU share retained by `g`'s own vCores after
 /// subtracting the percentage delegated to `g`'s direct children.
 pub fn effectiveSelfShareBp(g: *const guest.Guest) u64 {
-    const subtree_bp = effectiveSubtreeShareBp(g);
-    const max_del: u64 = guest.quota_mod.maxChildPcpuPct(g);
-    const raw_del = @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire);
-    const del_pct: u64 = @min(@as(u64, raw_del), max_del);
-    const retained_pct: u64 = 100 -| del_pct;
-    return @max(MIN_SHARE_BP, (subtree_bp * retained_pct) / 100);
+    const pcpu = guest.quota_mod.pcpu_mod;
+    return pcpu.effectiveSelfShareBp(
+        effectiveSubtreeShareBp(g),
+        @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire),
+        @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire),
+    );
 }
 
 fn syncGuestWindow(g: *guest.Guest, cur_win: u64) void {

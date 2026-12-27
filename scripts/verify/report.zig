@@ -24,6 +24,7 @@ pub const DepKind = enum {
     shim,
     ctl,
     libdiosix,
+    models,
 };
 pub const ProofEntry = struct {
     id: []const u8,

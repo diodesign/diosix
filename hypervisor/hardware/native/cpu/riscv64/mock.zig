@@ -4,19 +4,18 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const atomic = @import("../../../../core/atomic.zig");
+const hal = @import("../../../../core/hal.zig");
 const riscv = @import("mod.zig");
 const csr = @import("csr.zig");
-const guest_csr = @import("csr/guest.zig");
 
-const is_test = builtin.is_test;
+const is_mock = (hal.backend == .mock);
 
 pub const MOCK_RAM_SIZE: usize = 1024 * 1024;
 pub const MOCK_RAM_ALIGN: usize = 4096;
 
 pub var test_cpu_ctx: riscv.CpuContext = undefined;
-pub var test_heap: [if (is_test) MOCK_RAM_SIZE else 0]u8 align(MOCK_RAM_ALIGN) =
+pub var test_heap: [if (is_mock) MOCK_RAM_SIZE else 0]u8 align(MOCK_RAM_ALIGN) =
     undefined;
 pub var mock_hw_fp_state: riscv.FpState = .{};
 pub var mock_hw_vec_state: riscv.VectorState = .{};
@@ -50,7 +49,7 @@ const mock_hypervisor_start: u8 = 0;
 const mock_hypervisor_end: u8 = 0;
 
 comptime {
-    if (is_test) {
+    if (is_mock) {
         const strong = std.builtin.GlobalLinkage.strong;
         @export(&mock_hypervisor_start, .{
             .name = "__hypervisor_start",
@@ -97,16 +96,14 @@ comptime {
 }
 
 pub fn initMockHardware() void {
-    if (!is_test) return;
+    if (comptime !is_mock) return;
     @memset(std.mem.asBytes(&test_cpu_ctx), 0);
     test_cpu_ctx.blocked_queue.init();
     test_cpu_ctx.blocked_lock = atomic.SpinLock.init();
     test_cpu_ctx.in_m_mode = true;
     riscv.test_time = 0;
-    csr.resetMockCsrs();
-    guest_csr.mock_vsstatus = 0;
-    guest_csr.mock_sstatus = 0;
-    guest_csr.mock_senvcfg = 0;
+    csr.test_fence_i_count = 0;
+    hal.mock.reset();
     riscv.riscv_supports_senvcfg = false;
     riscv.riscv_host_vlenb = 16;
     riscv.riscv_guest_vs_supported = true;

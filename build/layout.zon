@@ -127,6 +127,7 @@
         .proofs_zon = "build/proofs.zon",
         .hypervisor_verify_root = "hypervisor/verify.zig",
         .shim_verify_root = "tools/guest-shim/src/loader.zig",
+        .models_verify_root = "proofs/models/mod.zig",
         .preflight_name = "diosix-verify-preflight",
         .preflight_root = "scripts/verify/preflight.zig",
         .preflight_out_name = "verify-preflight.json",

@@ -304,12 +304,12 @@ pub fn handleSnapshot(
     g: *Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SNAPSHOT,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SNAPSHOT,
+        0,
+        0,
+    )) {
         return reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     const args = g.space.readGuestStruct(snap_abi.SnapshotArgs, a0) catch

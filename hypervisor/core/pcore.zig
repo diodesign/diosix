@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
+const hal = @import("hal.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("vcore.zig");
 const atomic = @import("atomic.zig");
@@ -452,7 +452,7 @@ test "DSX-006: non-H shootdown advances tlb_ack_gen and rejects raw dirty" {
         resetForTest();
     }
 
-    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    hal.mock.state.misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
     try testing.expect(!riscv.hasHExtension());
 
     registerStaticCore(0, 0, riscv.getCPUContext());
@@ -467,7 +467,7 @@ test "DSX-006: non-H shootdown advances tlb_ack_gen and rejects raw dirty" {
     };
     var shared = Shared{
         .gen_before = tlb_shootdown_gen.load(.acquire),
-        .sf_before = riscv.guest_csr.test_sfence_vma_count.load(.acquire),
+        .sf_before = hal.mock.state.sfence_vma_count.load(.acquire),
     };
     const Worker = struct {
         fn run(st: *Shared) void {
@@ -490,7 +490,7 @@ test "DSX-006: non-H shootdown advances tlb_ack_gen and rejects raw dirty" {
 
     try testing.expect(shared.acked.load(.acquire));
     try testing.expect(
-        riscv.guest_csr.test_sfence_vma_count.load(.acquire) > shared.sf_before,
+        hal.mock.state.sfence_vma_count.load(.acquire) > shared.sf_before,
     );
     try testing.expectEqual(
         tlb_shootdown_gen.load(.acquire),

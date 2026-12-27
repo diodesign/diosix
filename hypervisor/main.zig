@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal = @import("core/hal.zig");
 const xint = @import("hardware/native/cpu/riscv64/xint.zig");
 const debug = @import("core/debug.zig");
 const alloc_mod = @import("core/alloc.zig");
@@ -30,11 +31,14 @@ extern fn hw_pmp_init() void;
 extern var boot_prep_done: u32;
 extern var dyn_boot_lock: u32;
 
-var test_boot_prep_done: u32 = 0;
-var test_dyn_boot_lock: u32 = 0;
+var test_boot_prep_done: if (hal.backend == .mock) u32 else u0 = 0;
+var test_dyn_boot_lock: if (hal.backend == .mock) u32 else u0 = 0;
 
 comptime {
-    if (builtin.is_test) {
+    if (!builtin.is_test) {
+        std.debug.assert(hal.backend == .native);
+    }
+    if (hal.backend == .mock) {
         @export(
             &test_boot_prep_done,
             .{ .name = "boot_prep_done", .linkage = .strong },
@@ -249,6 +253,8 @@ test {
     _ = @import("emulation");
     _ = @import("core/alloc.zig");
     _ = @import("core/atomic.zig");
+    _ = @import("core/hal.zig");
+    _ = @import("core/physmem/window.zig");
     _ = @import("core/dsa.zig");
     _ = @import("core/drivers.zig");
     _ = @import("core/guest/dtb.zig");

@@ -8,9 +8,12 @@
 
 const std = @import("std");
 const physmem = @import("../../../../core/physmem.zig");
+const window = @import("../../../../core/physmem/window.zig");
 pub const megapage = @import("sv39x4/megapage.zig");
 pub const fault = @import("sv39x4/fault.zig");
 pub const policy = fault;
+
+const PhysMem = window.PhysMem;
 
 pub const MmioRegion = fault.MmioRegion;
 pub const isHostClint = fault.isHostClint;
@@ -27,12 +30,14 @@ pub const LeafWalk = megapage.LeafWalk;
 
 pub const SV39x4Error = error{
     InvalidAlignment,
+    InvalidFlags,
     MappingOverlap,
     WalkFailed,
     InvalidAddress,
 };
 
 pub const MAX_GPA: usize = 1 << 41; // 2 TiB SV39x4 Stage-2 GPA limit
+pub const MAX_HPA: usize = 1 << 56; // 56-bit SV39x4 PA limit (44-bit PPN)
 
 pub const PTEFlags = struct {
     pub const valid: u64 = 1 << 0;
@@ -60,6 +65,9 @@ pub const PTE = u64;
 
 pub const PTE_PPN_SHIFT: u6 = 10;
 pub const PTE_FLAGS_MASK: u64 = (1 << PTE_PPN_SHIFT) - 1;
+pub const PTE_ALLOWED_LEAF_FLAGS: u64 = PTE_FLAGS_MASK; // bits 9:0
+pub const PTE_PERM_COMPARE_MASK: u64 = PTEFlags.rwx | PTEFlags.user |
+    PTEFlags.global | PTEFlags.cow | PTEFlags.demand;
 pub const PAGE_SHIFT: u6 = 12;
 
 pub const VPN0_SHIFT: u6 = 12;
@@ -72,6 +80,17 @@ pub const ROOT_VPN_MASK: usize = 0x7ff;
 pub const HGATP_MODE_SV39X4: u64 = 8;
 pub const HGATP_MODE_SHIFT: u6 = 60;
 pub const HGATP_VMID_SHIFT: u6 = 44;
+
+/// Pure executable leaf-flag validator shared by `mapPage`, `mapMegapage`,
+/// unit tests, and CBMC proofs (`INV-MMU-002`).
+pub fn isValidLeafFlags(flags: u64) bool {
+    if ((flags & ~PTE_ALLOWED_LEAF_FLAGS) != 0) return false;
+    if ((flags & PTEFlags.rwx) == 0) return false;
+    if ((flags & PTEFlags.write) != 0 and (flags & PTEFlags.read) == 0) {
+        return false; // RISC-V Sv39x4 reserved W=1, R=0 encoding.
+    }
+    return true;
+}
 
 pub inline fn pteToHpa(pte: PTE) usize {
     return (pte >> PTE_PPN_SHIFT) << PAGE_SHIFT;
@@ -110,8 +129,7 @@ pub const PageTable = struct {
         base_hpa: usize,
         range_size: usize,
     ) !PageTable {
-        const addr = try physmem.allocPageSelection(ROOT_PAGE_ORDER);
-        @memset(@as([*]u8, @ptrFromInt(addr))[0..ROOT_TABLE_SIZE], 0);
+        const addr = try PhysMem.default.allocRootTable();
         return PageTable{
             .root_phys = addr,
             .root_base_gpa = base_gpa,
@@ -138,11 +156,14 @@ pub const PageTable = struct {
 
     fn destroyTable(self: *PageTable, addr: usize, level: u8) void {
         if (addr == 0) return;
-        const ptes = @as([*]PTE, @ptrFromInt(addr));
+        const mem = PhysMem.default;
         const num_entries = if (level == 2) ROOT_ENTRIES else LEVEL_ENTRIES;
 
         for (0..num_entries) |i| {
-            const pte = ptes[i];
+            const pte = if (level == 2)
+                mem.readRootPte(addr, i)
+            else
+                mem.readTablePte(addr, i);
             if ((pte & PTEFlags.valid) != 0) {
                 if ((pte & PTEFlags.rwx) == 0) {
                     self.destroyTable(pteToHpa(pte), level - 1);
@@ -151,17 +172,24 @@ pub const PageTable = struct {
                 }
             }
         }
-        physmem.freePage(addr);
+        if (level == 2) {
+            mem.freeRootTable(addr);
+        } else {
+            mem.freeTablePage(addr);
+        }
     }
 
     /// Unmap Stage-2 leaf mappings outside host RAM or inside MMIO ranges.
     pub fn unmapNonRamPages(self: *PageTable, addr: usize, level: u8) void {
         if (addr == 0) return;
-        const ptes = @as([*]PTE, @ptrFromInt(addr));
+        const mem = PhysMem.default;
         const num_entries = if (level == 2) ROOT_ENTRIES else LEVEL_ENTRIES;
 
         for (0..num_entries) |i| {
-            const pte = ptes[i];
+            const pte = if (level == 2)
+                mem.readRootPte(addr, i)
+            else
+                mem.readTablePte(addr, i);
             if ((pte & PTEFlags.valid) == 0) continue;
             if ((pte & PTEFlags.rwx) == 0) {
                 self.unmapNonRamPages(pteToHpa(pte), level - 1);
@@ -171,7 +199,11 @@ pub const PageTable = struct {
             const span: usize =
                 if (level == 1) MEGAPAGE_SIZE else physmem.PageSize;
             if (hpa < physmem.getRamBase() or physmem.isMmio(hpa, span)) {
-                ptes[i] = 0;
+                if (level == 2) {
+                    mem.writeRootPte(addr, i, 0);
+                } else {
+                    mem.writeTablePte(addr, i, 0);
+                }
                 megapage.releaseLeafRefs(self, hpa, level);
             }
         }
@@ -185,10 +217,12 @@ pub const PageTable = struct {
         flags: u64,
         is_trusted: bool,
     ) !void {
-        if (gpa >= MAX_GPA) return SV39x4Error.InvalidAddress;
-        if (gpa % physmem.PageSize != 0 or hpa % physmem.PageSize != 0) {
+        if (gpa >= MAX_GPA or hpa >= MAX_HPA) return SV39x4Error.InvalidAddress;
+        const page_mask: usize = physmem.PageSize - 1;
+        if ((gpa & page_mask) != 0 or (hpa & page_mask) != 0) {
             return SV39x4Error.InvalidAlignment;
         }
+        if (!isValidLeafFlags(flags)) return SV39x4Error.InvalidFlags;
 
         // Unconditional security shields: prevent mapping hypervisor memory
         // or host-critical MMIO (UART, CLINT, test finisher, IOMMU, PLIC
@@ -199,117 +233,158 @@ pub const PageTable = struct {
             return error.AccessDenied;
         }
         if (!is_trusted and
-            (hpa < physmem.getRamBase() or
-                physmem.isMmio(hpa, physmem.PageSize)))
+            (physmem.isMmio(hpa, physmem.PageSize) or
+                !physmem.isRam(hpa, physmem.PageSize)))
         {
             return error.AccessDenied;
         }
 
-        var ptes_phys = self.root_phys;
-        var level: u8 = 2;
+        const dirty_flag: u64 =
+            if ((flags & PTEFlags.write) != 0) PTEFlags.dirty else 0;
+        const new_pte = hpaToPte(hpa) | flags |
+            PTEFlags.valid | PTEFlags.accessed | dirty_flag;
 
-        while (level > 0) : (level -= 1) {
-            const index = getIdx(gpa, level);
-            const ptes = @as([*]PTE, @ptrFromInt(ptes_phys));
+        const mem = PhysMem.default;
 
-            if ((ptes[index] & PTEFlags.valid) == 0) {
-                const next_table = try physmem.allocPage();
-                const tbl_bytes =
-                    @as([*]u8, @ptrFromInt(next_table))[0..physmem.PageSize];
-                @memset(tbl_bytes, 0);
-                ptes[index] = hpaToPte(next_table) | PTEFlags.valid;
-            } else if ((ptes[index] & PTEFlags.rwx) != 0) {
-                if (level == 1) {
-                    const cov_hpa =
-                        pteToHpa(ptes[index]) + (gpa & MEGAPAGE_OFFSET_MASK);
-                    const req = flags | PTEFlags.valid;
-                    if (cov_hpa == hpa and (ptes[index] & req) == req) return;
-                }
-                return SV39x4Error.MappingOverlap;
+        // Level 2 (root table).
+        const idx2 = getIdx(gpa, 2);
+        const l2_pte = mem.readRootPte(self.root_phys, idx2);
+        const l1_hpa: usize = if ((l2_pte & PTEFlags.valid) == 0) blk: {
+            const next = try mem.allocTablePage();
+            mem.writeRootPte(
+                self.root_phys,
+                idx2,
+                hpaToPte(next) | PTEFlags.valid,
+            );
+            break :blk next;
+        } else if ((l2_pte & PTEFlags.rwx) != 0) {
+            return SV39x4Error.MappingOverlap;
+        } else pteToHpa(l2_pte);
+
+        // Level 1 (2 MiB megapage or L0 pointer).
+        const idx1 = getIdx(gpa, 1);
+        const l1_pte = mem.readTablePte(l1_hpa, idx1);
+        const l0_hpa: usize = if ((l1_pte & PTEFlags.valid) == 0) blk: {
+            const next = try mem.allocTablePage();
+            mem.writeTablePte(l1_hpa, idx1, hpaToPte(next) | PTEFlags.valid);
+            break :blk next;
+        } else if ((l1_pte & PTEFlags.rwx) != 0) {
+            const cov_hpa = pteToHpa(l1_pte) + (gpa & MEGAPAGE_OFFSET_MASK);
+            if (cov_hpa == hpa and
+                (l1_pte & PTE_PERM_COMPARE_MASK) ==
+                    (new_pte & PTE_PERM_COMPARE_MASK))
+            {
+                return;
             }
+            return SV39x4Error.MappingOverlap;
+        } else pteToHpa(l1_pte);
 
-            ptes_phys = pteToHpa(ptes[index]);
-        }
-
-        const index = getIdx(gpa, 0);
-        const ptes = @as([*]PTE, @ptrFromInt(ptes_phys));
-
-        if ((ptes[index] & PTEFlags.valid) != 0) {
-            if (pteToHpa(ptes[index]) == hpa) return;
+        // Level 0 (4 KiB leaf).
+        const idx0 = getIdx(gpa, 0);
+        const cur_pte = mem.readTablePte(l0_hpa, idx0);
+        if ((cur_pte & PTEFlags.valid) != 0) {
+            if (pteToHpa(cur_pte) == hpa and
+                (cur_pte & PTE_PERM_COMPARE_MASK) ==
+                    (new_pte & PTE_PERM_COMPARE_MASK))
+            {
+                return;
+            }
             return SV39x4Error.MappingOverlap;
         }
 
-        const dirty_flag: u64 =
-            if ((flags & PTEFlags.write) != 0) PTEFlags.dirty else 0;
-        ptes[index] = hpaToPte(hpa) | flags |
-            PTEFlags.valid | PTEFlags.accessed | dirty_flag;
+        mem.writeTablePte(l0_hpa, idx0, new_pte);
         if (!self.isStaticRootHpa(hpa) and
             physmem.isRam(hpa, physmem.PageSize) and
             physmem.isManaged(hpa))
         {
-            physmem.incrementPageRef(hpa);
+            mem.incLeafRef(hpa);
         }
     }
 
     /// Unmap a single 4 KiB page and decrement its refcount.
     pub fn unmapPage(self: *PageTable, gpa: usize) void {
         if (self.root_phys == 0 or gpa >= MAX_GPA) return;
-        const root = @as([*]PTE, @ptrFromInt(self.root_phys));
-        const r_pte = root[getIdx(gpa, 2)];
-        if ((r_pte & PTEFlags.valid) == 0) return;
-        if ((r_pte & PTEFlags.rwx) != 0) return;
-
-        const l1 = @as([*]PTE, @ptrFromInt(pteToHpa(r_pte)));
-        const idx1 = getIdx(gpa, 1);
-        const l1_pte = l1[idx1];
-        if ((l1_pte & PTEFlags.valid) == 0) return;
-        if ((l1_pte & PTEFlags.rwx) != 0) {
-            _ = megapage.splitMegapageAtLevel1(&l1[idx1]) catch return;
+        const mem = PhysMem.default;
+        const r_pte = mem.readRootPte(self.root_phys, getIdx(gpa, 2));
+        if ((r_pte & PTEFlags.valid) == 0 or (r_pte & PTEFlags.rwx) != 0) {
+            return;
         }
 
-        const l0 = @as([*]PTE, @ptrFromInt(pteToHpa(l1[idx1])));
+        const l1_hpa = pteToHpa(r_pte);
+        const idx1 = getIdx(gpa, 1);
+        var l1_pte = mem.readTablePte(l1_hpa, idx1);
+        if ((l1_pte & PTEFlags.valid) == 0) return;
+        if ((l1_pte & PTEFlags.rwx) != 0) {
+            const l1_ptr = mem.tablePtePtrMut(l1_hpa, idx1);
+            _ = megapage.splitMegapageAtLevel1(l1_ptr) catch return;
+            l1_pte = mem.readTablePte(l1_hpa, idx1);
+        }
+
+        const l0_hpa = pteToHpa(l1_pte);
         const idx0 = getIdx(gpa, 0);
-        const pte = l0[idx0];
+        const pte = mem.readTablePte(l0_hpa, idx0);
         if ((pte & PTEFlags.valid) != 0) {
-            l0[idx0] = 0;
+            mem.writeTablePte(l0_hpa, idx0, 0);
             megapage.releaseLeafRefs(self, pteToHpa(pte), 0);
         }
     }
 
-    /// Walk the page table to find the leaf entry for the given GPA.
+    /// Read-only Level-0 PTE lookup by value. Never allocates sparse slots.
+    pub fn walkRead(self: *const PageTable, gpa: usize) !PTE {
+        if (self.root_phys == 0 or gpa >= MAX_GPA) {
+            return SV39x4Error.WalkFailed;
+        }
+        const mem = PhysMem.default;
+        const l2_pte = mem.readRootPte(self.root_phys, getIdx(gpa, 2));
+        if ((l2_pte & PTEFlags.valid) == 0 or (l2_pte & PTEFlags.rwx) != 0) {
+            return SV39x4Error.WalkFailed;
+        }
+        const l1_pte = mem.readTablePte(pteToHpa(l2_pte), getIdx(gpa, 1));
+        if ((l1_pte & PTEFlags.valid) == 0 or (l1_pte & PTEFlags.rwx) != 0) {
+            return SV39x4Error.WalkFailed;
+        }
+        return mem.readTablePte(pteToHpa(l1_pte), getIdx(gpa, 0));
+    }
+
+    /// Walk the page table to find the leaf entry pointer for the given GPA.
     /// If `create` is true, intermediate tables are allocated as needed.
     pub fn walk(self: *const PageTable, gpa: usize, create: bool) !*PTE {
-        if (self.root_phys == 0 or gpa >= MAX_GPA) return error.WalkFailed;
-        var ptes_phys = self.root_phys;
-        var level: u8 = 2;
-
-        while (level > 0) : (level -= 1) {
-            if (ptes_phys == 0) return error.WalkFailed;
-            const index = getIdx(gpa, level);
-            const ptes = @as([*]PTE, @ptrFromInt(ptes_phys));
-
-            if ((ptes[index] & PTEFlags.valid) == 0) {
-                if (!create) return error.WalkFailed;
-                const next_table = try physmem.allocPage();
-                const tbl_bytes =
-                    @as([*]u8, @ptrFromInt(next_table))[0..physmem.PageSize];
-                @memset(tbl_bytes, 0);
-                ptes[index] = hpaToPte(next_table) | PTEFlags.valid;
-            } else if ((ptes[index] & PTEFlags.rwx) != 0) {
-                return SV39x4Error.WalkFailed;
-            }
-
-            ptes_phys = pteToHpa(ptes[index]);
+        if (self.root_phys == 0 or gpa >= MAX_GPA) {
+            return SV39x4Error.WalkFailed;
         }
+        const mem = PhysMem.default;
 
-        const index = getIdx(gpa, 0);
-        const ptes = @as([*]PTE, @ptrFromInt(ptes_phys));
-        return &ptes[index];
+        const idx2 = getIdx(gpa, 2);
+        const l2_pte = mem.readRootPte(self.root_phys, idx2);
+        const l1_hpa: usize = if ((l2_pte & PTEFlags.valid) == 0) blk: {
+            if (!create) return SV39x4Error.WalkFailed;
+            const next = try mem.allocTablePage();
+            mem.writeRootPte(
+                self.root_phys,
+                idx2,
+                hpaToPte(next) | PTEFlags.valid,
+            );
+            break :blk next;
+        } else if ((l2_pte & PTEFlags.rwx) != 0) {
+            return SV39x4Error.WalkFailed;
+        } else pteToHpa(l2_pte);
+
+        const idx1 = getIdx(gpa, 1);
+        const l1_pte = mem.readTablePte(l1_hpa, idx1);
+        const l0_hpa: usize = if ((l1_pte & PTEFlags.valid) == 0) blk: {
+            if (!create) return SV39x4Error.WalkFailed;
+            const next = try mem.allocTablePage();
+            mem.writeTablePte(l1_hpa, idx1, hpaToPte(next) | PTEFlags.valid);
+            break :blk next;
+        } else if ((l1_pte & PTEFlags.rwx) != 0) {
+            return SV39x4Error.WalkFailed;
+        } else pteToHpa(l1_pte);
+
+        return mem.tablePtePtrMut(l0_hpa, getIdx(gpa, 0));
     }
 
     /// Resolves a Stage-2 page fault, preferring a 2 MiB anonymous megapage
-    /// when `allow_megapage` is true, and returns mapped 4 KiB page count.
-    /// Defaults `has_host_passthrough = false` (fail-closed for MMIO faults).
+    /// when `allow_megapage` is true; defaults `has_host_passthrough = false`.
     pub fn resolveFaultPages(
         self: *PageTable,
         gpa: usize,
@@ -327,8 +402,6 @@ pub const PageTable = struct {
     }
 
     /// Resolves a Stage-2 page fault with explicit host passthrough policy.
-    /// Only passthrough-enabled trusted guests may fault-map FDT-allowlisted
-    /// non-critical host peripherals; critical host MMIO is always denied.
     pub fn resolveFaultPagesWithPolicy(
         self: *PageTable,
         gpa: usize,
@@ -375,8 +448,9 @@ test "stage-2 paging and shielding" {
     // Success case: map RAM for non-trusted guest.
     try pt.mapPage(gpa, hpa, rw_valid, false);
     physmem.decrementPageRef(hpa);
-    const pte = (try pt.walk(gpa, false)).*;
+    const pte = try pt.walkRead(gpa);
     try testing.expect((pte & PTEFlags.valid) != 0);
+    try testing.expectEqual(pte, (try pt.walk(gpa, false)).*);
 
     // Shielding: prevent mapping hypervisor memory.
     const hv_hpa = physmem.getHvRegion().base;
@@ -389,7 +463,7 @@ test "stage-2 paging and shielding" {
     }
 
     // Shielding: prevent untrusted guest from mapping host MMIO / peripherals.
-    const mmio_hpa: usize = 0x10000000;
+    const mmio_hpa: usize = 0x1000_0000;
     try testing.expectError(
         error.AccessDenied,
         pt.mapPage(mmio_hpa, mmio_hpa, PTEFlags.read | PTEFlags.valid, false),
@@ -399,11 +473,9 @@ test "stage-2 paging and shielding" {
         pt.resolveFaultPages(mmio_hpa, false, PTEFlags.read, false),
     );
 
-    // Read-only Stage-2 user mapping (Tier 1 scanout) sets R|V|A|U with W=X=D=0
-    // and reference-counts the mapped RAM page symmetrically on map/unmap.
+    // Read-only Stage-2 user mapping sets R|V|A|U (W=X=D=0) with balanced refs.
     const ro_hpa = try physmem.allocPage();
     defer physmem.decrementPageRef(ro_hpa);
-    try testing.expectEqual(@as(u32, 1), physmem.getPageRef(ro_hpa));
     const ro_gpa = gpa + 0x2000;
     try pt.mapPage(ro_gpa, ro_hpa, PTEFlags.leaf_ro_user, false);
     try testing.expectError(
@@ -415,17 +487,14 @@ test "stage-2 paging and shielding" {
         try pt.resolveFaultPages(ro_gpa, false, PTEFlags.read, false),
     );
     try testing.expectEqual(@as(u32, 2), physmem.getPageRef(ro_hpa));
-    const ro_pte = (try pt.walk(ro_gpa, false)).*;
+    const ro_pte = try pt.walkRead(ro_gpa);
+    const want_perm = PTEFlags.read | PTEFlags.user;
+    try testing.expectEqual(want_perm, ro_pte & PTE_PERM_COMPARE_MASK);
     try testing.expect((ro_pte & PTEFlags.valid) != 0);
-    try testing.expect((ro_pte & PTEFlags.read) != 0);
     try testing.expect((ro_pte & PTEFlags.accessed) != 0);
-    try testing.expect((ro_pte & PTEFlags.user) != 0);
-    try testing.expectEqual(@as(u64, 0), ro_pte & PTEFlags.write);
-    try testing.expectEqual(@as(u64, 0), ro_pte & PTEFlags.execute);
     try testing.expectEqual(@as(u64, 0), ro_pte & PTEFlags.dirty);
-
     pt.unmapPage(ro_gpa);
     try testing.expectEqual(@as(u32, 1), physmem.getPageRef(ro_hpa));
-    const unmapped_pte = (try pt.walk(ro_gpa, false)).*;
-    try testing.expectEqual(@as(u64, 0), unmapped_pte & PTEFlags.valid);
+    const gone = try pt.walkRead(ro_gpa);
+    try testing.expectEqual(@as(u64, 0), gone & PTEFlags.valid);
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 const dt = @import("../../dt.zig");
 const dtb = @import("../dtb.zig");
 const guest = @import("../../guest.zig");
+const hal = @import("../../hal.zig");
 const entropy = @import("../../sbi/entropy.zig");
 const riscv = @import("../../../hardware/native/cpu/riscv64/mod.zig");
 const fp = @import("../../../hardware/native/cpu/riscv64/xint/fp.zig");
@@ -141,12 +142,12 @@ test "buildRiscvGuestDtb rewrites memory, bootargs, rng-seed, and CPU ISA" {
 
     // DSX-032: VLEN > 256 strips 'v' from riscv,isa and riscv,isa-extensions
     // while keeping multi-letter extensions like svpbmt intact.
-    const saved_misa = riscv.csr.test_misa;
+    const saved_misa = hal.mock.state.misa;
     const saved_vlenb = riscv.riscv_host_vlenb;
     const saved_vs = riscv.riscv_guest_vs_supported;
     const saved_fs = riscv.riscv_guest_fs_supported;
     defer {
-        riscv.csr.test_misa = saved_misa;
+        hal.mock.state.misa = saved_misa;
         riscv.riscv_host_vlenb = saved_vlenb;
         riscv.riscv_guest_vs_supported = saved_vs;
         riscv.riscv_guest_fs_supported = saved_fs;
@@ -197,12 +198,12 @@ test "DSX-032: strip all multi-letter vector & FP extensions on VLEN>256" {
     const tree = try dt.DeviceTree.init(allocator);
     defer tree.deinit();
 
-    const saved_misa = riscv.csr.test_misa;
+    const saved_misa = hal.mock.state.misa;
     const saved_vlenb = riscv.riscv_host_vlenb;
     const saved_vs = riscv.riscv_guest_vs_supported;
     const saved_fs = riscv.riscv_guest_fs_supported;
     defer {
-        riscv.csr.test_misa = saved_misa;
+        hal.mock.state.misa = saved_misa;
         riscv.riscv_host_vlenb = saved_vlenb;
         riscv.riscv_guest_vs_supported = saved_vs;
         riscv.riscv_guest_fs_supported = saved_fs;

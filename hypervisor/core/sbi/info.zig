@@ -235,12 +235,12 @@ pub fn handleGetHvInfo(
     buf_gpa: usize,
     buf_len: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.GET_HV_INFO,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.GET_HV_INFO,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

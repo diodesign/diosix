@@ -34,6 +34,12 @@ pub const DEFAULT_IOMMU_SIZE: usize = 0x1000;
 pub const DEFAULT_PLIC_SIZE: usize = 0x0400_0000;
 pub const PLIC_CONTEXT_BASE: usize = 0x20_0000;
 pub const PLIC_CONTEXT_STRIDE: usize = 0x1000;
+const PLIC_CONTEXT_SHIFT: u6 = 12;
+
+comptime {
+    std.debug.assert((@as(usize, 1) << PLIC_CONTEXT_SHIFT) ==
+        PLIC_CONTEXT_STRIDE);
+}
 
 var policy_lock = atomic.SpinLock.init();
 var allowlist: [MAX_HOST_MMIO_REGIONS]MmioRegion = @splat(.{
@@ -156,8 +162,8 @@ pub fn isHostPlicMModeContext(base: usize, size: usize) bool {
     const ov_end: usize = @min(req_end, plic_end);
     if (ov_start >= ov_end) return false;
 
-    const first_ctx = (ov_start - ctx_start) / PLIC_CONTEXT_STRIDE;
-    const last_ctx = (ov_end - 1 - ctx_start) / PLIC_CONTEXT_STRIDE;
+    const first_ctx = (ov_start - ctx_start) >> PLIC_CONTEXT_SHIFT;
+    const last_ctx = (ov_end - 1 - ctx_start) >> PLIC_CONTEXT_SHIFT;
     const s = policy_lock.lock();
     defer policy_lock.unlock(s);
     if (!plic_ctx_map_valid) {
@@ -418,7 +424,6 @@ pub fn resolveFaultPagesWithPolicy(
         }
         const new_hpa = try physmem.allocPage();
         errdefer physmem.freePage(new_hpa);
-        @memset(@as([*]u8, @ptrFromInt(new_hpa))[0..physmem.PageSize], 0);
         try self.mapPage(gpa_page, new_hpa, PTEFlags.leaf_rwx_user, is_trusted);
         physmem.decrementPageRef(new_hpa);
         return 1;

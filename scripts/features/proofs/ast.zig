@@ -110,7 +110,8 @@ fn checkVarDeclAlias(
         return;
     }
     if (isField(tree, init_u, "ziguard", "cover") or
-        isField(tree, init_u, "ziguard", "assume"))
+        isField(tree, init_u, "ziguard", "assume") or
+        isField(tree, init_u, "ziguard", "assert"))
     {
         try s.fail(
             "forbidden ziguard helper alias '{s}' in '{s}'",
@@ -146,11 +147,51 @@ fn checkCproverCall(
     }
 }
 
+fn hasValidInvPrefix(raw_lit: []const u8) bool {
+    if (raw_lit.len < 16 or raw_lit[0] != '"' or
+        raw_lit[raw_lit.len - 1] != '"') return false;
+    const s = raw_lit[1 .. raw_lit.len - 1];
+    if (!std.mem.startsWith(u8, s, "INV-")) return false;
+    var i: usize = 4;
+    while (i < s.len and i < 8 and s[i] >= 'A' and s[i] <= 'Z') : (i += 1) {}
+    const sub_len = i - 4;
+    if (sub_len < 3 or sub_len > 4) return false;
+    if (i + 6 >= s.len or s[i] != '-') return false;
+    const d = s[i + 1 .. i + 4];
+    if (!std.ascii.isDigit(d[0]) or !std.ascii.isDigit(d[1]) or
+        !std.ascii.isDigit(d[2])) return false;
+    return s[i + 4] == ':' and s[i + 5] == ' ';
+}
+
+fn checkAssertInvPrefix(
+    tree: *const Ast,
+    s: Sink,
+    path: []const u8,
+    is_model: bool,
+    call: Ast.full.Call,
+) !void {
+    if (is_model) return;
+    if (call.ast.params.len != 2) {
+        try s.fail("ziguard.assert must take 2 args in '{s}'", .{path});
+        return;
+    }
+    const arg = unwrapGrouped(tree, call.ast.params[1]);
+    if (tree.nodeTag(arg) != .string_literal or
+        !hasValidInvPrefix(tree.tokenSlice(tree.nodeMainToken(arg))))
+    {
+        try s.fail(
+            "ziguard.assert missing INV-XXX-NNN: prefix in '{s}'",
+            .{path},
+        );
+    }
+}
+
 /// Scans a single proof `.zig` source for exported harnesses and policy traps.
 pub fn scanProofAst(
     gpa: Allocator,
     s: Sink,
     path: []const u8,
+    is_model: bool,
     source: [:0]const u8,
 ) !FileScan {
     var res: FileScan = .{};
@@ -219,6 +260,10 @@ pub fn scanProofAst(
         const call = tree.fullCall(&c_buf, node) orelse continue;
         try checkCproverCall(&tree, s, path, call.ast.fn_expr);
 
+        if (isField(&tree, call.ast.fn_expr, "ziguard", "assert")) {
+            try checkAssertInvPrefix(&tree, s, path, is_model, call);
+            continue;
+        }
         const is_cov = isField(&tree, call.ast.fn_expr, "ziguard", "cover");
         const is_asm = !is_cov and
             isField(&tree, call.ast.fn_expr, "ziguard", "assume");
@@ -258,6 +303,7 @@ fn runScan(arena: Allocator, src: [:0]const u8) !struct {
         std.testing.allocator,
         s,
         "proofs/t.zig",
+        false,
         src,
     );
     return .{ .scan = scan, .errs = errs.items };
@@ -336,6 +382,56 @@ test "ast: rejects all setRuntimeSafety, grouped bypasses, aliases, CPROVER" {
         ,
     };
     for (cases) |src| {
+        const res = try runScan(arena, src);
+        try std.testing.expect(res.errs.len >= 1);
+    }
+}
+
+test "ast: enforces INV-XXX-NNN: literal prefix on ziguard.assert" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ok_res = try runScan(arena,
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_inv() void {
+        \\    const x = ziguard.any(u8);
+        \\    ziguard.assert(x == x, "INV-ABI-001: reflexive");
+        \\    ziguard.assert(x == x, "INV-SHIM-002: four-letter sub");
+        \\    ziguard.cover(x == 0);
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 0), ok_res.errs.len);
+
+    const bad_cases = [_][:0]const u8{
+        \\const ziguard = @import("ziguard");
+        \\pub export fn proof_b() void { ziguard.assert(true, "missing id"); }
+        ,
+        \\const ziguard = @import("ziguard");
+        \\pub export fn proof_b() void {
+        \\    ziguard.assert(true, "INV-AB-001: short sub");
+        \\}
+        ,
+        \\const ziguard = @import("ziguard");
+        \\pub export fn proof_b() void {
+        \\    ziguard.assert(true, "INV-ABC-001: ");
+        \\}
+        ,
+        \\const ziguard = @import("ziguard");
+        \\pub export fn proof_b() void {
+        \\    const a = ziguard.assert;
+        \\    a(true, "bypassed");
+        \\}
+        ,
+        \\const ziguard = @import("ziguard");
+        \\pub export fn proof_b() void {
+        \\    const msg = "INV-ABI-001: non-literal";
+        \\    ziguard.assert(true, msg);
+        \\}
+        ,
+    };
+    for (bad_cases) |src| {
         const res = try runScan(arena, src);
         try std.testing.expect(res.errs.len >= 1);
     }

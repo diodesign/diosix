@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Writer = std.Io.Writer;
 const atomic = @import("atomic.zig");
+const hal = @import("hal.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const drivers = @import("drivers.zig");
 
@@ -85,7 +86,7 @@ pub fn uartPutchar(base: usize, c: u8) void {
 }
 
 pub fn hw_putchar(c: u8) void {
-    if (comptime builtin.mode != .debug or builtin.is_test) return;
+    if (comptime builtin.mode != .debug or hal.backend != .native) return;
     if (drivers.console) |drv| {
         drv.putchar(c);
     } else {
@@ -172,7 +173,7 @@ fn basicDrain(
 
 /// Streams a formatted string directly to the host UART in Debug builds.
 pub fn printf(comptime format: []const u8, args: anytype) void {
-    if (comptime builtin.mode != .debug) return;
+    if (comptime builtin.mode != .debug or hal.backend != .native) return;
     if (@atomicLoad(bool, &panic_mode, .acquire)) {
         basic_writer.print(format, args) catch {};
         return;

@@ -70,6 +70,10 @@ fn resolveImport(
             .name = "libdiosix",
             .source_file = b.path(layout.modules.libdiosix_root),
         },
+        .models => .{
+            .name = "models",
+            .source_file = b.path(layout.verify.models_verify_root),
+        },
     };
 }
 

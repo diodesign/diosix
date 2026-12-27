@@ -9,8 +9,31 @@ const physmem = @import("../physmem.zig");
 const scheduler = @import("../scheduler.zig");
 const quota_mod = @import("quota.zig");
 const sbi = @import("interface").sbi;
+pub const policy = @import("containment/policy.zig");
 
-const MAX_TREE_DEPTH: usize = 256;
+const GuestAdapter = struct {
+    pub const NodePtr = *const guest_mod.Guest;
+
+    pub fn ownMode(n: NodePtr) sbi.ContainmentMode {
+        return loadGuestOwnMode(n);
+    }
+
+    pub fn hasParent(n: NodePtr) bool {
+        return n.hasParent();
+    }
+
+    pub fn isValid(n: NodePtr) bool {
+        return n.loadState() == .valid;
+    }
+
+    pub fn acquireParent(n: NodePtr) ?NodePtr {
+        return n.acquireParent();
+    }
+
+    pub fn release(n: NodePtr) void {
+        @constCast(n).releaseRef();
+    }
+};
 
 var global_containment_epoch: u64 = 0;
 var global_root_heartbeat_ticks: u64 = 0;
@@ -46,40 +69,40 @@ pub fn loadGuestOwnMode(g: *const guest_mod.Guest) sbi.ContainmentMode {
 /// parent acquisition per hop. Once the Charter is sealed, Root's own
 /// containment mode does not inherit down into Stewards or child subtrees.
 pub fn effectiveContainmentMode(g: *const guest_mod.Guest) sbi.ContainmentMode {
-    var eff: u8 = @backingInt(loadGuestOwnMode(g));
-    if (eff == @backingInt(sbi.ContainmentMode.jail)) return .jail;
-
     const charter_sealed = @import("../sbi/charter.zig").isCharterSealed();
-    var cur_opt = g.acquireParent();
-    if (cur_opt == null and g.hasParent()) return .jail;
+    return policy.resolveEffectiveMode(
+        GuestAdapter,
+        policy.MAX_TREE_DEPTH,
+        g,
+        charter_sealed,
+    );
+}
 
-    var hops: usize = 0;
-    while (cur_opt) |cur| {
-        if (hops >= MAX_TREE_DEPTH or cur.loadState() != .valid) {
-            cur.releaseRef();
-            return .jail;
+/// Evaluates the centralized `DIOSIX.*` containment policy for guest `g`.
+pub fn checkDiosixCall(
+    g: *const guest_mod.Guest,
+    fid: usize,
+    a1: usize,
+) policy.PolicyDecision {
+    return policy.evaluateDiosixSbi(fid, a1, effectiveContainmentMode(g));
+}
+
+/// Enforces the centralized `DIOSIX.*` containment policy for guest `g`,
+/// recording a security trap when `PolicyDecision.record_trap` is set.
+pub fn enforceDiosixCall(
+    g: *guest_mod.Guest,
+    fid: usize,
+    a1: usize,
+    detail: usize,
+) bool {
+    const dec = checkDiosixCall(g, fid, a1);
+    if (!dec.allowed) {
+        if (dec.record_trap) {
+            guest_mod.tripwire_mod.recordUntrustedSbiViolation(g, fid, detail);
         }
-        const next = cur.acquireParent();
-        if (next == null and cur.hasParent()) {
-            cur.releaseRef();
-            return .jail;
-        }
-        if (next == null and charter_sealed) {
-            cur.releaseRef();
-            break;
-        }
-        const m = @backingInt(loadGuestOwnMode(cur));
-        if (m > eff) eff = m;
-        if (eff == @backingInt(sbi.ContainmentMode.jail)) {
-            if (next) |n| n.releaseRef();
-            cur.releaseRef();
-            break;
-        }
-        cur.releaseRef();
-        cur_opt = next;
-        hops += 1;
+        return false;
     }
-    return std.enums.fromInt(sbi.ContainmentMode, eff) orelse .jail;
+    return true;
 }
 
 /// Set `target`'s own containment mode, bumping `global_containment_epoch`
@@ -105,9 +128,8 @@ pub fn escalateGuestContainmentMode(
     target: *guest_mod.Guest,
     min_mode: sbi.ContainmentMode,
 ) bool {
-    const req = @backingInt(min_mode);
     var cur = @atomicLoad(u8, &target.containment_mode, .acquire);
-    while (cur < req) {
+    while (policy.nextEscalatedRaw(cur, min_mode)) |req| {
         if (@cmpxchgWeak(
             u8,
             &target.containment_mode,
@@ -126,6 +148,7 @@ pub fn escalateGuestContainmentMode(
 }
 
 test "guest/containment: subtree containment inheritance isolates siblings" {
+    _ = policy;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     resetContainmentStateForTest();

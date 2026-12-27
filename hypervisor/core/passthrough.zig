@@ -162,12 +162,12 @@ pub fn handleMapChildMmio(
 ) void {
     const parent = vc.getGuest();
     const F = interface.MmioPassFlags;
-    if (guest_mod.containment_mod.effectiveContainmentMode(parent) != .normal) {
-        guest_mod.tripwire_mod.recordUntrustedSbiViolation(
-            parent,
-            interface.DIOSIX.MAP_CHILD_MMIO,
-            0,
-        );
+    if (!guest_mod.containment_mod.enforceDiosixCall(
+        parent,
+        interface.DIOSIX.MAP_CHILD_MMIO,
+        0,
+        0,
+    )) {
         return sbi_core.setResult(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
     }
     var args = parent.space.readGuestStruct(

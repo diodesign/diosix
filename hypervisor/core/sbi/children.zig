@@ -71,12 +71,12 @@ pub fn handleListChildren(
     g: *Guest,
     args_gpa: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.LIST_CHILDREN,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.LIST_CHILDREN,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

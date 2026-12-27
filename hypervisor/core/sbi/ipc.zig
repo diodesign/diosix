@@ -88,12 +88,12 @@ pub fn handleSetManifest(
     g: *guest.Guest,
     a0: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SET_MANIFEST,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SET_MANIFEST,
+        0,
+        0,
+    )) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const margs = g.space.readGuestStruct(interface.ManifestArgs, a0) catch {
@@ -153,12 +153,12 @@ pub fn handleSetNetPolicy(
     flags: usize,
     upstream_cid: usize,
 ) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SET_NET_POLICY,
-            target_cid,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SET_NET_POLICY,
+        0,
+        target_cid,
+    )) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     if (target_cid < guest.CID_FIRST_CHILD) {
@@ -203,9 +203,12 @@ pub fn handleNetSend(
     a1: usize,
     dest_cid: usize,
 ) void {
-    if (g.isNetIsolated() or
-        guest.containment_mod.effectiveContainmentMode(g) == .jail)
-    {
+    if (g.isNetIsolated() or !guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.NET_SEND,
+        0,
+        0,
+    )) {
         return reply(vc, context, sbi_core.SBI_ERR_DENIED, 0);
     }
     const min_eth = guest.manifest_mod.net_mod.ETH_HEADER_LEN;

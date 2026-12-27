@@ -140,6 +140,8 @@
             "scripts/verify/report.zig",
             "hypervisor/verify.zig",
             "proofs/README.md",
+            "proofs/models/mod.zig",
+            "proofs/models/interleave.zig",
         },
         .summary =
         \\Declarative ziguard/CBMC proof manifest, preflight version and

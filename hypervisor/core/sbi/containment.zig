@@ -142,21 +142,33 @@ pub fn handleContainment(
                 reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
                 return;
             };
-            if (target == g) {
-                if (target.isActiveRoot() and charter.isCharterSealed()) {
-                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                    return;
-                }
-                const cur = CMod.loadGuestOwnMode(g);
-                if (@backingInt(req_mode) < @backingInt(cur)) {
+            const is_self = (target == g);
+            const is_root = target.isActiveRoot();
+            const sealed = charter.isCharterSealed();
+            const target_own = CMod.loadGuestOwnMode(target);
+            const caller_eff = if (is_self)
+                target_own
+            else
+                CMod.effectiveContainmentMode(g);
+            if (!CMod.policy.evaluateSetModeTransition(
+                is_self,
+                is_root,
+                sealed,
+                target_own,
+                caller_eff,
+                req_mode,
+            )) {
+                if (!(is_self and is_root and sealed)) {
                     guest.tripwire_mod.recordUntrustedSbiViolation(
                         g,
                         interface.DIOSIX.CONTAINMENT,
                         raw_cid,
                     );
-                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                    return;
                 }
+                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+                return;
+            }
+            if (is_self) {
                 _ = CMod.escalateGuestContainmentMode(g, req_mode);
                 if (@backingInt(CMod.loadGuestOwnMode(g)) >
                     @backingInt(req_mode))
@@ -165,20 +177,8 @@ pub fn handleContainment(
                     return;
                 }
             } else {
-                const caller_eff = CMod.effectiveContainmentMode(g);
-                if (caller_eff == .jail or
-                    @backingInt(req_mode) < @backingInt(caller_eff))
-                {
-                    guest.tripwire_mod.recordUntrustedSbiViolation(
-                        g,
-                        interface.DIOSIX.CONTAINMENT,
-                        raw_cid,
-                    );
-                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                    return;
-                }
                 if ((target.loadSteward() or target.loadStandbyRoot()) and
-                    charter.isCharterSealed())
+                    sealed)
                 {
                     if (!charter.checkAndConsumeQuorumOp(
                         target.local_cid,

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal = @import("../hal.zig");
 const physmem = @import("../physmem.zig");
 const scheduler = @import("../scheduler.zig");
 const guest_mod = @import("../guest.zig");
@@ -72,7 +73,7 @@ fn ensureGuestDramRangeMapped(
             g.consumeQuota(mapped - reserved, 0);
         }
         if (!builtin.is_test) {
-            if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+            if (g.vmid != 0 and hal.getHgatpVmidMax() > 0) {
                 if (mapped > 1) {
                     riscv.hfenceGvmaVmid(g.vmid);
                 } else {

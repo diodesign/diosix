@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
+const hal = @import("hal.zig");
 const riscv = @import("interface").riscv;
 const assert = std.debug.assert;
 const Value = std.atomic.Value;
@@ -27,22 +27,13 @@ comptime {
 
 // Disable M-mode interrupts and return previous mstatus value.
 // This prevents deadlock when a timer interrupt fires while holding a lock.
-// Only effective in M-mode — from S-mode, M-mode interrupts cannot be
-// controlled, so we return 0 (no-op on restore).
 pub inline fn disableInterrupts() usize {
-    if (builtin.is_test) return 0;
-    return asm volatile ("csrrci %[ret], mstatus, 0x8"
-        : [ret] "=r" (-> usize),
-    );
+    return hal.disableInterrupts();
 }
 
 // Restore mstatus.MIE to its previous value.
 pub inline fn restoreInterrupts(prev: usize) void {
-    if (builtin.is_test) return;
-    if (prev & MSTATUS_MIE != 0) {
-        // MIE was set before — re-enable it.
-        asm volatile ("csrsi mstatus, 0x8");
-    }
+    hal.restoreInterrupts(prev);
 }
 
 // Basic blocking spinlock implementation with interrupt save/restore.
@@ -60,10 +51,16 @@ pub const SpinLock = struct {
     // previous mstatus so interrupts can be restored on unlock.
     pub fn lock(self: *SpinLock) usize {
         const prev_mstatus = disableInterrupts();
+        if (comptime hal.backend == .proof) {
+            // Single-hart proof model: contending on an already-held lock on
+            // the same hart is a self-deadlock bug caught directly by CBMC.
+            assert(self.lock_value.swap(1, AtomicOrder.acq_rel) == 0);
+            return prev_mstatus;
+        }
         while (self.lock_value.swap(1, AtomicOrder.acq_rel) != 0) {
             // Spin until we get the lock. Avoid hw_pause (wfi) during early
             // boot to prevent cores from waiting on uninitialized interrupts.
-            std.atomic.spinLoopHint();
+            hal.spinLoopHint();
         }
         return prev_mstatus;
     }

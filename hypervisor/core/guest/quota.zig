@@ -11,6 +11,7 @@ const sbi = @import("interface").sbi;
 pub const manifest_mod = @import("manifest.zig");
 pub const vmid_mod = @import("vmid.zig");
 pub const accounting_mod = @import("quota/accounting.zig");
+pub const pcpu_mod = @import("quota/pcpu.zig");
 
 pub const allocGuestId = vmid_mod.allocGuestId;
 pub const resetGuestManagerForTest = vmid_mod.resetGuestManagerForTest;
@@ -41,6 +42,8 @@ pub const consumeQuota = accounting_mod.consumeQuota;
 pub const releaseQuota = accounting_mod.releaseQuota;
 pub const reclaimCommittedFromParent =
     accounting_mod.reclaimCommittedFromParent;
+pub const loadPcpuNode = accounting_mod.loadPcpuNode;
+pub const storePcpuNode = accounting_mod.storePcpuNode;
 
 pub const QuotaSet = struct {
     max_ram_pages: usize = std.math.maxInt(usize),
@@ -73,6 +76,23 @@ pub fn maxChildPcpuPctFor(total: u32) u32 {
 pub fn maxChildPcpuPct(self: *const guest_mod.Guest) u32 {
     const total = @atomicLoad(u32, &self.quotas.pcpu_quota_pct, .acquire);
     return maxChildPcpuPctFor(total);
+}
+
+/// Transfers `child` pCPU share onto `standby` via `pcpu_mod.reparentChild`.
+pub fn reparentChildPcpu(
+    standby: *guest_mod.Guest,
+    child: *const guest_mod.Guest,
+) u32 {
+    var stby = loadPcpuNode(standby);
+    const ch = loadPcpuNode(child);
+    var tmp_old = pcpu_mod.initRoot();
+    tmp_old.delegated_pct = ch.committed_pct;
+    pcpu_mod.reparentChild(&tmp_old, &stby, &ch) catch {
+        stby.delegated_pct +|= ch.committed_pct;
+    };
+    const dst = &standby.quotas.delegated_pcpu_pct;
+    @atomicStore(u32, dst, stby.delegated_pct, .release);
+    return ch.committed_pct;
 }
 
 /// Invoked when a guest or its subtree exhausts its physical RAM quota pool
@@ -160,47 +180,28 @@ fn applyQuotaToTarget(
         null;
 
     if (args.pcpu_quota_pct > 0) {
+        const req_pct = std.math.cast(u32, args.pcpu_quota_pct) orelse
+            return error.AccessDenied;
         if (target != ceil) {
-            const max_child_pct = maxChildPcpuPct(ceil);
-            if (args.pcpu_quota_pct > max_child_pct) {
-                return error.AccessDenied;
-            }
-            const req_pct: u32 = @intCast(args.pcpu_quota_pct);
-            const tgt_del =
-                @atomicLoad(u32, &target.quotas.delegated_pcpu_pct, .acquire);
-            if (tgt_del > maxChildPcpuPctFor(req_pct)) {
-                return error.AccessDenied;
-            }
-            const ceil_del =
-                @atomicLoad(u32, &ceil.quotas.delegated_pcpu_pct, .acquire);
-            const old_com =
-                @atomicLoad(u32, &target.quotas.committed_pcpu_pct, .acquire);
-            const other_pct = ceil_del -| old_com;
-            if (other_pct +| req_pct > max_child_pct) {
-                return error.AccessDenied;
-            }
-            @atomicStore(u32, &target.quotas.pcpu_quota_pct, req_pct, .release);
-            @atomicStore(
-                u32,
-                &target.quotas.committed_pcpu_pct,
-                req_pct,
-                .release,
-            );
+            var p_node = loadPcpuNode(ceil);
+            var c_node = loadPcpuNode(target);
+            try pcpu_mod.delegateChild(&p_node, &c_node, req_pct);
+            storePcpuNode(target, c_node);
             @atomicStore(
                 u32,
                 &ceil.quotas.delegated_pcpu_pct,
-                other_pct +| req_pct,
+                p_node.delegated_pct,
                 .release,
             );
         } else {
-            const cur_total =
-                @atomicLoad(u32, &target.quotas.pcpu_quota_pct, .acquire);
-            if (args.pcpu_quota_pct > cur_total) return error.AccessDenied;
-            const req_pct: u32 = @intCast(args.pcpu_quota_pct);
-            const del_p =
-                @atomicLoad(u32, &target.quotas.delegated_pcpu_pct, .acquire);
-            if (del_p > maxChildPcpuPctFor(req_pct)) return error.AccessDenied;
-            @atomicStore(u32, &target.quotas.pcpu_quota_pct, req_pct, .release);
+            var s_node = loadPcpuNode(target);
+            try pcpu_mod.reduceSelf(&s_node, req_pct);
+            @atomicStore(
+                u32,
+                &target.quotas.pcpu_quota_pct,
+                s_node.quota_pct,
+                .release,
+            );
         }
     }
 
@@ -488,6 +489,7 @@ test "guest quota declarations and submodule tests" {
     _ = manifest_mod;
     _ = vmid_mod;
     _ = accounting_mod;
+    _ = pcpu_mod;
     _ = @import("quota/tests.zig");
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(@as(u32, 90), maxChildPcpuPctFor(100));

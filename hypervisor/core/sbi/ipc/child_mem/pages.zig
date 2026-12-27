@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
+const hal = @import("../../../hal.zig");
 const riscv = @import("../../../../hardware/native/cpu/riscv64/mod.zig");
 const sv39x4 = @import("../../../../hardware/native/cpu/riscv64/sv39x4.zig");
 const guest = @import("../../../guest.zig");
@@ -403,7 +404,7 @@ pub fn flushMappedVmids(g: *guest.Guest, child: *guest.Guest) void {
         riscv.sfenceVma();
         return;
     }
-    if (g.vmid != 0 and child.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+    if (g.vmid != 0 and child.vmid != 0 and hal.getHgatpVmidMax() > 0) {
         riscv.hfenceGvmaVmid(child.vmid);
         riscv.hfenceGvmaVmid(g.vmid);
     } else riscv.hfenceGvma();

@@ -308,81 +308,41 @@ pub fn parkOtherCores() void {
 /// slabs), physical host UART, and CLINT before permitting Stage-2-checked
 /// physical access.
 pub fn buildHModePmpShield(out: *[pmp.MAX_REGIONS]pmp.Region) usize {
-    var count: usize = 0;
-    var priv: [3]physmem.Region = undefined;
-    const priv_cnt = physmem.collectMmodePrivateRegions(&priv);
-    for (priv[0..priv_cnt]) |reg| {
-        if (count + 1 >= pmp.MAX_REGIONS) break;
-        out[count] = .{
-            .base = reg.base,
-            .size = reg.size,
-            .flags = pmp.PMPAccess.none,
-        };
-        count += 1;
+    var priv_raw: [3]physmem.Region = undefined;
+    const priv_cnt = physmem.collectMmodePrivateRegions(&priv_raw);
+    var priv_spans: [3]pmp.shield.Span = undefined;
+    for (0..priv_cnt) |i| {
+        priv_spans[i] = .{ .base = priv_raw[i].base, .size = priv_raw[i].size };
     }
-    if (physmem.hostUartRegion()) |u_reg| {
-        if (count + 1 < pmp.MAX_REGIONS) {
-            out[count] = .{
-                .base = u_reg.base,
-                .size = u_reg.size,
-                .flags = pmp.PMPAccess.none,
-            };
-            count += 1;
-        }
-    }
-    if (riscv.clint_base) |clint| {
-        if (count + 1 < pmp.MAX_REGIONS) {
-            const clint_sz = if (riscv.clint_size >= pmp.PMP_GRANULE_BYTES and
-                (riscv.clint_size & pmp.PMP_ALIGN_MASK) == 0)
-                riscv.clint_size
-            else
-                HOST_CLINT_PROTECT_BYTES;
-            out[count] = .{
-                .base = clint,
-                .size = clint_sz,
-                .flags = pmp.PMPAccess.none,
-            };
-            count += 1;
-        }
-    }
-    out[count] = .{
-        .base = 0,
-        .size = std.math.maxInt(usize),
-        .flags = pmp.PMPAccess.rwx,
-    };
-    return count + 1;
+    const uart_span: ?pmp.shield.Span = if (physmem.hostUartRegion()) |u_reg|
+        .{ .base = u_reg.base, .size = u_reg.size }
+    else
+        null;
+    const clint_span: ?pmp.shield.Span = if (riscv.clint_base) |clint| blk: {
+        const clint_sz = if (riscv.clint_size >= pmp.PMP_GRANULE_BYTES and
+            (riscv.clint_size & pmp.PMP_ALIGN_MASK) == 0)
+            riscv.clint_size
+        else
+            HOST_CLINT_PROTECT_BYTES;
+        break :blk .{ .base = clint, .size = clint_sz };
+    } else null;
+    return pmp.shield.buildHModeShield(
+        priv_spans[0..priv_cnt],
+        uart_span,
+        clint_span,
+        out,
+    );
 }
 
 fn applyHModePmpShield() void {
-    if (builtin.is_test) return;
     var regs: [pmp.MAX_REGIONS]pmp.Region = undefined;
     const cnt = buildHModePmpShield(&regs);
-    pmp.PMPConfig.clearAllPmp();
-    var entry: usize = 0;
-    for (regs[0..cnt]) |reg| {
-        if (reg.base == 0 and reg.size == std.math.maxInt(usize)) {
-            if (entry >= pmp.NUM_PMP_ENTRIES) break;
-            pmp.PMPConfig.writePmpAddr(entry, std.math.maxInt(usize));
-            const cfg = pmp.PMPAccess.napot |
-                (reg.flags & pmp.PMPAccess.rwx_mask);
-            pmp.PMPConfig.writePmpCfg(entry, cfg);
-            entry += 1;
-        } else {
-            if (entry + 2 > pmp.NUM_PMP_ENTRIES) break;
-            const top = std.math.add(usize, reg.base, reg.size) catch break;
-            pmp.PMPConfig.writePmpAddr(entry, reg.base >> pmp.PMP_ADDR_SHIFT);
-            pmp.PMPConfig.writePmpAddr(entry + 1, top >> pmp.PMP_ADDR_SHIFT);
-            const cfg = pmp.PMPAccess.tor |
-                (reg.flags & pmp.PMPAccess.rwx_mask);
-            pmp.PMPConfig.writePmpCfg(entry + 1, cfg);
-            entry += 2;
-        }
-    }
+    pmp.applyRegions(regs[0..cnt], false, false);
 }
 
 pub fn contextSwitch(to_vcore: *vcore.VirtualCore) void {
     const cpu = pcore.this();
-    const disp_time = if (builtin.is_test) 0 else riscv.readTime();
+    const disp_time = riscv.readTime();
     if (cpu.loadActiveVcore()) |active| {
         if (@intFromPtr(active) == @intFromPtr(to_vcore) and
             to_vcore.getRunningCpu() == cpu.cpu_core_id)

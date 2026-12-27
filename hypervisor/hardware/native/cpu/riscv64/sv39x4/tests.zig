@@ -261,3 +261,95 @@ test "DSX-010: asymmetric FU740/JH7110 PLIC M/S contexts & platform denylist" {
         );
     }
 }
+
+test "sv39x4: mapPage rejects MAX_HPA, bad flags, and permission mismatch" {
+    const testing = std.testing;
+    var phys_test = try physmem.initForTest(testing.allocator, 1088);
+    defer phys_test.deinit();
+
+    var pt = try PageTable.init(0, 0, 0);
+    defer pt.deinit();
+
+    const hpa = try physmem.allocPage();
+    defer physmem.decrementPageRef(hpa);
+
+    // Gap 1: Reject hpa >= MAX_HPA (56-bit PA limit).
+    try testing.expectError(
+        sv.SV39x4Error.InvalidAddress,
+        pt.mapPage(0x1000, sv.MAX_HPA, PTEFlags.leaf_rw_user, true),
+    );
+    try testing.expectError(
+        sv.SV39x4Error.InvalidAddress,
+        pt.mapMegapage(0x20_0000, sv.MAX_HPA, PTEFlags.leaf_rw_user, true),
+    );
+
+    // Gap 2: Reject high-bit PPN injection, rwx == 0, and reserved W && !R.
+    try testing.expectError(
+        sv.SV39x4Error.InvalidFlags,
+        pt.mapPage(
+            0x1000,
+            hpa,
+            PTEFlags.leaf_rw_user | (@as(u64, 1) << sv.PTE_PPN_SHIFT),
+            false,
+        ),
+    );
+    try testing.expectError(
+        sv.SV39x4Error.InvalidFlags,
+        pt.mapPage(0x1000, hpa, PTEFlags.valid | PTEFlags.user, false),
+    );
+    try testing.expectError(
+        sv.SV39x4Error.InvalidFlags,
+        pt.mapPage(0x1000, hpa, PTEFlags.write | PTEFlags.valid, false),
+    );
+    try testing.expectError(
+        sv.SV39x4Error.InvalidFlags,
+        pt.mapMegapage(0x20_0000, hpa & ~sv.MEGAPAGE_OFFSET_MASK, 0, true),
+    );
+
+    // Gap 3: L0 same-HPA permission mismatch raises MappingOverlap without
+    // mutating existing permissions; identical permissions stay idempotent.
+    const gpa: usize = 0x4000;
+    try pt.mapPage(gpa, hpa, PTEFlags.leaf_rw_user, false);
+    const before_pte = try pt.walkRead(gpa);
+    try pt.mapPage(gpa, hpa, PTEFlags.leaf_rw_user, false);
+    try testing.expectEqual(before_pte, try pt.walkRead(gpa));
+    try testing.expectError(
+        sv.SV39x4Error.MappingOverlap,
+        pt.mapPage(gpa, hpa, PTEFlags.leaf_ro_user, false),
+    );
+    try testing.expectEqual(before_pte, try pt.walkRead(gpa));
+
+    // Reverse: RO -> RW remap also raises MappingOverlap.
+    const gpa_ro: usize = 0x5000;
+    try pt.mapPage(gpa_ro, hpa, PTEFlags.leaf_ro_user, false);
+    const ro_pte = try pt.walkRead(gpa_ro);
+    try testing.expectError(
+        sv.SV39x4Error.MappingOverlap,
+        pt.mapPage(gpa_ro, hpa, PTEFlags.leaf_rw_user, false),
+    );
+    try testing.expectEqual(ro_pte, try pt.walkRead(gpa_ro));
+
+    // Gap 3 on Level-1 megapage: sub-page remap with mismatched permissions
+    // raises MappingOverlap; matching permissions remain idempotent.
+    const aligned_hpa = try physmem.allocContiguousPages(sv.MEGAPAGE_PAGES);
+    defer for (0..sv.MEGAPAGE_PAGES) |idx| {
+        physmem.decrementPageRef(aligned_hpa + (idx * physmem.PageSize));
+    };
+    const mg_gpa: usize = 0xe000_0000;
+    try pt.mapMegapage(mg_gpa, aligned_hpa, PTEFlags.leaf_rw_user, false);
+    try pt.mapPage(
+        mg_gpa + 0x1000,
+        aligned_hpa + 0x1000,
+        PTEFlags.leaf_rw_user,
+        false,
+    );
+    try testing.expectError(
+        sv.SV39x4Error.MappingOverlap,
+        pt.mapPage(
+            mg_gpa + 0x1000,
+            aligned_hpa + 0x1000,
+            PTEFlags.leaf_ro_user,
+            false,
+        ),
+    );
+}

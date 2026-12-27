@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const alloc = @import("../../../../core/alloc.zig");
 const atomic = @import("../../../../core/atomic.zig");
+const hal = @import("../../../../core/hal.zig");
 const dsa = @import("../../../../core/dsa.zig");
 const debug = @import("../../../../core/debug.zig");
 const interface = @import("interface").riscv;
@@ -57,7 +57,7 @@ pub const writeMie = csr.writeMie;
 pub const readMip = csr.readMip;
 pub const writeMip = csr.writeMip;
 pub const readMisa = csr.readMisa;
-pub const hasHExtension = csr.hasHExtension;
+pub const hasHExtension = hal.hasHExtension;
 pub const getPreviousPrivilege = csr.getPreviousPrivilege;
 pub const writeMcounteren = csr.writeMcounteren;
 pub const readMenvcfg = csr.readMenvcfg;
@@ -166,8 +166,6 @@ pub const SiFiveTest = struct {
     pub const FINISHER_RESET = 0x7777;
 };
 
-const is_test = builtin.is_test;
-
 pub const STATIC_PHYS_CORES: usize = 32;
 pub const MAX_PHYS_CORES: usize = STATIC_PHYS_CORES;
 pub const CPU_SLAB_SHIFT = 22;
@@ -188,7 +186,8 @@ const HGATP_PROBE_PPN: u64 = 0x82edc;
 const HGATP_PROBE_BASE: u64 = HGATP_PROBE_MODE_SV39X4 | HGATP_PROBE_PPN;
 const HGATP_PROBE_VAL: u64 = HGATP_PROBE_BASE | HGATP_VMID_MASK;
 
-pub var test_time: u64 = 0;
+// Zero-sized in .native/.proof; retained in .mock for existing host tests.
+pub var test_time: if (hal.backend == .mock) u64 else u0 = 0;
 
 pub export var riscv_supports_sstc: bool = false;
 pub export var riscv_supports_smstateen: bool = false;
@@ -323,17 +322,17 @@ comptime {
 }
 
 pub inline fn getCPUContext() *CpuContext {
-    if (is_test) return &mock.test_cpu_ctx;
+    if (comptime hal.backend != .native) return &mock.test_cpu_ctx;
     return hw_private_variables();
 }
 
 pub inline fn getCPUHeapBase() usize {
-    if (is_test) return @intFromPtr(&mock.test_heap);
+    if (comptime hal.backend != .native) return @intFromPtr(&mock.test_heap);
     return hw_heap_base();
 }
 
 pub inline fn getCPUHeapSize() usize {
-    if (is_test) return mock.test_heap.len;
+    if (comptime hal.backend != .native) return mock.test_heap.len;
     return hw_heap_size();
 }
 
@@ -353,7 +352,7 @@ pub fn getCPUHeapAllocator() alloc.Allocator {
 }
 
 pub fn auditCpuFeatures() !void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
 
     const pcpu = getCPUContext();
     if (!config.legacy_cpu) {
@@ -404,8 +403,9 @@ pub fn auditCpuFeatures() !void {
             );
             return error.HardwareIncompatible;
         }
-        csr.hgatp_vmid_max =
-            @intCast((read_hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT);
+        hal.setHgatpVmidMax(
+            @intCast((read_hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT),
+        );
         const initial_mstatus = readMstatus();
         writeMstatus(initial_mstatus | MSTATUS.MPV);
         const mstatus_with_v = readMstatus();
@@ -418,7 +418,7 @@ pub fn auditCpuFeatures() !void {
 }
 
 pub fn setTimer(stime: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     const pcpu = getCPUContext();
     pcpu.last_timer_val = stime;
 
@@ -431,14 +431,12 @@ pub fn setTimer(stime: u64) void {
 }
 
 pub inline fn readTime() u64 {
-    if (is_test) return test_time;
-    return asm volatile ("rdtime %[ret]"
-        : [ret] "=r" (-> u64),
-    );
+    if (comptime hal.backend == .mock) return test_time;
+    return hal.readTime();
 }
 
 pub inline fn setTp(val: usize) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("mv tp, %[val]"
         :
         : [val] "r" (val),
@@ -446,7 +444,7 @@ pub inline fn setTp(val: usize) void {
 }
 
 pub fn getOnlineCpuCount() u32 {
-    if (is_test) return 1;
+    if (comptime hal.backend != .native) return 1;
     const count = @import("../../../../core/pcore.zig").countOnline();
     return if (count > 0) @as(u32, @intCast(count)) else 1;
 }
@@ -465,17 +463,17 @@ fn finishPowerState(finisher_code: u32, is_reset: bool) noreturn {
 }
 
 pub fn reboot() void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     finishPowerState(SiFiveTest.FINISHER_RESET, true);
 }
 
 pub fn shutdown() void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     finishPowerState(SiFiveTest.FINISHER_PASS, false);
 }
 
 pub fn pause() void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     hw_pause();
 }
 

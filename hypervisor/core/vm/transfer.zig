@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const physmem = @import("../physmem.zig");
+const window = @import("../physmem/window.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const vm = @import("../vm.zig");
 
@@ -130,7 +131,7 @@ pub fn copyToGuest(
             true,
         );
         @memcpy(
-            @as([*]u8, @ptrFromInt(span.hpa))[0..span.max_chunk],
+            window.PhysMem.default.byteSlice(span.hpa, span.max_chunk),
             src[transferred .. transferred + span.max_chunk],
         );
         transferred += span.max_chunk;
@@ -165,7 +166,7 @@ pub fn copyFromGuest(
         );
         @memcpy(
             dst[transferred .. transferred + span.max_chunk],
-            @as([*]const u8, @ptrFromInt(span.hpa))[0..span.max_chunk],
+            window.PhysMem.default.byteSliceConst(span.hpa, span.max_chunk),
         );
         transferred += span.max_chunk;
     }

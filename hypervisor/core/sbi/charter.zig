@@ -43,13 +43,12 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
 
 pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
     const g = vc.getGuest();
-    const eff_mode = guest.containment_mod.effectiveContainmentMode(g);
-    if (eff_mode == .jail or (a1 != 0 and eff_mode != .normal)) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_CHARTER,
-            a1,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SEAL_CHARTER,
+        a1,
+        a1,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -128,12 +127,12 @@ pub fn handleSealCharter(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleRatifyCharter(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.RATIFY_CHARTER,
-            a0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.RATIFY_CHARTER,
+        0,
+        a0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -191,6 +190,7 @@ fn spawnTestSteward(alloc: std.mem.Allocator, root: *Guest) !*Guest {
 test "SBI Diosix Phase 5: Charter sealing, Steward quorum guard, and failover" {
     std.testing.refAllDecls(@This());
     _ = state;
+    _ = state.quorum;
     _ = steward;
     _ = mission;
     const testing = std.testing;

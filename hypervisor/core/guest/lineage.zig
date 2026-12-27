@@ -302,10 +302,8 @@ pub fn createChild(
         {
             return error.QuotaExceeded;
         }
-        const max_del = quota_mod.maxChildPcpuPct(self);
-        const del =
-            @atomicLoad(u32, &self.quotas.delegated_pcpu_pct, .acquire);
-        if (del >= max_del) return error.QuotaExceeded;
+        var p_node = quota_mod.loadPcpuNode(self);
+        const child_pcpu = try quota_mod.pcpu_mod.grantInitialChild(&p_node);
 
         // Hold `self.tree_lock` across handle allocation, device/quota init,
         // parent pointer store, and list insertion so concurrent
@@ -314,10 +312,6 @@ pub fn createChild(
         defer self.tree_lock.unlock(t_flags);
 
         const cid = try allocChildHandleLocked(self, child, false);
-        const pct: u32 = @max(
-            @as(u32, 1),
-            @min(quota_mod.DEFAULT_CHILD_PCPU_QUOTA_PCT, max_del -| del),
-        );
         const pq = &self.quotas;
         const cq = &child.quotas;
         const cur_depth = @atomicLoad(usize, &pq.current_depth, .acquire);
@@ -346,9 +340,19 @@ pub fn createChild(
             @atomicLoad(usize, &pq.max_descendants, .acquire) -| 1,
             .release,
         );
-        @atomicStore(u32, &cq.pcpu_quota_pct, pct, .release);
-        @atomicStore(u32, &cq.committed_pcpu_pct, pct, .release);
-        @atomicStore(u32, &pq.delegated_pcpu_pct, del +| pct, .release);
+        @atomicStore(u32, &cq.pcpu_quota_pct, child_pcpu.quota_pct, .release);
+        @atomicStore(
+            u32,
+            &cq.committed_pcpu_pct,
+            child_pcpu.committed_pct,
+            .release,
+        );
+        @atomicStore(
+            u32,
+            &pq.delegated_pcpu_pct,
+            p_node.delegated_pct,
+            .release,
+        );
         quota_mod.atomicAddUsize(&pq.used_descendants, 1);
         quota_mod.atomicAddUsize(&pq.used_vcpus, num_vcpus);
         child.local_cid = cid;

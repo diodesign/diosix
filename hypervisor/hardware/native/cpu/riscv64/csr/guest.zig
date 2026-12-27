@@ -4,16 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const config = @import("config");
+const hal = @import("../../../../../core/hal.zig");
 const riscv = @import("../mod.zig");
-
-const is_test = builtin.is_test;
-
-pub var mock_vsstatus: u64 = 0;
-pub var mock_sstatus: u64 = 0;
-pub var mock_senvcfg: u64 = 0;
-pub var test_sfence_vma_count = std.atomic.Value(usize).init(0);
 
 // ---- VS-mode (Guest Supervisor) CSRs ----
 // Note: The RISC-V H-extension does not define a separate 0x20a CSR; guest
@@ -28,32 +21,22 @@ pub inline fn writeVsenvcfg(val: u64) void {
 }
 
 pub inline fn readVsstatus() u64 {
-    if (is_test) return mock_vsstatus;
-    return asm volatile ("csrr %[ret], vsstatus"
-        : [ret] "=r" (-> u64),
-    );
+    return hal.readVsstatus();
 }
 
 pub inline fn writeVsstatus(val: u64) void {
-    if (is_test) {
-        mock_vsstatus = val;
-        return;
-    }
-    asm volatile ("csrw vsstatus, %[val]"
-        :
-        : [val] "r" (val),
-    );
+    hal.writeVsstatus(val);
 }
 
 pub inline fn readVsie() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vsie"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVsie(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vsie, %[val]"
         :
         : [val] "r" (val),
@@ -61,14 +44,14 @@ pub inline fn writeVsie(val: u64) void {
 }
 
 pub inline fn readVstvec() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vstvec"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVstvec(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vstvec, %[val]"
         :
         : [val] "r" (val),
@@ -76,14 +59,14 @@ pub inline fn writeVstvec(val: u64) void {
 }
 
 pub inline fn readVsscratch() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vsscratch"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVsscratch(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vsscratch, %[val]"
         :
         : [val] "r" (val),
@@ -91,14 +74,14 @@ pub inline fn writeVsscratch(val: u64) void {
 }
 
 pub inline fn readVsepc() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vsepc"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVsepc(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vsepc, %[val]"
         :
         : [val] "r" (val),
@@ -106,14 +89,14 @@ pub inline fn writeVsepc(val: u64) void {
 }
 
 pub inline fn readVscause() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vscause"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVscause(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vscause, %[val]"
         :
         : [val] "r" (val),
@@ -121,14 +104,14 @@ pub inline fn writeVscause(val: u64) void {
 }
 
 pub inline fn readVstval() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vstval"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVstval(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vstval, %[val]"
         :
         : [val] "r" (val),
@@ -136,14 +119,14 @@ pub inline fn writeVstval(val: u64) void {
 }
 
 pub inline fn readVsatp() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], vsatp"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVsatp(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw vsatp, %[val]"
         :
         : [val] "r" (val),
@@ -151,14 +134,14 @@ pub inline fn writeVsatp(val: u64) void {
 }
 
 pub inline fn readVstimecmp() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], 0x24d"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeVstimecmp(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw 0x24d, %[val]"
         :
         : [val] "r" (val),
@@ -168,32 +151,22 @@ pub inline fn writeVstimecmp(val: u64) void {
 // ---- Physical S-mode (Supervisor) CSRs for non-H fallback ----
 
 pub inline fn readSstatus() u64 {
-    if (is_test) return mock_sstatus;
-    return asm volatile ("csrr %[ret], sstatus"
-        : [ret] "=r" (-> u64),
-    );
+    return hal.readSstatus();
 }
 
 pub inline fn writeSstatus(val: u64) void {
-    if (is_test) {
-        mock_sstatus = val;
-        return;
-    }
-    asm volatile ("csrw sstatus, %[val]"
-        :
-        : [val] "r" (val),
-    );
+    hal.writeSstatus(val);
 }
 
 pub inline fn readSie() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], sie"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeSie(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw sie, %[val]"
         :
         : [val] "r" (val),
@@ -201,14 +174,14 @@ pub inline fn writeSie(val: u64) void {
 }
 
 pub inline fn readStvec() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], stvec"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeStvec(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw stvec, %[val]"
         :
         : [val] "r" (val),
@@ -216,14 +189,14 @@ pub inline fn writeStvec(val: u64) void {
 }
 
 pub inline fn readSscratch() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], sscratch"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeSscratch(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw sscratch, %[val]"
         :
         : [val] "r" (val),
@@ -231,14 +204,14 @@ pub inline fn writeSscratch(val: u64) void {
 }
 
 pub inline fn readSepc() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], sepc"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeSepc(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw sepc, %[val]"
         :
         : [val] "r" (val),
@@ -246,14 +219,14 @@ pub inline fn writeSepc(val: u64) void {
 }
 
 pub inline fn readScause() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], scause"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeScause(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw scause, %[val]"
         :
         : [val] "r" (val),
@@ -261,14 +234,14 @@ pub inline fn writeScause(val: u64) void {
 }
 
 pub inline fn readStval() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], stval"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeStval(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw stval, %[val]"
         :
         : [val] "r" (val),
@@ -276,14 +249,14 @@ pub inline fn writeStval(val: u64) void {
 }
 
 pub inline fn readSatp() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], satp"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeSatp(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw satp, %[val]"
         :
         : [val] "r" (val),
@@ -291,14 +264,14 @@ pub inline fn writeSatp(val: u64) void {
 }
 
 pub inline fn readStimecmp() u64 {
-    if (is_test) return 0;
+    if (comptime hal.backend != .native) return 0;
     return asm volatile ("csrr %[ret], 0x14d"
         : [ret] "=r" (-> u64),
     );
 }
 
 pub inline fn writeStimecmp(val: u64) void {
-    if (is_test) return;
+    if (comptime hal.backend != .native) return;
     asm volatile ("csrw 0x14d, %[val]"
         :
         : [val] "r" (val),
@@ -306,29 +279,15 @@ pub inline fn writeStimecmp(val: u64) void {
 }
 
 pub inline fn readSenvcfg() u64 {
-    if (is_test) return mock_senvcfg;
-    return asm volatile ("csrr %[ret], 0x10a"
-        : [ret] "=r" (-> u64),
-    );
+    return hal.readSenvcfg();
 }
 
 pub inline fn writeSenvcfg(val: u64) void {
-    if (is_test) {
-        mock_senvcfg = val;
-        return;
-    }
-    asm volatile ("csrw 0x10a, %[val]"
-        :
-        : [val] "r" (val),
-    );
+    hal.writeSenvcfg(val);
 }
 
 pub inline fn sfenceVma() void {
-    if (is_test) {
-        _ = test_sfence_vma_count.fetchAdd(1, .acq_rel);
-        return;
-    }
-    asm volatile ("sfence.vma");
+    hal.sfenceVma();
 }
 
 // ---- Bulk GuestState Hardware Save / Restore Helpers ----
@@ -406,15 +365,11 @@ pub fn restoreSState(gs: *const riscv.GuestState) void {
 
 test "guest CSR save/restore helpers in test mode" {
     std.testing.refAllDecls(@This());
-    mock_vsstatus = 0;
-    mock_sstatus = 0;
-    mock_senvcfg = 0;
+    hal.mock.reset();
     const saved_sm = riscv.riscv_supports_smstateen;
     const saved_se = riscv.riscv_supports_senvcfg;
     defer {
-        mock_vsstatus = 0;
-        mock_sstatus = 0;
-        mock_senvcfg = 0;
+        hal.mock.reset();
         riscv.riscv_supports_smstateen = saved_sm;
         riscv.riscv_supports_senvcfg = saved_se;
     }
@@ -426,11 +381,11 @@ test "guest CSR save/restore helpers in test mode" {
     riscv.riscv_supports_smstateen = false;
     riscv.riscv_supports_senvcfg = true;
     restoreVsState(&gs);
-    try std.testing.expectEqual(@as(u64, 0xdead_beef), mock_vsstatus);
+    try std.testing.expectEqual(@as(u64, 0xdead_beef), hal.mock.state.vsstatus);
     if (!config.legacy_cpu) {
         try std.testing.expectEqual(
             riscv.VSENVCFG_GUEST_SAFE_MASK,
-            mock_senvcfg,
+            hal.mock.state.senvcfg,
         );
     }
 
@@ -444,13 +399,13 @@ test "guest CSR save/restore helpers in test mode" {
         );
     }
 
-    // When senvcfg is unsupported, hardware mock_senvcfg is left untouched.
-    mock_senvcfg = 0;
+    // When senvcfg is unsupported, hardware senvcfg is left untouched.
+    hal.mock.state.senvcfg = 0;
     riscv.riscv_supports_senvcfg = false;
     gs.vsstatus = 0xcafe_babe;
     restoreSState(&gs);
-    try std.testing.expectEqual(@as(u64, 0xcafe_babe), mock_sstatus);
-    try std.testing.expectEqual(@as(u64, 0), mock_senvcfg);
+    try std.testing.expectEqual(@as(u64, 0xcafe_babe), hal.mock.state.sstatus);
+    try std.testing.expectEqual(@as(u64, 0), hal.mock.state.senvcfg);
 
     var saved_s: riscv.GuestState = std.mem.zeroes(riscv.GuestState);
     saveSState(&saved_s);

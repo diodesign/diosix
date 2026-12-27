@@ -361,6 +361,25 @@ pub fn computeParentAvailRamPages(
     return ceil_max -| (own_used +| other_com);
 }
 
+pub fn loadPcpuNode(g: *const guest_mod.Guest) quota_mod.pcpu_mod.PcpuNode {
+    const q = &g.quotas;
+    return .{
+        .quota_pct = @atomicLoad(u32, &q.pcpu_quota_pct, .acquire),
+        .committed_pct = @atomicLoad(u32, &q.committed_pcpu_pct, .acquire),
+        .delegated_pct = @atomicLoad(u32, &q.delegated_pcpu_pct, .acquire),
+    };
+}
+
+pub fn storePcpuNode(
+    g: *guest_mod.Guest,
+    node: quota_mod.pcpu_mod.PcpuNode,
+) void {
+    const q = &g.quotas;
+    @atomicStore(u32, &q.pcpu_quota_pct, node.quota_pct, .release);
+    @atomicStore(u32, &q.committed_pcpu_pct, node.committed_pct, .release);
+    @atomicStore(u32, &q.delegated_pcpu_pct, node.delegated_pct, .release);
+}
+
 /// Atomically claims `self`'s committed pCPU and RAM quotas from its true
 /// current parent under `p.quota_lock -> self.quota_lock`, retrying if
 /// Standby Root failover reparents `self` concurrently. Returns a refcounted
@@ -376,14 +395,16 @@ pub fn reclaimCommittedFromParent(self: *guest_mod.Guest) ?*guest_mod.Guest {
             p.releaseRef();
             continue;
         }
-        const my_pcpu = @atomicRmw(
+        var p_node = quota_mod.loadPcpuNode(p);
+        var s_node = quota_mod.loadPcpuNode(self);
+        quota_mod.pcpu_mod.reclaimChild(&p_node, &s_node);
+        quota_mod.storePcpuNode(self, s_node);
+        @atomicStore(
             u32,
-            &self.quotas.committed_pcpu_pct,
-            .Xchg,
-            0,
-            .acq_rel,
+            &p.quotas.delegated_pcpu_pct,
+            p_node.delegated_pct,
+            .release,
         );
-        @atomicStore(u32, &self.quotas.pcpu_quota_pct, 0, .release);
         const my_com = @atomicRmw(
             usize,
             &self.quotas.committed_ram_pages,
@@ -391,7 +412,6 @@ pub fn reclaimCommittedFromParent(self: *guest_mod.Guest) ?*guest_mod.Guest {
             0,
             .acq_rel,
         );
-        atomicSubSatU32(&p.quotas.delegated_pcpu_pct, my_pcpu);
         atomicSubSatUsize(&p.quotas.delegated_ram_pages, my_com);
         self.quota_lock.unlock(s_ql);
         p.quota_lock.unlock(p_ql);

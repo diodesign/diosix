@@ -31,6 +31,7 @@ pub const DepKind = enum {
     shim,
     ctl,
     libdiosix,
+    models,
 };
 
 pub const ProofEntry = struct {
@@ -195,7 +196,8 @@ pub fn verifyProofModel(
     var scans: StrMap(FileScan) = .empty;
     for (try sortedKeys(arena, proof_sources)) |f_path| {
         const src = proof_sources.get(f_path).?;
-        const scan = try ast.scanProofAst(gpa, s, f_path, src);
+        const is_model = hasSubdir(manifest.proofs_root, f_path, MODELS_SUBDIR);
+        const scan = try ast.scanProofAst(gpa, s, f_path, is_model, src);
         try scans.put(arena, f_path, scan);
         if (isProofZigFile(manifest.proofs_root, f_path) and
             !expected_by_root.contains(f_path))

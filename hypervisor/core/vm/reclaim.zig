@@ -244,7 +244,7 @@ fn unmapNonRamTreeLocked(
         }
         const hpa = sv39x4.pteToHpa(pte);
         const span = if (level == 1) sv39x4.MEGAPAGE_SIZE else physmem.PageSize;
-        if (hpa < physmem.getRamBase() or physmem.isMmio(hpa, span)) {
+        if (physmem.isMmio(hpa, span) or !physmem.isRam(hpa, span)) {
             const pages: usize = if (level == 1) sv39x4.MEGAPAGE_PAGES else 1;
             if (!deferReclaimLeaf(pt, hpa, pages, batch)) {
                 incomplete.* = true;

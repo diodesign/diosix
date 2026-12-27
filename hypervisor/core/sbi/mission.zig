@@ -84,12 +84,12 @@ fn passesMissionQuorum(
 }
 
 fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_MISSION,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SEAL_MISSION,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -176,12 +176,12 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
         queryMissionState(vc, ctx, g, a0);
         return;
     }
-    if (guest.containment_mod.effectiveContainmentMode(g) != .normal) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_MISSION,
-            a1,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.SEAL_MISSION,
+        a1,
+        a1,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }
@@ -409,12 +409,12 @@ pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
 
 pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
     const g = vc.getGuest();
-    if (guest.containment_mod.effectiveContainmentMode(g) == .jail) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.VOTE_MISSION,
-            0,
-        );
+    if (!guest.containment_mod.enforceDiosixCall(
+        g,
+        interface.DIOSIX.VOTE_MISSION,
+        0,
+        0,
+    )) {
         reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     }

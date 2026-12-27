@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug = @import("../../../../../core/debug.zig");
+const hal = @import("../../../../../core/hal.zig");
 const passthrough = @import("../../../../../core/passthrough.zig");
 const riscv = @import("../mod.zig");
 const xint = @import("../xint.zig");
@@ -375,7 +376,7 @@ test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     vc.pending_fence_i.store(true, .release);
     vcore.test_hfence_vvma_count = 0;
     vcore.test_fence_i_count = 0;
-    riscv.csr.test_hfence_gvma_all_count = 0;
+    hal.mock.state.hfence_gvma_all_count.store(0, .release);
     const next_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
     pcpu.markGstageDirty();
 
@@ -388,19 +389,19 @@ test "DSX-074 & DSX-006: MSIP services RFENCE with IPI and Stage-2 ack" {
     try testing.expectEqual(@as(usize, 1), vcore.test_fence_i_count);
     try testing.expectEqual(
         @as(usize, 1),
-        riscv.csr.test_hfence_gvma_all_count,
+        hal.mock.state.hfence_gvma_all_count.load(.acquire),
     );
     try testing.expectEqual(next_gen, pcore.getTlbAckGen(pcpu).load(.acquire));
 
     // Non-H-extension MSIP must also advance tlb_ack_gen and execute sfence.
-    riscv.csr.test_misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
-    const sf_before = riscv.guest_csr.test_sfence_vma_count.load(.acquire);
+    hal.mock.state.misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
+    const sf_before = hal.mock.state.sfence_vma_count.load(.acquire);
     const non_h_gen = pcore.tlb_shootdown_gen.fetchAdd(1, .acq_rel) + 1;
     pcpu.markGstageDirty();
     handleSoftwareInterrupt(pcpu);
     try testing.expectEqual(non_h_gen, pcore.getTlbAckGen(pcpu).load(.acquire));
     try testing.expect(
-        riscv.guest_csr.test_sfence_vma_count.load(.acquire) > sf_before,
+        hal.mock.state.sfence_vma_count.load(.acquire) > sf_before,
     );
 }
 

@@ -6,6 +6,7 @@
 const std = @import("std");
 const emulation = @import("emulation");
 const debug = @import("../../../../../core/debug.zig");
+const hal = @import("../../../../../core/hal.zig");
 const interface = @import("interface").riscv;
 const riscv = @import("../mod.zig");
 const sv39x4 = @import("../sv39x4.zig");
@@ -303,7 +304,7 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
         g.consumeQuota(mapped_pages, 0);
     }
 
-    if (g.vmid != 0 and riscv.csr.hgatp_vmid_max > 0) {
+    if (g.vmid != 0 and hal.getHgatpVmidMax() > 0) {
         if (mapped_pages > 1) {
             riscv.hfenceGvmaVmid(g.vmid);
         } else {

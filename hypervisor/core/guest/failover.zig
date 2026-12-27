@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
+const hal = @import("../hal.zig");
 const atomic = @import("../atomic.zig");
 const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
@@ -29,7 +29,7 @@ fn hasAnyActiveVcore(self: *guest_mod.Guest) bool {
     while (it) |node| : (it = node.next) {
         const vc = node.contents;
         if (vc.getState() != .stopped) return true;
-        if (!builtin.is_test and
+        if (hal.backend == .native and
             (vc.getRunningCpu() != null or
                 @atomicLoad(bool, &vc.is_queued, .acquire)))
         {
@@ -284,20 +284,16 @@ pub fn promoteStandbyRoot(
                 old_root.quota_lock.unlock(oq);
             }
             @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
+            var old_node = quota_mod.loadPcpuNode(old_root);
+            var stby_node = quota_mod.loadPcpuNode(standby);
+            quota_mod.pcpu_mod.promoteStandbyRoot(&old_node, &stby_node);
+            quota_mod.storePcpuNode(old_root, old_node);
+            quota_mod.storePcpuNode(standby, stby_node);
             const oqu = &old_root.quotas;
             const squ = &standby.quotas;
-            const stby_pcpu = @atomicRmw(
-                u32,
-                &squ.committed_pcpu_pct,
-                .Xchg,
-                0,
-                .acq_rel,
-            );
-            quota_mod.atomicSubSatU32(&oqu.delegated_pcpu_pct, stby_pcpu);
             @atomicStore(usize, &squ.current_depth, 0, .release);
             copyAtomicUsize(&squ.max_ram_pages, &oqu.max_ram_pages);
             copyAtomicUsize(&squ.max_vcpus, &oqu.max_vcpus);
-            @atomicStore(u32, &squ.pcpu_quota_pct, 100, .release);
             copyAtomicUsize(&squ.max_child_depth, &oqu.max_child_depth);
             copyAtomicUsize(&squ.max_descendants, &oqu.max_descendants);
         }
@@ -401,8 +397,7 @@ pub fn promoteStandbyRoot(
                     @atomicStore(GuestPtr, &child.parent, standby, .release);
                     const cqu = &child.quotas;
                     const squ = &standby.quotas;
-                    ch_pcpu =
-                        @atomicLoad(u32, &cqu.committed_pcpu_pct, .acquire);
+                    ch_pcpu = quota_mod.reparentChildPcpu(standby, child);
                     ch_ram =
                         @atomicLoad(usize, &cqu.committed_ram_pages, .acquire);
                     ch_desc =
@@ -410,7 +405,6 @@ pub fn promoteStandbyRoot(
                     ch_vcpus = @atomicLoad(usize, &cqu.used_vcpus, .acquire);
                     ch_used_ram =
                         @atomicLoad(usize, &cqu.used_ram_pages, .acquire);
-                    quota_mod.atomicAddU32(&squ.delegated_pcpu_pct, ch_pcpu);
                     quota_mod.atomicAddUsize(&squ.delegated_ram_pages, ch_ram);
                     quota_mod.atomicAddUsize(&squ.used_descendants, ch_desc);
                     quota_mod.atomicAddUsize(&squ.used_vcpus, ch_vcpus);
