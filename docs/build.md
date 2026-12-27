@@ -15,9 +15,10 @@ debugger (GDB) through QEMU.
 
 ### Host build machine dependencies
 
-To build Diosix on a Linux build machine, install Zig 0.17.0 or later, Git 2.54
-or later, QEMU 10.0 or later (for emulated runs), and standard Buildroot host
-packages.
+To build Diosix on a Linux build machine, install Zig 0.17.0 or later, the C
+bounded model checker (CBMC) 6.8.0 or later with `goto-cc` (for mandatory
+`ziguard` formal verification), Git 2.54 or later, QEMU 10.0 or later (for
+emulated runs), and standard Buildroot host packages.
 
 On Debian or Ubuntu (such as Ubuntu 26.04 LTS):
 
@@ -30,12 +31,18 @@ sudo apt install -y \
     qemu-system-riscv rsync u-boot-tools unzip util-linux wget xz-utils
 ```
 
+Ubuntu 26.04 LTS `apt` ships CBMC 6.6.0, which is below `ziguard`'s `6.8.0`
+minimum. Build pinned CBMC 6.8.0 from source using the recipe in
+[`ubuntu-26.04.Dockerfile`](../dockerfiles/ubuntu-26.04.Dockerfile) (see
+[Formal verification requirements](#formal-verification-requirements)) or run
+inside the provided Docker builder containers.
+
 On Fedora (such as Fedora 44):
 
 ```bash
 sudo dnf group install -y development-tools
 sudo dnf install -y \
-    bc bison cpio dosfstools e2fsprogs elfutils-libelf-devel fakeroot \
+    bc bison cbmc cpio dosfstools e2fsprogs elfutils-libelf-devel fakeroot \
     file findutils flex gawk gcc-c++ git llvm mtools openssh-clients \
     openssl-devel perl-English perl-ExtUtils-MakeMaker perl-FindBin \
     perl-IPC-Cmd perl-Thread-Queue perl-open procps-ng python3 \
@@ -43,27 +50,34 @@ sudo dnf install -y \
     qemu-system-riscv rsync uboot-tools unzip util-linux wget which xz
 ```
 
-`fakeroot` builds root-owned ext4 staging images without host root privileges,
-`llvm` provides `llvm-objdump` for machine-mode stack-frame audits, and
-`python3-cryptography` powers end-to-end post-quantum cryptography (PQC) tests.
+`cbmc` provides CBMC 6.8.0 or later and `goto-cc` required by mandatory formal
+verification, `fakeroot` builds root-owned ext4 staging images without host
+root privileges, `llvm` provides `llvm-objdump` for machine-mode stack-frame
+audits, and `python3-cryptography` powers end-to-end post-quantum cryptography
+(PQC) tests.
 
 ### Containerized builds with Docker
 
 If you want a self-contained build environment without installing packages on
 your build machine, use the digest-pinned (`@sha256:`) Dockerfiles in
-`dockerfiles/`, which verify the Zig 0.17.0 toolchain with SHA-256 and build as
-non-root `USER builder`:
+`dockerfiles/`, which verify the Zig 0.17.0 toolchain with SHA-256, ship CBMC
+6.8.0 or later, pre-fetch pinned `ziguard` (`v26.2.0`) into `/opt/zig-pkgs`,
+and build as non-root `USER builder`:
 
 ```bash
 # Build the Ubuntu 26.04 LTS or Fedora 44 container image
 docker build -f dockerfiles/ubuntu-26.04.Dockerfile -t diosix-ubuntu .
 docker build -f dockerfiles/fedora-44.Dockerfile -t diosix-fedora .
 
-# Compile the hypervisor and root VM inside the container
-docker run -it --rm diosix-ubuntu ./scripts/build.sh
+# Compile the hypervisor and root VM (Zig resolves packages offline from
+# /opt/zig-pkgs; initial Buildroot Linux and Alpine fetches need network access)
+docker run -it --rm diosix-ubuntu ./scripts/build.sh --system /opt/zig-pkgs
 
-# Run the unit test suite inside the container
-docker run -it --rm diosix-ubuntu ./scripts/build.sh test --summary all
+# Run unit tests and full formal verification offline inside the container
+docker run -it --rm --network none diosix-ubuntu \
+    ./scripts/build.sh test --summary all --system /opt/zig-pkgs
+docker run -it --rm --network none diosix-ubuntu \
+    ./scripts/build.sh verify-full --summary all --system /opt/zig-pkgs
 ```
 
 ### Reproducible metadata and userland hardening
@@ -87,10 +101,14 @@ Zig:
 
 | Command | Description |
 | :--- | :--- |
-| `./scripts/build.sh` | Compiles `libdiosix`, userland tools, the guest shim, the unified Alpine `diosix-node.elf` image, and the M-mode hypervisor binary (pass `-Dedition` set to `core`, `swarm`, or `personal` to pick an edition, or `-Dextra-guests=true` for optional `linux-cli.elf`). |
+| `./scripts/build.sh` | Compiles `libdiosix`, userland tools, the guest shim, the unified Alpine `diosix-node.elf` image, and the M-mode hypervisor binary gated on `verify-fast` (pass `-Dedition` set to `core`, `swarm`, or `personal` to pick an edition, or `-Dextra-guests=true` for optional `linux-cli.elf`). |
 | `./scripts/build.sh sdk` | Cross-compiles `libdiosix.a`, `libdiosix.so`, `diosix.h`, and `diosix.pc` into `zig-out/sdk-riscv64/`. |
-| `./scripts/build.sh test --summary all` | Runs all host-native unit test suites and verifies the feature graph, Markdown links, and support matrix. |
-| `./scripts/build.sh features` | Verifies the feature graph and Markdown links and regenerates `docs/support-matrix.md`. |
+| `./scripts/build.sh test --summary all` | Runs all host-native unit test suites, runs Tier-1 `verify-fast` proofs, and verifies the feature graph, proof registry, Markdown links, and support matrix. |
+| `./scripts/build.sh verify-preflight` | Verifies CBMC (`>= 6.8.0`) and `goto-cc` versions and executes the three-harness negative-control canary. |
+| `./scripts/build.sh verify-fast` | Runs cached Tier-1 formal verification proofs in `Debug` mode (automatically gates default install and `test`). |
+| `./scripts/build.sh verify-full` | Runs all Tier-1 and Tier-2 formal proofs in both `Debug` and `ReleaseSafe` modes and writes `zig-out/verify/VERIFY-REPORT.json` (`./scripts/build.sh verify` is an alias). |
+| `./scripts/build.sh verify-proof -Dproof=<id>` | Runs a single proof entry from `build/proofs.zon` interactively (append `-- --filter <fn>` to run one harness). |
+| `./scripts/build.sh features` | Verifies the feature graph, proof registry, and Markdown links and regenerates `docs/support-matrix.md`. |
 | `./scripts/build.sh test-integration` | Builds the system and runs the live 4-hart QEMU integration suite. |
 | `./scripts/build.sh guest-cli` | Compiles the optional `linux-cli.elf` Buildroot CLI guest image on demand. |
 | `./scripts/build.sh run` | Builds and boots Diosix headless (`zig-out/serial.log`), waits for SSH on `2222`, and attaches automatically. |
@@ -157,7 +175,48 @@ All active Zig `-D` build options (in addition to the eight
 | `-Dguest-profile=<profile>` | `node` | Guest Buildroot profile (`node`, `minimal`, or `cli`; `riscv32` `minimal` omits Dropbear SSH). |
 | `-Dguest-config=<path>` | Unset | Explicit Buildroot defconfig path overriding `-Dguest-arch` and `-Dguest-profile`. |
 | `-Ddriver-ns16550`, `-Ddriver-clint`, `-Ddriver-sifive-test` | `true` | Compile-time toggles for the built-in M-mode NS16550 universal asynchronous receiver-transmitter (UART), core-local interruptor (CLINT) timer, and SiFive test reset drivers. |
+| `-Dproof=<id>` | Unset | Selects a single proof entry from `build/proofs.zon` when running `./scripts/build.sh verify-proof`. |
 | `-Dswarm=<dir>`, `-Dswarm-out=<path>` | Unset | Source bundle directory and output hybrid GPT image path for `./scripts/build.sh swarm-image`. |
+
+---
+
+## Formal verification requirements
+
+Diosix integrates pinned `ziguard` (`v26.2.0` in `build.zig.zon`) and CBMC
+6.8.0 or later as a mandatory, fail-closed part of the build pipeline. Both
+`cbmc` and `goto-cc` must be present on `PATH` for default builds, unit tests,
+and releases:
+
+* On Fedora 44, install `cbmc` directly from the distribution repository
+  (`sudo dnf install -y cbmc`), which ships CBMC 6.8.0 or later alongside
+  `goto-cc`.
+* On Ubuntu 26.04 LTS, the system `apt` package ships CBMC 6.6.0, which is
+  below `ziguard`'s `6.8.0` minimum; build pinned CBMC 6.8.0 from source using
+  the multi-stage recipe in
+  [`ubuntu-26.04.Dockerfile`](../dockerfiles/ubuntu-26.04.Dockerfile) or run
+  inside the Ubuntu or Fedora Docker builder images.
+* Both Dockerfiles pre-populate `/opt/zig-pkgs` with the verified `ziguard`
+  package so Zig-only targets (`test`, `verify-fast`, `verify-full`, `sdk`, and
+  `host-ctl`) run completely offline with
+  `docker run --network none ... --system /opt/zig-pkgs`. Full hypervisor and
+  root VM builds still need network access (or a pre-populated Buildroot cache)
+  on a cold container to fetch Buildroot, Linux, and Alpine sources.
+* Default builds (`./scripts/build.sh`) and unit tests
+  (`./scripts/build.sh test`) automatically run `verify-preflight` and cached
+  Tier-1 `verify-fast` proofs. `./scripts/build.sh release` and continuous
+  integration (CI) workflows gate on `verify-full` and package
+  `zig-out/verify/VERIFY-REPORT.json`.
+* To keep parallel CBMC solver jobs within host memory limits,
+  `./scripts/build.sh` automatically sets Zig's `--maxrss` budget to 65 percent
+  of effective host or cgroup RAM when neither `--maxrss` nor `-j` is passed
+  (overrideable with `DIOSIX_MAXRSS` or an explicit `--maxrss <size>` flag).
+  `./scripts/build.sh` unconditionally rejects `--skip-oom-steps` so memory
+  pressure fails closed instead of silently skipping formal proofs.
+* For local co-development against a sibling `ziguard` checkout, set
+  `DIOSIX_ZIGUARD_FORK=/path/to/ziguard`. `./scripts/build.sh` ignores this
+  variable whenever `CI` or `GITHUB_ACTIONS` is set or when running `release`,
+  and `scripts/package_release.sh` rejects it fail-closed so CI and release
+  builds always verify against the hash-pinned `build.zig.zon` dependency.
 
 ---
 
@@ -165,13 +224,15 @@ All active Zig `-D` build options (in addition to the eight
 
 ### Declarative build configuration
 
-Diosix keeps repository layout, feature-to-documentation mappings, and hardware
-sizing defaults in declarative files outside the build logic:
+Diosix keeps repository layout, feature-to-documentation mappings, formal proof
+declarations, and hardware sizing defaults in declarative files outside the
+build logic:
 
 | File | Permissions | Purpose |
 | :--- | :--- | :--- |
 | [`build/layout.zon`](../build/layout.zon) | `0644` | Module roots, assembly source paths, and unit test suite definitions read by `build.zig`. |
 | [`build/features.zon`](../build/features.zon) | `0644` | Directed feature graph mapping every tracked file from the M-mode entry point and build graph to its callers and documentation headings. |
+| [`build/proofs.zon`](../build/proofs.zon) | `0644` | Declarative formal verification registry listing minimum CBMC version, proof roots, tiers, unwind bounds, memory budgets, and expected harnesses. |
 | [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware sizing, emulation limits, and Debug telemetry defaults parsed at compile time. |
 
 All eight `boot/hypervisor.conf` keys can be overridden per build via either a
@@ -196,6 +257,8 @@ variables so automated workflows do not modify tracked files:
 | Variable | Consumer | Purpose |
 | :--- | :--- | :--- |
 | `DIOSIX_INCLUDE_BUILD_HOST=1`, `DIOSIX_BUILD_USER`, `DIOSIX_BUILD_HOSTNAME`, `DIOSIX_BUILD_DATE`, `SOURCE_DATE_EPOCH` | `scripts/build.sh` | Controls reproducible build metadata (scrubbed by default). |
+| `DIOSIX_MAXRSS` | `scripts/build.sh` | Overrides the default 65 percent host/cgroup resident set size (RSS) memory cap passed as Zig `--maxrss` for parallel builds and CBMC runs. |
+| `DIOSIX_ZIGUARD_FORK` | `scripts/build.sh`, `scripts/package_release.sh` | Local developer override passing `--fork=<path>` for co-developing a sibling `ziguard` checkout (ignored in CI and rejected fail-closed during `release` packaging). |
 | `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` | `scripts/create_storage_disk.sh` | Opts in to staging build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys into `dev` `storage.img` (default `0`). |
 | `DIOSIX_ALLOW_UNVERIFIED_ISO=1` | `scripts/create_storage_disk.sh` | Overrides catalog SHA-256 verification when staging custom `.iso` files from `zig-out/dl/`. |
 | `DIOSIX_SKIP_LIVE_BUILD=1` | `scripts/package_release.sh` | Reuses an existing `zig-out/diosix-live-riscv64.img` during release packaging. |

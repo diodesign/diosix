@@ -873,6 +873,99 @@ operations end to end, see the `sec-sibling-ctf`, `sec-nist-beacon`, and
 
 ---
 
+## Formal verification and assurance
+
+Diosix enforces mandatory, fail-closed bounded model checking using pinned
+`ziguard` (`v26.2.0`) and the C bounded model checker (CBMC) 6.8.0 or later
+over production Zig code. Default hypervisor installs and unit tests gate on
+the Tier-1 `verify-fast` suite, while `verify-full` (and release and continuous
+integration builds) verifies every Tier-1 and Tier-2 proof in both `Debug` and
+`ReleaseSafe` modes and emits a machine-readable `VERIFY-REPORT.json` receipt.
+Preflight checks verify the CBMC and `goto-cc` versions and execute a
+three-harness negative-control canary so toolchain regressions fail closed
+rather than passing vacuously.
+
+### Verified invariants
+
+Each proof harness validates named invariants tagged with `INV-<SUB>-<NNN>`
+identifiers enforced by an abstract syntax tree (AST) anti-vacuity scanner. The
+table below maps every currently proven invariant to its production scope (see
+[`README.md`](../proofs/README.md) for per-harness details and
+[Feature and support matrix](support-matrix.md) for per-feature verification
+status):
+
+| Invariant ID | Subsystem | Proven safety or security property |
+| :--- | :--- | :--- |
+| `INV-ABI-001` | SBI governance | Charter ratification argument packing round-trips all valid fields and rejects reserved bits or unknown opcodes. |
+| `INV-ABI-002` | SBI containment and traps | Containment mode decoding fails closed to `.jail` on unknown bytes, and RISC-V trap cause decoding is total across all machine words. |
+| `INV-QUO-001` | Shared quota math | Physical CPU (pCPU) delegation ceiling math never overflows across all `u32` inputs, enforces the 90 percent cap monotonically, and conserves retained shares. |
+| `INV-QUO-002` | M-mode guest quotas | Hierarchical pCPU delegation, self-reduction, reclaim, and standby failover reparenting preserve conservation and never inflate parent ceilings (1-induction). |
+| `INV-MEM-001` | Physical memory regions | Physical region end addresses saturate without wrapping, and region overlap is symmetric, false for zero-size spans, and matches exact interval intersection. |
+| `INV-MEM-002` | Foreign child RAM mapping | Foreign-map apertures stay aligned, inside the 256 MiB window, and disjoint from parent RAM; 2-hart and 3-hart revocation interleaving guarantees zero live aliases once sealed or started, including reverse-order barrier handoff. |
+| `INV-MMU-001` | Stage-2 Sv39x4 encoding | Page table entry (PTE) HPA conversions round-trip 56-bit aligned addresses, index extraction stays in bounds, and `hgatp` bitfields never overlap. |
+| `INV-MMU-002` | Stage-2 `mapPage` shields | `PageTable.mapPage` unconditionally blocks hypervisor carveouts and all six host-critical MMIO categories, restricts untrusted mappings strictly to valid RAM banks (blocking inter-bank holes), forbids silent overwrites, and stays clean on out-of-memory failures. |
+| `INV-MMU-003` | Stage-2 megapage overlap | `PageTable.mapPage` handles covering L1 megapages idempotently on exact matches, rejects HPA or permission mismatches without mutating leaves, and rejects corrupted L2 leaves. |
+| `INV-PMP-001` | RV64 PMP encoder and shield | PMP region validation enforces RV64 54-bit `pmpaddr` bounds (`PA[55:2]`), rejects reserved `W=1, R=0` encodings, orders deny entries before allow entries, fails closed on unencodable or overflowing deny spans, and matches hardware programming. |
+| `INV-VMD-001` | Hardware virtual machine identifier (VMID) allocator | VMID allocation permanently reserves VMID 0, clamps to hardware width, rolls over across bitmap words cleanly, and completes local `hfence.gvma` and remote TLB shootdowns before releasing the bitmap bit. |
+| `INV-HAL-001` | M-mode hardware abstraction layer (HAL) proof backend | Every verified hardware path balances IRQ disable and restore nesting depths and returns to a quiescent state without self-deadlocking spinlocks. |
+| `INV-CNT-001` | Containment SBI policy | Central Diosix SBI containment fails closed on unknown function IDs, enforces monotonic restrictions across modes, and prevents self-downgrades or weakening children below caller mode. |
+| `INV-CNT-002` | Ancestor containment walk | Comptime-generic lineage walking balances acquired references on every exit path, fails closed to `.jail` on cycles, depth limits, or dying ancestors, and decouples jailed sealed root VMs from subtrees. |
+| `INV-GOV-001` | Charter quorum and sealing | Quorum tables validate steward CIDs in `[2, 64)`, prevent duplicate-steward amplification, enforce strict `(target_cid, op, aux_cid)` scoping, consume votes single-use, and clear pending votes on both charter and mission sealing. |
+| `INV-EMU-001` | RV32 instruction decoders | Compressed and 32-bit RISC-V instruction decoding never panics across all bit patterns, preserves valid lengths, rejects zero halfwords, and sign-extends immediates safely. |
+| `INV-SHIM-001` | Guest bootloader ELF loader | Kernel format detection and ELF64 segment loading stay inside destination bounds, avoid panics, and require executable loadable entry points. |
+| `INV-SHIM-002` | Guest bootloader FDT checks | FDT header size validation and bounded device tree blob (DTB) span checks never overflow and remain within guest RAM and patch bounds. |
+| `INV-DNS-001` | DNS upstream filtering | Upstream resolver validation rejects unspecified, multicast, reserved, link-local, IMDS, disallowed loopback, and self-loop addresses. |
+| `INV-DNS-002` | DNS domain policy | Domain matching fails closed on bare wildcards and empty inputs, enforces strict dot label boundaries against suffix spoofing, and never accesses out of bounds. |
+| `INV-BRK-001` | Lifecycle broker validation | Target name validation rejects empty, overlong, numeric, dash-prefixed, reserved, and control-byte names, and inspection classification never elevates board commands. |
+
+### Verification TCB and modeling assumptions
+
+Bounded proofs eliminate whole classes of arithmetic, memory, and state-machine
+defects, but every assurance claim rests on an explicit verification TCB:
+
+* Proofs compile production Zig code through Zig's C backend (`-ofmt=c`) into
+  `goto-cc` and CBMC in both `Debug` and `ReleaseSafe` modes using 64-bit
+  little-endian application binary interface (ABI) layouts.
+* M-mode hardware and physical-memory proofs run against a compile-time
+  selected HAL proof backend (which symbolizes hardware capabilities and
+  unwritten control and status registers) and a bounded `SparseFrame`
+  physical-memory window that tracks table allocations and catches
+  use-after-free bugs without leaking any proof code into production `vmdiosix`
+  binaries.
+* CBMC models atomics under sequential consistency, so symmetric
+  multiprocessing (SMP) concurrency properties rely on explicit bounded
+  multi-hart interleaving harnesses (`proofs/models/interleave.zig`) and manual
+  weak-memory ordering review rather than automatic relaxed-memory checking.
+* Loops are bounded by per-proof `--unwind` limits with
+  `--unwinding-assertions` enabled, so any reachable execution exceeding the
+  unwind bound fails verification loudly rather than passing silently.
+* Zig's C backend initializes `undefined` locals to concrete `0xaa` bytes and
+  omits runtime enum-tag and narrowing error-cast checks; harnesses explicitly
+  symbolize all inputs with `ziguard.any*` and production code uses checked
+  helpers such as `std.enums.fromInt`.
+
+### Four-stage verification roadmap
+
+1. Stage 1 (implemented): Mandatory pinned `ziguard v26.2.0` and CBMC 6.8.0
+   build integration, preflight negative-control canary, AST anti-vacuity
+   enforcement, verification-report receipts, and pure-boundary ABI, decoder,
+   bootloader, DNS, and lifecycle-broker proofs.
+2. Stage 2 (implemented): Three-backend compile-time HAL (`native`, `mock`, and
+   `proof`), zero-sized typed physical-memory window, and core M-mode TCB
+   proofs covering Sv39x4 shields, RV64 PMP encoding and fail-closed shields,
+   VMID shootdown ordering, hierarchical pCPU quota induction, containment
+   policy and ancestor walks, foreign-map revocation interleaving, and charter
+   quorum sealing.
+3. Stage 3 (planned): Extended M-mode proofs for Stage-2 megapage mapping and
+   unmap reclamation, physical buddy allocator conservation, device passthrough
+   MMIO and IOMMU mutual exclusion, and mission stake tally verification.
+4. Stage 4 (planned): Cross-layer formal verification of the supervisor-mode
+   (S-mode) RV32 dynamic recompiler memory-bounds clamping, Sv32 software TLB
+   translation, and weak-memory concurrency models for SMP hypervisor hot
+   paths.
+
+---
+
 ## Reporting security issues
 
 To report a security vulnerability privately, email

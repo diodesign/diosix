@@ -152,8 +152,9 @@
             "build-zig-pipeline",
         },
         .docs = .{
-            "docs/development.md#testing-and-verification",
-            "docs/build.md#build-process-and-dependencies",
+            "docs/development.md#formal-verification",
+            "docs/security.md#formal-verification-and-assurance",
+            "docs/build.md#formal-verification-requirements",
         },
     },
     .{

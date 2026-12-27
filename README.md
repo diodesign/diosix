@@ -52,21 +52,27 @@ on Linux (or inside the provided Docker build containers).
 
 ### Fetch and build from source
 
-1. Install the [build dependencies][build-deps] (Zig 0.17 or later, QEMU 10.0
-   or later, and standard Buildroot host packages).
+1. Install the [build dependencies][build-deps] (Zig 0.17 or later, the C
+   bounded model checker (CBMC) 6.8.0 or later with `goto-cc` for mandatory
+   `ziguard` formal verification, QEMU 10.0 or later, and standard Buildroot
+   host packages).
 
 [build-deps]: docs/build.md#build-process-and-dependencies
 
-2. Clone the repository, run host unit and feature-graph checks, build your
-   chosen edition (`core`, `personal`, or `swarm`), and boot in QEMU:
+2. Clone the repository, run host unit tests, formal verification, and
+   feature-graph checks, build your chosen edition (`core`, `personal`, or
+   `swarm`), and boot in QEMU:
 
    ```bash
    git clone https://github.com/diodesign/diosix.git
    cd diosix
 
-   # Verify formatting, unit tests, and feature-to-doc links
-   zig fmt --check build.zig build hypervisor tools scripts
+   # Verify formatting, unit tests, Tier-1 formal proofs, and feature links
+   zig fmt --check build.zig build.zig.zon build hypervisor proofs tools scripts
    ./scripts/build.sh test --summary all
+
+   # Run the full Debug + ReleaseSafe formal proof suite (VERIFY-REPORT.json)
+   ./scripts/build.sh verify-full --summary all
 
    # Build and boot Swarm (serial -> zig-out/serial.log) and attach over SSH
    ./scripts/build.sh run
@@ -84,14 +90,16 @@ on Linux (or inside the provided Docker build containers).
    ```
 
 If you prefer a reproducible container environment instead of installing host
-packages, use the included Dockerfiles:
+packages (including CBMC 6.8.0 or later and offline `ziguard` packages), use
+the included Dockerfiles:
 
 ```bash
 git clone https://github.com/diodesign/diosix.git
 cd diosix
 
 docker build -f dockerfiles/ubuntu-26.04.Dockerfile -t diosix-ubuntu .
-docker run -it --rm diosix-ubuntu ./scripts/build.sh run
+docker run -it --rm --network none diosix-ubuntu \
+    ./scripts/build.sh test --summary all --system /opt/zig-pkgs
 ```
 
 ### Editions and boot modes
@@ -305,7 +313,8 @@ Documentation is split into two tracks depending on what you want to do:
 | :--- | :--- |
 | [Hypervisor architecture](docs/architecture.md) | Design rationale behind the symmetric self-organizing VM tree, M-mode resource model, headless VirtIO devices, dynamic recompilation, multi-host swarm collaboration, and standby failover. |
 | [Shared interface and ABI](docs/interface.md) | Supervisor binary interface (SBI) hypercalls, C and Zig `libdiosix` API, Linux kernel driver calls, and the virtual MMIO bus map. |
-| [Feature support matrix](docs/support-matrix.md) | Generated map of every hypervisor, emulation, kernel driver, CLI, SDK, and build feature alongside its source files, callers, and documentation links. |
+| [Feature support matrix](docs/support-matrix.md) | Generated map of every hypervisor, emulation, kernel driver, CLI, SDK, and build feature alongside its source files, formal proofs, callers, and documentation links. |
+| [Formal verification](proofs/README.md) | Catalog of mandatory `ziguard` and CBMC proof harnesses, verified `INV-*` security invariants, modeling assumptions, and verification commands. |
 | [Build system, porting, and debugging](docs/build.md) | Build pipeline caching, declarative layout manifests, position-independent M-mode bootstrap, physical board and network deployment, and QEMU GNU debugger (GDB) debugging. |
 | [Contributor guide](docs/development.md) & [Style guide](docs/style-guide.md) | Memory ownership, concurrency rules, unit and integration testing, calendar versioning (CalVer), and code and prose conventions. |
 

@@ -23,16 +23,18 @@ sure no pointer or slice is read after being freed or invalidated by a resize.
 
 ## Testing and verification
 
-Diosix relies on two layers of automated tests: fast host-native unit tests and
-full-stack QEMU integration tests.
+Diosix relies on three layers of automated verification: fast host-native unit
+tests, bounded formal verification proofs, and full-stack QEMU integration
+tests.
 
 ### Unit testing
 
 Place unit tests inside the same `.zig` file as the code they exercise so
 public declarations go through compile-time semantic checks alongside their
 behavioral assertions. Unit tests compile and run natively on your build
-machine without starting an emulator, and also verify the feature graph,
-Markdown links and section anchors, and the generated support matrix:
+machine without starting an emulator, run the fast formal verification tier,
+and also verify the feature graph, proof registry, Markdown links and section
+anchors, and the generated support matrix:
 
 ```bash
 ./scripts/build.sh test --summary all
@@ -46,6 +48,41 @@ and regenerate the support matrix:
 ```bash
 ./scripts/build.sh features
 ```
+
+### Formal verification
+
+Diosix uses pinned `ziguard` (`v26.2.0`) and the C bounded model checker (CBMC)
+6.8.0 or later to prove invariants directly over production Zig modules (see
+[Formal verification requirements](build.md#formal-verification-requirements)
+for host toolchain setup). Declarative proof definitions live in
+`build/proofs.zon`, proof harnesses live under `proofs/`, and the build
+pipeline enforces mandatory fail-closed checks:
+
+```bash
+# Run toolchain version checks and the negative-control canary
+./scripts/build.sh verify-preflight
+
+# Run Tier-1 cached proofs in Debug mode (also gates default install and test)
+./scripts/build.sh verify-fast
+
+# Run all Tier-1 and Tier-2 proofs in Debug and ReleaseSafe and emit
+# zig-out/verify/VERIFY-REPORT.json (shorthand: ./scripts/build.sh verify)
+./scripts/build.sh verify-full
+
+# Iterate interactively on one proof ID or a single harness filter
+./scripts/build.sh verify-proof -Dproof=mmode-pmp -- --filter shield
+```
+
+Every proof harness outside `proofs/models/` labels its `ziguard.assert`
+messages with a structured `INV-<SUB>-<NNN>: <description>` invariant tag and
+includes reachability witnesses checked by `ziguard.cover`. During
+`./scripts/build.sh test` and `./scripts/build.sh features`, an abstract syntax
+tree (AST) scanner enforces non-vacuity and anti-bypass rules (blocking
+`@setRuntimeSafety`, `__CPROVER_*`, `ziguard` aliases, `cover(true)`,
+`assume(false)`, and `assume` calls after `cover`) and verifies 1:1 parity
+between `proofs/`, `build/proofs.zon`, and `build/features/*.zon`. See
+[`README.md`](../proofs/README.md) for the full catalog of proven invariants
+and modeling assumptions.
 
 ### Integration testing
 
@@ -106,7 +143,8 @@ To build and boot the standalone hybrid GPT live disk image:
 ./scripts/build.sh run-live
 ```
 
-Make sure both unit and integration tests pass before opening a pull request.
+Make sure unit tests, formal proofs (`./scripts/build.sh verify-full`), and
+integration tests pass before opening a pull request.
 
 ### Debugging in QEMU
 
