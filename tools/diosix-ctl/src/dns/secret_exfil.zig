@@ -20,12 +20,13 @@ pub fn encodeBase32Lower(bytes: []const u8, out: []u8) []const u8 {
         if (n >= out.len) break;
         acc = (acc << 8) | b;
         bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            if (n >= out.len) break;
-            const idx: usize = @intCast((acc >> bits) & 0x1f);
-            out[n] = B32_ALPHA[idx];
-            n += 1;
+        inline for (0..2) |_| {
+            if (bits >= 5 and n < out.len) {
+                bits -= 5;
+                const idx: usize = @intCast((acc >> bits) & 0x1f);
+                out[n] = B32_ALPHA[idx];
+                n += 1;
+            }
         }
     }
     if (bits > 0 and n < out.len) {
@@ -37,7 +38,7 @@ pub fn encodeBase32Lower(bytes: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn normalizeAlnumLower(in: []const u8, out: []u8) []const u8 {
+pub fn normalizeAlnumLower(in: []const u8, out: []u8) []const u8 {
     var n: usize = 0;
     for (in) |ch| {
         if (std.ascii.isAlphanumeric(ch) and n < out.len) {
@@ -48,7 +49,7 @@ fn normalizeAlnumLower(in: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn hexContains(norm_q: []const u8, raw: []const u8) bool {
+pub fn hexContains(norm_q: []const u8, raw: []const u8) bool {
     if (raw.len < 8) return false;
     var hex_buf: [16]u8 = undefined;
     defer std.crypto.secureZero(u8, &hex_buf);
@@ -61,9 +62,9 @@ fn hexContains(norm_q: []const u8, raw: []const u8) bool {
     return false;
 }
 
-fn base32Contains(norm_q: []const u8, raw: []const u8) bool {
+pub fn base32Contains(norm_q: []const u8, raw: []const u8) bool {
     if (raw.len < 10) return false;
-    var b32_buf: [32]u8 = undefined;
+    var b32_buf: [16]u8 = undefined;
     defer std.crypto.secureZero(u8, &b32_buf);
     const max_off: usize = @min(raw.len - 10, MAX_SCAN_OFFSET);
     var off: usize = 0;
@@ -72,6 +73,25 @@ fn base32Contains(norm_q: []const u8, raw: []const u8) bool {
         if (std.mem.indexOf(u8, norm_q, enc) != null) return true;
     }
     return false;
+}
+
+/// Pure DLP matcher checking normalized raw (16-char), hex (8B -> 16-char),
+/// and Base32 (10B -> 16-char) secret substrings inside a normalized QNAME.
+pub fn matchesRawSecretInQname(norm_q: []const u8, secret: []const u8) bool {
+    if (secret.len < 16) return false;
+    var kn_buf: [MAX_SCAN_OFFSET + 16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kn_buf);
+    const kn = normalizeAlnumLower(secret, &kn_buf);
+    if (kn.len >= 16) {
+        var off: usize = 0;
+        while (off + 16 <= kn.len and off <= MAX_SCAN_OFFSET) : (off += 1) {
+            if (std.mem.indexOf(u8, norm_q, kn[off .. off + 16]) != null) {
+                return true;
+            }
+        }
+    }
+    if (hexContains(norm_q, secret)) return true;
+    return base32Contains(norm_q, secret);
 }
 
 fn checkCanaryExfil(
@@ -136,25 +156,7 @@ pub fn matchesSecretExfil(
         var parsed = creds.parseCredentialsText(raw);
         defer parsed.deinit();
         const k = parsed.apiKey();
-        if (k.len >= 16) {
-            var kn_buf: [MAX_SCAN_OFFSET + 16]u8 = undefined;
-            defer std.crypto.secureZero(u8, &kn_buf);
-            const kn = normalizeAlnumLower(k, &kn_buf);
-            if (kn.len >= 16) {
-                var off: usize = 0;
-                while (off + 16 <= kn.len and off <= MAX_SCAN_OFFSET) : (off +=
-                    1)
-                {
-                    if (std.mem.indexOf(u8, norm_q, kn[off .. off + 16]) !=
-                        null)
-                    {
-                        return true;
-                    }
-                }
-            }
-            if (hexContains(norm_q, k)) return true;
-            if (base32Contains(norm_q, k)) return true;
-        }
+        if (matchesRawSecretInQname(norm_q, k)) return true;
     } else |_| {}
 
     return false;

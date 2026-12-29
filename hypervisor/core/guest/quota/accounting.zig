@@ -6,6 +6,8 @@
 const std = @import("std");
 const guest_mod = @import("../../guest.zig");
 const quota_mod = @import("../quota.zig");
+pub const resources = @import("resources.zig");
+const nodes = @import("nodes.zig");
 
 pub const MAX_TREE_DEPTH: usize = 256;
 
@@ -290,20 +292,17 @@ pub fn adjustAncestorsVcpus(
     }
 }
 
-pub fn computeParentOwnRamPages(ceil: *guest_mod.Guest) usize {
-    const physmem = @import("../../physmem.zig");
+/// Computes `ceil`'s own in-use RAM pages (excluding children) with
+/// `ceil.tree_lock` already held by the caller.
+pub fn computeParentOwnRamPagesLocked(ceil: *const guest_mod.Guest) usize {
     var children_used: usize = 0;
-    {
-        const s = ceil.tree_lock.lock();
-        defer ceil.tree_lock.unlock(s);
-        var it = ceil.children.start;
-        while (it) |node| : (it = node.next) {
-            children_used +|= @atomicLoad(
-                usize,
-                &node.contents.quotas.used_ram_pages,
-                .monotonic,
-            );
-        }
+    var it = ceil.children.start;
+    while (it) |node| : (it = node.next) {
+        children_used +|= @atomicLoad(
+            usize,
+            &node.contents.quotas.used_ram_pages,
+            .monotonic,
+        );
     }
     const total_used = @atomicLoad(
         usize,
@@ -312,16 +311,23 @@ pub fn computeParentOwnRamPages(ceil: *guest_mod.Guest) usize {
     );
     const raw_own = total_used -| children_used;
     return if (ceil.space.mode == .pmp_fallback)
-        @max(raw_own, ceil.space.range_size / physmem.PageSize)
+        @max(raw_own, @as(usize, @intCast(
+            resources.ramBytesToPages(ceil.space.range_size),
+        )))
     else
         raw_own;
+}
+
+pub fn computeParentOwnRamPages(ceil: *guest_mod.Guest) usize {
+    const s = ceil.tree_lock.lock();
+    defer ceil.tree_lock.unlock(s);
+    return computeParentOwnRamPagesLocked(ceil);
 }
 
 pub fn computeParentAvailRamPages(
     ceil: *guest_mod.Guest,
     target: *const guest_mod.Guest,
 ) usize {
-    const physmem = @import("../../physmem.zig");
     var children_used: usize = 0;
     {
         const s = ceil.tree_lock.lock();
@@ -342,43 +348,32 @@ pub fn computeParentAvailRamPages(
     );
     const raw_own = total_used -| children_used;
     const own_used = if (ceil.space.mode == .pmp_fallback)
-        @max(raw_own, ceil.space.range_size / physmem.PageSize)
+        @max(raw_own, @as(usize, @intCast(
+            resources.ramBytesToPages(ceil.space.range_size),
+        )))
     else
         raw_own;
     const del_ram =
         @atomicLoad(usize, &ceil.quotas.delegated_ram_pages, .acquire);
     const tgt_com =
         @atomicLoad(usize, &target.quotas.committed_ram_pages, .acquire);
-    const other_del = del_ram -| tgt_com;
-    const tgt_used = @atomicLoad(
-        usize,
-        &target.quotas.used_ram_pages,
-        .monotonic,
-    );
-    const other_com = @max(other_del, children_used -| tgt_used);
+    const tgt_used =
+        @atomicLoad(usize, &target.quotas.used_ram_pages, .monotonic);
     const ceil_max =
         @atomicLoad(usize, &ceil.quotas.max_ram_pages, .acquire);
-    return ceil_max -| (own_used +| other_com);
+    return @intCast(resources.computeAvailRamPages(
+        ceil_max,
+        own_used,
+        del_ram,
+        tgt_com,
+        children_used -| tgt_used,
+    ));
 }
 
-pub fn loadPcpuNode(g: *const guest_mod.Guest) quota_mod.pcpu_mod.PcpuNode {
-    const q = &g.quotas;
-    return .{
-        .quota_pct = @atomicLoad(u32, &q.pcpu_quota_pct, .acquire),
-        .committed_pct = @atomicLoad(u32, &q.committed_pcpu_pct, .acquire),
-        .delegated_pct = @atomicLoad(u32, &q.delegated_pcpu_pct, .acquire),
-    };
-}
-
-pub fn storePcpuNode(
-    g: *guest_mod.Guest,
-    node: quota_mod.pcpu_mod.PcpuNode,
-) void {
-    const q = &g.quotas;
-    @atomicStore(u32, &q.pcpu_quota_pct, node.quota_pct, .release);
-    @atomicStore(u32, &q.committed_pcpu_pct, node.committed_pct, .release);
-    @atomicStore(u32, &q.delegated_pcpu_pct, node.delegated_pct, .release);
-}
+pub const loadRamNode = nodes.loadRamNode;
+pub const loadVcpuNode = nodes.loadVcpuNode;
+pub const loadPcpuNode = nodes.loadPcpuNode;
+pub const storePcpuNode = nodes.storePcpuNode;
 
 /// Atomically claims `self`'s committed pCPU and RAM quotas from its true
 /// current parent under `p.quota_lock -> self.quota_lock`, retrying if
@@ -405,14 +400,13 @@ pub fn reclaimCommittedFromParent(self: *guest_mod.Guest) ?*guest_mod.Guest {
             p_node.delegated_pct,
             .release,
         );
-        const my_com = @atomicRmw(
-            usize,
-            &self.quotas.committed_ram_pages,
-            .Xchg,
-            0,
-            .acq_rel,
-        );
-        atomicSubSatUsize(&p.quotas.delegated_ram_pages, my_com);
+        var p_ram = loadRamNode(p, 0);
+        var s_ram = loadRamNode(self, 0);
+        resources.reclaimChildRam(&p_ram, &s_ram);
+        const sc: usize = @intCast(s_ram.committed_pages);
+        const pd: usize = @intCast(p_ram.delegated_pages);
+        @atomicStore(usize, &self.quotas.committed_ram_pages, sc, .release);
+        @atomicStore(usize, &p.quotas.delegated_ram_pages, pd, .release);
         self.quota_lock.unlock(s_ql);
         p.quota_lock.unlock(p_ql);
         return p;
@@ -420,6 +414,7 @@ pub fn reclaimCommittedFromParent(self: *guest_mod.Guest) ?*guest_mod.Guest {
 }
 
 test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
+    _ = resources;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const physmem = @import("../../physmem.zig");
@@ -431,16 +426,8 @@ test "guest/quota/accounting: atomic RAM reservation prevents overshoot" {
     var phys = try physmem.initForTest(t.allocator, 64);
     defer phys.deinit();
 
-    const p = try guest_mod.createGuest(
-        t.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
+    const a = t.allocator;
+    const p = try guest_mod.createGuest(a, true, true, null, 0, 0, 0, .riscv64);
     defer p.deinit();
     p.quotas.max_ram_pages = 8;
     const c = try p.createChild(false, .riscv64, 1);

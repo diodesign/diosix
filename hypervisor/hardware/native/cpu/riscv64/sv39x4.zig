@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../../../../core/hal.zig");
 const physmem = @import("../../../../core/physmem.zig");
 const window = @import("../../../../core/physmem/window.zig");
 pub const megapage = @import("sv39x4/megapage.zig");
@@ -139,7 +140,12 @@ pub const PageTable = struct {
     }
 
     pub fn deinit(self: *PageTable) void {
-        self.destroyTable(self.root_phys, 2);
+        if (comptime hal.backend == .proof) {
+            self.destroyTableProof(2, self.root_phys);
+        } else {
+            self.destroyTable(self.root_phys, 2);
+        }
+        self.root_phys = 0;
     }
 
     pub fn isStaticRootHpa(self: *const PageTable, hpa: usize) bool {
@@ -152,7 +158,41 @@ pub const PageTable = struct {
     pub const isMegapageSlotEmpty = megapage.isMegapageSlotEmpty;
     pub const mapMegapage = megapage.mapMegapage;
     pub const tryUnmapMegapage = megapage.tryUnmapMegapage;
+    pub const unmapRange = megapage.unmapRange;
     pub const ensureLevel0Table = megapage.ensureLevel0Table;
+    pub const resolveFaultPages = fault.resolveFaultPages;
+    pub const resolveFaultPagesWithPolicy = fault.resolveFaultPagesWithPolicy;
+
+    fn destroyTableProof(
+        self: *PageTable,
+        comptime level: u8,
+        addr: usize,
+    ) void {
+        if (addr == 0) return;
+        const mem = PhysMem.default;
+        const r = level == 2;
+        _ = if (r) mem.readRootPte(addr, 0) else mem.readTablePte(addr, 0);
+        const wp = window.proof;
+        const base = if (r) wp.PROOF_ROOT_BASE else wp.PROOF_PAGE_BASE;
+        const step = if (r) window.ROOT_TABLE_SIZE else window.PAGE_SIZE;
+        const frms = if (r) &wp.arena.roots else &wp.arena.pages;
+        const f_idx = (addr - base) / step;
+        var slots: [wp.SLOTS_PER_FRAME]wp.SparseSlot = @splat(.{});
+        inline for (0..frms.len) |f| {
+            if (f_idx == f) slots = frms[f].slots;
+        }
+        for (slots) |sl| {
+            if (!sl.used) continue;
+            const p = sl.val;
+            if ((p & PTEFlags.valid) == 0) continue;
+            if (level > 0 and (p & PTEFlags.rwx) == 0) {
+                self.destroyTableProof(level - 1, pteToHpa(p));
+            } else if ((p & PTEFlags.rwx) != 0) {
+                megapage.releaseLeafRefs(self, pteToHpa(p), level);
+            }
+        }
+        if (r) mem.freeRootTable(addr) else mem.freeTablePage(addr);
+    }
 
     fn destroyTable(self: *PageTable, addr: usize, level: u8) void {
         if (addr == 0) return;
@@ -164,49 +204,14 @@ pub const PageTable = struct {
                 mem.readRootPte(addr, i)
             else
                 mem.readTablePte(addr, i);
-            if ((pte & PTEFlags.valid) != 0) {
-                if ((pte & PTEFlags.rwx) == 0) {
-                    self.destroyTable(pteToHpa(pte), level - 1);
-                } else {
-                    megapage.releaseLeafRefs(self, pteToHpa(pte), level);
-                }
-            }
-        }
-        if (level == 2) {
-            mem.freeRootTable(addr);
-        } else {
-            mem.freeTablePage(addr);
-        }
-    }
-
-    /// Unmap Stage-2 leaf mappings outside host RAM or inside MMIO ranges.
-    pub fn unmapNonRamPages(self: *PageTable, addr: usize, level: u8) void {
-        if (addr == 0) return;
-        const mem = PhysMem.default;
-        const num_entries = if (level == 2) ROOT_ENTRIES else LEVEL_ENTRIES;
-
-        for (0..num_entries) |i| {
-            const pte = if (level == 2)
-                mem.readRootPte(addr, i)
-            else
-                mem.readTablePte(addr, i);
             if ((pte & PTEFlags.valid) == 0) continue;
-            if ((pte & PTEFlags.rwx) == 0) {
-                self.unmapNonRamPages(pteToHpa(pte), level - 1);
-                continue;
-            }
-            const hpa = pteToHpa(pte);
-            const span: usize =
-                if (level == 1) MEGAPAGE_SIZE else physmem.PageSize;
-            if (hpa < physmem.getRamBase() or physmem.isMmio(hpa, span)) {
-                if (level == 2) {
-                    mem.writeRootPte(addr, i, 0);
-                } else {
-                    mem.writeTablePte(addr, i, 0);
-                }
-                megapage.releaseLeafRefs(self, hpa, level);
+            if (level > 0 and (pte & PTEFlags.rwx) == 0) {
+                self.destroyTable(pteToHpa(pte), level - 1);
+            } else if ((pte & PTEFlags.rwx) != 0) {
+                megapage.releaseLeafRefs(self, pteToHpa(pte), level);
             }
         }
+        if (level == 2) mem.freeRootTable(addr) else mem.freeTablePage(addr);
     }
 
     /// Map a single 4 KiB page.
@@ -383,43 +388,6 @@ pub const PageTable = struct {
         return mem.tablePtePtrMut(l0_hpa, getIdx(gpa, 0));
     }
 
-    /// Resolves a Stage-2 page fault, preferring a 2 MiB anonymous megapage
-    /// when `allow_megapage` is true; defaults `has_host_passthrough = false`.
-    pub fn resolveFaultPages(
-        self: *PageTable,
-        gpa: usize,
-        is_trusted: bool,
-        req_perm: u64,
-        allow_megapage: bool,
-    ) !usize {
-        return fault.resolveFaultPages(
-            self,
-            gpa,
-            is_trusted,
-            req_perm,
-            allow_megapage,
-        );
-    }
-
-    /// Resolves a Stage-2 page fault with explicit host passthrough policy.
-    pub fn resolveFaultPagesWithPolicy(
-        self: *PageTable,
-        gpa: usize,
-        is_trusted: bool,
-        has_host_passthrough: bool,
-        req_perm: u64,
-        allow_megapage: bool,
-    ) !usize {
-        return fault.resolveFaultPagesWithPolicy(
-            self,
-            gpa,
-            is_trusted,
-            has_host_passthrough,
-            req_perm,
-            allow_megapage,
-        );
-    }
-
     pub fn hgatp(self: PageTable, vmid: u16) u64 {
         const vmid_u64: u64 = vmid;
         return (HGATP_MODE_SV39X4 << HGATP_MODE_SHIFT) |
@@ -452,25 +420,23 @@ test "stage-2 paging and shielding" {
     try testing.expect((pte & PTEFlags.valid) != 0);
     try testing.expectEqual(pte, (try pt.walk(gpa, false)).*);
 
-    // Shielding: prevent mapping hypervisor memory.
+    // Shielding: prevent mapping hypervisor memory or host MMIO.
     const hv_hpa = physmem.getHvRegion().base;
+    const ro_v = PTEFlags.read | PTEFlags.valid;
     if (hv_hpa > 0) {
-        const ro_flags = PTEFlags.read | PTEFlags.valid;
         try testing.expectError(
             error.AccessDenied,
-            pt.mapPage(gpa + 0x1000, hv_hpa, ro_flags, false),
+            pt.mapPage(gpa + 0x1000, hv_hpa, ro_v, false),
         );
     }
-
-    // Shielding: prevent untrusted guest from mapping host MMIO / peripherals.
-    const mmio_hpa: usize = 0x1000_0000;
+    const mmio: usize = 0x1000_0000;
     try testing.expectError(
         error.AccessDenied,
-        pt.mapPage(mmio_hpa, mmio_hpa, PTEFlags.read | PTEFlags.valid, false),
+        pt.mapPage(mmio, mmio, ro_v, false),
     );
     try testing.expectError(
         error.AccessDenied,
-        pt.resolveFaultPages(mmio_hpa, false, PTEFlags.read, false),
+        pt.resolveFaultPages(mmio, false, PTEFlags.read, false),
     );
 
     // Read-only Stage-2 user mapping sets R|V|A|U (W=X=D=0) with balanced refs.
@@ -482,14 +448,12 @@ test "stage-2 paging and shielding" {
         error.AccessDenied,
         pt.resolveFaultPages(ro_gpa, false, PTEFlags.write, false),
     );
-    try testing.expectEqual(
-        @as(usize, 0),
-        try pt.resolveFaultPages(ro_gpa, false, PTEFlags.read, false),
-    );
+    const f_pg = try pt.resolveFaultPages(ro_gpa, false, PTEFlags.read, false);
+    try testing.expectEqual(@as(usize, 0), f_pg);
     try testing.expectEqual(@as(u32, 2), physmem.getPageRef(ro_hpa));
     const ro_pte = try pt.walkRead(ro_gpa);
-    const want_perm = PTEFlags.read | PTEFlags.user;
-    try testing.expectEqual(want_perm, ro_pte & PTE_PERM_COMPARE_MASK);
+    const want_p = PTEFlags.read | PTEFlags.user;
+    try testing.expectEqual(want_p, ro_pte & PTE_PERM_COMPARE_MASK);
     try testing.expect((ro_pte & PTEFlags.valid) != 0);
     try testing.expect((ro_pte & PTEFlags.accessed) != 0);
     try testing.expectEqual(@as(u64, 0), ro_pte & PTEFlags.dirty);

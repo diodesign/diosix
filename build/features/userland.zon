@@ -456,6 +456,7 @@
             "tools/diosix-ctl/src/agent/broker/inspect.zig",
             "tools/diosix-ctl/src/agent/broker/limits.zig",
             "tools/diosix-ctl/src/agent/broker/ops.zig",
+            "tools/diosix-ctl/src/agent/broker/ops/policy.zig",
             "tools/diosix-ctl/src/agent/broker/policy.zig",
             "tools/diosix-ctl/src/agent/broker/policy/controls.zig",
             "tools/diosix-ctl/src/agent/broker/policy/tests.zig",
@@ -526,6 +527,9 @@
             "tools/diosix-ctl/src/agent/vsock_ctrl.zig",
             "tools/diosix-ctl/src/agent/vsock_ctrl/server.zig",
             "proofs/diosix-ctl/agent/broker/target.zig",
+            "proofs/diosix-ctl/agent/broker/policy.zig",
+            "proofs/diosix-ctl/agent/broker/limits.zig",
+            "proofs/diosix-ctl/agent/broker/ops.zig",
         },
         .summary =
         \\Autonomous VM reconciliation loop defaulting to non-sudoer UID 1000,
@@ -688,6 +692,8 @@
             "tools/diosix-ctl/src/dns/transport.zig",
             "tools/diosix-ctl/src/dns/transport/cli.zig",
             "proofs/diosix-ctl/dns/policy.zig",
+            "proofs/diosix-ctl/dns/packet.zig",
+            "proofs/diosix-ctl/dns/exfil.zig",
         },
         .summary =
         \\Parent and router DNS resolver proxy (`diosix0:53`) enforcing per-child

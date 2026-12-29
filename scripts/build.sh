@@ -80,29 +80,58 @@ has_pos_arg() {
 }
 
 compute_default_maxrss() {
-    local mem_bytes=0
+    local mem_total=0
+    local mem_avail=0
     if [ -r /proc/meminfo ]; then
-        local mem_kb
-        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
-        case "$mem_kb" in
+        local kb
+        kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo \
+            2>/dev/null || true)
+        case "$kb" in
             ''|*[!0-9]*) ;;
-            *) mem_bytes=$((mem_kb * 1024)) ;;
+            *) mem_total=$((kb * 1024)) ;;
+        esac
+        kb=$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo \
+            2>/dev/null || true)
+        case "$kb" in
+            ''|*[!0-9]*) ;;
+            *) mem_avail=$((kb * 1024)) ;;
         esac
     fi
     if [ -r /sys/fs/cgroup/memory.max ]; then
         local cg_max
-        cg_max=$(tr -d ' \t\r\n' < /sys/fs/cgroup/memory.max 2>/dev/null || true)
+        cg_max=$(tr -d ' \t\r\n' < /sys/fs/cgroup/memory.max \
+            2>/dev/null || true)
         case "$cg_max" in
             ''|*[!0-9]*) ;;
             *)
-                if [ "$cg_max" -gt 0 ] && { [ "$mem_bytes" -eq 0 ] || [ "$cg_max" -lt "$mem_bytes" ]; }; then
-                    mem_bytes="$cg_max"
+                # Ignore huge kernel cgroup sentinels (e.g., ~INT64_MAX).
+                if [ "${#cg_max}" -le 18 ] && [ "$cg_max" -gt 0 ] && \
+                    [ "$cg_max" -lt 9000000000000000000 ] && \
+                    { [ "$mem_total" -eq 0 ] || \
+                        [ "$cg_max" -lt "$mem_total" ]; }; then
+                    mem_total="$cg_max"
                 fi
                 ;;
         esac
     fi
-    if [ "$mem_bytes" -gt 0 ]; then
-        echo $(( (mem_bytes * 65) / 100 ))
+    if [ "$mem_total" -gt 0 ]; then
+        local budget=$(( (mem_total / 100) * 45 ))
+        if [ "$mem_avail" -gt 0 ]; then
+            local avail_cap=$(( (mem_avail / 100) * 55 ))
+            if [ "$avail_cap" -lt "$budget" ]; then
+                budget="$avail_cap"
+            fi
+        fi
+        # Cap <= 16 GiB hosts (shared with desktop) at 5 GiB.
+        local sixteen_gib=$((16 * 1024 * 1024 * 1024))
+        local five_gib=$((5 * 1024 * 1024 * 1024))
+        if [ "$mem_total" -le "$sixteen_gib" ] && \
+            [ "$budget" -gt "$five_gib" ]; then
+            budget="$five_gib"
+        fi
+        if [ "$budget" -gt 0 ]; then
+            echo "$budget"
+        fi
     fi
 }
 
@@ -150,8 +179,8 @@ if has_pos_arg "run-personal" "$@" && ! has_flag "-Dedition" "$@"; then
     BUILD_ARGS+=("-Dedition=personal")
 fi
 
-# Auto-budget --maxrss to 65% of effective host/cgroup RAM when neither
-# --maxrss nor -j is passed (overrideable via DIOSIX_MAXRSS).
+# Auto-budget --maxrss conservatively from host/cgroup total and available RAM
+# when neither --maxrss nor -j is passed (overrideable via DIOSIX_MAXRSS).
 if ! has_rss_or_jobs_flag "$@"; then
     MAXRSS_VAL="${DIOSIX_MAXRSS:-$(compute_default_maxrss)}"
     if [ -n "$MAXRSS_VAL" ]; then

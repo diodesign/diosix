@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+pub const integrity = @import("integrity.zig");
 const Sha384 = std.crypto.hash.sha2.Sha384;
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 
@@ -45,13 +46,7 @@ pub const BootIntegrityPolicy = struct {
     kernel_sig: ?[]const u8 = null,
 };
 
-pub const VerifyError = error{
-    MissingKernelDigest,
-    KernelDigestMismatch,
-    KernelSignatureInvalid,
-    MissingInitrdDigest,
-    InitrdDigestMismatch,
-};
+pub const VerifyError = integrity.VerifyError;
 
 const FdtHeader = struct {
     total: usize,
@@ -295,6 +290,30 @@ pub fn parseBootIntegrityPolicy(dtb: []const u8) BootIntegrityPolicy {
     };
 }
 
+fn verifyMldsaSig(
+    digest: *const [SHA384_DIGEST_LEN]u8,
+    pk_raw: []const u8,
+    sig_raw: []const u8,
+) bool {
+    if (pk_raw.len != MLDSA87_PUBKEY_LEN or sig_raw.len != MLDSA87_SIG_LEN) {
+        return false;
+    }
+    const pk_arr: *const [MLDSA87_PUBKEY_LEN]u8 = @ptrCast(pk_raw.ptr);
+    const sig_arr: *const [MLDSA87_SIG_LEN]u8 = @ptrCast(sig_raw.ptr);
+    const pk = MLDSA87.PublicKey.fromBytes(pk_arr.*) catch return false;
+    const sig = MLDSA87.Signature.fromBytes(sig_arr.*) catch return false;
+    var msg: [KERNEL_SIG_DOMAIN.len + SHA384_DIGEST_LEN]u8 = undefined;
+    @memcpy(msg[0..KERNEL_SIG_DOMAIN.len], KERNEL_SIG_DOMAIN);
+    @memcpy(msg[KERNEL_SIG_DOMAIN.len..], digest);
+    sig.verify(&msg, pk) catch return false;
+    return true;
+}
+
+fn sha384Matches(d: [SHA384_DIGEST_LEN]u8, exp: ?[SHA384_DIGEST_LEN]u8) bool {
+    const e = exp orelse return false;
+    return std.crypto.timing_safe.eql([SHA384_DIGEST_LEN]u8, d, e);
+}
+
 /// Fail-closed SHA-384 and optional ML-DSA-87 verification for a guest kernel.
 pub fn verifyKernelIntegrity(
     kernel_bytes: []const u8,
@@ -302,34 +321,17 @@ pub fn verifyKernelIntegrity(
 ) VerifyError!void {
     var digest: [SHA384_DIGEST_LEN]u8 = undefined;
     Sha384.hash(kernel_bytes, &digest, .{});
-    var verified = false;
-    if (policy.kernel_sha384) |expected| {
-        const eq = std.crypto.timing_safe.eql;
-        if (!eq([SHA384_DIGEST_LEN]u8, digest, expected)) {
-            return error.KernelDigestMismatch;
-        }
-        verified = true;
-    }
-    if (policy.kernel_pubkey != null or policy.kernel_sig != null) {
-        const pk_raw = policy.kernel_pubkey orelse
-            return error.KernelSignatureInvalid;
-        const sig_raw = policy.kernel_sig orelse
-            return error.KernelSignatureInvalid;
-        if (pk_raw.len != MLDSA87_PUBKEY_LEN or sig_raw.len != MLDSA87_SIG_LEN)
-            return error.KernelSignatureInvalid;
-        const pk_arr: *const [MLDSA87_PUBKEY_LEN]u8 = @ptrCast(pk_raw.ptr);
-        const pk = MLDSA87.PublicKey.fromBytes(pk_arr.*) catch
-            return error.KernelSignatureInvalid;
-        const sig_arr: *const [MLDSA87_SIG_LEN]u8 = @ptrCast(sig_raw.ptr);
-        const sig = MLDSA87.Signature.fromBytes(sig_arr.*) catch
-            return error.KernelSignatureInvalid;
-        var msg: [KERNEL_SIG_DOMAIN.len + SHA384_DIGEST_LEN]u8 = undefined;
-        @memcpy(msg[0..KERNEL_SIG_DOMAIN.len], KERNEL_SIG_DOMAIN);
-        @memcpy(msg[KERNEL_SIG_DOMAIN.len..], &digest);
-        sig.verify(&msg, pk) catch return error.KernelSignatureInvalid;
-        verified = true;
-    }
-    if (!verified) return error.MissingKernelDigest;
+    const sig_valid = if (policy.kernel_pubkey) |pk|
+        if (policy.kernel_sig) |sig| verifyMldsaSig(&digest, pk, sig) else false
+    else
+        false;
+    return integrity.decideKernelIntegrity(.{
+        .has_expected_digest = policy.kernel_sha384 != null,
+        .digest_matches = sha384Matches(digest, policy.kernel_sha384),
+        .has_pubkey = policy.kernel_pubkey != null,
+        .has_sig = policy.kernel_sig != null,
+        .sig_valid = sig_valid,
+    });
 }
 
 /// Fail-closed SHA-384 verification for an attached guest initrd.
@@ -337,13 +339,12 @@ pub fn verifyInitrdIntegrity(
     initrd_bytes: []const u8,
     policy: BootIntegrityPolicy,
 ) VerifyError!void {
-    const expected = policy.initrd_sha384 orelse
-        return error.MissingInitrdDigest;
     var digest: [SHA384_DIGEST_LEN]u8 = undefined;
     Sha384.hash(initrd_bytes, &digest, .{});
-    if (!std.crypto.timing_safe.eql([SHA384_DIGEST_LEN]u8, digest, expected)) {
-        return error.InitrdDigestMismatch;
-    }
+    return integrity.decideInitrdIntegrity(.{
+        .has_expected_digest = policy.initrd_sha384 != null,
+        .digest_matches = sha384Matches(digest, policy.initrd_sha384),
+    });
 }
 
 /// Computes `hdr_total + slack` only if `[dtb_addr, dtb_addr + span)` stays
@@ -492,5 +493,6 @@ pub fn patchChosenInitrdInPlace(
 }
 
 test {
+    _ = integrity;
     std.testing.refAllDecls(@This());
 }

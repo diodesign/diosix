@@ -96,6 +96,7 @@ pub fn decodeName(
 ) !DecodedName {
     if (start_off >= pkt.len) return error.TruncatedPacket;
     var cur = start_off;
+    var ptr_limit = pkt.len;
     var out_len: usize = 0;
     var jumps: usize = 0;
     var after_name: ?usize = null;
@@ -111,10 +112,12 @@ pub fn decodeName(
             if (cur + 1 >= pkt.len) return error.TruncatedPacket;
             const ptr: usize = (@as(usize, b & 0x3f) << 8) |
                 @as(usize, pkt[cur + 1]);
-            // Only strictly backward pointers inside packet body are legal.
-            if (ptr >= cur or ptr < HEADER_LEN) return error.PointerLoop;
+            // Enforce strictly decreasing jump targets (blocks loops & bombs).
+            const bound: usize = @min(cur, ptr_limit);
+            if (ptr >= bound or ptr < HEADER_LEN) return error.PointerLoop;
             if (jumps >= MAX_PTR_JUMPS) return error.TooManyPointers;
             if (after_name == null) after_name = cur + 2;
+            ptr_limit = ptr;
             cur = ptr;
             jumps += 1;
             continue;
@@ -317,7 +320,11 @@ pub fn parseReplySummary(pkt: []const u8) !ReplySummary {
             rlen == 4 and !has_a)
         {
             has_a = true;
-            @memcpy(std.mem.asBytes(&a_ip), pkt[rdata_off .. rdata_off + 4]);
+            const host_ip = (@as(u32, pkt[rdata_off]) << 24) |
+                (@as(u32, pkt[rdata_off + 1]) << 16) |
+                (@as(u32, pkt[rdata_off + 2]) << 8) |
+                @as(u32, pkt[rdata_off + 3]);
+            a_ip = std.mem.nativeToBig(u32, host_ip);
         }
         off = rdata_off + rlen;
     }
@@ -349,14 +356,16 @@ pub fn verifyUpstreamReplyMatchesQuery(
 }
 
 pub fn truncateUdpReplyInPlace(pkt: []u8) usize {
+    if (pkt.len < HEADER_LEN) return pkt.len;
     writeU16Be(pkt, 2, readU16Be(pkt, 2) | 0x0200);
     writeU16Be(pkt, 6, 0);
     writeU16Be(pkt, 8, 0);
     writeU16Be(pkt, 10, 0);
     var nb: [256]u8 = undefined;
+    const max_len: usize = @min(@as(usize, 512), pkt.len);
     if (readU16Be(pkt, 4) >= 1) {
         if (decodeName(pkt, HEADER_LEN, &nb)) |dn| {
-            if (dn.next_off + 4 <= 512) {
+            if (dn.next_off + 4 <= max_len) {
                 writeU16Be(pkt, 4, 1);
                 return dn.next_off + 4;
             }

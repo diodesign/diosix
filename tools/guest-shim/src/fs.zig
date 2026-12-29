@@ -50,12 +50,12 @@ pub const ChunkAssembler = struct {
             const dst = self.scratch orelse return false;
             if (self.total_size > dst.len) return false;
             const src = self.vol[self.first_off..][0..self.copied];
-            @memcpy(dst[0..self.copied], src);
+            @memmove(dst[0..self.copied], src);
             self.contig = false;
         }
         if (!self.contig) {
             const dst = self.scratch orelse return false;
-            @memcpy(dst[self.copied..][0..take], self.vol[off..][0..take]);
+            @memmove(dst[self.copied..][0..take], self.vol[off..][0..take]);
         }
         self.next_off = end;
         self.copied += take;
@@ -73,7 +73,7 @@ pub const ChunkAssembler = struct {
 
 const FatDirEntry = struct { cluster: u32, size: usize };
 
-const Fat32Vol = struct {
+pub const Fat32Vol = struct {
     vol: []const u8,
     bps: usize,
     spc: usize,
@@ -83,7 +83,7 @@ const Fat32Vol = struct {
     data_sec: usize,
     root_clus: u32,
 
-    fn parse(vol: []const u8) ?Fat32Vol {
+    pub fn parse(vol: []const u8) ?Fat32Vol {
         if (vol.len < storage.SECTOR_SIZE) return null;
         const bps: usize = r16(vol, 11);
         const spc: usize = vol[13];
@@ -110,7 +110,7 @@ const Fat32Vol = struct {
         };
     }
 
-    fn clusterOff(self: Fat32Vol, cluster: u32) ?usize {
+    pub fn clusterOff(self: Fat32Vol, cluster: u32) ?usize {
         const cl: usize = cluster & FAT_CLUS_MASK;
         if (cl < 2) return null;
         const sec = mulAdd(self.data_sec, cl - 2, self.spc) orelse return null;
@@ -118,7 +118,7 @@ const Fat32Vol = struct {
         return if (off < self.vol.len) off else null;
     }
 
-    fn nextCluster(self: Fat32Vol, cluster: u32) ?u32 {
+    pub fn nextCluster(self: Fat32Vol, cluster: u32) ?u32 {
         const ent = std.math.mul(usize, cluster & FAT_CLUS_MASK, 4) catch
             return null;
         if (ent + 4 > self.fat_bytes) return null;

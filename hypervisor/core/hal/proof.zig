@@ -16,26 +16,6 @@ comptime {
 const ziguard = @import("ziguard");
 const PmpIndex = hal.PmpIndex;
 
-const CsrBit = struct {
-    pub const mstatus: u32 = 1 << 0;
-    pub const mepc: u32 = 1 << 1;
-    pub const mie: u32 = 1 << 2;
-    pub const mip: u32 = 1 << 3;
-    pub const menvcfg: u32 = 1 << 4;
-    pub const medeleg: u32 = 1 << 5;
-    pub const mideleg: u32 = 1 << 6;
-    pub const mstateen0: u32 = 1 << 7;
-    pub const hstatus: u32 = 1 << 8;
-    pub const henvcfg: u32 = 1 << 9;
-    pub const hgatp: u32 = 1 << 10;
-    pub const hedeleg: u32 = 1 << 11;
-    pub const hideleg: u32 = 1 << 12;
-    pub const hvip: u32 = 1 << 13;
-    pub const vsstatus: u32 = 1 << 14;
-    pub const sstatus: u32 = 1 << 15;
-    pub const senvcfg: u32 = 1 << 16;
-};
-
 pub const ProofState = struct {
     havoc_unwritten_csrs: bool = true,
     csr_written_mask: u32 = 0,
@@ -90,6 +70,41 @@ pub const ProofState = struct {
     pmp_written_cfg_mask: u16 = 0,
     remote_shootdown_count: u32 = 0,
     on_remote_shootdown: ?*const fn () void = null,
+    // Extended CSR & fence shadows.
+    mscratch: usize = 0,
+    mcounteren: usize = 0,
+    hcounteren: usize = 0,
+    hstateen0: usize = 0,
+    mscratch_write_count: u32 = 0,
+    mcounteren_write_count: u32 = 0,
+    hcounteren_write_count: u32 = 0,
+    hstateen0_write_count: u32 = 0,
+    fence_count: u32 = 0,
+    last_fence_seq: u32 = 0,
+};
+
+pub const CsrBit = struct {
+    pub const mstatus: u32 = 1 << 0;
+    pub const mepc: u32 = 1 << 1;
+    pub const mie: u32 = 1 << 2;
+    pub const mip: u32 = 1 << 3;
+    pub const menvcfg: u32 = 1 << 4;
+    pub const medeleg: u32 = 1 << 5;
+    pub const mideleg: u32 = 1 << 6;
+    pub const mstateen0: u32 = 1 << 7;
+    pub const hstatus: u32 = 1 << 8;
+    pub const henvcfg: u32 = 1 << 9;
+    pub const hgatp: u32 = 1 << 10;
+    pub const hedeleg: u32 = 1 << 11;
+    pub const hideleg: u32 = 1 << 12;
+    pub const hvip: u32 = 1 << 13;
+    pub const vsstatus: u32 = 1 << 14;
+    pub const sstatus: u32 = 1 << 15;
+    pub const senvcfg: u32 = 1 << 16;
+    pub const mscratch: u32 = 1 << 17;
+    pub const mcounteren: u32 = 1 << 18;
+    pub const hcounteren: u32 = 1 << 19;
+    pub const hstateen0: u32 = 1 << 20;
 };
 
 pub var state: ProofState = .{};
@@ -121,12 +136,11 @@ fn readUnmodeledUsize() usize {
 /// shadow registers, counters, and timestamps. Call first in every HAL harness.
 pub fn initHavoc() void {
     const init_mie = ziguard.any(bool);
-    state = .{
-        .misa = ziguard.any(usize),
-        .hgatp_vmid_max = ziguard.any(u16),
-        .mie = init_mie,
-        .mie_at_reset = init_mie,
-    };
+    state = .{};
+    state.misa = ziguard.any(usize);
+    state.hgatp_vmid_max = ziguard.any(u16);
+    state.mie = init_mie;
+    state.mie_at_reset = init_mie;
 }
 
 /// Call at the end of every HAL-using proof harness to prove balanced locks.
@@ -145,12 +159,15 @@ pub inline fn disableInterrupts() usize {
         "INV-HAL-001: IRQ nesting depth overflow",
     );
     const prev_mie = state.mie;
-    const raw = ziguard.any(usize);
+    const raw = readShadowUsize(CsrBit.mstatus, state.mstatus);
     const prev_mstatus = if (prev_mie)
         (raw | riscv_isa.MSTATUS.MIE)
     else
         (raw & ~@as(usize, riscv_isa.MSTATUS.MIE));
     state.mie = false;
+    if ((state.csr_written_mask & CsrBit.mstatus) != 0) {
+        state.mstatus &= ~@as(usize, riscv_isa.MSTATUS.MIE);
+    }
     state.irq_depth += 1;
     state.irq_disable_count +|= 1;
     state.last_irq_disable_seq = nextSeq();
@@ -163,7 +180,12 @@ pub inline fn restoreInterrupts(prev: usize) void {
         "INV-HAL-001: unmatched restoreInterrupts with irq_depth == 0",
     );
     state.irq_depth -= 1;
-    state.mie = (prev & riscv_isa.MSTATUS.MIE) != 0;
+    if ((prev & riscv_isa.MSTATUS.MIE) != 0) {
+        state.mie = true;
+        if ((state.csr_written_mask & CsrBit.mstatus) != 0) {
+            state.mstatus |= riscv_isa.MSTATUS.MIE;
+        }
+    }
     state.irq_restore_count +|= 1;
     state.last_irq_restore_seq = nextSeq();
 }
@@ -187,11 +209,16 @@ pub inline fn setHgatpVmidMax(val: u16) void {
 // ---- M-mode CSRs ----
 
 pub inline fn readMstatus() usize {
-    return readShadowUsize(CsrBit.mstatus, state.mstatus);
+    const raw = readShadowUsize(CsrBit.mstatus, state.mstatus);
+    return if (state.mie)
+        (raw | riscv_isa.MSTATUS.MIE)
+    else
+        (raw & ~@as(usize, riscv_isa.MSTATUS.MIE));
 }
 pub inline fn writeMstatus(val: usize) void {
     state.mstatus = val;
     state.csr_written_mask |= CsrBit.mstatus;
+    state.mie = (val & riscv_isa.MSTATUS.MIE) != 0;
 }
 pub inline fn readMepc() usize {
     return readShadowUsize(CsrBit.mepc, state.mepc);
@@ -223,7 +250,11 @@ pub inline fn writeMip(val: usize) void {
 pub inline fn readMhartid() usize {
     return readUnmodeledUsize();
 }
-pub inline fn writeMscratch(_: usize) void {}
+pub inline fn writeMscratch(val: usize) void {
+    state.mscratch = val;
+    state.csr_written_mask |= CsrBit.mscratch;
+    state.mscratch_write_count +|= 1;
+}
 pub inline fn readMenvcfg() usize {
     return readShadowUsize(CsrBit.menvcfg, state.menvcfg);
 }
@@ -231,7 +262,11 @@ pub inline fn writeMenvcfg(val: usize) void {
     state.menvcfg = val;
     state.csr_written_mask |= CsrBit.menvcfg;
 }
-pub inline fn writeMcounteren(_: usize) void {}
+pub inline fn writeMcounteren(val: usize) void {
+    state.mcounteren = val;
+    state.csr_written_mask |= CsrBit.mcounteren;
+    state.mcounteren_write_count +|= 1;
+}
 pub inline fn readMedeleg() usize {
     return readShadowUsize(CsrBit.medeleg, state.medeleg);
 }
@@ -278,7 +313,11 @@ pub inline fn writeHstatus(val: usize) void {
     state.hstatus = val;
     state.csr_written_mask |= CsrBit.hstatus;
 }
-pub inline fn writeHcounteren(_: usize) void {}
+pub inline fn writeHcounteren(val: usize) void {
+    state.hcounteren = val;
+    state.csr_written_mask |= CsrBit.hcounteren;
+    state.hcounteren_write_count +|= 1;
+}
 pub inline fn readHenvcfg() usize {
     return readShadowUsize(CsrBit.henvcfg, state.henvcfg);
 }
@@ -320,7 +359,11 @@ pub inline fn readHtval() usize {
 pub inline fn readHtinst() usize {
     return readUnmodeledUsize();
 }
-pub inline fn writeHstateen0(_: usize) void {}
+pub inline fn writeHstateen0(val: usize) void {
+    state.hstateen0 = val;
+    state.csr_written_mask |= CsrBit.hstateen0;
+    state.hstateen0_write_count +|= 1;
+}
 
 // ---- VS-mode & S-mode CSRs ----
 
@@ -352,7 +395,10 @@ pub inline fn readTime() u64 {
     return ziguard.any(u64);
 }
 
-pub inline fn fence() void {}
+pub inline fn fence() void {
+    state.fence_count +|= 1;
+    state.last_fence_seq = nextSeq();
+}
 
 pub inline fn flushIcache() void {
     state.fence_i_count +|= 1;

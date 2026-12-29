@@ -4,3 +4,4 @@
 // SPDX-License-Identifier: MIT
 
 pub const interleave = @import("interleave.zig");
+pub const sv39x4 = @import("sv39x4.zig");

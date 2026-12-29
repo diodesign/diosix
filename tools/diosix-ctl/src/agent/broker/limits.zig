@@ -18,12 +18,12 @@ pub const MAX_TOTAL_CONNS: usize = MAX_NORMAL_CONNS + MAX_RESERVED_HOLD_CONNS;
 pub const MAX_CONCURRENT_INSPECT: usize = 4;
 pub const WORKER_STACK_BYTES: usize = 256 * 1024;
 
-const RATE_WINDOW_SEC: i64 = 60;
-const RATE_MAX_BUCKETS: usize = 64;
-const HOLD_ESCALATION_MAX_PER_MIN: usize = 30;
-const TERM_WINDOW_SEC: i64 = 600;
-const MAX_TRACKED_UNITS: usize = 16;
-const MAX_UNIT_TERMS: usize = 32;
+pub const RATE_WINDOW_SEC: i64 = 60;
+pub const RATE_MAX_BUCKETS: usize = 64;
+pub const HOLD_ESCALATION_MAX_PER_MIN: usize = 30;
+pub const TERM_WINDOW_SEC: i64 = 600;
+pub const MAX_TRACKED_UNITS: usize = 16;
+pub const MAX_UNIT_TERMS: usize = 32;
 
 pub const RouteLimits = struct {
     max_body: usize,
@@ -158,23 +158,29 @@ pub const ConnPool = struct {
     reserved_hold_active: usize = 0,
     inspect_active: usize = 0,
 
-    pub fn tryAccept(self: *ConnPool) bool {
-        self.mu.lock();
-        defer self.mu.unlock();
+    pub fn tryAcceptUnlocked(self: *ConnPool) bool {
         if (self.total_active >= MAX_TOTAL_CONNS) return false;
         self.total_active += 1;
         return true;
     }
 
-    pub fn releaseAccepted(self: *ConnPool) void {
+    pub fn tryAccept(self: *ConnPool) bool {
         self.mu.lock();
         defer self.mu.unlock();
+        return self.tryAcceptUnlocked();
+    }
+
+    pub fn releaseAcceptedUnlocked(self: *ConnPool) void {
         self.total_active -|= 1;
     }
 
-    pub fn tryAcquireRoute(self: *ConnPool, is_hold: bool) ?ConnTier {
+    pub fn releaseAccepted(self: *ConnPool) void {
         self.mu.lock();
         defer self.mu.unlock();
+        self.releaseAcceptedUnlocked();
+    }
+
+    pub fn tryAcquireRouteUnlocked(self: *ConnPool, is_hold: bool) ?ConnTier {
         if (self.normal_active < MAX_NORMAL_CONNS) {
             self.normal_active += 1;
             return .normal;
@@ -186,27 +192,45 @@ pub const ConnPool = struct {
         return null;
     }
 
-    pub fn releaseRoute(self: *ConnPool, tier: ConnTier) void {
+    pub fn tryAcquireRoute(self: *ConnPool, is_hold: bool) ?ConnTier {
         self.mu.lock();
         defer self.mu.unlock();
+        return self.tryAcquireRouteUnlocked(is_hold);
+    }
+
+    pub fn releaseRouteUnlocked(self: *ConnPool, tier: ConnTier) void {
         switch (tier) {
             .normal => self.normal_active -|= 1,
             .reserved_hold => self.reserved_hold_active -|= 1,
         }
     }
 
-    pub fn tryAcquireInspect(self: *ConnPool) bool {
+    pub fn releaseRoute(self: *ConnPool, tier: ConnTier) void {
         self.mu.lock();
         defer self.mu.unlock();
+        self.releaseRouteUnlocked(tier);
+    }
+
+    pub fn tryAcquireInspectUnlocked(self: *ConnPool) bool {
         if (self.inspect_active >= MAX_CONCURRENT_INSPECT) return false;
         self.inspect_active += 1;
         return true;
     }
 
+    pub fn tryAcquireInspect(self: *ConnPool) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.tryAcquireInspectUnlocked();
+    }
+
+    pub fn releaseInspectUnlocked(self: *ConnPool) void {
+        self.inspect_active -|= 1;
+    }
+
     pub fn releaseInspect(self: *ConnPool) void {
         self.mu.lock();
         defer self.mu.unlock();
-        self.inspect_active -|= 1;
+        self.releaseInspectUnlocked();
     }
 
     pub fn activeCount(self: *ConnPool) usize {
@@ -247,7 +271,7 @@ pub const RateLimiter = struct {
     mu: net_http.Mutex = .{},
     buckets: [ROUTE_COUNT]OpBucket = @splat(.{}),
 
-    pub fn allowAt(
+    pub fn allowAtUnlocked(
         self: *RateLimiter,
         route: types.BrokerRoute,
         now_sec: i64,
@@ -255,8 +279,6 @@ pub const RateLimiter = struct {
     ) bool {
         const lim = limitsFor(route);
         if (lim.rate_per_min == 0) return true;
-        self.mu.lock();
-        defer self.mu.unlock();
         const b = &self.buckets[@backingInt(route)];
         b.prune(now_sec);
         if (lim.min_gap_sec > 0 and b.last_ts >= 0) {
@@ -274,6 +296,18 @@ pub const RateLimiter = struct {
         if (b.count >= cap) return false;
         b.record(now_sec);
         return true;
+    }
+
+    pub fn allowAt(
+        self: *RateLimiter,
+        route: types.BrokerRoute,
+        now_sec: i64,
+        jail_escalation: bool,
+    ) bool {
+        if (limitsFor(route).rate_per_min == 0) return true;
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.allowAtUnlocked(route, now_sec, jail_escalation);
     }
 };
 
@@ -312,7 +346,7 @@ pub const UnitTermWindow = struct {
         }
         const slot = &self.entries[self.entry_count];
         slot.* = .{};
-        @memcpy(slot.id_buf[0..unit_id.len], unit_id);
+        @memmove(slot.id_buf[0..unit_id.len], unit_id);
         slot.id_len = unit_id.len;
         self.entry_count += 1;
         return slot;

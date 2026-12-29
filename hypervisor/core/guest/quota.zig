@@ -11,7 +11,9 @@ const sbi = @import("interface").sbi;
 pub const manifest_mod = @import("manifest.zig");
 pub const vmid_mod = @import("vmid.zig");
 pub const accounting_mod = @import("quota/accounting.zig");
+pub const nodes_mod = @import("quota/nodes.zig");
 pub const pcpu_mod = @import("quota/pcpu.zig");
+pub const resources_mod = @import("quota/resources.zig");
 
 pub const allocGuestId = vmid_mod.allocGuestId;
 pub const resetGuestManagerForTest = vmid_mod.resetGuestManagerForTest;
@@ -42,8 +44,12 @@ pub const consumeQuota = accounting_mod.consumeQuota;
 pub const releaseQuota = accounting_mod.releaseQuota;
 pub const reclaimCommittedFromParent =
     accounting_mod.reclaimCommittedFromParent;
-pub const loadPcpuNode = accounting_mod.loadPcpuNode;
-pub const storePcpuNode = accounting_mod.storePcpuNode;
+pub const loadPcpuNode = nodes_mod.loadPcpuNode;
+pub const storePcpuNode = nodes_mod.storePcpuNode;
+pub const promoteStandbyQuotas = nodes_mod.promoteStandbyQuotas;
+pub const reparentChildPcpu = nodes_mod.reparentChildPcpu;
+pub const reparentChildRam = nodes_mod.reparentChildRam;
+pub const reparentChildVcpus = nodes_mod.reparentChildVcpus;
 
 pub const QuotaSet = struct {
     max_ram_pages: usize = std.math.maxInt(usize),
@@ -78,23 +84,6 @@ pub fn maxChildPcpuPct(self: *const guest_mod.Guest) u32 {
     return maxChildPcpuPctFor(total);
 }
 
-/// Transfers `child` pCPU share onto `standby` via `pcpu_mod.reparentChild`.
-pub fn reparentChildPcpu(
-    standby: *guest_mod.Guest,
-    child: *const guest_mod.Guest,
-) u32 {
-    var stby = loadPcpuNode(standby);
-    const ch = loadPcpuNode(child);
-    var tmp_old = pcpu_mod.initRoot();
-    tmp_old.delegated_pct = ch.committed_pct;
-    pcpu_mod.reparentChild(&tmp_old, &stby, &ch) catch {
-        stby.delegated_pct +|= ch.committed_pct;
-    };
-    const dst = &standby.quotas.delegated_pcpu_pct;
-    @atomicStore(u32, dst, stby.delegated_pct, .release);
-    return ch.committed_pct;
-}
-
 /// Invoked when a guest or its subtree exhausts its physical RAM quota pool
 /// (either during a Stage-2 demand-paging fault or when a parent dials down
 /// a running child's RAM quota below its currently in-use memory).
@@ -124,9 +113,9 @@ fn checkedLogicalRangeBytes(
     target: *const guest_mod.Guest,
     pages_u64: u64,
 ) !usize {
-    const pages = std.math.cast(usize, pages_u64) orelse
+    const bytes_u64 = resources_mod.ramPagesToBytes(pages_u64) orelse
         return error.InvalidParam;
-    const bytes = std.math.mul(usize, pages, physmem.PageSize) catch
+    const bytes = std.math.cast(usize, bytes_u64) orelse
         return error.InvalidParam;
     const end_gpa = std.math.add(usize, target.space.base_gpa, bytes) catch
         return error.InvalidParam;
@@ -148,7 +137,8 @@ fn clampedRamRangeBytes(target: *const guest_mod.Guest, pages: usize) usize {
     else
         sv39x4.MAX_GPA;
     const max_span = cap -| target.space.base_gpa;
-    const raw = std.math.mul(usize, pages, physmem.PageSize) catch max_span;
+    const raw_u64 = resources_mod.ramPagesToBytes(pages) orelse max_span;
+    const raw = std.math.cast(usize, raw_u64) orelse max_span;
     return @min(raw, max_span);
 }
 
@@ -215,13 +205,12 @@ fn applyQuotaToTarget(
                 &target.quotas.committed_ram_pages,
                 .acquire,
             );
-            const grown = req_ram > tgt_com;
-            if ((!started or grown) and req_ram > avail) {
-                return error.AccessDenied;
-            }
             if (target.loadDmaTrusted() and started and req_ram != tgt_com) {
                 return error.AccessDenied;
             }
+            var p_chk = nodes_mod.loadParentRamForDelegate(ceil, target, avail);
+            var c_chk = nodes_mod.loadRamNode(target, 0);
+            _ = try resources_mod.delegateRam(&p_chk, &c_chk, req_ram);
         }
         if (target.loadDmaTrusted() and !started and
             args.logical_ram_pages > 0 and args.max_ram_pages > 0 and
@@ -235,7 +224,9 @@ fn applyQuotaToTarget(
             else if (args.max_ram_pages > 0)
                 @intCast(args.max_ram_pages)
             else
-                target.space.range_size / physmem.PageSize;
+                @intCast(resources_mod.ramBytesToPages(
+                    target.space.range_size,
+                ));
             const q_p: usize = if (args.max_ram_pages > 0)
                 @intCast(args.max_ram_pages)
             else
@@ -262,21 +253,17 @@ fn applyQuotaToTarget(
                 &ceil.quotas.used_ram_pages,
                 .acquire,
             );
-            const floor_ram = @max(total_used, own_used +| del_ram);
-            if (req_ram < floor_ram) return error.AccessDenied;
-            const cur_max_ram = @atomicLoad(
-                usize,
-                &target.quotas.max_ram_pages,
-                .acquire,
-            );
-            const clamped = @min(cur_max_ram, req_ram);
+            const eff_own: usize = @max(own_used, total_used -| del_ram);
+            var s_ram = nodes_mod.loadRamNode(target, eff_own);
+            try resources_mod.reduceSelfRam(&s_ram, req_ram);
+            const new_max: usize = @intCast(s_ram.max_pages);
             @atomicStore(
                 usize,
                 &target.quotas.max_ram_pages,
-                clamped,
+                new_max,
                 .release,
             );
-            const max_bytes = clampedRamRangeBytes(target, clamped);
+            const max_bytes = clampedRamRangeBytes(target, new_max);
             if (target.space.range_size == 0 or
                 target.space.range_size > max_bytes)
             {
@@ -286,13 +273,11 @@ fn applyQuotaToTarget(
             const need_contig_ram = !target.hasAnyVcoreStarted() and
                 ((target.loadDmaTrusted() and target.space.mode == .h_paging) or
                     target.space.mode == .pmp_fallback);
+            var allocated_contig = false;
             if (need_contig_ram) {
                 if (target.space.is_ram_allocated and
                     target.space.allocated_pages != req_ram)
                 {
-                    // Release quota locks before remote TLB shootdown inside
-                    // releaseIdentityRam to prevent cross-hart lock inversions,
-                    // then release ONLY the exact pages atomically claimed.
                     target.quota_lock.unlock(tgt_ql);
                     ceil.quota_lock.unlock(ceil_ql);
                     locks_held = false;
@@ -322,37 +307,39 @@ fn applyQuotaToTarget(
                             error.InvalidParam;
                     };
                     target.consumeQuota(req_ram, 0);
+                    allocated_contig = true;
                 }
             }
 
-            const old_com = @atomicLoad(
-                usize,
-                &target.quotas.committed_ram_pages,
-                .acquire,
-            );
-            const cur_del = @atomicLoad(
+            const avail_now = computeParentAvailRamPages(ceil, target);
+            var p_ram =
+                nodes_mod.loadParentRamForDelegate(ceil, target, avail_now);
+            var c_ram = nodes_mod.loadChildRamForDelegate(target);
+            const ram_out = resources_mod.delegateRam(
+                &p_ram,
+                &c_ram,
+                req_ram,
+            ) catch |err| {
+                if (allocated_contig) {
+                    target.quota_lock.unlock(tgt_ql);
+                    ceil.quota_lock.unlock(ceil_ql);
+                    locks_held = false;
+                    const rel = target.space.releaseIdentityRam();
+                    if (rel > 0) target.releaseQuota(rel, 0);
+                }
+                return err;
+            };
+            const cq = &target.quotas;
+            @atomicStore(
                 usize,
                 &ceil.quotas.delegated_ram_pages,
-                .acquire,
-            );
-            @atomicStore(
-                usize,
-                &ceil.quotas.delegated_ram_pages,
-                (cur_del -| old_com) +| req_ram,
+                @intCast(p_ram.delegated_pages),
                 .release,
             );
-            @atomicStore(
-                usize,
-                &target.quotas.committed_ram_pages,
-                req_ram,
-                .release,
-            );
-            @atomicStore(
-                usize,
-                &target.quotas.max_ram_pages,
-                req_ram,
-                .release,
-            );
+            const c_com: usize = @intCast(c_ram.committed_pages);
+            const c_max: usize = @intCast(c_ram.max_pages);
+            @atomicStore(usize, &cq.committed_ram_pages, c_com, .release);
+            @atomicStore(usize, &cq.max_ram_pages, c_max, .release);
 
             if (!target.loadDmaTrusted() and !target.hasAnyVcoreStarted() and
                 args.logical_ram_pages == 0)
@@ -361,18 +348,7 @@ fn applyQuotaToTarget(
                 target.space.setRangeSize(clamped_b);
             }
 
-            const pmp_in_use = if (target.space.mode == .pmp_fallback and
-                target.hasAnyVcoreStarted())
-                target.space.range_size / physmem.PageSize
-            else
-                0;
-            const cur_used = @atomicLoad(
-                usize,
-                &target.quotas.used_ram_pages,
-                .acquire,
-            );
-            const in_use = @max(cur_used, pmp_in_use);
-            if (in_use > req_ram) {
+            if (ram_out == .oom_terminate) {
                 target.quota_lock.unlock(tgt_ql);
                 ceil.quota_lock.unlock(ceil_ql);
                 locks_held = false;
@@ -383,27 +359,32 @@ fn applyQuotaToTarget(
     }
 
     if (args.max_vcpus > 0) {
-        if (args.max_vcpus > guest_mod.max_vcores) return error.InvalidParam;
-        const ceil_max_v =
-            @atomicLoad(usize, &ceil.quotas.max_vcpus, .acquire);
-        const max_v: usize = @min(
-            ceil_max_v,
-            @as(usize, @intCast(args.max_vcpus)),
-        );
-        const cur_used_v =
-            @atomicLoad(usize, &target.quotas.used_vcpus, .acquire);
-        if (max_v < @max(target.getVcoreCount(), cur_used_v)) {
-            return error.AccessDenied;
-        }
-        @atomicStore(usize, &target.quotas.max_vcpus, max_v, .release);
+        const req_v = std.math.cast(u32, args.max_vcpus) orelse
+            return error.InvalidParam;
         if (target != ceil) {
-            const cur_vcpus = target.getVcoreCount();
-            if (!target.hasAnyVcoreStarted() and max_v > cur_vcpus) {
-                const extra = max_v - cur_vcpus;
-                if (!ceil.checkVcpuQuota(extra)) return error.AccessDenied;
+            var p_vcpu = nodes_mod.loadVcpuNode(ceil);
+            var c_vcpu = nodes_mod.loadVcpuNode(target);
+            const grow = !target.hasAnyVcoreStarted();
+            const extra = try resources_mod.delegateVcpus(
+                &p_vcpu,
+                &c_vcpu,
+                req_v,
+                grow,
+            );
+            if (extra > 0 and !ceil.checkVcpuQuota(extra)) {
+                return error.AccessDenied;
+            }
+            @atomicStore(
+                usize,
+                &target.quotas.max_vcpus,
+                c_vcpu.max_vcpus,
+                .release,
+            );
+            if (extra > 0) {
+                const cur_vcpus = target.getVcoreCount();
                 var added: usize = 0;
                 defer if (added > 0) adjustAncestorsVcpus(target, added, true);
-                for (cur_vcpus..max_v) |vid| {
+                for (cur_vcpus..cur_vcpus + extra) |vid| {
                     const vc = target.addVcore(
                         vid,
                         0,
@@ -415,6 +396,15 @@ fn applyQuotaToTarget(
                     added += 1;
                 }
             }
+        } else {
+            var s_vcpu = nodes_mod.loadVcpuNode(target);
+            try resources_mod.reduceSelfVcpus(&s_vcpu, req_v);
+            @atomicStore(
+                usize,
+                &target.quotas.max_vcpus,
+                s_vcpu.max_vcpus,
+                .release,
+            );
         }
     }
     if (args.max_child_depth > 0) {
@@ -489,7 +479,9 @@ test "guest quota declarations and submodule tests" {
     _ = manifest_mod;
     _ = vmid_mod;
     _ = accounting_mod;
+    _ = nodes_mod;
     _ = pcpu_mod;
+    _ = resources_mod;
     _ = @import("quota/tests.zig");
     std.testing.refAllDecls(@This());
     try std.testing.expectEqual(@as(u32, 90), maxChildPcpuPctFor(100));

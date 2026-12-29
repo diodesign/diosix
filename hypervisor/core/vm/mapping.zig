@@ -31,7 +31,7 @@ pub fn mapRangeLocked(
     is_trusted: bool,
 ) !void {
     var offset: usize = 0;
-    errdefer unmapRangeLocked(pt, gpa, offset);
+    errdefer pt.unmapRange(gpa, offset);
     while (offset < size) {
         const rem = size - offset;
         const cur_g = gpa + offset;
@@ -55,24 +55,6 @@ pub fn mapRangeLocked(
         }
         try pt.mapPage(cur_g, cur_h, flags, is_trusted);
         offset += physmem.PageSize;
-    }
-}
-
-/// Unmaps `[gpa, gpa + size)` using whole 2 MiB megapage clears when aligned.
-pub fn unmapRangeLocked(pt: *sv39x4.PageTable, gpa: usize, size: usize) void {
-    var offset: usize = 0;
-    while (offset < size) {
-        const rem = size - offset;
-        const cur_g = gpa + offset;
-        if ((cur_g % sv39x4.MEGAPAGE_SIZE) == 0 and
-            rem >= sv39x4.MEGAPAGE_SIZE and
-            pt.tryUnmapMegapage(cur_g))
-        {
-            offset += sv39x4.MEGAPAGE_SIZE;
-        } else {
-            pt.unmapPage(cur_g);
-            offset += physmem.PageSize;
-        }
     }
 }
 
@@ -200,7 +182,7 @@ pub fn mapPassthroughMmio(
         PTEFlags.leaf_rw_user;
     const p = &self.paging.?;
     var mapped: usize = 0;
-    errdefer unmapRangeLocked(p, child_gpa, mapped);
+    errdefer p.unmapRange(child_gpa, mapped);
     while (mapped < size) : (mapped += physmem.PageSize) {
         try p.mapPage(child_gpa + mapped, host_pa + mapped, flags, true);
     }

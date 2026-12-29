@@ -29,6 +29,7 @@ const http_trap = @import("../../tripwire/http_trap.zig");
 const http_trap_secrets = @import("../../tripwire/http_trap/secrets.zig");
 const broker_inspect = @import("inspect.zig");
 const limits = @import("limits.zig");
+pub const policy = @import("ops/policy.zig");
 const target_mod = @import("target.zig");
 const trusted_file = @import("trusted_file.zig");
 const types = @import("types.zig");
@@ -41,7 +42,7 @@ pub fn handleCharterDeploy(
     client: *api.DiosixClient,
     role: types.BrokerRole,
 ) !types.BrokerResponse {
-    if (role != .root) {
+    if (!policy.checkCharterDeployRole(role)) {
         return errResp(allocator, 403, "root_only", "Root VM only");
     }
     const res = charter_pending.sealPendingAmendment(
@@ -167,27 +168,52 @@ pub fn handleCharterVoteWithPinnedKey(
     const active = try allocator.create(charter.ParsedCharter);
     defer allocator.destroy(active);
     const has_active = charter_ops.loadActiveCharterFileInto(active);
-    if ((mmode.is_sealed != 0 and parsed.version <= mmode.version) or
-        (has_active and parsed.version <= active.version))
-    {
-        return errResp(allocator, 403, "version_replay", "version <= active");
-    }
-    if (mode == .auto and (has_active or parsed.version != 1)) {
-        return errResp(
-            allocator,
-            403,
-            "auto_vote_bootstrap_only",
-            "auto restricted to initial v1 bootstrap",
-        );
-    }
-
     const chk = charter_ops.evaluateProposalWithPinnedKey(
         client,
         parsed,
         pinned_pk_opt,
     );
-    if (!chk.allowed and mode == .approve) {
-        return errResp(allocator, 403, "constitutional_violation", chk.reason);
+    const dec = policy.decideCharterVote(.{
+        .role = role,
+        .mode = mode,
+        .toml_len = req.toml.len,
+        .has_principal_pubkey = parsed.hasPrincipalPubkey(),
+        .has_auth_pubkey = true,
+        .sig_valid = true,
+        .mmode_is_sealed = mmode.is_sealed != 0,
+        .hash_matches_mmode = std.mem.eql(
+            u8,
+            &parsed.sha384_bytes,
+            &mmode.charter_hash,
+        ),
+        .mmode_version = mmode.version,
+        .has_active = has_active,
+        .active_version = if (has_active) active.version else 0,
+        .parsed_version = parsed.version,
+        .proposal_allowed = chk.allowed,
+    });
+    switch (dec) {
+        .already_sealed => unreachable,
+        .cast_vote => {},
+        .deny_version_replay => return errResp(
+            allocator,
+            403,
+            "version_replay",
+            "version <= active",
+        ),
+        .deny_auto_vote_non_bootstrap => return errResp(
+            allocator,
+            403,
+            "auto_vote_bootstrap_only",
+            "auto restricted to initial v1 bootstrap",
+        ),
+        .deny_constitutional_violation => return errResp(
+            allocator,
+            403,
+            "constitutional_violation",
+            chk.reason,
+        ),
+        else => return errResp(allocator, 403, "charter_vote_denied", "denied"),
     }
 
     charter_ops.savePendingCharterFile(req.toml);
@@ -299,16 +325,11 @@ pub fn handleDelegateTask(
         "delegate_target_denied",
         @errorName(err),
     );
-    if (tgt.cid < common.CID_FIRST_CHILD) {
-        return errResp(allocator, 403, "delegate_target_denied", "cid < 2");
-    }
-    if (hasDlpSecretOrCanary(allocator, req.body)) {
-        return errResp(
-            allocator,
-            403,
-            "dlp_secret_detected",
-            "host secret or canary detected",
-        );
+    const dlp = hasDlpSecretOrCanary(allocator, req.body);
+    if (policy.delegateDenyInfo(
+        policy.decideDelegateTask(role, req.body, tgt.cid, dlp),
+    )) |d| {
+        return errResp(allocator, d.status, d.code, d.detail);
     }
 
     const b_esc = try common.escapeJsonAlloc(allocator, req.body);
@@ -355,23 +376,8 @@ pub fn handleInspect(
     req: types.InspectReq,
     pool: *limits.ConnPool,
 ) !types.BrokerResponse {
-    const cls = broker_inspect.classify(req.argv) orelse
-        return errResp(allocator, 403, "inspect_denied", "disallowed inspect");
-    if (cls == .unprivileged) {
-        if (broker_inspect.isBoardCommand(req.argv)) {
-            return errResp(
-                allocator,
-                403,
-                "board_elevation_denied",
-                "board commands must execute unprivileged",
-            );
-        }
-        return errResp(
-            allocator,
-            400,
-            "run_unprivileged",
-            "execute unprivileged inspect locally",
-        );
+    if (policy.inspectDenyInfo(policy.decideInspectGate(req.argv))) |d| {
+        return errResp(allocator, d.status, d.code, d.detail);
     }
     if (!pool.tryAcquireInspect()) {
         return errResp(allocator, 429, "too_many_inspect", "inspect pool full");
@@ -407,7 +413,7 @@ pub fn handleSelfSync(
     const wiped = fence_wipe.consumeSelfWipeDirective(allocator, client);
     var synced = false;
     var fim_checked = false;
-    if (role != .root) {
+    if (policy.shouldSelfSyncChild(role)) {
         pkg_mission.syncFromParentMission(allocator, client);
         synced = true;
         tripwire_fim.runPeriodicSelfDefense(allocator, client);
@@ -455,5 +461,6 @@ pub fn appendAuditLog(
 }
 
 test "agent/broker/ops: compiles all handlers (tested in server/tests.zig)" {
+    _ = policy;
     std.testing.refAllDecls(@This());
 }

@@ -178,6 +178,12 @@ fn checkReplicaDownCeilings(req: types.SpawnReq, ram_mb: u64) !void {
     }
 }
 
+fn copyFixedBuf(buf: []u8, len_out: *usize, src: []const u8) void {
+    const n: usize = @min(src.len, buf.len);
+    @memmove(buf[0..n], src[0..n]);
+    len_out.* = n;
+}
+
 fn canonicalizePackagesCsv(csv: []const u8, out_buf: []u8) !usize {
     const trimmed = common.trimWhitespace(csv);
     if (trimmed.len == 0) return 0;
@@ -345,7 +351,9 @@ pub fn validateBrokerSpawnPolicy(
 
     if (req_vcpus == 0 or req_vcpus > max_vcpus) return error.VcpuCapExceeded;
     if (req_ram_mb > max_ram_mb) return error.RamCapExceeded;
-    if (req_ram_mb + 64 > ctx.effective_child_pool_mb) {
+    const need_pool = std.math.add(u64, req_ram_mb, 64) catch
+        return error.InsufficientChildRamPool;
+    if (need_pool > ctx.effective_child_pool_mb) {
         return error.InsufficientChildRamPool;
     }
     if (ctx.avail_pcpu_pct < 5) return error.InsufficientPcpuQuota;
@@ -356,8 +364,8 @@ pub fn validateBrokerSpawnPolicy(
         .pcpu_pct = @min(@as(u32, 10), ctx.avail_pcpu_pct),
         .net = net_val,
     };
-    common.setFixedBuf(&out.name_buf, &out.name_len, req.name);
-    common.setFixedBuf(&out.image_base_buf, &out.image_base_len, img_base);
+    copyFixedBuf(&out.name_buf, &out.name_len, req.name);
+    copyFixedBuf(&out.image_base_buf, &out.image_base_len, img_base);
 
     if (req.ram_quota.len > 0) {
         const rq = common.parseMemorySizeMbStrict(req.ram_quota) orelse

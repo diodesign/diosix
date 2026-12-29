@@ -199,7 +199,7 @@ pub fn loadPe32PlusEfi(
     }
 
     @memset(dest_buf[0..size_of_image], 0);
-    @memcpy(dest_buf[0..size_of_headers], pe_data[0..size_of_headers]);
+    @memmove(dest_buf[0..size_of_headers], pe_data[0..size_of_headers]);
 
     var i: usize = 0;
     while (i < num_sections) : (i += 1) {
@@ -247,7 +247,7 @@ pub fn loadPe32PlusEfi(
         ) catch return error.DestinationOutOfBounds;
         if (dst_end > size_of_image) return error.DestinationOutOfBounds;
 
-        @memcpy(dest_buf[virt_addr..dst_end], pe_data[raw_ptr..src_end]);
+        @memmove(dest_buf[virt_addr..dst_end], pe_data[raw_ptr..src_end]);
     }
 
     if (entry_rva >= size_of_image) return error.InvalidPeHeader;

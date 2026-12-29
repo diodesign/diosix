@@ -23,11 +23,14 @@ const EXT_TIND_OFF: usize = 56;
 const MAX_EXT_FILE_BLOCKS: usize = 131_072;
 
 inline fn r16(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
+    return @as(u16, buf[off]) | (@as(u16, buf[off + 1]) << 8);
 }
 
 inline fn r32(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
+    return @as(u32, buf[off]) |
+        (@as(u32, buf[off + 1]) << 8) |
+        (@as(u32, buf[off + 2]) << 16) |
+        (@as(u32, buf[off + 3]) << 24);
 }
 
 fn mulAdd(base: usize, count: usize, stride: usize) ?usize {

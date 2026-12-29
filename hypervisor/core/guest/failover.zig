@@ -284,16 +284,10 @@ pub fn promoteStandbyRoot(
                 old_root.quota_lock.unlock(oq);
             }
             @atomicStore(?*guest_mod.Guest, &standby.parent, null, .release);
-            var old_node = quota_mod.loadPcpuNode(old_root);
-            var stby_node = quota_mod.loadPcpuNode(standby);
-            quota_mod.pcpu_mod.promoteStandbyRoot(&old_node, &stby_node);
-            quota_mod.storePcpuNode(old_root, old_node);
-            quota_mod.storePcpuNode(standby, stby_node);
+            quota_mod.promoteStandbyQuotas(old_root, standby);
             const oqu = &old_root.quotas;
             const squ = &standby.quotas;
             @atomicStore(usize, &squ.current_depth, 0, .release);
-            copyAtomicUsize(&squ.max_ram_pages, &oqu.max_ram_pages);
-            copyAtomicUsize(&squ.max_vcpus, &oqu.max_vcpus);
             copyAtomicUsize(&squ.max_child_depth, &oqu.max_child_depth);
             copyAtomicUsize(&squ.max_descendants, &oqu.max_descendants);
         }
@@ -398,16 +392,13 @@ pub fn promoteStandbyRoot(
                     const cqu = &child.quotas;
                     const squ = &standby.quotas;
                     ch_pcpu = quota_mod.reparentChildPcpu(standby, child);
-                    ch_ram =
-                        @atomicLoad(usize, &cqu.committed_ram_pages, .acquire);
+                    ch_ram = quota_mod.reparentChildRam(standby, child);
                     ch_desc =
                         1 + @atomicLoad(usize, &cqu.used_descendants, .acquire);
-                    ch_vcpus = @atomicLoad(usize, &cqu.used_vcpus, .acquire);
+                    ch_vcpus = quota_mod.reparentChildVcpus(standby, child);
                     ch_used_ram =
                         @atomicLoad(usize, &cqu.used_ram_pages, .acquire);
-                    quota_mod.atomicAddUsize(&squ.delegated_ram_pages, ch_ram);
                     quota_mod.atomicAddUsize(&squ.used_descendants, ch_desc);
-                    quota_mod.atomicAddUsize(&squ.used_vcpus, ch_vcpus);
                     quota_mod.atomicAddUsize(&squ.used_ram_pages, ch_used_ram);
                     node.next = null;
                     node.previous = null;

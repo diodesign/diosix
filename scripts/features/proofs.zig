@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ast = @import("proofs/ast.zig");
+pub const ast = @import("proofs/ast.zig");
 const model = @import("model.zig");
 const verify = @import("verify.zig");
 
@@ -48,6 +48,7 @@ pub const ProofEntry = struct {
     object_bits: ?u32 = null,
     timeout_secs: u32 = 30,
     max_rss_mb: u32 = 512,
+    min_properties: usize = 1,
     verify_release_safe: bool = true,
 };
 
@@ -175,6 +176,8 @@ pub fn verifyProofModel(
             }
         } else try s.fail("'{s}' ({s}) not in features.zon", .{ e.root, e.id });
 
+        if (e.min_properties == 0)
+            try s.fail("proof '{s}' has min_properties == 0", .{e.id});
         if (e.expected_harnesses.len == 0)
             try s.fail("proof '{s}' has zero harnesses", .{e.id});
         const gop = try expected_by_root.getOrPut(arena, e.root);
@@ -240,7 +243,37 @@ pub fn verifyProofModel(
     return errors.toOwnedSlice(arena);
 }
 
-/// Walks `manifest.proofs_root`, parses proof sources, and validates them.
+/// Pure production-source AST verifier over verified feature `.zig` files.
+pub fn verifyProductionSources(
+    gpa: Allocator,
+    arena: Allocator,
+    manifest: FeatureManifest,
+    prod_sources: *const StrMap([:0]const u8),
+) ![][]const u8 {
+    var errors: ErrList = .empty;
+    const s: Sink = .{ .arena = arena, .errs = &errors };
+    var required: StrMap(void) = .empty;
+    for (manifest.features) |node| {
+        if (node.assurance == .tested) continue;
+        for (node.files) |f| {
+            if (!ast.prod.isVerifiedProdZigFile(manifest.proofs_root, f)) {
+                continue;
+            }
+            try required.put(arena, f, {});
+        }
+    }
+    for (try sortedKeys(arena, required)) |f_path| {
+        const src = prod_sources.get(f_path) orelse {
+            try s.fail("missing verified production source '{s}'", .{f_path});
+            continue;
+        };
+        try ast.prod.scanProductionAst(gpa, s, f_path, src);
+    }
+    return errors.toOwnedSlice(arena);
+}
+
+/// Walks `manifest.proofs_root` and verified production sources, parsing and
+/// validating both proof harnesses and verified production modules.
 pub fn verifyWorkspace(
     gpa: Allocator,
     arena: Allocator,
@@ -270,10 +303,26 @@ pub fn verifyWorkspace(
             else => return err,
         }
     }
+    var prod_sources: StrMap([:0]const u8) = .empty;
+    for (manifest.features) |node| {
+        if (node.assurance == .tested) continue;
+        for (node.files) |f| {
+            if (!ast.prod.isVerifiedProdZigFile(pr, f)) continue;
+            if (prod_sources.contains(f)) continue;
+            const src =
+                try verify.readTextFileAllocSentinel(dir, io, arena, f);
+            try prod_sources.put(arena, f, src);
+        }
+    }
     const errs =
         try verifyProofModel(gpa, arena, manifest, proofs_manifest, &sources);
-    if (errs.len > 0) {
+    const prod_errs =
+        try verifyProductionSources(gpa, arena, manifest, &prod_sources);
+    if (errs.len > 0 or prod_errs.len > 0) {
         for (errs) |msg| std.debug.print("proofs.zon error: {s}\n", .{msg});
+        for (prod_errs) |msg| {
+            std.debug.print("verified prod AST error: {s}\n", .{msg});
+        }
         return error.ProofRegistryInvalid;
     }
 }
@@ -418,4 +467,24 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         tNode("fv", .tested, &.{ "proofs/README.md", "proofs/models/m.zig" }),
     }), &a_errs);
     try std.testing.expectEqual(@as(usize, 2), a_errs.items.len);
+
+    // Production AST scanner scans verified features and skips .tested/mocks.
+    const pm_prod = tManifest(&.{
+        tNode("v", .bounded_proof, &.{
+            "hypervisor/core/ok.zig",
+            "hypervisor/core/bad.zig",
+            "hypervisor/core/hal/mock.zig",
+            "proofs/a.zig",
+        }),
+        tNode("t", .tested, &.{"hypervisor/core/unverified.zig"}),
+    });
+    var prod_map: StrMap([:0]const u8) = .empty;
+    try prod_map.put(arena, "hypervisor/core/ok.zig", "pub const X = 1;\n");
+    try prod_map.put(
+        arena,
+        "hypervisor/core/bad.zig",
+        "pub fn f() void { @setRuntimeSafety(false); }\n",
+    );
+    const p_errs = try verifyProductionSources(gpa, arena, pm_prod, &prod_map);
+    try std.testing.expectEqual(@as(usize, 1), p_errs.len);
 }

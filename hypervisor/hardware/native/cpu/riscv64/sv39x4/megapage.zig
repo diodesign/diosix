@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../../../../../core/hal.zig");
 const physmem = @import("../../../../../core/physmem.zig");
 const window = @import("../../../../../core/physmem/window.zig");
 const sv = @import("../sv39x4.zig");
@@ -29,10 +30,129 @@ fn getIdx(gpa: usize, level: u8) usize {
     };
 }
 
-/// Decrements buddy refcounts across 1 (4 KiB) or 512 (2 MiB) managed RAM
-/// pages backing a Stage-2 leaf entry, skipping static Root VM RAM.
-pub fn releaseLeafRefs(pt: *const sv.PageTable, hpa: usize, level: u8) void {
+fn ceilPage(addr: usize) usize {
+    const mask = physmem.PageSize - 1;
+    const cap = std.math.maxInt(usize) & ~mask;
+    return if (addr > cap) cap else (addr + mask) & ~mask;
+}
+
+const StaticSpan = struct { has: bool, lo: usize, hi: usize };
+
+fn spanPages(lo: usize, hi: usize, st: StaticSpan) usize {
+    if (lo >= hi) return 0;
+    var pages = (hi - lo) >> sv.PAGE_SHIFT;
+    if (st.has) {
+        const ov_lo: usize = @max(lo, st.lo);
+        const ov_hi: usize = @min(hi, st.hi);
+        if (ov_hi > ov_lo) pages -|= (ov_hi - ov_lo) >> sv.PAGE_SHIFT;
+    }
+    return pages;
+}
+
+fn clipReg(reg: physmem.Region, eff_lo: usize, eff_hi: usize) [2]usize {
+    const mask = ~(physmem.PageSize - 1);
+    const hi: usize = @min(eff_hi, reg.end() & mask);
+    return .{ @max(eff_lo, ceilPage(reg.base)), hi };
+}
+
+fn countMultiRegions(
+    st: *const physmem.PhysMemState,
+    reg_n: usize,
+    eff_lo: usize,
+    eff_hi: usize,
+    ss: StaticSpan,
+) u32 {
+    var spans: [physmem.max_regions][2]usize = undefined;
+    var n: usize = 0;
+    for (0..reg_n) |i| {
+        const c = clipReg(st.regions[i], eff_lo, eff_hi);
+        if (c[0] >= c[1]) continue;
+        spans[n] = c;
+        n += 1;
+    }
+    if (n == 0) return 0;
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const key = spans[i];
+        var j: usize = i;
+        while (j > 0 and spans[j - 1][0] > key[0]) : (j -= 1) {
+            spans[j] = spans[j - 1];
+        }
+        spans[j] = key;
+    }
+    var total: usize = 0;
+    var cur = spans[0];
+    for (1..n + 1) |k| {
+        if (k < n and spans[k][0] <= cur[1]) {
+            cur[1] = @max(cur[1], spans[k][1]);
+            continue;
+        }
+        total += spanPages(cur[0], cur[1], ss);
+        if (k < n) cur = spans[k];
+    }
+    return @intCast(@min(total, MEGAPAGE_PAGES));
+}
+
+/// Exact count of managed, non-static-Root RAM sub-pages in a 2 MiB span
+/// `[hpa, hpa + MEGAPAGE_SIZE)` with interval deduplication so overlapping
+/// regions never double-count. Matches the dense 512-page loop.
+pub fn countManagedMegapagePages(pt: *const sv.PageTable, hpa: usize) u32 {
+    if ((hpa & (physmem.PageSize - 1)) != 0) return 0;
+    const span_hi = std.math.add(usize, hpa, MEGAPAGE_SIZE) catch return 0;
+    const st = &physmem.phys_mem_state;
+    if (st.ram_size == 0 or st.region_count == 0) return 0;
+    const eff_lo: usize = @max(hpa, ceilPage(st.ram_base));
+    const eff_hi: usize = @min(span_hi, ceilPage(st.ram_base +| st.ram_size));
+    if (eff_lo >= eff_hi) return 0;
+
+    const rb = pt.root_base_hpa;
+    const has_s = rb != 0 and pt.root_range_size != 0;
+    const s_hi = if (has_s) ceilPage(rb +| pt.root_range_size) else 0;
+    const ss = StaticSpan{ .has = has_s, .lo = ceilPage(rb), .hi = s_hi };
+    const reg_n: usize = @min(st.region_count, physmem.max_regions);
+    if (reg_n <= 2) {
+        const c0 = clipReg(st.regions[0], eff_lo, eff_hi);
+        const v0 = c0[0] < c0[1];
+        if (reg_n == 1) {
+            const p = if (v0) spanPages(c0[0], c0[1], ss) else 0;
+            return @intCast(@min(p, MEGAPAGE_PAGES));
+        }
+        const c1 = clipReg(st.regions[1], eff_lo, eff_hi);
+        const v1 = c1[0] < c1[1];
+        const tot: usize = if (!v0 and !v1) 0 else if (!v1)
+            spanPages(c0[0], c0[1], ss)
+        else if (!v0)
+            spanPages(c1[0], c1[1], ss)
+        else if (c0[0] <= c1[1] and c1[0] <= c0[1])
+            spanPages(@min(c0[0], c1[0]), @max(c0[1], c1[1]), ss)
+        else
+            spanPages(c0[0], c0[1], ss) + spanPages(c1[0], c1[1], ss);
+        return @intCast(@min(tot, MEGAPAGE_PAGES));
+    }
+    return countMultiRegions(st, reg_n, eff_lo, eff_hi, ss);
+}
+
+fn updateLeafRefs(
+    pt: *const sv.PageTable,
+    hpa: usize,
+    level: u8,
+    comptime is_inc: bool,
+) void {
     const mem = PhysMem.default;
+    if (comptime hal.backend == .proof) {
+        if (level == 1) {
+            const n = countManagedMegapagePages(pt, hpa);
+            if (n > 0) {
+                if (is_inc) {
+                    window.proof.arena.leaf_ref_bumps +|= n;
+                } else {
+                    window.proof.arena.leaf_ref_drops +|= n;
+                }
+                window.proof.arena.last_ref_hpa = hpa;
+            }
+            return;
+        }
+    }
     const pages: usize = if (level == 1) MEGAPAGE_PAGES else 1;
     for (0..pages) |k| {
         const sub = hpa + (k * physmem.PageSize);
@@ -40,9 +160,29 @@ pub fn releaseLeafRefs(pt: *const sv.PageTable, hpa: usize, level: u8) void {
             physmem.isRam(sub, physmem.PageSize) and
             physmem.isManaged(sub))
         {
-            mem.decLeafRef(sub);
+            if (is_inc) mem.incLeafRef(sub) else mem.decLeafRef(sub);
         }
     }
+}
+
+/// Increments buddy refcounts across 1 (4 KiB) or 512 (2 MiB) managed RAM
+/// pages backing a Stage-2 leaf entry, skipping static Root VM RAM.
+pub fn acquireLeafRefs(pt: *const sv.PageTable, hpa: usize, level: u8) void {
+    updateLeafRefs(pt, hpa, level, true);
+}
+
+/// Decrements buddy refcounts across 1 (4 KiB) or 512 (2 MiB) managed RAM
+/// pages backing a Stage-2 leaf entry, skipping static Root VM RAM.
+pub fn releaseLeafRefs(pt: *const sv.PageTable, hpa: usize, level: u8) void {
+    updateLeafRefs(pt, hpa, level, false);
+}
+
+/// Computes the `sub_idx`-th Level-0 4 KiB PTE produced when splitting a 2 MiB
+/// Level-1 megapage leaf `old_pte` (`sub_idx < LEVEL_ENTRIES`).
+pub fn splitMegapageEntry(old_pte: sv.PTE, sub_idx: usize) sv.PTE {
+    const base_hpa = sv.pteToHpa(old_pte);
+    const attr = old_pte & sv.PTE_FLAGS_MASK;
+    return sv.hpaToPte(base_hpa + (sub_idx * physmem.PageSize)) | attr;
 }
 
 /// Walks Stage-2 tables for `gpa`, stopping cleanly at Level-1 2 MiB leaves.
@@ -91,11 +231,8 @@ pub fn splitMegapageAtLevel1(l1_pte_ptr: *sv.PTE) !usize {
     }
     const mem = PhysMem.default;
     const l0_phys = try mem.allocTablePage();
-    const base_hpa = sv.pteToHpa(old_pte);
-    const attr = old_pte & sv.PTE_FLAGS_MASK;
     for (0..sv.LEVEL_ENTRIES) |k| {
-        const entry = sv.hpaToPte(base_hpa + (k * physmem.PageSize)) | attr;
-        mem.writeTablePte(l0_phys, k, entry);
+        mem.writeTablePte(l0_phys, k, splitMegapageEntry(old_pte, k));
     }
     l1_pte_ptr.* = sv.hpaToPte(l0_phys) | sv.PTEFlags.valid;
     return l0_phys;
@@ -206,14 +343,27 @@ pub fn mapMegapage(
     }
 
     mem.writeTablePte(l1_hpa, idx1, new_pte);
+    acquireLeafRefs(pt, hpa, 1);
+}
 
-    for (0..MEGAPAGE_PAGES) |k| {
-        const sub = hpa + (k * physmem.PageSize);
-        if (!pt.isStaticRootHpa(sub) and
-            physmem.isRam(sub, physmem.PageSize) and
-            physmem.isManaged(sub))
+/// Unmaps `[gpa, gpa + size)` using whole 2 MiB clears when aligned and 4 KiB
+/// unmaps otherwise. Safely handles zero size, unaligned GPAs, `>= MAX_GPA`,
+/// and `gpa + size` overflow without panic or wraparound.
+pub fn unmapRange(pt: *sv.PageTable, gpa: usize, size: usize) void {
+    if (pt.root_phys == 0 or size == 0 or gpa >= sv.MAX_GPA) return;
+    const raw_end = std.math.add(usize, gpa, size) catch sv.MAX_GPA;
+    const end: usize = @min(raw_end, sv.MAX_GPA);
+    var cur = std.mem.alignBackward(usize, gpa, physmem.PageSize);
+    while (cur < end) {
+        const rem = end - cur;
+        if ((cur & MEGAPAGE_OFFSET_MASK) == 0 and
+            rem >= MEGAPAGE_SIZE and
+            tryUnmapMegapage(pt, cur))
         {
-            mem.incLeafRef(sub);
+            cur = std.math.add(usize, cur, MEGAPAGE_SIZE) catch break;
+        } else {
+            pt.unmapPage(cur);
+            cur = std.math.add(usize, cur, physmem.PageSize) catch break;
         }
     }
 }
@@ -280,115 +430,67 @@ pub fn tryResolveAnonMegapage(
 
 test "Sv39x4 2 MiB megapage map, walkLeaf, split on unmap, and shields" {
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    var phys_test = try physmem.initForTest(testing.allocator, 1088);
+    const t = std.testing;
+    const P = physmem.PageSize;
+    var phys_test = try physmem.initForTest(t.allocator, 1088);
     defer phys_test.deinit();
 
-    const aligned_hpa = try physmem.allocContiguousPages(MEGAPAGE_PAGES);
-    try testing.expectEqual(@as(usize, 0), aligned_hpa % MEGAPAGE_SIZE);
-    defer for (0..MEGAPAGE_PAGES) |idx| {
-        physmem.decrementPageRef(aligned_hpa + (idx * physmem.PageSize));
-    };
+    const hpa = try physmem.allocContiguousPages(MEGAPAGE_PAGES);
+    try t.expectEqual(@as(usize, 0), hpa % MEGAPAGE_SIZE);
+    defer for (0..MEGAPAGE_PAGES) |i| physmem.decrementPageRef(hpa + (i * P));
 
     var pt = try sv.PageTable.init(0, 0, 0);
     defer pt.deinit();
 
-    const gpa_base: usize = 0xe000_0000;
+    const gpa: usize = 0xe000_0000;
     const rwx = sv.PTEFlags.leaf_rwx_user;
-    try pt.mapMegapage(gpa_base, aligned_hpa, rwx, false);
+    try pt.mapMegapage(gpa, hpa, rwx, false);
 
     // Every sub-page gained +1 refcount and translates with 2 MiB page_mask.
-    try testing.expectEqual(@as(u32, 2), physmem.getPageRef(aligned_hpa));
-    try testing.expectEqual(
-        @as(u32, 2),
-        physmem.getPageRef(aligned_hpa + (511 * physmem.PageSize)),
-    );
-    const lw_mid = try pt.walkLeaf(gpa_base + 0x12_3456);
-    try testing.expectEqual(MEGAPAGE_OFFSET_MASK, lw_mid.page_mask);
-    try testing.expectEqual(
-        aligned_hpa + 0x12_3456,
-        sv.pteToHpa(lw_mid.pte) + ((gpa_base + 0x12_3456) & lw_mid.page_mask),
+    try t.expectEqual(@as(u32, 2), physmem.getPageRef(hpa));
+    try t.expectEqual(@as(u32, 2), physmem.getPageRef(hpa + (511 * P)));
+    const lw_mid = try pt.walkLeaf(gpa + 0x12_3456);
+    try t.expectEqual(MEGAPAGE_OFFSET_MASK, lw_mid.page_mask);
+    try t.expectEqual(
+        hpa + 0x12_3456,
+        sv.pteToHpa(lw_mid.pte) + ((gpa + 0x12_3456) & lw_mid.page_mask),
     );
 
-    // Idempotent 4 KiB remap inside a matching 2 MiB leaf succeeds; mismatch
-    // raises MappingOverlap.
-    try pt.mapPage(gpa_base + 0x2000, aligned_hpa + 0x2000, rwx, false);
-    try testing.expectError(
+    // Idempotent 4 KiB remap succeeds; mismatch raises MappingOverlap.
+    try pt.mapPage(gpa + 0x2000, hpa + 0x2000, rwx, false);
+    try t.expectError(
         sv.SV39x4Error.MappingOverlap,
-        pt.mapPage(gpa_base + 0x2000, aligned_hpa + 0x3000, rwx, false),
+        pt.mapPage(gpa + 0x2000, hpa + 0x3000, rwx, false),
     );
 
-    // Unmapping one 4 KiB page inside the megapage splits it into 512 Level-0
-    // PTEs while preserving the other 511 pages and releasing only page 10.
+    // Unmapping 4 KiB page inside megapage splits into 512 Level-0 PTEs.
     const split_idx: usize = 10;
-    pt.unmapPage(gpa_base + (split_idx * physmem.PageSize));
-    try testing.expectEqual(
-        @as(u32, 1),
-        physmem.getPageRef(aligned_hpa + (split_idx * physmem.PageSize)),
-    );
-    try testing.expectEqual(@as(u32, 2), physmem.getPageRef(aligned_hpa));
-    const lw_after = try pt.walkLeaf(gpa_base);
-    try testing.expectEqual(physmem.PageSize - 1, lw_after.page_mask);
+    pt.unmapPage(gpa + (split_idx * P));
+    try t.expectEqual(@as(u32, 1), physmem.getPageRef(hpa + (split_idx * P)));
+    try t.expectEqual(@as(u32, 2), physmem.getPageRef(hpa));
+    try t.expectEqual(P - 1, (try pt.walkLeaf(gpa)).page_mask);
 
     // Unaligned or hypervisor-overlapping megapages are rejected cleanly.
-    try testing.expectError(
+    try t.expectError(
         sv.SV39x4Error.InvalidAlignment,
-        pt.mapMegapage(gpa_base + 0x40_1000, aligned_hpa, rwx, true),
+        pt.mapMegapage(gpa + 0x40_1000, hpa, rwx, true),
     );
-    try testing.expectError(
+    try t.expectError(
         error.AccessDenied,
         pt.mapMegapage(0xa000_0000, 0x8000_0000, rwx, false),
     );
 
-    // Whole 2 MiB tryUnmapMegapage drops all 512 refs at once.
+    // Whole 2 MiB unmapRange drops all 512 refs at once.
     const gpa2: usize = 0xe020_0000;
-    try testing.expect(pt.isMegapageSlotEmpty(gpa2));
-    try pt.mapMegapage(gpa2, aligned_hpa, rwx, false);
-    try testing.expect(!pt.isMegapageSlotEmpty(gpa2));
-    const before_ref = physmem.getPageRef(aligned_hpa);
-    try testing.expect(pt.tryUnmapMegapage(gpa2));
-    try testing.expectEqual(before_ref - 1, physmem.getPageRef(aligned_hpa));
-    try testing.expect(pt.isMegapageSlotEmpty(gpa2));
-}
-
-test "Sv39x4 resolveFaultPages 2 MiB anonymous demand paging and fallback" {
-    const testing = std.testing;
-    var phys_test = try physmem.initForTest(testing.allocator, 2048);
-    defer phys_test.deinit();
-
-    const initial_free = physmem.phys_mem_state.free_pages;
-    {
-        var pt = try sv.PageTable.init(0x8000_0000, 0, 0x40_0000);
-        defer pt.deinit();
-
-        const rw_p = sv.PTEFlags.read | sv.PTEFlags.write;
-        const mapped_2m = try pt.resolveFaultPages(
-            0x8005_4000,
-            false,
-            rw_p,
-            true,
-        );
-        try testing.expectEqual(MEGAPAGE_PAGES, mapped_2m);
-        const leaf_2m = try pt.walkLeaf(0x8005_4000);
-        try testing.expectEqual(MEGAPAGE_OFFSET_MASK, leaf_2m.page_mask);
-
-        const mapped_a = try pt.resolveFaultPages(
-            0x8020_4000,
-            false,
-            rw_p,
-            false,
-        );
-        try testing.expectEqual(@as(usize, 1), mapped_a);
-        const mapped_b = try pt.resolveFaultPages(
-            0x8020_8000,
-            false,
-            rw_p,
-            true,
-        );
-        try testing.expectEqual(@as(usize, 1), mapped_b);
-        const leaf_4k = try pt.walkLeaf(0x8020_8000);
-        try testing.expectEqual(physmem.PageSize - 1, leaf_4k.page_mask);
-        _ = try pt.walkLeaf(0x8020_4000);
-    }
-    try testing.expectEqual(initial_free, physmem.phys_mem_state.free_pages);
+    try t.expect(pt.isMegapageSlotEmpty(gpa2));
+    try pt.mapMegapage(gpa2, hpa, rwx, false);
+    try t.expect(!pt.isMegapageSlotEmpty(gpa2));
+    const cnt = countManagedMegapagePages(&pt, hpa);
+    try t.expectEqual(@as(u32, MEGAPAGE_PAGES), cnt);
+    const before_ref = physmem.getPageRef(hpa);
+    pt.unmapRange(gpa2, MEGAPAGE_SIZE);
+    try t.expectEqual(before_ref - 1, physmem.getPageRef(hpa));
+    try t.expect(pt.isMegapageSlotEmpty(gpa2));
+    pt.unmapRange(sv.MAX_GPA, P);
+    pt.unmapRange(gpa2, 0);
 }

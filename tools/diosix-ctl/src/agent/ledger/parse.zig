@@ -145,11 +145,10 @@ pub fn resolveTier(
         }
         return req;
     }
-    const clamped: u8 = @min(
-        @backingInt(default_lvl),
-        @backingInt(max_allowed),
-    );
-    return @fromBackingInt(@intCast(clamped));
+    return if (@backingInt(default_lvl) <= @backingInt(max_allowed))
+        default_lvl
+    else
+        max_allowed;
 }
 
 /// Maps a thinking-tier name to a static literal slice, defaulting to "low".

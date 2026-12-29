@@ -25,7 +25,7 @@ pub export fn proof_sbi_policy_monotonic_and_fail_closed() void {
     const dec = policy.evaluateDiosixSbi(fid, a1, m1);
 
     // Unknown FIDs fail closed with not_supported + trap in every mode.
-    const is_unknown = fid > D.CTRL_RECV or fid == 2 or fid == 7 or fid == 8;
+    const is_unknown = !policy.isKnownDiosixFid(fid);
     if (is_unknown) {
         ziguard.assert(
             !dec.allowed and dec.not_supported and dec.record_trap,
@@ -72,6 +72,60 @@ pub export fn proof_sbi_policy_monotonic_and_fail_closed() void {
     ziguard.cover(is_normal_only and m1 == .restricted);
     ziguard.cover(is_silent_jail and m1 == .jail);
     ziguard.cover(fid == D.SEAL_CHARTER and a1 == 0 and m1 == .restricted);
+}
+
+pub export fn proof_all_diosix_fids_accounted_and_fail_closed() void {
+    const fid = ziguard.any(usize);
+    const a1 = ziguard.any(usize);
+    const m1 = ziguard.any(sbi.ContainmentMode);
+    const m2 = ziguard.any(sbi.ContainmentMode);
+    const dec = policy.evaluateDiosixSbi(fid, a1, m1);
+
+    // Every FID in `interface.sbi.DIOSIX` is explicitly accounted for via
+    // comptime reflection over `@typeInfo(sbi.DIOSIX).@"struct".decl_names`.
+    inline for (@typeInfo(sbi.DIOSIX).@"struct".decl_names) |name| {
+        const known_fid: usize = @field(sbi.DIOSIX, name);
+        if (fid == known_fid) {
+            if (policy.isReservedGuiFid(known_fid)) {
+                ziguard.assert(
+                    !dec.allowed and dec.not_supported and !dec.record_trap,
+                    "INV-CNT-003: reserved GUI FIDs deny without trap",
+                );
+            } else {
+                ziguard.assert(
+                    !dec.not_supported,
+                    "INV-CNT-003: live Diosix FID never returns not_supported",
+                );
+                if (m1 == .normal) {
+                    ziguard.assert(
+                        dec.allowed,
+                        "INV-CNT-003: live Diosix FID is permitted in normal",
+                    );
+                }
+            }
+            ziguard.assert(
+                policy.isMonotonicDecision(known_fid, a1, m1, m2),
+                "INV-CNT-003: every declared Diosix FID obeys monotonicity",
+            );
+        }
+    }
+
+    // Any gap or out-of-range FID fails closed with not_supported + trap.
+    const is_unknown = !policy.isKnownDiosixFid(fid);
+    if (is_unknown) {
+        ziguard.assert(
+            !dec.allowed and dec.not_supported and dec.record_trap,
+            "INV-CNT-003: unknown/gap FID fails closed with trap in all modes",
+        );
+    }
+
+    const is_gui = policy.isReservedGuiFid(fid);
+    const is_live = !is_unknown and !is_gui;
+    ziguard.cover(is_live and m1 == .normal);
+    ziguard.cover(is_live and !dec.allowed and m1 == .jail);
+    ziguard.cover(is_gui);
+    ziguard.cover(is_unknown and fid < sbi.DIOSIX.CTRL_RECV);
+    ziguard.cover(is_unknown and fid > sbi.DIOSIX.CTRL_RECV);
 }
 
 pub export fn proof_set_mode_transition_no_downgrade() void {

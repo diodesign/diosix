@@ -12,6 +12,7 @@ pub const physmem = @import("core/physmem.zig");
 pub const physmem_window = @import("core/physmem/window.zig");
 pub const riscv = @import("hardware/native/cpu/riscv64/mod.zig");
 pub const quota_pcpu = @import("core/guest/quota/pcpu.zig");
+pub const quota_resources = @import("core/guest/quota/resources.zig");
 pub const containment_policy = @import("core/guest/containment/policy.zig");
 pub const vmid = @import("core/guest/vmid.zig");
 pub const child_mem_aperture = @import("core/sbi/ipc/child_mem/aperture.zig");

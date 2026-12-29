@@ -109,6 +109,9 @@
             "scripts/features/model.zig",
             "scripts/features/proofs.zig",
             "scripts/features/proofs/ast.zig",
+            "scripts/features/proofs/ast/flow.zig",
+            "scripts/features/proofs/ast/prod.zig",
+            "scripts/features/proofs/ast/tests.zig",
             "scripts/features/verify.zig",
             "scripts/features/links.zig",
             "scripts/features/links/parse.zig",
@@ -138,10 +141,13 @@
             "scripts/verify.zig",
             "scripts/verify/preflight.zig",
             "scripts/verify/report.zig",
+            "scripts/verify/report/schema.zig",
+            "scripts/verify/report/validate.zig",
             "hypervisor/verify.zig",
             "proofs/README.md",
             "proofs/models/mod.zig",
             "proofs/models/interleave.zig",
+            "proofs/models/sv39x4.zig",
         },
         .summary =
         \\Declarative ziguard/CBMC proof manifest, preflight version and

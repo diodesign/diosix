@@ -10,12 +10,52 @@ const bl = @import("loader.zig");
 const fdt = bl.fdt;
 
 pub const PMD_ALIGN_MASK: usize = 0x001f_ffff;
+pub const PMD_SIZE: usize = PMD_ALIGN_MASK + 1;
+
+pub const InitrdStagePlan = struct {
+    start_gpa: u64,
+    end_gpa: u64,
+    copy_off: ?usize,
+};
 
 /// Aligns initrd past the guest kernel's 2 MiB PMD hugepage reservation so
 /// Linux `setup_bootmem` never treats the initrd start as overlapping `_end`.
-pub fn computeStageOffset(kernel_end_off: usize) usize {
-    const pmd_pad: usize = (PMD_ALIGN_MASK + 1) + PMD_ALIGN_MASK;
-    return (kernel_end_off + pmd_pad) & ~PMD_ALIGN_MASK;
+/// Returns `null` if adding the 2 MiB + alignment padding overflows `usize`.
+pub fn computeStageOffset(kernel_end_off: usize) ?usize {
+    const pmd_pad: usize = PMD_SIZE + PMD_ALIGN_MASK;
+    const sum = std.math.add(usize, kernel_end_off, pmd_pad) catch return null;
+    return sum & ~PMD_ALIGN_MASK;
+}
+
+/// Pure, overflow-checked initrd staging placement and GPA span calculator.
+/// Stages into `dest` at the PMD-aligned offset when it fits without overflow,
+/// otherwise keeps the verified in-place `src_gpa` span. Returns `null` if
+/// the resulting `[start_gpa, end_gpa)` range would overflow `u64`.
+pub fn planInitrdStage(
+    src_gpa: u64,
+    dst_base_gpa: u64,
+    kernel_end_off: usize,
+    initrd_len: usize,
+    dest_len: usize,
+) ?InitrdStagePlan {
+    var start_gpa = src_gpa;
+    var copy_off: ?usize = null;
+    if (computeStageOffset(kernel_end_off)) |aligned_off| {
+        if (aligned_off <= dest_len and
+            initrd_len <= dest_len - aligned_off)
+        {
+            if (std.math.add(u64, dst_base_gpa, aligned_off)) |staged_gpa| {
+                start_gpa = staged_gpa;
+                copy_off = aligned_off;
+            } else |_| {}
+        }
+    }
+    const end_gpa = std.math.add(u64, start_gpa, initrd_len) catch return null;
+    return .{
+        .start_gpa = start_gpa,
+        .end_gpa = end_gpa,
+        .copy_off = copy_off,
+    };
 }
 
 pub fn boundedDtbSlice(dtb_addr: usize, mem_range: ?fdt.MemoryRange) ?[]u8 {
@@ -43,20 +83,26 @@ pub fn stageVerifiedInitrd(
     dtb_addr: usize,
 ) fdt.VerifyError!bool {
     try fdt.verifyInitrdIntegrity(initrd_bytes, policy);
-    const aligned_off = computeStageOffset(kernel_end_off);
-    var start_gpa: u64 = @intFromPtr(initrd_bytes.ptr);
-    if (aligned_off <= dest_slice.len and
-        initrd_bytes.len <= dest_slice.len - aligned_off)
-    {
+    const plan = planInitrdStage(
+        @intFromPtr(initrd_bytes.ptr),
+        @intFromPtr(dest_slice.ptr),
+        kernel_end_off,
+        initrd_bytes.len,
+        dest_slice.len,
+    ) orelse return false;
+    if (plan.copy_off) |aligned_off| {
         const dst = dest_slice[aligned_off..][0..initrd_bytes.len];
         if (@intFromPtr(dst.ptr) != @intFromPtr(initrd_bytes.ptr)) {
             @memcpy(dst, initrd_bytes);
         }
-        start_gpa = @intFromPtr(dst.ptr);
     }
-    const end_gpa: u64 = start_gpa + initrd_bytes.len;
     const dtb_buf = dtb_mem orelse return false;
-    return fdt.patchChosenInitrdBounded(dtb_buf, dtb_addr, start_gpa, end_gpa);
+    return fdt.patchChosenInitrdBounded(
+        dtb_buf,
+        dtb_addr,
+        plan.start_gpa,
+        plan.end_gpa,
+    );
 }
 
 /// Locates and stages an initrd from an ISO9660 volume with mandatory
@@ -109,9 +155,8 @@ pub fn stageDiskInitrd(
     dtb_mem: ?[]u8,
     dtb_addr: usize,
 ) fdt.VerifyError!bool {
-    const aligned_off = computeStageOffset(kernel_end_off);
-    const scratch: ?[]u8 = if (aligned_off < dest_slice.len)
-        dest_slice[aligned_off..]
+    const scratch: ?[]u8 = if (computeStageOffset(kernel_end_off)) |off|
+        if (off < dest_slice.len) dest_slice[off..] else null
     else
         null;
     const initrd_bytes = bl.fs.readBootInitrdFromDisk(

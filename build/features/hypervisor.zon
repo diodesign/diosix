@@ -135,6 +135,7 @@
             "hypervisor/core/physmem/window.zig",
             "hypervisor/core/physmem/window/direct.zig",
             "hypervisor/core/physmem/window/proof.zig",
+            "hypervisor/core/physmem/window/proof/bytes.zig",
             "hypervisor/core/vm.zig",
             "hypervisor/core/vm/mapping.zig",
             "hypervisor/core/vm/pmp.zig",
@@ -150,6 +151,8 @@
             "proofs/hypervisor/core/physmem/regions.zig",
             "proofs/hypervisor/hardware/native/cpu/riscv64/pmp.zig",
             "proofs/hypervisor/hardware/native/cpu/riscv64/sv39x4.zig",
+            "proofs/hypervisor/hardware/native/cpu/riscv64/sv39x4/ops.zig",
+            "proofs/hypervisor/hardware/native/cpu/riscv64/sv39x4/lifecycle.zig",
         },
         .summary =
         \\Per-core slab heap, interrupt-safe spinlocks, physical buddy page
@@ -266,7 +269,9 @@
             "hypervisor/core/guest/queues/ctrl.zig",
             "hypervisor/core/guest/quota.zig",
             "hypervisor/core/guest/quota/accounting.zig",
+            "hypervisor/core/guest/quota/nodes.zig",
             "hypervisor/core/guest/quota/pcpu.zig",
+            "hypervisor/core/guest/quota/resources.zig",
             "hypervisor/core/guest/quota/tests.zig",
             "hypervisor/core/guest/tripwire.zig",
             "hypervisor/core/guest/vmid.zig",
@@ -275,6 +280,7 @@
             "hypervisor/core/guest/failover/tests_ha.zig",
             "proofs/hypervisor/core/guest/containment.zig",
             "proofs/hypervisor/core/guest/quota.zig",
+            "proofs/hypervisor/core/guest/quota/resources.zig",
             "proofs/hypervisor/core/guest/vmid.zig",
         },
         .summary =

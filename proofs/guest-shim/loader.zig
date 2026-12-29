@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 const ziguard = @import("ziguard");
-const shim = @import("shim");
+const shim = @import("shim").loader;
 
 pub const panic = ziguard.panic;
 

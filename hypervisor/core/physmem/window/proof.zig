@@ -18,10 +18,16 @@ comptime {
 }
 
 const ziguard = @import("ziguard");
+pub const bytes = @import("proof/bytes.zig");
 
 pub const SLOTS_PER_FRAME: usize = 6;
 pub const MAX_ROOT_FRAMES: usize = 2;
 pub const MAX_PAGE_FRAMES: usize = 6;
+pub const PROOF_BYTE_BASE = bytes.PROOF_BYTE_BASE;
+pub const MAX_BYTE_WINDOWS = bytes.MAX_BYTE_WINDOWS;
+pub const BYTE_WINDOW_CAP = bytes.BYTE_WINDOW_CAP;
+pub const ByteWindow = bytes.ByteWindow;
+pub const ByteArena = bytes.ByteArena;
 
 // Strictly disjoint from proof HV carveout [0x8000_0000, 0x8022_0000),
 // proof guest RAM [0x8022_0000, 0x9000_0000), and all host critical MMIO.
@@ -124,6 +130,7 @@ pub var arena: ProofArena = .{};
 
 pub fn reset() void {
     arena = .{};
+    bytes.clearByteWindows();
 }
 
 /// Injects `error.OutOfMemory` after `k` successful table allocations (or
@@ -139,6 +146,18 @@ fn checkFailInjection() bool {
     }
     arena.alloc_calls +|= 1;
     return false;
+}
+
+/// Returns true iff `[hpa, hpa + len)` overlaps either synthetic Stage-2
+/// table address range (`PROOF_ROOT_BASE` or `PROOF_PAGE_BASE`).
+pub fn overlapsTableRange(hpa: usize, len: usize) bool {
+    if (len == 0) return false;
+    const end = std.math.add(usize, hpa, len) catch return true;
+    const root_span = MAX_ROOT_FRAMES * window.ROOT_TABLE_SIZE;
+    const root_end = PROOF_ROOT_BASE + root_span;
+    if (hpa < root_end and end > PROOF_ROOT_BASE) return true;
+    const page_end = PROOF_PAGE_BASE + (MAX_PAGE_FRAMES * window.PAGE_SIZE);
+    return hpa < page_end and end > PROOF_PAGE_BASE;
 }
 
 /// Returns true iff `[hpa, hpa + PAGE_SIZE)` overlaps any live synthetic
@@ -326,10 +345,7 @@ pub fn decLeafRef(hpa: usize) void {
     arena.last_ref_hpa = hpa;
 }
 
-pub fn byteSlice(_: usize, _: usize) []u8 {
-    @compileError("PhysMem.byteSlice is unsupported in .proof builds");
-}
-
-pub fn byteSliceConst(_: usize, _: usize) []const u8 {
-    @compileError("PhysMem.byteSliceConst is unsupported in .proof builds");
-}
+pub const registerByteWindow = bytes.registerByteWindow;
+pub const clearByteWindows = bytes.clearByteWindows;
+pub const byteSlice = bytes.byteSlice;
+pub const byteSliceConst = bytes.byteSliceConst;

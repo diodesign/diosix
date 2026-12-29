@@ -304,6 +304,13 @@ pub fn createChild(
         }
         var p_node = quota_mod.loadPcpuNode(self);
         const child_pcpu = try quota_mod.pcpu_mod.grantInitialChild(&p_node);
+        var p_vcpu = quota_mod.accounting_mod.loadVcpuNode(self);
+        const num_v32 = std.math.cast(u32, num_vcpus) orelse
+            return error.QuotaExceeded;
+        _ = try quota_mod.resources_mod.grantInitialChildVcpus(
+            &p_vcpu,
+            num_v32,
+        );
 
         // Hold `self.tree_lock` across handle allocation, device/quota init,
         // parent pointer store, and list insertion so concurrent

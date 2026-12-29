@@ -103,6 +103,61 @@ pub fn evaluateDiosixSbi(
     };
 }
 
+/// Returns true iff `fid` is one of the 3 reserved GUI-branch scanout/input
+/// FIDs that return `SBI_ERR_NOT_SUPPORTED` without recording a security trap.
+pub fn isReservedGuiFid(fid: usize) bool {
+    const D = sbi.DIOSIX;
+    return fid == D.GPU_READ_SCANOUT or
+        fid == D.INPUT_SEND_EVENT or
+        fid == D.GPU_MAP_SCANOUT;
+}
+
+/// Returns true iff `fid` matches any FID declared in `interface.sbi.DIOSIX`.
+/// Generated at comptime from `@typeInfo(sbi.DIOSIX).@"struct".decl_names` so
+/// new FIDs can never silently drift out of sync with the containment matrix.
+pub fn isKnownDiosixFid(fid: usize) bool {
+    inline for (@typeInfo(sbi.DIOSIX).@"struct".decl_names) |name| {
+        if (fid == @field(sbi.DIOSIX, name)) return true;
+    }
+    return false;
+}
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    const names = @typeInfo(sbi.DIOSIX).@"struct".decl_names;
+    for (names, 0..) |name, i| {
+        const fid: usize = @field(sbi.DIOSIX, name);
+        for (names[i + 1 ..]) |other| {
+            if (fid == @field(sbi.DIOSIX, other)) {
+                @compileError("Duplicate Diosix SBI FID: " ++ name);
+            }
+        }
+        const nq = evaluateDiosixSbi(fid, 0, .normal);
+        const nw = evaluateDiosixSbi(fid, 1, .normal);
+        if (isReservedGuiFid(fid)) {
+            if (nq.allowed or !nq.not_supported or nq.record_trap or
+                nw.allowed or !nw.not_supported or nw.record_trap)
+            {
+                @compileError("Reserved GUI FID policy drift: " ++ name);
+            }
+        } else if (!nq.allowed or nq.not_supported or
+            !nw.allowed or nw.not_supported)
+        {
+            @compileError("Live Diosix FID missing from policy: " ++ name);
+        }
+        const modes = [_]sbi.ContainmentMode{ .normal, .restricted, .jail };
+        for ([_]usize{ 0, 1 }) |a1| {
+            for (modes) |m1| {
+                for (modes) |m2| {
+                    if (!isMonotonicDecision(fid, a1, m1, m2)) {
+                        @compileError("Non-monotonic policy FID: " ++ name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pure executable monotonicity predicate (`INV-CNT-001`): a stricter
 /// containment mode (`m2 >= m1`) may never permit an SBI call denied in `m1`.
 pub fn isMonotonicDecision(

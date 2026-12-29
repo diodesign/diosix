@@ -34,6 +34,7 @@ pub const GPT_HEADER_LBA: usize = 1;
 pub const GPT_HEADER_OFFSET: usize = GPT_HEADER_LBA * SECTOR_SIZE;
 pub const GPT_HEADER_MIN_SIZE: usize = 92;
 pub const GPT_SIGNATURE = "EFI PART";
+pub const GPT_SIGNATURE_U64: u64 = std.mem.readInt(u64, GPT_SIGNATURE, .little);
 pub const GPT_PART_ENTRY_LBA_OFFSET: usize = 72;
 pub const GPT_NUM_PART_ENTRIES_OFFSET: usize = 80;
 pub const GPT_SIZE_OF_PART_ENTRY_OFFSET: usize = 84;
@@ -110,15 +111,19 @@ pub const IsoFileExtent = struct {
 };
 
 inline fn readU16Le(buf: []const u8, off: usize) u16 {
-    return std.mem.readInt(u16, buf[off..][0..2], .little);
+    return @as(u16, buf[off]) | (@as(u16, buf[off + 1]) << 8);
 }
 
 inline fn readU32Le(buf: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, buf[off..][0..4], .little);
+    return @as(u32, buf[off]) |
+        (@as(u32, buf[off + 1]) << 8) |
+        (@as(u32, buf[off + 2]) << 16) |
+        (@as(u32, buf[off + 3]) << 24);
 }
 
 inline fn readU64Le(buf: []const u8, off: usize) u64 {
-    return std.mem.readInt(u64, buf[off..][0..8], .little);
+    return @as(u64, readU32Le(buf, off)) |
+        (@as(u64, readU32Le(buf, off + 4)) << 32);
 }
 
 pub fn detectStorageFormat(disk_data: []const u8) StorageFormat {
@@ -203,7 +208,7 @@ pub fn parseGptPartitions(
         return error.BufferTooSmall;
     }
     const hdr = disk_data[GPT_HEADER_OFFSET..];
-    if (!std.mem.eql(u8, hdr[0..GPT_SIGNATURE.len], GPT_SIGNATURE)) {
+    if (readU64Le(hdr, 0) != GPT_SIGNATURE_U64) {
         return error.InvalidGptHeader;
     }
 
@@ -243,33 +248,21 @@ pub fn parseGptPartitions(
         if (entry_end > disk_data.len) break;
 
         const entry = disk_data[entry_off..entry_end];
-        var is_empty = true;
-        for (entry[0..GPT_ENTRY_GUID_LEN]) |b| {
-            if (b != 0) {
-                is_empty = false;
-                break;
-            }
-        }
-        if (is_empty) continue;
+        if (readU64Le(entry, 0) == 0 and readU64Le(entry, 8) == 0) continue;
 
         const first_lba = readU64Le(entry, GPT_ENTRY_FIRST_LBA_OFFSET);
         const last_lba = readU64Le(entry, GPT_ENTRY_LAST_LBA_OFFSET);
         const attrs = readU64Le(entry, GPT_ENTRY_ATTRS_OFFSET);
         if (first_lba <= GPT_HEADER_LBA or last_lba < first_lba) continue;
 
-        var p: GptPartition = .{
-            .type_guid = undefined,
-            .unique_guid = undefined,
+        const u_off = GPT_ENTRY_UNIQUE_GUID_OFFSET;
+        out_partitions[count] = .{
+            .type_guid = entry[0..GPT_ENTRY_GUID_LEN].*,
+            .unique_guid = entry[u_off..][0..GPT_ENTRY_GUID_LEN].*,
             .first_lba = first_lba,
             .last_lba = last_lba,
             .attributes = attrs,
         };
-        @memcpy(&p.type_guid, entry[0..GPT_ENTRY_GUID_LEN]);
-        @memcpy(
-            &p.unique_guid,
-            entry[GPT_ENTRY_UNIQUE_GUID_OFFSET..][0..GPT_ENTRY_GUID_LEN],
-        );
-        out_partitions[count] = p;
         count += 1;
     }
 

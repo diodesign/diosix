@@ -221,9 +221,43 @@ pub const AllowOutcome = enum {
     denied_explicit,
 };
 
-fn copyRuleNone(out_buf: *[MAX_POLICY_LIST_BYTES]u8) []const u8 {
-    @memcpy(out_buf[0..4], "none");
-    return out_buf[0..4];
+pub const RuleReadState = enum {
+    ok,
+    not_found,
+    io_error,
+};
+
+/// Pure fail-closed rule selection kernel for DNS per-CID allowlists.
+/// Precedence: `io_error` -> `"none"`; `exact_rule` > `wildcard_rule` >
+/// `default_allow` > host fallback (`"*"` only for `cid < CID_FIRST_CHILD`,
+/// `"none"` for all child VMs). Any rule exceeding `max_len` fails closed.
+pub fn selectChildRule(
+    cid: usize,
+    read_state: RuleReadState,
+    exact_rule: ?[]const u8,
+    wildcard_rule: ?[]const u8,
+    default_allow: []const u8,
+    max_len: usize,
+) []const u8 {
+    if (read_state == .io_error) return "none";
+    if (read_state == .ok) {
+        if (exact_rule) |e| return if (e.len > max_len) "none" else e;
+        if (wildcard_rule) |w| return if (w.len > max_len) "none" else w;
+    }
+    if (default_allow.len > 0) {
+        return if (default_allow.len > max_len) "none" else default_allow;
+    }
+    if (cid < common.CID_FIRST_CHILD) return "*";
+    return "none";
+}
+
+fn copyRuleInto(
+    out_buf: *[MAX_POLICY_LIST_BYTES]u8,
+    rule: []const u8,
+) []const u8 {
+    const src = if (rule.len <= out_buf.len) rule else "none";
+    @memcpy(out_buf[0..src.len], src);
+    return out_buf[0..src.len];
 }
 
 pub fn lookupChildRuleBuf(
@@ -234,10 +268,10 @@ pub fn lookupChildRuleBuf(
 ) []const u8 {
     var cid_buf: [24]u8 = undefined;
     const cid_s = std.fmt.bufPrint(&cid_buf, "{d}", .{cid}) catch "0";
+    var exact: ?[]const u8 = null;
+    var wild: ?[]const u8 = null;
     if (common.readBinaryFile(policy_path, 65536)) |raw| {
         defer common.unmapBinaryFile(raw);
-        var exact: ?[]const u8 = null;
-        var wild: ?[]const u8 = null;
         var lines = std.mem.splitScalar(u8, raw, '\n');
         while (lines.next()) |lr| {
             const ln = common.stripTomlComment(lr);
@@ -248,44 +282,39 @@ pub fn lookupChildRuleBuf(
             if (std.mem.eql(u8, k, cid_s)) exact = v;
             if (std.mem.eql(u8, k, "*")) wild = v;
         }
-        if (exact) |e| {
-            if (e.len > out_buf.len) return copyRuleNone(out_buf);
-            @memcpy(out_buf[0..e.len], e);
-            return out_buf[0..e.len];
-        }
-        if (wild) |w| {
-            if (w.len > out_buf.len) return copyRuleNone(out_buf);
-            @memcpy(out_buf[0..w.len], w);
-            return out_buf[0..w.len];
-        }
+        const sel = selectChildRule(
+            cid,
+            .ok,
+            exact,
+            wild,
+            cfg.defaultAllow(),
+            out_buf.len,
+        );
+        return copyRuleInto(out_buf, sel);
     } else |err| {
-        // DSX-042: fail closed on any read/size error (never fall open to "*").
-        if (err != error.FileNotFound) return copyRuleNone(out_buf);
+        const state: RuleReadState = if (err == error.FileNotFound)
+            .not_found
+        else
+            .io_error;
+        const sel = selectChildRule(
+            cid,
+            state,
+            null,
+            null,
+            cfg.defaultAllow(),
+            out_buf.len,
+        );
+        return copyRuleInto(out_buf, sel);
     }
-    const def = cfg.defaultAllow();
-    if (def.len > 0) {
-        if (def.len > out_buf.len) return copyRuleNone(out_buf);
-        @memcpy(out_buf[0..def.len], def);
-        return out_buf[0..def.len];
-    }
-    // Host/parent loopback (cid == 0) keeps default resolution; child VMs
-    // fail closed ("none") until explicitly allowlisted (DSX-042).
-    if (cid < common.CID_FIRST_CHILD) {
-        out_buf[0] = '*';
-        return out_buf[0..1];
-    }
-    return copyRuleNone(out_buf);
 }
 
-pub fn evaluateDomainAllowlistAtPath(
-    policy_path: []const u8,
+/// Pure fail-closed allowlist evaluator for a selected CSV policy rule.
+pub fn evaluateDomainRule(
     cid: usize,
+    csv: []const u8,
     qname: []const u8,
     allow_external_net: bool,
-    cfg: *const DnsConfig,
 ) AllowOutcome {
-    var rule_buf: [MAX_POLICY_LIST_BYTES]u8 = undefined;
-    const csv = lookupChildRuleBuf(policy_path, cid, cfg, &rule_buf);
     if (std.mem.eql(u8, csv, "*")) {
         // DSX-042: wildcard "*" fails closed for child VMs; allowed only for
         // parent host loopback queries (cid == 0).
@@ -303,6 +332,18 @@ pub fn evaluateDomainAllowlistAtPath(
         if (domainMatchesRule(qname, tok)) return .allowed;
     }
     return .denied_explicit;
+}
+
+pub fn evaluateDomainAllowlistAtPath(
+    policy_path: []const u8,
+    cid: usize,
+    qname: []const u8,
+    allow_external_net: bool,
+    cfg: *const DnsConfig,
+) AllowOutcome {
+    var rule_buf: [MAX_POLICY_LIST_BYTES]u8 = undefined;
+    const csv = lookupChildRuleBuf(policy_path, cid, cfg, &rule_buf);
+    return evaluateDomainRule(cid, csv, qname, allow_external_net);
 }
 
 test "dns/policy: label boundary rules allowlist CRUD and canary matching" {

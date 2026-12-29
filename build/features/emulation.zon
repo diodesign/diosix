@@ -179,8 +179,14 @@
             "tools/guest-shim/src/gzip.zig",
             "tools/guest-shim/src/fdt.zig",
             "tools/guest-shim/src/efi.zig",
+            "tools/guest-shim/src/integrity.zig",
+            "tools/guest-shim/src/verify.zig",
             "proofs/guest-shim/loader.zig",
             "proofs/guest-shim/fdt.zig",
+            "proofs/guest-shim/integrity.zig",
+            "proofs/guest-shim/efi.zig",
+            "proofs/guest-shim/initrd.zig",
+            "proofs/guest-shim/fs.zig",
         },
         .summary =
         \\Freestanding S-mode firmware that reads staged in-RAM media, scans

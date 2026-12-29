@@ -141,9 +141,11 @@ pub fn reserveInferenceAt(
     }
 
     const c_max_lvl = cfg_mod.parseThinkingLevel(c.max_thinking) orelse .low;
-    const bound_lvl: ThinkingLevel = @fromBackingInt(@intCast(
-        @min(@backingInt(c_max_lvl), @backingInt(node_max_lvl)),
-    ));
+    const bound_lvl: ThinkingLevel =
+        if (@backingInt(c_max_lvl) <= @backingInt(node_max_lvl))
+            c_max_lvl
+        else
+            node_max_lvl;
     const eff_lvl = try resolveTier(
         req_thinking,
         bound_lvl,
