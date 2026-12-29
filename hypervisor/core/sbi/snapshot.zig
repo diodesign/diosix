@@ -14,6 +14,7 @@ const scheduler = @import("../scheduler.zig");
 const sbi_core = @import("../sbi.zig");
 const ipc = @import("ipc.zig");
 const devices = @import("snapshot/devices.zig");
+const policy = @import("snapshot/policy.zig");
 const interface = @import("interface").sbi;
 const snap_abi = interface.snapshot;
 
@@ -22,10 +23,12 @@ const ThreadCtx = riscv.ThreadContext;
 const Guest = guest.Guest;
 
 fn isSnapshotForbiddenForChild(child: *const Guest) bool {
-    return child.loadConfidential() or
-        child.loadSteward() or
-        child.loadStandbyRoot() or
-        child.loadDmaTrusted();
+    return policy.isSnapshotForbidden(.{
+        .is_confidential = child.loadConfidential(),
+        .is_steward = child.loadSteward(),
+        .is_standby_root = child.loadStandbyRoot(),
+        .is_dma_trusted = child.loadDmaTrusted(),
+    });
 }
 
 inline fn reply(vc: *VCore, ctx: *ThreadCtx, err: isize, val: usize) void {
@@ -33,20 +36,15 @@ inline fn reply(vc: *VCore, ctx: *ThreadCtx, err: isize, val: usize) void {
 }
 
 fn sanitizeMstatus(saved_mstatus: u64) u64 {
-    const mpp_raw = saved_mstatus & riscv.MSTATUS.MPP_MASK;
-    const mpp: u64 = if (mpp_raw == riscv.MSTATUS.MPP_USER)
-        riscv.MSTATUS.MPP_USER
-    else
-        riscv.MSTATUS.MPP_SUPERVISOR;
-    const safe_trans = saved_mstatus & (riscv.MSTATUS.SUM | riscv.MSTATUS.MXR);
-    return fp.sanitizeGuestMstatus(
-        mpp | safe_trans | riscv.MSTATUS.MPIE | riscv.MSTATUS.MPV,
+    return policy.sanitizeMstatus(
+        saved_mstatus,
+        fp.hostSupportsGuestFp(),
+        fp.hostSupportsGuestVector(),
     );
 }
 
 fn sanitizeHstatus(saved_hstatus: u64) u64 {
-    const safe_bits = saved_hstatus & (riscv.HSTATUS.SPVP | riscv.HSTATUS.GVA);
-    return riscv.HSTATUS.SPV | safe_bits;
+    return policy.sanitizeHstatus(saved_hstatus);
 }
 
 fn saveChildArchState(
@@ -376,6 +374,7 @@ pub fn handleSnapshot(
 
 test "sbi/snapshot module declarations" {
     _ = devices;
+    _ = policy;
     _ = @import("snapshot/tests.zig");
     std.testing.refAllDecls(@This());
 }

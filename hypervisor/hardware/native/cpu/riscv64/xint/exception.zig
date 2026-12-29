@@ -136,7 +136,7 @@ fn reflectAccessFault(
     };
 }
 
-fn requiredStage2Perm(cause: riscv.Cause) u64 {
+pub fn requiredStage2Perm(cause: riscv.Cause) u64 {
     return switch (cause) {
         .guest_instruction_page_fault => sv39x4.PTEFlags.execute,
         .guest_load_page_fault => sv39x4.PTEFlags.read,

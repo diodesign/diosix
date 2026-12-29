@@ -25,6 +25,7 @@ const computeEffectiveStakePages = tally_mod.computeEffectiveStakePages;
 const tallyTreeMissionVotes = tally_mod.tallyTreeMissionVotes;
 const verifyMissionMlDsa87 = tally_mod.verifyMissionMlDsa87;
 const passesRansomwareGuard = tally_mod.passesRansomwareGuard;
+const passesMissionQuorum = tally_mod.passesMissionQuorum;
 
 const FAILED_SIG_COOLDOWN_TICKS: u64 = 1_000_000;
 
@@ -70,17 +71,6 @@ fn isGuestRangeWritable(g: *Guest, gpa: usize, byte_len: usize) bool {
         addr = next_page;
     }
     return true;
-}
-
-fn passesMissionQuorum(
-    st: *const MissionState,
-    tally: tally_mod.TallyResult,
-) bool {
-    if (tally.truncated or tally.eligible_stake_pages == 0) return false;
-    const lhs: u128 = @as(u128, tally.approved_stake_pages) * 100;
-    const rhs: u128 = @as(u128, tally.eligible_stake_pages) *
-        @as(u128, st.stake_quorum_pct);
-    return lhs >= rhs;
 }
 
 fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {

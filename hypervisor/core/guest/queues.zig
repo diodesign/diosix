@@ -78,7 +78,18 @@ pub fn EventQueueCap(comptime cap: usize) type {
             if (cid == 0) return;
             const s = self.lock.lock();
             defer self.lock.unlock(s);
-            while (self.popFilteredLocked(cid) != null) {}
+            var kept: usize = 0;
+            for (0..self.count) |i| {
+                const src = (self.tail + i) % cap;
+                const ev = self.events[src];
+                if (ev.cid != cid) {
+                    const dst = (self.tail + kept) % cap;
+                    if (dst != src) self.events[dst] = ev;
+                    kept += 1;
+                }
+            }
+            self.count = kept;
+            self.head = (self.tail + kept) % cap;
         }
 
         fn popFilteredLocked(self: *Self, filter_cid: usize) ?sbi.Event {
@@ -144,18 +155,14 @@ pub const max_security_events: usize = 64;
 pub const EventQueue = EventQueueCap(max_events);
 pub const SecurityEventQueue = EventQueueCap(max_security_events);
 
-pub const Packet = struct {
-    len: u16 = 0,
-    data: [MAX_PACKET_LEN]u8 = undefined,
-};
-
 pub fn PacketQueueCap(comptime cap: usize) type {
     comptime {
         std.debug.assert(cap > 0);
     }
     return struct {
         const Self = @This();
-        packets: [cap]Packet = undefined,
+        lens: [cap]u16 = @splat(0),
+        data: [cap * MAX_PACKET_LEN]u8 = undefined,
         head: usize = 0,
         tail: usize = 0,
         count: usize = 0,
@@ -170,9 +177,9 @@ pub fn PacketQueueCap(comptime cap: usize) type {
                 self.tail = (self.tail + 1) % cap;
                 self.count -= 1;
             }
-            var pkt = &self.packets[self.head];
-            pkt.len = @truncate(data.len);
-            @memcpy(pkt.data[0..data.len], data);
+            const base = self.head * MAX_PACKET_LEN;
+            self.lens[self.head] = @truncate(data.len);
+            for (0..data.len) |i| self.data[base + i] = data[i];
             self.head = (self.head + 1) % cap;
             self.count += 1;
             return true;
@@ -182,9 +189,12 @@ pub fn PacketQueueCap(comptime cap: usize) type {
             const s = self.lock.lock();
             defer self.lock.unlock(s);
             if (self.count == 0) return null;
-            const pkt = &self.packets[self.tail];
-            const copy_len: usize = @min(out_buf.len, @as(usize, pkt.len));
-            @memcpy(out_buf[0..copy_len], pkt.data[0..copy_len]);
+            const base = self.tail * MAX_PACKET_LEN;
+            const copy_len: usize = @min(
+                out_buf.len,
+                @as(usize, self.lens[self.tail]),
+            );
+            for (0..copy_len) |i| out_buf[i] = self.data[base + i];
             self.tail = (self.tail + 1) % cap;
             self.count -= 1;
             return copy_len;
@@ -200,9 +210,12 @@ pub fn PacketQueueCap(comptime cap: usize) type {
             const s = self.lock.lock();
             defer self.lock.unlock(s);
             if (self.count == 0) return 0;
-            const pkt = &self.packets[self.tail];
-            const copy_len: usize = @min(max_len, @as(usize, pkt.len));
-            try space.copyToGuest(gpa, pkt.data[0..copy_len]);
+            const base = self.tail * MAX_PACKET_LEN;
+            const copy_len: usize = @min(
+                max_len,
+                @as(usize, self.lens[self.tail]),
+            );
+            try space.copyToGuest(gpa, self.data[base .. base + copy_len]);
             self.tail = (self.tail + 1) % cap;
             self.count -= 1;
             return copy_len;

@@ -11,6 +11,7 @@ const debug = @import("debug.zig");
 const dt = @import("dt.zig");
 const pcore = @import("pcore.zig");
 
+pub const buddy = @import("physmem/buddy.zig");
 pub const discovery = @import("physmem/discovery.zig");
 pub const regions_mod = @import("physmem/regions.zig");
 
@@ -24,21 +25,17 @@ pub const PageSize: usize = 0x1000; // 4 KiB pages.
 pub const PhysMemError = error{ NoRAMFound, OutOfMemory };
 pub const Region = regions_mod.Region;
 
-pub const PageFlags = struct {
-    pub const free: u8 = 1 << 0;
-    pub const cow: u8 = 1 << 1;
-};
-
-pub const PageDescriptor = struct { refcount: u32, flags: u8, order: u8 };
+pub const PageFlags = buddy.PageFlags;
+pub const PageDescriptor = buddy.PageDescriptor;
 pub const max_regions = 16;
 pub const max_reserved_regions = 64;
-pub const max_order = 20; // Up to 2^19 pages = 2 GiB contiguous.
+pub const max_order: u8 = 20; // Up to 2^19 pages = 2 GiB contiguous.
 const PageStackNode = struct { next: ?*PageStackNode };
 const DYN_SLAB_OVERHEAD: usize = 64 * 1024;
 
 pub const PhysMemState = struct {
     has_h_extension: bool = false,
-    free_lists: [max_order]?*PageStackNode = @splat(null),
+    free_lists: [max_order]?usize = @splat(null),
     regions: [max_regions]Region = undefined,
     region_count: usize = 0,
     reserved_regions: [max_reserved_regions]Region =
@@ -256,10 +253,51 @@ pub fn getMemAccounting() MemAccounting {
     };
 }
 
-fn getPageDescriptor(addr: usize) *PageDescriptor {
-    if (!isManaged(addr)) @panic("Physical address out of range");
-    const idx = (addr - phys_mem_state.ram_base) / PageSize;
-    return &phys_mem_state.metadata[idx];
+const BuddyHooks = struct {
+    pub const page_size: usize = PageSize;
+    pub const max_order: u8 = @import("physmem.zig").max_order;
+
+    pub fn readNext(addr: usize) ?usize {
+        const node: *const PageStackNode = @ptrFromInt(addr);
+        return if (node.next) |n| @intFromPtr(n) else null;
+    }
+
+    pub fn writeNext(addr: usize, next: ?usize) void {
+        const node: *PageStackNode = @ptrFromInt(addr);
+        node.next = if (next) |n| @ptrFromInt(n) else null;
+    }
+
+    pub fn zeroBlock(addr: usize, order: u8) void {
+        const block_bytes = buddy.bytesForOrder(order, PageSize) orelse return;
+        std.crypto.secureZero(
+            u8,
+            @as([*]u8, @ptrFromInt(addr))[0..block_bytes],
+        );
+    }
+
+    pub fn isValidRam(addr: usize, bytes: usize) bool {
+        return isRam(addr, bytes) and !isHypervisorMemory(addr, bytes);
+    }
+
+    pub fn onRefUnderflow(addr: usize) void {
+        debug.printf(
+            "WARN: Refcount underflow avoided for HPA 0x{x}\n",
+            .{addr},
+        );
+    }
+};
+
+const Buddy = buddy.BuddyKernel(BuddyHooks);
+
+fn buddyPool() buddy.PoolView(max_order) {
+    return .{
+        .free_lists = &phys_mem_state.free_lists,
+        .ram_base = phys_mem_state.ram_base,
+        .ram_size = phys_mem_state.ram_size,
+        .total_pages = phys_mem_state.total_pages,
+        .free_pages = &phys_mem_state.free_pages,
+        .metadata = phys_mem_state.metadata,
+    };
 }
 
 pub fn pushFreeBlock(addr: usize, order: u8) void {
@@ -271,38 +309,9 @@ pub fn pushFreeBlock(addr: usize, order: u8) void {
 pub fn allocPageSelection(order: u8) !usize {
     const lock_ms = phys_mem_state.lock.lock();
     defer phys_mem_state.lock.unlock(lock_ms);
-    var o = order;
-    while (o < max_order) : (o += 1) {
-        if (phys_mem_state.free_lists[o]) |node| {
-            phys_mem_state.free_lists[o] = node.next;
-            const take_pages = @as(usize, 1) << @intCast(o);
-            const cur_free =
-                @atomicLoad(usize, &phys_mem_state.free_pages, .monotonic);
-            @atomicStore(
-                usize,
-                &phys_mem_state.free_pages,
-                cur_free - take_pages,
-                .release,
-            );
-            const addr = @intFromPtr(node);
-            while (o > order) {
-                o -= 1;
-                const buddy = addr + (@as(usize, 1) << @intCast(o)) * PageSize;
-                pushFreeBlockLocked(buddy, o);
-            }
-            const desc = getPageDescriptor(addr);
-            desc.flags &= ~PageFlags.free;
-            desc.order = order;
-            @atomicStore(u32, &desc.refcount, 1, .release);
-            const block_bytes = (@as(usize, 1) << @intCast(order)) * PageSize;
-            std.crypto.secureZero(
-                u8,
-                @as([*]u8, @ptrFromInt(addr))[0..block_bytes],
-            );
-            return addr;
-        }
-    }
-    return PhysMemError.OutOfMemory;
+    const pool = buddyPool();
+    return Buddy.allocOrderLocked(&pool, order) catch
+        PhysMemError.OutOfMemory;
 }
 
 pub fn allocPage() !usize {
@@ -333,42 +342,20 @@ pub fn freePage(addr: usize) void {
 
 pub fn getPageRef(addr: usize) u32 {
     if (!isManaged(addr)) return 0;
-    return @atomicLoad(u32, &getPageDescriptor(addr).refcount, .seq_cst);
+    const pool = buddyPool();
+    return Buddy.getRef(&pool, addr);
 }
 
 pub fn incrementPageRef(addr: usize) void {
     if (!isManaged(addr)) return;
-    _ = @atomicRmw(u32, &getPageDescriptor(addr).refcount, .Add, 1, .seq_cst);
+    const pool = buddyPool();
+    Buddy.incRef(&pool, addr);
 }
 
 pub fn decrementPageRef(addr: usize) void {
     if (!isManaged(addr)) return;
-    const desc = getPageDescriptor(addr);
-    var old = @atomicLoad(u32, &desc.refcount, .acquire);
-    while (true) {
-        if (old == 0) {
-            debug.printf(
-                "WARN: Refcount underflow avoided for HPA 0x{x}\n",
-                .{addr},
-            );
-            return;
-        }
-        old = @cmpxchgWeak(
-            u32,
-            &desc.refcount,
-            old,
-            old - 1,
-            .seq_cst,
-            .acquire,
-        ) orelse break;
-    }
-    if (old == 1) {
-        const order = desc.order;
-        const block_bytes = (@as(usize, 1) << @intCast(order)) * PageSize;
-        std.crypto.secureZero(
-            u8,
-            @as([*]u8, @ptrFromInt(addr))[0..block_bytes],
-        );
+    const pool = buddyPool();
+    if (Buddy.decRefZero(&pool, addr)) |order| {
         const lock_ms = phys_mem_state.lock.lock();
         defer phys_mem_state.lock.unlock(lock_ms);
         pushFreeBlockLocked(addr, order);
@@ -376,91 +363,22 @@ pub fn decrementPageRef(addr: usize) void {
 }
 
 fn pushFreeBlockLocked(addr: usize, order: u8) void {
-    var current_addr = addr;
-    var o = order;
-    const ram_end = std.math.add(
-        usize,
-        phys_mem_state.ram_base,
-        phys_mem_state.ram_size,
-    ) catch std.math.maxInt(usize);
-    while (o + 1 < max_order) {
-        const block_size = (@as(usize, 1) << @intCast(o)) * PageSize;
-        const buddy_addr = current_addr ^ block_size;
-        const buddy_end = std.math.add(usize, buddy_addr, block_size) catch
-            break;
-        if (buddy_addr < phys_mem_state.ram_base or
-            buddy_end > ram_end or
-            !isRam(buddy_addr, block_size) or
-            isHypervisorMemory(buddy_addr, block_size)) break;
-        const buddy_desc = getPageDescriptor(buddy_addr);
-        if (buddy_desc.flags & PageFlags.free == 0 or buddy_desc.order != o) {
-            break;
-        }
-        removeFromFreeList(buddy_addr, o);
-        current_addr = @min(current_addr, buddy_addr);
-        o += 1;
-    }
-    const desc = getPageDescriptor(current_addr);
-    desc.flags |= PageFlags.free;
-    desc.order = o;
-    const node: *PageStackNode = @ptrFromInt(current_addr);
-    node.next = phys_mem_state.free_lists[o];
-    phys_mem_state.free_lists[o] = node;
-    const add_pages = @as(usize, 1) << @intCast(o);
-    const cur_free = @atomicLoad(usize, &phys_mem_state.free_pages, .monotonic);
-    @atomicStore(
-        usize,
-        &phys_mem_state.free_pages,
-        cur_free + add_pages,
-        .release,
-    );
-}
-
-fn removeFromFreeList(addr: usize, order: u8) void {
-    var prev: ?*PageStackNode = null;
-    var current = phys_mem_state.free_lists[order];
-    while (current) |node| : ({
-        prev = node;
-        current = node.next;
-    }) {
-        if (@intFromPtr(node) == addr) {
-            if (prev) |p|
-                p.next = node.next
-            else
-                phys_mem_state.free_lists[order] = node.next;
-            const sub_pages = @as(usize, 1) << @intCast(order);
-            const cur_free =
-                @atomicLoad(usize, &phys_mem_state.free_pages, .monotonic);
-            @atomicStore(
-                usize,
-                &phys_mem_state.free_pages,
-                cur_free - sub_pages,
-                .release,
-            );
-            getPageDescriptor(addr).flags &= ~PageFlags.free;
-            return;
-        }
-    }
+    const pool = buddyPool();
+    Buddy.pushFreeBlockLocked(&pool, addr, order);
 }
 
 pub fn allocContiguousPages(num_pages: usize) PhysMemError!usize {
     if (num_pages == 0) return PhysMemError.OutOfMemory;
     if (num_pages == 1) return allocPage();
-    var order: u8 = 0;
-    while ((@as(usize, 1) << @intCast(order)) < num_pages) : (order += 1) {
-        if (order + 1 >= max_order) return PhysMemError.OutOfMemory;
-    }
+    const order = buddy.orderForPages(num_pages, max_order) orelse
+        return PhysMemError.OutOfMemory;
     const base = try allocPageSelection(order);
-    const total_pages: usize = @as(usize, 1) << @intCast(order);
+    const total_pages = buddy.pagesForOrder(order);
     {
         const lock_ms = phys_mem_state.lock.lock();
         defer phys_mem_state.lock.unlock(lock_ms);
-        for (0..total_pages) |i| {
-            const desc = getPageDescriptor(base + (i * PageSize));
-            desc.order = 0;
-            desc.flags = 0;
-            @atomicStore(u32, &desc.refcount, 1, .release);
-        }
+        const pool = buddyPool();
+        Buddy.splitContiguousMetadataLocked(&pool, base, order);
     }
     for (num_pages..total_pages) |j| {
         decrementPageRef(base + (j * PageSize));
@@ -469,6 +387,7 @@ pub fn allocContiguousPages(num_pages: usize) PhysMemError!usize {
 }
 
 test "buddy allocator, refcounting, and non-power-of-two end bounds" {
+    _ = buddy;
     _ = discovery;
     _ = regions_mod;
     std.testing.refAllDecls(@This());

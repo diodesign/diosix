@@ -302,6 +302,54 @@ pub fn writeVirtioQueueAndFeatureRegLocked(
     return true;
 }
 
+pub const MmioTarget = enum {
+    uart,
+    virtio,
+    clint,
+    plic,
+    rtc,
+    test_dev,
+    none,
+};
+
+pub const VirtioSlotOffset = struct {
+    slot: u32,
+    reg: u32,
+};
+
+pub fn classifyMmio(addr: u32) MmioTarget {
+    if (addr >= MMIO_UART_BASE and addr < MMIO_UART_BASE + MMIO_UART_SIZE) {
+        return .uart;
+    }
+    if (addr >= MMIO_VIRTIO_BASE and addr < MMIO_VIRTIO_END) {
+        return .virtio;
+    }
+    if (addr >= MMIO_CLINT_BASE and
+        addr < MMIO_CLINT_BASE + MMIO_CLINT_SIZE)
+    {
+        return .clint;
+    }
+    if (addr >= MMIO_PLIC_BASE and addr < MMIO_PLIC_END) {
+        return .plic;
+    }
+    if (addr >= MMIO_RTC_BASE and addr < MMIO_TEST_RTC_END) {
+        return .rtc;
+    }
+    if (addr >= MMIO_TEST_RTC_BASE and addr < MMIO_RTC_BASE) {
+        return .test_dev;
+    }
+    return .none;
+}
+
+pub fn virtioSlotOffset(addr: u32) ?VirtioSlotOffset {
+    if (addr < MMIO_VIRTIO_BASE or addr >= MMIO_VIRTIO_END) return null;
+    const rel = addr - MMIO_VIRTIO_BASE;
+    return .{
+        .slot = rel / VIRTIO_SLOT_STRIDE,
+        .reg = rel & VIRTIO_SLOT_OFFSET_MASK,
+    };
+}
+
 pub const Bus = struct {
     uart: *vuart_mod.VirtualUart,
     timer: *vtimer_mod.VirtualTimer,
@@ -312,13 +360,7 @@ pub const Bus = struct {
     rtc_high_latch: u32 = 0,
 
     pub fn isMmioAddr(addr: u32) bool {
-        return (addr >= MMIO_UART_BASE and
-            addr < MMIO_UART_BASE + MMIO_UART_SIZE) or
-            (addr >= MMIO_VIRTIO_BASE and addr < MMIO_VIRTIO_END) or
-            (addr >= MMIO_CLINT_BASE and
-                addr < MMIO_CLINT_BASE + MMIO_CLINT_SIZE) or
-            (addr >= MMIO_PLIC_BASE and addr < MMIO_PLIC_END) or
-            (addr >= MMIO_TEST_RTC_BASE and addr < MMIO_TEST_RTC_END);
+        return classifyMmio(addr) != .none;
     }
 
     pub fn isMmio(self: *const Bus, addr: u32) bool {
@@ -328,56 +370,51 @@ pub const Bus = struct {
 
     pub fn read(self: *Bus, addr: u32, size: u8) u32 {
         _ = size;
-        if (addr >= MMIO_UART_BASE and
-            addr < MMIO_UART_BASE + MMIO_UART_SIZE)
-        {
-            const val = self.uart.read(@truncate(addr - MMIO_UART_BASE));
-            _ = self.syncDeviceIrqs();
-            return val;
-        } else if (addr >= MMIO_VIRTIO_BASE and addr < MMIO_VIRTIO_END) {
-            const slot_idx = (addr - MMIO_VIRTIO_BASE) / VIRTIO_SLOT_STRIDE;
-            const reg_offset =
-                (addr - MMIO_VIRTIO_BASE) & VIRTIO_SLOT_OFFSET_MASK;
-            if (slot_idx == VIRTIO_SLOT_VSOCK) {
-                if (self.vsock) |v| return v.readReg(reg_offset);
-            } else if (slot_idx == VIRTIO_SLOT_BLK) {
-                if (self.blk) |b| return b.readReg(reg_offset);
-            } else if (slot_idx == VIRTIO_SLOT_NET) {
-                if (self.net) |n| return n.readReg(reg_offset);
-            }
-            return switch (reg_offset) {
-                VIRTIO_MMIO_REG_MAGIC_VALUE => VIRTIO_MMIO_MAGIC,
-                VIRTIO_MMIO_REG_VERSION => VIRTIO_MMIO_VERSION_2,
-                VIRTIO_MMIO_REG_DEVICE_ID => VIRTIO_MMIO_DEVICE_NONE,
-                VIRTIO_MMIO_REG_VENDOR_ID => VIRTIO_MMIO_VENDOR_QEMU,
-                else => 0,
-            };
-        } else if (addr >= MMIO_CLINT_BASE and
-            addr < MMIO_CLINT_BASE + MMIO_CLINT_SIZE)
-        {
-            return self.timer.read(@truncate(addr - MMIO_CLINT_BASE));
-        } else if (addr >= MMIO_PLIC_BASE and addr < MMIO_PLIC_END) {
-            return self.pic.read(@truncate(addr - MMIO_PLIC_BASE));
-        } else if (addr >= MMIO_RTC_BASE and addr < MMIO_TEST_RTC_END) {
-            // Goldfish RTC: 0x00 = TIME_LOW (latches high), 0x04 = TIME_HIGH.
-            const reg_offset = addr & VIRTIO_SLOT_OFFSET_MASK;
-            if (reg_offset == RTC_TIME_LOW) {
-                const time_ns: u64 =
-                    self.timer.readGuestTime() *% RTC_TICKS_TO_NS;
-                @atomicStore(
-                    u32,
-                    &self.rtc_high_latch,
-                    @truncate(time_ns >> HIGH_WORD_SHIFT),
-                    .release,
-                );
-                return @truncate(time_ns);
-            }
-            if (reg_offset == RTC_TIME_HIGH) {
-                return @atomicLoad(u32, &self.rtc_high_latch, .acquire);
-            }
-            return 0;
-        }
-        return 0;
+        return switch (classifyMmio(addr)) {
+            .uart => blk: {
+                const val = self.uart.read(@truncate(addr - MMIO_UART_BASE));
+                _ = self.syncDeviceIrqs();
+                break :blk val;
+            },
+            .virtio => blk: {
+                const loc = virtioSlotOffset(addr).?;
+                if (loc.slot == VIRTIO_SLOT_VSOCK) {
+                    if (self.vsock) |v| break :blk v.readReg(loc.reg);
+                } else if (loc.slot == VIRTIO_SLOT_BLK) {
+                    if (self.blk) |b| break :blk b.readReg(loc.reg);
+                } else if (loc.slot == VIRTIO_SLOT_NET) {
+                    if (self.net) |n| break :blk n.readReg(loc.reg);
+                }
+                break :blk switch (loc.reg) {
+                    VIRTIO_MMIO_REG_MAGIC_VALUE => VIRTIO_MMIO_MAGIC,
+                    VIRTIO_MMIO_REG_VERSION => VIRTIO_MMIO_VERSION_2,
+                    VIRTIO_MMIO_REG_DEVICE_ID => VIRTIO_MMIO_DEVICE_NONE,
+                    VIRTIO_MMIO_REG_VENDOR_ID => VIRTIO_MMIO_VENDOR_QEMU,
+                    else => 0,
+                };
+            },
+            .clint => self.timer.read(@truncate(addr - MMIO_CLINT_BASE)),
+            .plic => self.pic.read(@truncate(addr - MMIO_PLIC_BASE)),
+            .rtc => blk: {
+                const reg_offset = addr & VIRTIO_SLOT_OFFSET_MASK;
+                if (reg_offset == RTC_TIME_LOW) {
+                    const time_ns: u64 =
+                        self.timer.readGuestTime() *% RTC_TICKS_TO_NS;
+                    @atomicStore(
+                        u32,
+                        &self.rtc_high_latch,
+                        @truncate(time_ns >> HIGH_WORD_SHIFT),
+                        .release,
+                    );
+                    break :blk @truncate(time_ns);
+                }
+                if (reg_offset == RTC_TIME_HIGH) {
+                    break :blk @atomicLoad(u32, &self.rtc_high_latch, .acquire);
+                }
+                break :blk 0;
+            },
+            .test_dev, .none => 0,
+        };
     }
 
     fn syncIrqLine(self: *Bus, irq: u32, active: bool) void {
@@ -417,31 +454,28 @@ pub const Bus = struct {
     }
 
     pub fn write(self: *Bus, addr: u32, val: u32, _: u8) void {
-        if (addr >= MMIO_UART_BASE and
-            addr < MMIO_UART_BASE + MMIO_UART_SIZE)
-        {
-            self.uart.write(@truncate(addr - MMIO_UART_BASE), @truncate(val));
-            _ = self.syncDeviceIrqs();
-        } else if (addr >= MMIO_VIRTIO_BASE and addr < MMIO_VIRTIO_END) {
-            const slot_idx = (addr - MMIO_VIRTIO_BASE) / VIRTIO_SLOT_STRIDE;
-            const reg_offset =
-                (addr - MMIO_VIRTIO_BASE) & VIRTIO_SLOT_OFFSET_MASK;
-            if (slot_idx == VIRTIO_SLOT_VSOCK) {
-                if (self.vsock) |v| v.writeReg(reg_offset, val);
-            } else if (slot_idx == VIRTIO_SLOT_BLK) {
-                if (self.blk) |b| b.writeReg(reg_offset, val);
-            } else if (slot_idx == VIRTIO_SLOT_NET) {
-                if (self.net) |n| n.writeReg(reg_offset, val);
-            }
-            _ = self.syncDeviceIrqs();
-        } else if (addr >= MMIO_CLINT_BASE and
-            addr < MMIO_CLINT_BASE + MMIO_CLINT_SIZE)
-        {
-            self.timer.write(@truncate(addr - MMIO_CLINT_BASE), val);
-        } else if (addr >= MMIO_PLIC_BASE and addr < MMIO_PLIC_END) {
-            self.pic.write(@truncate(addr - MMIO_PLIC_BASE), val);
-        } else if (addr >= MMIO_TEST_RTC_BASE and addr < MMIO_TEST_RTC_END) {
-            // Test & Goldfish RTC writes are no-ops.
+        switch (classifyMmio(addr)) {
+            .uart => {
+                self.uart.write(
+                    @truncate(addr - MMIO_UART_BASE),
+                    @truncate(val),
+                );
+                _ = self.syncDeviceIrqs();
+            },
+            .virtio => {
+                const loc = virtioSlotOffset(addr).?;
+                if (loc.slot == VIRTIO_SLOT_VSOCK) {
+                    if (self.vsock) |v| v.writeReg(loc.reg, val);
+                } else if (loc.slot == VIRTIO_SLOT_BLK) {
+                    if (self.blk) |b| b.writeReg(loc.reg, val);
+                } else if (loc.slot == VIRTIO_SLOT_NET) {
+                    if (self.net) |n| n.writeReg(loc.reg, val);
+                }
+                _ = self.syncDeviceIrqs();
+            },
+            .clint => self.timer.write(@truncate(addr - MMIO_CLINT_BASE), val),
+            .plic => self.pic.write(@truncate(addr - MMIO_PLIC_BASE), val),
+            .rtc, .test_dev, .none => {},
         }
     }
 };

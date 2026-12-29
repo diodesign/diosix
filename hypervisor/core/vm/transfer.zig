@@ -130,10 +130,10 @@ pub fn copyToGuest(
             src.len - transferred,
             true,
         );
-        @memcpy(
-            window.PhysMem.default.byteSlice(span.hpa, span.max_chunk),
-            src[transferred .. transferred + span.max_chunk],
-        );
+        const dst_slice =
+            window.PhysMem.default.byteSlice(span.hpa, span.max_chunk);
+        const src_slice = src[transferred .. transferred + span.max_chunk];
+        for (dst_slice, src_slice) |*d, b| d.* = b;
         transferred += span.max_chunk;
     }
 }
@@ -164,10 +164,10 @@ pub fn copyFromGuest(
             dst.len - transferred,
             false,
         );
-        @memcpy(
-            dst[transferred .. transferred + span.max_chunk],
-            window.PhysMem.default.byteSliceConst(span.hpa, span.max_chunk),
-        );
+        const dst_slice = dst[transferred .. transferred + span.max_chunk];
+        const src_slice =
+            window.PhysMem.default.byteSliceConst(span.hpa, span.max_chunk);
+        for (dst_slice, src_slice) |*d, b| d.* = b;
         transferred += span.max_chunk;
     }
 }

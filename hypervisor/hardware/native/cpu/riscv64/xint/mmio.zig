@@ -45,9 +45,9 @@ pub const WORD_ALIGN_MASK: usize = 0x3;
 pub const HIGH_WORD_SHIFT: u6 = 32;
 pub const LOW_WORD_MASK: u64 = 0xffff_ffff;
 
-const AccessKind = enum { load, store };
+pub const AccessKind = enum { load, store };
 
-const DecodedMemOp = struct {
+pub const DecodedMemOp = struct {
     kind: AccessKind,
     reg: usize,
     rs1: usize,
@@ -57,13 +57,13 @@ const DecodedMemOp = struct {
     insn_len: usize,
 };
 
-fn signExtend12(raw: usize) isize {
+pub fn signExtend12(raw: usize) isize {
     const u12_val: u12 = @truncate(raw);
     const i12_val: i12 = @bitCast(u12_val);
     return @as(isize, i12_val);
 }
 
-fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
+pub fn decodeMemInstruction(instr: usize) ?DecodedMemOp {
     if ((instr & riscv.Instr.INSN_32BIT_MASK) != riscv.Instr.INSN_32BIT_MASK) {
         return decodeCompressedMemOp(instr & 0xffff);
     }
@@ -138,7 +138,7 @@ fn rvcOp(
     };
 }
 
-fn decodeCompressedMemOp(c_insn: usize) ?DecodedMemOp {
+pub fn decodeCompressedMemOp(c_insn: usize) ?DecodedMemOp {
     const quad = c_insn & RVC_QUAD_MASK;
     const funct3 = (c_insn >> RVC_FUNCT3_SHIFT) & RVC_FUNCT3_MASK;
 

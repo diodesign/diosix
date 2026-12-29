@@ -76,7 +76,7 @@ pub const VirtioNet = struct {
 
     pub fn init(cid: u64, mem: ?MemoryAccessor) VirtioNet {
         var mac: [6]u8 = undefined;
-        @memcpy(mac[0..4], &DEFAULT_MAC_PREFIX);
+        @memmove(mac[0..4], &DEFAULT_MAC_PREFIX);
         mac[4] = @truncate(cid >> 8);
         mac[5] = @truncate(cid);
         return .{
@@ -128,14 +128,14 @@ pub const VirtioNet = struct {
             offset < bus.VIRTIO_MMIO_REG_CONFIG_BASE + CONFIG_SPACE_BYTES)
         {
             var cfg: [CONFIG_SPACE_BYTES]u8 = @splat(0);
-            @memcpy(cfg[0..6], &self.mac);
+            @memmove(cfg[0..6], &self.mac);
             std.mem.writeInt(u16, cfg[6..8], VIRTIO_NET_S_LINK_UP, .little);
             const rel: usize = @intCast(
                 offset - bus.VIRTIO_MMIO_REG_CONFIG_BASE,
             );
             var word: [4]u8 = @splat(0);
             const copy_len = @min(@as(usize, 4), cfg.len - rel);
-            @memcpy(word[0..copy_len], cfg[rel .. rel + copy_len]);
+            @memmove(word[0..copy_len], cfg[rel .. rel + copy_len]);
             return std.mem.readInt(u32, &word, .little);
         }
         return 0;
@@ -263,8 +263,16 @@ pub const VirtioNet = struct {
                         avail_bytes,
                         frame_buf.len - frame_len,
                     );
+                    const payload_gpa = std.math.add(
+                        u64,
+                        cur_desc.addr,
+                        d_off,
+                    ) catch {
+                        frame_len = 0;
+                        break;
+                    };
                     if (!mem.read(
-                        cur_desc.addr +% d_off,
+                        payload_gpa,
                         frame_buf[frame_len .. frame_len + copy_len],
                     )) {
                         frame_len = 0;
@@ -368,10 +376,12 @@ pub const VirtioNet = struct {
         if (desc.len > VIRTIO_NET_HDR_SIZE) {
             const head_room: usize = desc.len - VIRTIO_NET_HDR_SIZE;
             const copy_len: usize = @min(head_room, frame.len);
-            if (!mem.write(
-                desc.addr +% VIRTIO_NET_HDR_SIZE,
-                frame[0..copy_len],
-            )) return drop;
+            const head_gpa = std.math.add(
+                u64,
+                desc.addr,
+                VIRTIO_NET_HDR_SIZE,
+            ) catch return drop;
+            if (!mem.write(head_gpa, frame[0..copy_len])) return drop;
             payload_written = copy_len;
         }
 

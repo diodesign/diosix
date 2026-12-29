@@ -6,6 +6,7 @@
 const std = @import("std");
 const atomic = @import("../../atomic.zig");
 const guest = @import("../../guest.zig");
+const policy = @import("policy.zig");
 const interface = @import("interface").sbi;
 const snap_abi = interface.snapshot;
 
@@ -41,22 +42,6 @@ fn saveVirtQueue(src: anytype) snap_abi.SnapshotVirtQueue {
     };
 }
 
-fn validateVirtQueue(max_q: u16, src: snap_abi.SnapshotVirtQueue) bool {
-    if (src.num != 0 and
-        (src.num > max_q or !std.math.isPowerOfTwo(src.num)))
-    {
-        return false;
-    }
-    if (src.ready != 0) {
-        if (src.num == 0 or src.num > max_q or
-            !std.math.isPowerOfTwo(src.num)) return false;
-        if (src.desc_gpa == 0 or src.driver_gpa == 0 or src.device_gpa == 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /// Validates snapshot VirtQueue ring geometry and VirtIO-blk backing bounds
 /// BEFORE mutating any guest device state.
 pub fn validateDevices(
@@ -64,43 +49,18 @@ pub fn validateDevices(
     in: *const snap_abi.SnapshotArchState,
 ) bool {
     const net_max = @TypeOf(child.net_dev.queues[0]){};
-    for (0..2) |i| {
-        if (!validateVirtQueue(net_max.num, in.net.queues[i])) return false;
-    }
     const blk_max = @TypeOf(child.blk.queues[0]){};
-    if (!validateVirtQueue(blk_max.num, in.blk.queue)) return false;
-
-    if (in.blk.capacity_bytes > 0) {
-        if (child.space.range_size == 0) return false;
-        const blk_end = std.math.add(
-            u64,
-            in.blk.backing_gpa,
-            in.blk.capacity_bytes,
-        ) catch return false;
-        const ram_end = std.math.add(
-            u64,
-            child.space.base_gpa,
-            child.space.range_size,
-        ) catch return false;
-        if (in.blk.backing_gpa < child.space.base_gpa or blk_end > ram_end) {
-            return false;
-        }
-    } else if (in.blk.backing_gpa != 0) {
-        if (child.space.range_size == 0) return false;
-        const ram_end = std.math.add(
-            u64,
-            child.space.base_gpa,
-            child.space.range_size,
-        ) catch return false;
-        if (in.blk.backing_gpa < child.space.base_gpa or
-            in.blk.backing_gpa >= ram_end) return false;
-    }
-
     const vs_max = @TypeOf(child.vsock.queues[0]){};
-    for (0..3) |i| {
-        if (!validateVirtQueue(vs_max.num, in.vsock.queues[i])) return false;
-    }
-    return true;
+    return policy.validateDeviceState(
+        net_max.num,
+        blk_max.num,
+        vs_max.num,
+        child.space.base_gpa,
+        child.space.range_size,
+        &in.net,
+        &in.blk,
+        &in.vsock,
+    );
 }
 
 fn restoreVirtQueue(dst: anytype, src: snap_abi.SnapshotVirtQueue) void {

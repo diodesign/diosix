@@ -1,32 +1,13 @@
-// Linked-list-based heap allocator.
+// Linked-list-based heap allocator protected by a per-instance SpinLock.
 //
-// Protected by a per-instance SpinLock. This std-compatible allocator is for
-// M-mode hypervisor components, and not for allocating guest memory.
+// This std-compatible allocator is for M-mode hypervisor components, not guest
+// memory. HeapBlock sizes include alignment padding, header, and payload and
+// are rounded up to `heap_block_size_multiple` bytes. Free blocks are merged
+// automatically; payloads can be resized in place via resize().
 //
-// HeapBlock sizes include alignment padding, header, and payload whether the
-// block is free or in use. The payload is the memory the caller can use. Free
-// blocks are merged automatically. HeapBlock sizes are rounded up to the
-// nearest multiple of heap_block_size_multiple bytes to reduce fragmentation.
-// The payload area within a block can be resized in place by the caller via
-// resize().
-//
-// HeapBlock layout in memory in ascending address order:
-// ---------------------------------------------------------------------------
-//   Padding bytes to align the start of the payload area       (padding_size)
-// ---------------------------------------------------------------------------
-//   HeapBlock header containing metadata and alignment        (sizeOf(Block))
-// ---------------------------------------------------------------------------
-//   Payload area that the caller can use                (payload_active_size)
-// -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -  -
-//   Spare bytes from a resize or size roundup  (max_size - payload_active_size)
-// ---------------------------------------------------------------------------
-// Total size of the above: max_size.
-// Each HeapBlock is structured this way so that when the caller passes a
-// pointer to the payload area to the allocator, the block header is in a known
-// location immediately preceding the payload pointer, and alignment padding is
-// placed below the header in memory.
-//
-// Simplicity and safety are the key priorities here.
+// Layout in ascending address order: [padding][HeapBlock header][payload+spare]
+// Headers are stored as 7-word (`usize`) records inside `arena_words` so list
+// traversal is bounds-checked and avoids type-punned byte extraction.
 //
 // Copyright (c) 2024-2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
@@ -46,27 +27,46 @@ const HeapBlockState = enum(usize) {
     in_use = 0xc0ffeeee,
     _,
 };
-const heap_block_size_multiple: usize = 64;
 
-const HeapBlock = struct {
-    next: ?*HeapBlock, // Null for last block in the list.
+const heap_block_size_multiple: usize = 64;
+const WORD_BYTES: usize = @sizeOf(usize);
+const HEADER_WORDS: usize = 7;
+const HEADER_BYTES: usize = HEADER_WORDS * WORD_BYTES;
+const NO_NEXT: usize = std.math.maxInt(usize);
+
+const H_NEXT: usize = 0;
+const H_STATE: usize = 1;
+const H_MAX_SIZE: usize = 2;
+const H_ACTIVE: usize = 3;
+const H_PADDING: usize = 4;
+const H_ALIGN: usize = 5;
+const H_OWNER: usize = 6;
+
+const STATE_FREE: usize = @backingInt(HeapBlockState.free);
+const STATE_IN_USE: usize = @backingInt(HeapBlockState.in_use);
+
+const HeapBlock = extern struct {
+    next_word: usize,
     state: HeapBlockState,
     max_size: usize,
     payload_active_size: usize,
     padding_size: usize,
-    alignment: Alignment,
-    owner: ?*anyopaque, // Null if free or created during initialization.
-
-    fn getPayloadPtr(self: *HeapBlock) [*]u8 {
-        const ptr: [*]u8 = @ptrCast(self);
-        return ptr + @sizeOf(HeapBlock);
-    }
+    align_bytes: usize,
+    owner: ?*anyopaque,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(HeapBlock) == HEADER_BYTES);
+    std.debug.assert(@alignOf(HeapBlock) == WORD_BYTES);
+}
 
 pub const HeapAllocator = struct {
     first: *HeapBlock, // Always at least one block in list (in-use or free).
     free_size: usize,
     inuse_size: usize,
+    arena_words: [*]usize = undefined,
+    arena_words_len: usize = 0,
+    first_word: usize = NO_NEXT,
     lock: atomic.SpinLock = atomic.SpinLock.init(),
 
     // Initialize the allocator struct for a contiguous physical memory area.
@@ -74,28 +74,85 @@ pub const HeapAllocator = struct {
     // size: size in bytes (must hold at least one HeapBlock).
     pub fn init(self: *HeapAllocator, base: usize, size: usize) !void {
         self.lock = atomic.SpinLock.init();
-        const ptr_align = Alignment.fromByteUnits(@sizeOf(*anyopaque));
+        const ptr_align = Alignment.fromByteUnits(WORD_BYTES);
         if (!Alignment.check(ptr_align, base)) {
             return HeapAllocError.bad_alignment;
         }
-        if (size < @sizeOf(HeapBlock)) {
+        if (size < HEADER_BYTES) {
+            return HeapAllocError.not_enough_free_space;
+        }
+        const words_ptr: [*]usize = @ptrFromInt(base);
+        return self.initWords(words_ptr[0 .. size / WORD_BYTES]);
+    }
+
+    /// Initialize the allocator over a word-aligned backing buffer, preserving
+    /// strict pointer provenance without integer-to-pointer round-trips.
+    pub fn initWords(self: *HeapAllocator, words: []usize) !void {
+        self.lock = atomic.SpinLock.init();
+        if (words.len < HEADER_WORDS) {
             return HeapAllocError.not_enough_free_space;
         }
 
-        // Create an initial free block spanning the entire memory area.
-        self.first = @ptrFromInt(base);
-        self.first.* = .{
-            .next = null,
-            .state = .free,
-            .max_size = size,
-            .payload_active_size = 0,
-            .padding_size = 0,
-            .alignment = ptr_align,
-            .owner = null,
-        };
+        const total_bytes = words.len * WORD_BYTES;
+        self.arena_words = words.ptr;
+        self.arena_words_len = words.len;
+        self.first_word = 0;
+        self.first = @ptrCast(words.ptr);
+        self.writeHeader(
+            0,
+            NO_NEXT,
+            STATE_FREE,
+            total_bytes,
+            0,
+            0,
+            WORD_BYTES,
+            0,
+        );
 
-        self.free_size = size;
+        self.free_size = total_bytes;
         self.inuse_size = 0;
+    }
+
+    inline fn isValidHeaderWord(self: *const HeapAllocator, w: usize) bool {
+        return self.arena_words_len >= HEADER_WORDS and
+            w <= self.arena_words_len - HEADER_WORDS;
+    }
+
+    inline fn writeHeader(
+        self: *HeapAllocator,
+        w: usize,
+        next_word: usize,
+        state: usize,
+        max_size: usize,
+        active_size: usize,
+        padding_size: usize,
+        align_bytes: usize,
+        owner_addr: usize,
+    ) void {
+        self.arena_words[w + H_NEXT] = next_word;
+        self.arena_words[w + H_STATE] = state;
+        self.arena_words[w + H_MAX_SIZE] = max_size;
+        self.arena_words[w + H_ACTIVE] = active_size;
+        self.arena_words[w + H_PADDING] = padding_size;
+        self.arena_words[w + H_ALIGN] = align_bytes;
+        self.arena_words[w + H_OWNER] = owner_addr;
+    }
+
+    fn headerPtrFromPayload(
+        self: *const HeapAllocator,
+        memory: []u8,
+    ) ?[*]usize {
+        const base_addr = @intFromPtr(self.arena_words);
+        const mem_addr = @intFromPtr(memory.ptr);
+        const total_bytes = self.arena_words_len * WORD_BYTES;
+        if (mem_addr < base_addr) return null;
+        const payload_off = mem_addr - base_addr;
+        if (payload_off < HEADER_BYTES or payload_off > total_bytes) {
+            return null;
+        }
+        if ((payload_off & (WORD_BYTES - 1)) != 0) return null;
+        if (memory.len > total_bytes - payload_off) return null;
+        return @ptrCast(@alignCast(memory.ptr - HEADER_BYTES));
     }
 
     // Return a std.mem.Allocator interface for this HeapAllocator.
@@ -122,16 +179,15 @@ pub const HeapAllocator = struct {
         const prev_flags = self.lock.lock();
         defer self.lock.unlock(prev_flags);
 
-        var prev: ?*HeapBlock = null;
-        var search: ?*HeapBlock = self.first;
-        while (search) |candidate| {
-            if (candidate.state == .free) {
-                mergeFreeBlocks(candidate);
+        var prev_w: usize = NO_NEXT;
+        var cur_w: usize = self.first_word;
+        while (self.isValidHeaderWord(cur_w)) {
+            if (self.arena_words[cur_w + H_STATE] == STATE_FREE) {
+                self.mergeFreeBlocks(cur_w);
 
-                if (tryAllocateFromBlock(
-                    self,
-                    prev,
-                    candidate,
+                if (self.tryAllocateFromBlock(
+                    prev_w,
+                    cur_w,
                     len,
                     alignment,
                     ret_addr,
@@ -139,8 +195,8 @@ pub const HeapAllocator = struct {
                     return payload_ptr;
                 }
             }
-            prev = candidate;
-            search = candidate.next;
+            prev_w = cur_w;
+            cur_w = self.arena_words[cur_w + H_NEXT];
         }
 
         return null;
@@ -157,27 +213,20 @@ pub const HeapAllocator = struct {
         const prev_flags = self.lock.lock();
         defer self.lock.unlock(prev_flags);
         _ = ret_addr;
-        const header_addr = @intFromPtr(memory.ptr) - @sizeOf(HeapBlock);
-        const block: *HeapBlock = @ptrFromInt(header_addr);
+        const hdr = self.headerPtrFromPayload(memory) orelse return false;
 
-        if (block.state != .in_use) return false;
-        if (memory.len != block.payload_active_size) return false;
-        if (block.alignment.toByteUnits() != alignment.toByteUnits()) {
-            return false;
-        }
+        if (hdr[H_STATE] != STATE_IN_USE) return false;
+        const old_active = hdr[H_ACTIVE];
+        if (memory.len != old_active) return false;
+        if (hdr[H_ALIGN] != alignment.toByteUnits()) return false;
 
-        // Check if the new size fits within the existing block's space.
-        const overhead = block.padding_size + @sizeOf(HeapBlock);
-        const required_size =
-            std.math.add(usize, overhead, new_len) catch return false;
-        if (required_size <= block.max_size) {
-            if (new_len < block.payload_active_size) {
-                std.crypto.secureZero(
-                    u8,
-                    memory[new_len..block.payload_active_size],
-                );
+        const overhead = hdr[H_PADDING] + HEADER_BYTES;
+        const max_size = hdr[H_MAX_SIZE];
+        if (max_size >= overhead and new_len <= max_size - overhead) {
+            if (new_len < old_active) {
+                std.crypto.secureZero(u8, memory[new_len..old_active]);
             }
-            block.payload_active_size = new_len;
+            hdr[H_ACTIVE] = new_len;
             return true;
         }
 
@@ -205,109 +254,150 @@ pub const HeapAllocator = struct {
         const self: *HeapAllocator = @ptrCast(@alignCast(ctx));
         const prev_flags = self.lock.lock();
         defer self.lock.unlock(prev_flags);
-        const header_addr = @intFromPtr(memory.ptr) - @sizeOf(HeapBlock);
-        const victim: *HeapBlock = @ptrFromInt(header_addr);
+        const hdr = self.headerPtrFromPayload(memory) orelse return;
 
-        if (victim.state != .in_use) return;
-        if (memory.len != victim.payload_active_size) return;
+        if (hdr[H_STATE] != STATE_IN_USE) return;
+        if (memory.len != hdr[H_ACTIVE]) return;
 
         // DSX-073: Securely zero freed payload bytes before releasing block.
-        const overhead = victim.padding_size + @sizeOf(HeapBlock);
-        const payload_cap = victim.max_size -| overhead;
-        std.crypto.secureZero(u8, victim.getPayloadPtr()[0..payload_cap]);
+        const max_size = hdr[H_MAX_SIZE];
+        const overhead = hdr[H_PADDING] + HEADER_BYTES;
+        const payload_cap = max_size -| overhead;
+        zeroWordPayload(hdr + HEADER_WORDS, payload_cap);
 
-        victim.state = .free;
-        self.inuse_size -= victim.max_size;
-        self.free_size += victim.max_size;
-        victim.payload_active_size = 0;
-        victim.owner = null;
+        hdr[H_STATE] = STATE_FREE;
+        self.inuse_size -= max_size;
+        self.free_size += max_size;
+        hdr[H_ACTIVE] = 0;
+        hdr[H_OWNER] = 0;
     }
 
     fn tryAllocateFromBlock(
         self: *HeapAllocator,
-        prev: ?*HeapBlock,
-        block: *HeapBlock,
+        prev_w: usize,
+        cur_w: usize,
         len: usize,
         alignment: Alignment,
         ret_addr: usize,
     ) ?[*]u8 {
-        if (len > block.max_size) return null;
+        const old_max_size = self.arena_words[cur_w + H_MAX_SIZE];
+        if (len > old_max_size) return null;
 
-        // Read original block fields upfront in case new_header_ptr aliases.
-        const old_next = block.next;
-        const old_max_size = block.max_size;
-        const chunk_start = @intFromPtr(block) - block.padding_size;
-        const header_size = @sizeOf(HeapBlock);
+        const old_next = self.arena_words[cur_w + H_NEXT];
+        const old_pad_words = self.arena_words[cur_w + H_PADDING] / WORD_BYTES;
+        const chunk_w = cur_w - old_pad_words;
 
-        // The payload must start at least header_size after chunk_start.
-        const min_payload_ptr = chunk_start + header_size;
+        // `init` enforces word alignment on `arena_words` and all headers and
+        // splits are word-aligned, so `align_bytes <= WORD_BYTES` needs 0 pad.
         const align_bytes = alignment.toByteUnits();
-        const aligned_payload_ptr =
-            std.mem.alignForward(usize, min_payload_ptr, align_bytes);
+        const padding: usize = if (align_bytes <= WORD_BYTES)
+            0
+        else blk: {
+            const min_payload_addr =
+                @intFromPtr(self.arena_words + chunk_w + HEADER_WORDS);
+            const align_mask = align_bytes - 1;
+            if (min_payload_addr > std.math.maxInt(usize) - align_mask) {
+                return null;
+            }
+            const rem = min_payload_addr & align_mask;
+            break :blk if (rem == 0) 0 else align_bytes - rem;
+        };
 
-        // The header sits immediately before the aligned payload.
-        const new_header_ptr = aligned_payload_ptr - header_size;
-        const padding = new_header_ptr - chunk_start;
-
-        const rounded_payload =
-            std.mem.alignForward(usize, len, heap_block_size_multiple);
-        const required_size = std.math.add(
-            usize,
-            padding + header_size,
-            rounded_payload,
-        ) catch return null;
+        const round_mask = heap_block_size_multiple - 1;
+        const rounded_payload: usize = if (len == 0)
+            0
+        else if (len <= heap_block_size_multiple)
+            heap_block_size_multiple
+        else blk: {
+            if (len > std.math.maxInt(usize) - round_mask) return null;
+            break :blk (len + round_mask) & ~round_mask;
+        };
+        if (padding > std.math.maxInt(usize) - HEADER_BYTES) return null;
+        const header_and_pad = padding + HEADER_BYTES;
+        if (rounded_payload > std.math.maxInt(usize) - header_and_pad) {
+            return null;
+        }
+        const required_size = header_and_pad + rounded_payload;
 
         if (old_max_size < required_size) return null;
 
         const remainder_size = old_max_size - required_size;
         const can_split =
-            remainder_size >= header_size + heap_block_size_multiple;
-        const next_block: ?*HeapBlock = if (can_split) blk: {
-            const new_free_start = chunk_start + required_size;
-            const new_free: *HeapBlock = @ptrFromInt(new_free_start);
-            new_free.* = .{
-                .next = old_next,
-                .state = .free,
-                .max_size = remainder_size,
-                .payload_active_size = 0,
-                .padding_size = 0,
-                .alignment = Alignment.fromByteUnits(@sizeOf(usize)),
-                .owner = null,
-            };
-            break :blk new_free;
+            remainder_size >= HEADER_BYTES + heap_block_size_multiple;
+        const next_w: usize = if (can_split) blk: {
+            const new_free_w = chunk_w + (required_size / WORD_BYTES);
+            if (!self.isValidHeaderWord(new_free_w)) return null;
+            self.writeHeader(
+                new_free_w,
+                old_next,
+                STATE_FREE,
+                remainder_size,
+                0,
+                0,
+                WORD_BYTES,
+                0,
+            );
+            break :blk new_free_w;
         } else old_next;
 
         const final_size = if (can_split) required_size else old_max_size;
-        const inuse_block: *HeapBlock = @ptrFromInt(new_header_ptr);
-        inuse_block.* = .{
-            .next = next_block,
-            .state = .in_use,
-            .max_size = final_size,
-            .payload_active_size = len,
-            .padding_size = padding,
-            .alignment = alignment,
-            .owner = if (ret_addr != 0) @ptrFromInt(ret_addr) else null,
-        };
+        const inuse_w = chunk_w + (padding / WORD_BYTES);
+        if (!self.isValidHeaderWord(inuse_w)) return null;
+        self.writeHeader(
+            inuse_w,
+            next_w,
+            STATE_IN_USE,
+            final_size,
+            len,
+            padding,
+            align_bytes,
+            ret_addr,
+        );
 
-        if (prev) |p| p.next = inuse_block else self.first = inuse_block;
+        if (self.isValidHeaderWord(prev_w)) {
+            self.arena_words[prev_w + H_NEXT] = inuse_w;
+        } else {
+            self.first_word = inuse_w;
+            self.first = @ptrCast(self.arena_words + inuse_w);
+        }
 
-        self.inuse_size += inuse_block.max_size;
-        self.free_size -= inuse_block.max_size;
-        return inuse_block.getPayloadPtr();
+        self.inuse_size += final_size;
+        self.free_size -= final_size;
+        return @ptrCast(self.arena_words + inuse_w + HEADER_WORDS);
     }
 
-    fn mergeFreeBlocks(block: *HeapBlock) void {
-        var current = block;
-        while (current.next) |next_block| {
-            if (next_block.state != .free) break;
+    fn zeroWordPayload(word_ptr: [*]usize, len: usize) void {
+        std.debug.assert((len & (WORD_BYTES - 1)) == 0);
+        const words = len / WORD_BYTES;
+        var w: usize = 0;
+        while (w + 8 <= words) : (w += 8) {
+            inline for (0..8) |k| {
+                @as(*volatile usize, &word_ptr[w + k]).* = 0;
+            }
+        }
+        while (w < words) : (w += 1) {
+            @as(*volatile usize, &word_ptr[w]).* = 0;
+        }
+    }
 
-            const cur_start = @intFromPtr(current) - current.padding_size;
-            const next_start =
-                @intFromPtr(next_block) - next_block.padding_size;
+    fn mergeFreeBlocks(self: *HeapAllocator, cur_w: usize) void {
+        const cur_pad_w = self.arena_words[cur_w + H_PADDING] / WORD_BYTES;
+        const cur_start_w = cur_w - cur_pad_w;
+        while (true) {
+            const next_w = self.arena_words[cur_w + H_NEXT];
+            if (!self.isValidHeaderWord(next_w)) break;
+            if (self.arena_words[next_w + H_STATE] != STATE_FREE) break;
 
-            if (cur_start + current.max_size == next_start) {
-                current.max_size += next_block.max_size;
-                current.next = next_block.next;
+            const next_pad_w =
+                self.arena_words[next_w + H_PADDING] / WORD_BYTES;
+            const next_start_w = next_w - next_pad_w;
+            const cur_size_w =
+                self.arena_words[cur_w + H_MAX_SIZE] / WORD_BYTES;
+            if (cur_start_w + cur_size_w == next_start_w) {
+                self.arena_words[cur_w + H_MAX_SIZE] +=
+                    self.arena_words[next_w + H_MAX_SIZE];
+                self.arena_words[cur_w + H_NEXT] =
+                    self.arena_words[next_w + H_NEXT];
                 continue;
             }
             break;
@@ -318,7 +408,6 @@ pub const HeapAllocator = struct {
 test "heap allocator basic alloc, free, and alignment" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
-
     var heap_memory: [2048]u8 align(64) = undefined;
     var heap = HeapAllocator{
         .first = undefined,
@@ -329,12 +418,10 @@ test "heap allocator basic alloc, free, and alignment" {
     const allocator = heap.allocator();
 
     const mem1 = try allocator.alloc(u8, 100);
-    try testing.expect(mem1.len == 100);
-    try testing.expect(heap.inuse_size > 0);
-
     const mem2 = try allocator.alloc(u8, 200);
-    try testing.expect(mem2.len == 200);
-
+    try testing.expect(
+        mem1.len == 100 and mem2.len == 200 and heap.inuse_size > 0,
+    );
     allocator.free(@as([]u8, mem1));
     allocator.free(@as([]u8, mem2));
     try testing.expectEqual(@as(usize, 0), heap.inuse_size);
@@ -342,10 +429,7 @@ test "heap allocator basic alloc, free, and alignment" {
 
     const mem_align_16 = try allocator.create(u128);
     defer allocator.destroy(mem_align_16);
-    try testing.expectEqual(
-        @as(usize, 0),
-        @intFromPtr(mem_align_16) % @alignOf(u128),
-    );
+    try testing.expectEqual(@as(usize, 0), @intFromPtr(mem_align_16) % 16);
 
     const align_64 = comptime Alignment.fromByteUnits(64);
     const mem_align_64 = try allocator.alignedAlloc(u8, align_64, 100);
@@ -356,7 +440,6 @@ test "heap allocator basic alloc, free, and alignment" {
 test "heap allocator resize, fragmentation, merging, and out of memory" {
     std.testing.refAllDecls(@This());
     const testing = std.testing;
-
     var heap_memory: [2048]u8 align(64) = undefined;
     var heap = HeapAllocator{
         .first = undefined,
@@ -367,61 +450,47 @@ test "heap allocator resize, fragmentation, merging, and out of memory" {
     const allocator = heap.allocator();
 
     const mem = try allocator.alloc(u8, 50);
-    try testing.expect(mem.len == 50);
-
-    var success = allocator.resize(@as([]u8, mem), 25);
-    try testing.expect(success);
-    const mem_shrunk = mem[0..25];
-
-    success = allocator.resize(@as([]u8, mem_shrunk), 60);
-    try testing.expect(success);
+    try testing.expect(allocator.resize(@as([]u8, mem), 25));
+    try testing.expect(allocator.resize(@as([]u8, mem[0..25]), 60));
     const mem_grown = mem.ptr[0..60];
-
-    success = allocator.resize(@as([]u8, mem_grown), 4096);
-    try testing.expect(!success);
-    try testing.expect(mem_grown.len == 60);
-
-    // Overflowing resize length must return false without panicking.
-    success = allocator.resize(@as([]u8, mem_grown), std.math.maxInt(usize));
-    try testing.expect(!success);
+    try testing.expect(!allocator.resize(@as([]u8, mem_grown), 4096));
+    try testing.expect(
+        !allocator.resize(@as([]u8, mem_grown), std.math.maxInt(usize)),
+    );
     allocator.free(@as([]u8, mem_grown));
 
     const mem1 = try allocator.alloc(u8, 100);
     const mem2 = try allocator.alloc(u8, 100);
     const mem3 = try allocator.alloc(u8, 100);
-
-    const block1: *HeapBlock =
-        @ptrCast(@alignCast(mem1.ptr - @sizeOf(HeapBlock)));
-    const block2: *HeapBlock =
-        @ptrCast(@alignCast(mem2.ptr - @sizeOf(HeapBlock)));
-
-    const chunk1_start = @intFromPtr(block1) - block1.padding_size;
-    const chunk2_start = @intFromPtr(block2) - block2.padding_size;
-    try testing.expect(chunk1_start + block1.max_size == chunk2_start);
+    const b1: *HeapBlock = @ptrCast(@alignCast(mem1.ptr - @sizeOf(HeapBlock)));
+    const b2: *HeapBlock = @ptrCast(@alignCast(mem2.ptr - @sizeOf(HeapBlock)));
+    try testing.expect(
+        (@intFromPtr(b1) - b1.padding_size) + b1.max_size ==
+            @intFromPtr(b2) - b2.padding_size,
+    );
 
     allocator.free(@as([]u8, mem2));
-    try testing.expect(block2.state == .free);
     allocator.free(@as([]u8, mem1));
-    try testing.expect(block1.state == .free);
-    try testing.expect(block1.max_size > 100);
+    try testing.expect(
+        b1.state == .free and b2.state == .free and b1.max_size > 100,
+    );
     allocator.free(@as([]u8, mem3));
     try testing.expectEqual(heap_memory.len, heap.free_size);
+    try testing.expectError(
+        error.OutOfMemory,
+        allocator.alloc(u8, heap_memory.len),
+    );
 
-    const oom = allocator.alloc(u8, heap_memory.len);
-    try testing.expectError(error.OutOfMemory, oom);
-
-    // Null ret_addr must succeed without UB and store a null owner pointer.
-    const raw_ptr = HeapAllocator.alloc(
+    const raw = HeapAllocator.alloc(
         &heap,
         64,
         Alignment.fromByteUnits(8),
         0,
     ) orelse return error.TestUnexpectedResult;
-    const raw_hdr: *HeapBlock =
-        @ptrCast(@alignCast(raw_ptr - @sizeOf(HeapBlock)));
-    try testing.expectEqual(@as(?*anyopaque, null), raw_hdr.owner);
-    @memset(raw_ptr[0..64], 0x5a);
-    HeapAllocator.free(&heap, raw_ptr[0..64], Alignment.fromByteUnits(8), 0);
-    try testing.expect(std.mem.allEqual(u8, raw_ptr[0..64], 0));
+    const hdr: *HeapBlock = @ptrCast(@alignCast(raw - @sizeOf(HeapBlock)));
+    try testing.expectEqual(@as(?*anyopaque, null), hdr.owner);
+    @memset(raw[0..64], 0x5a);
+    HeapAllocator.free(&heap, raw[0..64], Alignment.fromByteUnits(8), 0);
+    try testing.expect(std.mem.allEqual(u8, raw[0..64], 0));
     try testing.expectEqual(@as(usize, 0), heap.inuse_size);
 }

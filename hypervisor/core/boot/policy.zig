@@ -71,22 +71,29 @@ const AllowedMode = enum {
 const AllowedAgentMode = enum { off, root, sudoer, @"non-sudoer" };
 const DigestAlg = enum { sha256, sha384 };
 
+fn findByte(s: []const u8, needle: u8) ?usize {
+    for (s, 0..) |b, i| {
+        if (b == needle) return i;
+    }
+    return null;
+}
+
 fn isSafeArgValue(val: []const u8, hex_only: bool) bool {
     if (val.len == 0) return false;
     for (val) |ch| {
         if (hex_only) {
             if (!std.ascii.isHex(ch)) return false;
-        } else if (!std.ascii.isAlphanumeric(ch) and
-            std.mem.indexOfScalar(u8, "._:/,+-=@", ch) == null)
-        {
-            return false;
+        } else switch (ch) {
+            '0'...'9', 'a'...'z', 'A'...'Z' => {},
+            '.', '_', ':', '/', ',', '+', '-', '=', '@' => {},
+            else => return false,
         }
     }
     return true;
 }
 
 fn isValidSumsDigest(val: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, val, ':')) |colon| {
+    if (findByte(val, ':')) |colon| {
         const alg = std.meta.stringToEnum(DigestAlg, val[0..colon]) orelse
             return false;
         const hex = val[colon + 1 ..];
@@ -103,7 +110,7 @@ fn isValidSumsDigest(val: []const u8) bool {
 pub fn isAllowedBootarg(tok: []const u8) bool {
     if (!std.mem.startsWith(u8, tok, "diosix.")) return false;
     const rest = tok["diosix.".len..];
-    const eq = std.mem.indexOfScalar(u8, rest, '=') orelse return false;
+    const eq = findByte(rest, '=') orelse return false;
     const key = std.meta.stringToEnum(AllowedKey, rest[0..eq]) orelse
         return false;
     const val = rest[eq + 1 ..];
@@ -151,7 +158,7 @@ pub fn sanitizeBootargs(buf: []u8, raw: []const u8) []const u8 {
             buf[out_len] = ' ';
             out_len += 1;
         }
-        @memcpy(buf[out_len .. out_len + tok.len], tok);
+        @memmove(buf[out_len .. out_len + tok.len], tok);
         out_len += tok.len;
     }
     return buf[0..out_len];

@@ -46,7 +46,20 @@ pub const NodeKind = enum {
 const Rule = struct { needle: []const u8, kind: NodeKind };
 
 fn hasStr(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    const limit = haystack.len - needle.len + 1;
+    for (0..limit) |off| {
+        var matched = true;
+        for (0..needle.len) |j| {
+            if (haystack[off + j] != needle[j]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
 }
 
 fn matchRule(s: []const u8, rules: []const Rule) ?NodeKind {
@@ -136,6 +149,8 @@ pub const PendingNode = struct {
         var n = PendingNode{ .active = true };
         if (skipped) {
             n.kind = .reserved;
+        } else if (name.len == 0) {
+            return n;
         } else if (std.mem.startsWith(u8, name, "memory")) {
             n.kind = .memory;
         } else if (std.mem.eql(u8, name, "reserved-memory")) {
@@ -256,7 +271,7 @@ fn assignDev(b: *?usize, s: *usize, first: ?MmioRegion, fb: ?usize) void {
     }
 }
 
-fn addRegion(
+pub fn addRegion(
     list: *[fdt.MAX_MMIO_REGIONS]MmioRegion,
     count: *usize,
     base: usize,

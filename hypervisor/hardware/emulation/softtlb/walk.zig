@@ -34,13 +34,14 @@ const SV32_SATP_PPN_MASK = softtlb_mod.SV32_SATP_PPN_MASK;
 /// Permits strictly guest RAM `[guest_gpa_base, guest_gpa_base + ram_size)`
 /// and registered MMIO ranges; all other addresses return `null` so the
 /// caller injects a RISC-V access fault.
-pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
+pub fn fallbackIdentity(self: anytype, vaddr: u32) ?usize {
+    const Tlb = @TypeOf(self.*);
     if (self.translateGpaToHpa(vaddr)) |hpa| {
         if (!self.isMprvActive()) {
             const page = vaddr >> PAGE_SHIFT;
             var raw_flags: u8 = PTE.VRWX;
             if (self.privilege_mode == riscv.PRIV_USER) raw_flags |= PTE.U;
-            self.entries[page & TLB_MASK] = .{
+            self.entries[page & Tlb.TLB_MASK_VAL] = .{
                 .guest_vaddr_page = page,
                 .host_paddr_page = hpa & ~@as(usize, PAGE_OFFSET_MASK),
                 .flags = self.effectiveEntryFlags(raw_flags),
@@ -55,14 +56,65 @@ pub fn fallbackIdentity(self: *SoftTlb, vaddr: u32) ?usize {
     return null;
 }
 
+pub const ClampedRegionBounds = struct {
+    vend: u32,
+    hstart: usize,
+};
+
+pub const Sv32LeafResult = struct {
+    gpa: u64,
+    flags: u8,
+    superpage_ppn1: ?u64,
+};
+
+/// Validate a non-leaf Sv32 level-1 PTE and return the level-0 PTE GPA.
+/// Enforces Sv32 spec non-leaf reserved bit rules (U, A, D must be 0).
+pub fn decodeSv32NextTableGpa(vaddr: u32, pte1: u32) ?u64 {
+    if (!PTE.isValid(pte1) or !PTE.isPointer(pte1)) return null;
+    if ((pte1 & PTE.NON_LEAF_RESERVED_MASK) != 0) return null;
+    const pte0_ppn: u64 =
+        (@as(u64, pte1) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
+    const pte0_table_gpa: u64 = pte0_ppn << PAGE_SHIFT;
+    const vpn0: u64 = (vaddr >> PAGE_SHIFT) & SV32_VPN_MASK;
+    return pte0_table_gpa +% (vpn0 * @sizeOf(u32));
+}
+
+/// Validate and resolve a 2-level Sv32 leaf translation (4 MiB superpage from
+/// `pte1`, or 4 KiB page from `pte0` when `pte1` is a valid non-leaf pointer).
+pub fn resolveSv32Leaf(vaddr: u32, pte1: u32, pte0: u32) ?Sv32LeafResult {
+    if (!PTE.isValid(pte1)) return null;
+    if (PTE.isPointer(pte1)) {
+        if ((pte1 & PTE.NON_LEAF_RESERVED_MASK) != 0) return null;
+        if (!PTE.isValid(pte0) or PTE.isPointer(pte0)) return null;
+        const page_ppn: u64 =
+            (@as(u64, pte0) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
+        return .{
+            .gpa = (page_ppn << PAGE_SHIFT) |
+                @as(u64, vaddr & PAGE_OFFSET_MASK),
+            .flags = @truncate(pte0 & PTE.FLAGS_MASK),
+            .superpage_ppn1 = null,
+        };
+    }
+    // 4 MiB Superpage: PPN[0] (bits 19..10) must be 0 in Sv32.
+    if ((pte1 & SV32_PTE_PPN0_MASK) != 0) return null;
+    const ppn1_pa: u64 =
+        (@as(u64, pte1 >> SV32_PPN1_PTE_SHIFT) & SV32_PPN1_MASK) <<
+        SV32_VPN1_SHIFT;
+    return .{
+        .gpa = ppn1_pa | @as(u64, vaddr & SV32_SUPERPAGE_MASK),
+        .flags = @truncate(pte1 & PTE.FLAGS_MASK),
+        .superpage_ppn1 = ppn1_pa,
+    };
+}
+
 /// Compute the strictly in-bounds clamped virtual end and host start for a
 /// direct-mapped guest RAM span starting at `vstart` / `gpa_start`.
-fn computeClampedRegionEnd(
-    self: *const SoftTlb,
+pub fn computeClampedRegionEnd(
+    self: anytype,
     vstart: u32,
     gpa_start: usize,
     max_span: usize,
-) ?struct { vend: u32, hstart: usize } {
+) ?ClampedRegionBounds {
     if (self.guest_hpa_base == 0 or gpa_start < self.guest_gpa_base) {
         return null;
     }
@@ -91,9 +143,10 @@ fn computeClampedRegionEnd(
 
 /// Query the dynamic direct-mapped host physical region for a virtual address.
 pub fn getDirectMappingRegion(
-    self: *SoftTlb,
+    self: anytype,
     vaddr: u32,
-) ?DirectMappingRegion {
+) ?@TypeOf(self.*).DirectMappingRegion {
+    const Tlb = @TypeOf(self.*);
     if (self.isMprvActive()) return null;
     const satp_mode = (self.satp >> SV32_SATP_MODE_SHIFT) & 1;
     if (satp_mode == 0 or self.privilege_mode == riscv.PRIV_MACHINE) {
@@ -113,15 +166,15 @@ pub fn getDirectMappingRegion(
                 .vaddr_start = vstart,
                 .vaddr_end = bounds.vend,
                 .hpa_start = bounds.hstart,
-                .delta = @as(i64, @intCast(bounds.hstart)) - vstart_sext,
+                .delta = @as(i64, @bitCast(@as(u64, bounds.hstart))) -%
+                    vstart_sext,
                 .flags = flags,
             };
         }
         return null;
     }
 
-    const reg_slot =
-        (vaddr >> SV32_VPN1_SHIFT) & (MAX_CONTIGUOUS_REGIONS - 1);
+    const reg_slot = (vaddr >> SV32_VPN1_SHIFT) & (Tlb.MAX_REGIONS - 1);
     const region = &self.contiguous_regions[reg_slot];
     if (region.valid and vaddr >= region.vaddr_start and
         vaddr < region.vaddr_end and
@@ -144,7 +197,8 @@ pub fn getDirectMappingRegion(
             .vaddr_start = region.vaddr_start,
             .vaddr_end = region.vaddr_end,
             .hpa_start = region.hpa_start,
-            .delta = @as(i64, @intCast(region.hpa_start)) - vstart_sext,
+            .delta = @as(i64, @bitCast(@as(u64, region.hpa_start))) -%
+                vstart_sext,
             .flags = self.effectiveEntryFlags(region.flags),
         };
     }
@@ -225,49 +279,35 @@ pub fn translateFull(
     var superpage_ppn1: ?u64 = null;
 
     if (PTE.isPointer(pte1)) {
-        // Sv32 spec: non-leaf PTEs must have reserved U, A, D bits cleared.
-        if ((pte1 & PTE.NON_LEAF_RESERVED_MASK) != 0) {
+        const pte0_gpa = decodeSv32NextTableGpa(vaddr, pte1) orelse {
             self.last_null_vaddr = vaddr;
             self.last_null_pte1 = pte1;
             return null;
-        }
-        const pte0_ppn: u64 =
-            (@as(u64, pte1) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
-        const pte0_table_gpa: u64 = pte0_ppn << PAGE_SHIFT;
-        const vpn0: u64 = (vaddr >> PAGE_SHIFT) & SV32_VPN_MASK;
-        const pte0_gpa: u64 = pte0_table_gpa +% (vpn0 * @sizeOf(u32));
+        };
         const pte0_hpa = translateGpa64ToHpa(self, pte0_gpa) orelse return null;
 
         const pte0_ptr = @as(*align(4) u32, @ptrFromInt(pte0_hpa));
         const pte0 = @atomicLoad(u32, pte0_ptr, .acquire);
-
-        if (!PTE.isValid(pte0) or PTE.isPointer(pte0)) {
+        const leaf = resolveSv32Leaf(vaddr, pte1, pte0) orelse {
             self.last_null_vaddr = vaddr;
             self.last_null_pte1 = pte1;
             self.last_null_pte0 = pte0;
             return null;
-        }
+        };
 
-        const page_ppn: u64 =
-            (@as(u64, pte0) & SV32_PTE_PPN_MASK) >> SV32_PPN_SHIFT;
-        final_gpa = (page_ppn << PAGE_SHIFT) |
-            @as(u64, vaddr & PAGE_OFFSET_MASK);
-        pte_flags = @truncate(pte0 & PTE.FLAGS_MASK);
+        final_gpa = leaf.gpa;
+        pte_flags = leaf.flags;
         leaf_pte_ptr = pte0_ptr;
         leaf_pte = pte0;
     } else {
-        // 4 MiB Superpage: PPN[0] (bits 19..10) must be 0 in Sv32.
-        if ((pte1 & SV32_PTE_PPN0_MASK) != 0) {
+        const leaf = resolveSv32Leaf(vaddr, pte1, 0) orelse {
             self.last_null_vaddr = vaddr;
             self.last_null_pte1 = pte1;
             return null;
-        }
-        const ppn1_pa: u64 =
-            (@as(u64, pte1 >> SV32_PPN1_PTE_SHIFT) & SV32_PPN1_MASK) <<
-            SV32_VPN1_SHIFT;
-        final_gpa = ppn1_pa | @as(u64, vaddr & SV32_SUPERPAGE_MASK);
-        pte_flags = @truncate(pte1 & PTE.FLAGS_MASK);
-        superpage_ppn1 = ppn1_pa;
+        };
+        final_gpa = leaf.gpa;
+        pte_flags = leaf.flags;
+        superpage_ppn1 = leaf.superpage_ppn1;
     }
 
     const req_flag: u8 =

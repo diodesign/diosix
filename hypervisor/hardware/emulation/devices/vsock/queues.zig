@@ -121,7 +121,11 @@ fn gatherTxPayload(
             dst.len,
             head_desc.len - @sizeOf(VirtioVsockHdr),
         );
-        const pay_gpa = head_desc.addr +% @sizeOf(VirtioVsockHdr);
+        const pay_gpa = std.math.add(
+            u64,
+            head_desc.addr,
+            @sizeOf(VirtioVsockHdr),
+        ) catch return 0;
         if (!mem.read(pay_gpa, dst[0..avail_in_head])) return 0;
         written = avail_in_head;
     }
@@ -208,12 +212,15 @@ pub fn deliverRxPacket(
                 payload.len,
                 desc.len - @sizeOf(VirtioVsockHdr),
             );
-            if (mem.write(
-                desc.addr +% @sizeOf(VirtioVsockHdr),
-                payload[0..head_room],
-            )) {
-                payload_written = head_room;
-            }
+            if (std.math.add(
+                u64,
+                desc.addr,
+                @sizeOf(VirtioVsockHdr),
+            )) |pay_gpa| {
+                if (mem.write(pay_gpa, payload[0..head_room])) {
+                    payload_written = head_room;
+                }
+            } else |_| {}
         }
         var cur_desc = desc;
         var hops: u16 = 1;

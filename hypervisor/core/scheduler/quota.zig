@@ -11,6 +11,7 @@ const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
 const physmem = @import("../physmem.zig");
 const scheduler = @import("../scheduler.zig");
+pub const budget = @import("quota/budget.zig");
 
 pub const VcpuCounts = struct {
     running: usize,
@@ -146,10 +147,10 @@ pub fn collectVcpuCounts(global_waiting: usize) VcpuCounts {
 }
 
 pub const NICE_0_WEIGHT: u64 = vcore.WEIGHT_NORMAL;
-pub const MIN_RUNTIME_DELTA: u64 = 1;
-pub const PCPU_WINDOW_TICKS: u64 = 200_000; // 20 ms at 10 MHz.
-pub const FULL_SHARE_BP: u64 = 10_000; // 100.00% in basis points.
-pub const MIN_SHARE_BP: u64 = 100; // 1.00% floor in basis points.
+pub const MIN_RUNTIME_DELTA: u64 = budget.MIN_RUNTIME_DELTA;
+pub const PCPU_WINDOW_TICKS: u64 = budget.PCPU_WINDOW_TICKS;
+pub const FULL_SHARE_BP: u64 = budget.FULL_SHARE_BP;
+pub const MIN_SHARE_BP: u64 = budget.MIN_SHARE_BP;
 
 /// Computes the multiplicative pCPU share granted to `g` and its subtree
 /// in basis points (`10,000` = 100%). For example:
@@ -163,14 +164,13 @@ pub fn effectiveSubtreeShareBp(g: *const guest.Guest) u64 {
     while (cur) |node| : (hops += 1) {
         if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         const raw_pct = @atomicLoad(u32, &node.quotas.pcpu_quota_pct, .acquire);
-        const pct: u64 = @min(@as(u64, raw_pct), 100);
-        share_bp = (share_bp * pct) / 100;
+        share_bp = budget.subtreeShareHop(share_bp, raw_pct);
         const next = node.acquireParent();
         if (cur_owned) |prev| prev.releaseRef();
         cur_owned = next;
         cur = next;
     }
-    return @max(MIN_SHARE_BP, share_bp);
+    return budget.finalizeSubtreeShareBp(share_bp);
 }
 
 /// Computes the effective pCPU share retained by `g`'s own vCores after
@@ -219,36 +219,35 @@ fn noteThrottledWindow(g: *guest.Guest, cur_win: u64) void {
 /// Accumulates runqueue wait ticks when a vCore is popped for dispatch.
 pub fn consumeRunqueueWait(vc: *vcore.VirtualCore, now: u64) void {
     const rq_at = @atomicRmw(u64, &vc.runqueue_entered_at, .Xchg, 0, .acq_rel);
-    if (rq_at > 0 and now > rq_at) {
-        _ = @atomicRmw(u64, &vc.wait_ticks, .Add, now -| rq_at, .monotonic);
+    const delta = budget.waitDelta(rq_at, now);
+    if (delta > 0) {
+        _ = @atomicRmw(u64, &vc.wait_ticks, .Add, delta, .monotonic);
     }
 }
 
 /// Returns true if `g` and every ancestor in its lineage are currently within
 /// their rolling window pCPU tick budgets.
 pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
-    const cur_win = now / PCPU_WINDOW_TICKS;
+    const cur_win = budget.windowId(now);
     syncGuestWindow(g, cur_win);
 
     // Unthrottled top-level guest with no delegated pCPU quota needs no
     // ancestor or tick budget arithmetic.
-    if (!g.hasParent() and
-        @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire) >= 100 and
-        @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire) == 0)
-    {
+    if (budget.isUnthrottledTopLevel(
+        g.hasParent(),
+        @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire),
+        @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire),
+    )) {
         return true;
     }
 
     const raw_cores: u64 = @intCast(pcore.countOnline());
-    const total_win_ticks = PCPU_WINDOW_TICKS * @max(@as(u64, 1), raw_cores);
+    const total_win_ticks = budget.totalWindowTicks(raw_cores);
 
     const self_share = effectiveSelfShareBp(g);
-    const self_budget = @max(
-        @as(u64, 1),
-        (total_win_ticks * self_share) / FULL_SHARE_BP,
-    );
+    const self_budget = budget.shareBudgetTicks(total_win_ticks, self_share);
     const used = @atomicLoad(u64, &g.quotas.window_ticks_used, .acquire);
-    if (used >= self_budget) {
+    if (!budget.isWithinBudget(used, self_budget)) {
         noteThrottledWindow(g, cur_win);
         return false;
     }
@@ -261,13 +260,10 @@ pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
         if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
         syncGuestWindow(node, cur_win);
         const sub_share = effectiveSubtreeShareBp(node);
-        const sub_budget = @max(
-            @as(u64, 1),
-            (total_win_ticks * sub_share) / FULL_SHARE_BP,
-        );
+        const sub_budget = budget.shareBudgetTicks(total_win_ticks, sub_share);
         const sub_used =
             @atomicLoad(u64, &node.quotas.subtree_window_ticks_used, .acquire);
-        if (sub_used >= sub_budget) {
+        if (!budget.isWithinBudget(sub_used, sub_budget)) {
             noteThrottledWindow(g, cur_win);
             return false;
         }
@@ -283,10 +279,10 @@ pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
     const now = riscv.readTime();
     const last_disp = @atomicLoad(u64, &vc.last_dispatched_time, .monotonic);
     if (last_disp > 0 and now > last_disp) {
-        const elapsed = now -| last_disp;
+        const elapsed = budget.activeDelta(last_disp, now);
         _ = @atomicRmw(u64, &vc.active_ticks, .Add, elapsed, .monotonic);
         @atomicStore(u64, &vc.last_dispatched_time, now, .monotonic);
-        const cur_win = now / PCPU_WINDOW_TICKS;
+        const cur_win = budget.windowId(now);
         syncGuestWindow(vc.guest, cur_win);
         _ = @atomicRmw(
             u64,
@@ -324,22 +320,27 @@ pub fn accountRuntime(
     min_vruntime: *const std.atomic.Value(u64),
 ) void {
     const actual_time = recordActiveRuntime(vc);
-    const base_weight: u64 = if (vc.weight > 0) vc.weight else NICE_0_WEIGHT;
     const share_bp = effectiveSelfShareBp(vc.guest);
-    const vcore_cnt: u64 = @max(@as(u64, 1), vc.guest.getVcoreCount());
-    const eff_weight: u64 = @max(
-        @as(u64, 1),
-        (base_weight * share_bp) / (FULL_SHARE_BP * vcore_cnt),
+    const eff_weight = budget.effectiveWeight(
+        vc.weight,
+        NICE_0_WEIGHT,
+        share_bp,
+        vc.guest.getVcoreCount(),
     );
     const prev_vr = @atomicLoad(u64, &vc.vruntime, .monotonic);
-    var next_vr = prev_vr +| ((actual_time *| NICE_0_WEIGHT) / eff_weight);
-    const max_lead = min_vruntime.load(.monotonic) +|
-        (riscv.TIMESLICE_TICKS * 4);
-    if (next_vr > max_lead) next_vr = max_lead;
+    const next_vr = budget.advanceVruntime(
+        prev_vr,
+        actual_time,
+        NICE_0_WEIGHT,
+        eff_weight,
+        min_vruntime.load(.monotonic),
+        riscv.TIMESLICE_TICKS,
+    );
     @atomicStore(u64, &vc.vruntime, next_vr, .release);
 }
 
 test "scheduler quota: multiplicative subtree shares and SMP rolling budget" {
+    _ = budget;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     riscv.initMockHardware();

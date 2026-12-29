@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const guest = @import("../../guest.zig");
 const mldsa87 = @import("mldsa87.zig");
+pub const policy = @import("policy.zig");
 const interface = @import("interface").sbi;
 
 const Guest = guest.Guest;
@@ -14,36 +15,16 @@ const Guest = guest.Guest;
 pub const MAX_MISSION_TREE_DEPTH: usize = 64;
 const MAX_MISSION_TREE_NODES: usize = 256;
 
-pub const MissionState = struct {
-    sealed: bool = false,
-    has_pubkey: bool = false,
-    charter_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0),
-    principal_pubkey: [interface.MISSION_PUBKEY_LEN]u8 = @splat(0),
-    version: u32 = 1,
-    min_total_replicas: u32 = 0,
-    flags: u32 = 0,
-    stake_quorum_pct: u8 = 67,
-    max_stepdown_pct: u8 = 33,
-    sealed_guest_id_floor: usize = 0,
-    last_voted_proposal_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0),
-};
-
-pub const TallyResult = struct {
-    eligible_stake_pages: u64 = 0,
-    approved_stake_pages: u64 = 0,
-    rejected_stake_pages: u64 = 0,
-    voter_count: u32 = 0,
-    truncated: bool = false,
-};
+pub const MissionState = policy.MissionState;
+pub const TallyResult = policy.TallyResult;
+pub const isZeroBytes = policy.isZeroBytes;
+pub const passesMissionQuorum = policy.passesMissionQuorum;
+pub const passesRansomwareGuard = policy.passesRansomwareGuard;
 
 const StackNode = struct {
     g: *Guest,
     depth: usize,
 };
-
-pub fn isZeroBytes(bytes: []const u8) bool {
-    return std.mem.allEqual(u8, bytes, 0);
-}
 
 /// Walks ancestors with atomic refcounting to return a referenced tree root.
 pub fn acquireTreeRoot(g: *Guest) ?*Guest {
@@ -66,7 +47,9 @@ pub fn acquireTreeRoot(g: *Guest) ?*Guest {
 /// explicitly delegated to stake-holding direct children, conserving weight
 /// while letting parents own stake on behalf of plain workload children.
 pub fn computeRetainedStakePages(g: *Guest) u64 {
-    if (!g.hasParent() or !g.loadVotingStake()) return 0;
+    const has_parent = g.hasParent();
+    const has_stake = g.loadVotingStake();
+    if (!has_parent or !has_stake) return 0;
     const owned = @atomicLoad(
         usize,
         &g.quotas.committed_ram_pages,
@@ -78,15 +61,24 @@ pub fn computeRetainedStakePages(g: *Guest) u64 {
     var it = g.children.start;
     while (it) |node| : (it = node.next) {
         const ch = node.contents;
-        if (ch.loadState() == .valid and ch.loadVotingStake()) {
-            stake_delegated +|= @atomicLoad(
-                usize,
-                &ch.quotas.committed_ram_pages,
-                .acquire,
-            );
-        }
+        const valid = ch.loadState() == .valid;
+        const ch_stake = ch.loadVotingStake();
+        const ch_ram = if (valid and ch_stake)
+            @atomicLoad(usize, &ch.quotas.committed_ram_pages, .acquire)
+        else
+            0;
+        stake_delegated = policy.accumulateDelegatedStake(stake_delegated, .{
+            .valid = valid,
+            .has_voting_stake = ch_stake,
+            .committed_ram_pages = ch_ram,
+        });
     }
-    return @intCast(owned -| stake_delegated);
+    return policy.computeRetainedStake(
+        has_parent,
+        has_stake,
+        owned,
+        stake_delegated,
+    );
 }
 
 fn visitStakeTree(
@@ -233,39 +225,9 @@ pub fn verifyMissionMlDsa87(
     );
 }
 
-/// Enforces monotonic non-weakening invariants against a ransomware Principal:
-/// protected flags/stepdown/quorum cannot be relaxed, and destructive erase or
-/// encryption flags are blocked while `FORBID_UNRATIFIED_ENCRYPT` is active.
-pub fn passesRansomwareGuard(
-    st: *const MissionState,
-    in_args: *const interface.MissionArgs,
-) bool {
-    const F = interface.MissionFlags;
-    if ((st.flags & F.PROTECT_REPLICAS) != 0) {
-        if ((in_args.flags & F.PROTECT_REPLICAS) == 0) return false;
-        if (in_args.max_stepdown_pct > st.max_stepdown_pct) return false;
-        if (in_args.stake_quorum_pct < st.stake_quorum_pct) return false;
-        if (st.min_total_replicas > 0 and in_args.min_total_replicas == 0) {
-            return false;
-        }
-        if (in_args.min_total_replicas < st.min_total_replicas) {
-            const lost: u64 =
-                st.min_total_replicas - in_args.min_total_replicas;
-            const limit: u64 = @as(u64, st.min_total_replicas) *
-                @as(u64, st.max_stepdown_pct);
-            if (lost * 100 > limit) return false;
-        }
-    }
-    if ((st.flags & F.FORBID_UNRATIFIED_ENCRYPT) != 0) {
-        if ((in_args.flags & F.FORBID_UNRATIFIED_ENCRYPT) == 0) return false;
-        const destr = F.DESTRUCTIVE_ENCRYPT | F.DESTRUCTIVE_WIPE;
-        if ((in_args.flags & destr) != 0) return false;
-    }
-    return true;
-}
-
 test "mission/tally module declarations" {
     _ = mldsa87;
+    _ = policy;
     std.testing.refAllDecls(@This());
 }
 

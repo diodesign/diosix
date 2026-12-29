@@ -6,11 +6,22 @@
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
+pub const alloc = @import("core/alloc.zig");
+pub const buddy = @import("core/physmem/buddy.zig");
 pub const hal = @import("core/hal.zig");
 pub const regions = @import("core/physmem/regions.zig");
 pub const physmem = @import("core/physmem.zig");
 pub const physmem_window = @import("core/physmem/window.zig");
+pub const rbtree = @import("core/dsa/rbtree.zig");
+pub const sched_quota_budget = @import("core/scheduler/quota/budget.zig");
+pub const vm = @import("core/vm.zig");
+pub const vm_transfer = @import("core/vm/transfer.zig");
 pub const riscv = @import("hardware/native/cpu/riscv64/mod.zig");
+pub const xint_csr = @import("hardware/native/cpu/riscv64/xint/csr.zig");
+pub const xint_exception =
+    @import("hardware/native/cpu/riscv64/xint/exception.zig");
+pub const xint_fp = @import("hardware/native/cpu/riscv64/xint/fp.zig");
+pub const xint_mmio = @import("hardware/native/cpu/riscv64/xint/mmio.zig");
 pub const quota_pcpu = @import("core/guest/quota/pcpu.zig");
 pub const quota_resources = @import("core/guest/quota/resources.zig");
 pub const containment_policy = @import("core/guest/containment/policy.zig");
@@ -18,7 +29,24 @@ pub const vmid = @import("core/guest/vmid.zig");
 pub const child_mem_aperture = @import("core/sbi/ipc/child_mem/aperture.zig");
 pub const child_mem_gate = @import("core/sbi/ipc/child_mem/gate.zig");
 pub const charter_quorum = @import("core/sbi/charter/quorum.zig");
+pub const mission_mldsa87 = @import("core/sbi/mission/mldsa87.zig");
+pub const mission_policy = @import("core/sbi/mission/policy.zig");
+pub const snapshot_policy = @import("core/sbi/snapshot/policy.zig");
+pub const failover_plan = @import("core/guest/failover/plan.zig");
+pub const dtb_filter = @import("core/guest/dtb/filter.zig");
+pub const queues = @import("core/guest/queues.zig");
 pub const pmp = @import("hardware/native/cpu/riscv64/pmp.zig");
 pub const pmp_encode = @import("hardware/native/cpu/riscv64/pmp/encode.zig");
 pub const pmp_shield = @import("hardware/native/cpu/riscv64/pmp/shield.zig");
 pub const sv39x4 = @import("hardware/native/cpu/riscv64/sv39x4.zig");
+pub const fdt = @import("hardware/native/fdt.zig");
+pub const fdt_node = @import("hardware/native/fdt/node.zig");
+pub const dt_prop = @import("core/dt/prop.zig");
+pub const dt_blob = @import("core/dt/blob.zig");
+pub const boot = @import("core/boot.zig");
+pub const boot_policy = @import("core/boot/policy.zig");
+pub const loader = @import("core/loader.zig");
+pub const passthrough_iommu = @import("core/passthrough/iommu.zig");
+pub const passthrough_plic_fdt = @import("core/passthrough/plic/fdt.zig");
+pub const debug = @import("core/debug.zig");
+pub const status = @import("core/status.zig");

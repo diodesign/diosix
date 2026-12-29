@@ -12,7 +12,14 @@ const sv39x4 = @import("../hardware/native/cpu/riscv64/sv39x4.zig");
 const elf_spec = @import("interface").elf;
 
 pub const symbols = @import("loader/symbols.zig");
+pub const validate = @import("loader/validate.zig");
 pub const ElfLayout = symbols.ElfLayout;
+pub const MAX_PHNUM = validate.MAX_PHNUM;
+pub const ProgramHeader = validate.ProgramHeader;
+pub const ValidatedSegment = validate.ValidatedSegment;
+pub const validatePhdrTable = validate.validatePhdrTable;
+pub const resolveEntryPoint = validate.resolveEntryPoint;
+pub const validateLoadSegment = validate.validateLoadSegment;
 const ElfSource = symbols.ElfSource;
 const readWord = symbols.readWord;
 const readU16 = symbols.readU16;
@@ -28,17 +35,6 @@ pub const LoaderError = error{
     SegmentTooLarge,
     TranslationFailed,
     QuotaExceeded,
-};
-
-pub const MAX_PHNUM: usize = 128;
-
-const ProgramHeader = struct {
-    p_type: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
 };
 
 pub const Loader = struct {
@@ -211,12 +207,7 @@ pub const Loader = struct {
         const ph_off = readWord(&hdr_buf, lay.phoff, lay.is_32);
         const ph_size = readU16(&hdr_buf, lay.phentsize);
         const ph_num = readU16(&hdr_buf, lay.phnum);
-        if (ph_num > MAX_PHNUM) return LoaderError.InvalidProgramHeader;
-        const total_ph = std.math.mul(u64, ph_num, ph_size) catch
-            return LoaderError.InvalidProgramHeader;
-        const ph_end = std.math.add(u64, ph_off, total_ph) catch
-            return LoaderError.InvalidProgramHeader;
-        if (ph_end > src.len()) return LoaderError.InvalidProgramHeader;
+        try validatePhdrTable(ph_off, ph_size, ph_num, lay.phdr_sz, src.len());
 
         var ph_table: [MAX_PHNUM]ProgramHeader = undefined;
         var min_vaddr: u64 = std.math.maxInt(u64);
@@ -241,14 +232,12 @@ pub const Loader = struct {
         else
             raw_ram_end;
 
-        const entry_offset = if (entry_point < min_vaddr) blk: {
-            if (entry_point < min_paddr) return LoaderError.InvalidElfHeader;
-            break :blk entry_point - min_paddr;
-        } else (entry_point - min_vaddr);
-        const ep_u = std.math.cast(usize, entry_offset) orelse
-            return LoaderError.InvalidElfHeader;
-        const resolved_ep = std.math.add(usize, base_gpa, ep_u) catch
-            return LoaderError.InvalidElfHeader;
+        const resolved_ep = try resolveEntryPoint(
+            base_gpa,
+            entry_point,
+            min_vaddr,
+            min_paddr,
+        );
 
         // Pre-validate all PT_LOAD segment bounds and entry containment before
         // mapping or allocating any guest physical pages.
@@ -257,40 +246,15 @@ pub const Loader = struct {
         for (ph_table[0..ph_num]) |ph| {
             if (ph.p_type != elf_spec.PT_LOAD) continue;
             has_pt_load = true;
-            if (ph.p_filesz > 0 and (ph.p_offset > src.len() or
-                ph.p_filesz > src.len() - ph.p_offset))
-            {
-                return LoaderError.SegmentOutOfBounds;
-            }
-            if (ph.p_memsz < ph.p_filesz or ph.p_vaddr < min_vaddr) {
-                return LoaderError.InvalidProgramHeader;
-            }
-            const gpa_off = std.math.cast(usize, ph.p_vaddr - min_vaddr) orelse
-                return LoaderError.SegmentOutOfBounds;
-            const gpa = std.math.add(usize, base_gpa, gpa_off) catch
-                return LoaderError.SegmentOutOfBounds;
-            const mem_sz = std.math.cast(usize, ph.p_memsz) orelse
-                return LoaderError.SegmentOutOfBounds;
-            const page_off = gpa % physmem.PageSize;
-            const aligned_gpa = gpa - page_off;
-            const total_sz = std.math.add(usize, mem_sz, page_off) catch
-                return LoaderError.SegmentOutOfBounds;
-            if (total_sz > std.math.maxInt(usize) - physmem.PageSize) {
-                return LoaderError.SegmentOutOfBounds;
-            }
-            const aligned_sz =
-                std.mem.alignForward(usize, total_sz, physmem.PageSize);
-            const aligned_end =
-                std.math.add(usize, aligned_gpa, aligned_sz) catch
-                    return LoaderError.SegmentOutOfBounds;
-            if (range_sz == 0 or aligned_gpa < base_gpa or
-                aligned_end > max_gpa_bound or aligned_end > sv39x4.MAX_GPA)
-            {
-                return LoaderError.SegmentOutOfBounds;
-            }
-            const seg_end = std.math.add(usize, gpa, mem_sz) catch
-                return LoaderError.SegmentOutOfBounds;
-            if (resolved_ep >= gpa and resolved_ep < seg_end) {
+            const seg = try validateLoadSegment(
+                ph,
+                min_vaddr,
+                src.len(),
+                base_gpa,
+                range_sz,
+                max_gpa_bound,
+            );
+            if (resolved_ep >= seg.gpa and resolved_ep < seg.seg_end) {
                 entry_in_load = true;
             }
         }
@@ -300,18 +264,23 @@ pub const Loader = struct {
 
         for (ph_table[0..ph_num]) |ph| {
             if (ph.p_type != elf_spec.PT_LOAD) continue;
-            const gpa_off: usize = @intCast(ph.p_vaddr - min_vaddr);
-            const gpa = base_gpa + gpa_off;
-            const page_off = gpa % physmem.PageSize;
-            const aligned_gpa = gpa - page_off;
-            const mem_sz: usize = @intCast(ph.p_memsz);
-            const aligned_sz = std.mem.alignForward(
-                usize,
-                mem_sz + page_off,
-                physmem.PageSize,
+            const seg = try validateLoadSegment(
+                ph,
+                min_vaddr,
+                src.len(),
+                base_gpa,
+                range_sz,
+                max_gpa_bound,
             );
+            const gpa = seg.gpa;
+            const mem_sz: usize = @intCast(ph.p_memsz);
             const rwx = sv39x4.PTEFlags.leaf_rwx_user;
-            try mapSegmentRange(target_vm, aligned_gpa, aligned_sz, rwx);
+            try mapSegmentRange(
+                target_vm,
+                seg.aligned_gpa,
+                seg.aligned_sz,
+                rwx,
+            );
             const file_sz: usize = @intCast(ph.p_filesz);
             const file_off: usize = @intCast(ph.p_offset);
             try src.copyToGuest(&target_vm.space, gpa, file_off, file_sz);
@@ -339,6 +308,7 @@ pub const Loader = struct {
 
 test "ELF header validation and RAM quota enforcement" {
     _ = symbols;
+    _ = validate;
     std.testing.refAllDecls(@This());
     const testing = std.testing;
     const alloc = testing.allocator;

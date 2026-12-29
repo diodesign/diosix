@@ -16,10 +16,6 @@ const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 /// Tunable periodic Debug serial status interval in seconds (default: 5 min).
 pub const STATUS_INTERVAL_SEC: u64 = config.status_interval_sec;
 
-pub const STATUS_FMT =
-    "Status: vms={} | vcpus={} ({} run, {} wait, {} sleep) | " ++
-    "vm_ram={}{s} used, {}{s} free | hv_ram={}{s} used, {}{s} free\n";
-
 pub const MemFmt = struct {
     val: usize,
     unit: []const u8,
@@ -40,19 +36,37 @@ var initialized = std.atomic.Value(bool).init(false);
 var interval_ticks = std.atomic.Value(u64).init(0);
 var next_emit_tick = std.atomic.Value(u64).init(riscv.TIMER_INFINITY);
 
+/// Computes the timer tick interval from `interval_sec * timer_freq_hz`,
+/// returning 0 when disabled or saturating at `maxInt(u64)` on overflow.
+pub fn computeIntervalTicks(interval_sec: u64, timer_freq_hz: u64) u64 {
+    if (interval_sec == 0 or timer_freq_hz == 0) return 0;
+    return std.math.mul(u64, interval_sec, timer_freq_hz) catch
+        std.math.maxInt(u64);
+}
+
+/// Returns the earlier of `target` and `deadline`.
+pub fn clampDeadline(target: u64, deadline: u64) u64 {
+    return if (deadline < target) deadline else target;
+}
+
+/// Returns the saturating total vCPU count across running, waiting, and
+/// sleeping states.
+pub fn totalVcpus(snap: Snapshot) usize {
+    return snap.vcpus_running +| snap.vcpus_waiting +| snap.vcpus_sleeping;
+}
+
 /// Initializes the periodic Debug serial status timer from the host timebase
 /// frequency in Hz. No-op in non-Debug builds or when interval is zero.
 pub fn init(timer_freq_hz: u64) void {
     if (comptime builtin.mode != .debug) return;
-    if (STATUS_INTERVAL_SEC == 0 or timer_freq_hz == 0) {
+    const ticks = computeIntervalTicks(STATUS_INTERVAL_SEC, timer_freq_hz);
+    if (ticks == 0) {
         interval_ticks.store(0, .release);
         next_emit_tick.store(riscv.TIMER_INFINITY, .release);
         initialized.store(false, .release);
         return;
     }
 
-    const ticks = std.math.mul(u64, STATUS_INTERVAL_SEC, timer_freq_hz) catch
-        std.math.maxInt(u64);
     const now = if (builtin.is_test) 0 else riscv.readTime();
     interval_ticks.store(ticks, .release);
     next_emit_tick.store(now +% ticks, .release);
@@ -69,8 +83,7 @@ pub fn nextDeadlineTicks() u64 {
 /// Clamps `target` against the next Debug status deadline when earlier.
 pub fn clampTimer(target: u64) u64 {
     if (comptime builtin.mode != .debug) return target;
-    const dl = nextDeadlineTicks();
-    return if (dl < target) dl else target;
+    return clampDeadline(target, nextDeadlineTicks());
 }
 
 /// Formats `bytes` into whole `MB` or `KB` for single-line telemetry output.
@@ -82,34 +95,87 @@ pub fn formatMem(bytes: usize) MemFmt {
     return .{ .val = bytes / 1024, .unit = "KB" };
 }
 
-/// Formats `snap` into a single telemetry line matching `STATUS_FMT`.
-pub fn formatStatusLine(buf: []u8, snap: Snapshot) ![]const u8 {
-    const vcpus_total = snap.vcpus_running +
-        snap.vcpus_waiting +
-        snap.vcpus_sleeping;
+fn appendLit(
+    buf: []u8,
+    pos: *usize,
+    comptime src: []const u8,
+) error{NoSpaceLeft}!void {
+    if (src.len > buf.len - pos.*) return error.NoSpaceLeft;
+    inline for (src) |b| {
+        buf[pos.*] = b;
+        pos.* += 1;
+    }
+}
+
+fn appendBytes(
+    buf: []u8,
+    pos: *usize,
+    src: []const u8,
+) error{NoSpaceLeft}!void {
+    if (src.len > buf.len - pos.*) return error.NoSpaceLeft;
+    for (src) |b| {
+        buf[pos.*] = b;
+        pos.* += 1;
+    }
+}
+
+fn appendDecimal(
+    buf: []u8,
+    pos: *usize,
+    value: usize,
+) error{NoSpaceLeft}!void {
+    var tmp: [24]u8 = undefined;
+    var n: usize = 0;
+    var v = value;
+    while (true) {
+        tmp[n] = @intCast('0' + (v % 10));
+        n += 1;
+        v /= 10;
+        if (v == 0) break;
+    }
+    if (n > buf.len - pos.*) return error.NoSpaceLeft;
+    while (n > 0) {
+        n -= 1;
+        buf[pos.*] = tmp[n];
+        pos.* += 1;
+    }
+}
+
+/// Formats `snap` into a single-line Debug serial telemetry summary.
+pub fn formatStatusLine(
+    buf: []u8,
+    snap: Snapshot,
+) error{NoSpaceLeft}![]const u8 {
+    const vcpus_total = totalVcpus(snap);
     const vm_u = formatMem(snap.vm_mem_used_bytes);
     const vm_a = formatMem(snap.vm_mem_avail_bytes);
     const hv_u = formatMem(snap.hv_mem_used_bytes);
     const hv_a = formatMem(snap.hv_mem_avail_bytes);
-    return std.fmt.bufPrint(
-        buf,
-        STATUS_FMT,
-        .{
-            snap.vms_running,
-            vcpus_total,
-            snap.vcpus_running,
-            snap.vcpus_waiting,
-            snap.vcpus_sleeping,
-            vm_u.val,
-            vm_u.unit,
-            vm_a.val,
-            vm_a.unit,
-            hv_u.val,
-            hv_u.unit,
-            hv_a.val,
-            hv_a.unit,
-        },
-    );
+    var pos: usize = 0;
+    try appendLit(buf, &pos, "Status: vms=");
+    try appendDecimal(buf, &pos, snap.vms_running);
+    try appendLit(buf, &pos, " | vcpus=");
+    try appendDecimal(buf, &pos, vcpus_total);
+    try appendLit(buf, &pos, " (");
+    try appendDecimal(buf, &pos, snap.vcpus_running);
+    try appendLit(buf, &pos, " run, ");
+    try appendDecimal(buf, &pos, snap.vcpus_waiting);
+    try appendLit(buf, &pos, " wait, ");
+    try appendDecimal(buf, &pos, snap.vcpus_sleeping);
+    try appendLit(buf, &pos, " sleep) | vm_ram=");
+    try appendDecimal(buf, &pos, vm_u.val);
+    try appendBytes(buf, &pos, vm_u.unit);
+    try appendLit(buf, &pos, " used, ");
+    try appendDecimal(buf, &pos, vm_a.val);
+    try appendBytes(buf, &pos, vm_a.unit);
+    try appendLit(buf, &pos, " free | hv_ram=");
+    try appendDecimal(buf, &pos, hv_u.val);
+    try appendBytes(buf, &pos, hv_u.unit);
+    try appendLit(buf, &pos, " used, ");
+    try appendDecimal(buf, &pos, hv_a.val);
+    try appendBytes(buf, &pos, hv_a.unit);
+    try appendLit(buf, &pos, " free\n");
+    return buf[0..pos];
 }
 
 /// Collects a point-in-time snapshot of live VMs, vCPUs, and memory usage.
@@ -165,31 +231,9 @@ pub fn maybeEmit(now: u64) void {
             cur_dl = observed;
         } else {
             const snap = collectSnapshot();
-            const vcpus_total = snap.vcpus_running +
-                snap.vcpus_waiting +
-                snap.vcpus_sleeping;
-            const vm_u = formatMem(snap.vm_mem_used_bytes);
-            const vm_a = formatMem(snap.vm_mem_avail_bytes);
-            const hv_u = formatMem(snap.hv_mem_used_bytes);
-            const hv_a = formatMem(snap.hv_mem_avail_bytes);
-            debug.printf(
-                STATUS_FMT,
-                .{
-                    snap.vms_running,
-                    vcpus_total,
-                    snap.vcpus_running,
-                    snap.vcpus_waiting,
-                    snap.vcpus_sleeping,
-                    vm_u.val,
-                    vm_u.unit,
-                    vm_a.val,
-                    vm_a.unit,
-                    hv_u.val,
-                    hv_u.unit,
-                    hv_a.val,
-                    hv_a.unit,
-                },
-            );
+            var line_buf: [256]u8 = undefined;
+            const line = formatStatusLine(&line_buf, snap) catch return;
+            debug.printf("{s}", .{line});
             return;
         }
     }

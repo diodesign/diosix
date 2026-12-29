@@ -10,6 +10,7 @@ const debug = @import("../debug.zig");
 const entropy = @import("../sbi/entropy.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const fp = @import("../../hardware/native/cpu/riscv64/xint/fp.zig");
+const filter = @import("dtb/filter.zig");
 const sbi = @import("interface").sbi;
 
 pub const MAX_DT_ITER_DEPTH: usize = 10;
@@ -21,29 +22,11 @@ const BASE_RISCV_BOOTARGS =
     "ipv6.disable=1{s}";
 
 fn isHostSerialNode(device_tree: *const dt.DeviceTree, path: []const u8) bool {
-    const base_name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx|
-        path[idx + 1 ..]
-    else
-        path;
-    if (std.mem.startsWith(u8, base_name, "serial@") or
-        std.mem.startsWith(u8, base_name, "uart@"))
-    {
-        return true;
-    }
+    if (filter.isHostSerialNode(path, null)) return true;
     const compat = device_tree.getProperty(path, "compatible") catch
         return false;
     const text = compat.asText() catch return false;
-    for ([_][]const u8{
-        "ns16550",
-        "16550",
-        "sifive,uart",
-        "snps,dw-apb-uart",
-        "mrvl,pxa-uart",
-        "arm,pl011",
-    }) |sig| {
-        if (std.mem.indexOf(u8, text, sig) != null) return true;
-    }
-    return false;
+    return filter.isHostSerialNode(path, text);
 }
 
 fn findSerialNodePath(
@@ -60,55 +43,6 @@ fn findSerialNodePath(
     return null;
 }
 
-fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
-    if (s.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix);
-}
-
-fn matchIsaToken(ext: []const u8, name: []const u8) bool {
-    if (!startsWithIgnoreCase(ext, name)) return false;
-    if (ext.len == name.len) return true;
-    return std.ascii.isDigit(ext[name.len]);
-}
-
-/// Returns true if a RISC-V ISA extension token must be stripped when host
-/// vector (`strip_v`), double-precision FP (`strip_d`), or single-precision
-/// FP (`strip_f`) state is unavailable to guests (DSX-032).
-fn shouldDropIsaExt(
-    ext: []const u8,
-    strip_v: bool,
-    strip_d: bool,
-    strip_f: bool,
-) bool {
-    if (strip_v) {
-        if (matchIsaToken(ext, "v") or startsWithIgnoreCase(ext, "zv")) {
-            return true;
-        }
-    }
-    if (strip_d) {
-        for ([_][]const u8{ "d", "zcd", "zve64d" }) |tok| {
-            if (matchIsaToken(ext, tok)) return true;
-        }
-    }
-    if (strip_f) {
-        for ([_][]const u8{
-            "f",
-            "zcf",
-            "zfa",
-            "zfh",
-            "zfhmin",
-            "zfbfmin",
-            "zvfh",
-            "zvfhmin",
-            "zve32f",
-            "zve64f",
-        }) |tok| {
-            if (matchIsaToken(ext, tok)) return true;
-        }
-    }
-    return false;
-}
-
 fn stripUnsupportedIsaForRv64(
     allocator: std.mem.Allocator,
     device_tree: *dt.DeviceTree,
@@ -123,48 +57,13 @@ fn stripUnsupportedIsaForRv64(
         if (prop.asText()) |isa| {
             const out = try allocator.alloc(u8, isa.len);
             defer allocator.free(out);
-            var n: usize = 0;
-            const split = std.mem.indexOfScalar(u8, isa, '_') orelse isa.len;
-            const prefix_end: usize = @min(split, 4); // Preserve "rv64".
-            @memcpy(out[0..prefix_end], isa[0..prefix_end]);
-            n = prefix_end;
-            var skipping_ver = false;
-            var saw_ver_digit = false;
-            for (isa[prefix_end..split]) |ch| {
-                const lc = std.ascii.toLower(ch);
-                if (skipping_ver) {
-                    if (std.ascii.isDigit(ch)) {
-                        saw_ver_digit = true;
-                        continue;
-                    }
-                    if (saw_ver_digit and lc == 'p') continue;
-                    skipping_ver = false;
-                    saw_ver_digit = false;
-                }
-                if ((strip_v and lc == 'v') or
-                    (strip_d and lc == 'd') or
-                    (strip_f and lc == 'f'))
-                {
-                    skipping_ver = true;
-                    saw_ver_digit = false;
-                    continue;
-                }
-                out[n] = ch;
-                n += 1;
-            }
-            if (split < isa.len) {
-                var tok_it = std.mem.splitScalar(u8, isa[split + 1 ..], '_');
-                while (tok_it.next()) |ext| {
-                    if (ext.len == 0) continue;
-                    if (shouldDropIsaExt(ext, strip_v, strip_d, strip_f)) {
-                        continue;
-                    }
-                    out[n] = '_';
-                    n += 1;
-                    @memcpy(out[n .. n + ext.len], ext);
-                    n += ext.len;
-                }
-            }
+            const n = filter.filterRv64IsaString(
+                isa,
+                out,
+                strip_v,
+                strip_d,
+                strip_f,
+            );
             if (n != isa.len or !std.mem.eql(u8, out[0..n], isa)) {
                 try device_tree.editProperty(
                     cpu_path,
@@ -183,7 +82,7 @@ fn stripUnsupportedIsaForRv64(
             var it = std.mem.splitScalar(u8, raw, 0);
             while (it.next()) |ext| {
                 if (ext.len == 0) continue;
-                if (shouldDropIsaExt(ext, strip_v, strip_d, strip_f)) {
+                if (filter.shouldDropIsaExt(ext, strip_v, strip_d, strip_f)) {
                     changed = true;
                     continue;
                 }
@@ -494,6 +393,7 @@ pub fn buildRiscvGuestDtb(
 }
 
 test "guest/dtb declarations and submodule tests" {
+    _ = filter;
     std.testing.refAllDecls(@This());
     _ = @import("dtb/tests.zig");
 }

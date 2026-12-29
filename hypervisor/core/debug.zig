@@ -15,11 +15,11 @@ const drivers = @import("drivers.zig");
 pub const DEFAULT_UART_BASE: usize = 0x10000000;
 
 // Direct-streaming lock for Debug hypervisor serial output.
-var console_lock = atomic.NamedSpinLock.init("Debug console");
+pub var console_lock = atomic.NamedSpinLock.init("Debug console");
 
 // Reentrant lock tracking for active owner.
-var console_lock_owner: usize = 0;
-var console_lock_recursion: usize = 0;
+pub var console_lock_owner: usize = 0;
+pub var console_lock_recursion: usize = 0;
 var console_lock_saved_mstatus: usize = 0;
 
 // Top-level crash bypass flag so panic messages print immediately.
@@ -37,9 +37,25 @@ pub const UART = struct {
 const UART_MAX_TX_SPINS: usize = 100_000;
 const SIFIVE_UART_TXDATA: usize = 0x00;
 const SIFIVE_UART_FULL_MASK: u32 = 0x8000_0000;
+pub const MAX_UART_REG_OFFSET: usize = UART.LSR;
+pub const MAX_UART_REG_SHIFT: u3 = 4;
+pub const UART_MMIO_PAGE_SIZE: usize = 0x1000;
+
+/// Computes a checked, aligned byte offset for a 16550 UART register within a
+/// single 4 KiB MMIO page, returning `null` on invalid index, shift, or width.
+pub fn uartRegOffset(off: usize, shift: u3, width: u8) ?usize {
+    if (off > MAX_UART_REG_OFFSET) return null;
+    if (shift > MAX_UART_REG_SHIFT) return null;
+    if (width != 1 and width != 4) return null;
+    const byte_off = off << shift;
+    if (width == 4 and (byte_off & 3) != 0) return null;
+    if (byte_off + width > UART_MMIO_PAGE_SIZE) return null;
+    return byte_off;
+}
 
 fn mmioReadU8Reg(base: usize, off: usize, shift: u3, width: u8) u8 {
-    const addr = base + (off << shift);
+    const byte_off = uartRegOffset(off, shift, width) orelse return 0;
+    const addr = base + byte_off;
     if (width == 4) {
         return @truncate(@as(*const volatile u32, @ptrFromInt(addr)).*);
     }
@@ -53,7 +69,8 @@ fn mmioWriteU8Reg(
     width: u8,
     val: u8,
 ) void {
-    const addr = base + (off << shift);
+    const byte_off = uartRegOffset(off, shift, width) orelse return;
+    const addr = base + byte_off;
     if (width == 4) {
         @as(*volatile u32, @ptrFromInt(addr)).* = val;
     } else {
@@ -95,12 +112,11 @@ pub fn hw_putchar(c: u8) void {
     }
 }
 
-fn acquireConsole() void {
-    const hart_id = riscv.readMhartid();
-    const self_id = hart_id + 1; // 1-indexed so 0 represents unowned.
+pub fn acquireConsoleForHart(hart_id: usize) void {
+    const self_id = hart_id +| 1; // 1-indexed so 0 represents unowned.
 
     if (@atomicLoad(usize, &console_lock_owner, .seq_cst) == self_id) {
-        console_lock_recursion += 1;
+        console_lock_recursion +|= 1;
     } else {
         const prev_ms = console_lock.lock();
         @atomicStore(usize, &console_lock_owner, self_id, .seq_cst);
@@ -109,18 +125,27 @@ fn acquireConsole() void {
     }
 }
 
-fn releaseConsole() void {
-    const hart_id = riscv.readMhartid();
-    const self_id = hart_id + 1;
+pub fn releaseConsoleForHart(hart_id: usize) void {
+    const self_id = hart_id +| 1;
 
     if (@atomicLoad(usize, &console_lock_owner, .seq_cst) == self_id) {
-        console_lock_recursion -= 1;
+        if (console_lock_recursion > 0) {
+            console_lock_recursion -= 1;
+        }
         if (console_lock_recursion == 0) {
             const saved_ms = console_lock_saved_mstatus;
             @atomicStore(usize, &console_lock_owner, 0, .seq_cst);
             console_lock.unlock(saved_ms);
         }
     }
+}
+
+pub fn acquireConsole() void {
+    acquireConsoleForHart(riscv.readMhartid());
+}
+
+pub fn releaseConsole() void {
+    releaseConsoleForHart(riscv.readMhartid());
 }
 
 // Releases our spinlocks immediately when a crash is caught.
@@ -141,20 +166,28 @@ var basic_writer = Writer{
     .buffer = &.{},
 };
 
-fn emitSlices(data: []const []const u8, splat: usize) usize {
+pub fn emitSlicesWith(
+    data: []const []const u8,
+    splat: usize,
+    sink: *const fn (u8) void,
+) usize {
     var total: usize = 0;
     for (data) |buf| {
-        for (buf) |c| hw_putchar(c);
-        total += buf.len;
+        for (buf) |c| sink(c);
+        total +|= buf.len;
     }
     if (data.len > 0 and splat > 0) {
         const last = data[data.len - 1];
         for (0..splat - 1) |_| {
-            for (last) |c| hw_putchar(c);
-            total += last.len;
+            for (last) |c| sink(c);
+            total +|= last.len;
         }
     }
     return total;
+}
+
+pub fn emitSlices(data: []const []const u8, splat: usize) usize {
+    return emitSlicesWith(data, splat, hw_putchar);
 }
 
 fn basicDrain(

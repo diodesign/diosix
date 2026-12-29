@@ -25,7 +25,7 @@ const Q_INV: u32 = 4236238847;
 const R_OVER_256: u32 = 41978;
 const ZETA: u32 = 1753;
 
-const Z_POLY_BYTES: usize = (20 * N) / 8; // 640
+pub const Z_POLY_BYTES: usize = (20 * N) / 8; // 640
 const T1_POLY_BYTES: usize = (10 * N) / 8; // 320
 const W1_POLY_BYTES: usize = (4 * N) / 8; // 128
 const Z_OFFSET: usize = 64;
@@ -58,18 +58,18 @@ fn signMask(comptime T: type, x: T) @Int(.unsigned, @typeInfo(T).int.bits) {
     return @bitCast(x_s >> (bits - 1));
 }
 
-fn montReduceLe2Q(x: u64) u32 {
+pub fn montReduceLe2Q(x: u64) u32 {
     const m = (x *% Q_INV) & 0xffffffff;
     return @truncate((x +% m * @as(u64, Q)) >> 32);
 }
 
-fn le2Q(x: u32) u32 {
+pub fn le2Q(x: u32) u32 {
     const x1 = x >> 23;
     const x2 = x & 0x7fffff;
     return x2 +% (x1 << 13) -% x1;
 }
 
-fn le2qModQ(x: u32) u32 {
+pub fn le2qModQ(x: u32) u32 {
     const r = x -% Q;
     return r +% (signMask(u32, r) & Q);
 }
@@ -158,11 +158,15 @@ fn invNTTInPlace(p: *Poly) void {
     }
 }
 
-fn validateHints(hint_bytes: *const [OMEGA + K]u8) bool {
+pub fn validateHintsCap(
+    comptime omega: usize,
+    comptime k: usize,
+    hint_bytes: *const [omega + k]u8,
+) bool {
     var prev_sop: u8 = 0;
-    for (0..K) |row| {
-        const sop = hint_bytes[OMEGA + row];
-        if (sop < prev_sop or sop > OMEGA) return false;
+    for (0..k) |row| {
+        const sop = hint_bytes[omega + row];
+        if (sop < prev_sop or sop > omega) return false;
         var idx: usize = prev_sop;
         while (idx < sop) : (idx += 1) {
             if (idx > prev_sop and hint_bytes[idx] <= hint_bytes[idx - 1]) {
@@ -172,44 +176,65 @@ fn validateHints(hint_bytes: *const [OMEGA + K]u8) bool {
         prev_sop = sop;
     }
     var pad: usize = prev_sop;
-    while (pad < OMEGA) : (pad += 1) {
+    while (pad < omega) : (pad += 1) {
         if (hint_bytes[pad] != 0) return false;
     }
     return true;
 }
 
-fn centeredToPositive(val: u32) u32 {
+pub fn validateHints(hint_bytes: *const [OMEGA + K]u8) bool {
+    return validateHintsCap(OMEGA, K, hint_bytes);
+}
+
+pub fn centeredToPositive(val: u32) u32 {
     var r = GAMMA1 -% val;
     r +%= signMask(u32, r) & Q;
     return r;
 }
 
-fn unpackZPolyChecked(out: *Poly, buf: *const [Z_POLY_BYTES]u8) bool {
+pub fn unpackZPairChecked(buf: *const [5]u8, out: *[2]u32) bool {
     const bound: u32 = GAMMA1 - BETA;
     const half_q: i32 = @intCast((Q - 1) / 2);
+    const raw0 = @as(u32, buf[0]) |
+        (@as(u32, buf[1]) << 8) |
+        ((@as(u32, buf[2]) & 0xf) << 16);
+    const raw1 = (@as(u32, buf[2]) >> 4) |
+        (@as(u32, buf[3]) << 4) |
+        (@as(u32, buf[4]) << 12);
+    const c0 = centeredToPositive(raw0);
+    const c1 = centeredToPositive(raw1);
+    out[0] = c0;
+    out[1] = c1;
     var exceeds: u32 = 0;
-    var j: usize = 0;
-    var i: usize = 0;
-    while (i < Z_POLY_BYTES) : (i += 5) {
-        const raw0 = @as(u32, buf[i]) |
-            (@as(u32, buf[i + 1]) << 8) |
-            ((@as(u32, buf[i + 2]) & 0xf) << 16);
-        const raw1 = (@as(u32, buf[i + 2]) >> 4) |
-            (@as(u32, buf[i + 3]) << 4) |
-            (@as(u32, buf[i + 4]) << 12);
-        const c0 = centeredToPositive(raw0);
-        const c1 = centeredToPositive(raw1);
-        out[j] = c0;
-        out[j + 1] = c1;
-        for ([2]u32{ c0, c1 }) |c| {
-            const x = half_q - @as(i32, @intCast(c));
-            const abs_x = x ^ (x >> 31);
-            const norm = half_q - abs_x;
-            exceeds |= @intFromBool(@as(u32, @intCast(norm)) >= bound);
-        }
-        j += 2;
+    for ([2]u32{ c0, c1 }) |c| {
+        const x = half_q - @as(i32, @intCast(c));
+        const abs_x = x ^ (x >> 31);
+        const norm = half_q - abs_x;
+        exceeds |= @intFromBool(@as(u32, @intCast(norm)) >= bound);
     }
     return exceeds == 0;
+}
+
+pub fn unpackZPolyCap(
+    comptime pairs: usize,
+    out: *[pairs * 2]u32,
+    buf: *const [pairs * 5]u8,
+) bool {
+    var ok = true;
+    var j: usize = 0;
+    var i: usize = 0;
+    while (i < pairs * 5) : ({
+        i += 5;
+        j += 2;
+    }) {
+        const pair_ok = unpackZPairChecked(buf[i..][0..5], out[j..][0..2]);
+        ok = ok and pair_ok;
+    }
+    return ok;
+}
+
+pub fn unpackZPolyChecked(out: *Poly, buf: *const [Z_POLY_BYTES]u8) bool {
+    return unpackZPolyCap(N / 2, out, buf);
 }
 
 fn unpackT1ShiftedInto(out: *Poly, buf: *const [T1_POLY_BYTES]u8) void {
@@ -290,7 +315,7 @@ fn sampleUniformAInto(
     }
 }
 
-fn useHint87(rp: u32, hint: u8) u32 {
+pub fn useHint87(rp: u32, hint: u8) u32 {
     var a1 = (rp + 127) >> 7;
     a1 = (a1 * 1025 + (1 << 21)) >> 22;
     a1 &= 15;

@@ -108,6 +108,13 @@ pub fn parseHeader(dtb_ptr: [*]const u8) FdtError!FdtHeader {
     return hdr;
 }
 
+fn findNull(s: []const u8) ?usize {
+    for (s, 0..) |b, i| {
+        if (b == 0) return i;
+    }
+    return null;
+}
+
 /// Zero-allocation FDT scan extracting RAM, critical device bases (UART,
 /// CLINT, PLIC, test finisher, IOMMU), PLIC S-mode context map, and
 /// passthrough MMIO allowlist/denylist regions.
@@ -135,11 +142,9 @@ pub fn parseHardwareInfo(dtb_ptr: [*]const u8) FdtError!SystemHardwareInfo {
                 depth += 1;
 
                 const n_ptr = s_ptr + off;
-                const len = std.mem.indexOfScalar(
-                    u8,
-                    n_ptr[0 .. hdr.size_dt_struct - off],
-                    0,
-                ) orelse return FdtError.CorruptStructure;
+                const rem = n_ptr[0 .. hdr.size_dt_struct - off];
+                const len = findNull(rem) orelse
+                    return FdtError.CorruptStructure;
                 const name = n_ptr[0..len];
                 if (skip_depth == null and
                     (std.mem.eql(u8, name, "reserved-memory") or
@@ -173,11 +178,9 @@ pub fn parseHardwareInfo(dtb_ptr: [*]const u8) FdtError!SystemHardwareInfo {
                     return FdtError.CorruptStructure;
                 }
                 const p_ptr = str_ptr + name_off;
-                const plen = std.mem.indexOfScalar(
-                    u8,
-                    p_ptr[0 .. hdr.size_dt_strings - name_off],
-                    0,
-                ) orelse return FdtError.CorruptStructure;
+                const plen =
+                    findNull(p_ptr[0 .. hdr.size_dt_strings - name_off]) orelse
+                    return FdtError.CorruptStructure;
                 const ci = depth - 1;
                 const pi = if (depth >= 2) depth - 2 else 0;
                 const val = (s_ptr + off)[0..prop_len];

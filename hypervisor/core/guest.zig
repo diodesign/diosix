@@ -65,7 +65,6 @@ pub const CHILD_RV_BASE_GPA: usize = 0xe0000000;
 
 pub const EventQueue = queues_mod.EventQueue;
 pub const MAX_PACKET_LEN: usize = queues_mod.MAX_PACKET_LEN;
-pub const Packet = queues_mod.Packet;
 pub const PacketQueue = queues_mod.PacketQueue;
 pub const WhisperQueue = queues_mod.WhisperQueue;
 pub const CtrlQueue = queues_mod.CtrlQueue;

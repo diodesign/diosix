@@ -134,7 +134,7 @@ fn readEmulatedCsr(vc: *vcore.VirtualCore, csr: usize) usize {
     return 0;
 }
 
-fn isValidCsrFunct3(funct3: usize) bool {
+pub fn isValidCsrFunct3(funct3: usize) bool {
     return switch (funct3) {
         riscv.Instr.FUNCT3_CSRRW,
         riscv.Instr.FUNCT3_CSRRS,

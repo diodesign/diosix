@@ -10,6 +10,7 @@ const guest_mod = @import("../guest.zig");
 const lineage = @import("lineage.zig");
 const pcore = @import("../pcore.zig");
 const quota_mod = @import("quota.zig");
+const plan = @import("failover/plan.zig");
 const sbi = @import("interface").sbi;
 
 var failover_lock = atomic.SpinLock.init();
@@ -108,14 +109,12 @@ fn countTransferableChildrenLocked(
     return count;
 }
 
-const MAX_REPARENT_DEPTH: usize = 32;
-
 /// Recursively updates `quotas.current_depth` for `node` and its descendants
-/// (bounded by `MAX_REPARENT_DEPTH`) so depth invariants stay exact after
+/// (bounded by `plan.MAX_REPARENT_DEPTH`) so depth invariants stay exact after
 /// Standby Root promotion (DSX-007).
 fn updateSubtreeDepth(g: *guest_mod.Guest, depth: usize) void {
     @atomicStore(usize, &g.quotas.current_depth, depth, .release);
-    if (depth >= MAX_REPARENT_DEPTH) return;
+    const next_depth = plan.nextReparentDepth(depth) orelse return;
     // Snapshot up to 64 direct children under tree_lock to avoid nested locks.
     var batch: [64]*guest_mod.Guest = undefined;
     var cursor: usize = 0;
@@ -144,14 +143,14 @@ fn updateSubtreeDepth(g: *guest_mod.Guest, depth: usize) void {
         }
         for (batch[0..count]) |c| {
             defer c.releaseRef();
-            updateSubtreeDepth(c, depth + 1);
+            updateSubtreeDepth(c, next_depth);
         }
         if (!has_more or count == 0) break;
         cursor += count;
     }
 }
 
-const CidRemap = struct { old_cid: usize, new_cid: usize };
+const CidRemap = plan.CidRemap;
 
 fn copyAtomicUsize(dst: *usize, src: *const usize) void {
     @atomicStore(usize, dst, @atomicLoad(usize, src, .acquire), .release);
@@ -162,9 +161,10 @@ fn tryAssignStaticCidLocked(
     child: *guest_mod.Guest,
     prev_cid: usize,
 ) bool {
-    if (prev_cid < sbi.CID_FIRST_CHILD) return false;
-    const idx = prev_cid - sbi.CID_FIRST_CHILD;
-    if (idx >= lineage.STATIC_CHILD_HANDLES) return false;
+    const idx = plan.staticCidSlotIndex(
+        prev_cid,
+        lineage.STATIC_CHILD_HANDLES,
+    ) orelse return false;
     if (standby.child_static_handles[idx] != null) return false;
     standby.child_static_handles[idx] = child;
     child.child_handle_next = null;
@@ -179,23 +179,12 @@ fn remapNetUpstreamList(
 ) void {
     for (guests) |rg| {
         if (rg.loadState() != .valid) continue;
-        const up = rg.getNetUpstreamCid();
-        if (up == 0) continue;
-        var mapped = false;
-        for (dyn_remaps) |r| {
-            if (up == r.old_cid) {
-                rg.setNetUpstreamCid(r.new_cid);
-                mapped = true;
-                break;
-            }
-        }
-        if (!mapped) {
-            for (stack_remaps) |r| {
-                if (up == r.old_cid) {
-                    rg.setNetUpstreamCid(r.new_cid);
-                    break;
-                }
-            }
+        if (plan.resolveNetUpstreamCid(
+            rg.getNetUpstreamCid(),
+            dyn_remaps,
+            stack_remaps,
+        )) |new_cid| {
+            rg.setNetUpstreamCid(new_cid);
         }
     }
 }
@@ -213,13 +202,16 @@ pub fn promoteStandbyRoot(
         const f_irq = acquireFailoverLock();
         defer failover_lock.unlock(f_irq);
 
-        if (!old_root.isActiveRoot() or
-            old_root.hasParent() or
-            !standby.loadStandbyRoot() or
-            standby.loadState() != .valid or
-            standby.loadParent() != old_root or
-            guest_mod.containment_mod.loadGuestOwnMode(standby) == .jail)
-        {
+        if (!plan.canPromoteStandby(.{
+            .old_root_active = old_root.isActiveRoot(),
+            .old_root_has_parent = old_root.hasParent(),
+            .standby_is_standby_root = standby.loadStandbyRoot(),
+            .standby_valid = standby.loadState() == .valid,
+            .standby_parent_is_old_root = standby.loadParent() == old_root,
+            .standby_jailed = guest_mod.containment_mod.loadGuestOwnMode(
+                standby,
+            ) == .jail,
+        })) {
             return error.InvalidParam;
         }
 
@@ -249,13 +241,16 @@ pub fn promoteStandbyRoot(
             defer old_root.tree_lock.unlock(s);
             break :blk countTransferableChildrenLocked(old_root, standby);
         };
-        const free_slots = blk: {
+        const used_slots = blk: {
             const s = standby.tree_lock.lock();
             defer standby.tree_lock.unlock(s);
-            const used = countUsedChildHandlesLocked(standby);
-            break :blk lineage.MAX_CHILD_HANDLES -| used;
+            break :blk countUsedChildHandlesLocked(standby);
         };
-        if (need_slots > free_slots) return error.QuotaExceeded;
+        if (!plan.hasSlotCapacity(
+            lineage.MAX_CHILD_HANDLES,
+            used_slots,
+            need_slots,
+        )) return error.QuotaExceeded;
 
         old_root.freeChildHandle(standby);
         const GuestNode =
@@ -305,8 +300,7 @@ pub fn promoteStandbyRoot(
 
         var remaps = std.ArrayList(CidRemap).empty;
         defer remaps.deinit(standby.allocator);
-        var stack_remaps: [64]CidRemap = undefined;
-        var stack_remap_cnt: usize = 0;
+        var stack_remaps = plan.RemapFallback(64){};
 
         var reparented = std.ArrayList(*guest_mod.Guest).empty;
         defer {
@@ -436,11 +430,7 @@ pub fn promoteStandbyRoot(
                     standby.allocator,
                     .{ .old_cid = prev_cid, .new_cid = new_cid },
                 ) catch {
-                    if (stack_remap_cnt < stack_remaps.len) {
-                        stack_remaps[stack_remap_cnt] =
-                            .{ .old_cid = prev_cid, .new_cid = new_cid };
-                        stack_remap_cnt += 1;
-                    }
+                    _ = stack_remaps.push(prev_cid, new_cid);
                 };
                 if (child.loadSteward()) {
                     @import("../sbi/charter.zig").clearStewardVote(prev_cid);
@@ -450,16 +440,16 @@ pub fn promoteStandbyRoot(
 
         // GAP-015: Remap sibling `net_upstream_cid` over refcounted children
         // (never caching raw `*GuestNode` pointers across lock releases).
-        if (remaps.items.len > 0 or stack_remap_cnt > 0) {
+        if (remaps.items.len > 0 or stack_remaps.len > 0) {
             remapNetUpstreamList(
                 reparented.items,
                 remaps.items,
-                stack_remaps[0..stack_remap_cnt],
+                stack_remaps.slice(),
             );
             remapNetUpstreamList(
                 stack_rep[0..stack_rep_cnt],
                 remaps.items,
-                stack_remaps[0..stack_remap_cnt],
+                stack_remaps.slice(),
             );
         }
 
@@ -478,6 +468,7 @@ pub fn promoteStandbyRoot(
 }
 
 test {
+    _ = plan;
     std.testing.refAllDecls(@This());
     _ = @import("failover/tests.zig");
     _ = @import("failover/tests_ha.zig");

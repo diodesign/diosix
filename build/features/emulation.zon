@@ -8,8 +8,10 @@
         .name = "Stage-2 MMIO trap-and-emulate decoder",
         .layer = .s_mode_emulation,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/hardware/native/cpu/riscv64/xint/mmio.zig",
+            "proofs/hypervisor/hardware/native/cpu/riscv64/mmio.zig",
         },
         .summary =
         \\Stage-2 guest-page-fault load and store decoder routing untrusted
@@ -28,6 +30,7 @@
         .name = "Emulated RV32 vCPU state and execution bridge",
         .layer = .s_mode_emulation,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/core/emulation.zig",
             "hypervisor/core/emulation/tests.zig",
@@ -37,6 +40,8 @@
             "hypervisor/hardware/emulation/arch/riscv32/mod.zig",
             "hypervisor/hardware/emulation/reservation.zig",
             "hypervisor/hardware/emulation/sync.zig",
+            "proofs/emulation/vcpu/csr.zig",
+            "proofs/emulation/reservation.zig",
         },
         .summary =
         \\Emulated 32-bit RISC-V vCPU register and CSR state, atomic
@@ -82,6 +87,7 @@
             "hypervisor/hardware/emulation/engine/dynarec/tests/regression.zig",
             "hypervisor/hardware/emulation/engine/dynarec/tests/security.zig",
             "proofs/emulation/engine/decoders/rv32.zig",
+            "proofs/emulation/softtlb/walk.zig",
         },
         .summary =
         \\32-bit to 64-bit RISC-V basic-block JIT translator, Sv32 software
@@ -100,6 +106,7 @@
         .name = "Virtual MMIO bus and VirtIO 1.1 devices",
         .layer = .s_mode_emulation,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "hypervisor/hardware/emulation/devices/bus.zig",
             "hypervisor/hardware/emulation/devices/bus/tests.zig",
@@ -114,6 +121,10 @@
             "hypervisor/hardware/emulation/devices/vpic.zig",
             "hypervisor/hardware/emulation/devices/vtimer.zig",
             "hypervisor/hardware/emulation/devices/vuart.zig",
+            "proofs/emulation/devices/bus.zig",
+            "proofs/emulation/devices/vuart.zig",
+            "proofs/emulation/devices/virtio_blk.zig",
+            "proofs/emulation/devices/virtio_net_vsock.zig",
         },
         .summary =
         \\Per-guest virtual MMIO bus providing VirtIO block, network, and

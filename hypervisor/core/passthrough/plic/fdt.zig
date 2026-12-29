@@ -33,6 +33,55 @@ pub const PlicContextMap = struct {
     }
 };
 
+pub const PhandleHart = struct {
+    phandle: u32,
+    hart_id: usize,
+};
+
+/// Parses raw big-endian `(phandle, irq)` pairs from a PLIC
+/// `interrupts-extended` property using a pre-extracted phandle-to-hart table.
+pub fn parseInterruptsExtendedBytes(
+    data: []const u8,
+    ph_map: []const PhandleHart,
+) ?PlicContextMap {
+    if (data.len < 8) return null;
+    var parsed = PlicContextMap{};
+    var ctx_idx: u32 = 0;
+    var off: usize = 0;
+    while (off + 8 <= data.len) : ({
+        off += 8;
+        ctx_idx +|= 1;
+    }) {
+        if (ctx_idx == NO_PLIC_CTX) break;
+        const ph = std.mem.readInt(u32, data[off..][0..4], .big);
+        const irq_num = std.mem.readInt(u32, data[off + 4 ..][0..4], .big);
+        if (ph == 0 or irq_num == std.math.maxInt(u32)) continue;
+
+        var resolved_hart: ?usize = null;
+        for (ph_map) |entry| {
+            if (entry.phandle == ph) {
+                resolved_hart = entry.hart_id;
+                break;
+            }
+        }
+        const hart_id = resolved_hart orelse continue;
+        if (irq_num == IRQ_M_EXT) {
+            if (hart_id < MAX_PLIC_HARTS) {
+                parsed.m_ctx_by_hart[hart_id] = ctx_idx;
+                parsed.has_fdt_map = true;
+            }
+        } else if (irq_num == IRQ_S_EXT) {
+            if (parsed.s_ctx_count < MAX_PLIC_S_CTXS) {
+                parsed.s_contexts[parsed.s_ctx_count] = ctx_idx;
+                parsed.s_ctx_count += 1;
+                parsed.has_fdt_map = true;
+            }
+        }
+    }
+
+    return if (parsed.has_fdt_map) parsed else null;
+}
+
 /// Parses PLIC `interrupts-extended` from host FDT so asymmetric RISC-V SoCs
 /// (such as FU740 / JH7110 where hart 0 has only an M-mode context) map each
 /// `hardware_hart_id` to its exact M-mode and S-mode PLIC context indices.
@@ -47,7 +96,6 @@ pub fn parseFromDeviceTree(
     const data = ext_prop.data orelse return null;
     if (data.len < 8) return null;
 
-    const PhandleHart = struct { phandle: u32, hart_id: usize };
     var ph_map: [MAX_PLIC_HARTS]PhandleHart = undefined;
     var ph_cnt: usize = 0;
 
@@ -77,40 +125,7 @@ pub fn parseFromDeviceTree(
         ph_cnt += 1;
     }
 
-    var parsed = PlicContextMap{};
-    var ctx_idx: u32 = 0;
-    var off: usize = 0;
-    while (off + 8 <= data.len) : ({
-        off += 8;
-        ctx_idx += 1;
-    }) {
-        const ph = std.mem.readInt(u32, data[off..][0..4], .big);
-        const irq_num = std.mem.readInt(u32, data[off + 4 ..][0..4], .big);
-        if (ph == 0 or irq_num == std.math.maxInt(u32)) continue;
-
-        var resolved_hart: ?usize = null;
-        for (ph_map[0..ph_cnt]) |entry| {
-            if (entry.phandle == ph) {
-                resolved_hart = entry.hart_id;
-                break;
-            }
-        }
-        const hart_id = resolved_hart orelse continue;
-        if (irq_num == IRQ_M_EXT) {
-            if (hart_id < MAX_PLIC_HARTS) {
-                parsed.m_ctx_by_hart[hart_id] = ctx_idx;
-                parsed.has_fdt_map = true;
-            }
-        } else if (irq_num == IRQ_S_EXT) {
-            if (parsed.s_ctx_count < MAX_PLIC_S_CTXS) {
-                parsed.s_contexts[parsed.s_ctx_count] = ctx_idx;
-                parsed.s_ctx_count += 1;
-                parsed.has_fdt_map = true;
-            }
-        }
-    }
-
-    return if (parsed.has_fdt_map) parsed else null;
+    return parseInterruptsExtendedBytes(data, ph_map[0..ph_cnt]);
 }
 
 test "DSX-005: asymmetric FU740 PLIC interrupts-extended context map" {

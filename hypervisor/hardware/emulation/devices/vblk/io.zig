@@ -32,6 +32,7 @@ fn transferBacking(
         self.backing_gpa,
         byte_off,
     ) catch return false;
+    _ = std.math.add(u64, store_base, len) catch return false;
 
     var chunk_buf: [vblk.IO_CHUNK_BYTES]u8 = undefined;
     var pos: u64 = 0;
@@ -72,9 +73,8 @@ fn handleDescriptorChain(
     var status: u8 = vblk.VIRTIO_BLK_S_OK;
     var hops: usize = 0;
 
-    while (cur_idx < q.num and
-        hops < vblk.MAX_CHAIN_DESCRIPTORS) : (hops += 1)
-    {
+    const max_hops: usize = @min(@as(usize, q.num), vblk.MAX_CHAIN_DESCRIPTORS);
+    while (cur_idx < q.num and hops < max_hops) : (hops += 1) {
         var desc: VirtqDesc = undefined;
         if (!mem.read(
             q.desc_gpa + (@as(u64, cur_idx) * @sizeOf(VirtqDesc)),
@@ -134,7 +134,7 @@ fn handleDescriptorChain(
             vblk.VIRTIO_BLK_T_FLUSH => {},
             vblk.VIRTIO_BLK_T_GET_ID => {
                 var id_buf: [vblk.VIRTIO_BLK_ID_BYTES]u8 = @splat(0);
-                @memcpy(id_buf[0..DEVICE_SERIAL_ID.len], DEVICE_SERIAL_ID);
+                @memmove(id_buf[0..DEVICE_SERIAL_ID.len], DEVICE_SERIAL_ID);
                 const n: usize = @min(
                     @as(usize, desc.len),
                     vblk.VIRTIO_BLK_ID_BYTES,

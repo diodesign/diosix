@@ -12,6 +12,11 @@ const pcore = @import("../pcore.zig");
 const physmem = @import("../physmem.zig");
 const charter = @import("../sbi/charter.zig");
 const passthrough = @import("../passthrough.zig");
+pub const policy = @import("iommu/policy.zig");
+pub const RoleCommitInput = policy.RoleCommitInput;
+pub const RoleCommitDecision = policy.RoleCommitDecision;
+pub const isDmaPolicyAllowed = policy.isDmaPolicyAllowed;
+pub const evaluateGuestRoleCommit = policy.evaluateGuestRoleCommit;
 
 pub const MAX_HOST_MMIO_ENTRIES: usize = 64;
 
@@ -77,12 +82,12 @@ pub fn rangesOverlap(
     b_size: u64,
 ) bool {
     if (a_size == 0 or b_size == 0) return false;
-    const a_end = std.math.add(u64, a_start, a_size) catch std.math.maxInt(u64);
-    const b_end = std.math.add(u64, b_start, b_size) catch std.math.maxInt(u64);
-    return a_start < b_end and b_start < a_end;
+    const a_last = a_start +| (a_size - 1);
+    const b_last = b_start +| (b_size - 1);
+    return a_start <= b_last and b_start <= a_last;
 }
 
-fn alignMmioOutward(base: u64, size: u64) ?MmioRange {
+pub fn alignMmioOutward(base: u64, size: u64) ?MmioRange {
     if (size == 0) return null;
     const pg: u64 = physmem.PageSize;
     const ab = base & ~(pg - 1);
@@ -313,17 +318,7 @@ fn subtreeHasDmaTrustedGuest(node: *guest_mod.Guest, depth: usize) bool {
     return found;
 }
 
-/// Fail-closed gate for `DMA_TRUSTED` creation and host MMIO passthrough:
-/// without a verified hardware RISC-V IOMMU, `DMA_TRUSTED` is mutually
-/// exclusive with Sealed Charters and any Confidential/Steward/Standby VM.
-pub fn isDmaPassthroughPermitted(caller: *guest_mod.Guest) bool {
-    if (hostHasHardwareIommu()) return true;
-    if (charter.isCharterSealed() or charter.isSealingInProgress()) {
-        return false;
-    }
-    const root = acquireTreeRoot(caller) orelse return false;
-    defer root.releaseRef();
-    if (subtreeHasProtectedGuest(root, 0)) return false;
+fn maybeWarnNoIommu() void {
     const s = policy_lock.lock();
     const should_warn = !warned_no_iommu;
     warned_no_iommu = true;
@@ -335,6 +330,22 @@ pub fn isDmaPassthroughPermitted(caller: *guest_mod.Guest) bool {
             .{},
         );
     }
+}
+
+/// Fail-closed gate for `DMA_TRUSTED` creation and host MMIO passthrough:
+/// without a verified hardware RISC-V IOMMU, `DMA_TRUSTED` is mutually
+/// exclusive with Sealed Charters and any Confidential/Steward/Standby VM.
+pub fn isDmaPassthroughPermitted(caller: *guest_mod.Guest) bool {
+    const hw_iommu = hostHasHardwareIommu();
+    if (hw_iommu) return true;
+    const charter_locked = charter.isCharterSealed() or
+        charter.isSealingInProgress();
+    if (!isDmaPolicyAllowed(hw_iommu, charter_locked, false)) return false;
+    const root = acquireTreeRoot(caller) orelse return false;
+    defer root.releaseRef();
+    const has_prot = subtreeHasProtectedGuest(root, 0);
+    if (!isDmaPolicyAllowed(hw_iommu, charter_locked, has_prot)) return false;
+    maybeWarnNoIommu();
     return true;
 }
 
@@ -372,27 +383,56 @@ pub fn tryCommitGuestRoles(
     const s = acquireRolePolicyLock();
     defer role_policy_lock.unlock(s);
 
-    const eff_steward = child.loadSteward() or want_steward;
-    const eff_standby = child.loadStandbyRoot() or
-        (want_standby and !parent.hasParent());
-    const eff_conf = child.loadConfidential() or eff_steward or
-        eff_standby or want_confidential;
+    const hw_iommu = hostHasHardwareIommu();
+    const charter_locked = charter.isCharterSealed() or
+        charter.isSealingInProgress();
+    const cur_st = child.loadSteward();
+    const cur_sb = child.loadStandbyRoot();
+    const cur_cf = child.loadConfidential();
+    const p_has_p = parent.hasParent();
+    const prelim_cf = cur_cf or cur_st or want_steward or
+        cur_sb or (want_standby and !p_has_p) or want_confidential;
 
-    if (want_dma_trusted) {
-        if (eff_conf or !isDmaPassthroughPermitted(parent)) return false;
-    } else if (eff_conf and hasUnisolatedDmaGuestLocked(parent)) {
-        return false;
-    }
+    const tree_prot = if (want_dma_trusted and !hw_iommu and !prelim_cf and
+        !charter_locked)
+    blk: {
+        const root = acquireTreeRoot(parent) orelse break :blk true;
+        defer root.releaseRef();
+        break :blk subtreeHasProtectedGuest(root, 0);
+    } else false;
 
-    child.storeDmaTrusted(want_dma_trusted);
-    child.storeSteward(eff_steward);
-    child.storeStandbyRoot(eff_standby);
-    child.storeConfidential(eff_conf);
+    const tree_dma = if (!want_dma_trusted and prelim_cf and !hw_iommu)
+        hasUnisolatedDmaGuestLocked(parent)
+    else
+        false;
+
+    const dec = evaluateGuestRoleCommit(.{
+        .cur_steward = cur_st,
+        .cur_standby = cur_sb,
+        .cur_confidential = cur_cf,
+        .parent_has_parent = p_has_p,
+        .want_dma_trusted = want_dma_trusted,
+        .want_steward = want_steward,
+        .want_standby = want_standby,
+        .want_confidential = want_confidential,
+        .hw_iommu_active = hw_iommu,
+        .charter_sealed_or_sealing = charter_locked,
+        .tree_has_protected = tree_prot,
+        .tree_has_unisolated_dma = tree_dma,
+    });
+    if (!dec.allowed) return false;
+    if (dec.eff_dma_trusted and !hw_iommu) maybeWarnNoIommu();
+
+    child.storeDmaTrusted(dec.eff_dma_trusted);
+    child.storeSteward(dec.eff_steward);
+    child.storeStandbyRoot(dec.eff_standby);
+    child.storeConfidential(dec.eff_confidential);
     child.storeVotingStake(child.loadVotingStake() or want_stake);
     return true;
 }
 
 test "passthrough/iommu declarations and submodule tests" {
+    _ = policy;
     _ = @import("iommu/tests.zig");
     std.testing.refAllDecls(@This());
 }
