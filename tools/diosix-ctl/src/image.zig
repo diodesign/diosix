@@ -12,7 +12,7 @@ const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
 const image_fetch = @import("image/fetch.zig");
 const image_pull = @import("image/pull.zig");
-const image_import = @import("image/import.zig");
+pub const image_import = @import("image/import.zig");
 
 pub const pullRemoteOrStageImage = image_pull.pullRemoteOrStageImage;
 pub const cmdImageVerify = image_import.cmdImageVerify;

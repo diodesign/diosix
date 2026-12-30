@@ -97,7 +97,7 @@ pub fn validatePeerRecordFields(
 pub fn isPeerTimestampFresh(last_seen_ts: i64, now_ts: i64) bool {
     if (last_seen_ts <= 0) return false;
     const w = protocol.PEER_STALE_WINDOW_SEC;
-    return (now_ts - last_seen_ts) <= w and (last_seen_ts - now_ts) <= w;
+    return (now_ts -| last_seen_ts) <= w and (last_seen_ts -| now_ts) <= w;
 }
 
 pub fn buildEnrollPreimage(

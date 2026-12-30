@@ -219,7 +219,7 @@ pub fn validateDecoyReportCeiling(
     return .allowed;
 }
 
-fn isValidServiceName(s: []const u8) bool {
+pub fn isValidServiceName(s: []const u8) bool {
     if (s.len == 0 or s.len > 32) return false;
     for (s) |c| {
         const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
@@ -228,7 +228,7 @@ fn isValidServiceName(s: []const u8) bool {
     return true;
 }
 
-fn isKnownDecoyPort(port: u16) bool {
+pub fn isKnownDecoyPort(port: u16) bool {
     return port == 2222 or port == 6379 or port == 8088;
 }
 

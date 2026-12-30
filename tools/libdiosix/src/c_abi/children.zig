@@ -37,19 +37,11 @@ pub export fn diosix_list_children(
 ) callconv(.c) c_int {
     const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
     defer b.release();
-    const entries: []lib.ChildSummary = if (max_entries == 0)
-        &.{}
-    else blk: {
-        const ptr = entries_raw orelse return ERR_INVALID_ARG;
-        const bytes = std.math.mul(
-            usize,
-            max_entries,
-            @sizeOf(lib.ChildSummary),
-        ) catch return ERR_INVALID_ARG;
-        _ = std.math.add(usize, @intFromPtr(ptr), bytes) catch
-            return ERR_INVALID_ARG;
-        break :blk ptr[0..max_entries];
-    };
+    const entries = c_abi.sliceTyped(
+        lib.ChildSummary,
+        entries_raw,
+        max_entries,
+    ) orelse return ERR_INVALID_ARG;
     const res = b.client.listChildren(start_index, entries) catch |err|
         return mapErr(err);
     if (out_returned) |p| p.* = res.returned;

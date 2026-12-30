@@ -47,7 +47,10 @@ fn patchClonedCpuBody(
     var depth: usize = 1;
     var ph_sub: u32 = 0;
     while (off + FDT_ALIGN <= body.len and depth > 0) {
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(body, off)));
+        const tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(body, off),
+        ) orelse break;
         off += FDT_ALIGN;
         switch (tag) {
             .begin_node => {
@@ -86,7 +89,7 @@ fn patchClonedCpuBody(
                 off = addAlign4(off, plen) orelse break;
             },
             .nop => {},
-            else => break,
+            .end => break,
         }
     }
 }
@@ -115,7 +118,10 @@ pub fn expandChildDtbCpuNodes(
 
     while (off + FDT_ALIGN <= dtb.len) {
         const tag_off = off;
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(dtb, off)));
+        const tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(dtb, off),
+        ) orelse break;
         off += FDT_ALIGN;
         switch (tag) {
             .begin_node => {
@@ -154,7 +160,7 @@ pub fn expandChildDtbCpuNodes(
                 off = addAlign4(off, step) orelse break;
             },
             .nop => {},
-            else => break,
+            .end => break,
         }
     }
 

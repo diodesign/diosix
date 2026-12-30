@@ -11,6 +11,7 @@ pub const passkey = @import("passkey.zig");
 pub const installer = @import("installer.zig");
 pub const charter = @import("charter.zig");
 pub const sysconfig = @import("sysconfig.zig");
+pub const registry = @import("registry.zig");
 pub const common = @import("common.zig");
 pub const loader = @import("loader.zig");
 pub const ssh = @import("ssh.zig");

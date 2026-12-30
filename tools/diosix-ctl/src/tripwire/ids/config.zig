@@ -32,11 +32,8 @@ fn parseBoolVal(v: []const u8) ?bool {
     return null;
 }
 
-pub fn loadIdsConfigFromPath(path: []const u8) IdsConfig {
+pub fn parseIdsConfig(raw: []const u8) IdsConfig {
     var cfg = IdsConfig{};
-    const raw = common.readBinaryFile(path, 65536) catch return cfg;
-    defer common.unmapBinaryFile(raw);
-
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line_raw| {
         const stripped = common.stripTomlComment(line_raw);
@@ -74,6 +71,12 @@ pub fn loadIdsConfigFromPath(path: []const u8) IdsConfig {
         }
     }
     return cfg;
+}
+
+pub fn loadIdsConfigFromPath(path: []const u8) IdsConfig {
+    const raw = common.readBinaryFile(path, 65536) catch return IdsConfig{};
+    defer common.unmapBinaryFile(raw);
+    return parseIdsConfig(raw);
 }
 
 test "tripwire/ids/config: strips inline comments cleanly" {

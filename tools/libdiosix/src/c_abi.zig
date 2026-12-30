@@ -6,63 +6,38 @@
 const std = @import("std");
 const linux = std.os.linux;
 const lib = @import("lib.zig");
+pub const handle = @import("c_abi/handle.zig");
 
-pub const OK: c_int = 0;
-pub const ERR_NO_DEVICE: c_int = -1;
-pub const ERR_DENIED: c_int = -2;
-pub const ERR_NOT_SUPPORTED: c_int = -3;
-pub const ERR_WOULD_BLOCK: c_int = -4;
-pub const ERR_INVALID_ARG: c_int = -5;
-pub const ERR_NO_MEMORY: c_int = -6;
-pub const ERR_HYPERCALL: c_int = -7;
-pub const ERR_BUSY: c_int = -8;
-pub const ERR_INTERRUPTED: c_int = -9;
-pub const ERR_BAD_ADDRESS: c_int = -10;
-pub const ERR_ALREADY_EXISTS: c_int = -11;
+pub const OK = handle.OK;
+pub const ERR_NO_DEVICE = handle.ERR_NO_DEVICE;
+pub const ERR_DENIED = handle.ERR_DENIED;
+pub const ERR_NOT_SUPPORTED = handle.ERR_NOT_SUPPORTED;
+pub const ERR_WOULD_BLOCK = handle.ERR_WOULD_BLOCK;
+pub const ERR_INVALID_ARG = handle.ERR_INVALID_ARG;
+pub const ERR_NO_MEMORY = handle.ERR_NO_MEMORY;
+pub const ERR_HYPERCALL = handle.ERR_HYPERCALL;
+pub const ERR_BUSY = handle.ERR_BUSY;
+pub const ERR_INTERRUPTED = handle.ERR_INTERRUPTED;
+pub const ERR_BAD_ADDRESS = handle.ERR_BAD_ADDRESS;
+pub const ERR_ALREADY_EXISTS = handle.ERR_ALREADY_EXISTS;
 
-const MAX_CONTEXTS: usize = 64;
-
-const CTX_FREE: u2 = 0;
-const CTX_INIT: u2 = 1;
-const CTX_READY: u2 = 2;
-const CTX_CLOSING: u2 = 3;
-
-const CTRL_STATE_MASK: u32 = 0x3;
-const CTRL_INFLIGHT_SHIFT: u5 = 2;
-const CTRL_INFLIGHT_MAX: u14 = std.math.maxInt(u14);
-const CTRL_INFLIGHT_MASK: u32 =
-    @as(u32, CTRL_INFLIGHT_MAX) << CTRL_INFLIGHT_SHIFT;
-const CTRL_GEN_SHIFT: u5 = 16;
-const GEN_MAX: u16 = std.math.maxInt(u16);
-
-const HANDLE_ALIGN_BITS: u5 = 3;
-const HANDLE_IDX_MASK: usize = MAX_CONTEXTS - 1;
-const HANDLE_GEN_SHIFT: u5 = 9;
-const HANDLE_TAG32_SHIFT: u5 = 25;
-const HANDLE_TAG32: usize = 0x5a;
-const HANDLE_TAG64: usize = 0x4453_5843;
-
-fn packCtrl(state: u2, in_flight: u14, gen: u16) u32 {
-    return (@as(u32, gen) << CTRL_GEN_SHIFT) |
-        (@as(u32, in_flight) << CTRL_INFLIGHT_SHIFT) |
-        @as(u32, state);
-}
-
-fn ctrlState(v: u32) u2 {
-    return @truncate(v & CTRL_STATE_MASK);
-}
-
-fn ctrlInFlight(v: u32) u14 {
-    return @truncate((v & CTRL_INFLIGHT_MASK) >> CTRL_INFLIGHT_SHIFT);
-}
-
-fn ctrlGen(v: u32) u16 {
-    return @truncate((v >> CTRL_GEN_SHIFT) & GEN_MAX);
-}
-
-fn nextGen(gen: u16) u16 {
-    return if (gen >= GEN_MAX) 1 else gen + 1;
-}
+const MAX_CONTEXTS = handle.MAX_CONTEXTS;
+const CTX_FREE = handle.CTX_FREE;
+const CTX_INIT = handle.CTX_INIT;
+const CTX_READY = handle.CTX_READY;
+const CTX_CLOSING = handle.CTX_CLOSING;
+const CTRL_INFLIGHT_MAX = handle.CTRL_INFLIGHT_MAX;
+const packCtrl = handle.packCtrl;
+const ctrlState = handle.ctrlState;
+const ctrlInFlight = handle.ctrlInFlight;
+const ctrlGen = handle.ctrlGen;
+const nextGen = handle.nextGen;
+const encodeHandle = handle.encodeHandle;
+pub const sliceMut = handle.sliceMut;
+pub const sliceConst = handle.sliceConst;
+pub const sliceFromU64 = handle.sliceFromU64;
+pub const sliceTyped = handle.sliceTyped;
+pub const mapErr = handle.mapErr;
 
 const CtxSlot = struct {
     ctrl: std.atomic.Value(u32) = .init(packCtrl(CTX_FREE, 0, 1)),
@@ -107,28 +82,9 @@ pub const Borrow = struct {
 
 var ctx_pool: [MAX_CONTEXTS]CtxSlot = @splat(.{});
 
-fn encodeHandle(idx: usize, gen: u16) *anyopaque {
-    var bits: usize = (HANDLE_TAG32 << HANDLE_TAG32_SHIFT) |
-        (@as(usize, gen) << HANDLE_GEN_SHIFT) |
-        (idx << HANDLE_ALIGN_BITS);
-    if (comptime @bitSizeOf(usize) == 64) {
-        bits |= HANDLE_TAG64 << 32;
-    }
-    return @ptrFromInt(bits);
-}
-
 fn decodeHandle(ctx_raw: ?*anyopaque) ?DecodedHandle {
-    const raw = ctx_raw orelse return null;
-    const bits = @intFromPtr(raw);
-    if ((bits & 0x7) != 0) return null;
-    if (comptime @bitSizeOf(usize) == 64) {
-        if ((bits >> 32) != HANDLE_TAG64) return null;
-    }
-    if (((bits >> HANDLE_TAG32_SHIFT) & 0x7f) != HANDLE_TAG32) return null;
-    const idx = (bits >> HANDLE_ALIGN_BITS) & HANDLE_IDX_MASK;
-    const gen: u16 = @truncate((bits >> HANDLE_GEN_SHIFT) & GEN_MAX);
-    if (gen == 0 or idx >= MAX_CONTEXTS) return null;
-    return .{ .slot = &ctx_pool[idx], .gen = gen };
+    const dec = handle.decodeHandleBits(ctx_raw) orelse return null;
+    return .{ .slot = &ctx_pool[dec.idx], .gen = dec.gen };
 }
 
 fn allocSlot() ?AllocResult {
@@ -159,52 +115,8 @@ pub fn acquireClient(ctx_raw: ?*anyopaque) ?Borrow {
     }
 }
 
-pub fn sliceMut(raw: ?*anyopaque, len: usize) ?[]u8 {
-    if (len == 0) return &.{};
-    const p: [*]u8 = @ptrCast(raw orelse return null);
-    _ = std.math.add(usize, @intFromPtr(p), len) catch return null;
-    return p[0..len];
-}
-
-pub fn sliceConst(raw: ?*const anyopaque, len: usize) ?[]const u8 {
-    if (len == 0) return &.{};
-    const p: [*]const u8 = @ptrCast(raw orelse return null);
-    _ = std.math.add(usize, @intFromPtr(p), len) catch return null;
-    return p[0..len];
-}
-
-pub fn mapErr(err: anyerror) c_int {
-    return switch (err) {
-        error.DeviceNotFound => ERR_NO_DEVICE,
-        error.PermissionDenied => ERR_DENIED,
-        error.NotSupported => ERR_NOT_SUPPORTED,
-        error.WouldBlock => ERR_WOULD_BLOCK,
-        error.InvalidArg => ERR_INVALID_ARG,
-        error.OutOfMemory => ERR_NO_MEMORY,
-        error.Busy => ERR_BUSY,
-        error.Interrupted => ERR_INTERRUPTED,
-        error.BadAddress => ERR_BAD_ADDRESS,
-        error.AlreadyExists => ERR_ALREADY_EXISTS,
-        else => ERR_HYPERCALL,
-    };
-}
-
 pub export fn diosix_strerror(err: c_int) callconv(.c) [*:0]const u8 {
-    return switch (err) {
-        OK => "ok",
-        ERR_NO_DEVICE => "diosix device not found",
-        ERR_DENIED => "permission denied",
-        ERR_NOT_SUPPORTED => "operation not supported",
-        ERR_WOULD_BLOCK => "would block",
-        ERR_INVALID_ARG => "invalid argument",
-        ERR_NO_MEMORY => "out of memory",
-        ERR_HYPERCALL => "hypercall failed",
-        ERR_BUSY => "device or resource busy",
-        ERR_INTERRUPTED => "interrupted system call",
-        ERR_BAD_ADDRESS => "bad address",
-        ERR_ALREADY_EXISTS => "already exists",
-        else => "unknown error",
-    };
+    return handle.strerror(err);
 }
 
 pub export fn diosix_open_status(
@@ -334,13 +246,6 @@ pub export fn diosix_wait_event(
     return OK;
 }
 
-fn sliceFromU64(ptr: u64, len: u64) ?[]const u8 {
-    if (len == 0) return &.{};
-    const addr = std.math.cast(usize, ptr) orelse return null;
-    const sz = std.math.cast(usize, len) orelse return null;
-    return sliceConst(@ptrFromInt(addr), sz);
-}
-
 pub export fn diosix_run_guest(
     ctx_raw: ?*anyopaque,
     args_opt: ?*const lib.RunArgs,
@@ -349,9 +254,9 @@ pub export fn diosix_run_guest(
     const b = acquireClient(ctx_raw) orelse return ERR_INVALID_ARG;
     defer b.release();
     const a = args_opt orelse return ERR_INVALID_ARG;
-    if ((a.elf_size > 0 and a.elf_ptr == 0) or
-        (a.elf_size == 0 and a.elf_ptr != 0)) return ERR_INVALID_ARG;
-    if (a.dtb_size > 0 and a.dtb_ptr == 0) return ERR_INVALID_ARG;
+    if (!handle.validateRunPtrs(a.elf_ptr, a.elf_size, a.dtb_ptr, a.dtb_size)) {
+        return ERR_INVALID_ARG;
+    }
     const cid_in = std.math.cast(usize, a.child_id) orelse
         return ERR_INVALID_ARG;
     const arch_in = std.math.cast(usize, a.target_arch) orelse

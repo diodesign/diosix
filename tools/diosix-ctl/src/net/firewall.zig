@@ -150,7 +150,13 @@ pub fn applyHostFirewall(
     upstream_cid: usize,
 ) !void {
     if (@import("builtin").is_test) return;
-    return applyHostFirewallWithExec(.{}, cid, ip_str, mode, upstream_cid);
+    return applyHostFirewallWithExec(
+        rules.ExecHooks.system(),
+        cid,
+        ip_str,
+        mode,
+        upstream_cid,
+    );
 }
 
 pub fn resolveGatewayPortsHeader(

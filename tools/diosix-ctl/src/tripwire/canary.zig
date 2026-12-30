@@ -143,7 +143,7 @@ pub fn mintActiveChildCanaryTokenAtDir(
     return mintChildCanaryTokenWithNonce(secret, child_cid, &nonce) catch null;
 }
 
-fn parseCanaryCidSyntax(candidate: []const u8) ?u16 {
+pub fn parseCanaryCidSyntax(candidate: []const u8) ?u16 {
     if (candidate.len != CANARY_TOKEN_LEN) return null;
     if (!std.ascii.eqlIgnoreCase(
         candidate[0..CANARY_PREFIX.len],

@@ -57,19 +57,19 @@ pub fn checkDropbearBinaryPqcOnly(bin: []const u8) bool {
     return true;
 }
 
-fn isCnsaKeyType(kt: []const u8) bool {
+pub fn isCnsaKeyType(kt: []const u8) bool {
     return std.mem.eql(u8, kt, "ssh-mldsa87@diosix.org") or
         std.mem.eql(u8, kt, "ecdsa-sha2-nistp384") or
         std.mem.eql(u8, kt, "ecdsa-sha2-nistp521");
 }
 
-fn isClassicalKeyType(kt: []const u8) bool {
+pub fn isClassicalKeyType(kt: []const u8) bool {
     return std.mem.startsWith(u8, kt, "ssh-") or
         std.mem.startsWith(u8, kt, "sk-") or
         std.mem.startsWith(u8, kt, "ecdsa-");
 }
 
-fn nextOpenSshToken(line: []const u8, pos: *usize) ?[]const u8 {
+pub fn nextOpenSshToken(line: []const u8, pos: *usize) ?[]const u8 {
     while (pos.* < line.len and
         (line[pos.*] == ' ' or line[pos.*] == '\t')) : (pos.* += 1)
     {}

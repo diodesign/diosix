@@ -12,9 +12,9 @@ const linux = std.os.linux;
 const common = @import("../../common.zig");
 const net_http = @import("../../net/http.zig");
 
-const NON_JAIL_WINDOW_SEC: i64 = 60;
-const MAX_DUP_NON_JAIL_PER_WIN: usize = 3;
-const MAX_CID_NON_JAIL_PER_WIN: usize = 30;
+pub const NON_JAIL_WINDOW_SEC: i64 = 60;
+pub const MAX_DUP_NON_JAIL_PER_WIN: usize = 3;
+pub const MAX_CID_NON_JAIL_PER_WIN: usize = 30;
 const MAX_CID_SLOTS: usize = 64;
 const MAX_KIND_SLOTS: usize = 16;
 const MAX_RL_STATE_BYTES: usize = 64 * 1024;
@@ -25,190 +25,211 @@ pub const RateLimitDecision = enum {
     drop,
 };
 
-const KindCounter = struct {
+pub const KindCounter = struct {
     kind_hash: u64 = 0,
     count: usize = 0,
 };
 
-const CidRateSlot = struct {
-    active: bool = false,
-    path_hash: u64 = 0,
-    cid: usize = 0,
-    window_start: i64 = 0,
-    total_count: usize = 0,
-    overflow_emitted: bool = false,
-    kinds: [MAX_KIND_SLOTS]KindCounter = @splat(.{}),
-};
+pub fn BoundedPerCidRateLimiter(
+    comptime max_cids: usize,
+    comptime max_kinds: usize,
+) type {
+    return struct {
+        const Self = @This();
+        pub const Slot = struct {
+            active: bool = false,
+            path_hash: u64 = 0,
+            cid: usize = 0,
+            window_start: i64 = 0,
+            total_count: usize = 0,
+            overflow_emitted: bool = false,
+            kinds: [max_kinds]KindCounter = @splat(.{}),
+        };
 
-pub const PerCidRateLimiter = struct {
-    mu: net_http.Mutex = .{},
-    slots: [MAX_CID_SLOTS]CidRateSlot = @splat(.{}),
+        mu: net_http.Mutex = .{},
+        slots: [max_cids]Slot = @splat(.{}),
 
-    pub fn checkAt(
-        self: *PerCidRateLimiter,
-        now_mono: i64,
-        events_path: []const u8,
-        child_cid: usize,
-        kind_name: []const u8,
-    ) RateLimitDecision {
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.checkUnlocked(now_mono, events_path, child_cid, kind_name);
-    }
-
-    fn checkUnlocked(
-        self: *PerCidRateLimiter,
-        now_mono: i64,
-        events_path: []const u8,
-        child_cid: usize,
-        kind_name: []const u8,
-    ) RateLimitDecision {
-        const p_hash = std.hash.Wyhash.hash(0, events_path);
-        const k_hash = std.hash.Wyhash.hash(1, kind_name);
-
-        var idx: ?usize = null;
-        var empty_idx: ?usize = null;
-        var oldest_idx: usize = 0;
-        for (self.slots, 0..) |s, i| {
-            if (s.active and s.path_hash == p_hash and s.cid == child_cid) {
-                idx = i;
-                break;
-            }
-            if (!s.active and empty_idx == null) empty_idx = i;
-            if (s.window_start < self.slots[oldest_idx].window_start) {
-                oldest_idx = i;
-            }
-        }
-        const slot_i = idx orelse empty_idx orelse oldest_idx;
-        var slot = &self.slots[slot_i];
-        if (!slot.active or slot.path_hash != p_hash or slot.cid != child_cid or
-            now_mono < slot.window_start or
-            now_mono -| slot.window_start >= NON_JAIL_WINDOW_SEC)
-        {
-            slot.* = .{
-                .active = true,
-                .path_hash = p_hash,
-                .cid = child_cid,
-                .window_start = now_mono,
-            };
+        pub fn checkAt(
+            self: *Self,
+            now_mono: i64,
+            events_path: []const u8,
+            child_cid: usize,
+            kind_name: []const u8,
+        ) RateLimitDecision {
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.checkUnlocked(
+                now_mono,
+                events_path,
+                child_cid,
+                kind_name,
+            );
         }
 
-        if (slot.total_count >= MAX_CID_NON_JAIL_PER_WIN) {
-            if (!slot.overflow_emitted) {
-                slot.overflow_emitted = true;
-                return .overflow_summary;
-            }
-            return .drop;
-        }
+        pub fn checkUnlocked(
+            self: *Self,
+            now_mono: i64,
+            events_path: []const u8,
+            child_cid: usize,
+            kind_name: []const u8,
+        ) RateLimitDecision {
+            const p_hash = std.hash.Wyhash.hash(0, events_path);
+            const k_hash = std.hash.Wyhash.hash(1, kind_name);
 
-        var kind_i: ?usize = null;
-        var free_k: ?usize = null;
-        for (slot.kinds, 0..) |kc, i| {
-            if (kc.count > 0 and kc.kind_hash == k_hash) {
-                kind_i = i;
-                break;
+            var idx: ?usize = null;
+            var empty_idx: ?usize = null;
+            var oldest_idx: usize = 0;
+            for (self.slots, 0..) |s, i| {
+                if (s.active and s.path_hash == p_hash and s.cid == child_cid) {
+                    idx = i;
+                    break;
+                }
+                if (!s.active and empty_idx == null) empty_idx = i;
+                if (s.window_start < self.slots[oldest_idx].window_start) {
+                    oldest_idx = i;
+                }
             }
-            if (kc.count == 0 and free_k == null) free_k = i;
-        }
-        if (kind_i) |ki| {
-            if (slot.kinds[ki].count >= MAX_DUP_NON_JAIL_PER_WIN) {
+            const slot_i = idx orelse empty_idx orelse oldest_idx;
+            var slot = &self.slots[slot_i];
+            if (!slot.active or slot.path_hash != p_hash or
+                slot.cid != child_cid or
+                now_mono < slot.window_start or
+                now_mono -| slot.window_start >= NON_JAIL_WINDOW_SEC)
+            {
+                slot.* = .{
+                    .active = true,
+                    .path_hash = p_hash,
+                    .cid = child_cid,
+                    .window_start = now_mono,
+                };
+            }
+
+            if (slot.total_count >= MAX_CID_NON_JAIL_PER_WIN) {
                 if (!slot.overflow_emitted) {
                     slot.overflow_emitted = true;
                     return .overflow_summary;
                 }
                 return .drop;
             }
-            slot.kinds[ki].count += 1;
-        } else if (free_k) |fk| {
-            slot.kinds[fk] = .{ .kind_hash = k_hash, .count = 1 };
-        }
-        slot.total_count += 1;
-        return .allow;
-    }
 
-    pub fn loadFromText(self: *PerCidRateLimiter, raw: []const u8) void {
-        var slot_idx: usize = 0;
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        while (lines.next()) |line_raw| {
-            if (slot_idx >= MAX_CID_SLOTS) break;
-            const line = common.trimWhitespace(line_raw);
-            if (line.len == 0 or line[0] == '#') continue;
-            var cols = std.mem.splitScalar(u8, line, '\t');
-            const ph_s = cols.next() orelse continue;
-            const cid_s = cols.next() orelse continue;
-            const ws_s = cols.next() orelse continue;
-            const tot_s = cols.next() orelse continue;
-            const ovf_s = cols.next() orelse continue;
-            const kinds_s = cols.next() orelse "";
-
-            var slot = CidRateSlot{
-                .active = true,
-                .path_hash = std.fmt.parseInt(u64, ph_s, 16) catch continue,
-                .cid = std.fmt.parseInt(usize, cid_s, 10) catch continue,
-                .window_start = std.fmt.parseInt(i64, ws_s, 10) catch continue,
-                .total_count = std.fmt.parseInt(usize, tot_s, 10) catch
-                    continue,
-                .overflow_emitted = std.mem.eql(u8, ovf_s, "1"),
-            };
-            var ki: usize = 0;
-            var kit = std.mem.splitScalar(u8, kinds_s, ',');
-            while (kit.next()) |pair| {
-                if (ki >= MAX_KIND_SLOTS) break;
-                const sep = std.mem.indexOfScalar(u8, pair, ':') orelse
-                    continue;
-                const kh = std.fmt.parseInt(u64, pair[0..sep], 16) catch
-                    continue;
-                const kc = std.fmt.parseInt(usize, pair[sep + 1 ..], 10) catch
-                    continue;
-                if (kc == 0) continue;
-                slot.kinds[ki] = .{ .kind_hash = kh, .count = kc };
-                ki += 1;
+            var kind_i: ?usize = null;
+            var free_k: ?usize = null;
+            for (slot.kinds, 0..) |kc, i| {
+                if (kc.count > 0 and kc.kind_hash == k_hash) {
+                    kind_i = i;
+                    break;
+                }
+                if (kc.count == 0 and free_k == null) free_k = i;
             }
-            self.slots[slot_idx] = slot;
-            slot_idx += 1;
+            if (kind_i) |ki| {
+                if (slot.kinds[ki].count >= MAX_DUP_NON_JAIL_PER_WIN) {
+                    if (!slot.overflow_emitted) {
+                        slot.overflow_emitted = true;
+                        return .overflow_summary;
+                    }
+                    return .drop;
+                }
+                slot.kinds[ki].count += 1;
+            } else if (free_k) |fk| {
+                slot.kinds[fk] = .{ .kind_hash = k_hash, .count = 1 };
+            }
+            slot.total_count += 1;
+            return .allow;
         }
-    }
 
-    pub fn formatTextAlloc(
-        self: *const PerCidRateLimiter,
-        allocator: std.mem.Allocator,
-        now_mono: i64,
-    ) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        for (self.slots) |s| {
-            if (!s.active) continue;
-            if (now_mono < s.window_start or
-                now_mono -| s.window_start >= NON_JAIL_WINDOW_SEC) continue;
-            const hdr = try allocator.print(
-                "{x}\t{d}\t{d}\t{d}\t{d}\t",
-                .{
-                    s.path_hash,
-                    s.cid,
-                    s.window_start,
-                    s.total_count,
-                    @intFromBool(s.overflow_emitted),
-                },
-            );
-            defer allocator.free(hdr);
-            try out.appendSlice(allocator, hdr);
-            var first_k = true;
-            for (s.kinds) |kc| {
-                if (kc.count == 0) continue;
-                if (!first_k) try out.append(allocator, ',');
-                first_k = false;
-                const pair = try allocator.print(
-                    "{x}:{d}",
-                    .{ kc.kind_hash, kc.count },
+        pub fn loadFromText(self: *Self, raw: []const u8) void {
+            var slot_idx: usize = 0;
+            var lines = std.mem.splitScalar(u8, raw, '\n');
+            while (lines.next()) |line_raw| {
+                if (slot_idx >= max_cids) break;
+                const line = common.trimWhitespace(line_raw);
+                if (line.len == 0 or line[0] == '#') continue;
+                var cols = std.mem.splitScalar(u8, line, '\t');
+                const ph_s = cols.next() orelse continue;
+                const cid_s = cols.next() orelse continue;
+                const ws_s = cols.next() orelse continue;
+                const tot_s = cols.next() orelse continue;
+                const ovf_s = cols.next() orelse continue;
+                const kinds_s = cols.next() orelse "";
+
+                var slot = Slot{
+                    .active = true,
+                    .path_hash = std.fmt.parseInt(u64, ph_s, 16) catch continue,
+                    .cid = std.fmt.parseInt(usize, cid_s, 10) catch continue,
+                    .window_start = std.fmt.parseInt(i64, ws_s, 10) catch
+                        continue,
+                    .total_count = std.fmt.parseInt(usize, tot_s, 10) catch
+                        continue,
+                    .overflow_emitted = std.mem.eql(u8, ovf_s, "1"),
+                };
+                var ki: usize = 0;
+                var kit = std.mem.splitScalar(u8, kinds_s, ',');
+                while (kit.next()) |pair| {
+                    if (ki >= max_kinds) break;
+                    const sep = std.mem.indexOfScalar(u8, pair, ':') orelse
+                        continue;
+                    const kh = std.fmt.parseInt(u64, pair[0..sep], 16) catch
+                        continue;
+                    const kc = std.fmt.parseInt(
+                        usize,
+                        pair[sep + 1 ..],
+                        10,
+                    ) catch continue;
+                    if (kc == 0) continue;
+                    slot.kinds[ki] = .{ .kind_hash = kh, .count = kc };
+                    ki += 1;
+                }
+                self.slots[slot_idx] = slot;
+                slot_idx += 1;
+            }
+        }
+
+        pub fn formatTextAlloc(
+            self: *const Self,
+            allocator: std.mem.Allocator,
+            now_mono: i64,
+        ) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            for (self.slots) |s| {
+                if (!s.active) continue;
+                if (now_mono < s.window_start or
+                    now_mono -| s.window_start >= NON_JAIL_WINDOW_SEC) continue;
+                const hdr = try allocator.print(
+                    "{x}\t{d}\t{d}\t{d}\t{d}\t",
+                    .{
+                        s.path_hash,
+                        s.cid,
+                        s.window_start,
+                        s.total_count,
+                        @intFromBool(s.overflow_emitted),
+                    },
                 );
-                defer allocator.free(pair);
-                try out.appendSlice(allocator, pair);
+                defer allocator.free(hdr);
+                try out.appendSlice(allocator, hdr);
+                var first_k = true;
+                for (s.kinds) |kc| {
+                    if (kc.count == 0) continue;
+                    if (!first_k) try out.append(allocator, ',');
+                    first_k = false;
+                    const pair = try allocator.print(
+                        "{x}:{d}",
+                        .{ kc.kind_hash, kc.count },
+                    );
+                    defer allocator.free(pair);
+                    try out.appendSlice(allocator, pair);
+                }
+                try out.append(allocator, '\n');
             }
-            try out.append(allocator, '\n');
+            return out.toOwnedSlice(allocator);
         }
-        return out.toOwnedSlice(allocator);
-    }
-};
+    };
+}
+
+pub const PerCidRateLimiter = BoundedPerCidRateLimiter(
+    MAX_CID_SLOTS,
+    MAX_KIND_SLOTS,
+);
 
 var persist_mu: net_http.Mutex = .{};
 

@@ -8,12 +8,12 @@ const api = @import("api.zig");
 const common = @import("common.zig");
 const net = @import("net.zig");
 const vm_info = @import("vm/info.zig");
-const vm_run = @import("vm/run.zig");
-const run_policy = @import("vm/run/policy.zig");
+pub const vm_run = @import("vm/run.zig");
+pub const run_policy = @import("vm/run/policy.zig");
 const vm_install = @import("vm/install.zig");
 const vm_restart = @import("vm/restart.zig");
 const vm_console = @import("vm/console.zig");
-const vm_quota = @import("vm/quota.zig");
+pub const quota = @import("vm/quota.zig");
 
 pub const allocSelfInfo = vm_info.allocSelfInfo;
 pub const cmdInfo = vm_info.cmdInfo;
@@ -21,7 +21,7 @@ pub const cmdRun = vm_run.cmdRun;
 pub const cmdInstallGuest = vm_install.cmdInstallGuest;
 pub const cmdRestart = vm_restart.cmdRestart;
 pub const cmdConsole = vm_console.cmdConsole;
-pub const cmdQuota = vm_quota.cmdQuota;
+pub const cmdQuota = quota.cmdQuota;
 
 const CID_PARENT = common.CID_PARENT;
 const CID_SELF = common.CID_SELF;
@@ -300,7 +300,7 @@ test "vm: submodules compile cleanly and self hostname reads non-empty" {
     _ = vm_install;
     _ = vm_restart;
     _ = vm_console;
-    _ = vm_quota;
+    _ = quota;
     var buf: [64]u8 = undefined;
     try std.testing.expect(readSelfHostname(&buf).len > 0);
 }

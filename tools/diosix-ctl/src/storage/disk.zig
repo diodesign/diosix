@@ -128,7 +128,7 @@ pub fn ext4LabelZ(
 ) [:0]const u8 {
     const src = if (name.len == 0) DEFAULT_DISK_LABEL else name;
     const len = @min(src.len, EXT4_LABEL_MAX);
-    @memcpy(out[0..len], src[0..len]);
+    @memmove(out[0..len], src[0..len]);
     out[len] = 0;
     return out[0..len :0];
 }

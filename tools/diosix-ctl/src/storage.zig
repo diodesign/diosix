@@ -8,10 +8,10 @@ const linux = std.os.linux;
 const api = @import("api.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
-const image = @import("image.zig");
-const snapshot = @import("snapshot.zig");
-const disk = @import("storage/disk.zig");
-const seed = @import("storage/seed.zig");
+pub const image = @import("image.zig");
+pub const snapshot = @import("snapshot.zig");
+pub const disk = @import("storage/disk.zig");
+pub const seed = @import("storage/seed.zig");
 
 const MIB_BYTES = disk.MIB_BYTES;
 const findAttachedGuest = common.findAttachedGuest;

@@ -84,7 +84,7 @@ pub fn recordChildHeartbeatAtPath(
     for (old) |r| {
         if (r.cid == cid) {
             if (!r.alerted and now_ts >= r.last_ts and
-                now_ts - r.last_ts < HB_RATE_LIMIT_SEC)
+                now_ts -| r.last_ts < HB_RATE_LIMIT_SEC)
             {
                 return;
             }
@@ -223,7 +223,7 @@ pub fn updateFlowAndDetectSpikes(
                     eval_delta = s.tx_bytes -| prev.base_tx;
                     already_alerted = prev.alerted;
                     if (now_ts >= prev.win_start and
-                        now_ts - prev.win_start < WINDOW_SECS)
+                        now_ts -| prev.win_start < WINDOW_SECS)
                     {
                         row = prev;
                         row.last_tx = s.tx_bytes;

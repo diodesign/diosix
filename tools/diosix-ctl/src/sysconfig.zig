@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const common = @import("common.zig");
-const parser = @import("sysconfig/parser.zig");
+pub const parser = @import("sysconfig/parser.zig");
 
 pub const DEFAULT_SYSCONFIG_PATH = "/etc/diosix/diosix.toml";
 pub const DEFAULT_DEVICE_PATH = "/dev/diosix";

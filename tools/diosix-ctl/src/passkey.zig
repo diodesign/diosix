@@ -62,6 +62,7 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const verify = @import("passkey/verify.zig");
+pub const ecdsa = @import("passkey/ecdsa.zig");
 
 pub const VerifyPolicy = verify.VerifyPolicy;
 pub const verifyChallengeSignature = verify.verifyChallengeSignature;
@@ -131,9 +132,9 @@ pub fn classifyKeyType(key_type: []const u8) ?PasskeyKind {
 }
 
 pub fn readWireField(blob: []const u8, off: *usize) ?[]const u8 {
-    if (off.* + 4 > blob.len) return null;
+    if (off.* > blob.len or blob.len - off.* < 4) return null;
     const len_u32 = std.mem.readInt(u32, blob[off.*..][0..4], .big);
-    if (len_u32 > blob.len - (off.* + 4)) return null;
+    if (len_u32 > blob.len - off.* - 4) return null;
     const start = off.* + 4;
     const end = start + @as(usize, @intCast(len_u32));
     off.* = end;

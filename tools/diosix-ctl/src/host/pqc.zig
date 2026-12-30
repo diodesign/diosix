@@ -9,7 +9,7 @@ const api = @import("../api.zig");
 const common = @import("../common.zig");
 const envelope = @import("../swarm/envelope.zig");
 const sysconfig = @import("../sysconfig.zig");
-const audit = @import("pqc/audit.zig");
+pub const audit = @import("pqc/audit.zig");
 
 pub const OpenSslAudit = audit.OpenSslAudit;
 pub const PqcPosture = audit.PqcPosture;

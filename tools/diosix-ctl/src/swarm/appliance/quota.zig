@@ -16,6 +16,14 @@ const spec = @import("spec.zig");
 
 const PAGE_KB: u64 = common.PAGE_SIZE_KB;
 const KB_MB: u64 = common.KB_PER_MB;
+const PAGES_PER_MB: u64 = KB_MB / PAGE_KB;
+
+fn pctOfU64(val: u64, pct: u8) u64 {
+    const p: u64 = pct;
+    const q = val / 100;
+    const r = val % 100;
+    return (q *| p) +| ((r * p) / 100);
+}
 
 /// Maximum child pCPU share permitted by M-mode (90% of `total_pct`, GAP-113).
 pub fn maxDelegablePcpuPct(total_pct: u32) u32 {
@@ -113,7 +121,8 @@ pub fn buildHostResourceSnapshot(
     }
 
     if (self_opt) |si| {
-        snap.self_vcpus = @max(@as(u32, 1), @as(u32, @intCast(si.vcpus)));
+        const vc32: u32 = @intCast(@min(si.vcpus, std.math.maxInt(u32)));
+        snap.self_vcpus = @max(@as(u32, 1), vc32);
         snap.used_vcpus = @intCast(@min(si.used_vcpus, std.math.maxInt(u32)));
         snap.max_vcpus = @intCast(@min(si.max_vcpus, std.math.maxInt(u32)));
         snap.pcpu_quota_pct = if (si.pcpu_quota_pct > 0)
@@ -127,9 +136,9 @@ pub fn buildHostResourceSnapshot(
             maxDelegablePcpuPct(snap.pcpu_quota_pct),
         );
 
-        const self_mb = (si.self_ram_pages * PAGE_KB) / KB_MB;
-        const del_mb = (si.delegated_ram_pages * PAGE_KB) / KB_MB;
-        const used_mb = (si.used_ram_pages * PAGE_KB) / KB_MB;
+        const self_mb = @as(u64, si.self_ram_pages) / PAGES_PER_MB;
+        const del_mb = @as(u64, si.delegated_ram_pages) / PAGES_PER_MB;
+        const used_mb = @as(u64, si.used_ram_pages) / PAGES_PER_MB;
         snap.self_ram_mb = self_mb;
         snap.delegated_child_ram_mb = del_mb;
         snap.child_used_ram_mb = @max(self_mb +| del_mb, used_mb);
@@ -137,7 +146,7 @@ pub fn buildHostResourceSnapshot(
         if (si.max_ram_pages > 0 and
             si.max_ram_pages < std.math.maxInt(usize))
         {
-            const max_mb = (si.max_ram_pages * PAGE_KB) / KB_MB;
+            const max_mb = @as(u64, si.max_ram_pages) / PAGES_PER_MB;
             snap.child_max_ram_mb = max_mb;
             const info_avail = max_mb -| snap.child_used_ram_mb;
             snap.effective_child_pool_mb = if (hv_opt != null and
@@ -199,6 +208,9 @@ pub fn computeApplianceQuotas(
     root_tokens: u64,
     root_cost_micros: u64,
 ) !ComputedApplianceQuotas {
+    if (stewards.len > spec.MAX_APPLIANCE_STEWARDS) {
+        return error.TooManyApplianceStewards;
+    }
     var out = ComputedApplianceQuotas{ .steward_count = stewards.len };
     const pol_ret: u32 = policy.retained_root_pcpu_pct;
     const eff_ret: u32 = @max(snap.retained_pcpu_pct, pol_ret);
@@ -213,31 +225,39 @@ pub fn computeApplianceQuotas(
         const headroom_mb: u64 = if (pool_mb > 512) 128 else 64;
         const allocatable_mb: u64 = pool_mb -| headroom_mb;
         var min_sum: u64 = 0;
-        for (stewards) |st| min_sum +|= st.min_ram_mb;
+        for (stewards) |st| {
+            if (st.max_ram_mb < st.min_ram_mb) {
+                return error.InvalidStewardRamBounds;
+            }
+            min_sum +|= st.min_ram_mb;
+        }
         if (allocatable_mb < min_sum) return error.InsufficientHostRam;
 
-        const target_pool = (pool_mb * @as(u64, policy.steward_ram_pool_pct)) /
-            100;
+        const target_pool = pctOfU64(pool_mb, policy.steward_ram_pool_pct);
         const bounded_pool = @min(allocatable_mb, target_pool);
         const per_steward_mb = bounded_pool / n;
 
-        const sum_pcts: u32 = @max(
-            @as(u32, 1),
-            @as(u32, policy.steward_ram_pool_pct) +
-                @as(u32, policy.workload_ram_pool_pct),
+        const sum_pcts: u64 = @max(
+            @as(u64, 1),
+            @as(u64, policy.steward_ram_pool_pct) +
+                @as(u64, policy.workload_ram_pool_pct),
         );
-        const st_pcpu_pool: u32 = (max_del *
-            @as(u32, policy.steward_ram_pool_pct)) / sum_pcts;
+        const st_pcpu_pool: u32 = @intCast((@as(u64, max_del) *
+            @as(u64, policy.steward_ram_pool_pct)) / sum_pcts);
         const raw_st_pcpu: u32 = if (max_del >= n)
             @max(@as(u32, 1), st_pcpu_pool / @as(u32, @intCast(n)))
         else
             0;
         const st_pcpu: u32 = @min(@as(u32, 50), raw_st_pcpu);
 
-        const st_tok_total = (root_tokens *
-            @as(u64, policy.steward_token_share_pct)) / 100;
-        const st_usd_total = (root_cost_micros *
-            @as(u64, policy.steward_token_share_pct)) / 100;
+        const st_tok_total = pctOfU64(
+            root_tokens,
+            policy.steward_token_share_pct,
+        );
+        const st_usd_total = pctOfU64(
+            root_cost_micros,
+            policy.steward_token_share_pct,
+        );
         const per_st_tok = @max(@as(u64, 1000), st_tok_total / n);
         const per_st_usd = @max(@as(u64, 10_000), st_usd_total / n);
 
@@ -262,25 +282,29 @@ pub fn computeApplianceQuotas(
             };
         }
         const rem_for_work = pool_mb -| st_ram_used -| headroom_mb;
-        const policy_work = (pool_mb *
-            @as(u64, policy.workload_ram_pool_pct)) / 100;
+        const policy_work = pctOfU64(pool_mb, policy.workload_ram_pool_pct);
         out.workload_ram_pool_mb = @min(rem_for_work, policy_work);
-        const used_pcpu_st = st_pcpu * @as(u32, @intCast(n));
+        const used_pcpu_st = st_pcpu *| @as(u32, @intCast(n));
         const rem_pcpu = max_del -| used_pcpu_st;
         out.per_unit_pcpu_pct = std.math.clamp(rem_pcpu / 2, 5, 35);
     } else {
-        out.workload_ram_pool_mb = (pool_mb *
-            @as(u64, policy.workload_ram_pool_pct)) / 100;
+        out.workload_ram_pool_mb = pctOfU64(
+            pool_mb,
+            policy.workload_ram_pool_pct,
+        );
         out.per_unit_pcpu_pct = std.math.clamp(avail_pcpu / 2, 5, 40);
     }
 
-    const wt: u64 = policy.workload_token_share_pct;
+    const wt: u8 = policy.workload_token_share_pct;
     if (wt == 0) {
         out.per_unit_tokens = 0;
         out.per_unit_cost_micros = 0;
     } else {
-        const base_tok = @max(@as(u64, 10_000), ((root_tokens * wt) / 100) / 2);
-        const half_usd = ((root_cost_micros * wt) / 100) / 2;
+        const base_tok = @max(
+            @as(u64, 10_000),
+            pctOfU64(root_tokens, wt) / 2,
+        );
+        const half_usd = pctOfU64(root_cost_micros, wt) / 2;
         const base_usd = @max(@as(u64, 50_000), half_usd);
         const d_tok = policy.default_unit_tokens;
         const d_usd = policy.default_unit_budget_micros;

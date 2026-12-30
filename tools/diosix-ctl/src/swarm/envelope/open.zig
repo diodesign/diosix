@@ -55,9 +55,10 @@ pub fn openProposalChecked(
         return error.PqcEnvelopeRequired;
     }
     if (env.timestamp_sec <= 0) return error.StaleEnvelopeTimestamp;
-    const age = now_sec - env.timestamp_sec;
     const max_w = envelope.ENVELOPE_FRESH_WINDOW_SEC;
-    if (age > max_w or age < -max_w) {
+    if ((now_sec -| env.timestamp_sec) > max_w or
+        (env.timestamp_sec -| now_sec) > max_w)
+    {
         return error.StaleEnvelopeTimestamp;
     }
     if (env.ciphertext_hex.len == 0 or

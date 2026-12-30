@@ -6,8 +6,8 @@
 const std = @import("std");
 const api = @import("api.zig");
 const common = @import("common.zig");
-const config = @import("personal/config.zig");
-const launch = @import("personal/launch.zig");
+pub const config = @import("personal/config.zig");
+pub const launch = @import("personal/launch.zig");
 
 const Subcommand = enum {
     status,
@@ -20,7 +20,7 @@ const Subcommand = enum {
     @"-h",
 };
 
-fn resolveEffectiveDmaTrusted(
+pub fn resolveEffectiveDmaTrusted(
     cfg: *const config.PersonalConfig,
     active_name: []const u8,
 ) bool {

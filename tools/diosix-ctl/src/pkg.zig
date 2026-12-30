@@ -18,6 +18,10 @@ const restart_state = @import("vm/restart/state.zig");
 pub const policy = pkg_policy;
 pub const index = pkg_index;
 pub const server = pkg_server;
+pub const repo_mod = @import("pkg/repo.zig");
+pub const install = @import("pkg/install.zig");
+pub const mission = @import("pkg/mission.zig");
+pub const verify = @import("pkg/verify.zig");
 pub const resolveChildTargetCid = pkg_acl.resolveChildTargetCid;
 
 const PkgSubcmd = enum {

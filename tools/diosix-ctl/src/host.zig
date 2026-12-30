@@ -9,7 +9,7 @@ const installer = @import("installer.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const host_info = @import("host/info.zig");
-const host_pqc = @import("host/pqc.zig");
+pub const pqc = @import("host/pqc.zig");
 
 pub const MAX_VERSION_STR_LEN = host_info.MAX_VERSION_STR_LEN;
 pub const formatVersionChannel = host_info.formatVersionChannel;
@@ -92,7 +92,7 @@ pub fn cmdHost(client: *api.DiosixClient, args: []const [*:0]const u8) !void {
     }
     switch (cmd) {
         .info => try cmdHostInfo(client, json_mode),
-        .pqc => try host_pqc.cmdHostPqc(client, json_mode),
+        .pqc => try pqc.cmdHostPqc(client, json_mode),
         .install => unreachable,
         .reboot => try cmdReboot(client),
         .poweroff, .shutdown => try cmdPoweroff(client),
@@ -441,7 +441,7 @@ pub fn cmdHostInstall(
 test "host: submodules and DSX-121 install plan validation" {
     std.testing.refAllDecls(@This());
     _ = host_info;
-    _ = host_pqc;
+    _ = pqc;
     const t = std.testing;
     var ok_plan = installer.InstallPlan{
         .target_disk = "/dev/nvme0n1",

@@ -71,6 +71,7 @@
         .name = "Userland C and Zig hypervisor control library (libdiosix)",
         .layer = .u_mode_sdk,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/libdiosix/include/diosix.h",
             "tools/libdiosix/src/children.zig",
@@ -83,10 +84,13 @@
             "tools/libdiosix/src/c_abi/children.zig",
             "tools/libdiosix/src/c_abi/containment.zig",
             "tools/libdiosix/src/c_abi/governance.zig",
+            "tools/libdiosix/src/c_abi/handle.zig",
             "tools/libdiosix/src/c_abi/passthrough.zig",
             "tools/libdiosix/src/c_abi/snapshot.zig",
             "tools/libdiosix/src/tests/children.zig",
             "tools/libdiosix/examples/vm_info.c",
+            "proofs/libdiosix/abi.zig",
+            "proofs/libdiosix/c_abi.zig",
         },
         .summary =
         \\Reusable Zig client and C99 ABI library (libdiosix.a / libdiosix.so)
@@ -106,6 +110,7 @@
         .name = "CLI command router, hypervisor client, and guest registry",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/main.zig",
             "tools/diosix-ctl/src/api.zig",
@@ -118,6 +123,8 @@
             "tools/diosix-ctl/src/sysconfig/parser.zig",
             "tools/diosix-ctl/src/registry.zig",
             "tools/diosix-ctl/src/registry/iter.zig",
+            "proofs/diosix-ctl/core/parse.zig",
+            "proofs/diosix-ctl/core/output.zig",
         },
         .summary =
         \\Top-level CLI command dispatcher, libdiosix client re-export
@@ -138,6 +145,7 @@
         .name = "Host management, telemetry, and disk installer commands",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/host.zig",
             "tools/diosix-ctl/src/host/info.zig",
@@ -148,6 +156,8 @@
             "tools/diosix-ctl/src/installer/apply.zig",
             "tools/diosix-ctl/src/installer/format.zig",
             "tools/diosix-ctl/src/installer/seed.zig",
+            "proofs/diosix-ctl/host/pqc.zig",
+            "proofs/diosix-ctl/host/installer.zig",
         },
         .summary =
         \\Host inspection, SSH-first workflows, GPT target-disk installer,
@@ -168,6 +178,7 @@
         .name = "VM launch, guest installer, console, and quota commands",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/vm.zig",
             "tools/diosix-ctl/src/vm/clone.zig",
@@ -195,6 +206,8 @@
             "tools/diosix-ctl/src/console.zig",
             "tools/diosix-ctl/src/loader.zig",
             "tools/diosix-ctl/src/loader/pe.zig",
+            "proofs/diosix-ctl/vm/policy.zig",
+            "proofs/diosix-ctl/vm/loader.zig",
         },
         .summary =
         \\Child VM staging and launch, ELF, flat kernel, and PE32+ EFI
@@ -224,6 +237,7 @@
         .name = "Guest network routing policies and SSH login commands",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/net.zig",
             "tools/diosix-ctl/src/net/policy.zig",
@@ -236,6 +250,8 @@
             "tools/diosix-ctl/src/net/http/peer/pid.zig",
             "tools/diosix-ctl/src/net/http/peer/unix.zig",
             "tools/diosix-ctl/src/ssh.zig",
+            "proofs/diosix-ctl/net/policy.zig",
+            "proofs/diosix-ctl/net/peer.zig",
         },
         .summary =
         \\Per-VM network isolation, IPv6 drop, conntrack revoke flush,
@@ -258,6 +274,7 @@
         .name = "Virtual disk, catalog image, and RAM checkpoint commands",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/storage.zig",
             "tools/diosix-ctl/src/storage/disk.zig",
@@ -276,6 +293,8 @@
             "tools/diosix-ctl/src/snapshot/io.zig",
             "tools/diosix-ctl/src/snapshot/memory.zig",
             "tools/diosix-ctl/src/snapshot/restore.zig",
+            "proofs/diosix-ctl/storage/disk.zig",
+            "proofs/diosix-ctl/storage/snapshot.zig",
         },
         .summary =
         \\Userland virtual disk creation and debugfs seeding (volatile in-RAM
@@ -299,6 +318,7 @@
         .name = "Passkey enrollment, manifest pruning, and charter commands",
         .layer = .u_mode_cli,
         .status = .partial,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/governance.zig",
             "tools/diosix-ctl/src/auth.zig",
@@ -341,6 +361,9 @@
             "tools/diosix-ctl/src/charter/toml/fields.zig",
             "tools/diosix-ctl/src/charter/whisper.zig",
             "tools/diosix-ctl/src/whisper.zig",
+            "proofs/diosix-ctl/governance/charter.zig",
+            "proofs/diosix-ctl/governance/amend.zig",
+            "proofs/diosix-ctl/governance/auth.zig",
         },
         .summary =
         \\Passkey, FIDO2 verify-required, and /dev/tpmrm0 Owner-SRK sealed
@@ -364,6 +387,7 @@
         .name = "Recursive attenuating Alpine APK proxy (`dsx pkg`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/pkg.zig",
             "tools/diosix-ctl/src/pkg/acl.zig",
@@ -379,6 +403,9 @@
             "tools/diosix-ctl/src/pkg/server.zig",
             "tools/diosix-ctl/src/pkg/verify.zig",
             "tools/diosix-ctl/src/pkg/verify/crypto.zig",
+            "proofs/diosix-ctl/pkg/policy.zig",
+            "proofs/diosix-ctl/pkg/install.zig",
+            "proofs/diosix-ctl/pkg/repo.zig",
         },
         .summary =
         \\Parent-hosted Alpine APK proxy enforcing monotonic allow and deny
@@ -399,6 +426,7 @@
         .name = "Parent-moderated anti-collusion message board (`dsx board`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/board.zig",
             "tools/diosix-ctl/src/board/admin.zig",
@@ -409,6 +437,8 @@
             "tools/diosix-ctl/src/board/store/archive.zig",
             "tools/diosix-ctl/src/board/store/policy.zig",
             "tools/diosix-ctl/src/board/visibility.zig",
+            "proofs/diosix-ctl/board/visibility.zig",
+            "proofs/diosix-ctl/board/policy.zig",
         },
         .summary =
         \\Append-only hash-chained message board with SO_PEERCRED Unix sockets,
@@ -555,6 +585,7 @@
         .name = "Multi-host PQC swarm fleet mesh (`dsx swarm`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/swarm.zig",
             "tools/diosix-ctl/src/swarm/appliance.zig",
@@ -589,6 +620,9 @@
             "tools/diosix-ctl/src/swarm/server/limit.zig",
             "tools/diosix-ctl/src/swarm/server/propose.zig",
             "tools/diosix-ctl/src/swarm/status.zig",
+            "proofs/diosix-ctl/swarm/fencing.zig",
+            "proofs/diosix-ctl/swarm/enroll.zig",
+            "proofs/diosix-ctl/swarm/appliance.zig",
         },
         .summary =
         \\Host-to-host TCP peer collaboration using ML-DSA-87 node identities,
@@ -610,6 +644,7 @@
         .name = "Honeytoken tripwires, Andon cord, SIEM exporter, flow IDS, and guest FIM (`dsx tripwire`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/tripwire.zig",
             "tools/diosix-ctl/src/tripwire/andon.zig",
@@ -642,10 +677,14 @@
             "tools/diosix-ctl/src/tripwire/siem/pipe.zig",
             "tools/diosix-ctl/src/tripwire/siem/sink.zig",
             "tools/diosix-ctl/src/tripwire/siem/ssrf.zig",
+            "tools/diosix-ctl/src/tripwire/siem/ssrf/addr.zig",
             "tools/diosix-ctl/src/tripwire/siem/taxonomy.zig",
             "tools/diosix-ctl/src/tripwire/siem/tls.zig",
             "tools/diosix-ctl/src/tripwire/views.zig",
             "tools/diosix-ctl/src/tripwire/watchdog.zig",
+            "proofs/diosix-ctl/tripwire/andon.zig",
+            "proofs/diosix-ctl/tripwire/siem.zig",
+            "proofs/diosix-ctl/tripwire/policy.zig",
         },
         .summary =
         \\Zero-authority per-child honeytokens, streaming HTTP DLP, isolated
@@ -716,10 +755,12 @@
         .name = "Personal desktop profile and passthrough CLI (`dsx personal`)",
         .layer = .u_mode_cli,
         .status = .active,
+        .assurance = .bounded_proof,
         .files = .{
             "tools/diosix-ctl/src/personal.zig",
             "tools/diosix-ctl/src/personal/config.zig",
             "tools/diosix-ctl/src/personal/launch.zig",
+            "proofs/diosix-ctl/personal.zig",
         },
         .summary =
         \\Manages Diosix Personal desktop VM profiles, exclusive MMIO and IRQ

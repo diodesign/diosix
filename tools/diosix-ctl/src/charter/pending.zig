@@ -33,10 +33,12 @@ pub const SealPendingResult = struct {
 
 pub fn hasStakeQuorum(mmode: *const api.MissionArgs) bool {
     if (mmode.is_sealed == 0) return true;
-    if (mmode.eligible_stake_pages == 0) return false;
-    const lhs = mmode.approved_stake_pages *| 100;
-    const rhs = mmode.eligible_stake_pages *|
-        @as(u64, mmode.stake_quorum_pct);
+    if (mmode.eligible_stake_pages == 0 or mmode.stake_quorum_pct == 0) {
+        return false;
+    }
+    const lhs: u128 = @as(u128, mmode.approved_stake_pages) * 100;
+    const rhs: u128 = @as(u128, mmode.eligible_stake_pages) *
+        @as(u128, mmode.stake_quorum_pct);
     return lhs >= rhs;
 }
 
@@ -145,6 +147,12 @@ test "charter/pending: stake quorum math & fail-closed without device" {
     try t.expect(!hasStakeQuorum(&m));
     m.approved_stake_pages = 67;
     try t.expect(hasStakeQuorum(&m));
+    // Overflow-free u128 check: 25% of huge u64 must not saturate to true.
+    m.eligible_stake_pages = 0x1000_0000_0000_0000;
+    m.approved_stake_pages = 0x0400_0000_0000_0000;
+    try t.expect(!hasStakeQuorum(&m));
+    m.stake_quorum_pct = 0;
+    try t.expect(!hasStakeQuorum(&m));
 
     var no_dev = api.DiosixClient{ .dev_fd = null, .open_err = null };
     try t.expectError(

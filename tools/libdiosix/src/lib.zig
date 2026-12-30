@@ -12,6 +12,9 @@ const ct = @import("containment.zig");
 const snap = @import("snapshot.zig");
 const ch = @import("children.zig");
 
+pub const passthrough = pt;
+pub const c_abi_handle = @import("c_abi/handle.zig");
+
 pub const DEFAULT_DEVICE_PATH: [*:0]const u8 = "/dev/diosix";
 
 // Re-export canonical SBI ABI definitions from hypervisor/interface/sbi.zig.

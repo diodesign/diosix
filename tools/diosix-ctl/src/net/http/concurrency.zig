@@ -47,72 +47,83 @@ const CallerSlot = struct {
     active: usize = 0,
 };
 
-pub const ConnLimiter = struct {
-    mu: Mutex = .{},
-    max_total: usize = 16,
-    max_per_child_cid: usize = 2,
-    max_per_local: usize = 6,
-    active_total: usize = 0,
-    slots: [MAX_TRACKED_CALLERS]CallerSlot = @splat(.{}),
+pub fn BoundedConnLimiter(comptime max_callers: usize) type {
+    return struct {
+        const Self = @This();
+        mu: Mutex = .{},
+        max_total: usize = 16,
+        max_per_child_cid: usize = 2,
+        max_per_local: usize = 6,
+        active_total: usize = 0,
+        slots: [max_callers]CallerSlot = @splat(.{}),
 
-    fn limitForKey(self: *const ConnLimiter, key: usize) usize {
-        if (key == common.CID_PARENT or key == common.CID_SELF) {
-            return self.max_per_local;
-        }
-        return self.max_per_child_cid;
-    }
-
-    pub fn tryAcquire(self: *ConnLimiter, key_opt: ?usize) bool {
-        const key = key_opt orelse UNKNOWN_CALLER_KEY;
-        self.mu.lock();
-        defer self.mu.unlock();
-
-        if (self.active_total >= self.max_total) return false;
-        const cap = self.limitForKey(key);
-        if (cap == 0) return false;
-
-        var free_idx: ?usize = null;
-        for (&self.slots, 0..) |*s, idx| {
-            if (!s.in_use) {
-                if (free_idx == null) free_idx = idx;
-                continue;
+        fn limitForKey(self: *const Self, key: usize) usize {
+            if (key == common.CID_PARENT or key == common.CID_SELF) {
+                return self.max_per_local;
             }
-            if (s.key == key) {
-                if (s.active >= cap) return false;
-                s.active += 1;
-                self.active_total += 1;
-                return true;
+            return self.max_per_child_cid;
+        }
+
+        pub fn tryAcquireLocked(self: *Self, key_opt: ?usize) bool {
+            const key = key_opt orelse UNKNOWN_CALLER_KEY;
+            if (self.active_total >= self.max_total) return false;
+            const cap = self.limitForKey(key);
+            if (cap == 0) return false;
+
+            var free_idx: ?usize = null;
+            for (&self.slots, 0..) |*s, idx| {
+                if (!s.in_use) {
+                    if (free_idx == null) free_idx = idx;
+                    continue;
+                }
+                if (s.key == key) {
+                    if (s.active >= cap) return false;
+                    s.active += 1;
+                    self.active_total += 1;
+                    return true;
+                }
+            }
+            const dst = free_idx orelse return false;
+            self.slots[dst] = .{ .in_use = true, .key = key, .active = 1 };
+            self.active_total += 1;
+            return true;
+        }
+
+        pub fn tryAcquire(self: *Self, key_opt: ?usize) bool {
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.tryAcquireLocked(key_opt);
+        }
+
+        pub fn releaseLocked(self: *Self, key_opt: ?usize) void {
+            const key = key_opt orelse UNKNOWN_CALLER_KEY;
+            if (self.active_total > 0) self.active_total -= 1;
+            for (&self.slots) |*s| {
+                if (!s.in_use or s.key != key) continue;
+                if (s.active > 1) {
+                    s.active -= 1;
+                } else {
+                    s.* = .{};
+                }
+                return;
             }
         }
-        const dst = free_idx orelse return false;
-        self.slots[dst] = .{ .in_use = true, .key = key, .active = 1 };
-        self.active_total += 1;
-        return true;
-    }
 
-    pub fn release(self: *ConnLimiter, key_opt: ?usize) void {
-        const key = key_opt orelse UNKNOWN_CALLER_KEY;
-        self.mu.lock();
-        defer self.mu.unlock();
-
-        if (self.active_total > 0) self.active_total -= 1;
-        for (&self.slots) |*s| {
-            if (!s.in_use or s.key != key) continue;
-            if (s.active > 1) {
-                s.active -= 1;
-            } else {
-                s.* = .{};
-            }
-            return;
+        pub fn release(self: *Self, key_opt: ?usize) void {
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.releaseLocked(key_opt);
         }
-    }
 
-    pub fn activeCount(self: *ConnLimiter) usize {
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.active_total;
-    }
-};
+        pub fn activeCount(self: *Self) usize {
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.active_total;
+        }
+    };
+}
+
+pub const ConnLimiter = BoundedConnLimiter(MAX_TRACKED_CALLERS);
 
 /// Spawns a detached bounded worker thread for `func(arg)` if the limiter
 /// allows it; otherwise returns `error.TooManyConnections` immediately.

@@ -9,7 +9,7 @@ const api = @import("../api.zig");
 const common = @import("../common.zig");
 pub const enroll = @import("enroll.zig");
 const envelope = @import("envelope.zig");
-const fencing = @import("fencing.zig");
+pub const fencing = @import("fencing.zig");
 const store = @import("protocol/store.zig");
 const sysconfig = @import("../sysconfig.zig");
 

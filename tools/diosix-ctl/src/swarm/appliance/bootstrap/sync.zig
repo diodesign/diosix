@@ -91,8 +91,9 @@ fn appendUnseenAgentKeys(
 ) !void {
     inline for (@typeInfo(AgentKeyEnum).@"enum".field_values) |v| {
         if (!seen[v]) {
-            const k: AgentKeyEnum = @fromBackingInt(@intCast(v));
-            try writeAgentKeyVal(allocator, out, llm, k);
+            if (std.enums.fromInt(AgentKeyEnum, v)) |k| {
+                try writeAgentKeyVal(allocator, out, llm, k);
+            }
             seen[v] = true;
         }
     }

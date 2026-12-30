@@ -237,13 +237,13 @@ pub fn unquoteToml(raw: []const u8) []const u8 {
 
 pub fn copyStr(buf: []u8, src: []const u8) []const u8 {
     const copy_len = @min(buf.len, src.len);
-    @memcpy(buf[0..copy_len], src[0..copy_len]);
+    @memmove(buf[0..copy_len], src[0..copy_len]);
     return buf[0..copy_len];
 }
 
 pub fn setFixedBuf(dest: []u8, len_out: *usize, src: []const u8) void {
     const n = @min(src.len, dest.len);
-    @memcpy(dest[0..n], src[0..n]);
+    @memmove(dest[0..n], src[0..n]);
     len_out.* = n;
 }
 
@@ -339,7 +339,7 @@ pub fn toPathZ(path: []const u8, buf: []u8) ?[:0]const u8 {
     for (path) |c| {
         if (c < 0x20 or c == 0x7f) return null;
     }
-    @memcpy(buf[0..path.len], path);
+    @memmove(buf[0..path.len], path);
     buf[path.len] = 0;
     return buf[0..path.len :0];
 }

@@ -15,6 +15,9 @@ const ops = @import("charter/ops.zig");
 const sign = @import("charter/sign.zig");
 pub const contract = @import("charter/contract.zig");
 pub const bundle = @import("charter/bundle.zig");
+pub const pending = @import("charter/pending.zig");
+pub const whisper_wire = @import("charter/whisper.zig");
+pub const cmd_parse = @import("charter/cmd/parse.zig");
 
 pub const ProposalAction = whisper.ProposalAction;
 pub const verifyProposalAgainstInvariants =
@@ -29,6 +32,8 @@ pub const signCharterContent = crypto.signCharterContent;
 pub const verifyCharterSignature = crypto.verifyCharterSignature;
 pub const AmendmentCheckResult = amend.AmendmentCheckResult;
 pub const verifyCharterAmendment = amend.verifyCharterAmendment;
+pub const verifyCharterAmendmentInvariants =
+    amend.verifyCharterAmendmentInvariants;
 
 pub const MAX_CHARTER_UNITS: usize = 16;
 pub const MAX_UNIT_ID_LEN: usize = 64;

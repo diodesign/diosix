@@ -60,6 +60,21 @@ pub fn verifyCharterAmendment(
             return denyResult("Invalid self-signed Principal signature");
         }
     }
+    return verifyCharterAmendmentInvariants(current, proposed);
+}
+
+/// Pure constitutional & anti-ransomware invariant verifier shared by
+/// `verifyCharterAmendment` after signature verification.
+pub fn verifyCharterAmendmentInvariants(
+    current: *const ParsedCharter,
+    proposed: *const ParsedCharter,
+) AmendmentCheckResult {
+    if (!std.mem.eql(u8, current.id(), proposed.id())) {
+        return denyResult("Charter ID mismatch across amendment");
+    }
+    if (proposed.version <= current.version) {
+        return denyResult("Amendment rejects version rollback or replay");
+    }
 
     if (proposed.wipe_volumes) {
         return denyResult(

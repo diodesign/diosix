@@ -11,6 +11,7 @@ const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const enroll = @import("auth/enroll.zig");
 const pqc = @import("auth/pqc.zig");
+pub const hardware = @import("auth/hardware.zig");
 
 pub const AuthEnrollOption = enroll.AuthEnrollOption;
 pub const cmdAuthEnroll = enroll.cmdAuthEnroll;

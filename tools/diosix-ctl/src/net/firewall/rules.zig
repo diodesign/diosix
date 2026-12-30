@@ -44,11 +44,18 @@ pub const PRIVATE_EGRESS_DENY_CIDRS = [_][*:0]const u8{
 
 pub const ExecHooks = struct {
     ctx: ?*anyopaque = null,
-    run_fn: *const fn (?*anyopaque, [*:null]const ?[*:0]const u8) i32 =
-        defaultRunSubprocess,
-    exists_fn: *const fn (?*anyopaque, [*:0]const u8) bool = defaultPathExists,
-    write_fn: *const fn (?*anyopaque, [*:0]const u8, []const u8) bool =
-        defaultWriteSysctl,
+    run_fn: *const fn (?*anyopaque, [*:null]const ?[*:0]const u8) i32,
+    exists_fn: *const fn (?*anyopaque, [*:0]const u8) bool,
+    write_fn: *const fn (?*anyopaque, [*:0]const u8, []const u8) bool,
+
+    pub fn system() ExecHooks {
+        return .{
+            .ctx = null,
+            .run_fn = defaultRunSubprocess,
+            .exists_fn = defaultPathExists,
+            .write_fn = defaultWriteSysctl,
+        };
+    }
 
     pub fn run(self: ExecHooks, argv: [*:null]const ?[*:0]const u8) i32 {
         return self.run_fn(self.ctx, argv);

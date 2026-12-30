@@ -10,10 +10,10 @@ const api = @import("api.zig");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
 const disk = @import("storage/disk.zig");
-const restore = @import("snapshot/restore.zig");
-const snap_auth = @import("snapshot/auth.zig");
-const snap_io = @import("snapshot/io.zig");
-const snap_mem = @import("snapshot/memory.zig");
+pub const restore = @import("snapshot/restore.zig");
+pub const snap_auth = @import("snapshot/auth.zig");
+pub const snap_io = @import("snapshot/io.zig");
+pub const snap_mem = @import("snapshot/memory.zig");
 
 const SNAP_EXT = snap_io.SNAP_EXT;
 pub const resolveSnapshotPath = snap_io.resolveSnapshotPath;

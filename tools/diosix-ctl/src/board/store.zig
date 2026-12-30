@@ -214,7 +214,7 @@ pub fn loadStore(
     return loadStoreUnlocked(allocator, store_path);
 }
 
-fn checkPersistedChildWindow(
+pub fn checkPersistedChildWindow(
     entries: []const BoardEntry,
     cid: usize,
     now_ts: i64,

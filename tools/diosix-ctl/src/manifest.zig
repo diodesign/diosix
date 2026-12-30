@@ -6,7 +6,7 @@
 const std = @import("std");
 const lexer_mod = @import("manifest/lexer.zig");
 const policy = @import("manifest/policy.zig");
-const headers = @import("manifest/headers.zig");
+pub const headers = @import("manifest/headers.zig");
 
 pub const TokenTag = lexer_mod.TokenTag;
 pub const Token = lexer_mod.Token;

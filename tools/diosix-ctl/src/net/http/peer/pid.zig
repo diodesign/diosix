@@ -89,7 +89,7 @@ pub fn isPidFileRunning(pid_path: []const u8) ?i32 {
     const pid_s = tok.next() orelse return null;
     const pid = std.fmt.parseInt(i32, pid_s, 10) catch return null;
     if (pid <= 1) return null;
-    const rc: isize = @bitCast(linux.kill(pid, @fromBackingInt(@intCast(0))));
+    const rc: isize = @bitCast(linux.syscall2(.kill, @intCast(pid), 0));
     if (rc != 0) return null;
 
     const st = readProcStat(pid) orelse return null;

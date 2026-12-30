@@ -55,7 +55,7 @@ const StewardKey = enum {
     agent_mode,
 };
 
-fn isBlockedExposePort(p: u16) bool {
+pub fn isBlockedExposePort(p: u16) bool {
     if (p < 1024) return true;
     // DSX-107: block QEMU GDB/SSH, tripwire decoys, internal staging, and
     // Diosix control-plane ports (pkg, llm-proxy, dns, board, swarm).
@@ -65,7 +65,7 @@ fn isBlockedExposePort(p: u16) bool {
     };
 }
 
-fn isValidExposePortsCsv(val: []const u8) bool {
+pub fn isValidExposePortsCsv(val: []const u8) bool {
     const trimmed = common.trimWhitespace(val);
     if (trimmed.len == 0) return true;
     var count: usize = 0;

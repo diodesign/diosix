@@ -11,7 +11,7 @@ const common = @import("../common.zig");
 const net_http = @import("../net/http.zig");
 const sysconfig = @import("../sysconfig.zig");
 const disk = @import("../storage/disk.zig");
-const verify_mod = @import("verify.zig");
+pub const verify_mod = @import("verify.zig");
 
 pub const cmdImageVerify = verify_mod.cmdImageVerify;
 

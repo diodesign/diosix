@@ -29,6 +29,7 @@ test "libdiosix: wire submodules" {
     std.testing.refAllDecls(snap);
     std.testing.refAllDecls(ch);
     std.testing.refAllDecls(c_abi);
+    std.testing.refAllDecls(c_abi.handle);
     std.testing.refAllDecls(c_abi.pt);
     std.testing.refAllDecls(c_abi.ct);
     std.testing.refAllDecls(c_abi.gov);

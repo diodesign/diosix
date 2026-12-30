@@ -119,7 +119,9 @@ pub fn computeShimPayloadOffset(
     payload_len: usize,
 ) !?usize {
     if (payload_len == 0) return null;
-    if (dtb_offset <= 0x0080_0000 or SHIM_HEADER_OFFSET + 24 > ram_bytes) {
+    if (dtb_offset <= 0x0080_0000 or SHIM_HEADER_OFFSET + 24 > ram_bytes or
+        payload_len > std.math.maxInt(usize) - (PAGE_ALIGN - 1))
+    {
         return error.SegmentOutOfBounds;
     }
     const aligned_len = std.mem.alignForward(usize, payload_len, PAGE_ALIGN);
@@ -459,37 +461,29 @@ pub fn finalizeChildBootState(
 test "loader/pe: computeShimPayloadOffset, writeShimHeader, and format checks" {
     std.testing.refAllDecls(@This());
     const t = std.testing;
+    const cspo = computeShimPayloadOffset;
+    const OOB = error.SegmentOutOfBounds;
     var hdr_page: [PAGE_ALIGN]u8 = @splat(0);
     const payload = "test-payload";
-    const off = (try computeShimPayloadOffset(
-        0x0100_0000,
-        0x00c0_0000,
-        payload.len,
-    )).?;
+    const off = (try cspo(0x0100_0000, 0x00c0_0000, payload.len)).?;
     writeShimHeader(&hdr_page, off, payload.len);
-    const magic = std.mem.readInt(u64, hdr_page[0..8], .little);
-    try t.expectEqual(SHIM_HEADER_MAGIC, magic);
-
+    const got_magic = std.mem.readInt(u64, hdr_page[0..8], .little);
+    try t.expectEqual(SHIM_HEADER_MAGIC, got_magic);
     var rsc_hdr: [64]u8 = @splat(0);
     @memcpy(rsc_hdr[56..60], "RSC\x05");
-    try t.expect(isRiscvFlatImage(&rsc_hdr));
-    try t.expect(!requiresShimBoot("Image", &rsc_hdr));
-    try t.expect(requiresShimBoot("installer.iso", &rsc_hdr));
+    try t.expect(isRiscvFlatImage(&rsc_hdr) and
+        !requiresShimBoot("Image", &rsc_hdr) and
+        requiresShimBoot("installer.iso", &rsc_hdr));
 
-    // GAP-054 & GAP-046: reject tiny RAM and malformed/empty DTB fail-closed.
-    try t.expectError(
-        error.SegmentOutOfBounds,
-        computeShimPayloadOffset(0x0080_0000, 0x0050_0000, payload.len),
-    );
+    // GAP-054 & GAP-046: reject tiny RAM, overflow len & malformed DTB.
+    try t.expectError(OOB, cspo(0x0080_0000, 0x0050_0000, payload.len));
+    try t.expectError(OOB, cspo(0x0200_0000, 0x01d0_0000, ~@as(usize, 10)));
     var d = api.DiosixClient.init();
     defer d.deinit();
     var bad: [64]u8 = @splat(0);
     const g: usize = 0xe000_0000;
     const f = finalizeChildBootState;
-    try t.expectError(
-        error.SegmentOutOfBounds,
-        f(&d, 2, g, 0x1000, &bad, &.{}, .{}, g, 4 << 20, 1),
-    );
+    try t.expectError(OOB, f(&d, 2, g, 0x1000, &bad, &.{}, .{}, g, 4 << 20, 1));
     try t.expectError(
         error.DtbInjectionFailed,
         f(&d, 2, g, 0x1000, &bad, &.{}, .{}, g, 16 << 20, 1),

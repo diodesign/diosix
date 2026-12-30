@@ -13,7 +13,7 @@ const builtin = @import("builtin");
 const common = @import("../common.zig");
 const passkey = @import("../passkey.zig");
 const sysconfig = @import("../sysconfig.zig");
-const tpm2 = @import("hardware/tpm2.zig");
+pub const tpm2 = @import("hardware/tpm2.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;

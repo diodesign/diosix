@@ -12,8 +12,8 @@
 const std = @import("std");
 const common = @import("common.zig");
 const sysconfig = @import("sysconfig.zig");
-const apply = @import("installer/apply.zig");
-const format = @import("installer/format.zig");
+pub const apply = @import("installer/apply.zig");
+pub const format = @import("installer/format.zig");
 
 pub const INSTALL_RECEIPT_PATH = sysconfig.INSTALL_RECEIPT_PATH;
 pub const applyInstallPlan = apply.applyInstallPlan;

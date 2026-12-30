@@ -170,9 +170,10 @@ fn nopReplacedChosenProps(
     var chosen_rel_insert: ?usize = null;
     while (cursor + FDT_ALIGN <= struct_copy.len) {
         const prop_tag_off = cursor;
-        const tag: FdtToken = @fromBackingInt(
-            @intCast(readBeU32(struct_copy, cursor)),
-        );
+        const tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(struct_copy, cursor),
+        ) orelse return null;
         cursor += FDT_ALIGN;
         switch (tag) {
             .begin_node => {
@@ -221,7 +222,6 @@ fn nopReplacedChosenProps(
             },
             .nop => {},
             .end => break,
-            _ => return null,
         }
     }
     return chosen_rel_insert;
@@ -365,7 +365,10 @@ fn findChosenProp(dtb: []const u8, want: []const u8) ?[]const u8 {
     var depth: usize = 0;
     var in_chosen = false;
     while (cur + FDT_ALIGN <= off_s + sz_s) {
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(dtb, cur)));
+        const tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(dtb, cur),
+        ) orelse break;
         cur += FDT_ALIGN;
         switch (tag) {
             .begin_node => {
@@ -392,7 +395,7 @@ fn findChosenProp(dtb: []const u8, want: []const u8) ?[]const u8 {
                 cur = std.mem.alignForward(usize, cur + plen, FDT_ALIGN);
             },
             .nop => {},
-            else => break,
+            .end => break,
         }
     }
     return null;

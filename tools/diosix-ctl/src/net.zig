@@ -7,8 +7,9 @@ const std = @import("std");
 const api = @import("api.zig");
 const common = @import("common.zig");
 const manifest = @import("manifest.zig");
-const firewall = @import("net/firewall.zig");
-const policy = @import("net/policy.zig");
+pub const firewall = @import("net/firewall.zig");
+pub const policy = @import("net/policy.zig");
+pub const http = @import("net/http.zig");
 
 pub const applyHostFirewall = firewall.applyHostFirewall;
 pub const updateManifestNetHeaders = firewall.updateManifestNetHeaders;
@@ -393,7 +394,7 @@ test "net: parseNetMode, inferDomainNetMode, and extractManifestNetPolicy" {
     std.testing.refAllDecls(@This());
     _ = firewall;
     _ = policy;
-    _ = @import("net/http.zig");
+    _ = http;
     const testing = std.testing;
 
     try testing.expectEqual(NetMode.none, parseNetMode("none").?);

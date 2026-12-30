@@ -9,9 +9,9 @@
 const std = @import("std");
 const common = @import("../common.zig");
 const sysconfig = @import("../sysconfig.zig");
-const bootargs = @import("bootargs.zig");
-const fdt_expand = @import("fdt_expand.zig");
-const fdt_guest = @import("fdt_guest.zig");
+pub const bootargs = @import("bootargs.zig");
+pub const fdt_expand = @import("fdt_expand.zig");
+pub const fdt_guest = @import("fdt_guest.zig");
 
 pub const expandChildDtbCpuNodes = fdt_expand.expandChildDtbCpuNodes;
 
@@ -28,7 +28,6 @@ pub const FdtToken = enum(u32) {
     prop = 3,
     nop = 4,
     end = 9,
-    _,
 };
 
 const HOST_FDT_PREFIXES = [_][]const u8{
@@ -68,16 +67,17 @@ pub fn scanNopSubtree(dtb: []const u8, start_off: usize) usize {
     var depth: usize = 1;
     var scan_off = start_off;
     while (scan_off + FDT_ALIGN <= dtb.len and depth > 0) {
-        const sub_tag: FdtToken = @fromBackingInt(
-            @intCast(readBeU32(dtb, scan_off)),
-        );
+        const sub_tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(dtb, scan_off),
+        ) orelse break;
         scan_off += FDT_ALIGN;
         switch (sub_tag) {
             .begin_node => {
                 while (scan_off < dtb.len and
                     dtb[scan_off] != 0) : (scan_off += 1)
                 {}
-                scan_off = std.mem.alignForward(usize, scan_off + 1, FDT_ALIGN);
+                scan_off = addAlign4(scan_off, 1) orelse break;
                 depth += 1;
             },
             .end_node => depth -= 1,
@@ -89,12 +89,10 @@ pub fn scanNopSubtree(dtb: []const u8, start_off: usize) usize {
                     FDT_PROP_HEADER_SIZE,
                     prop_len,
                 ) catch break;
-                scan_off = std.math.add(usize, scan_off, step) catch break;
-                scan_off = std.mem.alignForward(usize, scan_off, FDT_ALIGN);
+                scan_off = addAlign4(scan_off, step) orelse break;
             },
             .nop => {},
             .end => break,
-            _ => break,
         }
     }
     return @min(scan_off, dtb.len);
@@ -144,7 +142,10 @@ pub fn patchChildDtbWithExclusionsChecked(
 
     while (offset + FDT_ALIGN <= dtb.len) {
         const node_tag_offset = offset;
-        const tag: FdtToken = @fromBackingInt(@intCast(readBeU32(dtb, offset)));
+        const tag = std.enums.fromInt(
+            FdtToken,
+            readBeU32(dtb, offset),
+        ) orelse break;
         offset += FDT_ALIGN;
 
         switch (tag) {
@@ -152,7 +153,7 @@ pub fn patchChildDtbWithExclusionsChecked(
                 const name_start = offset;
                 while (offset < dtb.len and dtb[offset] != 0) : (offset += 1) {}
                 const name = dtb[name_start..offset];
-                offset = std.mem.alignForward(usize, offset + 1, FDT_ALIGN);
+                offset = addAlign4(offset, 1) orelse break;
 
                 in_memory_node = std.mem.startsWith(u8, name, "memory@") or
                     std.mem.eql(u8, name, "memory");
@@ -247,11 +248,10 @@ pub fn patchChildDtbWithExclusionsChecked(
                                 }
                             },
                             .@"stdout-path" => {
-                                const end_aligned = std.mem.alignForward(
-                                    usize,
+                                const end_aligned = addAlign4(
                                     prop_end,
-                                    FDT_ALIGN,
-                                );
+                                    0,
+                                ) orelse break;
                                 nopFdtRange(dtb, node_tag_offset, end_aligned);
                             },
                             .bootargs => {
@@ -285,7 +285,6 @@ pub fn patchChildDtbWithExclusionsChecked(
             },
             .nop => {},
             .end => break,
-            _ => break,
         }
     }
     return bootargs_patched;

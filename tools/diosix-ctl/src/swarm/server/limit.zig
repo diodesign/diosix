@@ -28,69 +28,83 @@ const IpSlot = struct {
     active_conns: u16 = 0,
 };
 
-pub const SwarmLimiter = struct {
-    mu: net_http.Mutex = .{},
-    total_active: usize = 0,
-    slots: [MAX_TRACKED_IPS]IpSlot = @splat(.{}),
+pub fn BoundedSwarmLimiter(comptime max_tracked: usize) type {
+    return struct {
+        const Self = @This();
+        mu: net_http.Mutex = .{},
+        total_active: usize = 0,
+        slots: [max_tracked]IpSlot = @splat(.{}),
 
-    pub fn tryAcquireAt(self: *SwarmLimiter, ip_be: u32, now_ms: i64) bool {
-        self.mu.lock();
-        defer self.mu.unlock();
-        if (self.total_active >= MAX_CONCURRENT_WORKERS) return false;
-        const win_ms: i64 = RATE_WINDOW_SEC * 1000;
+        pub fn tryAcquireAtLocked(self: *Self, ip_be: u32, now_ms: i64) bool {
+            if (self.total_active >= MAX_CONCURRENT_WORKERS) return false;
+            const win_ms: i64 = RATE_WINDOW_SEC * 1000;
 
-        var idx_opt: ?usize = null;
-        var expired_opt: ?usize = null;
-        var oldest_exp_ms: i64 = std.math.maxInt(i64);
-        for (&self.slots, 0..) |*s, idx| {
-            if (s.ip_be == ip_be) {
-                idx_opt = idx;
-                break;
+            var idx_opt: ?usize = null;
+            var expired_opt: ?usize = null;
+            var oldest_exp_ms: i64 = std.math.maxInt(i64);
+            for (&self.slots, 0..) |*s, idx| {
+                if (s.ip_be == ip_be) {
+                    idx_opt = idx;
+                    break;
+                }
+                if (s.ip_be == 0 and idx_opt == null) {
+                    idx_opt = idx;
+                } else if (s.active_conns == 0 and
+                    (now_ms < s.window_start_ms or
+                        (now_ms -| s.window_start_ms) >= win_ms) and
+                    (expired_opt == null or s.window_start_ms < oldest_exp_ms))
+                {
+                    oldest_exp_ms = s.window_start_ms;
+                    expired_opt = idx;
+                }
             }
-            if (s.ip_be == 0 and idx_opt == null) {
-                idx_opt = idx;
-            } else if (s.active_conns == 0 and
-                (now_ms < s.window_start_ms or
-                    (now_ms - s.window_start_ms) >= win_ms) and
-                s.window_start_ms < oldest_exp_ms)
+            const slot_idx = idx_opt orelse expired_opt orelse return false;
+            const slot = &self.slots[slot_idx];
+            if (slot.ip_be != ip_be) {
+                if (slot.active_conns > 0) return false;
+                slot.* = .{ .ip_be = ip_be, .window_start_ms = now_ms };
+            }
+            if (now_ms < slot.window_start_ms or
+                (now_ms -| slot.window_start_ms) >= win_ms)
             {
-                oldest_exp_ms = s.window_start_ms;
-                expired_opt = idx;
+                slot.window_start_ms = now_ms;
+                slot.req_count = 0;
             }
+            if (slot.active_conns >= MAX_CONNS_PER_IP) return false;
+            // GAP-110: enforce per-IP rate limits uniformly (no 127.0.0.1
+            // bypass).
+            if (slot.req_count >= MAX_REQS_PER_IP_WINDOW) return false;
+            slot.req_count += 1;
+            slot.active_conns += 1;
+            self.total_active += 1;
+            return true;
         }
-        const slot_idx = idx_opt orelse expired_opt orelse return false;
-        const slot = &self.slots[slot_idx];
-        if (slot.ip_be != ip_be) {
-            if (slot.active_conns > 0) return false;
-            slot.* = .{ .ip_be = ip_be, .window_start_ms = now_ms };
-        }
-        if (now_ms < slot.window_start_ms or
-            (now_ms - slot.window_start_ms) >= win_ms)
-        {
-            slot.window_start_ms = now_ms;
-            slot.req_count = 0;
-        }
-        if (slot.active_conns >= MAX_CONNS_PER_IP) return false;
-        // GAP-110: enforce per-IP rate limits uniformly (no 127.0.0.1 bypass).
-        if (slot.req_count >= MAX_REQS_PER_IP_WINDOW) return false;
-        slot.req_count += 1;
-        slot.active_conns += 1;
-        self.total_active += 1;
-        return true;
-    }
 
-    pub fn release(self: *SwarmLimiter, ip_be: u32) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.total_active -|= 1;
-        for (&self.slots) |*s| {
-            if (s.ip_be == ip_be) {
-                s.active_conns -|= 1;
-                break;
+        pub fn tryAcquireAt(self: *Self, ip_be: u32, now_ms: i64) bool {
+            self.mu.lock();
+            defer self.mu.unlock();
+            return self.tryAcquireAtLocked(ip_be, now_ms);
+        }
+
+        pub fn releaseLocked(self: *Self, ip_be: u32) void {
+            self.total_active -|= 1;
+            for (&self.slots) |*s| {
+                if (s.ip_be == ip_be) {
+                    s.active_conns -|= 1;
+                    break;
+                }
             }
         }
-    }
-};
+
+        pub fn release(self: *Self, ip_be: u32) void {
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.releaseLocked(ip_be);
+        }
+    };
+}
+
+pub const SwarmLimiter = BoundedSwarmLimiter(MAX_TRACKED_IPS);
 
 const SignedCacheSlot = struct {
     peer_ip: u32 = 0,

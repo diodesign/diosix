@@ -11,7 +11,7 @@ const keys = @import("../envelope/keys.zig");
 const protocol = @import("../protocol.zig");
 const sysconfig = @import("../../sysconfig.zig");
 const failover = @import("../failover.zig");
-const anchor = @import("anchor.zig");
+pub const anchor = @import("anchor.zig");
 const reg = @import("registry.zig");
 
 const MLKem1024 = std.crypto.kem.ml_kem.MLKem1024;

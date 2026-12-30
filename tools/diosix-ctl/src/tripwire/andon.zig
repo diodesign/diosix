@@ -246,7 +246,7 @@ pub fn triggerAndonCord(
     );
 }
 
-fn trapKindFromCode(code: u32) TripwireKind {
+pub fn trapKindFromCode(code: u32) TripwireKind {
     const raw: u8 = @truncate(code & 0xff);
     const k = std.enums.fromInt(api.SecurityTrapKind, raw) orelse .none;
     return switch (k) {

@@ -7,8 +7,8 @@ const std = @import("std");
 const api = @import("api.zig");
 const console = @import("console.zig");
 const sysconfig = @import("sysconfig.zig");
-const fdt_patch = @import("vm/fdt_patch.zig");
-const pe = @import("loader/pe.zig");
+pub const fdt_patch = @import("vm/fdt_patch.zig");
+pub const pe = @import("loader/pe.zig");
 
 pub const GUEST_SHIM_PATH = sysconfig.GUEST_SHIM_PATH;
 pub const DEFAULT_GUEST_IMAGE_PATH = sysconfig.DEFAULT_GUEST_IMAGE_PATH;

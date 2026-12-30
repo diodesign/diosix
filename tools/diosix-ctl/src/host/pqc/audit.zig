@@ -40,7 +40,7 @@ pub const PqcPosture = struct {
     cnsa_2_0_ready: bool = false,
 };
 
-fn auditCiphersuites(val: []const u8) bool {
+pub fn auditCiphersuites(val: []const u8) bool {
     var count: usize = 0;
     var it = std.mem.splitScalar(u8, val, ':');
     while (it.next()) |raw| {
@@ -52,13 +52,35 @@ fn auditCiphersuites(val: []const u8) bool {
     return count > 0;
 }
 
-const GroupAuditResult = struct {
+pub const GroupAuditResult = struct {
     trans: bool = false,
     strict: bool = false,
     x25519_fallback: bool = false,
 };
 
-fn auditGroups(val: []const u8) GroupAuditResult {
+pub const TlsGroupClass = enum {
+    secp384_mlkem1024,
+    mlkem1024,
+    x25519_mlkem768,
+    unsupported,
+};
+
+pub fn classifyTlsGroup(tok: []const u8) TlsGroupClass {
+    const GroupName = enum {
+        SecP384r1MLKEM1024,
+        MLKEM1024,
+        X25519MLKEM768,
+    };
+    const parsed = std.meta.stringToEnum(GroupName, tok) orelse
+        return .unsupported;
+    return switch (parsed) {
+        .SecP384r1MLKEM1024 => .secp384_mlkem1024,
+        .MLKEM1024 => .mlkem1024,
+        .X25519MLKEM768 => .x25519_mlkem768,
+    };
+}
+
+pub fn auditGroups(val: []const u8) GroupAuditResult {
     var first_is_level5 = false;
     var first_is_secp384_mlkem1024 = false;
     var seen_any = false;
@@ -68,20 +90,18 @@ fn auditGroups(val: []const u8) GroupAuditResult {
     while (it.next()) |raw| {
         const tok = common.trimWhitespace(raw);
         if (tok.len == 0) continue;
-        const is_secp = std.mem.eql(u8, tok, "SecP384r1MLKEM1024");
-        const is_l5 = is_secp or std.mem.eql(u8, tok, "MLKEM1024");
-        const is_l3 = std.mem.eql(u8, tok, "X25519MLKEM768");
+        const cls = classifyTlsGroup(tok);
+        const is_secp = cls == .secp384_mlkem1024;
+        const is_l5 = is_secp or cls == .mlkem1024;
         if (!seen_any) {
             seen_any = true;
             first_is_level5 = is_l5;
             first_is_secp384_mlkem1024 = is_secp;
         }
-        if (is_l5) {
-            has_level5 = true;
-        } else if (is_l3) {
-            has_level3 = true;
-        } else {
-            return .{};
+        switch (cls) {
+            .secp384_mlkem1024, .mlkem1024 => has_level5 = true,
+            .x25519_mlkem768 => has_level3 = true,
+            .unsupported => return .{},
         }
     }
     const trans = has_level5 and first_is_level5 and
@@ -93,13 +113,42 @@ fn auditGroups(val: []const u8) GroupAuditResult {
     };
 }
 
-const SigAuditResult = struct {
+pub const SigAuditResult = struct {
     trans: bool = false,
     strict: bool = false,
     p256_fallback: bool = false,
 };
 
-fn auditSignatureAlgorithms(val: []const u8) SigAuditResult {
+pub const TlsSigClass = enum {
+    mldsa87,
+    cnsa_transition,
+    p256_fallback,
+    unsupported,
+};
+
+pub fn classifyTlsSigAlg(tok: []const u8) TlsSigClass {
+    const SigName = enum {
+        mldsa87,
+        ecdsa_secp384r1_sha384,
+        ecdsa_secp521r1_sha512,
+        rsa_pss_rsae_sha384,
+        rsa_pss_rsae_sha512,
+        ecdsa_secp256r1_sha256,
+    };
+    const parsed = std.meta.stringToEnum(SigName, tok) orelse
+        return .unsupported;
+    return switch (parsed) {
+        .mldsa87 => .mldsa87,
+        .ecdsa_secp384r1_sha384,
+        .ecdsa_secp521r1_sha512,
+        .rsa_pss_rsae_sha384,
+        .rsa_pss_rsae_sha512,
+        => .cnsa_transition,
+        .ecdsa_secp256r1_sha256 => .p256_fallback,
+    };
+}
+
+pub fn auditSignatureAlgorithms(val: []const u8) SigAuditResult {
     var seen_any = false;
     var first_is_mldsa87 = false;
     var has_mldsa87 = false;
@@ -109,24 +158,19 @@ fn auditSignatureAlgorithms(val: []const u8) SigAuditResult {
     while (it.next()) |raw| {
         const tok = common.trimWhitespace(raw);
         if (tok.len == 0) continue;
-        const is_mldsa87 = std.mem.eql(u8, tok, "mldsa87");
+        const cls = classifyTlsSigAlg(tok);
         if (!seen_any) {
             seen_any = true;
-            first_is_mldsa87 = is_mldsa87;
+            first_is_mldsa87 = cls == .mldsa87;
         }
-        if (is_mldsa87) {
-            has_mldsa87 = true;
-        } else if (std.mem.eql(u8, tok, "ecdsa_secp384r1_sha384") or
-            std.mem.eql(u8, tok, "ecdsa_secp521r1_sha512") or
-            std.mem.eql(u8, tok, "rsa_pss_rsae_sha384") or
-            std.mem.eql(u8, tok, "rsa_pss_rsae_sha512"))
-        {
-            has_transition_sig = true;
-        } else if (std.mem.eql(u8, tok, "ecdsa_secp256r1_sha256")) {
-            has_transition_sig = true;
-            has_p256_fallback = true;
-        } else {
-            return .{};
+        switch (cls) {
+            .mldsa87 => has_mldsa87 = true,
+            .cnsa_transition => has_transition_sig = true,
+            .p256_fallback => {
+                has_transition_sig = true;
+                has_p256_fallback = true;
+            },
+            .unsupported => return .{},
         }
     }
     const trans = has_mldsa87 and (!has_p256_fallback or first_is_mldsa87);

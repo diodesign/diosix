@@ -8,6 +8,7 @@ const auth_cmd = @import("auth.zig");
 const charter_cmd = @import("charter/cmd.zig");
 const manifest_cmd = @import("manifest/cmd.zig");
 
+pub const auth = auth_cmd;
 pub const cmdAuth = auth_cmd.cmdAuth;
 pub const parseProposalAction = charter_cmd.parseProposalAction;
 pub const cmdCharter = charter_cmd.cmdCharter;
