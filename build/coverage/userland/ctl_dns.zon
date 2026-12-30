@@ -1,0 +1,271 @@
+// Verification coverage ledger entries for userland/ctl_dns.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/dns.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Parent and router domain name canary and exfiltration guard CLI deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/cache.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/canary.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Canary domain management CLI subcommands deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/fanout.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Per-guest isolated subdomain fanout and sustained tunnel tracker deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/inspect.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Domain name canary, covert secret exfiltration, and tunneling inspector deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/inspect/heuristics.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Query name entropy, reverse-lookup, and domain-structure tunneling heuristics deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/packet.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-dns-packet-decode",
+            "ctl-dns-packet-query",
+            "ctl-dns-packet-reply",
+        },
+        .covered_fns = .{
+            "decodeName",
+            "parseQuery",
+            "parseReplySummary",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "rcodeName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildFormErrReply",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildStatusReply",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildAReply",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildQueryPacket",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyUpstreamReplyMatchesQuery",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "truncateUdpReplyInPlace",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-dns-eval-csv",
+            "ctl-dns-eval-special",
+            "ctl-dns-label-boundary",
+            "ctl-dns-select-rule",
+            "ctl-dns-symbolic-pair",
+            "ctl-dns-upstream",
+            "ctl-dns-wildcard",
+        },
+        .covered_fns = .{
+            "domainMatchesRule",
+            "selectChildRule",
+            "evaluateDomainRule",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "DnsConfig.upstream",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "DnsConfig.defaultAllow",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "DnsConfig.extraCanaries",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "matchesCanaryDomain",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "lookupChildRuleBuf",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "evaluateDomainAllowlistAtPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadDnsConfigFromPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveUpstreamAddrForBind",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveUpstreamAddr",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/policy/upstream.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-dns-eval-csv",
+            "ctl-dns-eval-special",
+            "ctl-dns-label-boundary",
+            "ctl-dns-select-rule",
+            "ctl-dns-symbolic-pair",
+            "ctl-dns-upstream",
+            "ctl-dns-wildcard",
+        },
+        .covered_fns = .{"isSafeUpstreamIp"},
+        .deferred_fns = .{
+            .{
+                .name = "parseIpPortSpec",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "pickUpstreamFromResolv",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "resolveUpstreamAddrForBindSpec",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/rebinding.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Domain name rebinding defense and upstream answer inspection filter deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/report.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Domain name statistics, zero-trust router report ceiling, and tripwire dispatch deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/report/caller.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Domain query caller identity attribution and child network policy lookup deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/report/stats.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/secret_exfil.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-dns-exfil-b32det",
+            "ctl-dns-exfil-base32",
+            "ctl-dns-exfil-hex",
+            "ctl-dns-exfil-norm",
+        },
+        .covered_fns = .{
+            "encodeBase32Lower",
+            "normalizeAlnumLower",
+            "hexContains",
+            "base32Contains",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "matchesRawSecretInQname",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "matchesSecretExfil",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/server.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Callback-abstracted domain name query evaluation, local hosts lookup, rebinding defense, and canary blocking for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/server/workers.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/store.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/transport.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/dns/transport/cli.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Domain name query type and command-line argument parser for Stage-2 proofs",
+    },
+    .{
+        .path = "proofs/diosix-ctl/dns/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/dns/packet.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/dns/exfil.zig",
+        .disposition = .proof_harness,
+    },
+}

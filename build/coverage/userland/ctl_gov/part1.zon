@@ -1,0 +1,396 @@
+// Verification coverage ledger entries for userland/ctl_gov/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/governance.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest management governance CLI command dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Zero-password passkey authentication CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/enroll.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Zero-password passkey enrollment CLI handler deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/hardware.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Hardware security module and FIDO2 passkey enrollment primitives deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/hardware/tpm2.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{
+            "buildTpm2GetRandomCmd",
+            "parseTpm2GetRandomResp",
+            "isUsableTpmRandom",
+            "parseHandleResp",
+            "parseCreateSealedResp",
+            "parseUnsealResp",
+            "buildFlushContextCmd",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "buildCreatePrimarySrkCmd",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildCreateSealedCmd",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildLoadCmd",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildUnsealCmd",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "collectTpm2RandomBytes",
+                .reason = "Callback-abstracted hardware random byte collection loop deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "transactTpmFd",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "openTpmDevice",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readTpm2HardwareSeed",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "flushHandle",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/hardware/tpm2_seal.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Hardware-sealed ML-DSA-87 seed codec and seal-unseal protocol deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/pqc.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Post-quantum ML-DSA-87 passkey enrollment and challenge signing deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/pqc/revoke.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Locked passkey file append and exact-field revocation logic deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/auth/pqc/seal.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Encrypted-at-rest ML-DSA-87 passkey seed sealing logic deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/passkey.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{
+            "PasskeyEntry.isCnsaCompliant",
+            "classifyKeyType",
+            "readWireField",
+            "isValidComment",
+            "hexToBytes",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "PasskeyKind.label",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractEd25519PubkeyFromWireBlob",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractEcdsaP384Sec1FromWireBlob",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractMlDsa87PubkeyFromWireBlob",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractMlDsa87PubkeyFromB64",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "encodeOpenSshMlDsa87BlobBase64",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "encodeOpenSshEd25519BlobBase64",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "encodeOpenSshSkEd25519BlobBase64",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parsePasskeyLine",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseAuthorizedPasskeys",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatEnrollmentQrUri",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/passkey/counters.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Monotonic FIDO2 signature counter persistence and anti-replay checks deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/passkey/ecdsa.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{
+            "subtractOrder256",
+            "isLowS",
+            "isStrictDerSequence",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "extractEcdsaP256FromWireBlob",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseEcdsaP384Sig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseFido2EcdsaSig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/passkey/verify.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Cryptographic passkey challenge verification across post-quantum and FIDO2 keys deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "System manifest data types, tokenizer, and parser deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/cmd.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Manifest inspection and service resolution CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/cmd/ops.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Manifest display, pruning, and service resolution subcommand handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/headers.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{"isValidHeaderValue"},
+        .deferred_fns = .{
+            .{
+                .name = "formatManifestWithHeaders",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "upsertManifestHeaders",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/lexer.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{
+            "ManifestLexer.init",
+            "ManifestLexer.next",
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-ecdsa",
+            "ctl-gov-manifest",
+            "ctl-gov-passkey",
+            "ctl-gov-tpm2",
+        },
+        .covered_fns = .{"matchPattern"},
+        .deferred_fns = .{
+            .{
+                .name = "parseChildManifest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "pruneSystemManifest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "serializeChildManifest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "validateSystemManifest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "validateChildManifest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveService",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/manifest/stage.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Child manifest staging validation and parent ceiling enforcement deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-spawn-quota",
+            "ctl-gov-amendment",
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{
+            "WorkloadUnit.id",
+            "WorkloadUnit.artifact",
+            "WorkloadUnit.packages",
+            "WorkloadUnit.skills",
+            "ParsedCharter.id",
+            "ParsedCharter.findUnit",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ParsedCharter.goal",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.principalPubkeyRaw",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.signatureHex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.hasPrincipalPubkey",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.decodePrincipalPubkey",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.decodeSignature",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.totalMinReplicas",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.findOrCreateUnit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.toSbiArgs",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.toMissionArgs",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ParsedCharter.proposalHash",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+}

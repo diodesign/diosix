@@ -184,6 +184,8 @@ pub export fn proof_heap_resize_and_oob() void {
     const al = Alignment.fromByteUnits(8);
     const ptr = HeapAllocator.alloc(&heap, 16, al, 0) orelse unreachable;
     const fill = ziguard.any(u8);
+    // ASSUME(model): Non-zero sentinel byte in proof memory model so shrink
+    // zeroing is observable.
     ziguard.assume(fill != 0);
     ptr[0] = fill;
     ptr[15] = fill;
@@ -245,6 +247,8 @@ pub export fn proof_heap_free_zeroing_and_double_free() void {
     const al = Alignment.fromByteUnits(8);
     const ptr = HeapAllocator.alloc(&heap, 64, al, 0) orelse unreachable;
     const fill = ziguard.any(u8);
+    // ASSUME(model): Non-zero sentinel byte in proof memory model so free
+    // zeroing is observable.
     ziguard.assume(fill != 0);
     ptr[0] = fill;
     ptr[63] = fill;
@@ -288,6 +292,8 @@ fn verifyCoalesceOrder(comptime p0_first: bool) void {
     const p0 = HeapAllocator.alloc(&heap, 40, al8, 0) orelse unreachable;
     const p1 = HeapAllocator.alloc(&heap, 40, al8, 0) orelse unreachable;
     const fill = ziguard.any(u8);
+    // ASSUME(model): Non-zero sentinel byte in proof memory model so coalesce
+    // zeroing is observable.
     ziguard.assume(fill != 0);
     p0[0] = fill;
     p1[0] = fill;

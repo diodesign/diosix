@@ -17,6 +17,8 @@ pub export fn proof_quorum_binding_and_single_use() void {
     st.sealed = true;
     const req = ziguard.anyRange(u16, 1, 4);
     const tot = ziguard.anyRange(u16, 1, 4);
+    // ASSUME(precondition): Sealed charters always carry valid quorum bounds
+    // established by sealOrAmend.
     ziguard.assume(SmallQuorum.paramsValid(req, tot));
     st.quorum_required = req;
     st.quorum_total = tot;
@@ -108,6 +110,8 @@ pub export fn proof_seal_and_amend_totality() void {
     st.sealed = ziguard.any(bool);
     const init_req = ziguard.anyRange(u16, 1, 4);
     const init_tot = ziguard.anyRange(u16, 1, 4);
+    // ASSUME(precondition): Existing charter quorum parameters satisfy the
+    // valid invariant before sealOrAmend or syncFromMission.
     ziguard.assume(SmallQuorum.paramsValid(init_req, init_tot));
     st.quorum_required = init_req;
     st.quorum_total = init_tot;

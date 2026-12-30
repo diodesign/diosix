@@ -226,27 +226,22 @@ pub fn verifyProvedFile(
         }
     }
 
-    // Collect top-level var/const symbol references so methods invoked on a
-    // module-level state struct (`guest_manager.vmids.alloc`) resolve owners.
-    var global_syms: StrMap(StrMap(void)) = .empty;
+    // Collect top-level var/const symbol references in one pass over AST nodes
+    // so methods invoked on a module-level state struct resolve owners.
+    const GlobalSpan = struct {
+        nm: []const u8,
+        df: Ast.TokenIndex,
+        dl: Ast.TokenIndex,
+        syms: StrMap(void) = .empty,
+    };
+    var globals: std.ArrayList(GlobalSpan) = .empty;
     for (tree.rootDecls()) |decl| {
         const vd = tree.fullVarDecl(decl) orelse continue;
-        const nm = tree.tokenSlice(vd.ast.mut_token + 1);
-        const df = tree.firstToken(decl);
-        const dl = tree.lastToken(decl);
-        var syms: StrMap(void) = .empty;
-        for (0..tree.nodes.len) |raw_idx| {
-            const n: NodeIdx = @fromBackingInt(@intCast(raw_idx));
-            const tok = tree.firstToken(n);
-            if (tok < df or tok > dl) continue;
-            if (tree.nodeTag(n) == .identifier) {
-                try syms.put(arena, tree.tokenSlice(tree.nodeMainToken(n)), {});
-            } else if (tree.nodeTag(n) == .field_access) {
-                _, const ftok = tree.nodeData(n).node_and_token;
-                try syms.put(arena, tree.tokenSlice(ftok), {});
-            }
-        }
-        try global_syms.put(arena, nm, syms);
+        try globals.append(arena, .{
+            .nm = tree.tokenSlice(vd.ast.mut_token + 1),
+            .df = tree.firstToken(decl),
+            .dl = tree.lastToken(decl),
+        });
     }
 
     const body_refs = try arena.alloc(StrMap(void), bodies.items.len);
@@ -254,8 +249,6 @@ pub fn verifyProvedFile(
 
     for (0..tree.nodes.len) |raw_idx| {
         const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
-        const tok = tree.firstToken(node);
-        if (graph.inSpans(test_spans, tok)) continue;
         const sym: []const u8 = switch (tree.nodeTag(node)) {
             .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
             .field_access => blk: {
@@ -264,12 +257,30 @@ pub fn verifyProvedFile(
             },
             else => continue,
         };
+        const tok = tree.firstToken(node);
+        for (globals.items) |*g| {
+            if (tok >= g.df and tok <= g.dl) {
+                try g.syms.put(arena, sym, {});
+            }
+        }
+        if (graph.inSpans(test_spans, tok)) continue;
         const owner = enclosingFnBody(bodies.items, tok) orelse continue;
         try body_refs[owner].put(arena, sym, {});
-        if (global_syms.getPtr(sym)) |gs| {
-            var git = gs.keyIterator();
-            while (git.next()) |k| try body_refs[owner].put(arena, k.*, {});
+    }
+
+    var global_syms: StrMap(StrMap(void)) = .empty;
+    for (globals.items) |g| try global_syms.put(arena, g.nm, g.syms);
+
+    for (body_refs) |*br| {
+        var extra: std.ArrayList([]const u8) = .empty;
+        var rit = br.keyIterator();
+        while (rit.next()) |sym_ptr| {
+            if (global_syms.getPtr(sym_ptr.*)) |gs| {
+                var git = gs.keyIterator();
+                while (git.next()) |k| try extra.append(arena, k.*);
+            }
         }
+        for (extra.items) |k| try br.put(arena, k, {});
     }
 
     const reached = try arena.alloc(bool, bodies.items.len);

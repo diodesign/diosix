@@ -59,6 +59,7 @@ pub export fn proof_pcpu_cap_full_u32_safety() void {
 pub export fn proof_pcpu_cap_bounds_and_monotonic() void {
     const a = ziguard.anyRange(u32, 0, 1023);
     const b = ziguard.anyRange(u32, 0, 1023);
+    // ASSUME(precondition): Order the symbolic pair so a <= b for monotonicity.
     ziguard.assume(a <= b);
 
     const cap_a = sbi.maxChildPcpuPctFor(a);
@@ -93,6 +94,7 @@ pub export fn proof_pcpu_cap_high_u32_boundary() void {
     const hi: u32 = std.math.maxInt(u32);
     const a = ziguard.anyRange(u32, lo, hi);
     const b = ziguard.anyRange(u32, lo, hi);
+    // ASSUME(precondition): Order the high-u32 pair so a <= b for monotonicity.
     ziguard.assume(a <= b);
 
     const cap_a = sbi.maxChildPcpuPctFor(a);

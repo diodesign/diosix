@@ -24,6 +24,8 @@ pub export fn proof_pcpu_induction_base() void {
         .committed_pct = p_com,
         .delegated_pct = p_del,
     };
+    // ASSUME(precondition): Inductive hypothesis assumes parent holds node
+    // invariant before granting an initial child.
     ziguard.assume(pcpu.satisfiesNodeInvariant(parent));
 
     const snap = parent;
@@ -86,6 +88,8 @@ pub export fn proof_pcpu_delegate_step_inductive() void {
         .committed_pct = c_com,
         .delegated_pct = c_del,
     };
+    // ASSUME(precondition): Inductive hypothesis assumes the parent-child edge
+    // invariant holds before delegateChild.
     ziguard.assume(pcpu.satisfiesEdgeInvariant(parent, child, other));
 
     const p_before = parent;
@@ -143,6 +147,8 @@ pub export fn proof_pcpu_reduce_self_and_reclaim_inductive() void {
         .committed_pct = c_com,
         .delegated_pct = c_del,
     };
+    // ASSUME(precondition): Inductive hypothesis assumes the parent-child edge
+    // invariant holds before reduceSelf and reclaimChild.
     ziguard.assume(pcpu.satisfiesEdgeInvariant(parent, child, other));
 
     const c_before = child;
@@ -190,7 +196,9 @@ pub export fn proof_pcpu_failover_conservation_inductive() void {
     const sib_com = ziguard.anyRange(u32, 0, 90);
     const other_rest = ziguard.anyRange(u32, 0, 90);
 
+    // ASSUME(precondition): Standby edge invariant keeps quota <= committed.
     ziguard.assume(stby_quota <= stby_com);
+    // ASSUME(precondition): Old root delegated shares stay within the 90% cap.
     ziguard.assume(stby_com + sib_com + other_rest <= 90);
     old_root.delegated_pct = stby_com + sib_com + other_rest;
 
@@ -199,6 +207,8 @@ pub export fn proof_pcpu_failover_conservation_inductive() void {
         .committed_pct = stby_com,
         .delegated_pct = stby_del,
     };
+    // ASSUME(precondition): Inductive hypothesis assumes standby satisfies the
+    // node invariant before promotion.
     ziguard.assume(pcpu.satisfiesNodeInvariant(standby));
 
     const sibling = pcpu.PcpuNode{

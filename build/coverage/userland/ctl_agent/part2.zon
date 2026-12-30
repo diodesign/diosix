@@ -1,0 +1,347 @@
+// Verification coverage ledger entries for userland/ctl_agent/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/trusted_file.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-grant",
+            "ctl-broker-policy-hold",
+            "ctl-broker-policy-spawn-caps",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-broker-policy-spawn-quota",
+        },
+        .covered_fns = .{"extractAllowedCatalogImageBasename"},
+        .deferred_fns = .{
+            .{
+                .name = "isUntrustedOrAgentPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "openOwnedForUid",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "openRootOwned",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readOwnedForUidAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readRootOwnedAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readRootPinnedPrincipalKey",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "writeOwnedAtomicForUid",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "writeRootOwnedAtomic",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "verifyCatalogImageFile",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/types.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Lifecycle broker wire routes, strict request schemas, and error types deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/vm.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root lifecycle broker VM reconcile, stop, and containment hold handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/vm/control.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root lifecycle broker quota grant and child control RPC handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/vm/spawn.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root lifecycle broker VM spawn handler and replica-down alert gate deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Interactive SSH agent chat and skill inspection CLI commands deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/board.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Untrusted board event sanitization and framing for operator chat context deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/compact.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Structured chat history store and constraint-pinned rolling compaction deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/context.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Grounded operator chat context assembly, rolling history, and skill lookup deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/editor.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Interactive chat line buffer editing, history ring, and slash-command completion logic for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/render.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Supervisor status card and chat markdown formatting logic for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/tools.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Interactive chat tool execution for read-only inspection and gated operations deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/tools/inspect.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Read-only chat inspection wrapper over broker command classification deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/tui.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/chat/turn.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Multi-turn chat directive prefix detection and streaming prose state machine for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/config.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-grant",
+            "ctl-broker-policy-hold",
+            "ctl-broker-policy-spawn-caps",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-broker-policy-spawn-quota",
+        },
+        .covered_fns = .{"parseThinkingLevel"},
+        .deferred_fns = .{
+            .{
+                .name = "ModelReason.label",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "TierSpec.model",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "TierSpec.replacedModel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.initDefaults",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.model",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.tierModel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.tierReason",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.tierSpec",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.computeCostMicros",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.endpoint",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.apiKey",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.allowedExecBins",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.isExecBinAllowed",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentConfig.stewardModels",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveProvider",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadBaseAgentConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadAgentConfigNoSecretsAtPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadAgentConfigNoSecrets",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadAgentConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/config/byom.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Model catalog discovery, thinking-tier remapping, and cost caching deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/config/byom/cache.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Model catalog cache fingerprinting, TOML safety checks, and cached pricing validation for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/config/creds.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Credential input file parsing and root gateway secret serialization deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/config/parser.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "TOML, secret file, and environment parsers for autonomous agent configuration deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/daemon.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/daemon/doas.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/daemon/fs.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/fence.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Bidirectional containment hold, quarantine fencing, and release CLI handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/fence/store.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Containment hold mode parsing, monotonic sequence enforcement, and caller mode resolution for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/fence/wipe.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Self-wipe directive timestamp extraction and validation for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/kv_service.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Local key-value service peer authorization, key and value sanitization, and bind policy for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/gateway.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Inference gateway server handlers for inference and quota endpoints deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/gateway/backend.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Inference gateway backend dispatch and upstream client routing deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/gateway/catalog.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Upstream model provider catalog URL derivation and response parsing for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/gateway/diversity.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Steward model diversity selector preventing single-model monoculture deferred to Stage 2",
+    },
+}

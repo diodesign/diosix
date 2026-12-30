@@ -1,0 +1,113 @@
+// Verification coverage ledger entries for hypervisor/interface.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/interface/lib.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Shared ABI root re-export module whose submodules are already proved",
+    },
+    .{
+        .path = "hypervisor/interface/sbi.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"interface-quota"},
+        .covered_fns = .{
+            "maxChildPcpuPctFor",
+            "minRetainedPcpuPct",
+        },
+    },
+    .{
+        .path = "hypervisor/interface/sbi/children.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "libdiosix-abi",
+            "libdiosix-c-abi-ctrl",
+            "libdiosix-c-abi-gates",
+        },
+        .pure_types = true,
+    },
+    .{
+        .path = "hypervisor/interface/sbi/containment.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"interface-containment"},
+        .covered_fns = .{"ContainmentArgs.effectiveMode"},
+    },
+    .{
+        .path = "hypervisor/interface/sbi/governance.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"interface-governance"},
+        .covered_fns = .{
+            "packRatifyCharterArg",
+            "unpackRatifyCharterArg",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "buildMissionSignMessageInto",
+                .reason = "ABI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildMissionSignMessage",
+                .reason = "ABI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hashMissionProposalInto",
+                .reason = "ABI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hashMissionProposal",
+                .reason = "ABI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/interface/sbi/passthrough.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-bootargs",
+            "ctl-vm-passthrough",
+            "ctl-vm-run-flags",
+            "libdiosix-abi",
+            "mmode-child-mem-aperture",
+            "mmode-child-mem-revoke",
+        },
+        .pure_types = true,
+    },
+    .{
+        .path = "hypervisor/interface/sbi/snapshot.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-snapshot"},
+        .pure_types = true,
+    },
+    .{
+        .path = "hypervisor/interface/elf.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-detect",
+            "guest-shim-elf-header",
+            "guest-shim-elf-segments",
+            "mmode-loader",
+        },
+        .pure_types = true,
+    },
+    .{
+        .path = "hypervisor/interface/riscv.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"interface-containment"},
+        .covered_fns = .{"toCause"},
+    },
+    .{
+        .path = "proofs/interface/governance.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/interface/containment.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/interface/quota.zig",
+        .disposition = .proof_harness,
+    },
+}

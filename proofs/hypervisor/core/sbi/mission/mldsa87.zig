@@ -12,6 +12,8 @@ pub const panic = ziguard.panic;
 pub export fn proof_mldsa87_modular_reduction_bounds() void {
     // 1. Montgomery reduction bounds over full valid domain x < Q * 2^32.
     const x = ziguard.any(u64);
+    // ASSUME(precondition): FIPS 204 Montgomery reduction requires x < Q * 2^32
+    // for every product of bounded polynomial coefficients.
     ziguard.assume(x < (@as(u64, mldsa.Q) << 32));
     const r = mldsa.montReduceLe2Q(x);
     ziguard.assert(

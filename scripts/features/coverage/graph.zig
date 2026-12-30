@@ -156,33 +156,49 @@ fn buildScopedEnvAndSkips(
         }
     }
 
+    const ConstDecl = struct {
+        node: NodeIdx,
+        tok: Ast.TokenIndex,
+        nm: []const u8,
+        init: NodeIdx,
+        sp: TokenSpan,
+    };
+    var const_decls: std.ArrayList(ConstDecl) = .empty;
+    for (0..tree.nodes.len) |raw_idx| {
+        const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
+        const tok = tree.firstToken(node);
+        if (inSpans(base_skip, tok)) continue;
+        const vd = tree.fullVarDecl(node) orelse continue;
+        if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
+        const init = vd.ast.init_node.unwrap() orelse continue;
+        try const_decls.append(arena, .{
+            .node = node,
+            .tok = tok,
+            .nm = tree.tokenSlice(vd.ast.mut_token + 1),
+            .init = init,
+            .sp = env.enclosingScope(tok),
+        });
+    }
+
     var pass: usize = 0;
     while (pass < 16) : (pass += 1) {
         var changed = false;
-        for (0..tree.nodes.len) |raw_idx| {
-            const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
-            const tok = tree.firstToken(node);
-            if (inSpans(base_skip, tok)) continue;
-            const vd = tree.fullVarDecl(node) orelse continue;
-            if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
-            const nm = tree.tokenSlice(vd.ast.mut_token + 1);
-            const sp = env.enclosingScope(tok);
-            if (env.hasAt(nm, sp)) continue;
-            const init = vd.ast.init_node.unwrap() orelse continue;
+        for (const_decls.items) |cd| {
+            if (env.hasAt(cd.nm, cd.sp)) continue;
             switch (try resolver.evalModExpr(
                 tree,
-                init,
+                cd.init,
                 &env,
-                tok,
+                cd.tok,
                 is_pf,
                 cur,
             )) {
                 .module => |m| {
-                    try env.put(nm, sp, .{ .module = m });
+                    try env.put(cd.nm, cd.sp, .{ .module = m });
                     changed = true;
                 },
                 .decl_in => |d| {
-                    try env.put(nm, sp, .{ .decl = d });
+                    try env.put(cd.nm, cd.sp, .{ .decl = d });
                     changed = true;
                 },
                 .not_found => {},
@@ -197,17 +213,18 @@ fn buildScopedEnvAndSkips(
     // Skip ALL `const` alias declarations (both private and `pub`, both
     // top-level and container-nested) so unused aliases never mark reach.
     try all_skip.appendSlice(arena, base_skip);
-    for (0..tree.nodes.len) |raw_idx| {
-        const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
-        const tok = tree.firstToken(node);
-        if (inSpans(base_skip, tok)) continue;
-        const vd = tree.fullVarDecl(node) orelse continue;
-        if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
-        const init = vd.ast.init_node.unwrap() orelse continue;
-        switch (try resolver.evalModExpr(tree, init, &env, tok, is_pf, cur)) {
+    for (const_decls.items) |cd| {
+        switch (try resolver.evalModExpr(
+            tree,
+            cd.init,
+            &env,
+            cd.tok,
+            is_pf,
+            cur,
+        )) {
             .module, .decl_in => try all_skip.append(arena, .{
-                .first = tok,
-                .last = tree.lastToken(node),
+                .first = cd.tok,
+                .last = tree.lastToken(cd.node),
             }),
             .not_found => {},
         }

@@ -148,7 +148,6 @@ pub fn verifyProofModel(
     manifest: FeatureManifest,
     proofs_manifest: ProofsManifest,
     proof_sources: *const StrMap([:0]const u8),
-    enforce_assume_tags: bool,
     assume_by_file: ?*StrMap(ast.AssumeCounts),
 ) ![][]const u8 {
     var errors: ErrList = .empty;
@@ -217,7 +216,6 @@ pub fn verifyProofModel(
             s,
             f_path,
             is_model,
-            enforce_assume_tags,
             src,
         );
         try scans.put(arena, f_path, scan);
@@ -303,7 +301,6 @@ pub fn verifyWorkspace(
     io: std.Io,
     manifest: FeatureManifest,
     proofs_manifest: ProofsManifest,
-    enforce_assume_tags: bool,
 ) !StrMap(ast.AssumeCounts) {
     var sources: StrMap([:0]const u8) = .empty;
     const pr = manifest.proofs_root;
@@ -354,7 +351,6 @@ pub fn verifyWorkspace(
         manifest,
         proofs_manifest,
         &sources,
-        enforce_assume_tags,
         &assume_by_file,
     );
     const prod_errs =

@@ -307,7 +307,6 @@ pub fn scanProofAst(
     s: Sink,
     path: []const u8,
     is_model: bool,
-    enforce_assume_tags: bool,
     source: [:0]const u8,
 ) !FileScan {
     var res: FileScan = .{};
@@ -470,7 +469,6 @@ pub fn scanProofAst(
                 node,
                 s,
                 path,
-                enforce_assume_tags,
                 &used_tag_lines,
                 &res.assume_counts,
             );

@@ -116,7 +116,9 @@ pub export fn proof_swarm_rate_limiter_isolation() void {
     const ip_a = ziguard.any(u32);
     const ip_b = ziguard.any(u32);
     const ip_c = ziguard.any(u32);
+    // ASSUME(precondition): Non-zero IPv4 values mark occupied limiter slots.
     ziguard.assume(ip_a != 0 and ip_b != 0 and ip_c != 0);
+    // ASSUME(precondition): Distinct client IPs isolate per-IP eviction checks.
     ziguard.assume(ip_a != ip_b and ip_a != ip_c and ip_b != ip_c);
 
     const t0 = ziguard.any(i64);

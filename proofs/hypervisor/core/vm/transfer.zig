@@ -277,6 +277,8 @@ pub export fn proof_copy_cross_page_roundtrip() void {
     inline for (0..2) |i| src[i] = ziguard.any(u8);
     const len = ziguard.anyRange(usize, 1, 2);
     const start_off = ziguard.anyRange(usize, 1, 3);
+    // ASSUME(bound): Cap transfer inside the 4-byte cross-page window between
+    // guard bytes for CBMC tractability; larger spans remain outside.
     ziguard.assume(start_off + len <= 5);
 
     const xfer_gpa = GUEST_GPA_BASE + PAGE_SIZE - 3 + start_off;

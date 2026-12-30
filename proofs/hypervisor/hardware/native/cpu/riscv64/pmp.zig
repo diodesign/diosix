@@ -103,8 +103,11 @@ pub export fn proof_pmp_hmode_shield_end_to_end() void {
     const clint_base = anyAligned56();
     const addr: usize = ziguard.any(u56);
 
+    // ASSUME(precondition): RV64 56-bit physical HV span fits below TOR top.
     ziguard.assume(hv_base <= encode.MAX_PMP_TOR_TOP - PROOF_HV_SIZE);
+    // ASSUME(precondition): RV64 56-bit physical UART span fits below TOR top.
     ziguard.assume(uart_base <= encode.MAX_PMP_TOR_TOP - PROOF_UART_SIZE);
+    // ASSUME(precondition): RV64 56-bit physical CLINT span fits below TOR top.
     ziguard.assume(clint_base <= encode.MAX_PMP_TOR_TOP - PROOF_CLINT_SIZE);
 
     var s_regs: [encode.MAX_REGIONS]encode.Region = undefined;
@@ -155,8 +158,11 @@ pub export fn proof_pmp_hmode_shield_optional_spans() void {
     const opt_uart = ziguard.any(bool);
     const opt_clint = ziguard.any(bool);
 
+    // ASSUME(precondition): Valid RV64 HV span fits below 56-bit TOR top.
     ziguard.assume(hv_base <= encode.MAX_PMP_TOR_TOP - PROOF_HV_SIZE);
+    // ASSUME(precondition): Valid RV64 UART span fits below 56-bit TOR top.
     ziguard.assume(uart_base <= encode.MAX_PMP_TOR_TOP - PROOF_UART_SIZE);
+    // ASSUME(precondition): Valid RV64 CLINT span fits below 56-bit TOR top.
     ziguard.assume(clint_base <= encode.MAX_PMP_TOR_TOP - PROOF_CLINT_SIZE);
 
     var opt_regs: [encode.MAX_REGIONS]encode.Region = undefined;
@@ -240,7 +246,9 @@ pub export fn proof_pmp_deny_before_allow_symbolic_sizes() void {
     const s1 = anyNonZeroAligned56();
     const addr: usize = ziguard.any(u56);
 
+    // ASSUME(precondition): First deny span fits within 56-bit RV64 TOR space.
     ziguard.assume(s0 <= encode.MAX_PMP_TOR_TOP - b0);
+    // ASSUME(precondition): Second deny span fits within 56-bit RV64 TOR space.
     ziguard.assume(s1 <= encode.MAX_PMP_TOR_TOP - b1);
 
     const regs = [_]encode.Region{
@@ -284,7 +292,9 @@ pub export fn proof_pmp_fallback_deny_all() void {
     const guest_size = anyNonZeroAligned56();
     const addr: usize = ziguard.any(u56);
 
+    // ASSUME(precondition): Hypervisor span fits within 56-bit RV64 TOR space.
     ziguard.assume(hv_size <= encode.MAX_PMP_TOR_TOP - hv_base);
+    // ASSUME(precondition): Guest RAM span fits within 56-bit RV64 TOR space.
     ziguard.assume(guest_size <= encode.MAX_PMP_TOR_TOP - guest_base);
 
     const fb_regs = [_]encode.Region{

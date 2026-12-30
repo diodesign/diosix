@@ -1,0 +1,288 @@
+// Verification coverage ledger entries for hypervisor/mmode_core/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/entry.s",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "M-mode boot assembly entry sequence; Stage-3 Sail RISC-V instruction set architecture target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/consts.s",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "M-mode assembly memory layout and offset constants; Stage-3 Sail instruction set architecture target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/linker.ld",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "M-mode hypervisor ELF linker script; Stage-3 binary section audit target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/util.s",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "Low-level 64-bit RISC-V assembly utilities; Stage-3 Sail instruction set architecture target",
+    },
+    .{
+        .path = "hypervisor/main.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode hypervisor entry point and primary initialization orchestration deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/metadata.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Compile-time build metadata symbols exported for hypervisor telemetry deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/status.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-status-format",
+            "mmode-status-policy",
+        },
+        .covered_fns = .{
+            "computeIntervalTicks",
+            "clampDeadline",
+            "totalVcpus",
+            "formatMem",
+            "formatStatusLine",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "init",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "nextDeadlineTicks",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "clampTimer",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "collectSnapshot",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "maybeEmit",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "boot/banner.txt",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "boot/hypervisor.conf",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "proofs/hypervisor/core/status.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/hardware/native/discovery.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hardware platform probing and device tree discovery layer deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/fdt.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-fdt-header",
+            "mmode-fdt-hwinfo",
+            "mmode-fdt-node",
+        },
+        .covered_fns = .{
+            "parseHeader",
+            "parseHardwareInfo",
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/fdt/node.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-fdt-header",
+            "mmode-fdt-hwinfo",
+            "mmode-fdt-node",
+        },
+        .covered_fns = .{
+            "readU32Be",
+            "PendingNode.begin",
+            "PendingNode.parseTuples",
+            "PendingNode.parsePlicInterruptsExtended",
+            "addRegion",
+            "finalizeNode",
+            "applyProp",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "PendingNode.applyCompat",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/dt.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Structured device tree node representation and query engine deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/dt/blob.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-fdt-header",
+            "mmode-fdt-hwinfo",
+            "mmode-fdt-node",
+        },
+        .covered_fns = .{
+            "DeviceTreeBlob.compatibilityCheck",
+            "DeviceTreeBlob.init",
+            "DeviceTreeBlob.deinit",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "DeviceTreeBlob.parse",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/dt/prop.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-dt-prop",
+            "mmode-fdt-header",
+            "mmode-fdt-hwinfo",
+            "mmode-fdt-node",
+        },
+        .covered_fns = .{
+            "alignToNextU32",
+            "alignUpU32",
+            "isAlignedU32",
+            "readU32",
+            "readBeU32",
+            "readBeU64",
+            "countChar",
+            "ByteWriter.init",
+            "ByteWriter.ensureCapacity",
+            "ByteWriter.addU32",
+            "ByteWriter.addU64",
+            "ByteWriter.addU8",
+            "ByteWriter.padToU32",
+            "ByteWriter.alterU32",
+            "DeviceTreeProperty.size",
+            "DeviceTreeProperty.fromU32",
+            "DeviceTreeProperty.fromMultiU32",
+            "DeviceTreeProperty.fromMultiU64",
+            "DeviceTreeProperty.asU32",
+            "DeviceTreeProperty.asMultiU32",
+            "DeviceTreeProperty.asMultiU64",
+            "DeviceTreeProperty.asText",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ByteWriter.addBytes",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ByteWriter.addNullTermString",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ByteWriter.offset32",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ByteWriter.toOwnedSlice",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "DeviceTreeProperty.deinitProp",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "DeviceTreeProperty.fromBytes",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "DeviceTreeProperty.fromText",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ByteWriter.deinit",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/dt/serialize.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Device tree binary blob serializer deferred to Stage 2",
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/fdt.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/dt/prop.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/mod.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "RISC-V architecture state, CPU context layout, feature auditing, and power helpers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/csr.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "Inline M-mode and H-mode control-register wrappers; Stage-3 Sail instruction set architecture target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/csr/guest.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "Inline virtual and physical supervisor control-register wrappers; Stage-3 Sail target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/csr/hmode.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "Inline hypervisor-extension control-register and virtual load wrappers; Stage-3 Sail target",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint.s",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "M-mode trap-entry register save and restore assembly; Stage-3 Sail instruction set architecture target",
+    },
+}

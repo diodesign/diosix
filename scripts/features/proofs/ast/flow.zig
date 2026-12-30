@@ -274,7 +274,6 @@ fn scanForTest(arena: Allocator, src: [:0]const u8) ![][]const u8 {
         s,
         "proofs/helper_test.zig",
         false,
-        false,
         src,
     );
     return errs.items;
@@ -289,7 +288,10 @@ test "flow: legal assume-helper before cover passes" {
     const errs = try scanForTest(arena,
         \\const ziguard = @import("ziguard");
         \\pub const panic = ziguard.panic;
-        \\fn constrain(x: u8) void { ziguard.assume(x < 10); }
+        \\fn constrain(x: u8) void {
+        \\    // ASSUME(bound): cap x below 10.
+        \\    ziguard.assume(x < 10);
+        \\}
         \\fn constrainWrap(x: u8) void { constrain(x); }
         \\fn witness(x: u8) void { ziguard.cover(x == 5); }
         \\pub export fn proof_ok() void {
@@ -306,115 +308,186 @@ test "flow: rejects helper assume-after-cover and transitive traps" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const bad_cases = [_][:0]const u8{
-        // Direct assume-after-cover inside helper function itself.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn badHelper(x: u8) void {
-        \\    ziguard.cover(x == 1);
-        \\    ziguard.assume(x < 10);
-        \\}
-        \\pub export fn proof_a() void { badHelper(ziguard.any(u8)); }
-        ,
-        // Harness calls assuming helper after direct ziguard.cover.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn constrain(x: u8) void { ziguard.assume(x < 10); }
-        \\pub export fn proof_a() void {
-        \\    const x = ziguard.any(u8);
-        \\    ziguard.cover(x == 1);
-        \\    constrain(x);
-        \\}
-        ,
-        // Harness calls transitive assuming helper after covering helper.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn innerAssume(x: u8) void { ziguard.assume(x < 10); }
-        \\fn outerAssume(x: u8) void { innerAssume(x); }
-        \\fn innerCover(x: u8) void { ziguard.cover(x == 1); }
-        \\fn outerCover(x: u8) void { innerCover(x); }
-        \\pub export fn proof_a() void {
-        \\    const x = ziguard.any(u8);
-        \\    outerCover(x);
-        \\    (outerAssume)(x);
-        \\}
-        ,
-        // Helper calls assuming helper after covering helper.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn doAssume(x: u8) void { ziguard.assume(x < 10); }
-        \\fn doCover(x: u8) void { ziguard.cover(x == 1); }
-        \\fn combo(x: u8) void {
-        \\    doCover(x);
-        \\    doAssume(x);
-        \\}
-        \\pub export fn proof_a() void { combo(ziguard.any(u8)); }
-        ,
-        // Nested struct container helper assumes after cover.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\const H = struct {
-        \\    fn constrain(x: u8) void { ziguard.assume(x < 10); }
-        \\};
-        \\pub export fn proof_a() void {
-        \\    const x = ziguard.any(u8);
-        \\    ziguard.cover(x == 1);
-        \\    H.constrain(x);
-        \\}
-        ,
-        // Local function alias and @call assume-after-cover bypasses.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn constrain(x: u8) void { ziguard.assume(x < 10); }
-        \\pub export fn proof_a() void {
-        \\    const h = constrain;
-        \\    const x = ziguard.any(u8);
-        \\    ziguard.cover(x == 1);
-        \\    @call(.auto, h, .{x});
-        \\}
-        ,
-        // Loop combining assume before cover (iteration 2 assumes after cover).
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\pub export fn proof_a() void {
-        \\    for (0..2) |_| {
-        \\        const x = ziguard.any(u8);
-        \\        ziguard.assume(x < 10);
-        \\        ziguard.cover(x == 1);
-        \\    }
-        \\}
-        ,
-        // Direct assume inside defer runs after cover at scope exit.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\pub export fn proof_a() void {
-        \\    const x = ziguard.any(u8);
-        \\    defer ziguard.assume(x < 10);
-        \\    ziguard.cover(x == 1);
-        \\}
-        ,
-        // Transitive assuming helper inside defer runs after cover.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn helper(x: u8) void { ziguard.assume(x < 10); }
-        \\pub export fn proof_a() void {
-        \\    const x = ziguard.any(u8);
-        \\    defer helper(x);
-        \\    ziguard.cover(x == 1);
-        \\}
-        ,
-        // Direct assume inside errdefer with cover.
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\fn inner(x: u8) !void {
-        \\    errdefer ziguard.assume(x < 10);
-        \\    ziguard.cover(x == 1);
-        \\}
-        \\pub export fn proof_a() void { inner(ziguard.any(u8)) catch {}; }
-        ,
+    const Case = struct {
+        src: [:0]const u8,
+        want: []const u8,
     };
-    for (bad_cases) |src| {
-        const errs = try scanForTest(arena, src);
-        try std.testing.expect(errs.len >= 1);
+    const bad_cases = [_]Case{
+        .{
+            // Direct assume-after-cover inside helper function itself.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn badHelper(x: u8) void {
+            \\    ziguard.cover(x == 1);
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\pub export fn proof_a() void { badHelper(ziguard.any(u8)); }
+            ,
+        },
+        .{
+            // Harness calls assuming helper after direct ziguard.cover.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn constrain(x: u8) void {
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\pub export fn proof_a() void {
+            \\    const x = ziguard.any(u8);
+            \\    ziguard.cover(x == 1);
+            \\    constrain(x);
+            \\}
+            ,
+        },
+        .{
+            // Harness calls transitive assuming helper after covering helper.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn innerAssume(x: u8) void {
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\fn outerAssume(x: u8) void { innerAssume(x); }
+            \\fn innerCover(x: u8) void { ziguard.cover(x == 1); }
+            \\fn outerCover(x: u8) void { innerCover(x); }
+            \\pub export fn proof_a() void {
+            \\    const x = ziguard.any(u8);
+            \\    outerCover(x);
+            \\    (outerAssume)(x);
+            \\}
+            ,
+        },
+        .{
+            // Helper calls assuming helper after covering helper.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn doAssume(x: u8) void {
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\fn doCover(x: u8) void { ziguard.cover(x == 1); }
+            \\fn combo(x: u8) void {
+            \\    doCover(x);
+            \\    doAssume(x);
+            \\}
+            \\pub export fn proof_a() void { combo(ziguard.any(u8)); }
+            ,
+        },
+        .{
+            // Nested struct container helper assumes after cover.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\const H = struct {
+            \\    fn constrain(x: u8) void {
+            \\        // ASSUME(bound): Test bound.
+            \\        ziguard.assume(x < 10);
+            \\    }
+            \\};
+            \\pub export fn proof_a() void {
+            \\    const x = ziguard.any(u8);
+            \\    ziguard.cover(x == 1);
+            \\    H.constrain(x);
+            \\}
+            ,
+        },
+        .{
+            // Local function alias and @call assume-after-cover bypasses.
+            .want = "assumes after cover",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn constrain(x: u8) void {
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\pub export fn proof_a() void {
+            \\    const h = constrain;
+            \\    const x = ziguard.any(u8);
+            \\    ziguard.cover(x == 1);
+            \\    @call(.auto, h, .{x});
+            \\}
+            ,
+        },
+        .{
+            // Loop combining assume before cover.
+            .want = "combines assume and cover inside loop",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\pub export fn proof_a() void {
+            \\    for (0..2) |_| {
+            \\        const x = ziguard.any(u8);
+            \\        // ASSUME(bound): Test bound.
+            \\        ziguard.assume(x < 10);
+            \\        ziguard.cover(x == 1);
+            \\    }
+            \\}
+            ,
+        },
+        .{
+            // Direct assume inside defer runs after cover at scope exit.
+            .want = "assumes inside defer/errdefer",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\pub export fn proof_a() void {
+            \\    const x = ziguard.any(u8);
+            \\    defer {
+            \\        // ASSUME(bound): Test bound.
+            \\        ziguard.assume(x < 10);
+            \\    }
+            \\    ziguard.cover(x == 1);
+            \\}
+            ,
+        },
+        .{
+            // Transitive assuming helper inside defer runs after cover.
+            .want = "assumes inside defer/errdefer",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn helper(x: u8) void {
+            \\    // ASSUME(bound): Test bound.
+            \\    ziguard.assume(x < 10);
+            \\}
+            \\pub export fn proof_a() void {
+            \\    const x = ziguard.any(u8);
+            \\    defer helper(x);
+            \\    ziguard.cover(x == 1);
+            \\}
+            ,
+        },
+        .{
+            // Direct assume inside errdefer with cover.
+            .want = "assumes inside defer/errdefer",
+            .src =
+            \\const ziguard = @import("ziguard");
+            \\pub const panic = ziguard.panic;
+            \\fn inner(x: u8) !void {
+            \\    errdefer {
+            \\        // ASSUME(bound): Test bound.
+            \\        ziguard.assume(x < 10);
+            \\    }
+            \\    ziguard.cover(x == 1);
+            \\}
+            \\pub export fn proof_a() void { inner(ziguard.any(u8)) catch {}; }
+            ,
+        },
+    };
+    for (bad_cases) |tc| {
+        const errs = try scanForTest(arena, tc.src);
+        try std.testing.expectEqual(@as(usize, 1), errs.len);
+        try std.testing.expect(std.mem.indexOf(u8, errs[0], tc.want) != null);
     }
 }

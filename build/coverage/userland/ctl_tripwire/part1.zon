@@ -1,0 +1,339 @@
+// Verification coverage ledger entries for userland/ctl_tripwire/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/tripwire.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Host and guest tripwire, honeytoken, emergency stop, and integrity CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/andon.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-andon",
+            "ctl-tripwire-rate-limit",
+        },
+        .covered_fns = .{
+            "trapKindFromCode",
+            "securityTrapWaitFlags",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "triggerAndonCord",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "triggerAndonCordAtPaths",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "pollAndActOnMmodeTraps",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/andon/forensics.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/andon/ledger.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/andon/ledger_rotate.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Emergency stop ledger rotation, anchor line parsing, and message authentication code verification for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/andon/rate_limit.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-andon",
+            "ctl-tripwire-rate-limit",
+        },
+        .covered_fns = .{"BoundedPerCidRateLimiter.checkUnlocked"},
+        .deferred_fns = .{
+            .{
+                .name = "BoundedPerCidRateLimiter.checkAt",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoundedPerCidRateLimiter.loadFromText",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoundedPerCidRateLimiter.formatTextAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "checkPersistedAt",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "checkNonJailRateLimit",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/canary.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{"parseCanaryCidSyntax"},
+        .deferred_fns = .{
+            .{
+                .name = "mintChildCanaryTokenWithNonce",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "mintActiveChildCanaryTokenAtDir",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyCanaryTokenWithNonce",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyActiveCanaryTokenAtDir",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "findCanaryTokenInSlice",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "findVerifiedCanaryInSlice",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "deriveDecoySshMarkerB64",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "deriveCanaryVaultHost",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatMaintEnvAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatDecoySshKeyAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "stageChildCanaries",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractManifestToken",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadSecretIntoAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "ensureSecretIntoAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "initGuestCanaryFiles",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/canary/nonce.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Per-VM cryptographically random spawn nonces for active honeytoken attribution deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/decoy.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/decoy/deploy.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Router-chained decoy VM provisioning CLI handler deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/decoy/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{
+            "isValidServiceName",
+            "isKnownDecoyPort",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "validateDecoyReportCeiling",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "isDecoyEvidenceCorroborated",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveDecoyArpCid",
+                .reason = "Pure neighbor table parser mapping decoy peers to guest IDs deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "registerDecoyAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "unregisterDecoyAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "unregisterDecoyCid",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isRegisteredDecoyAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "handleParentDecoyReport",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/fim.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "In-VM SHA-384 file integrity monitoring, listener audit, and self-defense logic deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/fim/alert.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Cooperative guest file integrity alerting and periodic check helper deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/fim/ports.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{"classifyManifestPortRole"},
+        .deferred_fns = .{
+            .{
+                .name = "loadAllowedPortsForRoleAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "detectVmPortRole",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "scanProcNetFile",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "scanAllProcNetTables",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/fim/scan.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{
+            "isImdsPath",
+            "isDecoyPath",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "hasImdsHostHeader",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "wouldTrapRequest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "interceptHttpRequestWithScope",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "interceptHttpRequest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "writeForbiddenJson",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "writeServiceUnavailableJson",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "scanSlicesForCanary",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "recordCanaryTrapAction",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "interceptBoardRequest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "recordSwarmBridgeProbe",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+}

@@ -1,0 +1,315 @@
+// Verification coverage ledger entries for infra/build/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "build.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build.zig.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/layout.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/build.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/guests.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/build_rootvm.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/assemble_alpine_rootfs.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/extract_iso_apks.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/buildroot_common.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/harden_buildroot_rootfs.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "boot/riscv64-linux-node.config",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/riscv64-linux-cli.config",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/riscv32-linux-minimal.config",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/dropbear-localoptions.h",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/patches/dropbear/0001-respect-localoptions-ecc-256.patch",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-rootvm-hardware.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-hardening.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-cli.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-minimal.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-riscv32.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "boot/linux-sbi-console.fragment",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "scripts/qemu.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/run_qemu_ssh.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/run_swarm.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/child_console.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/swarm_harness.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/create_storage_disk.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/make_live_image.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/package_release.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/setup_swtpm.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/features.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/features/hypervisor.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/features/emulation.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/features/userland.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/features/infra.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/model.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/proofs/ast.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs/ast/assume.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs/ast/flow.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs/ast/prod.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/proofs/ast/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/proofs/ast/tests/escape.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/proofs/ast/whitelist.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/model.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/graph.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/graph/active.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/graph/ast_cache.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/graph/resolve.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/graph/scope.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/fns.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/fns/extract.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/fns/resolve.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/fns/scope.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/verify.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/verify/rules.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/render.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/coverage/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/coverage/tests/traps.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/coverage/tests/hardening.zig",
+        .disposition = .test_or_support,
+    },
+}

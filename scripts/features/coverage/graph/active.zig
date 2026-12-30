@@ -84,33 +84,47 @@ fn collectMethodsInSpan(
     }
 }
 
-fn scanSpanSymbols(
+const SymHit = struct {
+    tok: Ast.TokenIndex,
+    sym: []const u8,
+};
+
+fn collectAllSymHits(
     arena: Allocator,
     tree: *const Ast,
-    sp: TokenSpan,
     skip_spans: []const TokenSpan,
+) ![]const SymHit {
+    var hits: std.ArrayList(SymHit) = .empty;
+    for (0..tree.nodes.len) |raw_idx| {
+        const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
+        const sym: []const u8 = switch (tree.nodeTag(node)) {
+            .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
+            .field_access => blk: {
+                _, const ftok = tree.nodeData(node).node_and_token;
+                break :blk tree.tokenSlice(ftok);
+            },
+            else => continue,
+        };
+        const tok = tree.firstToken(node);
+        if (ast_cache.inSpans(skip_spans, tok)) continue;
+        try hits.append(arena, .{ .tok = tok, .sym = sym });
+    }
+    return hits.items;
+}
+
+fn scanSpanSymbols(
+    arena: Allocator,
+    hits: []const SymHit,
+    sp: TokenSpan,
     exclude_methods: ?[]const TokenSpan,
     active_syms: *StrMap(void),
 ) !void {
-    for (0..tree.nodes.len) |raw_idx| {
-        const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
-        const tok = tree.firstToken(node);
-        if (tok < sp.first or tok > sp.last) continue;
-        if (ast_cache.inSpans(skip_spans, tok)) continue;
+    for (hits) |h| {
+        if (h.tok < sp.first or h.tok > sp.last) continue;
         if (exclude_methods) |ex| {
-            if (ast_cache.inSpans(ex, tok)) continue;
+            if (ast_cache.inSpans(ex, h.tok)) continue;
         }
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                const s = tree.tokenSlice(tree.nodeMainToken(node));
-                try active_syms.put(arena, s, {});
-            },
-            .field_access => {
-                _, const ftok = tree.nodeData(node).node_and_token;
-                try active_syms.put(arena, tree.tokenSlice(ftok), {});
-            },
-            else => {},
-        }
+        try active_syms.put(arena, h.sym, {});
     }
 }
 
@@ -160,6 +174,8 @@ pub fn computeActiveSpans(
         );
     }
 
+    const sym_hits = try collectAllSymHits(arena, tree, skip_spans);
+
     const active_top = try arena.alloc(bool, tops.items.len);
     @memset(active_top, false);
     const active_method = try arena.alloc(bool, methods.items.len);
@@ -187,14 +203,7 @@ pub fn computeActiveSpans(
             scanned_top[idx] = true;
             changed = true;
             const ex = if (td.is_container) method_spans_all.items else null;
-            try scanSpanSymbols(
-                arena,
-                tree,
-                td.span,
-                skip_spans,
-                ex,
-                &body_syms,
-            );
+            try scanSpanSymbols(arena, sym_hits, td.span, ex, &body_syms);
         }
         for (methods.items, 0..) |m, m_idx| {
             if (!active_top[m.top_idx]) continue;
@@ -208,14 +217,7 @@ pub fn computeActiveSpans(
             if (active_method[m_idx] and !scanned_method[m_idx]) {
                 scanned_method[m_idx] = true;
                 changed = true;
-                try scanSpanSymbols(
-                    arena,
-                    tree,
-                    m.span,
-                    skip_spans,
-                    null,
-                    &body_syms,
-                );
+                try scanSpanSymbols(arena, sym_hits, m.span, null, &body_syms);
             }
         }
         // Only symbols referenced from active spans inside `cur` activate

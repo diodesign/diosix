@@ -86,6 +86,7 @@ pub export fn proof_tripwire_rate_limiter_isolation() void {
     var rl = rl_mod.BoundedPerCidRateLimiter(2, 2){};
     const cid_a = ziguard.anyRange(usize, 2, 100);
     const cid_b = ziguard.anyRange(usize, 2, 100);
+    // ASSUME(precondition): Distinct child CIDs test sibling alert isolation.
     ziguard.assume(cid_a != cid_b);
 
     const win_start = ziguard.any(i64);

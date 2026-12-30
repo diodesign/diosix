@@ -1,0 +1,365 @@
+// Verification coverage ledger entries for userland/ctl_vm.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/vm.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest VM lifecycle and resource quota CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/clone.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Snapshot-initialized VM cloning, entropy reseeding, and clone watch orchestration deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/clone/watch.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Process-ID file parsing and start-time validation for clone rekeying daemon signals for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/disk.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/run.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest VM spawn CLI orchestration and launch wiring deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/run/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-bootargs",
+            "ctl-vm-passthrough",
+            "ctl-vm-run-flags",
+        },
+        .covered_fns = .{
+            "buildRunFlags",
+            "computeDepthQuota",
+            "computeDescendantQuota",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "validateRunPolicyOpts",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildIpAutoconfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "shouldSeedIdsHeartbeatOnSpawn",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "securityFlagsFromOpts",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "applyChildPoliciesAndQuotas",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "purgeChildLifecycleState",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/run/verify.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Verified-boot SHA-384 flag parsing and guest bootloader payload digest resolution deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/run_opts.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest VM launch option parser and validation deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/stage.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest VM image and manifest staging orchestration deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/bootargs.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-bootargs",
+            "ctl-vm-passthrough",
+            "ctl-vm-run-flags",
+        },
+        .covered_fns = .{
+            "isValidRfc1123Hostname",
+            "isValidCloneId",
+            "buildRandPoolInfo",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isValidIpv4",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractManifestHeader",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "decodeHexSeed",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "mixEntropySources",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatDnsSuffixFromResolv",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatBootargs",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "readHardwareEntropySources",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "applyKernelEntropyReseed",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/fdt_expand.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Child VM device tree CPU node expansion with checked arithmetic deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/fdt_guest.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Child VM device tree initial ramdisk, verified-boot digest, and boot-argument injection deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/fdt_patch.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-fdt-patch",
+            "ctl-vm-loader-hdrs",
+            "ctl-vm-shim-offset",
+        },
+        .covered_fns = .{"scanNopSubtree"},
+        .deferred_fns = .{
+            .{
+                .name = "patchChildDtbWithExclusionsChecked",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadHostOrCustomDtb",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/info.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest VM status and telemetry inspection CLI formatter deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/install.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest installer ISO path safety checks, catalog matching, and expected digest resolution for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/restart.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/restart/media.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Pre-stop boot media and passthrough validation for guest restarts deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/restart/sidecar.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest restart sidecar path resolution and passthrough list parsing and formatting for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/restart/state.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest restart policy capture, sidecar persistence, and exact quota builder deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/console.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest serial console target resolution and detach-key sequence scanning for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/quota.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-bootargs",
+            "ctl-vm-passthrough",
+            "ctl-vm-run-flags",
+        },
+        .covered_fns = .{"resolvePcpuQuotaArg"},
+        .boundary_fns = .{
+            .{
+                .name = "persistQuotaSidecarAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdQuota",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/owned.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"ctl-personal-unbind"},
+        .covered_fns = .{"OwnedStrings.dupe"},
+        .deferred_fns = .{
+            .{
+                .name = "OwnedStrings.init",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "OwnedStrings.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "OwnedStrings.print",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/vm/passthrough.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-bootargs",
+            "ctl-vm-passthrough",
+            "ctl-vm-run-flags",
+        },
+        .covered_fns = .{
+            "parseMmioSpec",
+            "parseIrqSpec",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "applyChildPassthrough",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "configureChildPassthrough",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "reportPassthroughError",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/console.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/loader.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-fdt-patch",
+            "ctl-vm-loader-hdrs",
+            "ctl-vm-shim-offset",
+        },
+        .covered_fns = .{"detectElfArch"},
+        .deferred_fns = .{
+            .{
+                .name = "checkGuestArch",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadGuestImageViaForeignMapping",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/loader/pe.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-vm-fdt-patch",
+            "ctl-vm-loader-hdrs",
+            "ctl-vm-shim-offset",
+        },
+        .covered_fns = .{
+            "isRiscvFlatImage",
+            "isPe32PlusEfi",
+            "requiresShimBoot",
+            "computeShimPayloadOffset",
+            "writeShimHeader",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "loadFlatImageToChildRam",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "finalizeChildBootState",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/vm/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/vm/loader.zig",
+        .disposition = .proof_harness,
+    },
+}

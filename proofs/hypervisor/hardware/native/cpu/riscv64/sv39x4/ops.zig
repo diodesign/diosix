@@ -136,7 +136,9 @@ pub export fn proof_map_megapage_no_overwrite() void {
     const f1 = ziguard.any(u64);
     const f2 = ziguard.any(u64);
     const seed_l0 = ziguard.any(bool);
+    // ASSUME(precondition): Seeded megapage leaf uses valid non-reserved flags.
     ziguard.assume(sv39x4.isValidLeafFlags(f1));
+    // ASSUME(precondition): Remap request uses valid leaf flags to reach check.
     ziguard.assume(sv39x4.isValidLeafFlags(f2));
 
     const l1_hpa = window.proof.allocTablePage() catch unreachable;
@@ -241,6 +243,7 @@ pub export fn proof_unmap_page_and_split_guard() void {
     var pt = sv39x4.PageTable.init(0, 0, 0) catch unreachable;
     const idx_a = ziguard.anyRange(usize, 0, 3);
     const idx_b = ziguard.anyRange(usize, 0, 3);
+    // ASSUME(precondition): Seed two distinct L0 slots to check preservation.
     ziguard.assume(idx_a != idx_b);
     const g1 = idx_a << PAGE_SHIFT;
     const g2 = idx_b << PAGE_SHIFT;

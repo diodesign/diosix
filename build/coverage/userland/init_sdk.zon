@@ -1,0 +1,400 @@
+// Verification coverage ledger entries for userland/init_sdk.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/overlay-common/etc/diosix/catalog.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/diosix.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/edition",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/install.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/keys/.gitkeep",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/system.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/diosix/tripwire.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/group",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/init.d/S50diosix",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/init.d/S50dropbear",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/iptables.conf",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/ssl/openssl.cnf",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/issue",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/motd",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/passwd",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/etc/profile",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/usr/sbin/diosix-clone-watch",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/usr/sbin/diosix-net-reconcile",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-common/usr/sbin/diosix-stage-storage",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-swarm/etc/diosix/agent.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/etc/diosix/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/etc/diosix/constitution.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/etc/diosix/edition",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/sbin/diosix-agent-start",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-board-protocol/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-charter-and-contracts/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-incident-containment/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-quotas-and-budgets/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-self-defense/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-swarm-and-failover/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-vm-hierarchy/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-workload-provisioning/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-swarm/usr/share/diosix/skills/diosix-workload-provisioning/references/action-schemas.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "tools/overlay-personal/etc/diosix/edition",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-personal/etc/diosix/personal.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-cli/etc/diosix/guest-profile",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/overlay-cli/etc/motd",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-THIRD-PARTY",
+    },
+    .{
+        .path = "tools/libdiosix/include/diosix.h",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/libdiosix/src/children.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/libdiosix/src/containment.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/libdiosix/src/lib.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"libdiosix-abi"},
+        .covered_fns = .{
+            "checkIoctlRc",
+            "DiosixClient.getFd",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "DiosixClient.init",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.initWithPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.deinit",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.dropTrust",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.yield",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.waitEvent",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.getInfo",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.run",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.terminate",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.setQuotaWithPcpu",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.getHypervisorInfo",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.getManifest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.setManifest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.startGuest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.consoleRead",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DiosixClient.consoleWrite",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/libdiosix/src/governance.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/libdiosix/src/passthrough.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"libdiosix-abi"},
+        .covered_fns = .{"mmapErrnoToError"},
+        .boundary_fns = .{
+            .{
+                .name = "mapChildMmio",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "queryChildRam",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "mapChildMemory",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "unmapChildMemory",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "delegateChildIrq",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/libdiosix/src/snapshot.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Core C ABI marshaling bindings for the guest control library deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/children.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "C ABI marshaling bindings for entropy and direct child enumeration deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/containment.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "C ABI marshaling bindings for subtree containment controls deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/governance.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "C ABI marshaling bindings for charter, mission, and whisper governance deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/handle.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "libdiosix-c-abi-ctrl",
+            "libdiosix-c-abi-gates",
+        },
+        .covered_fns = .{
+            "packCtrl",
+            "ctrlState",
+            "ctrlInFlight",
+            "ctrlGen",
+            "nextGen",
+            "encodeHandle",
+            "decodeHandleBits",
+            "sliceMut",
+            "sliceConst",
+            "sliceFromU64",
+            "sliceTyped",
+            "validateRunPtrs",
+            "mapErr",
+            "strerror",
+        },
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/passthrough.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "C ABI marshaling bindings for device memory, RAM, and interrupt passthrough deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/c_abi/snapshot.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "C ABI marshaling bindings for guest VM snapshot operations deferred to Stage 2",
+    },
+    .{
+        .path = "tools/libdiosix/src/tests/children.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/libdiosix/examples/vm_info.c",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/libdiosix/abi.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/libdiosix/c_abi.zig",
+        .disposition = .proof_harness,
+    },
+}

@@ -1,0 +1,278 @@
+// Verification coverage ledger entries for hypervisor/mmode_core/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "High-level M-mode exception and interrupt trap dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/csr.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint"},
+        .covered_fns = .{
+            "isEmulatedCsr",
+            "isReadOnlyCsrAccess",
+            "isValidZkrSeedAccess",
+            "isValidCsrFunct3",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "fetchGuestInstruction",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "emulateCsrAccess",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "emulateInstruction",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/csr/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/exception.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint"},
+        .covered_fns = .{"requiredStage2Perm"},
+        .deferred_fns = .{
+            .{
+                .name = "handleException",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "reflectExceptionToGuest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/fatal.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Fatal trap diagnostics and unrecoverable guest crash isolation deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/fp.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint"},
+        .covered_fns = .{
+            "hostSupportsGuestFp",
+            "hostSupportsGuestVector",
+            "sanitizeGuestMstatus",
+            "sanitizeGuestSstatus",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "hostSupportsGuestFpD",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "hostSupportsGuestFpFOnly",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "configureHostFpVecForTest",
+                .reason = "Test-only mock host floating-point and vector state helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "probeHostFpAndVector",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "saveFpAndVectorState",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "restoreFpAndVectorState",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/interrupt.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Asynchronous physical interrupt handling and virtual interrupt injection deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/interrupt/external.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "External and passthrough interrupt controller routing for virtual cores deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/state.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Virtual core hardware state synchronization and physical core idle loop deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/mock.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/native/drivers/clint.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-ASM-HW",
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/core/debug.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-debug-console"},
+        .covered_fns = .{
+            "uartRegOffset",
+            "uartPutchar",
+            "hw_putchar",
+            "acquireConsoleForHart",
+            "releaseConsoleForHart",
+            "acquireConsole",
+            "releaseConsole",
+            "releaseLocksForCrash",
+            "emitSlicesWith",
+            "emitSlices",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "printf",
+                .reason = "Debug print helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/drivers.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-ASM-HW",
+    },
+    .{
+        .path = "proofs/hypervisor/core/debug.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/core/boot.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode early boot orchestration and multi-core startup deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/boot/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-boot-allowlist",
+            "mmode-boot-sanitize",
+            "mmode-boot-sizing",
+        },
+        .covered_fns = .{
+            "computeRootVmRamBytes",
+            "computeRootVmVcpuCount",
+            "isAllowedBootarg",
+            "sanitizeBootargs",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "discoverHostPeripherals",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/boot/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/loader.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-loader"},
+        .covered_fns = .{
+            "Loader.detectArchFromHeader",
+            "Loader.detectArch",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "Loader.detectArchFromGuest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "Loader.load",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "Loader.loadFromGuest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/loader/symbols.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-loader"},
+        .covered_fns = .{
+            "readInt",
+            "readU16",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ElfSource.len",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ElfSource.readBytes",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ElfSource.copyToGuest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ElfLayout.forClass",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "readWord",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "readU32",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/loader/validate.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-loader"},
+        .covered_fns = .{
+            "validatePhdrTable",
+            "resolveEntryPoint",
+            "validateLoadSegment",
+        },
+    },
+    .{
+        .path = "proofs/hypervisor/core/boot/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/loader.zig",
+        .disposition = .proof_harness,
+    },
+}

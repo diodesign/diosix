@@ -123,9 +123,15 @@ pub fn main(init: std.process.Init) !void {
     );
 
     try verify.verifyWorkspace(gpa, arena, cwd, io, manifest);
-    const enforce_assume = manifest.coverage_zon.len > 0;
     var assume_by_file: proofs.ast.StrMap(proofs.ast.AssumeCounts) = .empty;
     if (proofs_manifest) |pm| {
+        if (manifest.coverage_zon.len == 0) {
+            std.debug.print(
+                "error: '{s}' declares proofs_zon without coverage_zon\n",
+                .{zon_path},
+            );
+            return error.CoverageManifestMissing;
+        }
         assume_by_file = try proofs.verifyWorkspace(
             gpa,
             arena,
@@ -133,7 +139,6 @@ pub fn main(init: std.process.Init) !void {
             io,
             manifest,
             pm,
-            enforce_assume,
         );
     }
 

@@ -1,0 +1,296 @@
+// Verification coverage ledger entries for userland/ctl_gov/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/charter/amend.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"ctl-gov-amendment"},
+        .covered_fns = .{"verifyCharterAmendmentInvariants"},
+        .deferred_fns = .{
+            .{
+                .name = "verifyCharterAmendment",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/bundle.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "In-memory charter bundle cryptographic verification and deployment trust validation for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/bundle/reader.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/bundle/stage.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/bundle/unlink.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/cmd.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Constitutional charter and steward quorum CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/cmd/parse.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{
+            "parseRatifyOp",
+            "parseProposalAction",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isSubcmdValueFlag",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "checkCommonOnlyFlags",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseDeployTrustFlag",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "printCharterHelp",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/contract.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-amendment",
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{
+            "BundleDigestEntry.path",
+            "PrincipalContract.hasClauses",
+            "AgentDeliveryContract.healthTopic",
+            "applyAgentKey",
+            "isSafeBundleRelPath",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "BundleDigestEntry.hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "PrincipalContract.requiredPackages",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "PrincipalContract.requiredImages",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentDeliveryContract.summary",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentDeliveryContract.targetWorkloads",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "AgentDeliveryContract.healthExpect",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "applyPrincipalKey",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "applyBundleEntry",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ContractAudit.reasonCode",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ContractAudit.details",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "evaluateContractWithInputs",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "evaluatePrincipalContract",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/contract/board.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Bilateral contract board reconciliation and contract CLI handler deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/crypto.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Principal ML-DSA-87 keypair generation, charter signing, and verification deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/ops.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Charter dissemination and conserved quota-stake voting operations deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/ops/cmd.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "CLI handlers for charter dissemination and quota-stake voting deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/pending.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{"hasStakeQuorum"},
+        .boundary_fns = .{
+            .{
+                .name = "sealPendingAmendmentAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "sealPendingAmendment",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/sign.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Charter key generation, ML-DSA-87 signing, and verification CLI handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/status.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Constitutional charter status, deployment, proposal, and audit handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/status/deploy.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Signed and unsigned constitutional charter deployment handler deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/toml.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Constitutional charter TOML parser and SHA-384 sealing logic deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/toml/fields.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Constitutional charter TOML field parsers and section key appliers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/charter/whisper.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{
+            "WhisperMessageType.fromStr",
+            "parseWhisperFrame",
+            "parseSelfManifestCid",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "WhisperMessageType.toStr",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "WhisperFrame.payload",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatWhisperFrame",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "cmdCharterWhisper",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/whisper.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-gov-bundle-path",
+            "ctl-gov-contract",
+            "ctl-gov-proposals",
+            "ctl-gov-stake-quorum",
+            "ctl-gov-whisper",
+        },
+        .covered_fns = .{"verifyProposalAgainstInvariants"},
+    },
+    .{
+        .path = "proofs/diosix-ctl/governance/charter.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/governance/amend.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/governance/auth.zig",
+        .disposition = .proof_harness,
+    },
+}

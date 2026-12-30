@@ -1,0 +1,284 @@
+// Verification coverage ledger entries for userland/ctl_tripwire/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap/child_dlp.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Active child honeytoken and decoy SSH encoded data loss prevention scanner deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap/decode.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{
+            "indexOfAsciiIgnoreCasePos",
+            "containsAsciiIgnoreCase",
+            "startsWithAsciiIgnoreCase",
+            "hasBareOrCrlfImdsHostHeader",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "decodeUrlNormalizePathAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "streamDecodeJsonStrings",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap/dlp.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{
+            "hasEscapeReconMarkers",
+            "isOffensivePkgName",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "inspectInferPayloadWithFields",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "inspectInferPayload",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "inspectBoardFields",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "inspectDeniedPkgRequest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap/imds.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/http_trap/secrets.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{"scanChunkForSecretPatterns"},
+        .deferred_fns = .{
+            .{
+                .name = "matchesSecretVariants",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "scanSlicesWithStreaming",
+                .reason = "Callback-abstracted streaming secret scanner deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "scanSlicesForSecretsAtPaths",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "scanSlicesForHostSecrets",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/ids.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Network flow telemetry, missing-heartbeat detection, and decoy dispatch CLI deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/ids/config.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-dlp",
+            "ctl-tripwire-ids-cfg",
+            "ctl-tripwire-policy",
+        },
+        .covered_fns = .{"parseIdsConfig"},
+        .boundary_fns = .{
+            .{
+                .name = "loadIdsConfigFromPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/ids/store.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Intrusion detection state persistence, configuration parser, and heartbeat analyzers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Security event export sink configuration loading and minimum active cursor calculation for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/cli.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "CLI handler for security event export configuration and status deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/cursor.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Per-sink export cursor comment parsing and minimum selected cursor calculation for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/format.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Security event formatters for open cybersecurity schema, syslog, and common event format deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/pipe.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/sink.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-siem",
+            "ctl-tripwire-ssrf",
+        },
+        .covered_fns = .{"parseSinkUrl"},
+        .deferred_fns = .{
+            .{
+                .name = "validateSinkHostSafety",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hmacSha384Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "appendLineToFile",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "openTcpSyslogFdWithPolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "sendSyslogTcpFd",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "sendSyslogLineWithPolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "postWebhookBatchWithPolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/ssrf.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Security event sink hostname verification, reply address extraction, and server-side request forgery guard for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/ssrf/addr.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-siem",
+            "ctl-tripwire-ssrf",
+        },
+        .covered_fns = .{
+            "isNonCanonicalIpv4",
+            "isBlockedIpv4WithBridge",
+            "isBlockedSinkIpv6WithBridge",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isBlockedIpv4Target",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "isBlockedSinkIpv6",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatIpv6Full",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/taxonomy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-tripwire-andon",
+            "ctl-tripwire-rate-limit",
+        },
+        .covered_fns = .{"classifyKind"},
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/siem/tls.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Transport security argument builders and pinned-address formatting for security event sinks for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/views.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Tripwire CLI report views for guest integrity and event ledgers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tripwire/watchdog.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "proofs/diosix-ctl/tripwire/andon.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/tripwire/siem.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/tripwire/policy.zig",
+        .disposition = .proof_harness,
+    },
+}

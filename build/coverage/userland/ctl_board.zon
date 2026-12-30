@@ -1,0 +1,210 @@
+// Verification coverage ledger entries for userland/ctl_board.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/board.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Parent-level anti-collusion message board CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/admin.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Message board status and moderation policy CLI subcommands deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/client.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/provenance.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-board-compaction",
+            "ctl-board-provenance",
+            "ctl-board-rate-limit",
+            "ctl-board-sanitize",
+        },
+        .covered_fns = .{"isValidInputRef"},
+        .deferred_fns = .{
+            .{
+                .name = "parseInputCsvAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "freeInputRefs",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "dupInputsAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "joinInputsAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "appendInputsJsonAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildPostBodyAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "TraceResult.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "cmdTrace",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/server.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-board-compaction",
+            "ctl-board-provenance",
+            "ctl-board-rate-limit",
+            "ctl-board-sanitize",
+        },
+        .covered_fns = .{"extractQueryParam"},
+        .boundary_fns = .{
+            .{
+                .name = "handleBoardClient",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "runServer",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/store.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-board-compaction",
+            "ctl-board-provenance",
+            "ctl-board-rate-limit",
+            "ctl-board-sanitize",
+        },
+        .covered_fns = .{
+            "checkPersistedChildWindow",
+            "computeCompactDropCount",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "StoreResult.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadStore",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "appendPostWithInputs",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/store/archive.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Message board compaction anchor parsing and authentication code verification for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/store/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-board-compaction",
+            "ctl-board-provenance",
+            "ctl-board-rate-limit",
+            "ctl-board-sanitize",
+        },
+        .covered_fns = .{
+            "isValidTopic",
+            "isParentOnlyTopic",
+            "hasUnsafeBodyControlChars",
+            "resetRateLimiterForTest",
+            "checkCidRateLimit",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "BoardPolicy.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoardPolicy.isTopicAllowed",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoardPolicy.isCidMuted",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoardPolicy.muteCid",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoardPolicy.unmuteCid",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadPolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "savePolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/board/visibility.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-board-vis-count",
+            "ctl-board-visibility",
+        },
+        .covered_fns = .{
+            "canCallerSeeEntry",
+            "countVisibleEntries",
+            "isEntryVisibleToCaller",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "canonicalizeVisibleInputRefsAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatVisibleJson",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/board/visibility.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/board/policy.zig",
+        .disposition = .proof_harness,
+    },
+}

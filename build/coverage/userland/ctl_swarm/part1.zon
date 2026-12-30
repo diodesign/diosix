@@ -1,0 +1,272 @@
+// Verification coverage ledger entries for userland/ctl_swarm/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/swarm.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Multi-host autonomous fleet collaboration CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Declarative swarm appliance manager, validator, and bootstrap dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/bootstrap.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root VM swarm appliance bootstrap, agent sync, steward spawn, and task seeding deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/bootstrap/sync.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Declarative language-model config merger with TOML hygiene validation deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/guest.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Cryptographically verified child startup and mission bundle synchronization deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/guest/verify.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Cryptographic verification helpers for appliance guest startup scripts deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/parser.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-appliance",
+            "ctl-swarm-quota",
+            "ctl-swarm-snapshot",
+        },
+        .covered_fns = .{
+            "isBlockedExposePort",
+            "isValidExposePortsCsv",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseSwarmTomlInto",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/quota.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-appliance",
+            "ctl-swarm-quota",
+            "ctl-swarm-snapshot",
+        },
+        .covered_fns = .{
+            "maxDelegablePcpuPct",
+            "minRetainedPcpuPct",
+            "buildHostResourceSnapshot",
+            "computeApplianceQuotas",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "formatHostResourcesPromptAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "discoverHostResources",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdResources",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/quota/doas.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Privileged resource snapshot JSON parser for swarm appliance quota discovery for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/spec.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-spawn-quota",
+            "ctl-swarm-appliance",
+            "ctl-swarm-quota",
+            "ctl-swarm-snapshot",
+        },
+        .covered_fns = .{
+            "StewardSpec.id",
+            "StewardSpec.packages",
+            "SwarmApplianceConfig.name",
+            "SwarmApplianceConfig.findSteward",
+            "copyBounded",
+            "isValidSwarmSlug",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "StewardSpec.prompt",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StewardSpec.skillsCsv",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StewardSpec.startup",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StewardSpec.resolvePromptRel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StewardSpec.resolveStartupRel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ApplianceLlmPolicy.endpoint",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ApplianceLlmPolicy.model",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "SwarmApplianceConfig.rootPrompt",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "SwarmApplianceConfig.rootStartup",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "copySafeRelPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "validateApplianceBundle",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadInstalledSwarmConfigInto",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/appliance/units.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root VM deterministic charter unit reconciler shared by loop and broker deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/client.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Swarm peer join client and trusted-principal mission charter adoption deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/client/trust.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Trusted principal public key resolution and matching for swarm clients deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/enroll.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-enroll",
+            "ctl-swarm-failover",
+            "ctl-swarm-fencing",
+            "ctl-swarm-limiter",
+            "ctl-swarm-staleness",
+        },
+        .covered_fns = .{
+            "isValidHexOfLen",
+            "isAllowedPeerIp",
+            "parseEndpointIpv4Port",
+            "isPeerTimestampFresh",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "validatePeerRecordFields",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildEnrollPreimage",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "signEnrollmentWithPrincipal",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyPeerEnrollmentSig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "readHexArgOrFileAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadLocalEnrollSigAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isPeerEnrolledOrAllowedWithPrincipalAtPaths",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isPeerEnrolledOrAllowedAtPaths",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "allowPeerPubkeyAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/enroll/cmd.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "CLI subcommands for swarm peer enrollment and allowlisting deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/envelope.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Post-quantum swarm signcryption combining ML-DSA-87, ML-KEM-1024, and AES-256-GCM deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/envelope/keys.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Post-quantum swarm node identity keypairs for ML-DSA-87 and ML-KEM-1024 deferred to Stage 2",
+    },
+}

@@ -1,0 +1,228 @@
+// Verification coverage ledger entries for userland/ctl_host.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/host.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-installer-host",
+            "ctl-host-installer-part",
+            "ctl-host-installer-plan",
+            "ctl-host-installer-size",
+        },
+        .covered_fns = .{"validateHostInstallPlan"},
+        .boundary_fns = .{
+            .{
+                .name = "cmdHost",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdPoweroff",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdReboot",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdHostInfo",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "cmdHostInstall",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/host/info.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Host version string and telemetry report formatting deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/host/pqc.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Live post-quantum cryptography posture audit CLI handler deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/host/pqc/audit.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-pqc-keys",
+            "ctl-host-pqc-readiness",
+            "ctl-host-pqc-tls-groups",
+            "ctl-host-pqc-tls-sigs",
+        },
+        .covered_fns = .{
+            "classifyTlsGroup",
+            "classifyTlsSigAlg",
+            "evaluateReadiness",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "auditCiphersuites",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "auditGroups",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "auditSignatureAlgorithms",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "auditOpenSslConfPqc",
+                .reason = "Pure OpenSSL configuration post-quantum audit parser deferred to Stage 2",
+            },
+            .{
+                .name = "checkOpenSslConfPqc",
+                .reason = "Pure OpenSSL post-quantum transition check wrapper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/host/pqc/keys.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-pqc-keys",
+            "ctl-host-pqc-readiness",
+            "ctl-host-pqc-tls-groups",
+            "ctl-host-pqc-tls-sigs",
+        },
+        .covered_fns = .{
+            "isValidExactHex",
+            "isCnsaKeyType",
+            "isClassicalKeyType",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "hasLineStartingWith",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "nextOpenSshToken",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "KeyInventory.ingest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "checkDropbearBinaryPqcOnly",
+                .reason = "Pure Dropbear binary algorithm allowlist scanner deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/installer.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-installer-host",
+            "ctl-host-installer-part",
+            "ctl-host-installer-plan",
+            "ctl-host-installer-size",
+        },
+        .covered_fns = .{
+            "InstallMode.fromStr",
+            "isValidEdition",
+            "isValidBlockDevicePath",
+            "isValidHostname",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "InstallMode.label",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseInstallConfigTomlWithSeat",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseInstallConfigToml",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/installer/apply.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-installer-host",
+            "ctl-host-installer-part",
+            "ctl-host-installer-plan",
+            "ctl-host-installer-size",
+        },
+        .covered_fns = .{"checkedInstallTotalBytes"},
+        .deferred_fns = .{
+            .{
+                .name = "allocSfdiskScript",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "isDiskMounted",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "applyInstallPlan",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/installer/format.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Host disk installer receipt and output formatters deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/installer/seed.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-host-installer-host",
+            "ctl-host-installer-part",
+            "ctl-host-installer-plan",
+            "ctl-host-installer-size",
+        },
+        .covered_fns = .{"partitionSeparator"},
+        .boundary_fns = .{
+            .{
+                .name = "copyFileIfPresentWithMode",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "copyFileIfPresent",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "seedKeyFilesFromDir",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "seedKeyFiles",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "attachLoopDevice",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/host/pqc.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/host/installer.zig",
+        .disposition = .proof_harness,
+    },
+}

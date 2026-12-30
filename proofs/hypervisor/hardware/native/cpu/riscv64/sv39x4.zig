@@ -29,7 +29,9 @@ const setupProofPlatform = common.setupProofPlatform;
 pub export fn proof_pte_hpa_roundtrip() void {
     const hpa = ziguard.any(usize);
     const flags = ziguard.any(u64) & sv39x4.PTE_FLAGS_MASK;
+    // ASSUME(precondition): RV64 Sv39x4 PTEs encode 56-bit physical addresses.
     ziguard.assume(hpa < MAX_HPA_56BIT);
+    // ASSUME(precondition): hpaToPte requires a 4 KiB page-aligned HPA.
     ziguard.assume((hpa & PAGE_OFFSET_MASK) == 0);
 
     const pte = sv39x4.hpaToPte(hpa);
@@ -87,7 +89,9 @@ pub export fn proof_get_idx_bounds_and_decomposition() void {
 pub export fn proof_hgatp_bitfields_disjoint() void {
     const root_phys = ziguard.any(usize);
     const vmid = ziguard.any(u16);
+    // ASSUME(precondition): RV64 hgatp PPN encodes a 56-bit physical address.
     ziguard.assume(root_phys < MAX_HPA_56BIT);
+    // ASSUME(precondition): Root page-table physical address is page-aligned.
     ziguard.assume((root_phys & PAGE_OFFSET_MASK) == 0);
 
     const pt = sv39x4.PageTable{ .root_phys = root_phys };
@@ -289,9 +293,17 @@ pub export fn proof_map_page_no_overwrite() void {
     const hpa2 = ziguard.any(usize) & ~PAGE_OFFSET_MASK;
     const f1 = ziguard.any(u64);
     const f2 = ziguard.any(u64);
+    // ASSUME(bound): Restrict hpa1 to bank-0 proof RAM window
+    // [PROOF_RAM_BASE, PROOF_HOLE_BASE); bank 1 and wider 56-bit RAM layouts
+    // remain outside.
     ziguard.assume(hpa1 >= PROOF_RAM_BASE and hpa1 < PROOF_HOLE_BASE);
+    // ASSUME(bound): Restrict hpa2 to bank-0 proof RAM window
+    // [PROOF_RAM_BASE, PROOF_HOLE_BASE); bank 1 and wider 56-bit RAM layouts
+    // remain outside.
     ziguard.assume(hpa2 >= PROOF_RAM_BASE and hpa2 < PROOF_HOLE_BASE);
+    // ASSUME(precondition): Initial mapping uses valid non-reserved leaf flags.
     ziguard.assume(sv39x4.isValidLeafFlags(f1));
+    // ASSUME(precondition): Remap request uses valid leaf flags to reach check.
     ziguard.assume(sv39x4.isValidLeafFlags(f2));
 
     pt.mapPage(gpa, hpa1, f1, false) catch unreachable;
@@ -337,6 +349,9 @@ pub export fn proof_map_page_oom() void {
     var pt = sv39x4.PageTable.init(0, 0, 0) catch unreachable;
     const gpa = @as(usize, ziguard.any(u29)) << sv39x4.PAGE_SHIFT;
     const hpa = ziguard.any(usize) & ~PAGE_OFFSET_MASK;
+    // ASSUME(bound): Restrict hpa to bank-0 proof RAM window
+    // [PROOF_RAM_BASE, PROOF_HOLE_BASE); bank 1 and wider 56-bit RAM layouts
+    // remain outside.
     ziguard.assume(hpa >= PROOF_RAM_BASE and hpa < PROOF_HOLE_BASE);
 
     const fail_k = ziguard.anyRange(u8, 0, 2);
@@ -401,7 +416,11 @@ pub export fn proof_map_page_megapage_overlap() void {
     const gpa = base_gpa + (sub_page << sv39x4.PAGE_SHIFT);
     const hpa = ziguard.any(usize) & ~PAGE_OFFSET_MASK;
     const req_flags = ziguard.any(u64);
+    // ASSUME(bound): Restrict hpa to bank-0 proof RAM window
+    // [PROOF_RAM_BASE, PROOF_HOLE_BASE); bank 1 and wider 56-bit RAM layouts
+    // remain outside.
     ziguard.assume(hpa >= PROOF_RAM_BASE and hpa < PROOF_HOLE_BASE);
+    // ASSUME(precondition): Valid leaf flags let mapPage reach overlap check.
     ziguard.assume(sv39x4.isValidLeafFlags(req_flags));
 
     const res = pt.mapPage(gpa, hpa, req_flags, false);

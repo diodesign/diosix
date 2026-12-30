@@ -1,0 +1,313 @@
+// Verification coverage ledger entries for infra/build/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "scripts/features/coverage/tests/round2.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/verify.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/links.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/links/parse.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/links/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/matrix.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/features/matrix/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/features/steps.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/proofs.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/verify.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/verify/preflight.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/verify/report.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/verify/report/schema.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/verify/report/validate.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "hypervisor/verify.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/README.md",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/models/mod.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/models/interleave.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/models/sv39x4.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = ".github/workflows/ci.yml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = ".github/workflows/release.yml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "dockerfiles/ubuntu-26.04.Dockerfile",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "dockerfiles/fedora-44.Dockerfile",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/boot.cmd",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/boot_server.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/lab.example.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/runner.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/shelly.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/hil/uboot_mexec.c",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/boundaries.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/emulation/core.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/emulation/devices.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/emulation/firmware_driver.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/interface.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_core/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_core/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_guest.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_mem/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_mem/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/hypervisor/mmode_sbi.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/infra/tests_swarms.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_agent/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_agent/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_agent/part3.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_board.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_core.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_dns.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_gov/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_gov/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_host.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_net.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_personal.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_pkg.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_storage.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_swarm/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_swarm/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_tripwire/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_tripwire/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/ctl_vm.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/userland/init_sdk.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/infra/build/part1.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "build/coverage/infra/build/part2.zon",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+}

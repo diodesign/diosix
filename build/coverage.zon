@@ -1,0 +1,49 @@
+// Declarative formal verification coverage ledger for Diosix.
+//
+// Verified by `scripts/features.zig` during `./scripts/build.sh test` and
+// rendered to `docs/verification-coverage.md` via `./scripts/build.sh`.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .report_path = "docs/verification-coverage.md",
+    .boundaries_file = "build/coverage/boundaries.zon",
+    .support_allowlist = .{
+        "scripts/lib/llm_mock.py",
+        "scripts/lib/appliance_test_llms.py",
+    },
+    .entry_files = .{
+        "build/coverage/emulation/core.zon",
+        "build/coverage/emulation/devices.zon",
+        "build/coverage/emulation/firmware_driver.zon",
+        "build/coverage/hypervisor/interface.zon",
+        "build/coverage/hypervisor/mmode_core/part1.zon",
+        "build/coverage/hypervisor/mmode_core/part2.zon",
+        "build/coverage/hypervisor/mmode_guest.zon",
+        "build/coverage/hypervisor/mmode_mem/part1.zon",
+        "build/coverage/hypervisor/mmode_mem/part2.zon",
+        "build/coverage/hypervisor/mmode_sbi.zon",
+        "build/coverage/infra/build/part1.zon",
+        "build/coverage/infra/build/part2.zon",
+        "build/coverage/infra/tests_swarms.zon",
+        "build/coverage/userland/ctl_agent/part1.zon",
+        "build/coverage/userland/ctl_agent/part2.zon",
+        "build/coverage/userland/ctl_agent/part3.zon",
+        "build/coverage/userland/ctl_board.zon",
+        "build/coverage/userland/ctl_core.zon",
+        "build/coverage/userland/ctl_dns.zon",
+        "build/coverage/userland/ctl_gov/part1.zon",
+        "build/coverage/userland/ctl_gov/part2.zon",
+        "build/coverage/userland/ctl_host.zon",
+        "build/coverage/userland/ctl_net.zon",
+        "build/coverage/userland/ctl_personal.zon",
+        "build/coverage/userland/ctl_pkg.zon",
+        "build/coverage/userland/ctl_storage.zon",
+        "build/coverage/userland/ctl_swarm/part1.zon",
+        "build/coverage/userland/ctl_swarm/part2.zon",
+        "build/coverage/userland/ctl_tripwire/part1.zon",
+        "build/coverage/userland/ctl_tripwire/part2.zon",
+        "build/coverage/userland/ctl_vm.zon",
+        "build/coverage/userland/init_sdk.zon",
+    },
+}

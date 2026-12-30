@@ -1,0 +1,297 @@
+// Verification coverage ledger entries for userland/ctl_net.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/net.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest network security and routing CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-net-http-req",
+            "ctl-net-http-tokens",
+            "ctl-net-policy",
+        },
+        .covered_fns = .{
+            "parseNetMode",
+            "isModeWithinSelfCeiling",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "NetMode.asStr",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "inferDomainNetMode",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractManifestNetPolicy",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseRouteViaArg",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "isActiveRouterVmAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveUpstreamCidAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveUpstreamCid",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/firewall.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Callback-abstracted host firewall orchestration, gateway port headers, and route transition ordering for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/firewall/rules.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-net-conn-limit",
+            "ctl-net-firewall",
+        },
+        .covered_fns = .{
+            "applyIpv6Lockdown",
+            "flushConntrack",
+            "applyRevokeDropAndConntrack",
+            "applyPermanentArpNeighbor",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ExecHooks.system",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ExecHooks.run",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ExecHooks.pathExists",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ExecHooks.writeSysctl",
+                .reason = "Callback-abstracted sysctl writer hook deferred to Stage 2",
+            },
+            .{
+                .name = "applyPrivateEgressDeny",
+                .reason = "Callback-abstracted private egress deny rule builder deferred to Stage 2",
+            },
+            .{
+                .name = "applyMacAntiSpoofChain",
+                .reason = "Callback-abstracted media access control anti-spoof rule builder deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "resolveIptablesBin",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveIpBin",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-net-http-req",
+            "ctl-net-http-tokens",
+            "ctl-net-policy",
+        },
+        .covered_fns = .{
+            "hasControlOrCrlf",
+            "hasControlOrWhitespace",
+            "isValidHttpMethod",
+            "parseHttpStatusLine",
+            "parseHttpRequestBuffer",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "HttpRequest.headersSlice",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "HttpRequest.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseContentLengthHeader",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "writeHttpResponse",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "daemonizeServer",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readHttpFrame",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readHttpRequestWithDeadlines",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readHttpRequest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "writeAllFd",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http/client.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http/concurrency.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-net-conn-limit",
+            "ctl-net-firewall",
+        },
+        .covered_fns = .{
+            "BoundedConnLimiter.tryAcquireLocked",
+            "BoundedConnLimiter.releaseLocked",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "BoundedConnLimiter.tryAcquire",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoundedConnLimiter.release",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoundedConnLimiter.activeCount",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "Mutex.lock",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "Mutex.unlock",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "spawnBounded",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http/peer.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Neighbor table, routing table, and hosts parser mapping peer addresses to child guest IDs for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http/peer/pid.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Process status parser and start-time check preventing daemon process-ID reuse for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/net/http/peer/unix.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-net-http-req",
+            "ctl-net-http-tokens",
+            "ctl-net-policy",
+        },
+        .covered_fns = .{"classifyLocalUid"},
+        .boundary_fns = .{
+            .{
+                .name = "queryUnixPeerCred",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveUnixPeerCid",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "unlinkExistingSocketOnly",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "openUnixListener",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "connectUnixSocket",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "httpUnixClientRequestWithTimeout",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DownstreamListener.openWithUnix",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DownstreamListener.close",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "DownstreamListener.accept",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "daemonizeListener",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/ssh.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Fail-closed inner-VM SSH removal gate and IPv4 compatibility re-export deferred to Stage 2",
+    },
+    .{
+        .path = "proofs/diosix-ctl/net/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/net/peer.zig",
+        .disposition = .proof_harness,
+    },
+}

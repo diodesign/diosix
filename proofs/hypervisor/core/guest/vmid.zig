@@ -134,6 +134,7 @@ pub export fn proof_vmid_bitmap_multiword_and_exhaustion() void {
     var bm = SmallBm{
         .words = .{ ziguard.any(u64), ziguard.any(u64) },
     };
+    // ASSUME(precondition): Reachable VMID bitmaps always keep bit 0 reserved.
     ziguard.assume(bm.satisfiesInvariant());
     const hw_max = ziguard.any(u16);
 

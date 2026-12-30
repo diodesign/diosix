@@ -1,0 +1,277 @@
+// Verification coverage ledger entries for emulation/devices.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/hardware/emulation/devices/bus.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vblk-chain",
+            "smode-vblk-probe",
+            "smode-vnet-rx",
+            "smode-vnet-tx",
+            "smode-vsock-rx",
+            "smode-vsock-tx",
+        },
+        .covered_fns = .{
+            "memoryBarrier",
+            "setLow32",
+            "setHigh32",
+            "virtqShouldInterrupt",
+            "virtqSetUsedFlags",
+            "pushVirtqUsed",
+            "readVirtioCommon",
+            "writeVirtioQueueAndFeatureRegLocked",
+            "classifyMmio",
+            "virtioSlotOffset",
+            "Bus.isMmioAddr",
+            "Bus.read",
+            "Bus.syncDeviceIrqs",
+            "Bus.write",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "Bus.isMmio",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "Bus.syncDeviceIrqsForHart",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/bus/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vblk.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vblk-chain",
+            "smode-vblk-probe",
+        },
+        .covered_fns = .{
+            "VirtioBlk.init",
+            "VirtioBlk.configureBacking",
+            "VirtioBlk.probeBackingFromBootRam",
+            "VirtioBlk.readReg",
+            "VirtioBlk.writeReg",
+            "VirtioBlk.processQueue",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VirtioBlk.capacitySectors",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vblk/io.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vblk-chain",
+            "smode-vblk-probe",
+        },
+        .covered_fns = .{"processQueueLocked"},
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vnet.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vnet-rx",
+            "smode-vnet-tx",
+            "smode-vsock-rx",
+            "smode-vsock-tx",
+        },
+        .covered_fns = .{
+            "VirtioNet.init",
+            "VirtioNet.syncRxReadyFlagLocked",
+            "VirtioNet.readReg",
+            "VirtioNet.writeReg",
+            "VirtioNet.processTx",
+            "VirtioNet.deliverRxFrameNotify",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VirtioNet.isRxReady",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vnet/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vsock.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vnet-rx",
+            "smode-vnet-tx",
+            "smode-vsock-rx",
+            "smode-vsock-tx",
+        },
+        .covered_fns = .{
+            "VirtioVsock.init",
+            "VirtioVsock.readReg",
+            "VirtioVsock.writeReg",
+            "VirtioVsock.processTx",
+            "VirtioVsock.deliverRxPacket",
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vsock/queues.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vnet-rx",
+            "smode-vnet-tx",
+            "smode-vsock-rx",
+            "smode-vsock-tx",
+        },
+        .covered_fns = .{
+            "processTx",
+            "deliverRxPacket",
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vsock/router.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vm-transfer-translate",
+            "smode-mmio-bus",
+            "smode-vblk-chain",
+            "smode-vblk-probe",
+            "smode-vnet-rx",
+            "smode-vnet-tx",
+            "smode-vsock-rx",
+            "smode-vsock-tx",
+        },
+        .covered_fns = .{
+            "VsockRouter.routePacket",
+            "VsockRouter.reset",
+            "MemoryAccessor.read",
+            "MemoryAccessor.write",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VsockRouter.register",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VsockRouter.unregisterDevice",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VsockRouter.getDevice",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vsock/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vpic.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vm-transfer-translate",
+            "smode-mmio-bus",
+        },
+        .covered_fns = .{
+            "VirtualPlic.getContext",
+            "VirtualPlic.reset",
+            "VirtualPlic.hasDeliverableIrq",
+            "VirtualPlic.setPending",
+            "VirtualPlic.testAndClearPending",
+            "VirtualPlic.clearPending",
+            "VirtualPlic.read",
+            "VirtualPlic.write",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VirtualPlic.getContextConst",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VirtualPlic.getClaimedIrq",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VirtualPlic.hasDeliverableIrqInContext",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VirtualPlic.hasDeliverableIrqForHart",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vtimer.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vm-transfer-translate",
+            "smode-mmio-bus",
+        },
+        .covered_fns = .{
+            "VirtualTimer.readGuestTime",
+            "VirtualTimer.getMtimecmp",
+            "VirtualTimer.read",
+            "VirtualTimer.write",
+            "VirtualTimer.reset",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VirtualTimer.setTimeOffset",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VirtualTimer.setMtimecmp",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "VirtualTimer.getEarliestDeadline",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/devices/vuart.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-mmio-bus",
+            "smode-vuart",
+        },
+        .covered_fns = .{
+            "VirtualUart.hasRxData",
+            "VirtualUart.hasPendingIrq",
+            "VirtualUart.write",
+            "VirtualUart.read",
+        },
+    },
+    .{
+        .path = "proofs/emulation/devices/bus.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/emulation/devices/vuart.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/emulation/devices/virtio_blk.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/emulation/devices/virtio_net_vsock.zig",
+        .disposition = .proof_harness,
+    },
+}

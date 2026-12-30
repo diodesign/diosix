@@ -16,7 +16,6 @@ fn scanProof(arena: Allocator, src: [:0]const u8) ![][]const u8 {
         s,
         "proofs/esc.zig",
         false,
-        true,
         src,
     );
     return errs.items;
@@ -186,7 +185,6 @@ test "ast: blocks pub/nested ziguard, @This().ziguard, and escaped literals" {
         .{ .arena = arena, .errs = &h_errs },
         "proofs/esc.zig",
         false,
-        true,
         hidden_src,
     );
     try t.expectEqual(@as(usize, 0), h_errs.items.len);

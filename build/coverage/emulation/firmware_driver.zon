@@ -1,0 +1,338 @@
+// Verification coverage ledger entries for emulation/firmware_driver.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/driver/child_mem.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver foreign child memory aperture C implementation; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/children.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver entropy and child enumeration C implementation; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/children.h",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver entropy and child enumeration C ABI header; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/containment.h",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver subtree containment C ABI header; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/diosix.h",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel character driver shared C ABI header; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/snapshot.h",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver guest snapshot C ABI header; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/diosix.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel character driver core ioctl dispatcher in C; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/governance.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver manifest, memory, and governance C handlers; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/mission.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver cryptographic mission governance C handlers; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/net.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel virtual network interface C driver; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/driver/passthrough.c",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p1_boundary,
+        .reason = "Linux kernel driver device passthrough C helpers; Stage-3 bounded model checker target",
+    },
+    .{
+        .path = "tools/guest-shim/linker.ld",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-ASM-HW",
+    },
+    .{
+        .path = "tools/guest-shim/src/main.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Freestanding S-mode guest bootloader entry point and handoff orchestration deferred to Stage 2",
+    },
+    .{
+        .path = "tools/guest-shim/src/storage.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-fs-chunk",
+            "guest-shim-fs-ext-ino",
+            "guest-shim-fs-ext-sb",
+            "guest-shim-fs-fat32",
+            "guest-shim-fs-gpt",
+            "guest-shim-fs-mbr",
+        },
+        .covered_fns = .{
+            "parseMbrPartitions",
+            "parseGptPartitions",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "detectStorageFormat",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseIso9660Volume",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "findIso9660FileInDir",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "findIso9660Path",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/fs.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-fs-chunk",
+            "guest-shim-fs-ext-ino",
+            "guest-shim-fs-ext-sb",
+            "guest-shim-fs-fat32",
+            "guest-shim-fs-gpt",
+            "guest-shim-fs-mbr",
+        },
+        .covered_fns = .{
+            "ChunkAssembler.push",
+            "ChunkAssembler.finish",
+            "Fat32Vol.parse",
+            "Fat32Vol.clusterOff",
+            "Fat32Vol.nextCluster",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "findBootKernelInDisk",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "readBootKernelFromDisk",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "findBootInitrdInDisk",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "readBootInitrdFromDisk",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/fs/ext.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-fs-chunk",
+            "guest-shim-fs-ext-ino",
+            "guest-shim-fs-ext-sb",
+            "guest-shim-fs-fat32",
+            "guest-shim-fs-gpt",
+            "guest-shim-fs-mbr",
+        },
+        .covered_fns = .{
+            "ExtVol.parse",
+            "ExtVol.blkOff",
+            "ExtVol.readInode",
+            "ExtVol.resolveBlock",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ExtVol.stepDir",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "ExtVol.readFinal",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/initrd.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"guest-shim-initrd"},
+        .covered_fns = .{
+            "computeStageOffset",
+            "planInitrdStage",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "boundedDtbSlice",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "stageVerifiedInitrd",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "stageIsoInitrd",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "stageDiskInitrd",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/loader.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-detect",
+            "guest-shim-elf-header",
+            "guest-shim-elf-segments",
+        },
+        .covered_fns = .{
+            "detectKernelFormat",
+            "loadElfKernel",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "loadRiscvFlatImage",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadKernelAuto",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/gzip.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Freestanding gzip decompressor for compressed guest kernels deferred to Stage 2",
+    },
+    .{
+        .path = "tools/guest-shim/src/fdt.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"guest-shim-fdt"},
+        .covered_fns = .{
+            "readValidTotalSize",
+            "computeBoundedDtbSpan",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseMemoryRange",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseBootIntegrityPolicy",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyKernelIntegrity",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyInitrdIntegrity",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "patchChosenInitrdBounded",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "patchChosenInitrdInPlace",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/efi.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "guest-shim-efi-dos",
+            "guest-shim-efi-sections",
+        },
+        .covered_fns = .{"loadPe32PlusEfi"},
+        .deferred_fns = .{
+            .{
+                .name = "initMinimalEfiTables",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/integrity.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"guest-shim-integrity"},
+        .covered_fns = .{
+            "decideKernelIntegrity",
+            "decideInitrdIntegrity",
+        },
+    },
+    .{
+        .path = "tools/guest-shim/src/verify.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/guest-shim/loader.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/guest-shim/fdt.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/guest-shim/integrity.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/guest-shim/efi.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/guest-shim/initrd.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/guest-shim/fs.zig",
+        .disposition = .proof_harness,
+    },
+}

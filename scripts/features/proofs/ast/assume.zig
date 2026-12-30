@@ -83,7 +83,6 @@ pub fn checkAssumeTag(
     node: NodeIdx,
     s: Sink,
     path: []const u8,
-    enforce_assume_tags: bool,
     used_tag_lines: *std.AutoHashMapUnmanaged(usize, void),
     counts: *AssumeCounts,
 ) !void {
@@ -95,12 +94,10 @@ pub fn checkAssumeTag(
     // Require `ziguard.assume(...)` to start its own line with only spaces or
     // tabs preceding it so a comment cannot satisfy multiple inline calls.
     if (!isOnlyHorizontalSpace(source[line_start..call_start])) {
-        if (enforce_assume_tags) {
-            try s.fail(
-                "ziguard.assume must begin its own line in '{s}' (line {d})",
-                .{ path, line_no },
-            );
-        }
+        try s.fail(
+            "ziguard.assume must begin its own line in '{s}' (line {d})",
+            .{ path, line_no },
+        );
         return;
     }
 
@@ -136,12 +133,10 @@ pub fn checkAssumeTag(
             .malformed => |reason| {
                 tag_count += 1;
                 malformed = true;
-                if (enforce_assume_tags) {
-                    try s.fail(
-                        "{s} in '{s}' (line {d})",
-                        .{ reason, path, line_no },
-                    );
-                }
+                try s.fail(
+                    "{s} in '{s}' (line {d})",
+                    .{ reason, path, line_no },
+                );
             },
         }
         cur_end = prev_start;
@@ -149,32 +144,26 @@ pub fn checkAssumeTag(
 
     if (malformed) return;
     if (tag_count == 0) {
-        if (enforce_assume_tags) {
-            try s.fail(
-                "untagged ziguard.assume in '{s}' (line {d})",
-                .{ path, line_no },
-            );
-        }
+        try s.fail(
+            "untagged ziguard.assume in '{s}' (line {d})",
+            .{ path, line_no },
+        );
         return;
     }
     if (tag_count > 1) {
-        if (enforce_assume_tags) {
-            try s.fail(
-                "multiple ASSUME(...) tags for ziguard.assume in " ++
-                    "'{s}' (line {d})",
-                .{ path, line_no },
-            );
-        }
+        try s.fail(
+            "multiple ASSUME(...) tags for ziguard.assume in " ++
+                "'{s}' (line {d})",
+            .{ path, line_no },
+        );
         return;
     }
 
     if (used_tag_lines.contains(found_tag_line)) {
-        if (enforce_assume_tags) {
-            try s.fail(
-                "ASSUME(...) tag reused by multiple calls in '{s}' (line {d})",
-                .{ path, line_no },
-            );
-        }
+        try s.fail(
+            "ASSUME(...) tag reused by multiple calls in '{s}' (line {d})",
+            .{ path, line_no },
+        );
         return;
     }
     try used_tag_lines.put(s.arena, found_tag_line, {});

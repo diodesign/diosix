@@ -1,0 +1,304 @@
+// Verification coverage ledger entries for userland/ctl_pkg.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/pkg.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Hierarchical Alpine package manager and proxy CLI dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/acl.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Child VM Alpine package allow and deny list mutation helpers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/cache.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/index.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-pkg-ceiling",
+            "ctl-pkg-curl-pull",
+            "ctl-pkg-install",
+            "ctl-pkg-mission-routes",
+            "ctl-pkg-names",
+            "ctl-pkg-repo-tuple",
+        },
+        .covered_fns = .{
+            "isSafeRepoSegment",
+            "parseApkFilenamePkgName",
+            "stripVersionConstraint",
+            "ApkGraph.deinit",
+            "isPackagePermitted",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "findTarEntryMatch",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "decompressGzipMemberBounded",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "validateSingleGzipMemberBounded",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ApkGraph.lookupChecksum",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ApkGraph.parse",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "writeTarEntryForTest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "gzipBytesForTest",
+                .reason = "Test-only in-memory gzip compression helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/install.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-pkg-ceiling",
+            "ctl-pkg-install",
+            "ctl-pkg-names",
+        },
+        .covered_fns = .{
+            "buildApkAddArgv",
+            "isValidInstallPkgName",
+            "csvContainsExplicitPkg",
+            "evaluateInstallPolicy",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "isInstallPermitted",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/mission.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/mission/io.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/mission/profile.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-pkg-curl-pull",
+            "ctl-pkg-mission-routes",
+            "ctl-pkg-repo-tuple",
+        },
+        .covered_fns = .{
+            "isStewardPropagableRel",
+            "parseMissionRoute",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "WorkloadProfile.unitName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "WorkloadProfile.promptRel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "WorkloadProfile.startupRel",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "WorkloadProfile.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "matchUnitForVmName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "bundleRelExists",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "bundleHasSignedEntry",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveProfileForVmName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveWorkloadProfileForCid",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/mission/sync.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Parent-to-child mission bundle digest verification, synced charter checks, and pinned image hash resolution for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-spawn-quota",
+            "ctl-pkg-ceiling",
+            "ctl-pkg-curl-pull",
+            "ctl-pkg-install",
+            "ctl-pkg-mission-routes",
+            "ctl-pkg-names",
+            "ctl-pkg-repo-tuple",
+        },
+        .covered_fns = .{
+            "isLeafManifest",
+            "PkgPolicy.deinit",
+            "containsPkg",
+            "isValidPkgName",
+            "isValidPkgListCsv",
+            "isWithinParentCeiling",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "checkRegistryNodeImagePull",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseCsvIntoList",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parsePolicy",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatCsv",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatPolicyAllowValue",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatManifestWithPkgHeaders",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "mergeDenyCsv",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "checkRunPackagesCeiling",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "applyRunPackagesPolicy",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "canChildPullNodeImage",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "loadGuestManifestPolicy",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "updateChildPkgHeaders",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/repo.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-pkg-curl-pull",
+            "ctl-pkg-mission-routes",
+            "ctl-pkg-repo-tuple",
+        },
+        .covered_fns = .{
+            "buildBoundedApkCurlArgv",
+            "isAllowedRepoTuple",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseRepoPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyDownloadedArtifact",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "resolveBootServerUrl",
+                .reason = "Pure boot server URL validation and formatting deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadVerifiedIndexGraph",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "ensureRepoArtifact",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/server.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/verify.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Alpine package index and archive signature plus digest verification deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/pkg/verify/crypto.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Alpine package key loading and cryptographic signature verification primitives deferred to Stage 2",
+    },
+    .{
+        .path = "proofs/diosix-ctl/pkg/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/pkg/install.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/pkg/repo.zig",
+        .disposition = .proof_harness,
+    },
+}

@@ -322,6 +322,8 @@ pub export fn proof_buddy_refcount_double_free_and_zeroing() void {
     );
 
     const secret = ziguard.any(u8);
+    // ASSUME(model): Non-zero sentinel byte in ProofHooks.dirty_byte model so
+    // block zeroing is observable.
     ziguard.assume(secret != 0);
     ProofHooks.dirty_byte[start_idx] = secret;
     if (req_ord == 1) ProofHooks.dirty_byte[start_idx + 1] = secret;

@@ -1,0 +1,273 @@
+// Verification coverage ledger entries for userland/ctl_core.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/main.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Top-level guest management CLI argument parser and command dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/api.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Guest control API re-export wrapper over the shared userland library deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/common.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-core-parse-cid",
+            "ctl-core-parse-ipv4",
+            "ctl-core-parse-mem",
+            "ctl-core-parse-path",
+            "ctl-core-parse-safe-id",
+            "ctl-core-parse-subnet",
+            "ctl-core-parse-vm-id",
+        },
+        .covered_fns = .{
+            "parseCid",
+            "parseIpv4",
+            "isSafeIdentifier",
+            "isValidVmIdentifier",
+            "isSafeStoragePathWithTmp",
+            "parseMemorySizeMbStrict",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isArch",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "isSafeStoragePath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parseMemorySizeMb",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadRuntimeSystemConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "runSubprocess",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "detectSeatProfile",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "detectBootMode",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "generateEntropyBytes",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/common/dirent.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/common/flock.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/common/io.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/common/output.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-core-output-disk",
+            "ctl-core-output-json",
+            "ctl-core-output-match",
+            "ctl-core-output-san",
+            "ctl-core-output-toml",
+            "ctl-core-parse-cid",
+            "ctl-core-parse-ipv4",
+            "ctl-core-parse-mem",
+            "ctl-core-parse-path",
+            "ctl-core-parse-safe-id",
+            "ctl-core-parse-subnet",
+            "ctl-core-parse-vm-id",
+            "ctl-swarm-snapshot",
+        },
+        .covered_fns = .{
+            "sanitizeJsonStr",
+            "trimAscii",
+            "trimWhitespace",
+            "isSafeTomlBasicStr",
+            "stripTomlComment",
+            "unquoteToml",
+            "setFixedBuf",
+            "bytesToHex",
+            "extractJsonObject",
+            "toPathZ",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isJsonFlag",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "setExeName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "getExeName",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "escapeJsonAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "copyStr",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "sha256Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "sha384Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "sanitizeForTtyAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "failExit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "writeJsonEscaped",
+                .reason = "Pure JSON string escaping formatter deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "printApiError",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "nowUnixSec",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "nowMonotonicSec",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "nowMonotonicMs",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/sysconfig.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Runtime system and CLI TOML configuration parser and path defaults deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/sysconfig/parser.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-core-parse-cid",
+            "ctl-core-parse-ipv4",
+            "ctl-core-parse-mem",
+            "ctl-core-parse-path",
+            "ctl-core-parse-safe-id",
+            "ctl-core-parse-subnet",
+            "ctl-core-parse-vm-id",
+        },
+        .covered_fns = .{"isValidSubnetPrefix"},
+        .deferred_fns = .{
+            .{
+                .name = "parseSystemConfigToml",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/registry.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-core-output-disk",
+            "ctl-core-output-json",
+            "ctl-core-output-match",
+            "ctl-core-output-san",
+            "ctl-core-output-toml",
+        },
+        .covered_fns = .{
+            "isProtectedGuestEntry",
+            "matchTarget",
+            "diskPathsMatch",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "findAttachedGuest",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "removeGuestFromRegistry",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "updateGuestNetModeInRegistryAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "updateGuestNetModeInRegistry",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "saveGuestRegistry",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "printGuestLine",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "findGuestIpAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/registry/iter.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"ctl-broker-policy-spawn-quota"},
+        .covered_fns = .{
+            "GuestRegistryIter.init",
+            "GuestRegistryIter.next",
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/core/parse.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/core/output.zig",
+        .disposition = .proof_harness,
+    },
+}

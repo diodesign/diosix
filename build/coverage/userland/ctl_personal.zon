@@ -1,0 +1,102 @@
+// Verification coverage ledger entries for userland/ctl_personal.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/personal.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-personal-capacity",
+            "ctl-personal-dma",
+            "ctl-personal-inject",
+            "ctl-personal-unbind",
+        },
+        .covered_fns = .{"resolveEffectiveDmaTrusted"},
+        .boundary_fns = .{
+            .{
+                .name = "cmdPersonal",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/personal/config.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-personal-capacity",
+            "ctl-personal-dma",
+            "ctl-personal-inject",
+            "ctl-personal-unbind",
+        },
+        .covered_fns = .{
+            "PersonalConfig.upsertProfile",
+            "PersonalConfig.findProfile",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "PersonalConfig.init",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "PersonalConfig.deinit",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "setCsvList",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "parsePersonalConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "serializePersonalConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/personal/launch.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-personal-capacity",
+            "ctl-personal-dma",
+            "ctl-personal-inject",
+            "ctl-personal-unbind",
+        },
+        .covered_fns = .{"parsePlatformUnbindSpec"},
+        .deferred_fns = .{
+            .{
+                .name = "ActiveDesktop.profile",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadEffectiveConfig",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "saveEffectiveConfig",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readActiveDesktop",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "startProfile",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "stopActiveDesktop",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/personal.zig",
+        .disposition = .proof_harness,
+    },
+}

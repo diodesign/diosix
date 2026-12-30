@@ -1,0 +1,339 @@
+// Verification coverage ledger entries for emulation/core.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/mmio.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"smode-mmio-decoder"},
+        .covered_fns = .{
+            "signExtend12",
+            "decodeMemInstruction",
+            "decodeCompressedMemOp",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "hasPendingDeviceIrqForHart",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "syncVirtualIrqs",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "emulateStage2MmioFault",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/mmio.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/core/emulation.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Hypervisor integration wrapper for the freestanding dynamic recompiler deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/emulation/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/mod.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Dynamic recompiler and virtual hardware module wiring deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/vcpu.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Emulated virtual CPU register context and control-register state transitions deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/vcpu/csr.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"smode-vcpu-csr"},
+        .covered_fns = .{
+            "isFcsrFrmValid",
+            "hostSafeFcsr",
+            "readCsr",
+            "writeCsr",
+            "injectException",
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/arch/riscv32/mod.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "32-bit RISC-V guest emulation dispatch and trap handling deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/reservation.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-reservation-dynamic",
+            "smode-reservation-invalidate",
+            "smode-reservation-static",
+        },
+        .covered_fns = .{
+            "ReservationTableCap.bumpJitWriteGen",
+            "ReservationTableCap.setReservation",
+            "ReservationTableCap.checkAndClearReservation",
+            "ReservationTableCap.clearReservation",
+            "ReservationTableCap.invalidate",
+            "ReservationTableCap.reset",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ReservationTableCap.jitWriteGenPtr",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/sync.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-reservation-dynamic",
+            "smode-reservation-invalidate",
+            "smode-reservation-static",
+        },
+        .covered_fns = .{
+            "SpinLock.lock",
+            "SpinLock.unlock",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "SpinLock.tryLock",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "proofs/emulation/vcpu/csr.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/emulation/reservation.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/softtlb.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vm-transfer-translate",
+            "smode-softtlb-walk",
+        },
+        .covered_fns = .{
+            "PTE.isValid",
+            "PTE.isPointer",
+            "SoftTlbCap.init",
+            "SoftTlbCap.initOnPtr",
+            "SoftTlbCap.translateGpaToHpa",
+            "SoftTlbCap.isMprvActive",
+            "SoftTlbCap.effectivePrivilege",
+            "SoftTlbCap.checkPrivilegeFlags",
+            "SoftTlbCap.effectiveEntryFlags",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "SoftTlbCap.setReservationTable",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "SoftTlbCap.getReservationTable",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "SoftTlbCap.flush",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "SoftTlbCap.syncCpuState",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "SoftTlbCap.translateFast",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/softtlb/ops.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Software translation lookaside buffer load, store, fetch, and atomic memory operations deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/softtlb/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/softtlb/walk.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"smode-softtlb-walk"},
+        .covered_fns = .{
+            "fallbackIdentity",
+            "decodeSv32NextTableGpa",
+            "resolveSv32Leaf",
+            "computeClampedRegionEnd",
+            "getDirectMappingRegion",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "translateFull",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/decoders/rv32.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-rv32-decode",
+            "smode-rv32-rvc",
+            "smode-rv32-sign-extend",
+        },
+        .covered_fns = .{"decode"},
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/decoders/rv32/encoding.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-rv32-decode",
+            "smode-rv32-rvc",
+            "smode-rv32-sign-extend",
+        },
+        .covered_fns = .{
+            "isValidFpRm",
+            "decodeRv32FpOp",
+            "signExtend",
+            "decodeIImm",
+            "decodeSImm",
+            "decodeBImm",
+            "decodeUImm",
+            "decodeJImm",
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/decoders/rv32c.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "smode-rv32-decode",
+            "smode-rv32-rvc",
+            "smode-rv32-sign-extend",
+        },
+        .covered_fns = .{"decompressRvc"},
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/emitters/rv64.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/block.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Dynamic recompiler basic-block metadata and translation boundaries deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/cache.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Executable translation buffer allocator and block cache index deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/engine.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Dynamic binary translation and execution dispatch loop deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/translator.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "32-bit to 64-bit RISC-V basic-block translator logic deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/emit/alu.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/emit/branch.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/emit/fp.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/emit/mem.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/emit/tlb.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-JIT-CODEGEN",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/interpreter.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "32-bit RISC-V single-step interpreter and instruction dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/interpreter/fp.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Software IEEE-754 floating-point instruction interpreter helpers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/interpreter/mem.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "32-bit RISC-V interpreter memory load, store, and atomic helpers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/interpreter/sys.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p1_boundary,
+        .reason = "Privileged control-register and trap-return interpreter helpers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/tests/regression.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/tests/security.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/emulation/engine/decoders/rv32.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/emulation/softtlb/walk.zig",
+        .disposition = .proof_harness,
+    },
+}

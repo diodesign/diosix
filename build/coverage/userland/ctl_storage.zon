@@ -1,0 +1,407 @@
+// Verification coverage ledger entries for userland/ctl_storage.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/storage.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/storage/disk.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-catalog",
+            "ctl-storage-disk",
+            "ctl-storage-seed",
+        },
+        .covered_fns = .{
+            "parseDiskSizeMb",
+            "checkedDiskSizeBytes",
+            "ext4LabelZ",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "reportPathTooLong",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "joinPathZ",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatSizeMb",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "isSafeNameUnderDir",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "provisionVirtualDisk",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "fileSizeBytes",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "detectDiskFormat",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveDiskPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "formatAndSeedDisk",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resizeVirtualDisk",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "provisionVirtualDiskAtLock",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/storage/seed.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/storage/seed/confined.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/storage/seed/format.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-catalog",
+            "ctl-storage-disk",
+            "ctl-storage-seed",
+        },
+        .covered_fns = .{"isValidSeedHostname"},
+        .deferred_fns = .{
+            .{
+                .name = "deriveSubnetHostIp",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "deriveGatewayFromIp",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "validateSeedOptions",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatCloudInitMetaData",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatCloudInitUserData",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatCloudInitNetworkConfig",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatInterfacesFile",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "buildDebugfsScriptAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/image.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/image/fetch.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "HTTPS-only remote fetcher argument builders and HTTP 200 header and body parsers for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/image/pull.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/image/import.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Node image SHA-384 digest verification, writable-path rejection, and staging commitment logic for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/image/verify.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Fail-closed guest image and ISO SHA-384 digest verification CLI deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/catalog.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-catalog",
+            "ctl-storage-disk",
+            "ctl-storage-seed",
+        },
+        .covered_fns = .{
+            "isInstallerMediaFormat",
+            "isValidImageName",
+            "hasSafeUrlChars",
+            "isValidHttpsUrl",
+            "isValidFileUrl",
+            "isValidUrl",
+            "isImmutableCatalogUrl",
+            "extractSafeFilename",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseCatalogToml",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "findEntryInSlice",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "inferImageMetadata",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hasPinnedSha256",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hasPinnedSha384",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "pinnedDigest",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/catalog/format.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-catalog",
+            "ctl-storage-disk",
+            "ctl-storage-seed",
+        },
+        .covered_fns = .{
+            "isValidSha256Hex",
+            "isValidSha384Hex",
+            "isValidDigestHex",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "computeSha256Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "computeSha384Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hasNonZeroSha256",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "hasNonZeroSha384",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifySha256Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifySha384Hex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyDigestHex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyFdDigestHex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "formatSpec",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "writeCatalogTable",
+                .reason = "Pure writer-based catalog table formatter deferred to Stage 2",
+            },
+            .{
+                .name = "writeCatalogJson",
+                .reason = "Pure writer-based catalog JSON serializer deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "openRegularFileNoFollow",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/snapshot.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Snapshot target selection and save command-line argument parsing for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/snapshot/auth.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Snapshot SHA-384 and ML-DSA-87 cryptographic authentication deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/snapshot/io.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-snap-mem",
+            "ctl-storage-snap-names",
+            "ctl-storage-snap-pol",
+        },
+        .covered_fns = .{
+            "isForensicMemPath",
+            "hasSnapSuffix",
+            "extractTargetVmFromSnapFilename",
+            "hasEnoughDiskHeadroom",
+            "validateRestoreRoute",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseSnapMetadata",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "resolveSnapshotPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "findMatchingSnapshotPathZ",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "availableBytesForFd",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "ensureAbsentNoFollow",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readRegularFileNoFollowMapped",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "sha384FileHex",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isRunningRouterVmAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/snapshot/memory.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-snap-mem",
+            "ctl-storage-snap-names",
+            "ctl-storage-snap-pol",
+        },
+        .covered_fns = .{"validateSnapshotMemBytes"},
+        .deferred_fns = .{
+            .{
+                .name = "isPageAllZero",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "queryTargetVmMeta",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "dumpChildRamPages",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "restoreChildRamPagesFromBytes",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/snapshot/restore.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-storage-snap-mem",
+            "ctl-storage-snap-names",
+            "ctl-storage-snap-pol",
+        },
+        .covered_fns = .{"reattenuateNetMode"},
+        .deferred_fns = .{
+            .{
+                .name = "enforceSnapshotPolicyAtPaths",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "enforceSnapshotPolicy",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "intersectAllowCsvAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "reattenuateChildCapabilities",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "restoreSnapshotAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "proofs/diosix-ctl/storage/disk.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/storage/snapshot.zig",
+        .disposition = .proof_harness,
+    },
+}

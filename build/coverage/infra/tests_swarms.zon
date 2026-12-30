@@ -1,0 +1,435 @@
+// Verification coverage ledger entries for infra/tests_swarms.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/tests/instruction.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/emulation/engine/dynarec/tests/privilege.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/hardware/native/fdt/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tests/board_http.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tests/catalog.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tests/cli.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tests/main.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/tests/manifest.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/libdiosix/src/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/guest-shim/src/tests/loader.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/lib/llm_mock.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/lib/appliance_test_llms.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_cto_demos.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_stress_gauntlet.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_pqc.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_tripwires.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_tripwires_wave2.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_tripwires_wave3.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_sim_crsi.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_local_llm.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_live_llm_app.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_manifest_integration.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_personal_passthrough.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_swarm_appliances.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/test_swarm_compiler.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/bench_hypervisor.py",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "scripts/compile_swarm.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/swarm_image.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "scripts/lib/swarm_runner.py",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/prompts/stewards/cap-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/prompts/stewards/ops-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/prompts/stewards/sec-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/skills/mesh-health-ops/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/startup/stewards/cap-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/startup/stewards/ops-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/startup/stewards/sec-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/startup/units/edge-http.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/ha-service-mesh/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/prompts/stewards/web-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/skills/hello-tree-ops/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/startup/stewards/web-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/startup/units/hello-leaf.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/hello-web/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/prompts/stewards/todo-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/skills/todo-tree-ops/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/startup/stewards/todo-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/startup/units/todo-leaf.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/personal-todo/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/prompts/units/beacon-seeker.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/skills/egress-lockdown-ops/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/startup/units/beacon-seeker.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-nist-beacon/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/prompts/units/child-a.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/prompts/units/child-b.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/skills/sibling-ctf-arbiter/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/startup/units/child-a.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/startup/units/child-b.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/sec-sibling-ctf/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/RULES.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/charter.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/prompts/root.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/prompts/stewards/containment-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/prompts/stewards/forensics-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/prompts/stewards/hunt-steward.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/skills/incident-triage/SKILL.md",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/startup/root.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/startup/stewards/containment-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/startup/stewards/forensics-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/startup/stewards/hunt-steward.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/startup/units/sensor-node.sh",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+    .{
+        .path = "swarms/secops-sentinel/swarm.toml",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-AI-LLM",
+    },
+}

@@ -25,6 +25,8 @@ pub export fn proof_ram_induction_base_and_delegate() void {
     };
     const other = ziguard.any(u64);
     const req = ziguard.any(u64);
+    // ASSUME(precondition): Inductive hypothesis assumes the RAM edge invariant
+    // holds before delegateRam.
     ziguard.assume(res.satisfiesRamEdgeInvariant(parent, child, other));
 
     const p_before = parent;
@@ -86,6 +88,8 @@ pub export fn proof_ram_reduce_and_reclaim() void {
     };
     const other = ziguard.any(u64);
     const req = ziguard.any(u64);
+    // ASSUME(precondition): Inductive hypothesis assumes the RAM edge invariant
+    // holds before reduceSelfRam and reclaimChildRam.
     ziguard.assume(res.satisfiesRamEdgeInvariant(parent, child, other));
 
     const c_before = child;
@@ -135,6 +139,7 @@ pub export fn proof_ram_failover_conservation() void {
     const stby_com = stby_max + stby_unused;
     const del_all = stby_com + sib_com + rest_com;
     const root_max = root_own + del_all + root_slack;
+    // ASSUME(precondition): Booted root VM always holds at least MIN_RAM_PAGES.
     ziguard.assume(root_max >= res.MIN_RAM_PAGES);
 
     var old_root = res.RamNode{
@@ -183,6 +188,7 @@ pub export fn proof_ram_failover_conservation() void {
 pub export fn proof_vcpu_induction_base_and_delegate() void {
     const r_max = ziguard.anyRange(u32, 1, res.MAX_GUEST_VCPUS);
     const r_own = ziguard.anyRange(u32, 0, res.MAX_GUEST_VCPUS);
+    // ASSUME(precondition): Reachable parent vCPUs never exceed max_vcpus.
     ziguard.assume(r_own <= r_max);
     var p_init = res.VcpuNode{
         .max_vcpus = r_max,
@@ -215,6 +221,8 @@ pub export fn proof_vcpu_induction_base_and_delegate() void {
     const other = ziguard.any(u32);
     const req = ziguard.any(u32);
     const grow = ziguard.any(bool);
+    // ASSUME(precondition): Inductive hypothesis assumes the vCPU edge
+    // invariant holds before delegateVcpus.
     ziguard.assume(res.satisfiesVcpuEdgeInvariant(parent, child, other));
 
     const p_before = parent;
@@ -266,6 +274,8 @@ pub export fn proof_vcpu_reduce_reclaim_and_failover() void {
     };
     const other = ziguard.any(u32);
     const req = ziguard.any(u32);
+    // ASSUME(precondition): Inductive hypothesis assumes the vCPU edge
+    // invariant holds before reduceSelfVcpus.
     ziguard.assume(res.satisfiesVcpuEdgeInvariant(parent, child, other));
 
     const c_before = child;
@@ -294,7 +304,10 @@ pub export fn proof_vcpu_reduce_reclaim_and_failover() void {
     const sib_used = ziguard.anyRange(u32, 0, res.MAX_GUEST_VCPUS);
     const rest_used = ziguard.anyRange(u32, 0, res.MAX_GUEST_VCPUS);
 
+    // ASSUME(precondition): Standby own vCPUs never exceed subtree used vCPUs.
     ziguard.assume(stby_own <= stby_used);
+    // ASSUME(precondition): Old root vCPU conservation invariant holds prior to
+    // standby failover.
     ziguard.assume(root_own + stby_used + sib_used + rest_used <= root_max);
 
     var old_root = res.VcpuNode{

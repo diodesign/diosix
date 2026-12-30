@@ -16,7 +16,6 @@ const ScanResult = struct {
 fn runScanOpts(
     arena: Allocator,
     is_model: bool,
-    enforce_assume_tags: bool,
     src: [:0]const u8,
 ) !ScanResult {
     var errs: ast.ErrList = .empty;
@@ -26,14 +25,13 @@ fn runScanOpts(
         s,
         if (is_model) "proofs/models/m.zig" else "proofs/t.zig",
         is_model,
-        enforce_assume_tags,
         src,
     );
     return .{ .scan = scan, .errs = errs.items };
 }
 
 fn runScan(arena: Allocator, src: [:0]const u8) !ScanResult {
-    return runScanOpts(arena, false, false, src);
+    return runScanOpts(arena, false, src);
 }
 
 fn expectBadBody(arena: Allocator, body: []const u8) !void {
@@ -66,6 +64,7 @@ test "ast: accepts canonical ziguard import and panic hook" {
         \\pub const panic = ziguard.panic;
         \\pub export fn proof_ok() void {
         \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound): cap x below 10.
         \\    ziguard.assume(x < 10);
         \\    ziguard.cover(x == 5);
         \\}
@@ -131,7 +130,10 @@ test "ast: scoped fn_aliases never clobber across harnesses or direct calls" {
     const repro_a =
         \\const ziguard = @import("ziguard");
         \\pub const panic = ziguard.panic;
-        \\fn constrain(x: u8) void { ziguard.assume(x < 10); }
+        \\fn constrain(x: u8) void {
+        \\    // ASSUME(bound): Test bound.
+        \\    ziguard.assume(x < 10);
+        \\}
         \\pub export fn proof_a() void {
         \\    const h = constrain;
         \\    const x = ziguard.any(u8);
@@ -144,14 +146,21 @@ test "ast: scoped fn_aliases never clobber across harnesses or direct calls" {
         \\    ziguard.cover(h == 1);
         \\}
     ;
-    try std.testing.expect((try runScan(arena, repro_a)).errs.len >= 1);
+    const res_a = try runScan(arena, repro_a);
+    try std.testing.expectEqual(@as(usize, 1), res_a.errs.len);
+    try std.testing.expect(
+        std.mem.indexOf(u8, res_a.errs[0], "assumes after cover") != null,
+    );
 
     // Repro B: local `const constrain = x;` must not erase direct H.constrain.
     const repro_b =
         \\const ziguard = @import("ziguard");
         \\pub const panic = ziguard.panic;
         \\const H = struct {
-        \\    fn constrain(x: u8) void { ziguard.assume(x < 10); }
+        \\    fn constrain(x: u8) void {
+        \\        // ASSUME(bound): Test bound.
+        \\        ziguard.assume(x < 10);
+        \\    }
         \\};
         \\pub export fn proof_a() void {
         \\    const x = ziguard.any(u8);
@@ -164,7 +173,11 @@ test "ast: scoped fn_aliases never clobber across harnesses or direct calls" {
         \\    ziguard.cover(constrain == 1);
         \\}
     ;
-    try std.testing.expect((try runScan(arena, repro_b)).errs.len >= 1);
+    const res_b = try runScan(arena, repro_b);
+    try std.testing.expectEqual(@as(usize, 1), res_b.errs.len);
+    try std.testing.expect(
+        std.mem.indexOf(u8, res_b.errs[0], "assumes after cover") != null,
+    );
 }
 
 test "ast: enforces INV-XXX-NNN: literal prefix on ziguard.assert" {
@@ -342,20 +355,15 @@ test "ast: enforces ASSUME(precondition|bound|model) tags on all proofs" {
         \\    ziguard.cover(x == 4);
         \\}
     ;
-    const ok = try runScanOpts(arena, false, true, valid_src);
+    const ok = try runScanOpts(arena, false, valid_src);
     try t.expectEqual(@as(usize, 0), ok.errs.len);
     try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.precondition);
     try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.bound);
     try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.model);
     try t.expectEqual(@as(usize, 3), ok.scan.assume_counts.total());
 
-    // Valid tags are counted even when enforce_assume_tags is false.
-    const unenforced = try runScanOpts(arena, false, false, valid_src);
-    try t.expectEqual(@as(usize, 0), unenforced.errs.len);
-    try t.expectEqual(@as(usize, 3), unenforced.scan.assume_counts.total());
-
     // Model files (`is_model = true`) must also be enforced and counted.
-    const model_ok = try runScanOpts(arena, true, true,
+    const model_ok = try runScanOpts(arena, true,
         \\const ziguard = @import("ziguard");
         \\pub fn step(x: u8) void {
         \\    // ASSUME(model): actor is enabled before stepping.
@@ -365,7 +373,7 @@ test "ast: enforces ASSUME(precondition|bound|model) tags on all proofs" {
     try t.expectEqual(@as(usize, 0), model_ok.errs.len);
     try t.expectEqual(@as(usize, 1), model_ok.scan.assume_counts.model);
 
-    const model_bad = try runScanOpts(arena, true, true,
+    const model_bad = try runScanOpts(arena, true,
         \\const ziguard = @import("ziguard");
         \\pub fn step(x: u8) void {
         \\    ziguard.assume(x < 4);
@@ -468,7 +476,7 @@ test "ast: enforces ASSUME(precondition|bound|model) tags on all proofs" {
         ,
     };
     for (bad_cases) |src| {
-        const res = try runScanOpts(arena, false, true, src);
+        const res = try runScanOpts(arena, false, src);
         try t.expect(res.errs.len >= 1);
     }
 }

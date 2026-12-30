@@ -1,0 +1,440 @@
+// Verification coverage ledger entries for hypervisor/mmode_mem/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/core/alloc.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-heap-alloc-coalesce",
+            "mmode-heap-alloc-free",
+            "mmode-heap-alloc-init",
+            "mmode-heap-alloc-ops",
+            "mmode-heap-alloc-resize",
+            "mmode-vm-transfer-atomicity",
+            "mmode-vm-transfer-carveout",
+            "mmode-vm-transfer-roundtrip",
+            "mmode-vm-transfer-translate",
+        },
+        .covered_fns = .{
+            "HeapAllocator.init",
+            "HeapAllocator.initWords",
+            "HeapAllocator.alloc",
+            "HeapAllocator.resize",
+            "HeapAllocator.remap",
+            "HeapAllocator.free",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "HeapAllocator.allocator",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/atomic.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-hal-byte-window",
+            "mmode-heap-alloc-coalesce",
+            "mmode-heap-alloc-free",
+            "mmode-heap-alloc-init",
+            "mmode-heap-alloc-ops",
+            "mmode-heap-alloc-resize",
+            "mmode-sv39x4",
+            "mmode-sv39x4-deinit",
+            "mmode-sv39x4-ops",
+            "mmode-sv39x4-symbolic-platform",
+            "mmode-vm-transfer-atomicity",
+            "mmode-vm-transfer-carveout",
+            "mmode-vm-transfer-roundtrip",
+            "mmode-vm-transfer-translate",
+            "mmode-vmid",
+        },
+        .covered_fns = .{
+            "disableInterrupts",
+            "restoreInterrupts",
+            "SpinLock.init",
+            "SpinLock.lock",
+            "SpinLock.tryLock",
+            "SpinLock.unlock",
+            "NamedSpinLock.init",
+            "NamedSpinLock.lock",
+            "NamedSpinLock.unlock",
+            "LockPayload.init",
+            "LockPayload.acquire",
+            "LockPayload.Guard.get",
+            "LockPayload.Guard.release",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "writeBool",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "readBool",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/dsa.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode general-purpose data structures and red-black tree primitives deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/hal.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-hal-byte-window",
+            "mmode-heap-alloc-coalesce",
+            "mmode-heap-alloc-free",
+            "mmode-heap-alloc-init",
+            "mmode-heap-alloc-ops",
+            "mmode-heap-alloc-resize",
+            "mmode-pmp",
+            "mmode-sv39x4",
+            "mmode-sv39x4-deinit",
+            "mmode-sv39x4-ops",
+            "mmode-sv39x4-symbolic-platform",
+            "mmode-vm-transfer-atomicity",
+            "mmode-vm-transfer-carveout",
+            "mmode-vm-transfer-roundtrip",
+            "mmode-vm-transfer-translate",
+            "mmode-vmid",
+        },
+        .covered_fns = .{
+            "disableInterrupts",
+            "restoreInterrupts",
+            "spinLoopHint",
+            "readMisa",
+            "hasHExtension",
+            "getHgatpVmidMax",
+            "readMstatus",
+            "writeMstatus",
+            "readMhartid",
+            "writeMscratch",
+            "writeMcounteren",
+            "writeHcounteren",
+            "writeHstateen0",
+            "fence",
+            "hfenceGvma",
+            "hfenceGvmaVmid",
+            "sfenceVma",
+            "clearAllPmp",
+            "writePmpAddr",
+            "writePmpCfg",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "setHgatpVmidMax",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMepc",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMepc",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMcause",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMtval",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMie",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMie",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMip",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMip",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMedeleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMedeleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMideleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMideleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMtval2",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMtinst",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMstateen0",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeMstateen0",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMvendorid",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMarchid",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readMimpid",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHgatp",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHgatp",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHedeleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHedeleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHideleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHideleg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHvip",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeHvip",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHtval",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readHtinst",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readVsstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeVsstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readSstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeSstatus",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readSenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "writeSenvcfg",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "readTime",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "flushIcache",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "hfenceGvmaGpaVmid",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/hal/mock.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/hal/native.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage3_non_zig,
+        .priority = .p0_tcb,
+        .reason = "Native RISC-V M-mode and H-mode hardware abstraction layer; Stage-3 Sail target",
+    },
+    .{
+        .path = "hypervisor/core/hal/proof.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/physmem.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Physical memory pool management and allocator dispatch deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/physmem/buddy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-hal-byte-window",
+            "mmode-physmem-buddy-math",
+            "mmode-physmem-buddy-refcount",
+            "mmode-physmem-buddy-split",
+            "mmode-sv39x4",
+            "mmode-sv39x4-deinit",
+            "mmode-sv39x4-ops",
+            "mmode-sv39x4-symbolic-platform",
+            "mmode-vm-transfer-atomicity",
+            "mmode-vm-transfer-carveout",
+            "mmode-vm-transfer-roundtrip",
+            "mmode-vm-transfer-translate",
+        },
+        .covered_fns = .{
+            "pagesForOrder",
+            "bytesForOrder",
+            "orderForPages",
+            "pageIndex",
+            "buddyAddr",
+            "BuddyKernel.getDescriptor",
+            "BuddyKernel.removeFromFreeListLocked",
+            "BuddyKernel.pushFreeBlockLocked",
+            "BuddyKernel.allocOrderLocked",
+            "BuddyKernel.getRef",
+            "BuddyKernel.incRef",
+            "BuddyKernel.decRefZero",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "BuddyKernel.splitContiguousMetadataLocked",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/physmem/discovery.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Physical memory region discovery from hardware device tree deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/physmem/regions.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-hal-byte-window",
+            "mmode-physmem-regions",
+            "mmode-sv39x4",
+            "mmode-sv39x4-deinit",
+            "mmode-sv39x4-ops",
+            "mmode-sv39x4-symbolic-platform",
+            "mmode-vm-transfer-atomicity",
+            "mmode-vm-transfer-carveout",
+            "mmode-vm-transfer-roundtrip",
+            "mmode-vm-transfer-translate",
+        },
+        .covered_fns = .{
+            "Region.end",
+            "Region.overlaps",
+            "getReservedRegions",
+            "collectMmodePrivateRegions",
+            "isManaged",
+            "isMmio",
+            "hostUartRegion",
+            "isHostUart",
+            "isHypervisorMemory",
+            "isRam",
+            "overlapsRam",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "getTotalRamBytes",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getFreeRamBytes",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getHvRegion",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getMetaRegion",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getDynSlabRegion",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getMmodeCarveout",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "getRamBase",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+}

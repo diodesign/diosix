@@ -33,6 +33,20 @@ pub const VerifyResult = struct {
     summary: CoverageSummary,
 };
 
+fn proofReachCacheKey(
+    arena: Allocator,
+    pe: ProofEntry,
+) ![]const u8 {
+    comptime std.debug.assert(
+        @typeInfo(proofs.DepKind).@"enum".field_names.len <= 16,
+    );
+    var mask: u16 = 0;
+    for (pe.imports) |dep| {
+        mask |= @as(u16, 1) << @intCast(@backingInt(dep));
+    }
+    return arena.print("{s}|{x}", .{ pe.root, mask });
+}
+
 fn lessThanStrings(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
@@ -196,7 +210,8 @@ pub fn verifyCoverageModel(
                         continue;
                     };
                     if (!is_zig) continue;
-                    const pr = if (reach_cache.get(pid)) |c| c else blk: {
+                    const cache_key = try proofReachCacheKey(arena, pe);
+                    const pr = if (reach_cache.get(cache_key)) |c| c else blk: {
                         const r = try graph.computeProofReach(
                             arena,
                             &ast_cache,
@@ -204,7 +219,7 @@ pub fn verifyCoverageModel(
                             manifest.proofs_root,
                             pe,
                         );
-                        try reach_cache.put(arena, pid, r);
+                        try reach_cache.put(arena, cache_key, r);
                         break :blk r;
                     };
                     if (!pr.reached.contains(entry.path)) {

@@ -1,0 +1,383 @@
+// Verification coverage ledger entries for userland/ctl_agent/part1.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/agent.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Autonomous node agent and inference gateway CLI command dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/admin.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Agent administrative status and query CLI subcommand handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/admin/key_input.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/admin/models.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Agent API key persistence and model catalog inspection CLI handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/admin/models/validate.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Model endpoint scheme and server-side request forgery validation deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/admin/quota.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Inference gateway quota inspection and child budget grant CLI handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Autonomous VM board task and child alert execution loop deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/actions.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Bounded autonomous steward action executors for lifecycle and budget changes deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/actions/fs.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Confined agent read and write path safety checks for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/actions/vm_ops.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Broker-backed steward VM spawn, stop, and quarantine hold actions deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/alert.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Upward child alert observer redaction and deterministic action ceilings deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/alert/redact.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Untrusted child alert redaction and framed prompt formatting deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/alert/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/capture.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/drift.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Skill-unit replica count and health-probe drift reconciliation deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/exec.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Autonomous command allowlist, argument validation, and key-value token parsing for Stage-2 proofs",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/interlock.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Execution gating interlock and autonomous turn safety state deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/prompt.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Multi-turn agent prompt assembly, board reporting, and task delegation deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/prompt/board.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Autonomous message board reporting, delegation, and quota grant helpers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/autonomy/telemetry.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Closed-loop node telemetry, completed task cursors, and child alert polling deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/client.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/inspect.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-inspect-board",
+            "ctl-broker-inspect-flags",
+            "ctl-broker-inspect-token",
+            "ctl-broker-ops-delegate",
+            "ctl-broker-ops-inspect",
+            "ctl-broker-ops-roles",
+            "ctl-broker-ops-vote",
+            "ctl-broker-target-reserved",
+            "ctl-broker-target-safety",
+        },
+        .covered_fns = .{
+            "classify",
+            "isSafeInspectArgs",
+            "isBoardCommand",
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/limits.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-limits-pool",
+            "ctl-broker-limits-rate",
+            "ctl-broker-limits-routes",
+            "ctl-broker-limits-term",
+        },
+        .covered_fns = .{
+            "limitsFor",
+            "ConnPool.tryAcceptUnlocked",
+            "ConnPool.releaseAcceptedUnlocked",
+            "ConnPool.tryAcquireRouteUnlocked",
+            "ConnPool.releaseRouteUnlocked",
+            "ConnPool.tryAcquireInspectUnlocked",
+            "ConnPool.releaseInspectUnlocked",
+            "RateLimiter.allowAtUnlocked",
+            "UnitTermWindow.recentCount",
+            "UnitTermWindow.record",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "ConnPool.tryAccept",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.releaseAccepted",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.tryAcquireRoute",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.releaseRoute",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.tryAcquireInspect",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.releaseInspect",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "ConnPool.activeCount",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "RateLimiter.allowAt",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/ops.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Root lifecycle broker governance, package, delegation, inspection, and sync handlers deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/ops/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-ops-delegate",
+            "ctl-broker-ops-inspect",
+            "ctl-broker-ops-roles",
+            "ctl-broker-ops-vote",
+        },
+        .covered_fns = .{
+            "checkCharterDeployRole",
+            "shouldSelfSyncChild",
+            "decideCharterVote",
+            "decideDelegateTask",
+            "decideInspectGate",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "delegateDenyInfo",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "inspectDenyInfo",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-grant",
+            "ctl-broker-policy-hold",
+            "ctl-broker-policy-spawn-caps",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-broker-policy-spawn-quota",
+        },
+        .covered_fns = .{
+            "CanonicalSpawnSpec.name",
+            "CanonicalSpawnSpec.packages",
+            "extractBundleUnitStem",
+            "hasBundleUnitFiles",
+            "matchesBundleUnitStem",
+            "isStoppedInRegistry",
+            "validateBrokerSpawnPolicy",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "CanonicalSpawnSpec.imageBase",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/policy/controls.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-policy-grant",
+            "ctl-broker-policy-hold",
+            "ctl-broker-policy-spawn-caps",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-broker-policy-spawn-quota",
+        },
+        .covered_fns = .{
+            "validateBrokerHoldPolicy",
+            "validateBrokerGrantPolicy",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "formatBudgetUsdCanonicalAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "extractReplicaDownTarget",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/policy/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/server.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/server/dispatch.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Split-domain request route dispatcher for the root lifecycle broker deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/server/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "tools/diosix-ctl/src/agent/broker/target.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-broker-inspect-board",
+            "ctl-broker-inspect-flags",
+            "ctl-broker-inspect-token",
+            "ctl-broker-policy-grant",
+            "ctl-broker-policy-hold",
+            "ctl-broker-policy-spawn-caps",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-broker-policy-spawn-quota",
+            "ctl-broker-target-reserved",
+            "ctl-broker-target-safety",
+        },
+        .covered_fns = .{"isSafeVmTargetName"},
+        .deferred_fns = .{
+            .{
+                .name = "ResolvedTarget.name",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "matchCharterUnitPrefix",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "evaluateStopCharterPolicy",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "checkDirectChildInfo",
+                .reason = "Pure direct-child lineage and trust check deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadRootSwarmConfigInto",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "resolveDirectChildTarget",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "queryDualContainmentModes",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "countLiveUnprotectedWorkloads",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+}

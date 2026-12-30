@@ -9,14 +9,13 @@ const build_guests = @import("../guests.zig");
 
 pub fn registerFeatureSteps(
     b: *std.Build,
-    optimize: std.builtin.OptimizeMode,
     test_step: *std.Build.Step,
 ) void {
     const exe = b.addExecutable(.{
         .name = layout.features.name,
         .root_module = b.createModule(.{
             .root_source_file = b.path(layout.features.tool_root),
-            .optimize = optimize,
+            .optimize = .ReleaseSafe,
             .target = b.graph.host,
         }),
     });

@@ -1,0 +1,144 @@
+// Maintainer-approved verification boundary catalog and insulation proofs.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .id = "BOUNDARY-ASM-HW",
+        .title = "Early startup assembly, trap handlers, and hardware",
+        .doc_anchor = "docs/verification-roadmap.md#early-startup-assembly-trap-handlers-and-physical-hardware",
+        .insulation_proofs = .{
+            "mmode-pmp",
+            "mmode-sv39x4",
+            "mmode-xint",
+            "mmode-passthrough-policy",
+        },
+        .insulation_plan =
+        \\Minimal assembly confined to 4 files and 2 linker scripts;
+        \\continuous integration 16 KiB stack audit; Stage-3 Sail
+        \\RISC-V instruction set architecture and binary verification.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-LINUX-DRIVER",
+        .title = "Linux kernel driver C code",
+        .doc_anchor = "docs/verification-roadmap.md#linux-kernel-driver-c-code",
+        .insulation_proofs = .{
+            "mmode-sv39x4",
+            "mmode-child-mem-aperture",
+            "mmode-child-mem-revoke",
+            "mmode-containment",
+            "mmode-charter-quorum",
+        },
+        .insulation_plan =
+        \\Driver runs inside root guest VM behind verified Stage-2
+        \\and hypercall isolation; Stage-3 Linux-stub bounded model
+        \\checker C proofs planned.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-SYSCALL-IO",
+        .title = "User-space syscalls, sockets, storage, and external tools",
+        .doc_anchor = "docs/verification-roadmap.md#user-space-system-calls-sockets-storage-and-external-tools",
+        .insulation_proofs = .{
+            "mmode-sv39x4",
+            "mmode-containment",
+            "ctl-net-firewall",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-storage-disk",
+        },
+        .insulation_plan =
+        \\Tools run inside isolated VMs using peer-credential sockets,
+        \\symlink-free file operations, shell-free argument lists, and
+        \\live QEMU security suites.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-THIRD-PARTY",
+        .title = "Third-party Linux kernel, Buildroot, and system packages",
+        .doc_anchor = "docs/verification-roadmap.md#third-party-linux-kernel-buildroot-userland-and-system-packages",
+        .insulation_proofs = .{
+            "mmode-sv39x4",
+            "mmode-pmp",
+            "mmode-containment",
+            "ctl-pkg-ceiling",
+            "ctl-pkg-repo-tuple",
+        },
+        .insulation_plan =
+        \\Linux, drivers, SSH, and packages run outside M-mode behind
+        \\hardware VM isolation with digest-pinned builds and verified
+        \\attenuating Alpine package proxy.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-BUILD-CI",
+        .title = "Build system, automation scripts, continuous integration, and test tooling",
+        .doc_anchor = "docs/verification-roadmap.md#build-system-automation-scripts-ci-pipelines-and-test-tooling",
+        .insulation_proofs = .{
+            "interface-governance",
+            "interface-containment",
+            "mmode-sv39x4",
+            "mmode-pmp",
+        },
+        .insulation_plan =
+        \\Listed proofs provide continuous-integration-gated runtime
+        \\assurances rather than proofs of the build scripts
+        \\themselves; scripts rely on digest-pinned non-root
+        \\containers, commit-pinned continuous integration actions,
+        \\scrubbed reproducible builds, provenance attestations, and
+        \\automated self-checks.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-JIT-CODEGEN",
+        .title = "Runtime machine-code generation for 32-bit guests",
+        .doc_anchor = "docs/verification-roadmap.md#runtime-machine-code-generation-for-32-bit-guests",
+        .insulation_proofs = .{
+            "smode-rv32-decode",
+            "smode-rv32-rvc",
+            "smode-softtlb-walk",
+            "smode-vcpu-csr",
+            "smode-reservation-static",
+        },
+        .insulation_plan =
+        \\Single-core 32-bit RISC-V recompiler clamps addresses to
+        \\guest RAM, flushes instruction cache, falls back to
+        \\interpreter, and runs regression and security suites.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-AI-LLM",
+        .title = "Non-deterministic AI agent behavior",
+        .doc_anchor = "docs/verification-roadmap.md#non-deterministic-ai-agent-behavior",
+        .insulation_proofs = .{
+            "mmode-containment",
+            "mmode-charter-quorum",
+            "mmode-sbi-mission",
+            "ctl-broker-policy-spawn-priv",
+            "ctl-board-visibility",
+            "ctl-dns-eval-csv",
+        },
+        .insulation_plan =
+        \\AI models run as untrusted non-shell planners behind
+        \\verified M-mode isolation, charter quorums, anti-collusion
+        \\boards, domain name system guards, and honeytokens.
+        ,
+    },
+    .{
+        .id = "BOUNDARY-STRUCTURAL-LIMIT",
+        .title = "Structural limits of mathematical proofs",
+        .doc_anchor = "docs/verification-roadmap.md#structural-limits-of-mathematical-proofs",
+        .insulation_proofs = .{
+            "mmode-quota-pcpu",
+            "mmode-quota-resources",
+            "mmode-sbi-mission-mldsa87",
+            "ctl-host-pqc-readiness",
+        },
+        .insulation_plan =
+        \\Pinned toolchains, 3-harness canary, Debug and ReleaseSafe
+        \\proofs, National Institute of Standards and Technology
+        \\Level-5 post-quantum cryptography, Stage-2 inductive proofs,
+        \\and live QEMU suites.
+        ,
+    },
+}

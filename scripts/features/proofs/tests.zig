@@ -103,7 +103,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         ok_pm,
         &ok_s,
-        true,
         &assumes,
     );
     try std.testing.expectEqual(@as(usize, 0), ok_e.len);
@@ -134,7 +133,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         flt_pm,
         &ok_s,
-        false,
         null,
     );
     try std.testing.expectEqual(@as(usize, 3), flt_e.len);
@@ -151,7 +149,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         ok_pm,
         &z_s,
-        false,
         null,
     );
     try std.testing.expectEqual(@as(usize, 1), z_e.len);
@@ -181,7 +178,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         bad_pm,
         &bad_s,
-        false,
         null,
     );
     try std.testing.expect(bad_e.len >= 9);
@@ -250,7 +246,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         ok_pm,
         &m_s,
-        true,
         &m_assumes,
     );
     try std.testing.expectEqual(@as(usize, 0), m_e.len);
@@ -274,7 +269,6 @@ test "proofs: validates filter slices, system proofs, and negative traps" {
         ok_m,
         ok_pm,
         &m_s,
-        true,
         null,
     );
     try std.testing.expectEqual(@as(usize, 1), m_bad.len);

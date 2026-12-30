@@ -475,7 +475,7 @@ pub fn build(b: *std.Build) !void {
         );
         test_step.dependOn(&run_t.step);
     }
-    build_features.registerFeatureSteps(b, optimize, test_step);
+    build_features.registerFeatureSteps(b, test_step);
 
     const run_integration = b.addSystemCommand(&.{
         layout.tests.integration_runner,

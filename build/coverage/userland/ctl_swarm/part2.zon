@@ -1,0 +1,267 @@
+// Verification coverage ledger entries for userland/ctl_swarm/part2.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "tools/diosix-ctl/src/swarm/envelope/open.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Authenticated post-quantum envelope opener and peer gatekeeper deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/envelope/replay.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Replay-protection cache for authenticated post-quantum swarm envelopes deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Authenticated standby root state replication and failover promotion deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/anchor.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-enroll",
+            "ctl-swarm-failover",
+        },
+        .covered_fns = .{
+            "isPathUnderDir",
+            "isCoLocatedPath",
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadPinnedFailoverRootPub",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "readPersistedEpoch",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "writePersistedEpoch",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/bundle.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-enroll",
+            "ctl-swarm-failover",
+        },
+        .covered_fns = .{"isAllowedBundleSubPath"},
+        .boundary_fns = .{
+            .{
+                .name = "collectCharterBundleItems",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/cmd.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "CLI handlers for standby root state replication and failover promotion deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/crypto.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Cryptographic context, key derivation, and signing preimage for failover replication deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/pack.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-enroll",
+            "ctl-swarm-failover",
+        },
+        .covered_fns = .{"findAllowedSpec"},
+        .boundary_fns = .{
+            .{
+                .name = "packStateDirAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "restorePackedState",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/failover/registry.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Authoritative M-mode child registry reconstruction on standby root failover deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/fencing.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-fencing",
+            "ctl-swarm-limiter",
+            "ctl-swarm-staleness",
+        },
+        .covered_fns = .{"clampPeerStake"},
+        .deferred_fns = .{
+            .{
+                .name = "epochKeyHex",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "loadActiveMaxHostStakePages",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "checkAndUpdatePeerEpochAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "checkAndUpdatePeerEpoch",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/protocol.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Multi-host ML-DSA-87 peer identity, state serialization, and workload sharding deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/protocol/store.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-fencing",
+            "ctl-swarm-limiter",
+            "ctl-swarm-staleness",
+        },
+        .covered_fns = .{"isPeerStale"},
+        .deferred_fns = .{
+            .{
+                .name = "computeLocalUnitTargetAtPath",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "computeLocalUnitTarget",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "aggregateFleetTally",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "loadPeersAtPathAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "loadPeersAlloc",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "upsertPeerRecordAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "upsertPeerRecord",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "aggregateFleetTallyAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/server.zig",
+        .disposition = .unverifiable_boundary,
+        .boundary_id = "BOUNDARY-SYSCALL-IO",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/server/limit.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "ctl-swarm-fencing",
+            "ctl-swarm-limiter",
+            "ctl-swarm-staleness",
+        },
+        .covered_fns = .{
+            "BoundedSwarmLimiter.tryAcquireAtLocked",
+            "BoundedSwarmLimiter.releaseLocked",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "BoundedSwarmLimiter.tryAcquireAt",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "BoundedSwarmLimiter.release",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StatusCache.getPublicStatusAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+            .{
+                .name = "StatusCache.getSignedStatusAlloc",
+                .reason = "CLI helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "isEnrolledPeerIpAtPathNow",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isEnrolledPeerIpAtPath",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+            .{
+                .name = "isEnrolledPeerIp",
+                .boundary_id = "BOUNDARY-SYSCALL-IO",
+            },
+        },
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/server/propose.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Swarm server post-quantum charter proposal verification and ingestion deferred to Stage 2",
+    },
+    .{
+        .path = "tools/diosix-ctl/src/swarm/status.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p2_cli_policy,
+        .reason = "Swarm fleet status and peer synchronization CLI handlers deferred to Stage 2",
+    },
+    .{
+        .path = "proofs/diosix-ctl/swarm/fencing.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/swarm/enroll.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/diosix-ctl/swarm/appliance.zig",
+        .disposition = .proof_harness,
+    },
+}

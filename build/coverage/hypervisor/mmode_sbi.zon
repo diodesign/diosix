@@ -1,0 +1,438 @@
+// Verification coverage ledger entries for hypervisor/mmode_sbi.
+//
+// Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
+// SPDX-License-Identifier: MIT
+.{
+    .{
+        .path = "hypervisor/core/sbi.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Top-level RISC-V supervisor binary interface hypercall dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/sbi/standard.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Standard RISC-V hypercall handlers for inter-processor interrupts, fences, and console deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/standard/hsm.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Standard RISC-V hart state management hypercall handler deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/diosix.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Diosix custom hypercall extension dispatcher deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/diosix/lifecycle.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall handlers for child guest creation, quota setup, and startup deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/diosix/quota.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall quota update handler with sealed-charter steward quorum guard deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/info.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall guest and hypervisor telemetry query handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/console.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall parent-to-child serial console input and output handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/entropy.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode cryptographic entropy pool and per-VM SHA-384 random generator hypercall deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall inter-guest memory mapping, manifest, and networking handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall foreign child RAM mapping and revocation handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem/aperture.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-child-mem-aperture",
+            "mmode-child-mem-revoke",
+            "mmode-child-mem-revoke-3hart",
+        },
+        .covered_fns = .{
+            "overlapsOwnRam",
+            "isValidParentAperture",
+            "isValidChildRange",
+            "isValidMapFlags",
+            "satisfiesApertureInvariant",
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem/gate.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-child-mem-aperture",
+            "mmode-child-mem-revoke",
+            "mmode-child-mem-revoke-3hart",
+        },
+        .covered_fns = .{
+            "Gate.ref",
+            "isBlocked",
+            "GateRef.revokePending",
+            "GateRef.announce",
+            "GateRef.confirmNoRevoke",
+            "GateRef.retract",
+            "GateRef.tryClaimRevoke",
+            "GateRef.isDrained",
+            "GateRef.releaseRevoke",
+            "GateRef.inFlightCount",
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem/pages.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Stage-2 page and megapage mirroring helpers for foreign child memory apertures deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/sbi/charter.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode constitutional charter and steward consensus hypercall handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/charter/quorum.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-charter-quorum",
+            "mmode-guest-failover",
+        },
+        .covered_fns = .{
+            "isZeroHash",
+            "QuorumTable.validateStewardCid",
+            "QuorumTable.paramsValid",
+            "QuorumTable.satisfiesQuorumInvariant",
+            "QuorumTable.storeVoteSlot",
+            "QuorumTable.clearStewardVote",
+            "QuorumTable.clearAllVotes",
+            "QuorumTable.countVotesForOp",
+            "QuorumTable.consumeQuorumOp",
+            "QuorumTable.recordVote",
+            "QuorumTable.sealOrAmend",
+            "QuorumTable.syncFromMission",
+            "QuorumTable.incrementFailoverEpoch",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "QuorumTable.hasQuorumOp",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "QuorumTable.snapshotArgs",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/charter/state.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode constitutional charter locked state and steward quorum bookkeeping deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/children.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall direct child enumeration handler deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/containment.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall handler for bidirectional subtree containment mode transitions deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/ctrl.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall handler for authenticated parent-child typed control channels deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/snapshot.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Hypercall handler for child VM pause, resume, and architectural snapshots deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/snapshot/devices.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Virtual device state serialization helpers for guest snapshots deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/snapshot/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-snapshot"},
+        .covered_fns = .{
+            "isSnapshotForbidden",
+            "sanitizeMstatus",
+            "sanitizeHstatus",
+            "validateVirtQueue",
+            "validateDeviceState",
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/snapshot/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode cryptographic mission governance and conserved quota-stake consensus handlers deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/mldsa87.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-mission-mldsa87"},
+        .covered_fns = .{
+            "montReduceLe2Q",
+            "le2Q",
+            "le2qModQ",
+            "validateHintsCap",
+            "centeredToPositive",
+            "unpackZPairChecked",
+            "unpackZPolyCap",
+            "useHint87",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "validateHints",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "unpackZPolyChecked",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "verifyMlDsa87Streaming",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-mission"},
+        .covered_fns = .{
+            "isZeroBytes",
+            "passesMissionQuorumPct",
+            "accumulateDelegatedStake",
+            "computeRetainedStake",
+            "passesRansomwareGuardPolicy",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "passesMissionQuorum",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "passesRansomwareGuard",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/tally.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Conserved physical quota-stake tally and ML-DSA-87 mission signature verification deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/tests/security.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/sbi/steward.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "M-mode steward whisper messaging, recovery, and failover hypercall handlers deferred to Stage 2",
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/charter.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/mission.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/mission/mldsa87.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/snapshot.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "hypervisor/core/passthrough.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Scoped host device memory passthrough, direct memory access trust gate, and teardown deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/passthrough/iommu.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-passthrough-allowlist",
+            "mmode-passthrough-policy",
+        },
+        .covered_fns = .{
+            "resetForTest",
+            "rangesOverlap",
+            "alignMmioOutward",
+            "registerHostForbiddenMmio",
+            "registerAssignableMmio",
+            "activateFdtAllowlist",
+            "registerHardwareIommu",
+            "overlapsRegisteredForbidden",
+            "isAllowedByFdtAllowlist",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "setHardwareIommuActiveForTest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "hostHasHardwareIommu",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "isDmaPassthroughPermitted",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "hasUnisolatedDmaGuest",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+            .{
+                .name = "tryCommitGuestRoles",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "initHardwareIommu",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/passthrough/iommu/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-passthrough-allowlist",
+            "mmode-passthrough-policy",
+        },
+        .covered_fns = .{
+            "isDmaPolicyAllowed",
+            "evaluateGuestRoleCommit",
+        },
+    },
+    .{
+        .path = "hypervisor/core/passthrough/iommu/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/passthrough/plic.zig",
+        .disposition = .deferred_provable,
+        .stage = .stage2_zig_depth,
+        .priority = .p0_tcb,
+        .reason = "Physical interrupt controller external delegation and completion forwarding deferred to Stage 2",
+    },
+    .{
+        .path = "hypervisor/core/passthrough/plic/fdt.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-passthrough-plic"},
+        .covered_fns = .{
+            "PlicContextMap.resolveMContext",
+            "PlicContextMap.sContexts",
+            "parseInterruptsExtendedBytes",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parseFromDeviceTree",
+                .reason = "Kernel helper deferred to Stage 2",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/passthrough/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/hypervisor/core/passthrough/iommu.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/passthrough/plic/fdt.zig",
+        .disposition = .proof_harness,
+    },
+}

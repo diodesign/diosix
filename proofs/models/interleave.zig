@@ -45,6 +45,8 @@ pub fn runInterleaved(
         ziguard.assert(any_enabled, inv_msg);
 
         const actor = ziguard.anyRange(u8, 0, Sys.ACTORS - 1);
+        // ASSUME(model): Interleaving scheduler steps only an enabled actor
+        // after deadlock freedom has already been asserted.
         ziguard.assume(enabled[actor]);
         sys.step(actor);
         ziguard.assert(sys.invariant(), inv_msg);

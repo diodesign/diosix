@@ -185,7 +185,7 @@ fn ForeignMapSys(comptime num_mappers: u8) type {
         }
 
         pub fn canStep(self: *const Self, actor: u8) bool {
-            const gr = @constCast(&self.gate_state).ref();
+            const gr: gate.GateRef = @constCast(&self.gate_state).ref();
             if (actor < num_mappers) {
                 return switch (self.mappers[actor]) {
                     .idle => !gr.revokePending(),
@@ -203,7 +203,7 @@ fn ForeignMapSys(comptime num_mappers: u8) type {
         }
 
         pub fn step(self: *Self, actor: u8) void {
-            const gr = self.gate_state.ref();
+            const gr: gate.GateRef = self.gate_state.ref();
             if (actor < num_mappers) {
                 switch (self.mappers[actor]) {
                     .idle => {
