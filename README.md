@@ -314,7 +314,8 @@ Documentation is split into two tracks depending on what you want to do:
 | [Hypervisor architecture](docs/architecture.md) | Design rationale behind the symmetric self-organizing VM tree, M-mode resource model, headless VirtIO devices, dynamic recompilation, multi-host swarm collaboration, and standby failover. |
 | [Shared interface and ABI](docs/interface.md) | Supervisor binary interface (SBI) hypercalls, C and Zig `libdiosix` API, Linux kernel driver calls, and the virtual MMIO bus map. |
 | [Feature support matrix](docs/support-matrix.md) | Generated map of every hypervisor, emulation, kernel driver, CLI, SDK, and build feature alongside its source files, formal proofs, callers, and documentation links. |
-| [Formal verification](proofs/README.md) | Catalog of mandatory `ziguard` and CBMC proof harnesses, verified `INV-*` security invariants, modeling assumptions, and verification commands. |
+| [Formal verification](proofs/README.md) | Catalog of mandatory `ziguard` and CBMC proofs across all 30 Zig production features (202 suites, 269 harnesses, 912,672 checked properties), modeling assumptions, and verification commands. |
+| [Formal verification roadmap](docs/verification-roadmap.md) | Verified coverage summary, four-stage roadmap covering deeper Zig proofs, Linux driver C harnesses, and assembly verification, plus executive summaries of non-verifiable boundaries. |
 | [Build system, porting, and debugging](docs/build.md) | Build pipeline caching, declarative layout manifests, position-independent M-mode bootstrap, physical board and network deployment, and QEMU GNU debugger (GDB) debugging. |
 | [Contributor guide](docs/development.md) & [Style guide](docs/style-guide.md) | Memory ownership, concurrency rules, unit and integration testing, calendar versioning (CalVer), and code and prose conventions. |
 

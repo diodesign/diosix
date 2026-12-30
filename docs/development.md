@@ -54,9 +54,13 @@ and regenerate the support matrix:
 Diosix uses pinned `ziguard` (`v26.2.0`) and the C bounded model checker (CBMC)
 6.8.0 or later to prove invariants directly over production Zig modules (see
 [Formal verification requirements](build.md#formal-verification-requirements)
-for host toolchain setup). Declarative proof definitions live in
-`build/proofs.zon`, proof harnesses live under `proofs/`, and the build
-pipeline enforces mandatory fail-closed checks:
+for host toolchain setup). Today, 30 of 42 features (100 percent of all
+Zig-implemented production features) are verified across 83 proof files, 202
+unique proof suites (404 `Debug` + `ReleaseSafe` runs), and 269 unique
+harnesses (538 runs), checking 912,672 properties and 2,296 / 2,296 cover goals
+with 0 failures. Declarative proof definitions live in `build/proofs.zon`,
+proof harnesses live under `proofs/`, and the build pipeline enforces mandatory
+fail-closed checks:
 
 ```bash
 # Run toolchain version checks and the negative-control canary
@@ -77,12 +81,17 @@ Every proof harness outside `proofs/models/` labels its `ziguard.assert`
 messages with a structured `INV-<SUB>-<NNN>: <description>` invariant tag and
 includes reachability witnesses checked by `ziguard.cover`. During
 `./scripts/build.sh test` and `./scripts/build.sh features`, an abstract syntax
-tree (AST) scanner enforces non-vacuity and anti-bypass rules (blocking
-`@setRuntimeSafety`, `__CPROVER_*`, `ziguard` aliases, `cover(true)`,
-`assume(false)`, and `assume` calls after `cover`) and verifies 1:1 parity
-between `proofs/`, `build/proofs.zon`, and `build/features/*.zon`. See
+tree (AST) scanner enforces non-vacuity and anti-bypass rules across both proof
+files (blocking `@setRuntimeSafety`, `__CPROVER_*`, `ziguard` aliases,
+`cover(true)`, `assume(false)`, and `assume` calls after `cover`) and verified
+production Zig files (blocking unallowlisted `@enumFromInt`/`@fromBackingInt`,
+narrowing `@errorCast`, `builtin.mode`, and `builtin.cpu` branches), checks 1:1
+parity between `proofs/`, `build/proofs.zon`, and `build/features/*.zon`, and
+the report validator enforces per-suite `min_properties` regression floors. See
 [`README.md`](../proofs/README.md) for the full catalog of proven invariants
-and modeling assumptions.
+and [Formal verification roadmap](verification-roadmap.md) for coverage
+metrics, Stages 2 through 4, and executive summaries of non-verifiable
+boundaries.
 
 ### Integration testing
 

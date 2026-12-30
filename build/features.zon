@@ -41,6 +41,7 @@
         "docs/guests.md",
         "docs/security.md",
         "docs/cli.md",
+        "docs/verification-roadmap.md",
     },
 
     .meta_doc_sections = .{

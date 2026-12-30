@@ -203,9 +203,14 @@ and releases:
   on a cold container to fetch Buildroot, Linux, and Alpine sources.
 * Default builds (`./scripts/build.sh`) and unit tests
   (`./scripts/build.sh test`) automatically run `verify-preflight` and cached
-  Tier-1 `verify-fast` proofs. `./scripts/build.sh release` and continuous
-  integration (CI) workflows gate on `verify-full` and package
-  `zig-out/verify/VERIFY-REPORT.json`.
+  Tier-1 `verify-fast` proofs (79 fast suites / 127 harnesses).
+  `./scripts/build.sh release` and continuous integration (CI) workflows gate
+  on `verify-full`—covering all 30 Zig production features (202 unique proof
+  suites / 404 `Debug` + `ReleaseSafe` runs, 269 unique harnesses / 538 runs,
+  912,672 checked properties, and 2,296 / 2,296 cover goals)—and package
+  `zig-out/verify/VERIFY-REPORT.json`. See
+  [Formal verification roadmap](verification-roadmap.md) and
+  [`README.md`](../proofs/README.md) for coverage details and the roadmap.
 * To keep parallel CBMC solver jobs within host memory limits,
   `./scripts/build.sh` automatically sets Zig's `--maxrss` budget to 65 percent
   of effective host or cgroup RAM when neither `--maxrss` nor `-j` is passed

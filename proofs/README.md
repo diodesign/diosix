@@ -12,63 +12,92 @@ directory maps cleanly onto a single dependency set and avoids invalidating
 guest image builds when proof files change. Pure and hardware-abstracted
 machine-mode (M-mode) hypervisor modules are exposed through the verification
 facade in [`verify.zig`](../hypervisor/verify.zig), which stays free of
-exported entry points and inline assembly. Reusable concurrency proof drivers
-live under [`models/`](models/mod.zig) (including the bounded N-actor
-interleaving driver in [`interleave.zig`](models/interleave.zig)).
+exported entry points and inline assembly. Reusable concurrency and paging
+proof drivers live under [`models/`](models/mod.zig) (including the bounded
+N-actor interleaving driver in [`interleave.zig`](models/interleave.zig) and
+the Sv39x4 helper in [`sv39x4.zig`](models/sv39x4.zig)).
 
 ## Verification guarantees
 
-Each proof harness validates one or more named `INV-<SUB>-<NNN>` invariants
-and requires every `ziguard.cover` reachability goal to succeed so vacuous
-assumptions fail loudly. Tier-1 (`verify-fast`) proofs gate default builds and
-unit tests, while Tier-2 (`verify-full` / `verify`) runs all 29 proof entries
-(56 unique harnesses across 16 proof files) in both `Debug` and `ReleaseSafe`
-modes and writes `zig-out/verify/VERIFY-REPORT.json`.
+Today, **30 of 42 features** (100 percent of all Zig-implemented production
+features) carry mandatory bounded formal verification spanning M-mode, the
+shared application binary interface (ABI), supervisor-mode (S-mode) emulation,
+the freestanding guest bootloader, the user-mode `libdiosix` software
+development kit (SDK), and the `diosix-ctl` management CLI. Each proof harness
+validates one or more named `INV-<SUB>-<NNN>` invariants (210 unique invariant
+tags across 41 subsystems) and requires every `ziguard.cover` reachability goal
+to succeed so vacuous assumptions fail loudly.
 
-| Proof file | Production modules | Invariant IDs | Tier |
-| :--- | :--- | :--- | :--- |
-| [`governance.zig`](interface/governance.zig) | [`governance.zig`](../hypervisor/interface/sbi/governance.zig) | `INV-ABI-001` | Fast |
-| [`containment.zig`](interface/containment.zig) | [`containment.zig`](../hypervisor/interface/sbi/containment.zig), [`riscv.zig`](../hypervisor/interface/riscv.zig) | `INV-ABI-002` | Fast |
-| [`quota.zig`](interface/quota.zig) | [`sbi.zig`](../hypervisor/interface/sbi.zig) | `INV-QUO-001` | Fast |
-| [`regions.zig`](hypervisor/core/physmem/regions.zig) | [`regions.zig`](../hypervisor/core/physmem/regions.zig) | `INV-MEM-001` | Fast |
-| [`sv39x4.zig`](hypervisor/hardware/native/cpu/riscv64/sv39x4.zig) | [`sv39x4.zig`](../hypervisor/hardware/native/cpu/riscv64/sv39x4.zig), [`window.zig`](../hypervisor/core/physmem/window.zig) | `INV-MMU-001`, `INV-MMU-002`, `INV-MMU-003`, `INV-HAL-001` | Fast |
-| [`pmp.zig`](hypervisor/hardware/native/cpu/riscv64/pmp.zig) | [`pmp.zig`](../hypervisor/hardware/native/cpu/riscv64/pmp.zig), [`encode.zig`](../hypervisor/hardware/native/cpu/riscv64/pmp/encode.zig), [`shield.zig`](../hypervisor/hardware/native/cpu/riscv64/pmp/shield.zig) | `INV-PMP-001`, `INV-HAL-001` | Fast |
-| [`vmid.zig`](hypervisor/core/guest/vmid.zig) | [`vmid.zig`](../hypervisor/core/guest/vmid.zig), [`hal.zig`](../hypervisor/core/hal.zig) | `INV-VMD-001`, `INV-HAL-001` | Fast |
-| [`quota.zig`](hypervisor/core/guest/quota.zig) | [`pcpu.zig`](../hypervisor/core/guest/quota/pcpu.zig) | `INV-QUO-002` | Fast |
-| [`containment.zig`](hypervisor/core/guest/containment.zig) | [`policy.zig`](../hypervisor/core/guest/containment/policy.zig) | `INV-CNT-001`, `INV-CNT-002` | Fast |
-| [`child_mem.zig`](hypervisor/core/sbi/ipc/child_mem.zig) | [`aperture.zig`](../hypervisor/core/sbi/ipc/child_mem/aperture.zig), [`gate.zig`](../hypervisor/core/sbi/ipc/child_mem/gate.zig), [`interleave.zig`](models/interleave.zig) | `INV-MEM-002` | Fast (`aperture`, `revoke_two_hart`), Full (`revoke_three_hart`) |
-| [`charter.zig`](hypervisor/core/sbi/charter.zig) | [`quorum.zig`](../hypervisor/core/sbi/charter/quorum.zig) | `INV-GOV-001` | Fast |
-| [`rv32.zig`](emulation/engine/decoders/rv32.zig) | [`rv32.zig`](../hypervisor/hardware/emulation/engine/decoders/rv32.zig), [`rv32c.zig`](../hypervisor/hardware/emulation/engine/decoders/rv32c.zig) | `INV-EMU-001` | Fast (`decompress_rvc`, `sign_extend`), Full (`decode_rv32`) |
-| [`loader.zig`](guest-shim/loader.zig) | [`loader.zig`](../tools/guest-shim/src/loader.zig) | `INV-SHIM-001` | Fast (`detect`), Full (`header`, `elf64_segments`) |
-| [`fdt.zig`](guest-shim/fdt.zig) | [`fdt.zig`](../tools/guest-shim/src/fdt.zig) | `INV-SHIM-002` | Fast |
-| [`policy.zig`](diosix-ctl/dns/policy.zig) | [`policy.zig`](../tools/diosix-ctl/src/dns/policy.zig), [`upstream.zig`](../tools/diosix-ctl/src/dns/policy/upstream.zig) | `INV-DNS-001`, `INV-DNS-002` | Fast (`is_safe_upstream_ip`), Full (`domain_*`) |
-| [`target.zig`](diosix-ctl/agent/broker/target.zig) | [`target.zig`](../tools/diosix-ctl/src/agent/broker/target.zig), [`inspect.zig`](../tools/diosix-ctl/src/agent/broker/inspect.zig) | `INV-BRK-001` | Full |
+Tier-1 (`verify-fast`) executes 79 fast proof suites (127 unique harnesses) in
+`Debug` mode to gate default builds and unit tests. Tier-2 (`verify-full` /
+`verify`) executes all **202 unique proof suites** across **83 proof files**
+(**269 unique harnesses**) in both `Debug` and `ReleaseSafe` modes (**404 proof
+runs**, **538 harness runs**, **912,672 properties verified**, and **2,296 /
+2,296 cover goals hit** with **0 failures**) and emits
+`zig-out/verify/VERIFY-REPORT.json`.
 
-Summary of proven invariants:
+See [Formal verification roadmap](../docs/verification-roadmap.md) for the
+four-stage roadmap and executive summaries of non-verifiable boundaries, and
+[Feature and support matrix](../docs/support-matrix.md) for per-file links.
 
-| Invariant | Proven property |
-| :--- | :--- |
-| `INV-ABI-001` | Supervisor binary interface (SBI) charter ratification packing round-trips all valid arguments and rejects non-zero reserved bits or unknown opcodes. |
-| `INV-ABI-002` | Containment mode decoding fails closed to `.jail` on every unknown byte, and RISC-V trap cause decoding maps every machine word without panicking. |
-| `INV-QUO-001` | Shared physical CPU (pCPU) delegation math never overflows across all `u32` inputs, obeys the 90 percent cap monotonically, and conserves retained plus delegable shares. |
-| `INV-QUO-002` | Hierarchical pCPU delegation, self-reduction, reclaim, and standby root failover reparenting preserve conservation and never inflate parent ceilings under 1-induction. |
-| `INV-MEM-001` | Physical region end addresses saturate without wrapping, and region overlap is symmetric, false for zero-size regions, and matches exact interval intersection. |
-| `INV-MEM-002` | Foreign child RAM apertures stay aligned, inside the 256 MiB window, and disjoint from parent RAM, and 2-hart and 3-hart revocation interleaving guarantees zero live aliases once sealed or started (including reverse-order barrier handoff). |
-| `INV-MMU-001` | Stage-2 page table entry (PTE) conversions round-trip 56-bit page-aligned host physical addresses (HPAs), index extraction stays in table bounds, and `hgatp` bitfields never overlap. |
-| `INV-MMU-002` | Stage-2 `PageTable.mapPage` unconditionally blocks hypervisor carveouts and all six host-critical memory-mapped input/output (MMIO) categories, restricts untrusted mappings strictly to valid RAM banks (blocking inter-bank holes), forbids silent overwrites, and stays clean on out-of-memory failures. |
-| `INV-MMU-003` | Stage-2 `PageTable.mapPage` handles covering L1 megapages idempotently on exact matches, rejects HPA or permission mismatches without mutating leaves, and rejects corrupted L2 leaves. |
-| `INV-PMP-001` | Physical memory protection (PMP) encoding enforces RV64 54-bit `pmpaddr` bounds (`PA[55:2]`), rejects reserved `W=1, R=0` permissions, orders deny entries before allow entries, fails closed on unencodable or overflowing deny spans, and matches hardware programming. |
-| `INV-VMD-001` | Virtual machine identifier (VMID) allocation permanently reserves VMID 0, clamps to hardware width, rolls over cleanly across bitmap words, and executes local `hfence.gvma` plus remote translation lookaside buffer (TLB) shootdowns before clearing the bitmap bit. |
-| `INV-HAL-001` | Hardware abstraction layer (HAL) proof checks verify balanced interrupt request (IRQ) disable/restore nesting and quiescent exit state without same-hart spinlock self-deadlock. |
-| `INV-CNT-001` | Central Diosix SBI containment policy fails closed on unknown function IDs, preserves monotonicity across modes, and prevents self-downgrade or weakening children below caller mode. |
-| `INV-CNT-002` | Comptime-generic ancestor containment walking balances acquired references on every exit path, fails closed to `.jail` on cycles, depth exhaustion, or dying ancestors, and decouples sealed top-level root virtual machine (VM) jail from child subtrees. |
-| `INV-GOV-001` | Charter quorum tables validate steward context IDs (CIDs) in `[2, 64)`, prevent duplicate-steward amplification, isolate `(target_cid, op, aux_cid)` tallies, enforce single-use consumption, and clear pending votes on both charter and mission sealing. |
-| `INV-EMU-001` | Compressed and 32-bit RISC-V instruction decoding never panics across all bit patterns, preserves valid lengths, rejects zero halfwords, and sign-extends immediates cleanly. |
-| `INV-SHIM-001` | Guest bootloader format detection and ELF64 loading never panic, keep writes inside destination bounds, and enforce executable loadable entry points. |
-| `INV-SHIM-002` | Flattened device tree (FDT) header size validation and bounded device tree blob (DTB) span checks never overflow and stay inside guest RAM and patch limits. |
-| `INV-DNS-001` | Domain name system (DNS) upstream filtering rejects unspecified, multicast, reserved, link-local, instance metadata service (IMDS), disallowed loopback, and self-loop addresses. |
-| `INV-DNS-002` | DNS domain matching fails closed on bare wildcards and empty inputs, enforces strict dot label boundaries against suffix spoofing, and never accesses out of bounds. |
-| `INV-BRK-001` | Lifecycle broker target validation rejects empty, overlong, all-digit, dash-prefixed, reserved, and control-byte names, and inspection classification rejects unsafe tokens without elevating board commands. |
+### Machine-mode hypervisor (10 / 11 features verified)
+
+| Feature ID | Proof files | Suites (Fast) | Harnesses | Invariant prefixes | Scope |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `mmode-main-loop` | 1 | 2 (1) | 2 | `STS` | Periodic status formatting and build-mode guards |
+| `mmode-fdt-discovery` | 2 | 4 (2) | 5 | `FDT`, `DTP` | Host flattened device tree (FDT) parsing and property edits |
+| `mmode-cpu-traps` | 1 | 1 (1) | 3 | `TRP` | M-mode trap vector classification and dispatch bounds |
+| `mmode-memory-isolation` | 8 | 19 (7) | 38 | `HAL`, `MEM`, `MMU`, `PMP` | Regions, buddy and slab allocators, Stage-2 Sv39x4 shields and lifecycle, physical memory protection encoding, guest copy |
+| `mmode-pcore-scheduler` | 2 | 3 (0) | 7 | `SCH` | Red-black tree invariants and physical CPU quota budgets |
+| `mmode-debug-console` | 1 | 1 (0) | 2 | `DBG` | Debug serial ring bounds and Release-mode silence |
+| `mmode-rootvm-boot` | 2 | 4 (1) | 5 | `BOT`, `LDR` | Root virtual machine (VM) sizing policy and ELF segment validation |
+| `mmode-guest-hierarchy` | 7 | 11 (6) | 26 | `CNT`, `DTB`, `FLV`, `QUE`, `QUO`, `VMD` | Hardware VM ID shootdowns, quotas, containment, failover, guest device tree filtering, queues |
+| `mmode-sbi-dispatch` | 5 | 7 (4) | 16 | `GOV`, `MEM`, `MLD`, `MSN`, `SNP` | 2-hart and 3-hart child-memory revocation, charter quorum, mission ML-DSA-87 policies, snapshots |
+| `mmode-device-passthrough` | 2 | 3 (1) | 3 | `PAS`, `PLC` | Fail-closed input-output memory management unit mutual exclusion and interrupt controller FDT parsing |
+
+`mmode-asm-entry` is the only unverified M-mode feature, while the trap-entry
+assembly file [`xint.s`][asm-xint] inside `mmode-cpu-traps` and small inline
+hardware-register assembly wrappers in [`native.zig`][hal-native] and
+`hypervisor/hardware/native/cpu/riscv64/csr/*.zig` are also raw assembly
+targeted in Stage 3 of the
+[Formal verification roadmap](../docs/verification-roadmap.md).
+
+[asm-xint]: ../hypervisor/hardware/native/cpu/riscv64/xint.s
+[hal-native]: ../hypervisor/core/hal/native.zig
+
+### Shared ABI, S-mode emulation, bootloader, and SDK (7 / 7 features verified)
+
+| Feature ID | Proof files | Suites (Fast) | Harnesses | Invariant prefixes | Scope |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `interface-abi-contracts` | 3 | 3 (3) | 7 | `ABI`, `QUO` | Supervisor binary interface (SBI) packing, containment, quota math |
+| `smode-mmio-trap-emulate` | 1 | 1 (1) | 3 | `EMU` | Stage-2 memory-mapped device load and store trap decoder bounds |
+| `smode-emulation-bridge` | 2 | 4 (1) | 6 | `EMU` | Emulated RV32 control and status registers (CSRs) and atomic reservations |
+| `smode-rv32-dynarec` | 2 | 4 (3) | 6 | `EMU` | RV32/RVC decoders, sign extension, and Sv32 software page-table walk |
+| `smode-virtual-mmio-bus` | 4 | 8 (3) | 9 | `DEV` | Virtual bus routing, 16550A serial console, VirtIO-blk, VirtIO-net, VirtIO-vsock |
+| `guest-shim-firmware` | 6 | 14 (9) | 17 | `SHIM` | Format detection, ELF64, FDT, integrity, initrd, PE32+ EFI, filesystems |
+| `libdiosix-userland-sdk` | 2 | 3 (3) | 4 | `LIB` | Zig SDK ABI parity and C99 handle and ioctl wrapper safety |
+
+### User-mode management CLI (13 / 13 features verified)
+
+| Feature ID | Proof files | Suites (Fast) | Harnesses | Invariant prefixes | Scope |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| `cli-core-dispatch` | 2 | 12 (2) | 12 | `CTL` | CLI parsing, context ID validation, and JSON and text output escaping |
+| `cli-host-install` | 2 | 8 (2) | 8 | `HST` | Post-quantum cryptography posture auditing and GPT disk installer |
+| `cli-vm-lifecycle` | 2 | 6 (3) | 6 | `VML` | VM launch policy, PE/shim offset checks, and child device tree patching |
+| `cli-net-ssh` | 2 | 5 (3) | 5 | `NET` | Network isolation rules, firewall policy, and `SO_PEERCRED` peer checks |
+| `cli-storage-images-snapshots` | 2 | 6 (1) | 6 | `STG` | Virtual disk geometry and authenticated snapshot header validation |
+| `cli-governance-auth-charter` | 3 | 10 (0) | 10 | `GOV` | Charter parsing, amendment rules, and passkey, hardware token, and FIDO2 policies |
+| `cli-pkg-proxy` | 3 | 6 (0) | 6 | `PKG` | Monotonic Alpine package attenuation, install bounds, and repository parsing |
+| `cli-message-board` | 2 | 6 (2) | 6 | `BRD` | Anti-collusion visibility filtering, compaction, rate limits, sanitization |
+| `cli-autonomous-agent` | 4 | 18 (9) | 18 | `BRK` | Lifecycle broker target validation, policy, limits, and operation rules |
+| `cli-multihost-swarm` | 3 | 8 (3) | 8 | `SWM` | Quorum fencing, peer enrollment freshness, and appliance spec validation |
+| `cli-tripwire-ids` | 3 | 7 (2) | 7 | `TWR` | Andon cord rate limits, security event exporter network filters, decoy and flow policies |
+| `cli-dns-guard` | 3 | 14 (6) | 14 | `DNS` | Upstream IP filters, domain allowlists, packet decoding, secret-exfiltration checks |
+| `cli-personal-desktop` | 1 | 4 (0) | 4 | `PRS` | Personal desktop profile parsing and exclusive passthrough validation |
+
+Every suite's exact unwind bound, memory budget, `min_properties` regression
+floor, and expected harness list is declared in
+[`proofs.zon`](../build/proofs.zon).
 
 ## Trusted computing base and assumptions
 
@@ -78,14 +107,15 @@ relies on a specific trusted computing base (TCB) and modeling scope:
 * Proofs compile Zig source through the stock C backend (`-ofmt=c`) into
   `goto-cc` and CBMC using `Debug` and `ReleaseSafe` modes so runtime safety
   checks remain active, and all target layouts must match the 64-bit
-  little-endian host application binary interface (ABI).
+  little-endian host ABI.
 * M-mode hardware proofs select the compile-time `.proof` backend in
   [`hal.zig`](../hypervisor/core/hal.zig) (havocking capabilities and unwritten
-  control and status registers while checking IRQ nesting and sequence order)
-  and the bounded `SparseFrame` memory model in
-  [`window.zig`](../hypervisor/core/physmem/window.zig) (verifying table
-  allocations, alignment, and use-after-free absence). Compile-time guards
-  prevent proof or mock code from linking into `vmdiosix`.
+  CSRs while checking interrupt nesting and sequence order) and the bounded
+  `SparseFrame` and byte-window arena in
+  [`window.zig`](../hypervisor/core/physmem/window.zig) and
+  [`bytes.zig`](../hypervisor/core/physmem/window/proof/bytes.zig) (verifying
+  table allocations, byte spans, alignment, and use-after-free absence).
+  Compile-time guards prevent proof or mock code from linking into `vmdiosix`.
 * Atomic operations execute under sequential consistency without automatic
   weak-memory reordering, so symmetric multiprocessing (SMP) protocols such as
   foreign-map revocation are checked using explicit bounded multi-hart
@@ -99,8 +129,12 @@ relies on a specific trusted computing base (TCB) and modeling scope:
   input explicitly through `ziguard.any`, `ziguard.anyRange`, or
   `ziguard.anySlice`.
 * Zig's C backend omits runtime enum-tag and narrowing error-cast checks in
-  both `Debug` and `ReleaseSafe`, so production code uses checked helpers such
-  as `std.enums.fromInt` instead of unchecked casts.
+  both `Debug` and `ReleaseSafe`, so an abstract syntax tree (AST) scanner
+  enforces checked helpers such as `std.enums.fromInt` across verified
+  production files and bans unallowlisted `@fromBackingInt`, `@errorCast`,
+  `builtin.mode`, and `builtin.cpu` branches.
+* The report validator enforces per-suite `min_properties` regression floors
+  and 100 percent `ziguard.cover` reachability across both build modes.
 * Formal proofs complement, rather than replace, host unit tests and full-stack
   QEMU integration tests documented in
   [`development.md`](../docs/development.md) and
