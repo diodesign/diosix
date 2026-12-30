@@ -103,12 +103,12 @@ Zig:
 | :--- | :--- |
 | `./scripts/build.sh` | Compiles `libdiosix`, userland tools, the guest shim, the unified Alpine `diosix-node.elf` image, and the M-mode hypervisor binary gated on `verify-fast` (pass `-Dedition` set to `core`, `swarm`, or `personal` to pick an edition, or `-Dextra-guests=true` for optional `linux-cli.elf`). |
 | `./scripts/build.sh sdk` | Cross-compiles `libdiosix.a`, `libdiosix.so`, `diosix.h`, and `diosix.pc` into `zig-out/sdk-riscv64/`. |
-| `./scripts/build.sh test --summary all` | Runs all host-native unit test suites, runs Tier-1 `verify-fast` proofs, and verifies the feature graph, proof registry, Markdown links, and support matrix. |
+| `./scripts/build.sh test --summary all` | Runs all host-native unit test suites, runs Tier-1 `verify-fast` proofs, and verifies the feature graph, coverage ledger, proof registry, Markdown links, support matrix, and `docs/verification-coverage.md`. |
 | `./scripts/build.sh verify-preflight` | Verifies CBMC (`>= 6.8.0`) and `goto-cc` versions and executes the three-harness negative-control canary. |
 | `./scripts/build.sh verify-fast` | Runs cached Tier-1 formal verification proofs in `Debug` mode (automatically gates default install and `test`). |
 | `./scripts/build.sh verify-full` | Runs all Tier-1 and Tier-2 formal proofs in both `Debug` and `ReleaseSafe` modes and writes `zig-out/verify/VERIFY-REPORT.json` (`./scripts/build.sh verify` is an alias). |
 | `./scripts/build.sh verify-proof -Dproof=<id>` | Runs a single proof entry from `build/proofs.zon` interactively (append `-- --filter <fn>` to run one harness). |
-| `./scripts/build.sh features` | Verifies the feature graph, proof registry, and Markdown links and regenerates `docs/support-matrix.md`. |
+| `./scripts/build.sh features` | Verifies the feature graph, coverage ledger, proof registry, and Markdown links and regenerates `docs/support-matrix.md` and `docs/verification-coverage.md`. |
 | `./scripts/build.sh test-integration` | Builds the system and runs the live 4-hart QEMU integration suite. |
 | `./scripts/build.sh guest-cli` | Compiles the optional `linux-cli.elf` Buildroot CLI guest image on demand. |
 | `./scripts/build.sh run` | Builds and boots Diosix headless (`zig-out/serial.log`), waits for SSH on `2222`, and attaches automatically. |
@@ -209,19 +209,47 @@ and releases:
   suites / 404 `Debug` + `ReleaseSafe` runs, 269 unique harnesses / 538 runs,
   912,672 checked properties, and 2,296 / 2,296 cover goals)—and package
   `zig-out/verify/VERIFY-REPORT.json`. See
-  [Formal verification roadmap](verification-roadmap.md) and
-  [`README.md`](../proofs/README.md) for coverage details and the roadmap.
+  [Formal verification coverage](verification-coverage.md),
+  [Formal verification roadmap](verification-roadmap.md), and
+  [`README.md`](../proofs/README.md) for file-level and function-level coverage
+  details, assumption audits, and the roadmap.
 * To keep parallel CBMC solver jobs within host memory limits,
-  `./scripts/build.sh` automatically sets Zig's `--maxrss` budget to 65 percent
-  of effective host or cgroup RAM when neither `--maxrss` nor `-j` is passed
-  (overrideable with `DIOSIX_MAXRSS` or an explicit `--maxrss <size>` flag).
-  `./scripts/build.sh` unconditionally rejects `--skip-oom-steps` so memory
-  pressure fails closed instead of silently skipping formal proofs.
+  `./scripts/build.sh` automatically sets Zig's `--maxrss` budget to 45 percent
+  of effective host or cgroup total RAM or 55 percent of available RAM
+  (whichever is smaller), capped at 5 GiB on hosts with 16 GiB or less RAM,
+  when neither `--maxrss` nor `-j` is passed (overrideable with `DIOSIX_MAXRSS`
+  or an explicit `--maxrss <size>` flag). `./scripts/build.sh` unconditionally
+  rejects `--skip-oom-steps` so memory pressure fails closed instead of
+  silently skipping formal proofs.
 * For local co-development against a sibling `ziguard` checkout, set
   `DIOSIX_ZIGUARD_FORK=/path/to/ziguard`. `./scripts/build.sh` ignores this
   variable whenever `CI` or `GITHUB_ACTIONS` is set or when running `release`,
   and `scripts/package_release.sh` rejects it fail-closed so CI and release
   builds always verify against the hash-pinned `build.zig.zon` dependency.
+
+### Memory-bounded builds and proofs on 16 GiB hosts
+
+On 16 GiB build machines, run builds, unit tests, and formal verification
+through `./scripts/build.sh` (never raw `zig build`) inside `flock` and a
+systemd user memory scope so overlapping commands serialize and CBMC stays
+within a hard OS cgroup memory cap. Pass `-j1` to avoid parallel solver memory
+spikes, keep Zig caches off RAM-backed `tmpfs` `/tmp` mounts, and clean
+temporary solver directories inside the same `flock` shell invocation so
+serialized jobs never race on `/tmp/ziguard-run-*`:
+
+```bash
+flock /tmp/diosix-heavy.lock bash -c '
+  systemd-run --user --scope \
+    -p MemoryHigh=3G -p MemoryMax=4G -p MemorySwapMax=1G -- \
+    ./scripts/build.sh verify-full --maxrss 3G -j1
+  rc=$?
+  rm -rf /tmp/ziguard-run-* /tmp/goto-cc-*
+  exit "$rc"
+'
+```
+
+Replace `verify-full` with `test`, `features`, or `verify-fast`, or omit the
+step name to run the default build.
 
 ---
 
@@ -230,13 +258,14 @@ and releases:
 ### Declarative build configuration
 
 Diosix keeps repository layout, feature-to-documentation mappings, formal proof
-declarations, and hardware sizing defaults in declarative files outside the
-build logic:
+declarations, verification coverage accounting, and hardware sizing defaults in
+declarative files outside the build logic:
 
 | File | Permissions | Purpose |
 | :--- | :--- | :--- |
 | [`build/layout.zon`](../build/layout.zon) | `0644` | Module roots, assembly source paths, and unit test suite definitions read by `build.zig`. |
 | [`build/features.zon`](../build/features.zon) | `0644` | Directed feature graph mapping every tracked file from the M-mode entry point and build graph to its callers and documentation headings. |
+| [`build/coverage.zon`](../build/coverage.zon) | `0644` | Root verification coverage manifest indexing the `build/coverage/**/*.zon` shards that account 1:1 for every tracked file, public function in proved modules, and boundary category. |
 | [`build/proofs.zon`](../build/proofs.zon) | `0644` | Declarative formal verification registry listing minimum CBMC version, proof roots, tiers, unwind bounds, memory budgets, and expected harnesses. |
 | [`boot/hypervisor.conf`](../boot/hypervisor.conf) | `0644` | M-mode hypervisor hardware sizing, emulation limits, and Debug telemetry defaults parsed at compile time. |
 
@@ -262,7 +291,7 @@ variables so automated workflows do not modify tracked files:
 | Variable | Consumer | Purpose |
 | :--- | :--- | :--- |
 | `DIOSIX_INCLUDE_BUILD_HOST=1`, `DIOSIX_BUILD_USER`, `DIOSIX_BUILD_HOSTNAME`, `DIOSIX_BUILD_DATE`, `SOURCE_DATE_EPOCH` | `scripts/build.sh` | Controls reproducible build metadata (scrubbed by default). |
-| `DIOSIX_MAXRSS` | `scripts/build.sh` | Overrides the default 65 percent host/cgroup resident set size (RSS) memory cap passed as Zig `--maxrss` for parallel builds and CBMC runs. |
+| `DIOSIX_MAXRSS` | `scripts/build.sh` | Overrides the default host/cgroup resident set size (RSS) memory cap (minimum of 45 percent total RAM and 55 percent available RAM, capped at 5 GiB on hosts with 16 GiB or less RAM) passed as Zig `--maxrss` for parallel builds and CBMC runs. |
 | `DIOSIX_ZIGUARD_FORK` | `scripts/build.sh`, `scripts/package_release.sh` | Local developer override passing `--fork=<path>` for co-developing a sibling `ziguard` checkout (ignored in CI and rejected fail-closed during `release` packaging). |
 | `DIOSIX_INCLUDE_HOST_SSH_KEYS=1` | `scripts/create_storage_disk.sh` | Opts in to staging build-machine `$HOME/.ssh/*.pub` P-384/P-521 keys into `dev` `storage.img` (default `0`). |
 | `DIOSIX_ALLOW_UNVERIFIED_ISO=1` | `scripts/create_storage_disk.sh` | Overrides catalog SHA-256 verification when staging custom `.iso` files from `zig-out/dl/`. |

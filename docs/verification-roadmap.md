@@ -16,7 +16,7 @@ where full mathematical proof is not achievable or practical.
 
 ## Executive overview and current coverage
 
-Diosix tracks 42 architectural features across 839 repository files in the
+Diosix tracks 42 architectural features across 897 repository files in the
 [Feature and support matrix](support-matrix.md). Today, **30 of 42 features**
 carry mandatory automated proofs under pinned `ziguard` (`v26.2.0`) and the C
 bounded model checker (CBMC) 6.8.0 or later. Those 30 features represent
@@ -26,6 +26,16 @@ mode (M-mode), the shared application binary interface (ABI), supervisor mode
 (U-mode) `libdiosix` client library, and the `diosix-ctl` management CLI.
 Continuous integration (CI) and release builds gate on these proofs alongside
 host unit tests and live virtual machine (VM) security suites.
+
+Alongside feature-level verification,
+[Formal verification coverage](verification-coverage.md) tracks file-level and
+function-level accountability 1:1 across all **897** repository files: **176**
+of **461** provable files carry formal proofs (**38.2%**: **174** bounded and
+**2** inductive), proofs cover **727** of **1,187** provable public functions
+in proved Zig modules (**61.2%**; **727** of **1,435** total public functions
+plus **4** pure-type ABI proved files without public functions), and all **53**
+proof assumptions carry audited classifications (**43** precondition, **5**
+bound, and **5** model).
 
 | Layer | Verified features | Proof files | Unique proof suites | Unique harnesses | Verified status |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -57,13 +67,14 @@ machine-readable receipt to `zig-out/verify/VERIFY-REPORT.json`:
 | Reachability cover goals hit | 2,296 / 2,296 (1,148 per build mode) |
 | Failures | 0 |
 
-For per-feature proof catalogs and verification commands, see
-[`README.md`](../proofs/README.md) and
+For per-file accountability, function coverage, and assumption audits, see
+[Formal verification coverage](verification-coverage.md). For per-feature proof
+catalogs and verification commands, see [`README.md`](../proofs/README.md) and
 [Formal verification](development.md#formal-verification).
 
 ---
 
-## Stage 1: full Zig-layer verification (complete)
+## Stage 1: feature-level Zig verification (complete)
 
 Stage 1 achieved mandatory, fail-closed bounded verification across all 30 Zig
 production features across M-mode, the shared ABI, S-mode emulation, the
@@ -83,9 +94,17 @@ enforcement so proofs cannot silently weaken over time:
   and `./scripts/build.sh features` across both proof harnesses and verified
   production files. It blocks `@setRuntimeSafety`, raw `__CPROVER_*` calls,
   `ziguard` aliases, `cover(true)`, `assume(false)`, and `assume` statements
-  after `cover` in proofs, and bans unchecked `@enumFromInt`/`@fromBackingInt`,
-  narrowing `@errorCast`, and unallowlisted `builtin.mode` or `builtin.cpu`
-  branches in verified production Zig modules.
+  after `cover` in proofs, requires a dedicated
+  `// ASSUME(precondition|bound|model): ...` classification comment before
+  every `ziguard.assume` call across proofs and `.proof` models, and bans
+  unchecked `@enumFromInt`/`@fromBackingInt`, narrowing `@errorCast`, and
+  unallowlisted `builtin.mode` or `builtin.cpu` branches in verified production
+  Zig modules.
+* The mandatory 1:1 coverage ledger in `build/coverage/**/*.zon` (rendered to
+  [Formal verification coverage](verification-coverage.md)) classifies every
+  tracked file and every public function in proved Zig modules, while static
+  proof-to-production reachability and live production-wiring checks reject
+  dead kernels that production code never invokes.
 * The report validator enforces exact harness matching, non-zero per-harness
   property counts, full `ziguard.cover` reachability (2,296 / 2,296), and
   per-suite `min_properties` regression floors across both `Debug` and
@@ -138,8 +157,14 @@ its corresponding proof harness:
 
 Stage 1 verified core safety and security invariants across every Zig feature
 node, but bounded verification still leaves important depth gaps inside complex
-subsystems. Stage 2 strengthens the proofs within the 30 already-verified Zig
-features along five parallel tracks:
+subsystems. The prioritized burn-down queue in
+[Formal verification coverage][coverage-queue] tracks all **285** deferred
+provable files (Stage-2 Zig depth and Stage-3 non-Zig targets) alongside the
+**460** deferred public functions inside already-proved Zig modules. Stage 2
+strengthens the proofs within the 30 already-verified Zig features along five
+parallel tracks:
+
+[coverage-queue]: verification-coverage.md#prioritized-burn-down-queue
 
 * Expand Stage-2 Sv39x4 and S-mode Sv32 page-table proofs to cover deeper
   multi-hop walks, larger concurrent megapage split and reclaim sequences, and
@@ -253,7 +278,12 @@ percent mathematically proved from silicon to cloud APIs. Ten of the 42 tracked
 features consist of shell scripts, configuration files, third-party Linux
 packaging, build pipelines, or test suites where mathematical proof is neither
 practical nor meaningful, and several fundamental engineering boundaries sit
-outside what software proofs can guarantee.
+outside what software proofs can guarantee. The live hypervisor-insulation
+boundary matrix in [Formal verification coverage][cov-bnd] maps all 8
+registered `BOUNDARY-*` categories (**276** files) to their existing insulation
+proofs and planned insulation controls.
+
+[cov-bnd]: verification-coverage.md#hypervisor-insulation-boundary-matrix
 
 ### Complete inventory of the 12 unverified features today
 

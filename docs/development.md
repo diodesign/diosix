@@ -34,7 +34,7 @@ public declarations go through compile-time semantic checks alongside their
 behavioral assertions. Unit tests compile and run natively on your build
 machine without starting an emulator, run the fast formal verification tier,
 and also verify the feature graph, proof registry, Markdown links and section
-anchors, and the generated support matrix:
+anchors, the generated support matrix, and the verification coverage report:
 
 ```bash
 ./scripts/build.sh test --summary all
@@ -42,8 +42,9 @@ anchors, and the generated support matrix:
 
 Whenever you add, split, or remove source files or documentation headings,
 update the matching feature node in the `build/features/*.zon` shards (listed
-under `feature_files` in `build/features.zon`), then verify the feature graph
-and regenerate the support matrix:
+under `feature_files` in `build/features.zon`) and the coverage entry in
+`build/coverage/**/*.zon`, then verify the feature graph and regenerate both
+`docs/support-matrix.md` and `docs/verification-coverage.md`:
 
 ```bash
 ./scripts/build.sh features
@@ -77,21 +78,55 @@ fail-closed checks:
 ./scripts/build.sh verify-proof -Dproof=mmode-pmp -- --filter shield
 ```
 
-Every proof harness outside `proofs/models/` labels its `ziguard.assert`
-messages with a structured `INV-<SUB>-<NNN>: <description>` invariant tag and
-includes reachability witnesses checked by `ziguard.cover`. During
-`./scripts/build.sh test` and `./scripts/build.sh features`, an abstract syntax
-tree (AST) scanner enforces non-vacuity and anti-bypass rules across both proof
-files (blocking `@setRuntimeSafety`, `__CPROVER_*`, `ziguard` aliases,
-`cover(true)`, `assume(false)`, and `assume` calls after `cover`) and verified
-production Zig files (blocking unallowlisted `@enumFromInt`/`@fromBackingInt`,
-narrowing `@errorCast`, `builtin.mode`, and `builtin.cpu` branches), checks 1:1
-parity between `proofs/`, `build/proofs.zon`, and `build/features/*.zon`, and
-the report validator enforces per-suite `min_properties` regression floors. See
-[`README.md`](../proofs/README.md) for the full catalog of proven invariants
-and [Formal verification roadmap](verification-roadmap.md) for coverage
-metrics, Stages 2 through 4, and executive summaries of non-verifiable
-boundaries.
+Every proof harness follows the five-point
+[Comprehensive proof rubric](../proofs/README.md#comprehensive-proof-rubric):
+full symbolic input domains with zero overflow or panics, named
+`INV-<SUB>-<NNN>: <description>` `ziguard.assert` checks paired with reachable
+`ziguard.cover` goals, base and inductive state preservation tagged honestly
+as `.proved_bounded` or `.proved_inductive`, structured
+`// ASSUME(precondition|bound|model): ...` comments before every
+`ziguard.assume` call across proofs and `.proof` models, and 1:1 file and
+public-function registration in `build/coverage/**/*.zon`.
+
+During `./scripts/build.sh test` and `./scripts/build.sh features`, an abstract
+syntax tree (AST) scanner enforces those assumption comments alongside
+non-vacuity and anti-bypass rules across both proof files (blocking
+`@setRuntimeSafety`, `__CPROVER_*`, `ziguard` aliases, `cover(true)`,
+`assume(false)`, and `assume` calls after `cover`) and verified production Zig
+files (blocking unallowlisted `@enumFromInt`/`@fromBackingInt`, narrowing
+`@errorCast`, `builtin.mode`, and `builtin.cpu` branches). The verifier also
+checks 1:1 parity across `proofs/`, `build/proofs.zon`,
+`build/features/*.zon`, and `build/coverage/**/*.zon`, validates static
+proof-to-production reachability and live production wiring so dead kernels
+cannot pass, regenerates `docs/support-matrix.md` and
+`docs/verification-coverage.md`, and enforces per-suite `min_properties`
+regression floors. See [Formal verification coverage](verification-coverage.md)
+for the live ledger of all 897 tracked files (176 of 461 provable files proved,
+727 of 1,187 provable public functions covered, and 53 classified assumptions),
+[`README.md`](../proofs/README.md) for the full catalog of proven invariants,
+and [Formal verification roadmap](verification-roadmap.md) for Stages 2 through
+4 and executive summaries of non-verifiable boundaries.
+
+### Memory-bounded verification on 16 GiB hosts
+
+On 16 GiB build machines, wrap heavy verification commands in `flock` and a
+systemd user memory scope so CBMC and Zig stay inside a hard OS cgroup memory
+cap and avoid parallel `-j2` or higher solver spikes. Always run
+`./scripts/build.sh` rather than raw `zig build`, keep Zig caches off
+RAM-backed `tmpfs` `/tmp` mounts, and remove temporary solver directories
+inside the same `flock` shell invocation so serialized jobs never race on
+`/tmp/ziguard-run-*`:
+
+```bash
+flock /tmp/diosix-heavy.lock bash -c '
+  systemd-run --user --scope \
+    -p MemoryHigh=3G -p MemoryMax=4G -p MemorySwapMax=1G -- \
+    ./scripts/build.sh verify-full --maxrss 3G -j1
+  rc=$?
+  rm -rf /tmp/ziguard-run-* /tmp/goto-cc-*
+  exit "$rc"
+'
+```
 
 ### Integration testing
 

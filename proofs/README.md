@@ -36,7 +36,22 @@ runs**, **538 harness runs**, **912,672 properties verified**, and **2,296 /
 2,296 cover goals hit** with **0 failures**) and emits
 `zig-out/verify/VERIFY-REPORT.json`.
 
-See [Formal verification roadmap](../docs/verification-roadmap.md) for the
+File-level accountability tracks all **897 tracked repository files** 1:1 in
+`build/coverage/**/*.zon`: **176** proved (**174** bounded and **2** inductive,
+or **38.2%** of **461** provable files), **285** deferred provable, **276**
+unverifiable boundary files across 8 registered `BOUNDARY-*` categories, **87**
+proof harnesses (**83** proof files, **3** shared models, and
+`proofs/README.md`), and **73** test and support files. Across proved Zig
+modules, proofs cover **727** of **1,435** public functions (**50.7%** total;
+**61.2%** of **1,187** provable public functions), while **460** (**32.1%**)
+remain deferred and **248** (**17.3%**) sit at unverifiable boundaries,
+alongside **4** pure-type ABI proved files without public functions. The build
+pipeline audits and classifies all **53** `ziguard.assume` calls (**43**
+precondition, **5** bound, and **5** model).
+
+See [Formal verification coverage](../docs/verification-coverage.md) for the
+generated file, function, assumption, and boundary ledger,
+[Formal verification roadmap](../docs/verification-roadmap.md) for the
 four-stage roadmap and executive summaries of non-verifiable boundaries, and
 [Feature and support matrix](../docs/support-matrix.md) for per-file links.
 
@@ -99,6 +114,20 @@ Every suite's exact unwind bound, memory budget, `min_properties` regression
 floor, and expected harness list is declared in
 [`proofs.zon`](../build/proofs.zon).
 
+## Comprehensive proof rubric
+
+Every formal proof in Diosix follows a five-point rubric enforced during
+`./scripts/build.sh test`, `./scripts/build.sh features`, and
+`./scripts/build.sh verify-full`:
+
+| Rubric criterion | Required standard |
+| :--- | :--- |
+| Totality and input bounds | Feed full symbolic input domains through `ziguard.any`, `ziguard.anyRange`, or `ziguard.anySlice` and verify zero integer overflow, out-of-bounds memory access, or runtime panics. |
+| Fail-closed `INV-*` invariants | Guard every security property with a named `INV-<SUB>-<NNN>:` `ziguard.assert` message and pair it with non-vacuous `ziguard.cover` reachability goals. |
+| State invariants and inductive steps | Prove base and inductive preservation for stateful invariants where feasible, and classify each proved file honestly as `.proved_bounded` or `.proved_inductive`. |
+| Classified `ASSUME` tags | Precede every `ziguard.assume` call across `proofs/` and `.proof` models with a dedicated `// ASSUME(precondition):`, `// ASSUME(bound):`, or `// ASSUME(model):` comment, enforced unconditionally by the abstract syntax tree (AST) scanner. |
+| Live production wiring and function coverage | Register every tracked file in `build/coverage/**/*.zon` with static proof-to-production reachability, live production-wiring checks that block dead kernels, and 100 percent public-function accounting. |
+
 ## Trusted computing base and assumptions
 
 Formal verification strengthens confidence in targeted modules, but every proof
@@ -129,10 +158,10 @@ relies on a specific trusted computing base (TCB) and modeling scope:
   input explicitly through `ziguard.any`, `ziguard.anyRange`, or
   `ziguard.anySlice`.
 * Zig's C backend omits runtime enum-tag and narrowing error-cast checks in
-  both `Debug` and `ReleaseSafe`, so an abstract syntax tree (AST) scanner
-  enforces checked helpers such as `std.enums.fromInt` across verified
-  production files and bans unallowlisted `@fromBackingInt`, `@errorCast`,
-  `builtin.mode`, and `builtin.cpu` branches.
+  both `Debug` and `ReleaseSafe`, so an AST scanner enforces checked helpers
+  such as `std.enums.fromInt` across verified production files and bans
+  unallowlisted `@fromBackingInt`, `@errorCast`, `builtin.mode`, and
+  `builtin.cpu` branches.
 * The report validator enforces per-suite `min_properties` regression floors
   and 100 percent `ziguard.cover` reachability across both build modes.
 * Formal proofs complement, rather than replace, host unit tests and full-stack
