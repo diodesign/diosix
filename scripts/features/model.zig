@@ -85,6 +85,8 @@ pub const FeatureManifest = struct {
     feature_files: []const []const u8 = &.{},
     proofs_root: []const u8 = "proofs",
     proofs_zon: []const u8 = "",
+    layout_zon: []const u8 = "",
+    coverage_zon: []const u8 = "",
     features: []const FeatureNode = &.{},
 };
 
@@ -267,6 +269,51 @@ pub fn collapseWhitespace(allocator: Allocator, text: []const u8) ![]u8 {
         _ = out.pop();
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Formats `fmt` with `args` and appends the result to `out`.
+pub fn appendFmt(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const s = try allocator.print(fmt, args);
+    defer allocator.free(s);
+    try out.appendSlice(allocator, s);
+}
+
+/// Computes a relative Markdown link from directory `from_dir` to `target_ref`.
+/// Caller owns the returned slice.
+pub fn relLinkFromDir(
+    allocator: Allocator,
+    from_dir: []const u8,
+    target_ref: []const u8,
+) ![]u8 {
+    if (from_dir.len == 0 or std.mem.eql(u8, from_dir, ".")) {
+        return allocator.dupe(u8, target_ref);
+    }
+
+    const hash_idx = std.mem.indexOfScalar(u8, target_ref, '#');
+    const path_part = if (hash_idx) |i| target_ref[0..i] else target_ref;
+    const frag_part = if (hash_idx) |i| target_ref[i..] else "";
+
+    if (path_part.len > from_dir.len and
+        std.mem.startsWith(u8, path_part, from_dir) and
+        path_part[from_dir.len] == '/')
+    {
+        return allocator.print("{s}{s}", .{
+            path_part[from_dir.len + 1 ..], frag_part,
+        });
+    }
+
+    var up_prefix: std.ArrayList(u8) = .empty;
+    defer up_prefix.deinit(allocator);
+    var seg_it = std.mem.tokenizeScalar(u8, from_dir, '/');
+    while (seg_it.next()) |_| try up_prefix.appendSlice(allocator, "../");
+    return allocator.print("{s}{s}{s}", .{
+        up_prefix.items, path_part, frag_part,
+    });
 }
 
 test "model: slugifyHeading and parseMarkdownHeadings match GitHub rules" {

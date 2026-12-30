@@ -8,14 +8,17 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const NodeIdx = Ast.Node.Index;
 
+pub const assume = @import("ast/assume.zig");
 pub const flow = @import("ast/flow.zig");
 pub const prod = @import("ast/prod.zig");
+pub const whitelist = @import("ast/whitelist.zig");
+
+pub const AssumeCounts = assume.AssumeCounts;
 
 pub const ErrList = std.ArrayList([]const u8);
 pub const StrMap = std.StringHashMapUnmanaged;
 
 const PROOF_PREFIX = "proof_";
-const CPROVER_PREFIX = "__CPROVER_";
 
 pub const Sink = struct {
     arena: Allocator,
@@ -29,7 +32,40 @@ pub const Sink = struct {
 pub const FileScan = struct {
     harnesses: StrMap(void) = .empty,
     has_panic_hook: bool = false,
+    assume_counts: AssumeCounts = .{},
 };
+
+/// Returns the unescaped text of a Zig identifier token (`foo` or `@"foo"`).
+pub fn identName(
+    arena: Allocator,
+    raw: []const u8,
+) Allocator.Error![]const u8 {
+    if (raw.len >= 3 and raw[0] == '@' and raw[1] == '"') {
+        const inner = raw[2 .. raw.len - 1];
+        if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+        return std.zig.string_literal.parseAlloc(arena, raw[1..]) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLiteral => raw,
+            };
+    }
+    return raw;
+}
+
+/// Returns the unescaped text of a Zig string literal token (`"..."`).
+pub fn stringLitName(
+    arena: Allocator,
+    raw: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+    const inner = raw[1 .. raw.len - 1];
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+    return std.zig.string_literal.parseAlloc(arena, raw) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => null,
+        };
+}
 
 pub fn unwrapGrouped(tree: *const Ast, node: NodeIdx) NodeIdx {
     var cur = node;
@@ -44,71 +80,101 @@ pub fn unwrapValueExpr(tree: *const Ast, node: NodeIdx) NodeIdx {
     while (true) {
         switch (tree.nodeTag(cur)) {
             .grouped_expression => cur = tree.nodeData(cur).node_and_token[0],
-            .address_of, .deref => cur = tree.nodeData(cur).node,
+            .address_of, .deref, .@"comptime" => cur = tree.nodeData(cur).node,
             else => return cur,
         }
     }
 }
 
-fn isIdent(tree: *const Ast, node: NodeIdx, want: []const u8) bool {
-    const inner = unwrapGrouped(tree, node);
-    return tree.nodeTag(inner) == .identifier and
-        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(inner)), want);
+fn isIdent(
+    arena: Allocator,
+    tree: *const Ast,
+    node: NodeIdx,
+    want: []const u8,
+) !bool {
+    var inner = node;
+    while (true) {
+        switch (tree.nodeTag(inner)) {
+            .grouped_expression => {
+                inner = tree.nodeData(inner).node_and_token[0];
+            },
+            .@"comptime" => inner = tree.nodeData(inner).node,
+            else => break,
+        }
+    }
+    if (tree.nodeTag(inner) != .identifier) return false;
+    const nm = try identName(arena, tree.tokenSlice(tree.nodeMainToken(inner)));
+    return std.mem.eql(u8, nm, want);
 }
 
-fn isImportZiguard(tree: *const Ast, node: NodeIdx) bool {
+fn isImportZiguard(arena: Allocator, tree: *const Ast, node: NodeIdx) !bool {
     const inner = unwrapValueExpr(tree, node);
     var b_buf: [2]NodeIdx = undefined;
     const params = tree.builtinCallParams(&b_buf, inner) orelse return false;
     const bn = tree.tokenSlice(tree.nodeMainToken(inner));
     if (!std.mem.eql(u8, bn, "@import") or params.len != 1) return false;
     const arg = unwrapGrouped(tree, params[0]);
-    return tree.nodeTag(arg) == .string_literal and std.mem.eql(
-        u8,
+    if (tree.nodeTag(arg) != .string_literal) return false;
+    const val = (try stringLitName(
+        arena,
         tree.tokenSlice(tree.nodeMainToken(arg)),
-        "\"ziguard\"",
-    );
+    )) orelse return false;
+    return std.mem.eql(u8, val, "ziguard");
 }
 
-fn isZiguardExpr(t: *const Ast, n: NodeIdx) bool {
+fn isZiguardExpr(a: Allocator, t: *const Ast, n: NodeIdx) !bool {
     const inner = unwrapValueExpr(t, n);
-    return (t.nodeTag(inner) == .identifier and
-        std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(inner)), "ziguard")) or
-        isImportZiguard(t, inner);
+    if (t.nodeTag(inner) == .identifier) {
+        const nm = try identName(a, t.tokenSlice(t.nodeMainToken(inner)));
+        if (std.mem.eql(u8, nm, "ziguard")) return true;
+    }
+    return isImportZiguard(a, t, inner);
 }
 
-fn isZiguardField(t: *const Ast, n: NodeIdx) bool {
+fn isZiguardField(a: Allocator, t: *const Ast, n: NodeIdx) !bool {
     const inner = unwrapValueExpr(t, n);
     if (t.nodeTag(inner) == .field_access) {
         const lhs, _ = t.nodeData(inner).node_and_token;
-        return isZiguardExpr(t, lhs);
+        return isZiguardExpr(a, t, lhs);
     }
     var b_buf: [2]NodeIdx = undefined;
     if (t.builtinCallParams(&b_buf, inner)) |params| {
         const bn = t.tokenSlice(t.nodeMainToken(inner));
         return std.mem.eql(u8, bn, "@field") and params.len == 2 and
-            isZiguardExpr(t, params[0]);
+            try isZiguardExpr(a, t, params[0]);
     }
     return false;
 }
 
-fn isField(t: *const Ast, n: NodeIdx, l: []const u8, r: []const u8) bool {
+fn isField(
+    a: Allocator,
+    t: *const Ast,
+    n: NodeIdx,
+    l: []const u8,
+    r: []const u8,
+) !bool {
     const inner = unwrapValueExpr(t, n);
     if (t.nodeTag(inner) != .field_access) return false;
     const lhs, const field_tok = t.nodeData(inner).node_and_token;
     const lhs_ok = if (std.mem.eql(u8, l, "ziguard"))
-        isZiguardExpr(t, lhs)
+        try isZiguardExpr(a, t, lhs)
     else
-        isIdent(t, lhs, l);
-    return lhs_ok and std.mem.eql(u8, t.tokenSlice(field_tok), r);
+        try isIdent(a, t, lhs, l);
+    const fld = try identName(a, t.tokenSlice(field_tok));
+    return lhs_ok and std.mem.eql(u8, fld, r);
 }
 
-fn isExportedProofProto(tree: *const Ast, proto: Ast.full.FnProto) bool {
+fn isExportedProofProto(
+    arena: Allocator,
+    tree: *const Ast,
+    proto: Ast.full.FnProto,
+) !bool {
     if (proto.visib_token == null) return false;
     const ext = proto.extern_export_inline_token orelse return false;
     if (tree.tokenTag(ext) != .keyword_export) return false;
     if (proto.ast.params.len != 0) return false;
-    const name = tree.tokenSlice(proto.name_token orelse return false);
+    const raw = tree.tokenSlice(proto.name_token orelse return false);
+    const name = try identName(arena, raw);
     return std.mem.startsWith(u8, name, PROOF_PREFIX) and
         name.len > PROOF_PREFIX.len;
 }
@@ -119,16 +185,16 @@ fn checkVarDeclAlias(
     path: []const u8,
     vd: Ast.full.VarDecl,
 ) !void {
-    const name = tree.tokenSlice(vd.ast.mut_token + 1);
+    const name = try identName(s.arena, tree.tokenSlice(vd.ast.mut_token + 1));
     const init = vd.ast.init_node.unwrap() orelse return;
     const init_u = unwrapValueExpr(tree, init);
-    if (isIdent(tree, init_u, "ziguard")) {
+    if (try isIdent(s.arena, tree, init_u, "ziguard")) {
         try s.fail("forbidden ziguard alias '{s}' in '{s}'", .{ name, path });
         return;
     }
-    if (isField(tree, init_u, "ziguard", "cover") or
-        isField(tree, init_u, "ziguard", "assume") or
-        isField(tree, init_u, "ziguard", "assert"))
+    if ((try isField(s.arena, tree, init_u, "ziguard", "cover")) or
+        (try isField(s.arena, tree, init_u, "ziguard", "assume")) or
+        (try isField(s.arena, tree, init_u, "ziguard", "assert")))
     {
         try s.fail(
             "forbidden ziguard helper alias '{s}' in '{s}'",
@@ -136,31 +202,13 @@ fn checkVarDeclAlias(
         );
         return;
     }
-    if (isImportZiguard(tree, init_u) and !std.mem.eql(u8, name, "ziguard")) {
+    if ((try isImportZiguard(s.arena, tree, init_u)) and
+        !std.mem.eql(u8, name, "ziguard"))
+    {
         try s.fail(
             "forbidden @import(\"ziguard\") alias '{s}' in '{s}'",
             .{ name, path },
         );
-    }
-}
-
-fn checkCproverCall(
-    tree: *const Ast,
-    s: Sink,
-    path: []const u8,
-    fn_expr: NodeIdx,
-) !void {
-    const inner = unwrapValueExpr(tree, fn_expr);
-    const name = switch (tree.nodeTag(inner)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(inner)),
-        .field_access => blk: {
-            _, const field_tok = tree.nodeData(inner).node_and_token;
-            break :blk tree.tokenSlice(field_tok);
-        },
-        else => return,
-    };
-    if (std.mem.startsWith(u8, name, CPROVER_PREFIX)) {
-        try s.fail("forbidden call '{s}' in '{s}'", .{ name, path });
     }
 }
 
@@ -203,16 +251,21 @@ fn checkAssertInvPrefix(
     }
 }
 
-fn extractCalleeName(tree: *const Ast, expr: NodeIdx) ?[]const u8 {
+fn extractCalleeName(
+    arena: Allocator,
+    tree: *const Ast,
+    expr: NodeIdx,
+) !?[]const u8 {
     const inner = unwrapValueExpr(tree, expr);
-    return switch (tree.nodeTag(inner)) {
+    const raw = switch (tree.nodeTag(inner)) {
         .identifier => tree.tokenSlice(tree.nodeMainToken(inner)),
         .field_access => blk: {
             _, const field_tok = tree.nodeData(inner).node_and_token;
             break :blk tree.tokenSlice(field_tok);
         },
-        else => null,
+        else => return null,
     };
+    return try identName(arena, raw);
 }
 
 const FnAlias = struct {
@@ -254,6 +307,7 @@ pub fn scanProofAst(
     s: Sink,
     path: []const u8,
     is_model: bool,
+    enforce_assume_tags: bool,
     source: [:0]const u8,
 ) !FileScan {
     var res: FileScan = .{};
@@ -265,24 +319,30 @@ pub fn scanProofAst(
     }
 
     var tracker: flow.FlowTracker = .{};
+    var used_tag_lines: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    try whitelist.checkZiguardWhitelist(&tree, s, path);
     var p_buf: [1]NodeIdx = undefined;
     for (tree.rootDecls()) |decl| {
         if (tree.nodeTag(decl) == .fn_decl) {
             const proto = tree.fullFnProto(&p_buf, decl) orelse continue;
             const raw = tree.tokenSlice(proto.name_token orelse continue);
-            const name = try s.arena.dupe(u8, raw);
-            if (isExportedProofProto(&tree, proto)) {
+            const name = try s.arena.dupe(u8, try identName(s.arena, raw));
+            if (try isExportedProofProto(s.arena, &tree, proto)) {
                 try res.harnesses.put(s.arena, name, {});
             }
             continue;
         }
         const vd = tree.fullVarDecl(decl) orelse continue;
+        const vd_nm =
+            try identName(s.arena, tree.tokenSlice(vd.ast.mut_token + 1));
         if (vd.visib_token == null or
             tree.tokenTag(vd.ast.mut_token) != .keyword_const or
-            !std.mem.eql(u8, tree.tokenSlice(vd.ast.mut_token + 1), "panic"))
+            !std.mem.eql(u8, vd_nm, "panic"))
             continue;
         const init = vd.ast.init_node.unwrap() orelse continue;
-        if (isField(&tree, init, "ziguard", "panic")) res.has_panic_hook = true;
+        if (try isField(s.arena, &tree, init, "ziguard", "panic")) {
+            res.has_panic_hook = true;
+        }
     }
 
     // Register every function (top-level AND nested containers) in tracker.
@@ -291,7 +351,7 @@ pub fn scanProofAst(
         if (tree.nodeTag(node) != .fn_decl) continue;
         const proto = tree.fullFnProto(&p_buf, node) orelse continue;
         const raw = tree.tokenSlice(proto.name_token orelse continue);
-        const name = try s.arena.dupe(u8, raw);
+        const name = try s.arena.dupe(u8, try identName(s.arena, raw));
         const body = tree.nodeData(node).node_and_node[1];
         try tracker.addFn(
             s.arena,
@@ -308,8 +368,9 @@ pub fn scanProofAst(
         const node: NodeIdx = @fromBackingInt(@intCast(raw_idx));
         const vd = tree.fullVarDecl(node) orelse continue;
         const init = vd.ast.init_node.unwrap() orelse continue;
-        const alias_name = tree.tokenSlice(vd.ast.mut_token + 1);
-        if (extractCalleeName(&tree, init)) |target_name| {
+        const alias_name =
+            try identName(s.arena, tree.tokenSlice(vd.ast.mut_token + 1));
+        if (try extractCalleeName(s.arena, &tree, init)) |target_name| {
             if (!std.mem.eql(u8, alias_name, target_name)) {
                 try fn_aliases.append(s.arena, .{
                     .scope_fn = tracker.enclosingFn(vd.ast.mut_token),
@@ -343,22 +404,21 @@ pub fn scanProofAst(
             if (std.mem.eql(u8, bn, "@setRuntimeSafety")) {
                 try s.fail("forbidden @setRuntimeSafety in '{s}'", .{path});
             } else if (std.mem.eql(u8, bn, "@field") and params.len == 2 and
-                isZiguardExpr(&tree, params[0]))
+                try isZiguardExpr(s.arena, &tree, params[0]))
             {
                 try s.fail("forbidden @field on ziguard in '{s}'", .{path});
             } else if (std.mem.eql(u8, bn, "@call") and params.len >= 2) {
                 const fn_arg = params[1];
-                try checkCproverCall(&tree, s, path, fn_arg);
                 const tok = tree.nodeMainToken(node);
-                if (isZiguardField(&tree, fn_arg)) {
+                if (try isZiguardField(s.arena, &tree, fn_arg)) {
                     try s.fail("forbidden @call to ziguard in '{s}'", .{path});
-                } else if (extractCalleeName(&tree, fn_arg)) |raw_c| {
+                } else if (try extractCalleeName(s.arena, &tree, fn_arg)) |rc| {
                     try recordCallTargets(
                         s.arena,
                         &tracker,
                         fn_aliases.items,
                         tok,
-                        raw_c,
+                        rc,
                     );
                 }
             }
@@ -368,50 +428,53 @@ pub fn scanProofAst(
             try checkVarDeclAlias(&tree, s, path, vd);
             continue;
         }
-        if (tag != .fn_decl) {
-            if (tree.fullFnProto(&p_buf, node)) |proto| {
-                if (proto.name_token) |nt| {
-                    const fn_name = tree.tokenSlice(nt);
-                    if (std.mem.startsWith(u8, fn_name, CPROVER_PREFIX)) {
-                        try s.fail(
-                            "forbidden decl '{s}' in '{s}'",
-                            .{ fn_name, path },
-                        );
-                    }
-                }
-                continue;
-            }
-        }
         const call = tree.fullCall(&c_buf, node) orelse continue;
-        try checkCproverCall(&tree, s, path, call.ast.fn_expr);
 
-        if (isField(&tree, call.ast.fn_expr, "ziguard", "assert")) {
+        if (try isField(
+            s.arena,
+            &tree,
+            call.ast.fn_expr,
+            "ziguard",
+            "assert",
+        )) {
             try checkAssertInvPrefix(&tree, s, path, is_model, call);
             continue;
         }
-        const is_cov = isField(&tree, call.ast.fn_expr, "ziguard", "cover");
+        const is_cov =
+            try isField(s.arena, &tree, call.ast.fn_expr, "ziguard", "cover");
         const is_asm = !is_cov and
-            isField(&tree, call.ast.fn_expr, "ziguard", "assume");
+            try isField(s.arena, &tree, call.ast.fn_expr, "ziguard", "assume");
         const tok = call.ast.lparen;
         if (!is_cov and !is_asm) {
-            if (extractCalleeName(&tree, call.ast.fn_expr)) |raw_c| {
+            if (try extractCalleeName(s.arena, &tree, call.ast.fn_expr)) |rc| {
                 try recordCallTargets(
                     s.arena,
                     &tracker,
                     fn_aliases.items,
                     tok,
-                    raw_c,
+                    rc,
                 );
             }
             continue;
         }
 
         if (is_cov and call.ast.params.len == 1 and
-            isIdent(&tree, call.ast.params[0], "true"))
+            try isIdent(s.arena, &tree, call.ast.params[0], "true"))
             try s.fail("forbidden ziguard.cover(true) in '{s}'", .{path});
         if (is_asm and call.ast.params.len == 1 and
-            isIdent(&tree, call.ast.params[0], "false"))
+            try isIdent(s.arena, &tree, call.ast.params[0], "false"))
             try s.fail("forbidden ziguard.assume(false) in '{s}'", .{path});
+        if (is_asm) {
+            try assume.checkAssumeTag(
+                &tree,
+                node,
+                s,
+                path,
+                enforce_assume_tags,
+                &used_tag_lines,
+                &res.assume_counts,
+            );
+        }
 
         try tracker.recordDirect(s.arena, tok, is_cov);
     }
@@ -422,7 +485,9 @@ pub fn scanProofAst(
 
 test {
     std.testing.refAllDecls(@This());
+    _ = assume;
     _ = flow;
     _ = prod;
+    _ = whitelist;
     _ = @import("ast/tests.zig");
 }

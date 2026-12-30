@@ -63,6 +63,7 @@
 
     .proofs_root = "proofs",
     .proofs_zon = "build/proofs.zon",
+    .layout_zon = "build/layout.zon",
 
     .feature_files = .{
         "build/features/hypervisor.zon",

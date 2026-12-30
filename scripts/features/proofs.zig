@@ -69,9 +69,17 @@ fn sortedKeys(arena: Allocator, map: anytype) ![][]const u8 {
     return list.items;
 }
 
-fn isUnderRoot(root: []const u8, path: []const u8) bool {
+pub fn isUnderRoot(root: []const u8, path: []const u8) bool {
     return root.len > 0 and path.len > root.len and
         std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
+pub fn isProofBackendModelFile(root: []const u8, path: []const u8) bool {
+    if (!std.mem.endsWith(u8, path, ".zig") or isUnderRoot(root, path)) {
+        return false;
+    }
+    return std.mem.eql(u8, std.fs.path.basename(path), "proof.zig") or
+        ast.prod.hasPathSegment(path, "proof");
 }
 
 fn hasSubdir(root: []const u8, path: []const u8, sub: []const u8) bool {
@@ -140,6 +148,8 @@ pub fn verifyProofModel(
     manifest: FeatureManifest,
     proofs_manifest: ProofsManifest,
     proof_sources: *const StrMap([:0]const u8),
+    enforce_assume_tags: bool,
+    assume_by_file: ?*StrMap(ast.AssumeCounts),
 ) ![][]const u8 {
     var errors: ErrList = .empty;
     const s: Sink = .{ .arena = arena, .errs = &errors };
@@ -199,9 +209,21 @@ pub fn verifyProofModel(
     var scans: StrMap(FileScan) = .empty;
     for (try sortedKeys(arena, proof_sources)) |f_path| {
         const src = proof_sources.get(f_path).?;
-        const is_model = hasSubdir(manifest.proofs_root, f_path, MODELS_SUBDIR);
-        const scan = try ast.scanProofAst(gpa, s, f_path, is_model, src);
+        const is_model =
+            hasSubdir(manifest.proofs_root, f_path, MODELS_SUBDIR) or
+            isProofBackendModelFile(manifest.proofs_root, f_path);
+        const scan = try ast.scanProofAst(
+            gpa,
+            s,
+            f_path,
+            is_model,
+            enforce_assume_tags,
+            src,
+        );
         try scans.put(arena, f_path, scan);
+        if (assume_by_file) |map| {
+            try map.put(arena, f_path, scan.assume_counts);
+        }
         if (isProofZigFile(manifest.proofs_root, f_path) and
             !expected_by_root.contains(f_path))
             try s.fail("orphan proof '{s}' not in proofs.zon", .{f_path});
@@ -281,7 +303,8 @@ pub fn verifyWorkspace(
     io: std.Io,
     manifest: FeatureManifest,
     proofs_manifest: ProofsManifest,
-) !void {
+    enforce_assume_tags: bool,
+) !StrMap(ast.AssumeCounts) {
     var sources: StrMap([:0]const u8) = .empty;
     const pr = manifest.proofs_root;
     if (pr.len > 0) {
@@ -303,6 +326,16 @@ pub fn verifyWorkspace(
             else => return err,
         }
     }
+    for (manifest.features) |node| {
+        for (node.files) |f| {
+            if (!isProofBackendModelFile(pr, f) or sources.contains(f)) {
+                continue;
+            }
+            const src =
+                try verify.readTextFileAllocSentinel(dir, io, arena, f);
+            try sources.put(arena, f, src);
+        }
+    }
     var prod_sources: StrMap([:0]const u8) = .empty;
     for (manifest.features) |node| {
         if (node.assurance == .tested) continue;
@@ -314,8 +347,16 @@ pub fn verifyWorkspace(
             try prod_sources.put(arena, f, src);
         }
     }
-    const errs =
-        try verifyProofModel(gpa, arena, manifest, proofs_manifest, &sources);
+    var assume_by_file: StrMap(ast.AssumeCounts) = .empty;
+    const errs = try verifyProofModel(
+        gpa,
+        arena,
+        manifest,
+        proofs_manifest,
+        &sources,
+        enforce_assume_tags,
+        &assume_by_file,
+    );
     const prod_errs =
         try verifyProductionSources(gpa, arena, manifest, &prod_sources);
     if (errs.len > 0 or prod_errs.len > 0) {
@@ -325,166 +366,11 @@ pub fn verifyWorkspace(
         }
         return error.ProofRegistryInvalid;
     }
+    return assume_by_file;
 }
 
-fn tManifest(feats: []const FeatureNode) FeatureManifest {
-    return .{
-        .roots = &.{"feat-a"},
-        .tracked_dirs = &.{"proofs"},
-        .tracked_files = &.{},
-        .matrix_path = "docs/support-matrix.md",
-        .checked_docs = &.{},
-        .features = feats,
-    };
-}
-
-fn tNode(id: []const u8, a: Assurance, fs: []const []const u8) FeatureNode {
-    return .{
-        .id = id,
-        .name = id,
-        .layer = .m_mode,
-        .status = .active,
-        .assurance = a,
-        .files = fs,
-        .summary = "S.",
-        .docs = &.{"docs/a.md"},
-    };
-}
-
-fn tEntry(
-    id: []const u8,
-    tier: Tier,
-    root: []const u8,
-    hs: []const []const u8,
-    flt: ?[]const u8,
-) ProofEntry {
-    return .{
-        .id = id,
-        .feature_id = "feat-a",
-        .tier = tier,
-        .root = root,
-        .imports = &.{.hv},
-        .input_dirs = &.{"proofs"},
-        .expected_harnesses = hs,
-        .filter = flt,
-    };
-}
-
-test "proofs: validates filter slices, system proofs, and negative traps" {
+test {
     std.testing.refAllDecls(@This());
     _ = ast;
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const fv_files = &.{
-        "proofs/README.md", "proofs/models/h.zig", "proofs/system/e.zig",
-    };
-    const ok_m = tManifest(&.{
-        tNode("feat-a", .bounded_proof, &.{"proofs/a.zig"}),
-        tNode("formal-verification", .bounded_proof, fv_files),
-    });
-    const ok_pm: ProofsManifest = .{ .min_cbmc_version = "6.8.0", .proofs = &.{
-        tEntry("a1", .fast, "proofs/a.zig", &.{"proof_sa"}, "sa"),
-        tEntry("a2", .full, "proofs/a.zig", &.{"proof_sb"}, "sb"),
-        tEntry("sy", .fast, "proofs/system/e.zig", &.{"proof_e"}, null),
-    } };
-    var ok_s: StrMap([:0]const u8) = .empty;
-    try ok_s.put(arena, "proofs/a.zig",
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\pub export fn proof_sa() void {
-        \\    const x = ziguard.any(u32);
-        \\    ziguard.assume(x < 10);
-        \\    ziguard.cover(x == 5);
-        \\}
-        \\pub export fn proof_sb() void { ziguard.cover(ziguard.any(bool)); }
-    );
-    try ok_s.put(arena, "proofs/system/e.zig",
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\pub export fn proof_e() void { ziguard.cover(ziguard.any(bool)); }
-    );
-    try ok_s.put(arena, "proofs/models/h.zig", "pub const X = 1;\n");
-    const ok_e = try verifyProofModel(gpa, arena, ok_m, ok_pm, &ok_s);
-    try std.testing.expectEqual(@as(usize, 0), ok_e.len);
-
-    // B1: overly broad filter matches extra harness; bad filter misses harness;
-    // duplicate harness within expected_harnesses is rejected.
-    const flt_pm: ProofsManifest = .{
-        .min_cbmc_version = "6.8.0",
-        .proofs = &.{
-            tEntry("broad", .fast, "proofs/a.zig", &.{"proof_sa"}, "proof_s"),
-            tEntry(
-                "miss",
-                .full,
-                "proofs/a.zig",
-                &.{ "proof_sb", "proof_sb" },
-                "no_match",
-            ),
-            tEntry("sy", .fast, "proofs/system/e.zig", &.{"proof_e"}, null),
-        },
-    };
-    const flt_e = try verifyProofModel(gpa, arena, ok_m, flt_pm, &ok_s);
-    try std.testing.expectEqual(@as(usize, 3), flt_e.len);
-
-    // B2: 0-harness orphan .zig file under proofs/ (outside models/) fails.
-    var z_s: StrMap([:0]const u8) = .empty;
-    try z_s.put(arena, "proofs/a.zig", ok_s.get("proofs/a.zig").?);
-    const sys_src = ok_s.get("proofs/system/e.zig").?;
-    try z_s.put(arena, "proofs/system/e.zig", sys_src);
-    try z_s.put(arena, "proofs/empty_orphan.zig", "pub const X = 1;\n");
-    const z_e = try verifyProofModel(gpa, arena, ok_m, ok_pm, &z_s);
-    try std.testing.expectEqual(@as(usize, 1), z_e.len);
-
-    // B4 + missing panic hook + dropped/extra harness + orphan file.
-    var bad_s: StrMap([:0]const u8) = .empty;
-    try bad_s.put(arena, "proofs/a.zig",
-        \\const ziguard = @import("ziguard");
-        \\pub export fn proof_bad() void {
-        \\    @setRuntimeSafety(!true);
-        \\    (ziguard).cover(true);
-        \\    (ziguard).assume(false);
-        \\}
-    );
-    try bad_s.put(arena, "proofs/orphan.zig",
-        \\const ziguard = @import("ziguard");
-        \\pub const panic = ziguard.panic;
-        \\pub export fn proof_o() void { ziguard.cover(ziguard.any(bool)); }
-    );
-    const bad_pm: ProofsManifest = .{ .min_cbmc_version = "6.8.0", .proofs = &.{
-        tEntry("d1", .fast, "proofs/a.zig", &.{"proof_drop"}, null),
-        tEntry("d2", .full, "proofs/a.zig", &.{"proof_drop"}, null),
-    } };
-    const bad_e = try verifyProofModel(gpa, arena, ok_m, bad_pm, &bad_s);
-    try std.testing.expect(bad_e.len >= 9);
-
-    var a_errs: ErrList = .empty;
-    try checkAssurance(arena, tManifest(&.{
-        tNode("u", .tested, &.{"proofs/x.zig"}),
-        tNode("o", .inductive_proof, &.{"hypervisor/a.zig"}),
-        tNode("fv", .tested, &.{ "proofs/README.md", "proofs/models/m.zig" }),
-    }), &a_errs);
-    try std.testing.expectEqual(@as(usize, 2), a_errs.items.len);
-
-    // Production AST scanner scans verified features and skips .tested/mocks.
-    const pm_prod = tManifest(&.{
-        tNode("v", .bounded_proof, &.{
-            "hypervisor/core/ok.zig",
-            "hypervisor/core/bad.zig",
-            "hypervisor/core/hal/mock.zig",
-            "proofs/a.zig",
-        }),
-        tNode("t", .tested, &.{"hypervisor/core/unverified.zig"}),
-    });
-    var prod_map: StrMap([:0]const u8) = .empty;
-    try prod_map.put(arena, "hypervisor/core/ok.zig", "pub const X = 1;\n");
-    try prod_map.put(
-        arena,
-        "hypervisor/core/bad.zig",
-        "pub fn f() void { @setRuntimeSafety(false); }\n",
-    );
-    const p_errs = try verifyProductionSources(gpa, arena, pm_prod, &prod_map);
-    try std.testing.expectEqual(@as(usize, 1), p_errs.len);
+    _ = @import("proofs/tests.zig");
 }

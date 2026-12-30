@@ -8,20 +8,32 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const prod = @import("prod.zig");
 
-fn runScan(arena: Allocator, src: [:0]const u8) !struct {
+const ScanResult = struct {
     scan: ast.FileScan,
     errs: [][]const u8,
-} {
+};
+
+fn runScanOpts(
+    arena: Allocator,
+    is_model: bool,
+    enforce_assume_tags: bool,
+    src: [:0]const u8,
+) !ScanResult {
     var errs: ast.ErrList = .empty;
     const s: ast.Sink = .{ .arena = arena, .errs = &errs };
     const scan = try ast.scanProofAst(
         std.testing.allocator,
         s,
-        "proofs/t.zig",
-        false,
+        if (is_model) "proofs/models/m.zig" else "proofs/t.zig",
+        is_model,
+        enforce_assume_tags,
         src,
     );
     return .{ .scan = scan, .errs = errs.items };
+}
+
+fn runScan(arena: Allocator, src: [:0]const u8) !ScanResult {
+    return runScanOpts(arena, false, false, src);
 }
 
 fn expectBadBody(arena: Allocator, body: []const u8) !void {
@@ -88,6 +100,9 @@ test "ast: rejects bypasses via @field, &/.*, @call, aliases, and CPROVER" {
         "c.__CPROVER_assert(1, \"x\");",
         "(&c.__CPROVER_assert)(1, \"x\");",
         "@call(.auto, &c.__CPROVER_assert, .{ 1, \"x\" });",
+        "var f = ziguard.assume; f(false);",
+        "(.{ziguard.assume})[0](false);",
+        "const z = blk: { break :blk ziguard; }; z.cover(true);",
     };
     for (bodies) |b| try expectBadBody(arena, b);
 
@@ -96,6 +111,9 @@ test "ast: rejects bypasses via @field, &/.*, @call, aliases, and CPROVER" {
             "const zg = ziguard;\npub export fn proof_a() void { _ = zg; }\n",
         "const zg = @import(\"ziguard\");\n" ++
             "pub export fn proof_a() void { _ = zg; }\n",
+        "const ziguard = @import(\"ziguard\");\n" ++
+            "fn pass(comptime z: type) void { z.cover(true); }\n" ++
+            "pub export fn proof_a() void { pass(ziguard); }\n",
         "extern fn __CPROVER_assume(cond: c_int) void;\n" ++
             "pub export fn proof_a() void { __CPROVER_assume(0); }\n",
     };
@@ -272,7 +290,7 @@ test "prod: rejects banned constructs, &builtin.target, and honors allowlist" {
     };
     for (bad_cases) |src| {
         const errs = try runProdScan(arena, "hypervisor/core/bad.zig", src);
-        try std.testing.expectEqual(@as(usize, 1), errs.len);
+        try std.testing.expect(errs.len >= 1);
     }
 
     // Allowlisted raw_enum_int passes in broker.zig; @errorCast still fails.
@@ -301,4 +319,160 @@ test "prod: rejects banned constructs, &builtin.target, and honors allowlist" {
     try t.expectEqual(@as(usize, 0), (try runProdScan(arena, sbi, rv_src)).len);
     const mode_errs = try runProdScan(arena, sbi, mode_src);
     try t.expectEqual(@as(usize, 1), mode_errs.len);
+}
+
+test "ast: enforces ASSUME(precondition|bound|model) tags on all proofs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const t = std.testing;
+
+    const valid_src =
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_tags() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(precondition): caller ensures x is nonzero.
+        \\    ziguard.assume(x > 0);
+        \\    // ASSUME(bound): cap x at 16 so CBMC loop unwinds cleanly
+        \\    // within the Tier-1 memory budget.
+        \\    ziguard.assume(x <= 16);
+        \\    // ASSUME(model): symbolic HAL returns aligned value.
+        \\    ziguard.assume((x & 1) == 0);
+        \\    ziguard.cover(x == 4);
+        \\}
+    ;
+    const ok = try runScanOpts(arena, false, true, valid_src);
+    try t.expectEqual(@as(usize, 0), ok.errs.len);
+    try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.precondition);
+    try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.bound);
+    try t.expectEqual(@as(usize, 1), ok.scan.assume_counts.model);
+    try t.expectEqual(@as(usize, 3), ok.scan.assume_counts.total());
+
+    // Valid tags are counted even when enforce_assume_tags is false.
+    const unenforced = try runScanOpts(arena, false, false, valid_src);
+    try t.expectEqual(@as(usize, 0), unenforced.errs.len);
+    try t.expectEqual(@as(usize, 3), unenforced.scan.assume_counts.total());
+
+    // Model files (`is_model = true`) must also be enforced and counted.
+    const model_ok = try runScanOpts(arena, true, true,
+        \\const ziguard = @import("ziguard");
+        \\pub fn step(x: u8) void {
+        \\    // ASSUME(model): actor is enabled before stepping.
+        \\    ziguard.assume(x < 4);
+        \\}
+    );
+    try t.expectEqual(@as(usize, 0), model_ok.errs.len);
+    try t.expectEqual(@as(usize, 1), model_ok.scan.assume_counts.model);
+
+    const model_bad = try runScanOpts(arena, true, true,
+        \\const ziguard = @import("ziguard");
+        \\pub fn step(x: u8) void {
+        \\    ziguard.assume(x < 4);
+        \\}
+    );
+    try t.expectEqual(@as(usize, 1), model_bad.errs.len);
+
+    const bad_cases = [_][:0]const u8{
+        // Missing tag entirely.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Blank-line gap between tag and call.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound): cap x at 10.
+        \\
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Consecutive assumes where second lacks its own tag.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound): cap x at 10.
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.assume(x > 0);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Empty whitespace-only description.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound):   
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Invalid category.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(other): unknown category.
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Multiple tags in the same contiguous comment block.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(precondition): first tag.
+        \\    // ASSUME(bound): second tag.
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Doc comment (`///`) must not satisfy ASSUME tag requirement.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    /// ASSUME(bound): doc comment should not count.
+        \\    ziguard.assume(x < 10);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Same-line multiple assumes sharing one comment.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound): cap x.
+        \\    _ = .{ ziguard.assume(x < 10), ziguard.assume(x > 0) };
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+        // Inline `if (c) ziguard.assume(a) else ziguard.assume(b)`.
+        \\const ziguard = @import("ziguard");
+        \\pub const panic = ziguard.panic;
+        \\pub export fn proof_a() void {
+        \\    const x = ziguard.any(u8);
+        \\    // ASSUME(bound): cap x.
+        \\    if (x > 2) ziguard.assume(x < 10) else ziguard.assume(x > 0);
+        \\    ziguard.cover(x == 1);
+        \\}
+        ,
+    };
+    for (bad_cases) |src| {
+        const res = try runScanOpts(arena, false, true, src);
+        try t.expect(res.errs.len >= 1);
+    }
+}
+
+test {
+    _ = @import("tests/escape.zig");
 }

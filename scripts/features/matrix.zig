@@ -7,53 +7,15 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const proofs = @import("proofs.zig");
+const coverage = @import("coverage.zig");
 
 const Layer = model.Layer;
 const FeatureManifest = model.FeatureManifest;
 const FeatureNode = model.FeatureNode;
 const ProofsManifest = proofs.ProofsManifest;
-
-fn appendFmt(
-    out: *std.ArrayList(u8),
-    allocator: Allocator,
-    comptime fmt: []const u8,
-    args: anytype,
-) !void {
-    const s = try allocator.print(fmt, args);
-    defer allocator.free(s);
-    try out.appendSlice(allocator, s);
-}
-
-fn relLinkFromDir(
-    allocator: Allocator,
-    from_dir: []const u8,
-    target_ref: []const u8,
-) ![]u8 {
-    if (from_dir.len == 0 or std.mem.eql(u8, from_dir, ".")) {
-        return allocator.dupe(u8, target_ref);
-    }
-
-    const hash_idx = std.mem.indexOfScalar(u8, target_ref, '#');
-    const path_part = if (hash_idx) |i| target_ref[0..i] else target_ref;
-    const frag_part = if (hash_idx) |i| target_ref[i..] else "";
-
-    if (path_part.len > from_dir.len and
-        std.mem.startsWith(u8, path_part, from_dir) and
-        path_part[from_dir.len] == '/')
-    {
-        return allocator.print("{s}{s}", .{
-            path_part[from_dir.len + 1 ..], frag_part,
-        });
-    }
-
-    var up_prefix: std.ArrayList(u8) = .empty;
-    defer up_prefix.deinit(allocator);
-    var seg_it = std.mem.tokenizeScalar(u8, from_dir, '/');
-    while (seg_it.next()) |_| try up_prefix.appendSlice(allocator, "../");
-    return allocator.print("{s}{s}{s}", .{
-        up_prefix.items, path_part, frag_part,
-    });
-}
+const CoverageSummary = coverage.CoverageSummary;
+const appendFmt = model.appendFmt;
+const relLinkFromDir = model.relLinkFromDir;
 
 fn appendFileLinks(
     out: *std.ArrayList(u8),
@@ -194,13 +156,23 @@ fn appendSummaryTable(
     allocator: Allocator,
     manifest: FeatureManifest,
     proofs_manifest: ?ProofsManifest,
+    coverage_summary: ?*const CoverageSummary,
 ) !void {
-    try out.appendSlice(
-        allocator,
-        "| Layer | Active | Partial | Unintegrated | Verified | " ++
-            "Proofs | Files |\n" ++
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
-    );
+    if (coverage_summary != null) {
+        try out.appendSlice(
+            allocator,
+            "| Layer | Active | Partial | Unintegrated | Verified | " ++
+                "Proved files | Proofs | Files |\n" ++
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        );
+    } else {
+        try out.appendSlice(
+            allocator,
+            "| Layer | Active | Partial | Unintegrated | Verified | " ++
+                "Proofs | Files |\n" ++
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        );
+    }
 
     var totals = [_]usize{ 0, 0, 0, 0, 0 };
     var all_files: std.StringHashMapUnmanaged(void) = .empty;
@@ -235,19 +207,40 @@ fn appendSummaryTable(
         totals[3] += c_ver;
         totals[4] += c_prf;
 
-        const r_fmt = "| {s} | {d} | {d} | {d} | {d} | {d} | {d} |\n";
-        try appendFmt(out, allocator, r_fmt, .{
-            layer.heading(),     c_act, c_par, c_uni, c_ver, c_prf,
-            layer_files.count(),
-        });
+        if (coverage_summary) |cs| {
+            const lc = cs.by_layer[CoverageSummary.layerIndex(layer)];
+            const r_fmt = "| {s} | {d} | {d} | {d} | {d} | {d} / {d} | " ++
+                "{d} | {d} |\n";
+            try appendFmt(out, allocator, r_fmt, .{
+                layer.heading(),     c_act,       c_par,         c_uni,
+                c_ver,               lc.proved(), lc.provable(), c_prf,
+                layer_files.count(),
+            });
+        } else {
+            const r_fmt = "| {s} | {d} | {d} | {d} | {d} | {d} | {d} |\n";
+            try appendFmt(out, allocator, r_fmt, .{
+                layer.heading(),     c_act, c_par, c_uni, c_ver, c_prf,
+                layer_files.count(),
+            });
+        }
     }
 
-    const t_fmt = "| **Total** | **{d}** | **{d}** | **{d}** | **{d}** | " ++
-        "**{d}** | **{d}** |\n";
-    try appendFmt(out, allocator, t_fmt, .{
-        totals[0],         totals[1], totals[2], totals[3], totals[4],
-        all_files.count(),
-    });
+    if (coverage_summary) |cs| {
+        const t_fmt = "| **Total** | **{d}** | **{d}** | **{d}** | " ++
+            "**{d}** | **{d} / {d}** | **{d}** | **{d}** |\n";
+        try appendFmt(out, allocator, t_fmt, .{
+            totals[0], totals[1],          totals[2],
+            totals[3], cs.totals.proved(), cs.totals.provable(),
+            totals[4], all_files.count(),
+        });
+    } else {
+        const t_fmt = "| **Total** | **{d}** | **{d}** | **{d}** | " ++
+            "**{d}** | **{d}** | **{d}** |\n";
+        try appendFmt(out, allocator, t_fmt, .{
+            totals[0],         totals[1], totals[2], totals[3], totals[4],
+            all_files.count(),
+        });
+    }
 }
 
 fn appendActiveLayerSection(
@@ -310,6 +303,7 @@ pub fn renderSupportMatrix(
     allocator: Allocator,
     manifest: FeatureManifest,
     proofs_manifest: ?ProofsManifest,
+    coverage_summary: ?*const CoverageSummary,
     zon_path: []const u8,
     tool_path: []const u8,
 ) ![]u8 {
@@ -352,7 +346,30 @@ pub fn renderSupportMatrix(
         tool_rel,
     });
 
-    try appendSummaryTable(&out, allocator, manifest, proofs_manifest);
+    if (coverage_summary) |cs| {
+        const cov_rel = try relLinkFromDir(
+            allocator,
+            matrix_dir,
+            cs.report_path,
+        );
+        defer allocator.free(cov_rel);
+        try appendFmt(
+            &out,
+            allocator,
+            "See [Formal verification coverage]({s}) for\nper-file " ++
+                "dispositions, function-level coverage, assumption " ++
+                "audits,\nand the burn-down queue.\n\n",
+            .{cov_rel},
+        );
+    }
+
+    try appendSummaryTable(
+        &out,
+        allocator,
+        manifest,
+        proofs_manifest,
+        coverage_summary,
+    );
     for (std.enums.values(Layer)) |layer| {
         try appendActiveLayerSection(
             &out,
@@ -396,92 +413,7 @@ pub fn renderSupportMatrix(
     return out.toOwnedSlice(allocator);
 }
 
-fn expectHas(haystack: []const u8, needle: []const u8) !void {
-    try std.testing.expect(std.mem.indexOf(u8, haystack, needle) != null);
-}
-
-test "matrix: renders links, assurance, and proof summary counts" {
+test {
     std.testing.refAllDecls(@This());
-    const gpa = std.testing.allocator;
-
-    const manifest: FeatureManifest = .{
-        .roots = &.{"boot-entry"},
-        .tracked_dirs = &.{},
-        .tracked_files = &.{"hypervisor/main.zig"},
-        .matrix_path = "docs/support-matrix.md",
-        .checked_docs = &.{"docs/architecture.md"},
-        .features = &.{
-            .{
-                .id = "boot-entry",
-                .name = "Boot entry",
-                .layer = .m_mode,
-                .status = .active,
-                .assurance = .bounded_proof,
-                .files = &.{
-                    "hypervisor/main.zig",
-                    "proofs/hypervisor/core/physmem/regions.zig",
-                },
-                .summary = "Boots\nthe hypervisor.",
-                .docs = &.{
-                    "docs/architecture.md#core",
-                    "README.md#quickstart",
-                },
-            },
-            .{
-                .id = "unused-tree",
-                .name = "Unused tree",
-                .layer = .m_mode,
-                .status = .unintegrated,
-                .files = &.{"hypervisor/core/dsa/rbtree.zig"},
-                .summary = "No callers.",
-            },
-        },
-    };
-
-    const md_null = try renderSupportMatrix(
-        gpa,
-        manifest,
-        null,
-        "build/features.zon",
-        "scripts/features.zig",
-    );
-    defer gpa.free(md_null);
-    try expectHas(md_null, "[`main.zig`](../hypervisor/main.zig)");
-    try expectHas(md_null, "[`architecture.md`](architecture.md#core)");
-    try expectHas(md_null, "[`README.md`](../README.md#quickstart)");
-    try expectHas(
-        md_null,
-        "| **Total** | **1** | **0** | **1** | **1** | **0** | **3** |",
-    );
-    try expectHas(md_null, "| Active | Bounded proof | \xe2\x80\x94 |");
-
-    const pm: ProofsManifest = .{
-        .min_cbmc_version = "6.8.0",
-        .proofs = &.{.{
-            .id = "regions",
-            .feature_id = "boot-entry",
-            .tier = .fast,
-            .root = "proofs/hypervisor/core/physmem/regions.zig",
-            .imports = &.{.hv},
-            .input_dirs = &.{"proofs"},
-            .expected_harnesses = &.{ "proof_a", "proof_b", "proof_c" },
-        }},
-    };
-    const md_pm = try renderSupportMatrix(
-        gpa,
-        manifest,
-        pm,
-        "build/features.zon",
-        "scripts/features.zig",
-    );
-    defer gpa.free(md_pm);
-    try expectHas(
-        md_pm,
-        "| **Total** | **1** | **0** | **1** | **1** | **3** | **3** |",
-    );
-    try expectHas(
-        md_pm,
-        "Bounded proof | Tier-1: [`regions.zig`]" ++
-            "(../proofs/hypervisor/core/physmem/regions.zig) (3)",
-    );
+    _ = @import("matrix/tests.zig");
 }

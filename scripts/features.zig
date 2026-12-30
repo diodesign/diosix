@@ -6,6 +6,7 @@
 const std = @import("std");
 pub const model = @import("features/model.zig");
 pub const proofs = @import("features/proofs.zig");
+pub const coverage = @import("features/coverage.zig");
 pub const verify = @import("features/verify.zig");
 pub const matrix = @import("features/matrix.zig");
 pub const links = @import("features/links.zig");
@@ -122,14 +123,68 @@ pub fn main(init: std.process.Init) !void {
     );
 
     try verify.verifyWorkspace(gpa, arena, cwd, io, manifest);
+    const enforce_assume = manifest.coverage_zon.len > 0;
+    var assume_by_file: proofs.ast.StrMap(proofs.ast.AssumeCounts) = .empty;
     if (proofs_manifest) |pm| {
-        try proofs.verifyWorkspace(gpa, arena, cwd, io, manifest, pm);
+        assume_by_file = try proofs.verifyWorkspace(
+            gpa,
+            arena,
+            cwd,
+            io,
+            manifest,
+            pm,
+            enforce_assume,
+        );
+    }
+
+    var cov_summary_opt: ?coverage.CoverageSummary = null;
+    var rendered_cov_opt: ?links.MarkdownDoc = null;
+    if (manifest.coverage_zon.len > 0) {
+        if (manifest.layout_zon.len == 0) return error.MissingLayoutZon;
+        const pm = proofs_manifest orelse return error.MissingProofsManifest;
+        const layout_roots = try coverage.loadLayoutRoots(
+            gpa,
+            arena,
+            cwd,
+            io,
+            manifest.layout_zon,
+        );
+        const cov_manifest = try coverage.loadManifest(
+            gpa,
+            arena,
+            cwd,
+            io,
+            manifest.coverage_zon,
+        );
+        const summary = try coverage.verifyWorkspace(
+            gpa,
+            arena,
+            cwd,
+            io,
+            manifest,
+            pm,
+            layout_roots,
+            cov_manifest,
+            &assume_by_file,
+        );
+        const rendered_cov = try coverage.render.renderCoverageReport(
+            arena,
+            summary,
+            manifest.coverage_zon,
+            tool_path,
+        );
+        cov_summary_opt = summary;
+        rendered_cov_opt = .{
+            .path = cov_manifest.report_path,
+            .content = rendered_cov,
+        };
     }
 
     const rendered = try matrix.renderSupportMatrix(
         arena,
         manifest,
         proofs_manifest,
+        if (cov_summary_opt) |*cs| cs else null,
         zon_path,
         tool_path,
     );
@@ -141,6 +196,7 @@ pub fn main(init: std.process.Init) !void {
         io,
         manifest,
         if (mode == .write) rendered else null,
+        if (mode == .write) rendered_cov_opt else null,
     );
 
     switch (mode) {
@@ -149,29 +205,63 @@ pub fn main(init: std.process.Init) !void {
                 .sub_path = manifest.matrix_path,
                 .data = rendered,
             });
+            if (rendered_cov_opt) |cov_doc| {
+                try cwd.writeFile(io, .{
+                    .sub_path = cov_doc.path,
+                    .data = cov_doc.content,
+                });
+            }
         },
         .check => {
-            const existing = verify.readTextFileAllocSentinel(
+            try checkGeneratedDoc(
                 cwd,
                 io,
                 arena,
                 manifest.matrix_path,
-            ) catch {
-                std.debug.print(
-                    "error: missing '{s}'; run './scripts/build.sh features'\n",
-                    .{manifest.matrix_path},
+                rendered,
+                zon_path,
+            );
+            if (rendered_cov_opt) |cov_doc| {
+                try checkGeneratedDoc(
+                    cwd,
+                    io,
+                    arena,
+                    cov_doc.path,
+                    cov_doc.content,
+                    manifest.coverage_zon,
                 );
-                return error.SupportMatrixMissing;
-            };
-            if (!std.mem.eql(u8, existing, rendered)) {
-                std.debug.print(
-                    "error: '{s}' is out of sync with '{s}'; " ++
-                        "run './scripts/build.sh features'\n",
-                    .{ manifest.matrix_path, zon_path },
-                );
-                return error.SupportMatrixStale;
             }
         },
+    }
+}
+
+fn checkGeneratedDoc(
+    cwd: std.Io.Dir,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    doc_path: []const u8,
+    rendered: []const u8,
+    source_zon: []const u8,
+) !void {
+    const existing = verify.readTextFileAllocSentinel(
+        cwd,
+        io,
+        arena,
+        doc_path,
+    ) catch {
+        std.debug.print(
+            "error: missing '{s}'; run './scripts/build.sh features'\n",
+            .{doc_path},
+        );
+        return error.SupportMatrixMissing;
+    };
+    if (!std.mem.eql(u8, existing, rendered)) {
+        std.debug.print(
+            "error: '{s}' is out of sync with '{s}'; " ++
+                "run './scripts/build.sh features'\n",
+            .{ doc_path, source_zon },
+        );
+        return error.SupportMatrixStale;
     }
 }
 
@@ -179,6 +269,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = model;
     _ = proofs;
+    _ = coverage;
     _ = verify;
     _ = matrix;
     _ = links;

@@ -274,6 +274,7 @@ fn scanForTest(arena: Allocator, src: [:0]const u8) ![][]const u8 {
         s,
         "proofs/helper_test.zig",
         false,
+        false,
         src,
     );
     return errs.items;
