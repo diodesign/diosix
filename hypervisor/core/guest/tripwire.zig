@@ -30,7 +30,7 @@ pub fn packTrapExitCode(kind: sbi.SecurityTrapKind, subcode: u32) u32 {
     return @as(u32, @backingInt(kind)) | ((subcode & 0xffff) << 8);
 }
 
-fn flagForTrapKind(kind: sbi.SecurityTrapKind) u32 {
+pub fn flagForTrapKind(kind: sbi.SecurityTrapKind) u32 {
     return switch (kind) {
         .none => 0,
         .sbi_privilege_violation => sbi.ContainmentFlags.TRAP_SBI_VIOLATION,
@@ -41,10 +41,33 @@ fn flagForTrapKind(kind: sbi.SecurityTrapKind) u32 {
     };
 }
 
-fn atomicIncSatU16InU32(ptr: *u32) u16 {
+/// Returns true iff an untrusted non-steward child VM should accrue
+/// privilege-violation or lateral-scan traps.
+pub fn shouldRecordUntrustedViolation(
+    has_parent: bool,
+    is_trusted: bool,
+    is_steward: bool,
+) bool {
+    return has_parent and !is_trusted and !is_steward;
+}
+
+/// Returns true iff a Steward or Standby Root is shielded from automatic
+/// trap-triggered jailing under a sealed Charter.
+pub fn isProtectedStewardGuest(
+    is_steward: bool,
+    is_standby_root: bool,
+    charter_sealed: bool,
+) bool {
+    return (is_steward or is_standby_root) and charter_sealed;
+}
+
+/// Atomically increments a u32 counter saturating at `maxInt(u16)` without
+/// ever wrapping back to 0.
+pub fn atomicIncSatU16InU32(ptr: *u32) u16 {
     var cur = @atomicLoad(u32, ptr, .acquire);
     while (true) {
-        const next: u32 = if (cur >= std.math.maxInt(u16))
+        if (cur == std.math.maxInt(u16)) return std.math.maxInt(u16);
+        const next: u32 = if (cur > std.math.maxInt(u16))
             std.math.maxInt(u16)
         else
             cur + 1;
@@ -63,60 +86,105 @@ fn atomicIncSatU16InU32(ptr: *u32) u16 {
     }
 }
 
+/// Atomically adds `delta` to a u64 counter, saturating at `maxInt(u64)`
+/// without wraparound.
+pub fn atomicAddSatU64(ptr: *u64, delta: u64) u64 {
+    var cur = @atomicLoad(u64, ptr, .acquire);
+    if (delta == 0) return cur;
+    while (cur < std.math.maxInt(u64)) {
+        const next = cur +| delta;
+        if (@cmpxchgWeak(
+            u64,
+            ptr,
+            cur,
+            next,
+            .acq_rel,
+            .acquire,
+        )) |observed| {
+            cur = observed;
+            continue;
+        }
+        return next;
+    }
+    return std.math.maxInt(u64);
+}
+
+pub fn clampAtomicU16(ptr: *const u32) u16 {
+    const raw = @atomicLoad(u32, ptr, .acquire);
+    const capped: u32 = @min(raw, @as(u32, std.math.maxInt(u16)));
+    return @intCast(capped);
+}
+
+pub fn loadSecurityTrapFlagsRaw(ptr: *const u32) u32 {
+    return @atomicLoad(u32, ptr, .acquire);
+}
+
 pub fn loadSecurityTrapCount(g: *const guest_mod.Guest) u16 {
-    const raw = @atomicLoad(u32, &g.security_traps, .acquire);
-    const clamped: u32 = @min(raw, @as(u32, std.math.maxInt(u16)));
-    return @intCast(clamped);
+    return clampAtomicU16(&g.security_traps);
 }
 
 pub fn loadSecurityTrapFlags(g: *const guest_mod.Guest) u32 {
-    return @atomicLoad(u32, &g.security_trap_flags, .acquire);
+    return loadSecurityTrapFlagsRaw(&g.security_trap_flags);
 }
 
-pub fn resetTripwireState(g: *guest_mod.Guest) void {
-    @atomicStore(u32, &g.security_traps, 0, .release);
-    @atomicStore(u32, &g.security_trap_flags, 0, .release);
-    @atomicStore(u64, &g.flow_stats.tx_packets, 0, .release);
-    @atomicStore(u64, &g.flow_stats.tx_bytes, 0, .release);
-    @atomicStore(u64, &g.flow_stats.rx_packets, 0, .release);
-    @atomicStore(u64, &g.flow_stats.rx_bytes, 0, .release);
-    @atomicStore(u32, &g.flow_stats.lateral_probes, 0, .release);
-    @atomicStore(u32, &g.flow_stats.spoof_drops, 0, .release);
-    @atomicStore(u32, &g.flow_stats.upward_syn_probes, 0, .release);
-    for (&g.flow_stats.lateral_peer_mask) |*w| {
+pub fn resetTripwireStateRaw(
+    traps: *u32,
+    flags: *u32,
+    stats: *GuestFlowStats,
+) void {
+    @atomicStore(u32, traps, 0, .release);
+    @atomicStore(u32, flags, 0, .release);
+    @atomicStore(u64, &stats.tx_packets, 0, .release);
+    @atomicStore(u64, &stats.tx_bytes, 0, .release);
+    @atomicStore(u64, &stats.rx_packets, 0, .release);
+    @atomicStore(u64, &stats.rx_bytes, 0, .release);
+    @atomicStore(u32, &stats.lateral_probes, 0, .release);
+    @atomicStore(u32, &stats.spoof_drops, 0, .release);
+    @atomicStore(u32, &stats.upward_syn_probes, 0, .release);
+    for (&stats.lateral_peer_mask) |*w| {
         @atomicStore(u64, w, 0, .release);
     }
 }
 
-/// Records an M-mode security trap event for a child VM into its parent's
-/// dedicated `security_events` queue and auto-jails on threshold or
-/// high-confidence escape trap (respecting sealed Constitutional Stewards).
-pub fn recordSecurityTrap(
-    g: *guest_mod.Guest,
+pub fn resetTripwireState(g: *guest_mod.Guest) void {
+    resetTripwireStateRaw(
+        &g.security_traps,
+        &g.security_trap_flags,
+        &g.flow_stats,
+    );
+}
+
+/// Core M-mode security trap state machine: increments saturating trap count,
+/// latches trap-kind flag, pushes bounded parent alert event (suppressing
+/// post-auto-jail spam), and enforces auto-jail threshold while respecting
+/// sealed Constitutional Stewards.
+pub fn recordSecurityTrapWith(
+    comptime Ops: type,
+    ctx: Ops.Ctx,
     kind: sbi.SecurityTrapKind,
     subcode: u32,
     detail: u64,
     auto_jail_immediate: bool,
 ) void {
-    const parent = g.acquireParent() orelse return;
-    defer parent.releaseRef();
-    const count = atomicIncSatU16InU32(&g.security_traps);
+    const parent = Ops.acquireParent(ctx) orelse return;
+    defer Ops.releaseParent(ctx, parent);
+    const count = atomicIncSatU16InU32(Ops.trapsPtr(ctx));
     const kind_flag = flagForTrapKind(kind);
+    const flags_ptr = Ops.flagsPtr(ctx);
     const prev_flags = if (kind_flag != 0)
-        @atomicRmw(u32, &g.security_trap_flags, .Or, kind_flag, .acq_rel)
+        @atomicRmw(u32, flags_ptr, .Or, kind_flag, .acq_rel)
     else
-        loadSecurityTrapFlags(g);
+        loadSecurityTrapFlagsRaw(flags_ptr);
 
-    const is_protected_steward = (g.loadSteward() or g.loadStandbyRoot()) and
-        @import("../sbi/charter.zig").isCharterSealed();
+    const is_protected_steward = Ops.isProtectedSteward(ctx);
     const already_auto_jailed =
         (prev_flags & sbi.ContainmentFlags.AUTO_JAILED_ON_TRAP) != 0;
 
     // Suppress redundant trap queue pushes once a child is already auto-jailed
     // so one noisy compromised child cannot evict sibling trap records.
     if (!already_auto_jailed or auto_jail_immediate) {
-        parent.security_events.push(.{
-            .cid = @intCast(g.local_cid),
+        Ops.pushParentSecurityEvent(ctx, parent, .{
+            .cid = @intCast(Ops.localCid(ctx)),
             .event_type = @backingInt(sbi.EventType.child_security_trap),
             .exit_code = packTrapExitCode(kind, subcode),
             ._reserved = detail,
@@ -128,27 +196,98 @@ pub fn recordSecurityTrap(
     {
         const old_aj = @atomicRmw(
             u32,
-            &g.security_trap_flags,
+            flags_ptr,
             .Or,
             sbi.ContainmentFlags.AUTO_JAILED_ON_TRAP,
             .acq_rel,
         );
         if ((old_aj & sbi.ContainmentFlags.AUTO_JAILED_ON_TRAP) == 0 or
-            containment_mod.loadGuestOwnMode(g) != .jail)
+            Ops.loadOwnMode(ctx) != .jail)
         {
-            containment_mod.setGuestContainmentMode(g, .jail);
+            Ops.setOwnModeJail(ctx);
         }
     }
 }
 
-/// Records an SBI privilege-violation trap only when an untrusted non-steward
-/// child VM attempts a restricted or unknown hypercall.
+const GuestTrapOps = struct {
+    pub const Ctx = *guest_mod.Guest;
+    pub const ParentTok = *guest_mod.Guest;
+
+    pub fn acquireParent(g: Ctx) ?ParentTok {
+        return g.acquireParent();
+    }
+    pub fn releaseParent(_: Ctx, p: ParentTok) void {
+        p.releaseRef();
+    }
+    pub fn trapsPtr(g: Ctx) *u32 {
+        return &g.security_traps;
+    }
+    pub fn flagsPtr(g: Ctx) *u32 {
+        return &g.security_trap_flags;
+    }
+    pub fn statsPtr(g: Ctx) *GuestFlowStats {
+        return &g.flow_stats;
+    }
+    pub fn localCid(g: Ctx) usize {
+        return g.local_cid;
+    }
+    pub fn isProtectedSteward(g: Ctx) bool {
+        return isProtectedStewardGuest(
+            g.loadSteward(),
+            g.loadStandbyRoot(),
+            @import("../sbi/charter.zig").isCharterSealed(),
+        );
+    }
+    pub fn loadOwnMode(g: Ctx) sbi.ContainmentMode {
+        return containment_mod.loadGuestOwnMode(g);
+    }
+    pub fn setOwnModeJail(g: Ctx) void {
+        containment_mod.setGuestContainmentMode(g, .jail);
+    }
+    pub fn pushParentSecurityEvent(_: Ctx, p: ParentTok, ev: sbi.Event) void {
+        p.security_events.push(ev);
+    }
+    pub fn canRecordUntrustedViolation(g: Ctx) bool {
+        return shouldRecordUntrustedViolation(
+            g.hasParent(),
+            g.loadTrusted(),
+            g.loadSteward(),
+        );
+    }
+    pub fn fireLateralTrap(g: Ctx, subcode: u32, distinct: u16) void {
+        recordSecurityTrap(
+            g,
+            .east_west_lateral_scan,
+            subcode,
+            distinct,
+            false,
+        );
+    }
+};
+
+pub fn recordSecurityTrap(
+    g: *guest_mod.Guest,
+    kind: sbi.SecurityTrapKind,
+    subcode: u32,
+    detail: u64,
+    auto_jail_immediate: bool,
+) void {
+    recordSecurityTrapWith(
+        GuestTrapOps,
+        g,
+        kind,
+        subcode,
+        detail,
+        auto_jail_immediate,
+    );
+}
+
 pub fn recordUntrustedSbiViolation(
     g: *guest_mod.Guest,
     fid: usize,
     detail: u64,
 ) void {
-    if (g.hasParent() and !g.loadTrusted() and !g.loadSteward()) {
+    if (GuestTrapOps.canRecordUntrustedViolation(g)) {
         recordSecurityTrap(
             g,
             .sbi_privilege_violation,
@@ -159,37 +298,41 @@ pub fn recordUntrustedSbiViolation(
     }
 }
 
+pub fn recordFlowTxRaw(stats: *GuestFlowStats, byte_len: usize) void {
+    _ = atomicAddSatU64(&stats.tx_packets, 1);
+    _ = atomicAddSatU64(&stats.tx_bytes, @as(u64, @intCast(byte_len)));
+}
+
+pub fn recordFlowRxRaw(stats: *GuestFlowStats, byte_len: usize) void {
+    _ = atomicAddSatU64(&stats.rx_packets, 1);
+    _ = atomicAddSatU64(&stats.rx_bytes, @as(u64, @intCast(byte_len)));
+}
+
+pub fn recordSpoofDropRaw(stats: *GuestFlowStats) u16 {
+    return atomicIncSatU16InU32(&stats.spoof_drops);
+}
+
+pub fn recordUpwardSynProbeRaw(stats: *GuestFlowStats) u16 {
+    return atomicIncSatU16InU32(&stats.upward_syn_probes);
+}
+
 pub fn recordGuestTx(g: *guest_mod.Guest, byte_len: usize) void {
-    _ = @atomicRmw(u64, &g.flow_stats.tx_packets, .Add, 1, .acq_rel);
-    _ = @atomicRmw(
-        u64,
-        &g.flow_stats.tx_bytes,
-        .Add,
-        @as(u64, @intCast(byte_len)),
-        .acq_rel,
-    );
+    recordFlowTxRaw(&g.flow_stats, byte_len);
 }
 
 pub fn recordGuestRx(g: *guest_mod.Guest, byte_len: usize) void {
-    _ = @atomicRmw(u64, &g.flow_stats.rx_packets, .Add, 1, .acq_rel);
-    _ = @atomicRmw(
-        u64,
-        &g.flow_stats.rx_bytes,
-        .Add,
-        @as(u64, @intCast(byte_len)),
-        .acq_rel,
-    );
+    recordFlowRxRaw(&g.flow_stats, byte_len);
 }
 
 pub fn recordSpoofDrop(g: *guest_mod.Guest) void {
-    _ = atomicIncSatU16InU32(&g.flow_stats.spoof_drops);
+    _ = recordSpoofDropRaw(&g.flow_stats);
 }
 
 pub fn recordUpwardSynProbe(g: *guest_mod.Guest) void {
-    _ = atomicIncSatU16InU32(&g.flow_stats.upward_syn_probes);
+    _ = recordUpwardSynProbeRaw(&g.flow_stats);
 }
 
-fn countDistinctPeers(mask: *const [LATERAL_MASK_WORDS]u64) u16 {
+pub fn countDistinctPeers(mask: *const [LATERAL_MASK_WORDS]u64) u16 {
     var total: u16 = 0;
     for (mask) |*w| {
         const loaded = @atomicLoad(u64, w, .acquire);
@@ -198,10 +341,16 @@ fn countDistinctPeers(mask: *const [LATERAL_MASK_WORDS]u64) u16 {
     return total;
 }
 
-/// Counts an unauthorized sibling-subnet probe and fires an M-mode trap once
-/// when an untrusted non-steward child reaches `LATERAL_SCAN_DISTINCT_PEERS`.
-pub fn recordLateralProbe(g: *guest_mod.Guest, target_peer_cid: usize) void {
-    _ = atomicIncSatU16InU32(&g.flow_stats.lateral_probes);
+/// Core lateral-probe sensor: records saturating probe count, marks the
+/// 256-bit peer bitmap without OOB shifts, and latches one lateral-scan trap
+/// once an untrusted non-steward child reaches `LATERAL_SCAN_DISTINCT_PEERS`.
+pub fn recordLateralProbeWith(
+    comptime Ops: type,
+    ctx: Ops.Ctx,
+    target_peer_cid: usize,
+) void {
+    const stats = Ops.statsPtr(ctx);
+    _ = atomicIncSatU16InU32(&stats.lateral_probes);
     if (target_peer_cid < guest_mod.CID_FIRST_CHILD) return;
     const peer_off = (target_peer_cid - guest_mod.CID_FIRST_CHILD) %
         (LATERAL_MASK_WORDS * 64);
@@ -210,62 +359,60 @@ pub fn recordLateralProbe(g: *guest_mod.Guest, target_peer_cid: usize) void {
     const bit: u64 = @as(u64, 1) << bit_idx;
     _ = @atomicRmw(
         u64,
-        &g.flow_stats.lateral_peer_mask[word_idx],
+        &stats.lateral_peer_mask[word_idx],
         .Or,
         bit,
         .acq_rel,
     );
-    const distinct = countDistinctPeers(&g.flow_stats.lateral_peer_mask);
-    if (g.hasParent() and !g.loadTrusted() and !g.loadSteward() and
+    const distinct = countDistinctPeers(&stats.lateral_peer_mask);
+    if (Ops.canRecordUntrustedViolation(ctx) and
         distinct >= LATERAL_SCAN_DISTINCT_PEERS)
     {
         const prev_fl = @atomicRmw(
             u32,
-            &g.security_trap_flags,
+            Ops.flagsPtr(ctx),
             .Or,
             sbi.ContainmentFlags.TRAP_LATERAL_SCAN,
             .acq_rel,
         );
         if ((prev_fl & sbi.ContainmentFlags.TRAP_LATERAL_SCAN) == 0) {
-            recordSecurityTrap(
-                g,
-                .east_west_lateral_scan,
-                @truncate(target_peer_cid),
-                distinct,
-                false,
-            );
+            Ops.fireLateralTrap(ctx, @truncate(target_peer_cid), distinct);
         }
     }
 }
 
-fn clampAtomicU16(ptr: *const u32) u16 {
-    const raw = @atomicLoad(u32, ptr, .acquire);
-    const capped: u32 = @min(raw, @as(u32, std.math.maxInt(u16)));
-    return @intCast(capped);
+/// Counts an unauthorized sibling-subnet probe and fires an M-mode trap once
+/// when an untrusted non-steward child reaches `LATERAL_SCAN_DISTINCT_PEERS`.
+pub fn recordLateralProbe(g: *guest_mod.Guest, target_peer_cid: usize) void {
+    recordLateralProbeWith(GuestTrapOps, g, target_peer_cid);
+}
+
+pub fn snapshotFlowStatsRaw(
+    target_cid: u64,
+    stats: *const GuestFlowStats,
+) sbi.FlowStatsArgs {
+    return .{
+        .target_cid = target_cid,
+        .tx_packets = @atomicLoad(u64, &stats.tx_packets, .acquire),
+        .tx_bytes = @atomicLoad(u64, &stats.tx_bytes, .acquire),
+        .rx_packets = @atomicLoad(u64, &stats.rx_packets, .acquire),
+        .rx_bytes = @atomicLoad(u64, &stats.rx_bytes, .acquire),
+        .lateral_probes = clampAtomicU16(&stats.lateral_probes),
+        .spoof_drops = clampAtomicU16(&stats.spoof_drops),
+        .distinct_peers = countDistinctPeers(&stats.lateral_peer_mask),
+        .upward_syn_probes = clampAtomicU16(&stats.upward_syn_probes),
+    };
 }
 
 pub fn snapshotFlowStats(
     caller: *const guest_mod.Guest,
     target: *const guest_mod.Guest,
 ) sbi.FlowStatsArgs {
-    return .{
-        .target_cid = if (target == caller)
-            guest_mod.CID_SELF
-        else
-            target.local_cid,
-        .tx_packets = @atomicLoad(u64, &target.flow_stats.tx_packets, .acquire),
-        .tx_bytes = @atomicLoad(u64, &target.flow_stats.tx_bytes, .acquire),
-        .rx_packets = @atomicLoad(u64, &target.flow_stats.rx_packets, .acquire),
-        .rx_bytes = @atomicLoad(u64, &target.flow_stats.rx_bytes, .acquire),
-        .lateral_probes = clampAtomicU16(&target.flow_stats.lateral_probes),
-        .spoof_drops = clampAtomicU16(&target.flow_stats.spoof_drops),
-        .distinct_peers = countDistinctPeers(
-            &target.flow_stats.lateral_peer_mask,
-        ),
-        .upward_syn_probes = clampAtomicU16(
-            &target.flow_stats.upward_syn_probes,
-        ),
-    };
+    const cid: u64 = if (target == caller)
+        guest_mod.CID_SELF
+    else
+        @intCast(target.local_cid);
+    return snapshotFlowStatsRaw(cid, &target.flow_stats);
 }
 
 test "guest/tripwire: records parent traps and auto-jails on threshold" {

@@ -14,7 +14,6 @@ const vcore = @import("vcore.zig");
 const physmem = @import("physmem.zig");
 const dsa = @import("dsa.zig");
 const vm_space = @import("vm.zig");
-const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const scheduler = @import("scheduler.zig");
 const pcore = @import("pcore.zig");
 const sbi = @import("interface").sbi;
@@ -71,6 +70,127 @@ pub const CtrlQueue = queues_mod.CtrlQueue;
 pub const ConsoleTxRing = queues_mod.ConsoleTxRing;
 pub const ConsoleRxRing = queues_mod.ConsoleRxRing;
 
+pub const CidTarget = union(enum) {
+    parent,
+    self,
+    child_static: usize,
+    child_dynamic: struct { handle_idx: usize, bucket: usize },
+    invalid,
+};
+
+pub const VcoreSlot = union(enum) {
+    static_slot: usize,
+    dynamic_bucket: usize,
+};
+
+/// Returns true iff transitioning a guest from `from` to `to` obeys lifecycle
+/// monotonicity (`.dying` is strictly absorbing and irreversible).
+pub fn isValidStateTransition(from: GuestState, to: GuestState) bool {
+    return switch (from) {
+        .dying => false,
+        .valid => true,
+        .restarting => to != .restarting,
+    };
+}
+
+/// Returns true iff a guest in `state` may accept new live reference counts.
+pub fn canAcquireLiveState(state: GuestState) bool {
+    return state == .valid;
+}
+
+/// Returns true iff a guest in `state` may be reset for execution.
+pub fn canResetState(state: GuestState) bool {
+    return isValidStateTransition(state, .valid);
+}
+
+/// Returns true iff a guest in `state` may begin termination.
+pub fn canBeginTerminate(state: GuestState) bool {
+    return isValidStateTransition(state, .dying);
+}
+
+/// Computes initial passthrough delegation capability: fails closed unless
+/// the guest is both trusted and granted host passthrough.
+pub fn initialCanDelegatePassthrough(
+    is_trusted: bool,
+    has_host_passthrough: bool,
+) bool {
+    return is_trusted and has_host_passthrough;
+}
+
+/// Atomically revokes both trust and passthrough delegation capabilities.
+pub fn revokeTrustFlags(is_trusted: *bool, can_delegate: *bool) void {
+    @atomicStore(bool, is_trusted, false, .release);
+    @atomicStore(bool, can_delegate, false, .release);
+}
+
+/// Classifies a relative Context ID into parent, self, bounded two-column
+/// child table coordinates, or invalid out-of-range.
+pub fn classifyCid(cid: usize) CidTarget {
+    if (cid == CID_PARENT) return .parent;
+    if (cid == CID_SELF) return .self;
+    if (cid < CID_FIRST_CHILD) return .invalid;
+    const handle_idx = cid - CID_FIRST_CHILD;
+    if (handle_idx < STATIC_CHILD_HANDLES) {
+        return .{ .child_static = handle_idx };
+    }
+    if (handle_idx < MAX_CHILD_HANDLES) {
+        return .{
+            .child_dynamic = .{
+                .handle_idx = handle_idx,
+                .bucket = handle_idx % DYNAMIC_CHILD_BUCKETS,
+            },
+        };
+    }
+    return .invalid;
+}
+
+/// Classifies a virtual core ID into its static slot or dynamic hash bucket.
+pub fn classifyVcoreId(vid: vcore.VirtualCoreID) VcoreSlot {
+    if (vid < STATIC_VCORES) return .{ .static_slot = vid };
+    return .{ .dynamic_bucket = vid % VCORE_HASH_BUCKETS };
+}
+
+/// Default gateway service port allowlist used when no custom list is set.
+pub fn isDefaultGatewayPort(port: u16) bool {
+    const ins = manifest_mod.net_mod.inspect;
+    return port == ins.PORT_DNS or
+        port == ins.PORT_BOOTP_SERVER or
+        port == ins.PORT_PKG_PROXY or
+        port == ins.PORT_LLM_PROXY or
+        port == ins.PORT_BOARD;
+}
+
+/// Atomically writes a bounded gateway port allowlist, zeroing unused slots.
+pub fn setAllowedGatewayPortsRaw(
+    slots: *[MAX_ALLOWED_GW_PORTS]u16,
+    count_ptr: *u8,
+    ports: []const u16,
+) void {
+    const count: usize = @min(ports.len, MAX_ALLOWED_GW_PORTS);
+    for (0..MAX_ALLOWED_GW_PORTS) |i| {
+        const v: u16 = if (i < count) ports[i] else 0;
+        @atomicStore(u16, &slots[i], v, .release);
+    }
+    @atomicStore(u8, count_ptr, @intCast(count), .release);
+}
+
+/// Checks whether `port` is allowed by the custom allowlist (or defaults when
+/// count == 0), clamping corrupt counts to `MAX_ALLOWED_GW_PORTS`.
+pub fn isGatewayPortAllowedRaw(
+    slots: *const [MAX_ALLOWED_GW_PORTS]u16,
+    count_ptr: *const u8,
+    port: u16,
+) bool {
+    const cnt = @atomicLoad(u8, count_ptr, .acquire);
+    if (cnt == 0) return isDefaultGatewayPort(port);
+    const n: usize = @min(cnt, MAX_ALLOWED_GW_PORTS);
+    for (0..n) |i| {
+        const p = @atomicLoad(u16, &slots[i], .acquire);
+        if (p == port) return true;
+    }
+    return false;
+}
+
 pub const Guest = struct {
     id: GuestID,
     state: GuestState,
@@ -83,26 +203,17 @@ pub const Guest = struct {
     is_dma_trusted: bool = false,
     is_steward: bool = false,
     is_standby_root: bool = false,
-    failover_reparenting: std.atomic.Value(bool) =
-        std.atomic.Value(bool).init(false),
+    failover_reparenting: std.atomic.Value(bool) = .init(false),
     is_confidential: bool = false,
-    confidential_locking: std.atomic.Value(bool) =
-        std.atomic.Value(bool).init(false),
-    foreign_mapped_pages: std.atomic.Value(usize) =
-        std.atomic.Value(usize).init(0),
-    active_foreign_maps: std.atomic.Value(usize) =
-        std.atomic.Value(usize).init(0),
-    in_flight_foreign_maps: std.atomic.Value(u32) =
-        std.atomic.Value(u32).init(0),
-    foreign_revoke_in_progress: std.atomic.Value(u32) =
-        std.atomic.Value(u32).init(0),
+    confidential_locking: std.atomic.Value(bool) = .init(false),
+    foreign_mapped_pages: std.atomic.Value(usize) = .init(0),
+    active_foreign_maps: std.atomic.Value(usize) = .init(0),
+    in_flight_foreign_maps: std.atomic.Value(u32) = .init(0),
+    foreign_revoke_in_progress: std.atomic.Value(u32) = .init(0),
     has_voting_stake: bool = false,
-    sealed_stake_pages: std.atomic.Value(u64) =
-        std.atomic.Value(u64).init(0),
-    has_sealed_stake: std.atomic.Value(bool) =
-        std.atomic.Value(bool).init(false),
-    last_failed_mission_sig_tick: std.atomic.Value(u64) =
-        std.atomic.Value(u64).init(0),
+    sealed_stake_pages: std.atomic.Value(u64) = .init(0),
+    has_sealed_stake: std.atomic.Value(bool) = .init(false),
+    last_failed_mission_sig_tick: std.atomic.Value(u64) = .init(0),
     net_isolated: bool = false,
     net_is_router: bool = false,
     net_upstream_cid: usize = 0,
@@ -119,6 +230,8 @@ pub const Guest = struct {
     parent: ?*Guest,
     children: dsa.LinkedList(*Guest),
     child_node: ?*dsa.LinkedList(*Guest).Node = null,
+    cascade_overflow_next: ?*Guest = null,
+    cascade_overflow_queued: bool = false,
     local_cid: usize = CID_SELF,
     child_static_handles: [STATIC_CHILD_HANDLES]?*Guest = @splat(null),
     child_dynamic_buckets: [DYNAMIC_CHILD_BUCKETS]?*Guest = @splat(null),
@@ -170,155 +283,107 @@ pub const Guest = struct {
     pub inline fn loadParent(self: *const Guest) ?*Guest {
         return @atomicLoad(?*Guest, &self.parent, .acquire);
     }
-
     pub inline fn hasParent(self: *const Guest) bool {
         return self.loadParent() != null;
     }
-
     pub inline fn loadState(self: *const Guest) GuestState {
         return @atomicLoad(GuestState, &self.state, .acquire);
     }
-
     pub inline fn loadTrusted(self: *const Guest) bool {
         return @atomicLoad(bool, &self.is_trusted, .acquire);
     }
-
     pub inline fn storeTrusted(self: *Guest, trusted: bool) void {
         @atomicStore(bool, &self.is_trusted, trusted, .release);
     }
-
     pub inline fn loadHostPassthrough(self: *const Guest) bool {
         return @atomicLoad(bool, &self.has_host_passthrough, .acquire);
     }
-
     pub inline fn hasHostPassthrough(self: *const Guest) bool {
         return self.loadHostPassthrough();
     }
-
     pub inline fn storeHostPassthrough(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.has_host_passthrough, enabled, .release);
     }
-
     pub inline fn loadDmaTrusted(self: *const Guest) bool {
         return @atomicLoad(bool, &self.is_dma_trusted, .acquire);
     }
-
     pub inline fn storeDmaTrusted(self: *Guest, trusted: bool) void {
         @atomicStore(bool, &self.is_dma_trusted, trusted, .release);
     }
-
     pub inline fn loadSteward(self: *const Guest) bool {
         return @atomicLoad(bool, &self.is_steward, .acquire);
     }
-
     pub inline fn storeSteward(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.is_steward, enabled, .release);
     }
-
     pub inline fn loadStandbyRoot(self: *const Guest) bool {
         return @atomicLoad(bool, &self.is_standby_root, .acquire);
     }
-
     pub inline fn storeStandbyRoot(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.is_standby_root, enabled, .release);
     }
-
     pub inline fn loadConfidential(self: *const Guest) bool {
         return @atomicLoad(bool, &self.is_confidential, .acquire);
     }
-
     pub inline fn storeConfidential(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.is_confidential, enabled, .release);
     }
-
     pub inline fn loadVotingStake(self: *const Guest) bool {
         return @atomicLoad(bool, &self.has_voting_stake, .acquire);
     }
-
     pub inline fn storeVotingStake(self: *Guest, enabled: bool) void {
         @atomicStore(bool, &self.has_voting_stake, enabled, .release);
     }
-
     pub inline fn loadCanDelegatePassthrough(self: *const Guest) bool {
         return @atomicLoad(bool, &self.can_delegate_passthrough, .acquire);
     }
-
     pub inline fn storeCanDelegatePassthrough(self: *Guest, ok: bool) void {
         @atomicStore(bool, &self.can_delegate_passthrough, ok, .release);
     }
-
     pub inline fn getVcoreCount(self: *const Guest) usize {
         return self.vcore_count.load(.acquire);
     }
-
     pub inline fn getNetAssignedIpv4(self: *const Guest) u32 {
         return @atomicLoad(u32, &self.net_assigned_ipv4, .acquire);
     }
-
     pub inline fn setNetAssignedIpv4(self: *Guest, ipv4_be: u32) void {
         @atomicStore(u32, &self.net_assigned_ipv4, ipv4_be, .release);
     }
-
     pub inline fn getNetGatewayIpv4(self: *const Guest) u32 {
         return @atomicLoad(u32, &self.net_gateway_ipv4, .acquire);
     }
-
     pub inline fn setNetGatewayIpv4(self: *Guest, ipv4_be: u32) void {
         @atomicStore(u32, &self.net_gateway_ipv4, ipv4_be, .release);
     }
-
     pub fn setNetAllowedGatewayPorts(self: *Guest, ports: []const u16) void {
-        const count: usize = @min(ports.len, MAX_ALLOWED_GW_PORTS);
-        for (0..MAX_ALLOWED_GW_PORTS) |i| {
-            const v: u16 = if (i < count) ports[i] else 0;
-            @atomicStore(u16, &self.net_allowed_gw_ports[i], v, .release);
-        }
-        @atomicStore(
-            u8,
+        setAllowedGatewayPortsRaw(
+            &self.net_allowed_gw_ports,
             &self.net_allowed_gw_port_count,
-            @intCast(count),
-            .release,
+            ports,
         );
     }
-
     pub fn isNetGatewayPortAllowed(self: *const Guest, port: u16) bool {
-        const cnt = @atomicLoad(u8, &self.net_allowed_gw_port_count, .acquire);
-        if (cnt == 0) {
-            const ins = manifest_mod.net_mod.inspect;
-            return port == ins.PORT_DNS or
-                port == ins.PORT_BOOTP_SERVER or
-                port == ins.PORT_PKG_PROXY or
-                port == ins.PORT_LLM_PROXY or
-                port == ins.PORT_BOARD;
-        }
-        const n: usize = @min(cnt, MAX_ALLOWED_GW_PORTS);
-        for (0..n) |i| {
-            const p = @atomicLoad(u16, &self.net_allowed_gw_ports[i], .acquire);
-            if (p == port) return true;
-        }
-        return false;
+        return isGatewayPortAllowedRaw(
+            &self.net_allowed_gw_ports,
+            &self.net_allowed_gw_port_count,
+            port,
+        );
     }
-
     pub inline fn isNetRouter(self: *const Guest) bool {
         return @atomicLoad(bool, &self.net_is_router, .acquire);
     }
-
     pub inline fn setNetRouter(self: *Guest, is_router: bool) void {
         @atomicStore(bool, &self.net_is_router, is_router, .release);
     }
-
     pub inline fn isNetIsolated(self: *const Guest) bool {
         return @atomicLoad(bool, &self.net_isolated, .acquire);
     }
-
     pub inline fn setNetIsolated(self: *Guest, isolated: bool) void {
         @atomicStore(bool, &self.net_isolated, isolated, .release);
     }
-
     pub inline fn getNetUpstreamCid(self: *const Guest) usize {
         return @atomicLoad(usize, &self.net_upstream_cid, .acquire);
     }
-
     pub inline fn setNetUpstreamCid(self: *Guest, cid: usize) void {
         @atomicStore(usize, &self.net_upstream_cid, cid, .release);
     }
@@ -390,8 +455,7 @@ pub const Guest = struct {
     }
 
     pub fn dropTrust(self: *Guest) void {
-        self.storeTrusted(false);
-        self.storeCanDelegatePassthrough(false);
+        revokeTrustFlags(&self.is_trusted, &self.can_delegate_passthrough);
         passthrough.releaseAllForGuest(self);
         self.space.dropTrustUnmapMmio();
     }
@@ -415,8 +479,7 @@ pub const Guest = struct {
 
 pub const createGuest = lifecycle_mod.createGuest;
 
-test "guest lifecycle, cascading termination, and multicore reset" {
-    const testing = std.testing;
+test "guest module declarations and unit tests" {
     _ = queues_mod;
     _ = quota_mod;
     _ = lifecycle_mod;
@@ -426,55 +489,6 @@ test "guest lifecycle, cascading termination, and multicore reset" {
     _ = golden_mod;
     _ = @import("guest/failover.zig");
     _ = @import("guest/dtb.zig");
+    _ = @import("guest/tests.zig");
     std.testing.refAllDecls(@This());
-    scheduler.init();
-    scheduler.initCpu();
-    quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(testing.allocator, 256);
-    defer phys_test.deinit();
-
-    const parent = try createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0x10000,
-        .riscv64,
-    );
-    defer parent.deinit();
-
-    const vc0 = try parent.addVcore(0, 0x80200000, 0x81000000, .normal, null);
-    const vc1 = try parent.addVcore(1, 0x80200000, 0x81000000, .normal, null);
-    vc0.setState(.running);
-    vc1.setState(.running);
-    parent.stop();
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc0.getState());
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.getState());
-
-    parent.resetForRun(0x80400000, 0x82000000);
-    try testing.expectEqual(vcore.VirtualCoreState.ready, vc0.getState());
-    try testing.expectEqual(vcore.VirtualCoreState.stopped, vc1.getState());
-
-    const initial_vcpus = parent.quotas.used_vcpus;
-    const child1 = try parent.createChild(false, .riscv64, 1);
-    defer child1.deinit();
-    const child2 = try parent.createChild(false, .riscv64, 1);
-    defer child2.deinit();
-    try testing.expectEqual(@as(usize, 2), child1.local_cid);
-    try testing.expectEqual(@as(usize, 3), child2.local_cid);
-    try testing.expectEqual(@as(usize, 2), parent.children.count());
-
-    child1.terminateWithCode(42);
-    try testing.expectEqual(@as(usize, 42), child1.exit_code);
-    try testing.expect(parent.getGuestByCid(2) == null);
-
-    child2.terminateWithCode(0);
-    try testing.expectEqual(initial_vcpus, parent.quotas.used_vcpus);
-    try testing.expectEqual(@as(usize, 2), parent.events.count);
-
-    parent.dropTrust();
-    try testing.expect(!parent.loadTrusted() and !parent.space.is_trusted);
 }

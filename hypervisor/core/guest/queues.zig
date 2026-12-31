@@ -16,7 +16,6 @@ pub const MAX_NET_PACKETS: usize = 192;
 pub const MAX_WHISPER_PACKETS: usize = 32;
 pub const MAX_CTRL_PACKETS: usize = ctrl.MAX_CTRL_PACKETS;
 pub const MAX_CTRL_PER_SENDER: usize = ctrl.MAX_CTRL_PER_SENDER;
-pub const CtrlMessage = ctrl.CtrlMessage;
 pub const CtrlQueue = ctrl.CtrlQueue;
 pub const CONSOLE_TX_CAPACITY: usize = 8192;
 pub const CONSOLE_RX_CAPACITY: usize = 512;

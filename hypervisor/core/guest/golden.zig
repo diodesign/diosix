@@ -1,10 +1,5 @@
 // Immutable SHA-384-verified golden Steward image capture and reload.
 //
-// Prevents persistent Steward takeover across quorum-ratified `RESET_STEWARD`
-// (DSX-024) by storing buddy-backed immutable copies of a Steward's pristine
-// pre-boot / seal-time RAM pages and cleanly wiping, TLB-shooting down, and
-// reloading verified RAM on every reset.
-//
 // Copyright (c) 2026 Chris Williams <chrisw@diosix.org>
 // SPDX-License-Identifier: MIT
 
@@ -16,44 +11,23 @@ const reclaim = @import("../vm/reclaim.zig");
 const mapping = @import("../vm/mapping.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const charter = @import("../sbi/charter.zig");
+pub const policy = @import("golden/policy.zig");
 
 const Guest = guest_mod.Guest;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 const PTE = sv39x4.PTE;
 const PTEFlags = sv39x4.PTEFlags;
 
-pub const SHA384_LEN: usize = Sha384.digest_length;
-
-const GoldenEntry = struct {
-    gpa: usize,
-    hpa: usize,
-    flags: u64,
-};
-
-const ENTRIES_PER_BLOCK: usize =
-    (physmem.PageSize - @sizeOf(?*GoldenBlock) - @sizeOf(usize)) /
-    @sizeOf(GoldenEntry);
+pub const SHA384_LEN: usize = policy.SHA384_LEN;
+const GoldenEntry = policy.GoldenEntry;
+const ENTRIES_PER_BLOCK: usize = policy.ENTRIES_PER_BLOCK;
+pub const RestoredBootState = policy.RestoredBootState;
+pub const GoldenError = policy.GoldenError;
 
 const GoldenBlock = struct {
     next: ?*GoldenBlock = null,
     count: usize = 0,
     entries: [ENTRIES_PER_BLOCK]GoldenEntry = undefined,
-};
-
-pub const RestoredBootState = struct {
-    entry: usize,
-    dtb: usize,
-};
-
-pub const GoldenError = error{
-    GuestDying,
-    MissingGoldenImage,
-    GoldenIntegrityFailed,
-    OutOfMemory,
-    InvalidAddress,
-    AccessDenied,
-    NotSupported,
-    MappingOverlap,
 };
 
 pub const GoldenImage = struct {
@@ -70,9 +44,8 @@ pub const GoldenImage = struct {
         var cur = self.head;
         while (cur) |blk| {
             const next = blk.next;
-            for (blk.entries[0..blk.count]) |e| {
-                physmem.decrementPageRef(e.hpa);
-            }
+            const n = @min(blk.count, ENTRIES_PER_BLOCK);
+            for (blk.entries[0..n]) |e| physmem.decrementPageRef(e.hpa);
             physmem.decrementPageRef(@intFromPtr(blk));
             cur = next;
         }
@@ -88,32 +61,24 @@ pub const GoldenImage = struct {
     ) !void {
         const dst_hpa = try physmem.allocPage();
         errdefer physmem.decrementPageRef(dst_hpa);
-        const dst: *[physmem.PageSize]u8 = @ptrFromInt(dst_hpa);
-        @memcpy(dst, src_page);
+        @memcpy(@as(*[physmem.PageSize]u8, @ptrFromInt(dst_hpa)), src_page);
 
         if (self.tail == null or self.tail.?.count >= ENTRIES_PER_BLOCK) {
-            const blk_hpa = try physmem.allocPage();
-            const blk: *GoldenBlock = @ptrFromInt(blk_hpa);
+            const blk: *GoldenBlock = @ptrFromInt(try physmem.allocPage());
             blk.* = .{};
-            if (self.tail) |t| {
-                t.next = blk;
-            } else {
-                self.head = blk;
-            }
+            if (self.tail) |t| t.next = blk else self.head = blk;
             self.tail = blk;
         }
         const tail = self.tail.?;
         tail.entries[tail.count] = .{
             .gpa = gpa,
             .hpa = dst_hpa,
-            .flags = flags & ~PTEFlags.cow,
+            .flags = policy.sanitizeGoldenPteFlags(flags),
         };
         tail.count += 1;
         self.page_count += 1;
 
-        var gpa_le: [8]u8 = undefined;
-        std.mem.writeInt(u64, &gpa_le, @intCast(gpa), .little);
-        hasher.update(&gpa_le);
+        hashU64Le(hasher, gpa);
         hasher.update(src_page);
     }
 };
@@ -129,24 +94,60 @@ fn isManagedGuestRam(hpa: usize) bool {
         !physmem.isHypervisorMemory(hpa, physmem.PageSize);
 }
 
-fn isForeignMapGpa(gpa: usize) bool {
-    const sbi_core = @import("../sbi.zig");
-    return gpa >= sbi_core.DIOSIX_CHILD_MEM_BASE and
-        gpa < sbi_core.DIOSIX_CHILD_MEM_BASE +
-            sbi_core.DIOSIX_CHILD_MEM_MAX_SIZE;
+/// Returns true iff `(gpa, hpa)` is eligible for golden snapshot capture
+/// (outside foreign child-memory aperture and within managed guest RAM).
+pub fn shouldCapturePage(gpa: usize, hpa: usize) bool {
+    return !policy.isForeignMapGpa(gpa) and isManagedGuestRam(hpa);
+}
+
+pub fn tryAcquireGoldenBusyFlag(busy: *std.atomic.Value(bool)) bool {
+    return busy.cmpxchgWeak(false, true, .acq_rel, .acquire) == null;
+}
+
+pub fn releaseGoldenBusyFlag(busy: *std.atomic.Value(bool)) void {
+    busy.store(false, .release);
 }
 
 /// Acquires the per-guest atomic golden-image / reset serialization guard
 /// without disabling interrupts, servicing Stage-2 shootdowns while waiting.
 pub fn acquireGoldenOp(g: *Guest) void {
-    while (g.golden_busy.cmpxchgWeak(false, true, .acq_rel, .acquire) != null) {
+    while (!tryAcquireGoldenBusyFlag(&g.golden_busy)) {
         pcore.serviceLocalStage2Shootdown();
         std.atomic.spinLoopHint();
     }
 }
 
 pub fn releaseGoldenOp(g: *Guest) void {
-    g.golden_busy.store(false, .release);
+    releaseGoldenBusyFlag(&g.golden_busy);
+}
+
+/// Transactional golden capture state-machine kernel (DSX-024).
+pub fn captureStewardWith(
+    comptime Ops: type,
+    ctx: Ops.Ctx,
+    entry: usize,
+    dtb: usize,
+    lock_sealed: bool,
+) Ops.Err!void {
+    Ops.acquireBusy(ctx);
+    defer Ops.releaseBusy(ctx);
+    const ls = Ops.lockLifecycle(ctx);
+    defer Ops.unlockLifecycle(ctx, ls);
+    switch (try policy.planCaptureAction(
+        Ops.loadState(ctx),
+        Ops.isGoldenValid(ctx),
+        Ops.isGoldenSealed(ctx),
+        lock_sealed,
+    )) {
+        .already_sealed_noop => return,
+        .seal_existing_only => Ops.markSealed(ctx),
+        .capture_fresh => try Ops.captureAndInstall(
+            ctx,
+            entry,
+            dtb,
+            lock_sealed,
+        ),
+    }
 }
 
 fn captureTableLocked(
@@ -172,9 +173,8 @@ fn captureTableLocked(
                 const lf = l1_pte & sv39x4.PTE_FLAGS_MASK;
                 for (0..sv39x4.MEGAPAGE_PAGES) |sp| {
                     const sgpa = g_base + sp * physmem.PageSize;
-                    if (isForeignMapGpa(sgpa)) continue;
                     const sh = h_base + sp * physmem.PageSize;
-                    if (!isManagedGuestRam(sh)) continue;
+                    if (!shouldCapturePage(sgpa, sh)) continue;
                     const ptr: *const [physmem.PageSize]u8 = @ptrFromInt(sh);
                     if (std.mem.allEqual(u8, ptr, 0)) continue;
                     try img.appendPage(sgpa, ptr, lf, hasher);
@@ -184,17 +184,14 @@ fn captureTableLocked(
             const l0 = @as([*]const PTE, @ptrFromInt(sv39x4.pteToHpa(l1_pte)));
             for (0..sv39x4.LEVEL_ENTRIES) |idx0| {
                 const pte = l0[idx0];
-                if ((pte & PTEFlags.valid) == 0 or (pte & PTEFlags.rwx) == 0) {
+                if ((pte & PTEFlags.valid) == 0 or (pte & PTEFlags.rwx) == 0)
                     continue;
-                }
                 const hpa = sv39x4.pteToHpa(pte);
-                if (!isManagedGuestRam(hpa)) continue;
                 const gpa = g_base | (idx0 << sv39x4.VPN0_SHIFT);
-                if (isForeignMapGpa(gpa)) continue;
-                const ptr: *const [physmem.PageSize]u8 = @ptrFromInt(hpa);
+                if (!shouldCapturePage(gpa, hpa)) continue;
                 try img.appendPage(
                     gpa,
-                    ptr,
+                    @ptrFromInt(hpa),
                     pte & sv39x4.PTE_FLAGS_MASK,
                     hasher,
                 );
@@ -203,27 +200,12 @@ fn captureTableLocked(
     }
 }
 
-/// Captures a SHA-384-verified immutable buddy-page snapshot of a Steward's
-/// RAM and boot entry/DTB state. Once `sealed` is set, the snapshot becomes
-/// permanently immutable for the lifetime of the Steward.
-pub fn captureStewardGolden(
+fn captureAndInstallGuest(
     g: *Guest,
     entry: usize,
     dtb: usize,
     lock_sealed: bool,
 ) !void {
-    acquireGoldenOp(g);
-    defer releaseGoldenOp(g);
-
-    const ls = g.lifecycle_lock.lock();
-    defer g.lifecycle_lock.unlock(ls);
-    if (g.loadState() == .dying) return error.GuestDying;
-    if (g.golden_image.sealed) return;
-    if (g.golden_image.valid and lock_sealed) {
-        g.golden_image.sealed = true;
-        return;
-    }
-
     var next_img: GoldenImage = .{};
     errdefer next_img.deinit();
     var hasher = Sha384.init(.{});
@@ -239,15 +221,19 @@ pub fn captureStewardGolden(
             }
         } else if (g.space.base_hpa != 0 and g.space.range_size > 0) {
             var off: usize = 0;
-            while (off + physmem.PageSize <= g.space.range_size) : (off +=
+            const rsz = g.space.range_size;
+            while (policy.hasFlatCapturePageAt(off, rsz)) : (off +=
                 physmem.PageSize)
             {
-                const hpa = g.space.base_hpa + off;
-                if (!isManagedGuestRam(hpa)) continue;
+                const hpa = std.math.add(usize, g.space.base_hpa, off) catch
+                    break;
+                const gpa = std.math.add(usize, g.space.base_gpa, off) catch
+                    break;
+                if (!shouldCapturePage(gpa, hpa)) continue;
                 const ptr: *const [physmem.PageSize]u8 = @ptrFromInt(hpa);
                 if (std.mem.allEqual(u8, ptr, 0)) continue;
                 try next_img.appendPage(
-                    g.space.base_gpa + off,
+                    gpa,
                     ptr,
                     PTEFlags.leaf_rwx_user,
                     &hasher,
@@ -265,6 +251,41 @@ pub fn captureStewardGolden(
     var old = g.golden_image;
     g.golden_image = next_img;
     old.deinit();
+}
+
+const GuestCaptureOps = struct {
+    pub const Ctx = *Guest;
+    pub const Err = anyerror;
+    pub const acquireBusy = acquireGoldenOp;
+    pub const releaseBusy = releaseGoldenOp;
+    pub const captureAndInstall = captureAndInstallGuest;
+    pub const loadState = Guest.loadState;
+    pub fn lockLifecycle(g: Ctx) usize {
+        return g.lifecycle_lock.lock();
+    }
+    pub fn unlockLifecycle(g: Ctx, s: usize) void {
+        g.lifecycle_lock.unlock(s);
+    }
+    pub fn isGoldenValid(g: Ctx) bool {
+        return g.golden_image.valid;
+    }
+    pub fn isGoldenSealed(g: Ctx) bool {
+        return g.golden_image.sealed;
+    }
+    pub fn markSealed(g: Ctx) void {
+        g.golden_image.sealed = true;
+    }
+};
+
+/// Captures a SHA-384-verified immutable buddy-page snapshot of a Steward's
+/// RAM and boot entry/DTB state.
+pub fn captureStewardGolden(
+    g: *Guest,
+    entry: usize,
+    dtb: usize,
+    lock_sealed: bool,
+) !void {
+    return captureStewardWith(GuestCaptureOps, g, entry, dtb, lock_sealed);
 }
 
 /// Captures and seals golden snapshots for every direct Steward of `root`.
@@ -299,15 +320,15 @@ pub fn verifyGoldenDigest(img: *const GoldenImage) bool {
     hashU64Le(&hasher, img.dtb_ptr);
     var cur = img.head;
     while (cur) |blk| : (cur = blk.next) {
+        if (!policy.isValidBlockCount(blk.count)) return false;
         for (blk.entries[0..blk.count]) |e| {
             hashU64Le(&hasher, e.gpa);
-            const ptr: *const [physmem.PageSize]u8 = @ptrFromInt(e.hpa);
-            hasher.update(ptr);
+            hasher.update(@as(*const [physmem.PageSize]u8, @ptrFromInt(e.hpa)));
         }
     }
     var digest: [SHA384_LEN]u8 = undefined;
     hasher.final(&digest);
-    return std.crypto.timing_safe.eql([SHA384_LEN]u8, digest, img.sha384);
+    return policy.digestMatches(digest, img.sha384);
 }
 
 fn unmapRamTreeLocked(
@@ -341,11 +362,8 @@ fn unmapRamTreeLocked(
         const hpa = sv39x4.pteToHpa(pte);
         const pages: usize = if (level == 1) sv39x4.MEGAPAGE_PAGES else 1;
         const span = pages * physmem.PageSize;
-        if (!physmem.isRam(hpa, span) or
-            physmem.isHypervisorMemory(hpa, span))
-        {
+        if (!physmem.isRam(hpa, span) or physmem.isHypervisorMemory(hpa, span))
             continue;
-        }
         if (!pt.isStaticRootHpa(hpa) and mapping.isManagedRamPage(hpa)) {
             if (!batch.push(hpa, pages)) {
                 incomplete.* = true;
@@ -359,24 +377,24 @@ fn unmapRamTreeLocked(
 }
 
 /// Unmaps and securely zeroes all dirty RAM pages belonging to `g`, revoking
-/// any active foreign child mappings first so child pages are never swept
-/// against `g`'s quota, and executing a synchronous remote Stage-2 shootdown.
+/// any active foreign child mappings first and shooting down remote TLBs.
 pub fn wipeGuestRam(g: *Guest) void {
     @import("../sbi/ipc.zig").revokeParentForeignMaps(g, null);
 
     if (g.space.mode == .pmp_fallback or
         (g.space.is_ram_allocated and g.space.allocated_pages > 0))
     {
-        const bytes = if (g.space.is_ram_allocated)
-            g.space.allocated_pages * physmem.PageSize
-        else
-            g.space.range_size;
-        if (g.space.base_hpa != 0 and bytes > 0 and
-            physmem.isRam(g.space.base_hpa, bytes) and
-            !physmem.isHypervisorMemory(g.space.base_hpa, bytes))
+        const sp = &g.space;
+        const bytes = policy.computeFlatWipeBytes(
+            sp.is_ram_allocated,
+            sp.allocated_pages,
+            sp.range_size,
+        );
+        const hpa = sp.base_hpa;
+        if (hpa != 0 and bytes > 0 and physmem.isRam(hpa, bytes) and
+            !physmem.isHypervisorMemory(hpa, bytes))
         {
-            const slice = @as([*]u8, @ptrFromInt(g.space.base_hpa))[0..bytes];
-            std.crypto.secureZero(u8, slice);
+            std.crypto.secureZero(u8, @as([*]u8, @ptrFromInt(hpa))[0..bytes]);
         }
         pcore.invalidateRemoteStage2Tlbs();
         return;
@@ -409,73 +427,73 @@ pub fn wipeGuestRam(g: *Guest) void {
     }
 }
 
-/// Wipes all dirty Steward RAM, verifies the SHA-384 golden digest, and
-/// reloads the immutable golden image into fresh zeroed physical pages.
-/// Caller MUST hold `acquireGoldenOp(g)`.
-pub fn wipeAndReloadStewardLocked(g: *Guest) GoldenError!RestoredBootState {
-    if (g.loadState() == .dying) return error.GuestDying;
-
-    const has_golden = g.golden_image.valid;
-    if (has_golden and !verifyGoldenDigest(&g.golden_image)) {
-        wipeGuestRam(g);
-        return error.GoldenIntegrityFailed;
-    }
-    if (!has_golden and charter.isCharterSealed()) {
-        wipeGuestRam(g);
-        return error.MissingGoldenImage;
-    }
-
-    wipeGuestRam(g);
-
-    if (!has_golden) {
-        return .{
-            .entry = @atomicLoad(usize, &g.initial_entry_point, .acquire),
-            .dtb = @atomicLoad(usize, &g.initial_dtb_ptr, .acquire),
-        };
-    }
-
+fn reloadGoldenPagesGuest(g: *Guest) GoldenError!void {
     var cur = g.golden_image.head;
     while (cur) |blk| : (cur = blk.next) {
+        if (!policy.isValidBlockCount(blk.count)) {
+            return error.GoldenIntegrityFailed;
+        }
         for (blk.entries[0..blk.count]) |e| {
             const src: *const [physmem.PageSize]u8 = @ptrFromInt(e.hpa);
             if (g.space.mode == .h_paging and !g.space.is_ram_allocated) {
                 const new_hpa = physmem.allocPage() catch
                     return error.OutOfMemory;
                 errdefer physmem.decrementPageRef(new_hpa);
-                const dst: *[physmem.PageSize]u8 = @ptrFromInt(new_hpa);
-                @memcpy(dst, src);
-                g.space.map(
-                    e.gpa,
-                    new_hpa,
-                    physmem.PageSize,
-                    e.flags,
-                ) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.InvalidAddress => error.InvalidAddress,
-                    error.AccessDenied => error.AccessDenied,
-                    error.MappingOverlap => error.MappingOverlap,
-                    else => error.NotSupported,
-                };
+                @memcpy(@as(*[physmem.PageSize]u8, @ptrFromInt(new_hpa)), src);
+                const ps = physmem.PageSize;
+                g.space.map(e.gpa, new_hpa, ps, e.flags) catch |err|
+                    return policy.mapReloadMapError(err);
                 physmem.decrementPageRef(new_hpa);
                 g.consumeQuota(1, 0);
-            } else if (g.space.base_hpa != 0 and e.gpa >= g.space.base_gpa) {
-                const off = e.gpa - g.space.base_gpa;
-                if (off + physmem.PageSize <= g.space.range_size) {
-                    const dst: *[physmem.PageSize]u8 =
-                        @ptrFromInt(g.space.base_hpa + off);
-                    @memcpy(dst, src);
-                }
+            } else if (policy.validateFlatReloadTarget(
+                e.gpa,
+                g.space.base_gpa,
+                g.space.range_size,
+                g.space.base_hpa,
+            )) |dst_hpa| {
+                @memcpy(@as(*[physmem.PageSize]u8, @ptrFromInt(dst_hpa)), src);
             }
         }
     }
-    pcore.invalidateRemoteStage2Tlbs();
+}
 
-    return .{
-        .entry = g.golden_image.entry_point,
-        .dtb = g.golden_image.dtb_ptr,
-    };
+const GuestReloadOps = struct {
+    pub const Ctx = *Guest;
+    pub const wipeRam = wipeGuestRam;
+    pub const reloadGoldenPages = reloadGoldenPagesGuest;
+    pub const loadState = Guest.loadState;
+    pub fn isGoldenValid(g: Ctx) bool {
+        return g.golden_image.valid;
+    }
+    pub fn verifyDigest(g: Ctx) bool {
+        return verifyGoldenDigest(&g.golden_image);
+    }
+    pub fn isCharterSealed(_: Ctx) bool {
+        return charter.isCharterSealed();
+    }
+    pub fn loadInitialBootState(g: Ctx) RestoredBootState {
+        return .{
+            .entry = @atomicLoad(usize, &g.initial_entry_point, .acquire),
+            .dtb = @atomicLoad(usize, &g.initial_dtb_ptr, .acquire),
+        };
+    }
+    pub fn loadGoldenBootState(g: Ctx) RestoredBootState {
+        const gi = &g.golden_image;
+        return .{ .entry = gi.entry_point, .dtb = gi.dtb_ptr };
+    }
+    pub fn invalidateTlbs(_: Ctx) void {
+        pcore.invalidateRemoteStage2Tlbs();
+    }
+};
+
+/// Wipes all dirty Steward RAM, verifies the SHA-384 golden digest, and
+/// reloads the immutable golden image into fresh zeroed physical pages.
+/// Caller MUST hold `acquireGoldenOp(g)`.
+pub fn wipeAndReloadStewardLocked(g: *Guest) GoldenError!RestoredBootState {
+    return policy.wipeAndReloadWith(GuestReloadOps, g);
 }
 
 test "golden module declarations" {
+    _ = policy;
     std.testing.refAllDecls(@This());
 }

@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
 const atomic = @import("../atomic.zig");
+const hal = @import("../hal.zig");
 const passthrough = @import("../passthrough.zig");
 const vcore = @import("../vcore.zig");
 const dsa = @import("../dsa.zig");
@@ -19,11 +21,62 @@ const GuestID = guest_mod.GuestID;
 const GuestState = guest_mod.GuestState;
 const TargetArch = guest_mod.TargetArch;
 
+pub const MAX_PARENT_ACQUIRE_ATTEMPTS: usize = 4;
+
 pub var active_guest_count = std.atomic.Value(usize).init(0);
 pub var global_root_vm: ?*Guest = null;
 
+pub fn resetLifecycleStateForTest() void {
+    if (!builtin.is_test and hal.backend != .proof) {
+        @compileError("resetLifecycleStateForTest is test/proof-only");
+    }
+    active_guest_count.store(0, .release);
+    storeGlobalRootVm(null);
+}
+
 pub fn getActiveGuestCount() usize {
     return active_guest_count.load(.acquire);
+}
+
+/// Atomically increments `active_guest_count`, saturating at `maxInt(usize)`.
+pub fn incrementActiveGuestCount() usize {
+    var cur = active_guest_count.load(.acquire);
+    while (cur < std.math.maxInt(usize)) {
+        const next = cur + 1;
+        if (active_guest_count.cmpxchgWeak(
+            cur,
+            next,
+            .acq_rel,
+            .acquire,
+        )) |obs| {
+            cur = obs;
+            continue;
+        }
+        return next;
+    }
+    return std.math.maxInt(usize);
+}
+
+/// Atomically claims `counted_active` once and decrements `active_guest_count`
+/// without ever underflowing below zero.
+pub fn releaseActiveCountFlag(counted_active: *bool) bool {
+    if (!@atomicRmw(bool, counted_active, .Xchg, false, .acq_rel)) {
+        return false;
+    }
+    var cur = active_guest_count.load(.acquire);
+    while (cur > 0) {
+        if (active_guest_count.cmpxchgWeak(
+            cur,
+            cur - 1,
+            .acq_rel,
+            .acquire,
+        )) |obs| {
+            cur = obs;
+            continue;
+        }
+        return true;
+    }
+    return true;
 }
 
 pub fn loadGlobalRootVm() ?*Guest {
@@ -45,15 +98,12 @@ pub fn casGlobalRootVm(expected: ?*Guest, replacement: ?*Guest) bool {
     ) == null;
 }
 
-pub fn tryAcquireRefAllowDying(self: *Guest) bool {
-    var cur = self.refcount.load(.acquire);
-    while (cur > 0) {
-        if (self.refcount.cmpxchgWeak(
-            cur,
-            cur + 1,
-            .acq_rel,
-            .acquire,
-        )) |obs| {
+/// Atomically increments a non-zero refcount without resurrecting from 0 or
+/// overflowing `maxInt(u32)`.
+pub fn tryAcquireRefValue(refcount: *std.atomic.Value(u32)) bool {
+    var cur = refcount.load(.acquire);
+    while (cur > 0 and cur < std.math.maxInt(u32)) {
+        if (refcount.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |obs| {
             cur = obs;
             continue;
         }
@@ -62,65 +112,133 @@ pub fn tryAcquireRefAllowDying(self: *Guest) bool {
     return false;
 }
 
-pub fn tryAcquireRef(self: *Guest) bool {
-    if (@atomicLoad(GuestState, &self.state, .acquire) != .valid) {
-        return false;
-    }
-    return tryAcquireRefAllowDying(self);
+/// Atomically acquires a refcount iff `state` permits live references.
+pub fn tryAcquireRefChecked(
+    refcount: *std.atomic.Value(u32),
+    state: *const GuestState,
+) bool {
+    const cur_state = @atomicLoad(GuestState, state, .acquire);
+    if (!guest_mod.canAcquireLiveState(cur_state)) return false;
+    return tryAcquireRefValue(refcount);
 }
 
-pub fn releaseRef(self: *Guest) void {
-    if (self.refcount.fetchSub(1, .acq_rel) == 1) {
-        destroyStorage(self);
+/// Atomically decrements a positive refcount without underflowing 0.
+/// Returns `true` iff this release transitioned the refcount from 1 to 0.
+pub fn releaseRefValue(refcount: *std.atomic.Value(u32)) bool {
+    var cur = refcount.load(.acquire);
+    while (cur > 0) {
+        if (refcount.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |obs| {
+            cur = obs;
+            continue;
+        }
+        return cur == 1;
     }
+    return false;
 }
+
+/// Idempotent one-shot latch for `deinitGuest`. Returns `true` at most once.
+pub fn claimDeinitOnce(deinit_started: *bool) bool {
+    const res = @cmpxchgStrong(
+        bool,
+        deinit_started,
+        false,
+        true,
+        .acq_rel,
+        .acquire,
+    );
+    return res == null;
+}
+
+/// Atomically extracts and zeroes a guest VMID slot for teardown release.
+pub fn takeVmidForTeardown(vmid_slot: *u16) u16 {
+    return @atomicRmw(u16, vmid_slot, .Xchg, 0, .acq_rel);
+}
+
+pub fn tryAcquireRefAllowDying(self: *Guest) bool {
+    return tryAcquireRefValue(&self.refcount);
+}
+pub fn tryAcquireRef(self: *Guest) bool {
+    return tryAcquireRefChecked(&self.refcount, &self.state);
+}
+pub fn releaseRef(self: *Guest) void {
+    if (releaseRefValue(&self.refcount)) destroyStorage(self);
+}
+
+/// Bounded parent-acquisition retry loop (`<= MAX_PARENT_ACQUIRE_ATTEMPTS`).
+pub fn acquireParentLoop(
+    comptime Ops: type,
+    node: Ops.NodePtr,
+    comptime allow_dying: bool,
+) ?Ops.NodePtr {
+    var attempts: usize = 0;
+    while (attempts < MAX_PARENT_ACQUIRE_ATTEMPTS) : (attempts += 1) {
+        const p = Ops.loadParent(node) orelse return null;
+        const ok = if (allow_dying)
+            Ops.tryAcquireAllowDying(p)
+        else
+            Ops.tryAcquireLive(p);
+        if (ok) return p;
+    }
+    return null;
+}
+
+const GuestParentOps = struct {
+    pub const NodePtr = *const Guest;
+    pub fn loadParent(n: NodePtr) ?NodePtr {
+        return @atomicLoad(?*Guest, &n.parent, .acquire);
+    }
+    pub fn tryAcquireLive(n: NodePtr) bool {
+        return tryAcquireRef(@constCast(n));
+    }
+    pub fn tryAcquireAllowDying(n: NodePtr) bool {
+        return tryAcquireRefAllowDying(@constCast(n));
+    }
+};
 
 pub fn acquireParent(self: *const Guest) ?*Guest {
-    var attempts: usize = 0;
-    while (attempts < 4) : (attempts += 1) {
-        const p = @atomicLoad(?*Guest, &self.parent, .acquire) orelse
-            return null;
-        if (tryAcquireRef(p)) return p;
-    }
-    return null;
+    const p = acquireParentLoop(GuestParentOps, self, false) orelse return null;
+    return @constCast(p);
 }
-
 pub fn acquireParentAllowDying(self: *const Guest) ?*Guest {
-    var attempts: usize = 0;
-    while (attempts < 4) : (attempts += 1) {
-        const p = @atomicLoad(?*Guest, &self.parent, .acquire) orelse
-            return null;
-        if (tryAcquireRefAllowDying(p)) return p;
-    }
-    return null;
+    const p = acquireParentLoop(GuestParentOps, self, true) orelse return null;
+    return @constCast(p);
 }
 
-pub fn acquireGuestByCid(self: *Guest, cid: usize) ?*Guest {
-    if (cid == sbi.CID_PARENT) {
-        return acquireParent(self);
-    } else if (cid == sbi.CID_SELF) {
-        return if (tryAcquireRef(self)) self else null;
-    } else if (cid >= sbi.CID_FIRST_CHILD) {
-        const s = self.tree_lock.lock();
-        defer self.tree_lock.unlock(s);
+/// Dispatches relative-CID refcount acquisition through `guest.classifyCid`.
+pub fn acquireByCidWith(
+    comptime Ops: type,
+    self_node: Ops.NodePtr,
+    cid: usize,
+) ?Ops.NodePtr {
+    return switch (guest_mod.classifyCid(cid)) {
+        .parent => Ops.acquireParent(self_node),
+        .self => if (Ops.tryAcquireSelf(self_node)) self_node else null,
+        .child_static, .child_dynamic => Ops.acquireChildLocked(self_node, cid),
+        .invalid => null,
+    };
+}
 
-        const handle_idx = cid - sbi.CID_FIRST_CHILD;
-        const found: ?*Guest = if (handle_idx < guest_mod.STATIC_CHILD_HANDLES)
-            self.child_static_handles[handle_idx]
-        else if (handle_idx < guest_mod.MAX_CHILD_HANDLES) blk: {
-            const bucket = handle_idx % guest_mod.DYNAMIC_CHILD_BUCKETS;
-            var curr = self.child_dynamic_buckets[bucket];
-            while (curr) |c| {
-                if (c.local_cid == cid) break :blk c;
-                curr = c.child_handle_next;
-            }
-            break :blk null;
-        } else null;
+const GuestCidAcquireOps = struct {
+    pub const NodePtr = *Guest;
+    pub fn acquireParent(n: NodePtr) ?NodePtr {
+        return @import("lifecycle.zig").acquireParent(n);
+    }
+    pub fn tryAcquireSelf(n: NodePtr) bool {
+        return tryAcquireRef(n);
+    }
+    pub fn acquireChildLocked(n: NodePtr, cid: usize) ?NodePtr {
+        const s = n.tree_lock.lock();
+        defer n.tree_lock.unlock(s);
+        const found = guest_mod.lineage_mod.lookupChildLocked(n, cid);
         if (found) |ch| {
             if (tryAcquireRef(ch)) return ch;
         }
+        return null;
     }
-    return null;
+};
+
+pub fn acquireGuestByCid(self: *Guest, cid: usize) ?*Guest {
+    return acquireByCidWith(GuestCidAcquireOps, self, cid);
 }
 
 pub fn initGuest(
@@ -154,7 +272,10 @@ pub fn initGuest(
         .state = .valid,
         .is_trusted = is_trusted,
         .has_host_passthrough = has_host_passthrough,
-        .can_delegate_passthrough = is_trusted and has_host_passthrough,
+        .can_delegate_passthrough = guest_mod.initialCanDelegatePassthrough(
+            is_trusted,
+            has_host_passthrough,
+        ),
         .target_arch = target_arch,
         .quotas = if (parent) |p|
             quota_mod.accounting_mod.inheritParentQuotas(p)
@@ -204,14 +325,12 @@ pub fn initGuest(
     }
 
     quota_mod.manifest_mod.initVirtualDevices(self);
-    _ = active_guest_count.fetchAdd(1, .release);
+    _ = incrementActiveGuestCount();
     return self;
 }
 
 fn releaseActiveCount(self: *Guest) void {
-    if (@atomicRmw(bool, &self.counted_active, .Xchg, false, .acq_rel)) {
-        _ = active_guest_count.fetchSub(1, .release);
-    }
+    _ = releaseActiveCountFlag(&self.counted_active);
 }
 
 pub fn unregisterResources(self: *Guest) void {
@@ -253,7 +372,7 @@ pub fn destroyStorage(self: *Guest) void {
     self.rng.scrub();
     self.space.deinit();
 
-    const vmid = @atomicRmw(u16, &self.vmid, .Xchg, 0, .acq_rel);
+    const vmid = takeVmidForTeardown(&self.vmid);
     if (vmid != 0) quota_mod.freeVmid(vmid);
 
     while (true) {
@@ -261,12 +380,15 @@ pub fn destroyStorage(self: *Guest) void {
         {
             const s = self.tree_lock.lock();
             defer self.tree_lock.unlock(s);
-            if (self.children.popStart()) |node| {
+            while (self.children.popStart()) |node| {
                 const ch = node.contents;
                 @atomicStore(?*Guest, &ch.parent, null, .release);
                 ch.child_node = null;
                 self.allocator.destroy(node);
-                if (tryAcquireRefAllowDying(ch)) next_ch = ch;
+                if (tryAcquireRefAllowDying(ch)) {
+                    next_ch = ch;
+                    break;
+                }
             }
         }
         const ch = next_ch orelse break;
@@ -277,8 +399,10 @@ pub fn destroyStorage(self: *Guest) void {
         }
     }
 
-    if (quota_mod.reclaimCommittedFromParent(self)) |p| {
+    if (quota_mod.reclaimCommittedFromParent(self)) |r| {
+        const p = r.parent;
         defer releaseRef(p);
+        if (r.next_ancestor) |anc| releaseRef(anc);
         p.freeChildHandle(self);
         var detached: ?*dsa.LinkedList(*Guest).Node = null;
         {
@@ -297,14 +421,7 @@ pub fn destroyStorage(self: *Guest) void {
 }
 
 pub fn deinitGuest(self: *Guest) void {
-    if (@cmpxchgStrong(
-        bool,
-        &self.deinit_started,
-        false,
-        true,
-        .acq_rel,
-        .acquire,
-    ) != null) return;
+    if (!claimDeinitOnce(&self.deinit_started)) return;
     releaseRef(self);
 }
 
@@ -376,96 +493,7 @@ pub fn createGuest(
     );
 }
 
-test "DSX-003: refcount keeps space & VMID alive until destroyStorage" {
+test "guest/lifecycle declarations and unit tests" {
+    _ = @import("lifecycle/tests.zig");
     std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const physmem = @import("../physmem.zig");
-    const scheduler = @import("../scheduler.zig");
-    scheduler.init();
-    scheduler.initCpu();
-    quota_mod.resetGuestManagerForTest();
-
-    var phys = try physmem.initForTest(t.allocator, 128);
-    defer phys.deinit();
-
-    const p = try createGuest(t.allocator, true, true, null, 0, 0, 0, .riscv64);
-    defer p.deinit();
-    const ch = try p.createChild(false, .riscv64, 1);
-    const orig_vmid = ch.vmid;
-    const held = p.acquireGuestByCid(ch.local_cid).?;
-    try t.expectEqual(ch, held);
-    try t.expectEqual(@as(u32, 2), ch.refcount.load(.acquire));
-
-    ch.terminateWithCode(7);
-    ch.deinit();
-    try t.expectEqual(@as(u32, 1), held.refcount.load(.acquire));
-    try t.expectEqual(GuestState.dying, held.loadState());
-    try t.expect(held.space.paging != null);
-    try t.expect(quota_mod.isVmidAllocated(orig_vmid));
-    try t.expect(p.acquireGuestByCid(held.local_cid) == null);
-
-    // Dying state is irreversible: tryResetForRun must refuse resurrection.
-    try t.expect(!held.tryResetForRun(0x8020_0000, 0));
-    try t.expectEqual(GuestState.dying, held.loadState());
-
-    held.releaseRef();
-    try t.expect(!quota_mod.isVmidAllocated(orig_vmid));
-}
-
-test "DSX-003: SMP race between tryResetAndQueuePrimary & terminateWithCode" {
-    const t = std.testing;
-    const physmem = @import("../physmem.zig");
-    const scheduler = @import("../scheduler.zig");
-    scheduler.init();
-    scheduler.initCpu();
-    quota_mod.resetGuestManagerForTest();
-
-    var phys = try physmem.initForTest(t.allocator, 256);
-    defer phys.deinit();
-
-    const p = try createGuest(t.allocator, true, true, null, 0, 0, 0, .riscv64);
-    defer p.deinit();
-
-    var iter: usize = 0;
-    while (iter < 16) : (iter += 1) {
-        const ch = try p.createChild(false, .riscv64, 1);
-        const orig_vmid = ch.vmid;
-        const r1 = p.acquireGuestByCid(ch.local_cid).?;
-        const r2 = p.acquireGuestByCid(ch.local_cid).?;
-
-        const Race = struct {
-            go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-            child: *Guest,
-        };
-        var race = Race{ .child = ch };
-        const Starter = struct {
-            fn run(r: *Race) void {
-                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
-                _ = r.child.tryResetAndQueuePrimary(0x8020_0000, 0);
-            }
-        };
-        const Killer = struct {
-            fn run(r: *Race) void {
-                while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
-                r.child.terminateWithCode(9);
-            }
-        };
-        const th1 = try std.Thread.spawn(.{}, Starter.run, .{&race});
-        const th2 = try std.Thread.spawn(.{}, Killer.run, .{&race});
-        race.go.store(true, .release);
-        th1.join();
-        th2.join();
-
-        try t.expectEqual(GuestState.dying, ch.loadState());
-        try t.expect(!ch.tryResetAndQueuePrimary(0x8020_0000, 0));
-        // If starter won before killer, killer's stop() dequeued vCPU 0.
-        if (ch.findVcore(0)) |vc0| {
-            try t.expect(!@atomicLoad(bool, &vc0.is_queued, .acquire));
-        }
-        try t.expect(quota_mod.isVmidAllocated(orig_vmid));
-        r1.releaseRef();
-        r2.releaseRef();
-        ch.deinit();
-        try t.expect(!quota_mod.isVmidAllocated(orig_vmid));
-    }
 }

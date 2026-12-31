@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const builtin = @import("builtin");
+const hal = @import("../hal.zig");
 const guest_mod = @import("../guest.zig");
 const physmem = @import("../physmem.zig");
 const scheduler = @import("../scheduler.zig");
@@ -38,13 +40,45 @@ const GuestAdapter = struct {
 var global_containment_epoch: u64 = 0;
 var global_root_heartbeat_ticks: u64 = 0;
 
+pub const EnforceDecision = struct {
+    allowed: bool,
+    record_trap: bool,
+    not_supported: bool,
+};
+
+/// Atomically increments a monotonic u64 counter, saturating at `maxInt(u64)`
+/// without wraparound or arithmetic overflow panic.
+pub fn saturatingIncrementU64(ptr: *u64) u64 {
+    var cur = @atomicLoad(u64, ptr, .acquire);
+    while (cur < std.math.maxInt(u64)) {
+        const next = cur + 1;
+        if (@cmpxchgWeak(u64, ptr, cur, next, .acq_rel, .acquire)) |obs| {
+            cur = obs;
+            continue;
+        }
+        return next;
+    }
+    return std.math.maxInt(u64);
+}
+
 pub fn resetContainmentStateForTest() void {
+    if (!builtin.is_test and hal.backend != .proof) {
+        @compileError("resetContainmentStateForTest is test/proof-only");
+    }
     @atomicStore(u64, &global_containment_epoch, 0, .release);
     @atomicStore(u64, &global_root_heartbeat_ticks, 0, .release);
 }
 
+pub fn seedContainmentStateForTest(epoch: u64, ticks: u64) void {
+    if (!builtin.is_test and hal.backend != .proof) {
+        @compileError("seedContainmentStateForTest is test/proof-only");
+    }
+    @atomicStore(u64, &global_containment_epoch, epoch, .release);
+    @atomicStore(u64, &global_root_heartbeat_ticks, ticks, .release);
+}
+
 pub fn recordRootHeartbeat() void {
-    _ = @atomicRmw(u64, &global_root_heartbeat_ticks, .Add, 1, .acq_rel);
+    _ = saturatingIncrementU64(&global_root_heartbeat_ticks);
 }
 
 pub fn getRootHeartbeatTicks() u64 {
@@ -56,12 +90,20 @@ pub fn getContainmentEpoch() u64 {
 }
 
 pub fn bumpContainmentEpoch() u64 {
-    return @atomicRmw(u64, &global_containment_epoch, .Add, 1, .acq_rel) + 1;
+    return saturatingIncrementU64(&global_containment_epoch);
+}
+
+/// Decodes a raw containment mode byte fail-closed (unknown values -> `.jail`).
+pub fn decodeRawMode(raw: u8) sbi.ContainmentMode {
+    return std.enums.fromInt(sbi.ContainmentMode, raw) orelse .jail;
+}
+
+pub fn loadModeFromRaw(raw_ptr: *const u8) sbi.ContainmentMode {
+    return decodeRawMode(@atomicLoad(u8, raw_ptr, .acquire));
 }
 
 pub fn loadGuestOwnMode(g: *const guest_mod.Guest) sbi.ContainmentMode {
-    const raw = @atomicLoad(u8, &g.containment_mode, .acquire);
-    return std.enums.fromInt(sbi.ContainmentMode, raw) orelse .jail;
+    return loadModeFromRaw(&g.containment_mode);
 }
 
 /// Computes effective authority-containment mode by walking ancestors and
@@ -87,6 +129,21 @@ pub fn checkDiosixCall(
     return policy.evaluateDiosixSbi(fid, a1, effectiveContainmentMode(g));
 }
 
+/// Evaluates enforcement outcome for a `DIOSIX.*` hypercall given an already-
+/// resolved effective containment mode.
+pub fn evaluateEnforceDiosixCall(
+    eff_mode: sbi.ContainmentMode,
+    fid: usize,
+    a1: usize,
+) EnforceDecision {
+    const dec = policy.evaluateDiosixSbi(fid, a1, eff_mode);
+    return .{
+        .allowed = dec.allowed,
+        .record_trap = !dec.allowed and dec.record_trap,
+        .not_supported = dec.not_supported,
+    };
+}
+
 /// Enforces the centralized `DIOSIX.*` containment policy for guest `g`,
 /// recording a security trap when `PolicyDecision.record_trap` is set.
 pub fn enforceDiosixCall(
@@ -95,7 +152,7 @@ pub fn enforceDiosixCall(
     a1: usize,
     detail: usize,
 ) bool {
-    const dec = checkDiosixCall(g, fid, a1);
+    const dec = evaluateEnforceDiosixCall(effectiveContainmentMode(g), fid, a1);
     if (!dec.allowed) {
         if (dec.record_trap) {
             guest_mod.tripwire_mod.recordUntrustedSbiViolation(g, fid, detail);
@@ -105,21 +162,40 @@ pub fn enforceDiosixCall(
     return true;
 }
 
+/// Exchanges a raw containment mode slot, bumping `global_containment_epoch`
+/// iff the stored byte actually changed.
+pub fn setModeRaw(raw_ptr: *u8, mode: sbi.ContainmentMode) bool {
+    const next = @backingInt(mode);
+    const prev = @atomicRmw(u8, raw_ptr, .Xchg, next, .acq_rel);
+    if (prev != next) {
+        _ = bumpContainmentEpoch();
+        return true;
+    }
+    return false;
+}
+
 /// Set `target`'s own containment mode, bumping `global_containment_epoch`
 /// only when the stored mode actually changes.
 pub fn setGuestContainmentMode(
     target: *guest_mod.Guest,
     mode: sbi.ContainmentMode,
 ) void {
-    const next = @backingInt(mode);
-    const prev = @atomicRmw(
-        u8,
-        &target.containment_mode,
-        .Xchg,
-        next,
-        .acq_rel,
-    );
-    if (prev != next) _ = bumpContainmentEpoch();
+    _ = setModeRaw(&target.containment_mode, mode);
+}
+
+/// Atomically escalates a raw mode slot to at least `min_mode` without ever
+/// downgrading a stricter existing mode, bumping epoch iff escalated.
+pub fn escalateModeRaw(raw_ptr: *u8, min_mode: sbi.ContainmentMode) bool {
+    var cur = @atomicLoad(u8, raw_ptr, .acquire);
+    while (policy.nextEscalatedRaw(cur, min_mode)) |req| {
+        if (@cmpxchgWeak(u8, raw_ptr, cur, req, .acq_rel, .acquire)) |obs| {
+            cur = obs;
+            continue;
+        }
+        _ = bumpContainmentEpoch();
+        return true;
+    }
+    return false;
 }
 
 /// Atomically escalate `target`'s own containment mode to at least `min_mode`
@@ -128,23 +204,7 @@ pub fn escalateGuestContainmentMode(
     target: *guest_mod.Guest,
     min_mode: sbi.ContainmentMode,
 ) bool {
-    var cur = @atomicLoad(u8, &target.containment_mode, .acquire);
-    while (policy.nextEscalatedRaw(cur, min_mode)) |req| {
-        if (@cmpxchgWeak(
-            u8,
-            &target.containment_mode,
-            cur,
-            req,
-            .acq_rel,
-            .acquire,
-        )) |observed| {
-            cur = observed;
-            continue;
-        }
-        _ = bumpContainmentEpoch();
-        return true;
-    }
-    return false;
+    return escalateModeRaw(&target.containment_mode, min_mode);
 }
 
 test "guest/containment: subtree containment inheritance isolates siblings" {

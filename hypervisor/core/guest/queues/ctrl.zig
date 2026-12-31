@@ -12,141 +12,251 @@ pub const MAX_PACKET_LEN: usize = 1536;
 pub const MAX_CTRL_PACKETS: usize = 16;
 pub const MAX_CTRL_PER_SENDER: usize = 2;
 
-pub const CtrlMessage = struct {
-    src_cid: u64 = 0,
-    len: u16 = 0,
-    data: [MAX_PACKET_LEN]u8 = undefined,
-};
-
 /// Bounded M-mode control RPC queue with unspoofable `src_cid` tagging and
 /// per-sender fairness so one noisy child cannot evict sibling replies.
-pub const CtrlQueue = struct {
-    items: [MAX_CTRL_PACKETS]CtrlMessage = undefined,
-    head: usize = 0,
-    tail: usize = 0,
-    count: usize = 0,
-    lock: atomic.SpinLock = atomic.SpinLock.init(),
-
-    fn removeAtLocked(self: *CtrlQueue, offset: usize) void {
-        var j = offset;
-        while (j + 1 < self.count) : (j += 1) {
-            const cur_i = (self.tail + j) % MAX_CTRL_PACKETS;
-            const nxt_i = (self.tail + j + 1) % MAX_CTRL_PACKETS;
-            self.items[cur_i] = self.items[nxt_i];
-        }
-        self.head = (self.head + MAX_CTRL_PACKETS - 1) % MAX_CTRL_PACKETS;
-        self.count -= 1;
+pub fn CtrlQueueCap(
+    comptime cap: usize,
+    comptime max_pkt_len: usize,
+    comptime max_per_sender: usize,
+) type {
+    comptime {
+        std.debug.assert(cap > 0);
+        std.debug.assert(max_pkt_len > 0);
+        std.debug.assert(max_pkt_len <= std.math.maxInt(u16));
+        std.debug.assert(max_per_sender > 0 and max_per_sender <= cap);
     }
+    return struct {
+        const Self = @This();
 
-    pub fn push(self: *CtrlQueue, src_cid: u64, data: []const u8) bool {
-        if (data.len == 0 or data.len > MAX_PACKET_LEN) return false;
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
+        src_cids: [cap]u64 = @splat(0),
+        lens: [cap]u16 = @splat(0),
+        data: [cap * max_pkt_len]u8 = undefined,
+        head: usize = 0,
+        tail: usize = 0,
+        count: usize = 0,
+        lock: atomic.SpinLock = atomic.SpinLock.init(),
 
-        var same_cnt: usize = 0;
-        var oldest_same: ?usize = null;
-        for (0..self.count) |i| {
-            const idx = (self.tail + i) % MAX_CTRL_PACKETS;
-            if (self.items[idx].src_cid == src_cid) {
-                if (oldest_same == null) oldest_same = i;
-                same_cnt += 1;
+        fn zeroSlot(self: *Self, idx: usize) void {
+            const base = idx * max_pkt_len;
+            const clear_len: usize = @min(
+                @as(usize, self.lens[idx]),
+                max_pkt_len,
+            );
+            for (0..clear_len) |k| self.data[base + k] = 0;
+            self.src_cids[idx] = 0;
+            self.lens[idx] = 0;
+        }
+
+        fn removeAtLocked(self: *Self, offset: usize) void {
+            var j = offset;
+            while (j + 1 < self.count) : (j += 1) {
+                const cur_i = (self.tail + j) % cap;
+                const nxt_i = (self.tail + j + 1) % cap;
+                const cur_base = cur_i * max_pkt_len;
+                const nxt_base = nxt_i * max_pkt_len;
+                const prev_len: usize = @min(
+                    @as(usize, self.lens[cur_i]),
+                    max_pkt_len,
+                );
+                const next_len: usize = @min(
+                    @as(usize, self.lens[nxt_i]),
+                    max_pkt_len,
+                );
+                self.src_cids[cur_i] = self.src_cids[nxt_i];
+                self.lens[cur_i] = self.lens[nxt_i];
+                for (0..next_len) |k| {
+                    self.data[cur_base + k] = self.data[nxt_base + k];
+                }
+                if (prev_len > next_len) {
+                    for (next_len..prev_len) |k| self.data[cur_base + k] = 0;
+                }
             }
+            self.head = (self.head + cap - 1) % cap;
+            self.count -= 1;
+            self.zeroSlot(self.head);
         }
-        if (same_cnt >= MAX_CTRL_PER_SENDER) {
-            self.removeAtLocked(oldest_same.?);
-        } else if (self.count >= MAX_CTRL_PACKETS) {
-            if (src_cid == sbi.CID_PARENT) {
-                self.tail = (self.tail + 1) % MAX_CTRL_PACKETS;
-                self.count -= 1;
-            } else {
-                return false;
+
+        pub fn push(self: *Self, src_cid: u64, data: []const u8) bool {
+            if (data.len == 0 or data.len > max_pkt_len) return false;
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+
+            var same_cnt: usize = 0;
+            var oldest_same: ?usize = null;
+            for (0..self.count) |i| {
+                const idx = (self.tail + i) % cap;
+                if (self.src_cids[idx] == src_cid) {
+                    if (oldest_same == null) oldest_same = i;
+                    same_cnt += 1;
+                }
             }
-        }
-        var msg = &self.items[self.head];
-        msg.src_cid = src_cid;
-        msg.len = @truncate(data.len);
-        @memcpy(msg.data[0..data.len], data);
-        self.head = (self.head + 1) % MAX_CTRL_PACKETS;
-        self.count += 1;
-        return true;
-    }
-
-    pub fn popFilteredToGuest(
-        self: *CtrlQueue,
-        filter_cid: usize,
-        space: *vm_space.GuestSpace,
-        gpa: usize,
-        max_len: usize,
-    ) !usize {
-        if (max_len == 0) return 0;
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        var match_off: ?usize = null;
-        for (0..self.count) |i| {
-            const idx = (self.tail + i) % MAX_CTRL_PACKETS;
-            if (filter_cid == 0 or self.items[idx].src_cid == filter_cid) {
-                match_off = i;
-                break;
+            if (same_cnt >= max_per_sender) {
+                self.removeAtLocked(oldest_same.?);
+            } else if (self.count >= cap) {
+                if (src_cid == sbi.CID_PARENT) {
+                    self.zeroSlot(self.tail);
+                    self.tail = (self.tail + 1) % cap;
+                    self.count -= 1;
+                } else {
+                    return false;
+                }
             }
+            const base = self.head * max_pkt_len;
+            self.src_cids[self.head] = src_cid;
+            self.lens[self.head] = @intCast(data.len);
+            for (0..data.len) |k| self.data[base + k] = data[k];
+            self.head = (self.head + 1) % cap;
+            self.count += 1;
+            return true;
         }
-        const off = match_off orelse return 0;
-        const msg = &self.items[(self.tail + off) % MAX_CTRL_PACKETS];
-        const copy_len: usize = @min(max_len, @as(usize, msg.len));
-        try space.copyToGuest(gpa, msg.data[0..copy_len]);
-        self.removeAtLocked(off);
-        return copy_len;
-    }
 
-    pub fn popFiltered(
-        self: *CtrlQueue,
-        filter_cid: usize,
-        out_buf: []u8,
-    ) ?struct { src_cid: u64, len: usize } {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        for (0..self.count) |i| {
-            const idx = (self.tail + i) % MAX_CTRL_PACKETS;
-            if (filter_cid == 0 or self.items[idx].src_cid == filter_cid) {
-                const msg = &self.items[idx];
-                const n: usize = @min(out_buf.len, @as(usize, msg.len));
-                const sc = msg.src_cid;
-                @memcpy(out_buf[0..n], msg.data[0..n]);
-                self.removeAtLocked(i);
-                return .{ .src_cid = sc, .len = n };
+        /// Fault-atomic filtered pop: removes the first matching entry iff
+        /// `Ops.write(ctx, payload)` succeeds.
+        pub fn popFilteredWith(
+            self: *Self,
+            filter_cid: usize,
+            max_len: usize,
+            comptime Ops: type,
+            ctx: Ops.Ctx,
+        ) Ops.Err!usize {
+            if (max_len == 0) return 0;
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            var match_off: ?usize = null;
+            for (0..self.count) |i| {
+                const idx = (self.tail + i) % cap;
+                if (filter_cid == 0 or self.src_cids[idx] == filter_cid) {
+                    match_off = i;
+                    break;
+                }
             }
+            const off = match_off orelse return 0;
+            const idx = (self.tail + off) % cap;
+            const base = idx * max_pkt_len;
+            const copy_len: usize = @min(
+                max_len,
+                @min(@as(usize, self.lens[idx]), max_pkt_len),
+            );
+            try Ops.write(ctx, self.data[base .. base + copy_len]);
+            self.removeAtLocked(off);
+            return copy_len;
         }
-        return null;
-    }
 
-    pub fn purgeCid(self: *CtrlQueue, cid: usize) void {
-        if (cid == 0) return;
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        var i: usize = 0;
-        while (i < self.count) {
-            const idx = (self.tail + i) % MAX_CTRL_PACKETS;
-            if (self.items[idx].src_cid == cid) {
-                self.removeAtLocked(i);
-            } else {
-                i += 1;
+        pub fn popFilteredToGuest(
+            self: *Self,
+            filter_cid: usize,
+            space: *vm_space.GuestSpace,
+            gpa: usize,
+            max_len: usize,
+        ) !usize {
+            const GuestSink = struct {
+                pub const Ctx = struct {
+                    space: *vm_space.GuestSpace,
+                    gpa: usize,
+                };
+                pub const Err = anyerror;
+                pub fn write(c: Ctx, bytes: []const u8) Err!void {
+                    try c.space.copyToGuest(c.gpa, bytes);
+                }
+            };
+            return self.popFilteredWith(
+                filter_cid,
+                max_len,
+                GuestSink,
+                .{ .space = space, .gpa = gpa },
+            );
+        }
+
+        pub fn popFiltered(
+            self: *Self,
+            filter_cid: usize,
+            out_buf: []u8,
+        ) ?struct { src_cid: u64, len: usize } {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            for (0..self.count) |i| {
+                const idx = (self.tail + i) % cap;
+                if (filter_cid == 0 or self.src_cids[idx] == filter_cid) {
+                    const base = idx * max_pkt_len;
+                    const n: usize = @min(
+                        out_buf.len,
+                        @min(@as(usize, self.lens[idx]), max_pkt_len),
+                    );
+                    const sc = self.src_cids[idx];
+                    for (0..n) |k| out_buf[k] = self.data[base + k];
+                    self.removeAtLocked(i);
+                    return .{ .src_cid = sc, .len = n };
+                }
             }
+            return null;
         }
-    }
 
-    pub fn clear(self: *CtrlQueue) void {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        self.head = 0;
-        self.tail = 0;
-        self.count = 0;
-    }
+        pub fn purgeCid(self: *Self, cid: usize) void {
+            if (cid == 0) return;
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            const old_count = self.count;
+            var kept: usize = 0;
+            for (0..old_count) |i| {
+                const src = (self.tail + i) % cap;
+                if (self.src_cids[src] != cid) {
+                    const dst = (self.tail + kept) % cap;
+                    if (dst != src) {
+                        const src_base = src * max_pkt_len;
+                        const dst_base = dst * max_pkt_len;
+                        const prev_len: usize = @min(
+                            @as(usize, self.lens[dst]),
+                            max_pkt_len,
+                        );
+                        const next_len: usize = @min(
+                            @as(usize, self.lens[src]),
+                            max_pkt_len,
+                        );
+                        self.src_cids[dst] = self.src_cids[src];
+                        self.lens[dst] = self.lens[src];
+                        for (0..next_len) |k| {
+                            self.data[dst_base + k] = self.data[src_base + k];
+                        }
+                        if (prev_len > next_len) {
+                            for (next_len..prev_len) |k| {
+                                self.data[dst_base + k] = 0;
+                            }
+                        }
+                    }
+                    kept += 1;
+                }
+            }
+            for (kept..old_count) |i| {
+                self.zeroSlot((self.tail + i) % cap);
+            }
+            self.count = kept;
+            self.head = (self.tail + kept) % cap;
+        }
 
-    pub fn getCount(self: *CtrlQueue) usize {
-        const s = self.lock.lock();
-        defer self.lock.unlock(s);
-        return self.count;
-    }
-};
+        pub fn clear(self: *Self) void {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            for (0..self.count) |i| {
+                self.zeroSlot((self.tail + i) % cap);
+            }
+            self.head = 0;
+            self.tail = 0;
+            self.count = 0;
+        }
+
+        pub fn getCount(self: *Self) usize {
+            const s = self.lock.lock();
+            defer self.lock.unlock(s);
+            return self.count;
+        }
+    };
+}
+
+pub const CtrlQueue = CtrlQueueCap(
+    MAX_CTRL_PACKETS,
+    MAX_PACKET_LEN,
+    MAX_CTRL_PER_SENDER,
+);
 
 test "CtrlQueue per-sender fairness, parent priority & purge" {
     std.testing.refAllDecls(@This());

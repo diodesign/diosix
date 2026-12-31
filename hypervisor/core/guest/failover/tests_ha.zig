@@ -43,6 +43,7 @@ test "DSX-007: promoteStandbyRoot RAM, depth, passthrough & LIST_CHILDREN" {
         .riscv64,
     );
     defer root.deinit();
+    _ = try root.addVcore(0, 0, 0, .normal, null);
     root.storeHostPassthrough(true);
     guest_mod.storeGlobalRootVm(root);
     defer guest_mod.storeGlobalRootVm(null);
@@ -80,6 +81,9 @@ test "DSX-007: promoteStandbyRoot RAM, depth, passthrough & LIST_CHILDREN" {
 
     try failover.promoteStandbyRoot(root, standby);
 
+    // 0. Zero old_root.used_vcpus double-debit (root keeps its 1 own vCore!).
+    try t.expectEqual(@as(usize, 1), root.quotas.used_vcpus);
+    try t.expectEqual(@as(usize, 7), standby.quotas.used_vcpus);
     // 1. committed_ram_pages MUST be preserved (never zeroed).
     try t.expectEqual(@as(usize, 16), standby.quotas.committed_ram_pages);
     // 2. Host peripheral passthrough authority cleanly transferred & revoked.
@@ -400,4 +404,74 @@ test "GAP-113: SMP promoteStandbyRoot vs setQuota, terminate & createChild" {
             @atomicLoad(usize, &standby.quotas.used_ram_pages, .acquire),
         );
     }
+}
+
+test "DSX-029: reparent error rolls back standby detach & never splits root" {
+    const t = std.testing;
+    const plan = @import("plan.zig");
+    const Mock = struct {
+        const Self = @This();
+        old_trusted: bool = true,
+        stby_trusted: bool = false,
+        detached: bool = false,
+        rolled_back: bool = false,
+        revoked: bool = false,
+        granted: bool = false,
+        const Ops = struct {
+            pub const Ctx = *Self;
+            pub const Err = error{ InvalidParam, QuotaExceeded };
+            pub fn lockFailover(_: Ctx) usize {
+                return 1;
+            }
+            pub fn unlockFailover(_: Ctx, _: usize) void {}
+            pub fn buildPrecheck(_: Ctx) plan.PromotionPrecheck {
+                return .{
+                    .old_root_active = true,
+                    .old_root_has_parent = false,
+                    .standby_is_standby_root = true,
+                    .standby_valid = true,
+                    .standby_parent_is_old_root = true,
+                    .standby_jailed = false,
+                };
+            }
+            pub fn setReparentingFlags(_: Ctx, _: bool) void {}
+            pub fn quiesceAndRecheckLocked(_: Ctx) bool {
+                return true;
+            }
+            pub fn measureCapacityLocked(_: Ctx) struct {
+                used_slots: usize,
+                need_slots: usize,
+            } {
+                return .{ .used_slots = 0, .need_slots = 1 };
+            }
+            pub fn detachStandbyAndPromoteQuotas(s: Ctx) void {
+                s.detached = true;
+            }
+            pub fn rollbackStandbyDetachAndQuotas(s: Ctx) void {
+                s.detached = false;
+                s.rolled_back = true;
+            }
+            pub fn reparentAllChildrenAndRemap(_: Ctx) Err!void {
+                return error.QuotaExceeded;
+            }
+            pub fn updateSubtreeDepths(_: Ctx) void {}
+            pub fn revokeOldRootTrust(s: Ctx) void {
+                s.old_trusted = false;
+                s.revoked = true;
+            }
+            pub fn grantStandbyTrustAndSwapRoot(s: Ctx) void {
+                s.stby_trusted = true;
+                s.granted = true;
+            }
+            pub fn stopAndDropOldRootOutsideLock(_: Ctx) void {}
+        };
+    };
+    var st = Mock{};
+    try t.expectError(
+        error.QuotaExceeded,
+        failover.executePromoteHandoffWith(Mock.Ops, &st),
+    );
+    try t.expect(st.old_trusted and !st.stby_trusted);
+    try t.expect(!st.detached and st.rolled_back and !st.revoked and
+        !st.granted);
 }

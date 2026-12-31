@@ -5,17 +5,235 @@
 .{
     .{
         .path = "hypervisor/core/guest.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Guest VM control block lifecycle and coordination deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-core",
+            "mmode-guest-lifecycle",
+            "mmode-guest-lineage-table",
+            "mmode-guest-lineage-policy",
+            "mmode-guest-lineage-cascade",
+            "mmode-guest-manifest",
+        },
+        .covered_fns = .{
+            "isValidStateTransition",
+            "canAcquireLiveState",
+            "canResetState",
+            "canBeginTerminate",
+            "initialCanDelegatePassthrough",
+            "revokeTrustFlags",
+            "classifyCid",
+            "classifyVcoreId",
+            "isDefaultGatewayPort",
+            "setAllowedGatewayPortsRaw",
+            "isGatewayPortAllowedRaw",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "Guest.loadParent",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.hasParent",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadState",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadTrusted",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeTrusted",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadHostPassthrough",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.hasHostPassthrough",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeHostPassthrough",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadDmaTrusted",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeDmaTrusted",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadSteward",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeSteward",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadStandbyRoot",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeStandbyRoot",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadConfidential",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeConfidential",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadVotingStake",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeVotingStake",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.loadCanDelegatePassthrough",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.storeCanDelegatePassthrough",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.getVcoreCount",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.getNetAssignedIpv4",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetAssignedIpv4",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.getNetGatewayIpv4",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetGatewayIpv4",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetAllowedGatewayPorts",
+                .reason = "Thin Guest wrapper calling proved setAllowedGatewayPortsRaw",
+            },
+            .{
+                .name = "Guest.isNetGatewayPortAllowed",
+                .reason = "Thin Guest wrapper calling proved isGatewayPortAllowedRaw",
+            },
+            .{
+                .name = "Guest.isNetRouter",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetRouter",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.isNetIsolated",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetIsolated",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.getNetUpstreamCid",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.setNetUpstreamCid",
+                .reason = "Thin atomic field accessor on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "Guest.guestUartOutputCtx",
+                .reason = "Thin Guest UART callback forwarding to proved ConsoleRing",
+            },
+            .{
+                .name = "Guest.guestUartInputCtx",
+                .reason = "Thin Guest UART callback forwarding to proved ConsoleRing",
+            },
+            .{
+                .name = "Guest.guestUartHasInputCtx",
+                .reason = "Thin Guest UART callback forwarding to proved ConsoleRing",
+            },
+            .{
+                .name = "Guest.terminate",
+                .reason = "One-line Guest wrapper calling terminateWithCode(0)",
+            },
+            .{
+                .name = "Guest.dropTrust",
+                .reason = "Guest wrapper calling proved revokeTrustFlags, passthrough, and vm dropTrustUnmapMmio",
+            },
+            .{
+                .name = "Guest.wakeBlockedVcores",
+                .reason = "Guest vCore list wakeup adapter over VirtualCore and scheduler",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/guest/containment.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode bidirectional subtree containment state management deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-containment-state"},
+        .covered_fns = .{
+            "saturatingIncrementU64",
+            "resetContainmentStateForTest",
+            "seedContainmentStateForTest",
+            "recordRootHeartbeat",
+            "getRootHeartbeatTicks",
+            "getContainmentEpoch",
+            "bumpContainmentEpoch",
+            "decodeRawMode",
+            "loadModeFromRaw",
+            "evaluateEnforceDiosixCall",
+            "setModeRaw",
+            "escalateModeRaw",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "loadGuestOwnMode",
+                .reason = "One-line Guest wrapper calling proved loadModeFromRaw",
+            },
+            .{
+                .name = "effectiveContainmentMode",
+                .reason = "Thin Guest adapter delegating to proved policy.resolveEffectiveMode",
+            },
+            .{
+                .name = "checkDiosixCall",
+                .reason = "Thin Guest wrapper delegating to proved policy.evaluateDiosixSbi",
+            },
+            .{
+                .name = "enforceDiosixCall",
+                .reason = "Thin Guest wrapper calling proved evaluateEnforceDiosixCall",
+            },
+            .{
+                .name = "setGuestContainmentMode",
+                .reason = "One-line Guest wrapper calling proved setModeRaw",
+            },
+            .{
+                .name = "escalateGuestContainmentMode",
+                .reason = "One-line Guest wrapper calling proved escalateModeRaw",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/containment/policy.zig",
@@ -33,10 +251,38 @@
     },
     .{
         .path = "hypervisor/core/guest/dtb.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Root guest device tree builder and memory reservation injection deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-dtb-builder",
+            "mmode-guest-dtb-cpu",
+            "mmode-guest-dtb-cpu-mmu",
+            "mmode-guest-dtb-isa-list",
+            "mmode-guest-dtb-isa-tokens",
+            "mmode-guest-dtb-rng",
+        },
+        .covered_fns = .{
+            "validateGuestMemorySpan",
+            "resolveGuestCpuCount",
+            "resolveArchBootargsSuffix",
+            "resolveTimebaseFreq",
+            "isMemoryNodePath",
+            "isAiaNodePath",
+            "isDirectCpuNodePath",
+            "isDisabledCpuChildPath",
+            "isStatusEnabled",
+            "isStatusDisabled",
+            "isUsableMmuType",
+            "shouldEnableCpuNode",
+            "parseCpuRegBytes",
+            "filterIsaExtensionsList",
+            "applyRngSeedWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "buildRiscvGuestDtb",
+                .reason = "Full DTB allocator/fmt/toBlob orchestration calling proved memory, CPU, ISA, and RNG kernels",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/dtb/filter.zig",
@@ -60,49 +306,460 @@
     },
     .{
         .path = "hypervisor/core/guest/golden.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "SHA-384-verified immutable golden steward image capture and reload deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-golden",
+            "mmode-guest-golden-policy",
+        },
+        .covered_fns = .{
+            "shouldCapturePage",
+            "tryAcquireGoldenBusyFlag",
+            "releaseGoldenBusyFlag",
+            "captureStewardWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "GoldenImage.deinit",
+                .reason = "Buddy-page linked-list teardown for golden snapshot blocks",
+            },
+            .{
+                .name = "acquireGoldenOp",
+                .reason = "Thin Guest busy-flag spin wrapper calling proved tryAcquireGoldenBusyFlag",
+            },
+            .{
+                .name = "releaseGoldenOp",
+                .reason = "One-line Guest wrapper calling proved releaseGoldenBusyFlag",
+            },
+            .{
+                .name = "captureStewardGolden",
+                .reason = "Thin Guest adapter calling proved captureStewardWith",
+            },
+            .{
+                .name = "captureAllStewardsForRoot",
+                .reason = "Root child list iterator calling captureStewardGolden per Steward",
+            },
+            .{
+                .name = "verifyGoldenDigest",
+                .reason = "Full 4 KiB-page SHA-384 streaming loop calling proved isValidBlockCount and digestMatches",
+            },
+            .{
+                .name = "wipeGuestRam",
+                .reason = "Guest Stage-2/PMP page wipe calling proved computeFlatWipeBytes and ReclaimBatch",
+            },
+            .{
+                .name = "wipeAndReloadStewardLocked",
+                .reason = "Thin Guest adapter calling proved golden/policy.zig wipeAndReloadWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/golden/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-golden",
+            "mmode-guest-golden-policy",
+        },
+        .covered_fns = .{
+            "planCaptureAction",
+            "planReloadAction",
+            "isForeignMapGpa",
+            "sanitizeGoldenPteFlags",
+            "isValidBlockCount",
+            "computeFlatWipeBytes",
+            "validateFlatReloadTarget",
+            "hasFlatCapturePageAt",
+            "mapReloadMapError",
+            "digestMatches",
+            "wipeAndReloadWith",
+        },
     },
     .{
         .path = "hypervisor/core/guest/lifecycle.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Guest VM allocation, atomic reference counting, and teardown helpers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-lifecycle"},
+        .covered_fns = .{
+            "resetLifecycleStateForTest",
+            "getActiveGuestCount",
+            "incrementActiveGuestCount",
+            "releaseActiveCountFlag",
+            "loadGlobalRootVm",
+            "storeGlobalRootVm",
+            "casGlobalRootVm",
+            "tryAcquireRefValue",
+            "tryAcquireRefChecked",
+            "releaseRefValue",
+            "claimDeinitOnce",
+            "takeVmidForTeardown",
+            "acquireParentLoop",
+            "acquireByCidWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "tryAcquireRefAllowDying",
+                .reason = "One-line Guest wrapper calling proved tryAcquireRefValue",
+            },
+            .{
+                .name = "tryAcquireRef",
+                .reason = "One-line Guest wrapper calling proved tryAcquireRefChecked",
+            },
+            .{
+                .name = "releaseRef",
+                .reason = "Thin Guest wrapper calling proved releaseRefValue",
+            },
+            .{
+                .name = "acquireParent",
+                .reason = "Thin Guest adapter calling proved acquireParentLoop",
+            },
+            .{
+                .name = "acquireParentAllowDying",
+                .reason = "Thin Guest adapter calling proved acquireParentLoop",
+            },
+            .{
+                .name = "acquireGuestByCid",
+                .reason = "Thin Guest adapter calling proved acquireByCidWith",
+            },
+            .{
+                .name = "initGuest",
+                .reason = "Allocates 16+ MiB Guest struct; core state/delegation/count helpers proved",
+            },
+            .{
+                .name = "unregisterResources",
+                .reason = "Guest teardown wrapper calling proved releaseActiveCountFlag and casGlobalRootVm",
+            },
+            .{
+                .name = "destroyStorage",
+                .reason = "Deallocates 16+ MiB Guest struct; VMID/count/refcount kernels proved",
+            },
+            .{
+                .name = "deinitGuest",
+                .reason = "Two-line Guest wrapper calling proved claimDeinitOnce and releaseRef",
+            },
+            .{
+                .name = "addVcore",
+                .reason = "Allocates VirtualCore on 16+ MiB Guest; vCore lookup table proved in lineage/table.zig",
+            },
+            .{
+                .name = "createGuest",
+                .reason = "Thin Guest allocation wrapper forwarding to initGuest",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/lifecycle/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/guest/lineage.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Parent-child guest hierarchy and two-column ID lookup tables deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-lineage-policy"},
+        .covered_fns = .{
+            "isActiveRootWith",
+            "resolveChildArchBaseGpa",
+            "normalizeChildVcpus",
+            "computeChildRangeSize",
+            "computeChildInheritedDepth",
+            "computeChildMaxDescendants",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "lookupChildLocked",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig ChildTable.lookup",
+            },
+            .{
+                .name = "allocChildHandle",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig ChildTable.alloc",
+            },
+            .{
+                .name = "allocChildHandleForFailover",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig ChildTable.alloc",
+            },
+            .{
+                .name = "allocChildHandleLocked",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig ChildTable.alloc",
+            },
+            .{
+                .name = "freeChildHandle",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig ChildTable.free",
+            },
+            .{
+                .name = "getGuestByCid",
+                .reason = "Thin Guest wrapper calling proved guest.classifyCid and ChildTable.lookup",
+            },
+            .{
+                .name = "isActiveRoot",
+                .reason = "One-line Guest wrapper calling proved isActiveRootWith",
+            },
+            .{
+                .name = "registerVcoreLookupLocked",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig VcoreTable.register",
+            },
+            .{
+                .name = "registerVcoreLookup",
+                .reason = "Thin locked Guest wrapper calling proved VcoreTable.register",
+            },
+            .{
+                .name = "findVcoreLocked",
+                .reason = "Thin Guest adapter calling proved lineage/table.zig VcoreTable.find",
+            },
+            .{
+                .name = "findVcore",
+                .reason = "Thin Guest wrapper calling proved guest.classifyVcoreId and VcoreTable.find",
+            },
+            .{
+                .name = "createChild",
+                .reason = "Allocates 16+ MiB child Guest; arch/vCPU/depth/CID/quota kernels proved",
+            },
+            .{
+                .name = "terminateWithCode",
+                .reason = "Thin Guest adapter calling proved terminateSubtreeCascade",
+            },
+            .{
+                .name = "testTerminateWithCap",
+                .reason = "Test-only wrapper forwarding to proved terminateSubtreeCascade",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/lineage/cascade.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-lineage-cascade"},
+        .covered_fns = .{
+            "tryBeginTerminate",
+            "terminateSubtreeCascade",
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/lineage/table.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-lineage-table",
+            "mmode-guest-lineage-policy",
+        },
+        .covered_fns = .{
+            "allocChildInTable",
+            "freeChildInTable",
+            "lookupChildInTable",
+            "registerVcoreInTable",
+            "findVcoreInTable",
+            "ChildTable.alloc",
+            "ChildTable.free",
+            "ChildTable.lookup",
+            "VcoreTable.register",
+            "VcoreTable.find",
+        },
     },
     .{
         .path = "hypervisor/core/guest/lineage/tests.zig",
         .disposition = .test_or_support,
     },
     .{
+        .path = "hypervisor/core/guest/lineage/tests/pcpu.zig",
+        .disposition = .test_or_support,
+    },
+    .{
         .path = "hypervisor/core/guest/manifest.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Guest manifest storage and execution lifecycle state transitions deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-manifest"},
+        .covered_fns = .{
+            "validateManifestPages",
+            "swapManifestMetaLocked",
+            "planManifestCopyToGuest",
+            "computeManifestReadLen",
+            "replaceManifestWith",
+            "copyManifestWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "setManifestFromGuest",
+                .reason = "Thin Guest adapter calling proved replaceManifestWith",
+            },
+            .{
+                .name = "setManifest",
+                .reason = "Thin Guest adapter calling proved replaceManifestWith",
+            },
+            .{
+                .name = "copyManifestToGuest",
+                .reason = "Thin Guest adapter calling proved copyManifestWith",
+            },
+            .{
+                .name = "clearManifest",
+                .reason = "Thin Guest wrapper calling proved swapManifestMetaLocked",
+            },
+            .{
+                .name = "readManifest",
+                .reason = "Thin Guest wrapper calling proved computeManifestReadLen",
+            },
+            .{
+                .name = "getManifestLength",
+                .reason = "Locked scalar getter on 16+ MiB Guest struct",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/manifest/exec.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-manifest-exec"},
+        .covered_fns = .{
+            "isGpaInDramRange",
+            "reconcileFaultQuota",
+            "nextDramFaultGpa",
+            "isVcoreStartedSnapshot",
+            "isVcoreActiveForStop",
+            "resetTargetVcoreState",
+            "resetVcoreListWith",
+            "executeResetForRunLocked",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "guestReadMemory",
+                .reason = "Guest VirtualDevice DMA read adapter over proved GuestSpace and fault math",
+            },
+            .{
+                .name = "guestWriteMemory",
+                .reason = "Guest VirtualDevice DMA write adapter over proved GuestSpace and fault math",
+            },
+            .{
+                .name = "initVirtualDevices",
+                .reason = "Wires VirtioVsock/Blk/Net callbacks on 16+ MiB Guest struct",
+            },
+            .{
+                .name = "hasAnyVcoreStarted",
+                .reason = "Guest vCore list scanner calling proved isVcoreStartedSnapshot",
+            },
+            .{
+                .name = "stop",
+                .reason = "Guest SMP vCore stop loop calling proved isVcoreActiveForStop",
+            },
+            .{
+                .name = "tryResetForRun",
+                .reason = "Locked Guest wrapper calling proved executeResetForRunLocked",
+            },
+            .{
+                .name = "tryResetAndQueuePrimary",
+                .reason = "Locked Guest wrapper calling proved executeResetForRunLocked",
+            },
+            .{
+                .name = "resetForRun",
+                .reason = "One-line Guest wrapper calling tryResetForRun",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/net.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode hierarchical Layer-2 virtual switch frame routing deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-net-route"},
+        .covered_fns = .{
+            "routeEthernetFrameWith",
+            "routeVsockWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "deliverToChildUpstream",
+                .reason = "Guest VirtIO-net/SBI delivery adapter calling proved isValidFrameLen and rewriteChildDeliveryMacInPlace",
+            },
+            .{
+                .name = "deliverToParentDownstream",
+                .reason = "One-line Guest queue delivery wrapper",
+            },
+            .{
+                .name = "routeEthernetFrameOnPort",
+                .reason = "Thin Guest adapter calling proved routeEthernetFrameWith",
+            },
+            .{
+                .name = "routeEthernetFrame",
+                .reason = "One-line Guest wrapper forwarding to routeEthernetFrameOnPort",
+            },
+            .{
+                .name = "onVirtioNetTx",
+                .reason = "Thin Guest VirtIO-net callback calling proved classifyVirtioNetTxDst",
+            },
+            .{
+                .name = "routeVsockPacket",
+                .reason = "Thin Guest adapter calling proved routeVsockWith",
+            },
+            .{
+                .name = "syncNetPolicyFromManifest",
+                .reason = "Thin Guest wrapper calling proved parseNetPolicyFromManifest",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/net/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-net-policy",
+            "mmode-guest-net-ipv4-parser",
+            "mmode-guest-net-ports-parser",
+            "mmode-guest-net-ports-arbitrary",
+            "mmode-guest-net-manifest",
+            "mmode-guest-net-manifest-multiline",
+            "mmode-guest-net-manifest-e2e",
+            "mmode-guest-net-manifest-ip",
+            "mmode-guest-net-manifest-ports",
+            "mmode-guest-net-route",
+        },
+        .covered_fns = .{
+            "isValidFrameLen",
+            "canEmitEthernetFrame",
+            "canRouteUpward",
+            "canDeliverDownstreamChild",
+            "canDeliverUpwardParent",
+            "canDeliverUpwardSibling",
+            "shouldTrapLateralUnicast",
+            "classifyVirtioNetTxDst",
+            "rewriteChildDeliveryMacInPlace",
+            "planVsockRoute",
+            "canDeliverVsockTarget",
+            "stampAuthenticVsockHdr",
+            "parseIpv4Be",
+            "parseGwPorts",
+            "parseNetPolicyLine",
+            "parseNetPolicyLinesWith",
+            "parseNetPolicyFromManifest",
+        },
     },
     .{
         .path = "hypervisor/core/guest/net/inspect.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode frame inspection, port-probe, spoof, and lateral-scan sensors deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-net-inspect-sanitize"},
+        .covered_fns = .{
+            "stampAuthenticSourceMac",
+            "detectUnauthorizedLateralCidWith",
+            "sanitizeUpwardChildFrameWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "detectUnauthorizedLateralCid",
+                .reason = "Thin Guest adapter calling proved detectUnauthorizedLateralCidWith",
+            },
+            .{
+                .name = "sanitizeUpwardChildFrameInPlace",
+                .reason = "Thin Guest adapter calling proved sanitizeUpwardChildFrameWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/net/inspect/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-net-inspect-headers",
+            "mmode-guest-net-inspect-gateway",
+            "mmode-guest-net-inspect-sanitize",
+        },
+        .covered_fns = .{
+            "deriveGuestMac",
+            "readBeU16",
+            "readBeU32",
+            "isConfiguredGatewayBe",
+            "isSameBridgeSubnetBe",
+            "isDhcpClientRequest",
+            "checkGatewayTransportAndFrag",
+            "validateChildArpFrame",
+            "validateChildIpv4Frame",
+            "extractLateralTargetIpv4",
+            "classifyDirectSiblingEntry",
+            "classifyFallbackLateralCid",
+        },
     },
     .{
         .path = "hypervisor/core/guest/net/tests.zig",
@@ -151,31 +808,208 @@
     },
     .{
         .path = "hypervisor/core/guest/queues/ctrl.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Bounded M-mode control RPC queue with unspoofable source guest tagging deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-queues-ctrl-push",
+            "mmode-guest-queues-ctrl-pop",
+            "mmode-guest-queues-ctrl-purge",
+        },
+        .covered_fns = .{
+            "CtrlQueueCap.push",
+            "CtrlQueueCap.popFilteredWith",
+            "CtrlQueueCap.popFiltered",
+            "CtrlQueueCap.purgeCid",
+            "CtrlQueueCap.clear",
+            "CtrlQueueCap.getCount",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "CtrlQueueCap.popFilteredToGuest",
+                .reason = "Thin GuestSpace adapter calling proved CtrlQueueCap.popFilteredWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/quota.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode resource quota enforcement and virtual machine ID allocation deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-quota-policy"},
+        .covered_fns = .{
+            "classifySetQuotaTarget",
+            "needsRamReconfigGuard",
+            "maxChildPcpuPctFor",
+            "setQuotaWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "maxChildPcpuPct",
+                .reason = "One-line Guest atomic wrapper calling proved maxChildPcpuPctFor",
+            },
+            .{
+                .name = "onMemoryPoolExhausted",
+                .reason = "Guest OOM event/terminate adapter calling proved EventQueueCap.push and terminateWithCode",
+            },
+            .{
+                .name = "setQuota",
+                .reason = "Thin Guest adapter calling proved setQuotaWith and quota/policy.zig kernels",
+            },
+            .{
+                .name = "testApplyQuotaToTarget",
+                .reason = "Test-only wrapper forwarding to applyQuotaToTarget",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/quota/policy.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-quota-policy"},
+        .covered_fns = .{
+            "logicalGpaCap",
+            "checkedLogicalRangeBytesFor",
+            "clampedRamRangeBytesFor",
+            "validateApplyQuotaGate",
+            "validateChildRamPolicy",
+            "computeEffectiveSelfOwnRam",
+            "needsContiguousRam",
+            "computeNextChildDepth",
+            "computeNextMaxDescendants",
+        },
     },
     .{
         .path = "hypervisor/core/guest/quota/accounting.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Atomic hierarchical RAM, virtual CPU, and descendant quota accounting deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-quota-accounting"},
+        .covered_fns = .{
+            "inheritParentQuotaSet",
+            "atomicAddUsize",
+            "atomicSubSatUsize",
+            "atomicAddU32",
+            "atomicSubSatU32",
+            "checkRamQuotaNode",
+            "checkVcpuQuotaNode",
+            "checkQuotaNode",
+            "tryReserveSingleRam",
+            "checkChainWith",
+            "tryReserveRamChainWith",
+            "mutateQuotaChainWith",
+            "adjustAncestorsVcpusWith",
+            "computeOwnRamPagesFromTotals",
+            "computeParentAvailFromTotals",
+            "reclaimCommittedFromSets",
+            "reclaimCommittedWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "inheritParentQuotas",
+                .reason = "One-line Guest wrapper calling proved inheritParentQuotaSet",
+            },
+            .{
+                .name = "checkQuota",
+                .reason = "Thin Guest adapter calling proved checkChainWith",
+            },
+            .{
+                .name = "checkRamQuota",
+                .reason = "Thin Guest adapter calling proved checkChainWith",
+            },
+            .{
+                .name = "checkVcpuQuota",
+                .reason = "Thin Guest adapter calling proved checkChainWith",
+            },
+            .{
+                .name = "tryReserveRamQuota",
+                .reason = "Thin Guest adapter calling proved tryReserveRamChainWith",
+            },
+            .{
+                .name = "consumeQuota",
+                .reason = "Thin Guest adapter calling proved mutateQuotaChainWith",
+            },
+            .{
+                .name = "releaseQuota",
+                .reason = "Thin Guest adapter calling proved mutateQuotaChainWith",
+            },
+            .{
+                .name = "adjustAncestorsVcpus",
+                .reason = "Thin Guest adapter calling proved adjustAncestorsVcpusWith",
+            },
+            .{
+                .name = "computeParentOwnRamPagesLocked",
+                .reason = "Guest child list sum adapter calling proved computeOwnRamPagesFromTotals",
+            },
+            .{
+                .name = "computeParentOwnRamPages",
+                .reason = "Locked Guest wrapper calling computeParentOwnRamPagesLocked",
+            },
+            .{
+                .name = "computeParentAvailRamPages",
+                .reason = "Guest child list sum adapter calling proved computeParentAvailFromTotals",
+            },
+            .{
+                .name = "reclaimCommittedFromParent",
+                .reason = "Thin Guest adapter calling proved reclaimCommittedWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/quota/accounting/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/guest/quota/nodes.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Atomic snapshot and transfer adapters bridging guest quotas with proved kernels deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-quota-nodes"},
+        .covered_fns = .{
+            "loadRamNodeFromSet",
+            "loadVcpuNodeFromSet",
+            "loadPcpuNodeFromSet",
+            "storePcpuNodeToSet",
+            "loadParentRamForDelegateFromSets",
+            "loadChildRamForDelegateFromSet",
+            "promoteStandbyQuotaSets",
+            "reparentChildPcpuSets",
+            "reparentChildRamSets",
+            "reparentChildVcpuSets",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "loadRamNode",
+                .reason = "One-line Guest wrapper calling proved loadRamNodeFromSet",
+            },
+            .{
+                .name = "loadVcpuNode",
+                .reason = "One-line Guest wrapper calling proved loadVcpuNodeFromSet",
+            },
+            .{
+                .name = "loadPcpuNode",
+                .reason = "One-line Guest wrapper calling proved loadPcpuNodeFromSet",
+            },
+            .{
+                .name = "storePcpuNode",
+                .reason = "One-line Guest wrapper calling proved storePcpuNodeToSet",
+            },
+            .{
+                .name = "loadParentRamForDelegate",
+                .reason = "One-line Guest wrapper calling proved loadParentRamForDelegateFromSets",
+            },
+            .{
+                .name = "loadChildRamForDelegate",
+                .reason = "Thin Guest wrapper calling proved loadChildRamForDelegateFromSet",
+            },
+            .{
+                .name = "promoteStandbyQuotas",
+                .reason = "Thin Guest wrapper calling proved promoteStandbyQuotaSets",
+            },
+            .{
+                .name = "reparentChildPcpu",
+                .reason = "One-line Guest wrapper calling proved reparentChildPcpuSets",
+            },
+            .{
+                .name = "reparentChildRam",
+                .reason = "Thin Guest wrapper calling proved reparentChildRamSets",
+            },
+            .{
+                .name = "reparentChildVcpus",
+                .reason = "Thin Guest wrapper calling proved reparentChildVcpuSets",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/quota/pcpu.zig",
@@ -226,10 +1060,76 @@
     },
     .{
         .path = "hypervisor/core/guest/tripwire.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode escape, probing, and spoofing tripwire sensors deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-tripwire-counters",
+            "mmode-guest-tripwire-escalation",
+        },
+        .covered_fns = .{
+            "packTrapExitCode",
+            "flagForTrapKind",
+            "shouldRecordUntrustedViolation",
+            "isProtectedStewardGuest",
+            "atomicIncSatU16InU32",
+            "atomicAddSatU64",
+            "clampAtomicU16",
+            "loadSecurityTrapFlagsRaw",
+            "resetTripwireStateRaw",
+            "recordSecurityTrapWith",
+            "recordFlowTxRaw",
+            "recordFlowRxRaw",
+            "recordSpoofDropRaw",
+            "recordUpwardSynProbeRaw",
+            "countDistinctPeers",
+            "recordLateralProbeWith",
+            "snapshotFlowStatsRaw",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "loadSecurityTrapCount",
+                .reason = "One-line Guest wrapper calling proved clampAtomicU16",
+            },
+            .{
+                .name = "loadSecurityTrapFlags",
+                .reason = "One-line Guest wrapper calling proved loadSecurityTrapFlagsRaw",
+            },
+            .{
+                .name = "resetTripwireState",
+                .reason = "One-line Guest wrapper calling proved resetTripwireStateRaw",
+            },
+            .{
+                .name = "recordSecurityTrap",
+                .reason = "Thin Guest adapter calling proved recordSecurityTrapWith",
+            },
+            .{
+                .name = "recordUntrustedSbiViolation",
+                .reason = "Thin Guest wrapper calling proved shouldRecordUntrustedViolation and recordSecurityTrap",
+            },
+            .{
+                .name = "recordGuestTx",
+                .reason = "One-line Guest wrapper calling proved recordFlowTxRaw",
+            },
+            .{
+                .name = "recordGuestRx",
+                .reason = "One-line Guest wrapper calling proved recordFlowRxRaw",
+            },
+            .{
+                .name = "recordSpoofDrop",
+                .reason = "One-line Guest wrapper calling proved recordSpoofDropRaw",
+            },
+            .{
+                .name = "recordUpwardSynProbe",
+                .reason = "One-line Guest wrapper calling proved recordUpwardSynProbeRaw",
+            },
+            .{
+                .name = "recordLateralProbe",
+                .reason = "Thin Guest adapter calling proved recordLateralProbeWith",
+            },
+            .{
+                .name = "snapshotFlowStats",
+                .reason = "Thin Guest wrapper calling proved snapshotFlowStatsRaw",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/vmid.zig",
@@ -266,10 +1166,36 @@
     },
     .{
         .path = "hypervisor/core/guest/failover.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Steward reset and standby root VM failover coordination deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-guest-failover-reset",
+            "mmode-guest-failover-state",
+        },
+        .covered_fns = .{
+            "isVcoreActiveForReset",
+            "resolveStewardResetEntry",
+            "isStandbyCandidate",
+            "resetStewardWith",
+            "executePromoteHandoffWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "resetSteward",
+                .reason = "Thin Guest adapter calling proved resetStewardWith",
+            },
+            .{
+                .name = "acquireStandbyRoot",
+                .reason = "Guest child list scan calling proved isStandbyCandidate and tryAcquireRef",
+            },
+            .{
+                .name = "promoteStandbyRoot",
+                .reason = "Thin Guest adapter calling proved executePromoteHandoffWith",
+            },
+            .{
+                .name = "testPromoteBypassCap",
+                .reason = "Test-only wrapper bypassing capacity check to exercise rollback",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/guest/failover/plan.zig",
@@ -286,6 +1212,50 @@
         },
     },
     .{
+        .path = "hypervisor/core/guest/failover/reparent.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-failover-state"},
+        .covered_fns = .{
+            "copyAtomicUsize",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "restoreExactCidLocked",
+                .reason = "Guest handle-table restore helper under tree_lock",
+            },
+            .{
+                .name = "countUsedChildHandlesLocked",
+                .reason = "Guest handle table counter over 16+ MiB Guest struct",
+            },
+            .{
+                .name = "countTransferableChildrenLocked",
+                .reason = "Guest child list counter over 16+ MiB Guest struct",
+            },
+            .{
+                .name = "updateSubtreeDepth",
+                .reason = "Guest recursive depth propagator calling proved nextReparentDepth",
+            },
+            .{
+                .name = "reparentAllChildrenAndRemap",
+                .reason = "Guest child reparenting loop calling proved reparentChildrenLoopWith and resolveNetUpstreamCid",
+            },
+            .{
+                .name = "testReparentWithCommit",
+                .reason = "Test-only wrapper forwarding to proved reparentChildrenLoopWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/guest/failover/reparent/core.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-guest-failover-state"},
+        .covered_fns = .{
+            "computeChildDescendantTransfer",
+            "reparentChildStepWith",
+            "reparentChildrenLoopWith",
+        },
+    },
+    .{
         .path = "hypervisor/core/guest/failover/tests.zig",
         .disposition = .test_or_support,
     },
@@ -294,7 +1264,19 @@
         .disposition = .test_or_support,
     },
     .{
+        .path = "hypervisor/core/guest/failover/tests/rollback.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/guest/containment.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/containment/state.zig",
         .disposition = .proof_harness,
     },
     .{
@@ -302,7 +1284,67 @@
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/guest/dtb/builder.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/guest/failover.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/failover/reset.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/failover/state.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/golden.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/golden/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/lifecycle.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/lineage.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/lineage/cascade.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/manifest.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/manifest/exec.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/net.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/net/inspect.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/net/inspect/sanitize.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/net/manifest.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/net/route.zig",
         .disposition = .proof_harness,
     },
     .{
@@ -310,11 +1352,31 @@
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/guest/queues/ctrl.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/guest/quota.zig",
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/guest/quota/accounting.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/quota/nodes.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/quota/policy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/guest/quota/resources.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/guest/tripwire.zig",
         .disposition = .proof_harness,
     },
     .{

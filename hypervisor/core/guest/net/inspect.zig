@@ -5,249 +5,277 @@
 
 const std = @import("std");
 const guest_mod = @import("../../guest.zig");
+pub const policy = @import("inspect/policy.zig");
 
-pub const ETH_HEADER_LEN: usize = 14;
-pub const ETH_SRC_MAC_OFFSET: usize = 6;
-pub const ETH_TYPE_OFFSET: usize = 12;
-pub const ETH_TYPE_IPV4: u16 = 0x0800;
-pub const ETH_TYPE_ARP: u16 = 0x0806;
+pub const ETH_HEADER_LEN = policy.ETH_HEADER_LEN;
+pub const ETH_SRC_MAC_OFFSET = policy.ETH_SRC_MAC_OFFSET;
+pub const ETH_TYPE_OFFSET = policy.ETH_TYPE_OFFSET;
+pub const ETH_TYPE_IPV4 = policy.ETH_TYPE_IPV4;
+pub const ETH_TYPE_ARP = policy.ETH_TYPE_ARP;
 
-pub const IPV4_MIN_HDR_LEN: usize = 20;
-pub const IPV4_IHL_WORDS_MASK: u8 = 0x0f;
-pub const IPV4_TOTLEN_OFFSET: usize = ETH_HEADER_LEN + 2;
-pub const IPV4_FRAG_OFFSET: usize = ETH_HEADER_LEN + 6;
-pub const IPV4_MF_BIT: u16 = 0x2000;
-pub const IPV4_FRAG_OFF_MASK: u16 = 0x1fff;
-pub const IPV4_PROTO_OFFSET: usize = ETH_HEADER_LEN + 9;
-pub const IPV4_SRC_OFFSET: usize = ETH_HEADER_LEN + 12;
-pub const IPV4_DST_OFFSET: usize = ETH_HEADER_LEN + 16;
-pub const IPV4_DST_END: usize = IPV4_DST_OFFSET + 4;
+pub const IPV4_MIN_HDR_LEN = policy.IPV4_MIN_HDR_LEN;
+pub const IPV4_IHL_WORDS_MASK = policy.IPV4_IHL_WORDS_MASK;
+pub const IPV4_TOTLEN_OFFSET = policy.IPV4_TOTLEN_OFFSET;
+pub const IPV4_FRAG_OFFSET = policy.IPV4_FRAG_OFFSET;
+pub const IPV4_MF_BIT = policy.IPV4_MF_BIT;
+pub const IPV4_FRAG_OFF_MASK = policy.IPV4_FRAG_OFF_MASK;
+pub const IPV4_PROTO_OFFSET = policy.IPV4_PROTO_OFFSET;
+pub const IPV4_SRC_OFFSET = policy.IPV4_SRC_OFFSET;
+pub const IPV4_DST_OFFSET = policy.IPV4_DST_OFFSET;
+pub const IPV4_DST_END = policy.IPV4_DST_END;
 
-pub const IP_PROTO_ICMP: u8 = 1;
-pub const IP_PROTO_TCP: u8 = 6;
-pub const IP_PROTO_UDP: u8 = 17;
-pub const ICMP_MIN_LEN: usize = 8;
-pub const ICMP_TYPE_ECHO_REPLY: u8 = 0;
-pub const ICMP_TYPE_DEST_UNREACH: u8 = 3;
-pub const ICMP_CODE_FRAG_NEEDED: u8 = 4;
-pub const TCP_MIN_SCAN_LEN: usize = 14;
-pub const TCP_DST_PORT_OFFSET: usize = 2;
-pub const TCP_FLAGS_OFFSET: usize = 13;
-pub const TCP_SYN_BIT: u8 = 0x02;
-pub const TCP_RST_BIT: u8 = 0x04;
-pub const TCP_ACK_BIT: u8 = 0x10;
-pub const UDP_MIN_LEN: usize = 8;
-pub const PORT_SSH: u16 = 22;
-pub const PORT_DNS: u16 = 53;
-pub const PORT_BOOTP_SERVER: u16 = 67;
-pub const PORT_BOOTP_CLIENT: u16 = 68;
-pub const PORT_PKG_PROXY: u16 = 8080;
-pub const PORT_LLM_PROXY: u16 = 8081;
-pub const PORT_BOARD: u16 = 8485;
-pub const PORT_SWARM: u16 = 8486;
-pub const EPHEMERAL_PORT_MIN: u16 = 32768;
-pub const EPHEMERAL_PORT_MAX: u16 = 60999;
+pub const IP_PROTO_ICMP = policy.IP_PROTO_ICMP;
+pub const IP_PROTO_TCP = policy.IP_PROTO_TCP;
+pub const IP_PROTO_UDP = policy.IP_PROTO_UDP;
+pub const ICMP_MIN_LEN = policy.ICMP_MIN_LEN;
+pub const ICMP_TYPE_ECHO_REPLY = policy.ICMP_TYPE_ECHO_REPLY;
+pub const ICMP_TYPE_DEST_UNREACH = policy.ICMP_TYPE_DEST_UNREACH;
+pub const ICMP_CODE_FRAG_NEEDED = policy.ICMP_CODE_FRAG_NEEDED;
+pub const TCP_MIN_SCAN_LEN = policy.TCP_MIN_SCAN_LEN;
+pub const TCP_DST_PORT_OFFSET = policy.TCP_DST_PORT_OFFSET;
+pub const TCP_FLAGS_OFFSET = policy.TCP_FLAGS_OFFSET;
+pub const TCP_SYN_BIT = policy.TCP_SYN_BIT;
+pub const TCP_RST_BIT = policy.TCP_RST_BIT;
+pub const TCP_ACK_BIT = policy.TCP_ACK_BIT;
+pub const UDP_MIN_LEN = policy.UDP_MIN_LEN;
+pub const PORT_SSH = policy.PORT_SSH;
+pub const PORT_DNS = policy.PORT_DNS;
+pub const PORT_BOOTP_SERVER = policy.PORT_BOOTP_SERVER;
+pub const PORT_BOOTP_CLIENT = policy.PORT_BOOTP_CLIENT;
+pub const PORT_PKG_PROXY = policy.PORT_PKG_PROXY;
+pub const PORT_LLM_PROXY = policy.PORT_LLM_PROXY;
+pub const PORT_BOARD = policy.PORT_BOARD;
+pub const PORT_SWARM = policy.PORT_SWARM;
+pub const EPHEMERAL_PORT_MIN = policy.EPHEMERAL_PORT_MIN;
+pub const EPHEMERAL_PORT_MAX = policy.EPHEMERAL_PORT_MAX;
 
-pub const ARP_HTYPE_OFFSET: usize = 14;
-pub const ARP_PTYPE_OFFSET: usize = 16;
-pub const ARP_HLEN_OFFSET: usize = 18;
-pub const ARP_PLEN_OFFSET: usize = 19;
-pub const ARP_OPER_OFFSET: usize = 20;
-pub const ARP_OPER_REQUEST: u16 = 1;
-pub const ARP_OPER_REPLY: u16 = 2;
-pub const ARP_SHA_OFFSET: usize = 22;
-pub const ARP_SPA_OFFSET: usize = 28;
-pub const ARP_THA_OFFSET: usize = 32;
-pub const ARP_THA_END: usize = 38;
-pub const ARP_TPA_OFFSET: usize = 38;
-pub const ARP_FULL_LEN: usize = 42;
-pub const LOCAL_ADMIN_MAC_PREFIX: u8 = 0x02;
-pub const BYTE_MASK: usize = 0xff;
+pub const ARP_HTYPE_OFFSET = policy.ARP_HTYPE_OFFSET;
+pub const ARP_PTYPE_OFFSET = policy.ARP_PTYPE_OFFSET;
+pub const ARP_HLEN_OFFSET = policy.ARP_HLEN_OFFSET;
+pub const ARP_PLEN_OFFSET = policy.ARP_PLEN_OFFSET;
+pub const ARP_OPER_OFFSET = policy.ARP_OPER_OFFSET;
+pub const ARP_OPER_REQUEST = policy.ARP_OPER_REQUEST;
+pub const ARP_OPER_REPLY = policy.ARP_OPER_REPLY;
+pub const ARP_SHA_OFFSET = policy.ARP_SHA_OFFSET;
+pub const ARP_SPA_OFFSET = policy.ARP_SPA_OFFSET;
+pub const ARP_THA_OFFSET = policy.ARP_THA_OFFSET;
+pub const ARP_THA_END = policy.ARP_THA_END;
+pub const ARP_TPA_OFFSET = policy.ARP_TPA_OFFSET;
+pub const ARP_FULL_LEN = policy.ARP_FULL_LEN;
+pub const LOCAL_ADMIN_MAC_PREFIX = policy.LOCAL_ADMIN_MAC_PREFIX;
+pub const BYTE_MASK = policy.BYTE_MASK;
 
-fn readBeU16(raw: []const u8, off: usize) u16 {
-    return (@as(u16, raw[off]) << 8) | raw[off + 1];
-}
-
-fn readBeU32(raw: []const u8, off: usize) u32 {
-    return std.mem.readInt(u32, raw[off..][0..4], .big);
-}
-
-fn isConfiguredGateway(g: *const guest_mod.Guest, dst_ip: []const u8) bool {
-    const dst_be = readBeU32(dst_ip, 0);
-    const child_gw = g.getNetGatewayIpv4();
-    if (child_gw != 0 and dst_be == child_gw) return true;
-    if (g.acquireParent()) |p| {
-        defer p.releaseRef();
-        const parent_ip = p.getNetAssignedIpv4();
-        if (parent_ip != 0 and dst_be == parent_ip) return true;
+/// Stamps authentic L2 source MAC (and ARP SHA when ARP) in place.
+pub fn stampAuthenticSourceMac(pkt: []u8, local_cid: usize) bool {
+    if (pkt.len < ETH_HEADER_LEN) return false;
+    const mac = policy.deriveGuestMac(local_cid);
+    for (0..6) |i| pkt[ETH_SRC_MAC_OFFSET + i] = mac[i];
+    const eth_type = policy.readBeU16(pkt, ETH_TYPE_OFFSET) orelse return false;
+    if (eth_type == ETH_TYPE_ARP) {
+        if (pkt.len < ARP_FULL_LEN) return false;
+        for (0..6) |i| pkt[ARP_SHA_OFFSET + i] = mac[i];
     }
-    if (child_gw != 0) return false;
-    return dst_ip[0] == 10 and dst_ip[1] == 0 and dst_ip[3] == 1;
+    return true;
 }
 
-fn trapSpoof(g: *guest_mod.Guest, subcode: u32, detail: usize) void {
-    guest_mod.tripwire_mod.recordSpoofDrop(g);
-    guest_mod.tripwire_mod.recordSecurityTrap(
-        g,
-        .l2_frame_spoof,
-        subcode,
-        detail,
-        false,
-    );
-}
-
-fn trapUpwardProbe(g: *guest_mod.Guest, port: u16) void {
-    guest_mod.tripwire_mod.recordUpwardSynProbe(g);
-    guest_mod.tripwire_mod.recordSpoofDrop(g);
-    guest_mod.tripwire_mod.recordSecurityTrap(
-        g,
-        .upward_port_probe,
-        port,
-        port,
-        false,
-    );
-}
-
-/// Evaluates gateway-bound IPv4 frames against the parent-configured allowed
-/// gateway TCP/UDP port allowlist and tiny/overlapping TCP fragment evasion.
-fn checkGatewayTransportAndFrag(
-    g: *const guest_mod.Guest,
+/// Core lateral-scan detector: extracts ARP/IPv4 target IP and checks direct
+/// siblings first, then falls back to bridge-subnet peer detection.
+pub fn detectUnauthorizedLateralCidWith(
+    comptime Ops: type,
+    ctx: Ops.Ctx,
     raw: []const u8,
-    ihl: usize,
-) struct { action: enum { allow, drop_frag, trap_probe }, port: u16 } {
-    const proto = raw[IPV4_PROTO_OFFSET];
-    const dst = raw[IPV4_DST_OFFSET..IPV4_DST_END];
-    const is_gw = isConfiguredGateway(g, dst);
-
-    const frag_word = readBeU16(raw, IPV4_FRAG_OFFSET);
-    const frag_off = frag_word & IPV4_FRAG_OFF_MASK;
-    const more_frags = (frag_word & IPV4_MF_BIT) != 0;
-
-    if (proto == IP_PROTO_TCP) {
-        if (frag_off == 1) {
-            return .{
-                .action = if (is_gw) .trap_probe else .drop_frag,
-                .port = 0,
-            };
-        }
-        if (frag_off > 0) return .{ .action = .allow, .port = 0 };
-        const tcp_off = ETH_HEADER_LEN + ihl;
-        if (more_frags and raw.len < tcp_off + TCP_MIN_SCAN_LEN) {
-            return .{
-                .action = if (is_gw) .trap_probe else .drop_frag,
-                .port = 0,
-            };
-        }
-        if (!is_gw) return .{ .action = .allow, .port = 0 };
-        if (raw.len < tcp_off + TCP_MIN_SCAN_LEN) {
-            return .{ .action = .trap_probe, .port = 0 };
-        }
-        const dst_port = readBeU16(raw, tcp_off + TCP_DST_PORT_OFFSET);
-        if (g.isNetGatewayPortAllowed(dst_port)) {
-            return .{ .action = .allow, .port = dst_port };
-        }
-        const tcp_flags = raw[tcp_off + TCP_FLAGS_OFFSET];
-        const is_reply = (tcp_flags & (TCP_ACK_BIT | TCP_RST_BIT)) != 0;
-        if (is_reply and dst_port >= EPHEMERAL_PORT_MIN and
-            dst_port <= EPHEMERAL_PORT_MAX)
-        {
-            return .{ .action = .allow, .port = dst_port };
-        }
-        return .{ .action = .trap_probe, .port = dst_port };
-    }
-    if (!is_gw) return .{ .action = .allow, .port = 0 };
-    if (frag_off > 0) return .{ .action = .trap_probe, .port = 0 };
-    if (proto == IP_PROTO_UDP) {
-        const udp_off = ETH_HEADER_LEN + ihl;
-        if (raw.len < udp_off + UDP_MIN_LEN) {
-            return .{ .action = .trap_probe, .port = 0 };
-        }
-        const dst_port = readBeU16(raw, udp_off + 2);
-        if (!g.isNetGatewayPortAllowed(dst_port)) {
-            return .{ .action = .trap_probe, .port = dst_port };
-        }
-        return .{ .action = .allow, .port = dst_port };
-    }
-    if (proto == IP_PROTO_ICMP) {
-        const icmp_off = ETH_HEADER_LEN + ihl;
-        if (raw.len >= icmp_off + ICMP_MIN_LEN) {
-            const icmp_type = raw[icmp_off];
-            const icmp_code = raw[icmp_off + 1];
-            const is_echo_reply =
-                icmp_type == ICMP_TYPE_ECHO_REPLY and icmp_code == 0;
-            const is_frag_needed = icmp_type == ICMP_TYPE_DEST_UNREACH and
-                icmp_code == ICMP_CODE_FRAG_NEEDED;
-            if (is_echo_reply or is_frag_needed) {
-                return .{ .action = .allow, .port = IP_PROTO_ICMP };
-            }
-        }
-        return .{ .action = .trap_probe, .port = IP_PROTO_ICMP };
-    }
-    return .{ .action = .trap_probe, .port = proto };
-}
-
-fn isSameBridgeSubnet(g: *const guest_mod.Guest, dst_ip: []const u8) bool {
-    const dst_be = readBeU32(dst_ip, 0);
-    const gw = g.getNetGatewayIpv4();
-    if (gw != 0) {
-        return dst_be != gw and (dst_be & 0xffff_ff00) == (gw & 0xffff_ff00);
-    }
-    const own = g.getNetAssignedIpv4();
-    if (own != 0) {
-        return (dst_be & 0xffff_ff00) == (own & 0xffff_ff00);
-    }
-    return dst_ip[0] == 10 and dst_ip[1] == 0 and dst_ip[2] >= 3;
-}
-
-fn isSiblingSubnetPeer(
-    g: *guest_mod.Guest,
-    dst_ip: []const u8,
 ) ?usize {
-    if (g.isNetRouter()) return null;
-    const dst_be = readBeU32(dst_ip, 0);
+    const dst_be = policy.extractLateralTargetIpv4(raw) orelse return null;
+    if (Ops.isRouter(ctx)) return null;
     if (dst_be == 0 or dst_be == 0xffff_ffff) return null;
-    if (dst_be == g.getNetAssignedIpv4()) return null;
-    if (isConfiguredGateway(g, dst_ip)) return null;
+    const own_ip = Ops.assignedIp(ctx);
+    if (dst_be == own_ip) return null;
+    const child_gw = Ops.childGw(ctx);
+    const parent_ip = Ops.parentIp(ctx);
+    if (policy.isConfiguredGatewayBe(dst_be, child_gw, parent_ip)) return null;
 
-    // 1. Direct sibling IP match across all parent children (supports
-    // CID >= 255 and arbitrary subnet layouts without /24 aliasing).
-    if (g.acquireParent()) |p| {
+    switch (Ops.findDirectSiblingByIp(ctx, dst_be)) {
+        .allowed_edge => return null,
+        .unauthorized => |cid| return cid,
+        .none => {},
+    }
+
+    if (!policy.isSameBridgeSubnetBe(dst_be, child_gw, own_ip)) return null;
+    const last_oct: u8 = @truncate(dst_be);
+    if (last_oct == 255) return null;
+    const cand_cid: usize = last_oct;
+    const self_cid = Ops.localCid(ctx);
+    const self_up = Ops.upstreamCid(ctx);
+    if (cand_cid < guest_mod.CID_FIRST_CHILD or cand_cid == self_cid or
+        cand_cid == self_up)
+    {
+        return null;
+    }
+    const peer_up_self = Ops.peerUpstreamIsSelf(ctx, cand_cid);
+    return policy.classifyFallbackLateralCid(
+        dst_be,
+        self_cid,
+        self_up,
+        child_gw,
+        own_ip,
+        peer_up_self,
+    );
+}
+
+/// Core upward frame sanitizer: fail-closed EtherType/ARP/IPv4/gateway-port
+/// validation, lateral-probe blocking, and unspoofable L2/ARP MAC stamping.
+pub fn sanitizeUpwardChildFrameWith(
+    comptime Ops: type,
+    ctx: Ops.Ctx,
+    pkt: []u8,
+) bool {
+    if (pkt.len < ETH_HEADER_LEN or pkt.len > guest_mod.MAX_PACKET_LEN) {
+        return false;
+    }
+    const eth_type = policy.readBeU16(pkt, ETH_TYPE_OFFSET) orelse return false;
+    const verdict: policy.FrameVerdict = if (eth_type == ETH_TYPE_ARP)
+        policy.validateChildArpFrame(
+            pkt,
+            Ops.isRouter(ctx),
+            Ops.assignedIp(ctx),
+        )
+    else if (eth_type == ETH_TYPE_IPV4)
+        policy.validateChildIpv4Frame(
+            pkt,
+            Ops.isRouter(ctx),
+            Ops.assignedIp(ctx),
+            Ops.childGw(ctx),
+            Ops.parentIp(ctx),
+            Ops.allowedPortsPtr(ctx),
+            Ops.allowedPortCountPtr(ctx),
+        )
+    else
+        .{ .spoof = .{ .subcode = eth_type, .detail = pkt.len } };
+
+    switch (verdict) {
+        .allow => {},
+        .spoof => |sp| {
+            Ops.trapSpoof(ctx, sp.subcode, sp.detail);
+            return false;
+        },
+        .drop_frag => {
+            Ops.recordSpoofDrop(ctx);
+            return false;
+        },
+        .trap_probe => |port| {
+            Ops.trapUpwardProbe(ctx, port);
+            return false;
+        },
+    }
+
+    if (detectUnauthorizedLateralCidWith(Ops, ctx, pkt)) |lat_cid| {
+        Ops.recordSpoofDrop(ctx);
+        Ops.recordLateralProbe(ctx, lat_cid);
+        return false;
+    }
+
+    if (!stampAuthenticSourceMac(pkt, Ops.localCid(ctx))) return false;
+    Ops.recordTx(ctx, pkt.len);
+    return true;
+}
+
+const GuestInspectOps = struct {
+    pub const Ctx = *guest_mod.Guest;
+
+    pub fn isRouter(g: Ctx) bool {
+        return g.isNetRouter();
+    }
+    pub fn assignedIp(g: Ctx) u32 {
+        return g.getNetAssignedIpv4();
+    }
+    pub fn childGw(g: Ctx) u32 {
+        return g.getNetGatewayIpv4();
+    }
+    pub fn parentIp(g: Ctx) u32 {
+        if (g.acquireParent()) |p| {
+            defer p.releaseRef();
+            return p.getNetAssignedIpv4();
+        }
+        return 0;
+    }
+    pub fn localCid(g: Ctx) usize {
+        return g.local_cid;
+    }
+    pub fn upstreamCid(g: Ctx) usize {
+        return g.getNetUpstreamCid();
+    }
+    pub fn allowedPortsPtr(
+        g: Ctx,
+    ) *const [guest_mod.MAX_ALLOWED_GW_PORTS]u16 {
+        return &g.net_allowed_gw_ports;
+    }
+    pub fn allowedPortCountPtr(g: Ctx) *const u8 {
+        return &g.net_allowed_gw_port_count;
+    }
+    pub fn findDirectSiblingByIp(
+        g: Ctx,
+        dst_be: u32,
+    ) policy.DirectSiblingMatch {
+        const p = g.acquireParent() orelse return .none;
         defer p.releaseRef();
         const s = p.tree_lock.lock();
         defer p.tree_lock.unlock(s);
+        const self_up = g.getNetUpstreamCid();
         var it = p.children.start;
         while (it) |node| : (it = node.next) {
             const sib = node.contents;
-            if (sib == g or sib.loadState() != .valid) continue;
-            const sib_ip = sib.getNetAssignedIpv4();
-            if (sib_ip != 0 and sib_ip == dst_be) {
-                if (sib.local_cid == g.getNetUpstreamCid() or
-                    sib.getNetUpstreamCid() == g.local_cid)
-                {
-                    return null;
-                }
-                return sib.local_cid;
-            }
+            const res = policy.classifyDirectSiblingEntry(
+                sib == g,
+                sib.loadState() == .valid,
+                sib.getNetAssignedIpv4(),
+                dst_be,
+                g.local_cid,
+                self_up,
+                sib.local_cid,
+                sib.getNetUpstreamCid(),
+            );
+            if (res != .none) return res;
         }
+        return .none;
     }
-
-    // 2. Fallback: same bridge subnet probe aimed at an unassigned peer IP.
-    if (!isSameBridgeSubnet(g, dst_ip)) return null;
-    if (dst_ip[3] == 255) return null;
-    const cand_cid: usize = dst_ip[3];
-    if (cand_cid < guest_mod.CID_FIRST_CHILD) return null;
-    if (cand_cid == g.local_cid or cand_cid == g.getNetUpstreamCid()) {
-        return null;
-    }
-    if (g.acquireParent()) |p| {
+    pub fn peerUpstreamIsSelf(g: Ctx, cand_cid: usize) bool {
+        const p = g.acquireParent() orelse return false;
         defer p.releaseRef();
-        if (p.acquireGuestByCid(cand_cid)) |peer| {
-            defer peer.releaseRef();
-            if (peer.getNetUpstreamCid() == g.local_cid) return null;
-        }
+        const peer = p.acquireGuestByCid(cand_cid) orelse return false;
+        defer peer.releaseRef();
+        return peer.getNetUpstreamCid() == g.local_cid;
     }
-    return cand_cid;
-}
+    pub fn trapSpoof(g: Ctx, subcode: u32, detail: usize) void {
+        guest_mod.tripwire_mod.recordSpoofDrop(g);
+        guest_mod.tripwire_mod.recordSecurityTrap(
+            g,
+            .l2_frame_spoof,
+            subcode,
+            detail,
+            false,
+        );
+    }
+    pub fn trapUpwardProbe(g: Ctx, port: u16) void {
+        guest_mod.tripwire_mod.recordUpwardSynProbe(g);
+        guest_mod.tripwire_mod.recordSpoofDrop(g);
+        guest_mod.tripwire_mod.recordSecurityTrap(
+            g,
+            .upward_port_probe,
+            port,
+            port,
+            false,
+        );
+    }
+    pub fn recordSpoofDrop(g: Ctx) void {
+        guest_mod.tripwire_mod.recordSpoofDrop(g);
+    }
+    pub fn recordLateralProbe(g: Ctx, lat_cid: usize) void {
+        guest_mod.tripwire_mod.recordLateralProbe(g, lat_cid);
+    }
+    pub fn recordTx(g: Ctx, byte_len: usize) void {
+        guest_mod.tripwire_mod.recordGuestTx(g, byte_len);
+    }
+};
 
 /// Returns the unauthorized target sibling CID if `raw` is a child ARP request
 /// or reply, or same-subnet IPv4 probe aimed at a non-router sibling.
@@ -255,107 +283,7 @@ pub fn detectUnauthorizedLateralCid(
     g: *guest_mod.Guest,
     raw: []const u8,
 ) ?usize {
-    if (raw.len < ETH_HEADER_LEN) return null;
-    const eth_type = readBeU16(raw, ETH_TYPE_OFFSET);
-    if (eth_type == ETH_TYPE_ARP and raw.len >= ARP_FULL_LEN) {
-        const oper = readBeU16(raw, ARP_OPER_OFFSET);
-        if (oper != ARP_OPER_REQUEST and oper != ARP_OPER_REPLY) return null;
-        return isSiblingSubnetPeer(
-            g,
-            raw[ARP_TPA_OFFSET .. ARP_TPA_OFFSET + 4],
-        );
-    }
-    if (eth_type == ETH_TYPE_IPV4 and
-        raw.len >= ETH_HEADER_LEN + IPV4_MIN_HDR_LEN and
-        (raw[ETH_HEADER_LEN] >> 4) == 4)
-    {
-        return isSiblingSubnetPeer(g, raw[IPV4_DST_OFFSET..IPV4_DST_END]);
-    }
-    return null;
-}
-
-fn isDhcpClientRequest(raw: []const u8, ihl: usize) bool {
-    if (raw[IPV4_PROTO_OFFSET] != IP_PROTO_UDP) return false;
-    const udp_off = ETH_HEADER_LEN + ihl;
-    if (raw.len < udp_off + UDP_MIN_LEN) return false;
-    const sport = readBeU16(raw, udp_off);
-    const dport = readBeU16(raw, udp_off + 2);
-    return sport == PORT_BOOTP_CLIENT and dport == PORT_BOOTP_SERVER;
-}
-
-fn validateChildArp(g: *guest_mod.Guest, raw: []const u8) bool {
-    if (raw.len < ARP_FULL_LEN or
-        readBeU16(raw, ARP_HTYPE_OFFSET) != 1 or
-        readBeU16(raw, ARP_PTYPE_OFFSET) != ETH_TYPE_IPV4 or
-        raw[ARP_HLEN_OFFSET] != 6 or
-        raw[ARP_PLEN_OFFSET] != 4)
-    {
-        trapSpoof(g, ETH_TYPE_ARP, raw.len);
-        return false;
-    }
-    const oper = readBeU16(raw, ARP_OPER_OFFSET);
-    if (oper != ARP_OPER_REQUEST and oper != ARP_OPER_REPLY) {
-        trapSpoof(g, ETH_TYPE_ARP, oper);
-        return false;
-    }
-    if (!g.isNetRouter()) {
-        const assigned = g.getNetAssignedIpv4();
-        const spa = readBeU32(raw, ARP_SPA_OFFSET);
-        const dad_ok = (oper == ARP_OPER_REQUEST and spa == 0);
-        if ((assigned == 0 and !dad_ok) or
-            (assigned != 0 and spa != assigned and !dad_ok))
-        {
-            trapSpoof(g, ETH_TYPE_ARP, spa);
-            return false;
-        }
-    }
-    return true;
-}
-
-fn validateChildIpv4(g: *guest_mod.Guest, raw: []const u8) bool {
-    if (raw.len < ETH_HEADER_LEN + IPV4_MIN_HDR_LEN or
-        (raw[ETH_HEADER_LEN] >> 4) != 4)
-    {
-        trapSpoof(g, ETH_TYPE_IPV4, raw.len);
-        return false;
-    }
-    const ihl = @as(usize, raw[ETH_HEADER_LEN] & IPV4_IHL_WORDS_MASK) * 4;
-    if (ihl < IPV4_MIN_HDR_LEN or raw.len < ETH_HEADER_LEN + ihl) {
-        trapSpoof(g, ETH_TYPE_IPV4, ihl);
-        return false;
-    }
-    const tot_len = readBeU16(raw, IPV4_TOTLEN_OFFSET);
-    if (tot_len < ihl or ETH_HEADER_LEN + tot_len > raw.len) {
-        trapSpoof(g, ETH_TYPE_IPV4, tot_len);
-        return false;
-    }
-    const eff_raw = raw[0..@min(raw.len, ETH_HEADER_LEN + tot_len)];
-    if (!g.isNetRouter()) {
-        const assigned = g.getNetAssignedIpv4();
-        const src_ip = readBeU32(eff_raw, IPV4_SRC_OFFSET);
-        const dst_ip = readBeU32(eff_raw, IPV4_DST_OFFSET);
-        const dhcp_ok = src_ip == 0 and dst_ip == 0xffff_ffff and
-            isDhcpClientRequest(eff_raw, ihl);
-        if ((assigned == 0 and !dhcp_ok) or
-            (assigned != 0 and src_ip != assigned and !dhcp_ok))
-        {
-            trapSpoof(g, ETH_TYPE_IPV4, src_ip);
-            return false;
-        }
-    }
-    const chk = checkGatewayTransportAndFrag(g, eff_raw, ihl);
-    switch (chk.action) {
-        .allow => {},
-        .drop_frag => {
-            guest_mod.tripwire_mod.recordSpoofDrop(g);
-            return false;
-        },
-        .trap_probe => {
-            trapUpwardProbe(g, chk.port);
-            return false;
-        },
-    }
-    return true;
+    return detectUnauthorizedLateralCidWith(GuestInspectOps, g, raw);
 }
 
 /// Validates and stamps authentic source MAC and ARP SHA in-place on `pkt`.
@@ -363,37 +291,11 @@ pub fn sanitizeUpwardChildFrameInPlace(
     g: *guest_mod.Guest,
     pkt: []u8,
 ) bool {
-    if (pkt.len < ETH_HEADER_LEN or pkt.len > guest_mod.MAX_PACKET_LEN) {
-        return false;
-    }
-    const eth_type = readBeU16(pkt, ETH_TYPE_OFFSET);
-    if (eth_type == ETH_TYPE_ARP) {
-        if (!validateChildArp(g, pkt)) return false;
-    } else if (eth_type == ETH_TYPE_IPV4) {
-        if (!validateChildIpv4(g, pkt)) return false;
-    } else {
-        trapSpoof(g, eth_type, pkt.len);
-        return false;
-    }
-
-    if (detectUnauthorizedLateralCid(g, pkt)) |lat_cid| {
-        guest_mod.tripwire_mod.recordSpoofDrop(g);
-        guest_mod.tripwire_mod.recordLateralProbe(g, lat_cid);
-        return false;
-    }
-
-    const hi: u8 = @intCast((g.local_cid >> 8) & BYTE_MASK);
-    const lo: u8 = @intCast(g.local_cid & BYTE_MASK);
-    const mac = [6]u8{ LOCAL_ADMIN_MAC_PREFIX, 0, 0, 0, hi, lo };
-    @memcpy(pkt[ETH_SRC_MAC_OFFSET .. ETH_SRC_MAC_OFFSET + 6], &mac);
-    if (eth_type == ETH_TYPE_ARP) {
-        @memcpy(pkt[ARP_SHA_OFFSET .. ARP_SHA_OFFSET + 6], &mac);
-    }
-    guest_mod.tripwire_mod.recordGuestTx(g, pkt.len);
-    return true;
+    return sanitizeUpwardChildFrameWith(GuestInspectOps, g, pkt);
 }
 
 test "guest/net/inspect: lateral probe, IPv6 drop, fragment, & IP bind" {
+    _ = policy;
     std.testing.refAllDecls(@This());
     const t = std.testing;
     const physmem = @import("../../physmem.zig");

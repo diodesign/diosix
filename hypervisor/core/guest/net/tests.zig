@@ -240,7 +240,7 @@ test "DSX-075: ARP reply/unassigned IP, tot_len=0, CID>=255, MAC & ports" {
     scheduler.init();
     scheduler.initCpu();
     quota_mod.resetGuestManagerForTest();
-    var phys = try physmem.initForTest(t.allocator, 256);
+    var phys = try physmem.initForTest(t.allocator, 512);
     defer phys.deinit();
 
     const parent = try guest_mod.createGuest(
@@ -456,4 +456,42 @@ test "GAP-114: strict parent-child-only VirtIO-vsock isolation" {
     hdr.dst_cid = c1.local_cid;
     try t.expect(!net.routeVsockPacket(&root.vsock, &hdr, "no"));
     try t.expect(!net.routeVsockPacket(&c2.vsock, &hdr, "no"));
+}
+
+test "guest/net: broadcast pagination >64 children drops zero guests" {
+    const t = std.testing;
+    scheduler.init();
+    scheduler.initCpu();
+    quota_mod.resetGuestManagerForTest();
+    var phys = try physmem.initForTest(t.allocator, 512);
+    defer phys.deinit();
+    const a = t.allocator;
+    const mk = guest_mod.createGuest;
+    const p = try mk(a, true, true, null, 0, 0, 0, .riscv64);
+    defer p.deinit();
+    var kids: [67]*guest_mod.Guest = undefined;
+    var created: usize = 0;
+    defer for (kids[0..created]) |k| k.deinit();
+    for (&kids) |*slot| {
+        slot.* = try mk(a, false, false, p, 0, 0, 0, .riscv64);
+        created += 1;
+    }
+    var arp: [42]u8 = @splat(0);
+    @memset(arp[0..6], 0xff);
+    arp[12] = 0x08;
+    arp[13] = 0x06;
+    arp[15] = 1;
+    arp[16] = 0x08;
+    arp[18] = 6;
+    arp[19] = 4;
+    arp[21] = 1;
+    try t.expect(net.routeEthernetFrameOnPort(p, &arp, 0, .downstream_switch));
+    for (kids) |k| {
+        try t.expectEqual(@as(usize, 1), k.net_rx.getCount());
+        k.net_rx.clear();
+    }
+    kids[0].setNetRouter(true);
+    for (kids[1..]) |k| k.setNetUpstreamCid(kids[0].local_cid);
+    try t.expect(net.routeEthernetFrameOnPort(kids[0], &arp, 0, .upstream_nic));
+    for (kids[1..]) |k| try t.expectEqual(@as(usize, 1), k.net_rx.getCount());
 }
