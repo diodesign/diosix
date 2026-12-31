@@ -6,10 +6,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const atomic = @import("atomic.zig");
+const hal = @import("hal.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const debug = @import("debug.zig");
 const dt = @import("dt.zig");
 const pcore = @import("pcore.zig");
+const window = @import("physmem/window.zig");
 
 pub const buddy = @import("physmem/buddy.zig");
 pub const discovery = @import("physmem/discovery.zig");
@@ -18,8 +20,10 @@ pub const regions_mod = @import("physmem/regions.zig");
 pub extern const __hypervisor_start: u8;
 pub extern const __hypervisor_end: u8;
 
-pub var test_hv_start = if (builtin.is_test) @as(usize, 0x80000000) else 0;
-pub var test_hv_end = if (builtin.is_test) @as(usize, 0x80010000) else 0;
+pub var test_hv_start: usize =
+    if (builtin.is_test or hal.backend == .proof) 0x80000000 else 0;
+pub var test_hv_end: usize =
+    if (builtin.is_test or hal.backend == .proof) 0x80010000 else 0;
 
 pub const PageSize: usize = 0x1000; // 4 KiB pages.
 pub const PhysMemError = error{ NoRAMFound, OutOfMemory };
@@ -27,9 +31,9 @@ pub const Region = regions_mod.Region;
 
 pub const PageFlags = buddy.PageFlags;
 pub const PageDescriptor = buddy.PageDescriptor;
-pub const max_regions = 16;
-pub const max_reserved_regions = 64;
-pub const max_order: u8 = 20; // Up to 2^19 pages = 2 GiB contiguous.
+pub const max_regions: usize = if (hal.backend == .proof) 4 else 16;
+pub const max_reserved_regions: usize = if (hal.backend == .proof) 4 else 64;
+pub const max_order: u8 = if (hal.backend == .proof) 2 else 20;
 const PageStackNode = struct { next: ?*PageStackNode };
 const DYN_SLAB_OVERHEAD: usize = 64 * 1024;
 
@@ -160,7 +164,13 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
     phys_mem_state.free_lists = @splat(null);
     @atomicStore(usize, &phys_mem_state.free_pages, 0, .release);
 
-    const meta_sz = phys_mem_state.total_pages * @sizeOf(PageDescriptor);
+    const max_alignable = std.math.maxInt(usize) - (PageSize - 1);
+    const meta_sz = std.math.mul(
+        usize,
+        phys_mem_state.total_pages,
+        @sizeOf(PageDescriptor),
+    ) catch return PhysMemError.OutOfMemory;
+    if (meta_sz > max_alignable) return PhysMemError.OutOfMemory;
     const meta_aligned_sz = std.mem.alignForward(usize, meta_sz, PageSize);
     phys_mem_state.meta_bytes = meta_aligned_sz;
     phys_mem_state.rootvm_bytes = if (rootvm_region) |rvm| rvm.size else 0;
@@ -187,7 +197,10 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
         0;
     const per_dyn = pcore.DYNAMIC_CORE_STACK_SIZE +
         pcore.DYNAMIC_CORE_HEAP_SIZE + DYN_SLAB_OVERHEAD;
-    const dyn_sz = std.mem.alignForward(usize, extra_cpus * per_dyn, PageSize);
+    const dyn_raw = std.math.mul(usize, extra_cpus, per_dyn) catch
+        return PhysMemError.OutOfMemory;
+    if (dyn_raw > max_alignable) return PhysMemError.OutOfMemory;
+    const dyn_sz = std.mem.alignForward(usize, dyn_raw, PageSize);
     const dyn_phys = discovery.placeMmodeBlockLocked(
         active,
         meta_reg.end(),
@@ -213,9 +226,14 @@ pub fn init(device_tree: *dt.DeviceTree, rootvm_region: ?Region) !void {
     };
 
     if (meta_phys != 0) {
-        const meta_ptr: [*]PageDescriptor = @ptrFromInt(meta_phys);
-        phys_mem_state.metadata = meta_ptr[0..phys_mem_state.total_pages];
-        @memset(std.mem.sliceAsBytes(phys_mem_state.metadata), 0);
+        if (comptime hal.backend == .proof) {
+            phys_mem_state.metadata =
+                window.proof.buddyAllocMeta(phys_mem_state.total_pages);
+        } else {
+            const meta_ptr: [*]PageDescriptor = @ptrFromInt(meta_phys);
+            phys_mem_state.metadata = meta_ptr[0..phys_mem_state.total_pages];
+            @memset(std.mem.sliceAsBytes(phys_mem_state.metadata), 0);
+        }
     }
 
     const reserved =
@@ -258,16 +276,41 @@ const BuddyHooks = struct {
     pub const max_order: u8 = @import("physmem.zig").max_order;
 
     pub fn readNext(addr: usize) ?usize {
+        if (comptime hal.backend == .proof) {
+            return window.proof.buddyReadNext(
+                addr,
+                phys_mem_state.ram_base,
+                phys_mem_state.total_pages,
+            );
+        }
         const node: *const PageStackNode = @ptrFromInt(addr);
         return if (node.next) |n| @intFromPtr(n) else null;
     }
 
     pub fn writeNext(addr: usize, next: ?usize) void {
+        if (comptime hal.backend == .proof) {
+            window.proof.buddyWriteNext(
+                addr,
+                next,
+                phys_mem_state.ram_base,
+                phys_mem_state.total_pages,
+            );
+            return;
+        }
         const node: *PageStackNode = @ptrFromInt(addr);
         node.next = if (next) |n| @ptrFromInt(n) else null;
     }
 
     pub fn zeroBlock(addr: usize, order: u8) void {
+        if (comptime hal.backend == .proof) {
+            window.proof.buddyZeroBlock(
+                addr,
+                order,
+                phys_mem_state.ram_base,
+                phys_mem_state.total_pages,
+            );
+            return;
+        }
         const block_bytes = buddy.bytesForOrder(order, PageSize) orelse return;
         std.crypto.secureZero(
             u8,
@@ -280,6 +323,10 @@ const BuddyHooks = struct {
     }
 
     pub fn onRefUnderflow(addr: usize) void {
+        if (comptime hal.backend == .proof) {
+            window.proof.buddyOnRefUnderflow();
+            return;
+        }
         debug.printf(
             "WARN: Refcount underflow avoided for HPA 0x{x}\n",
             .{addr},

@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cov_model = @import("../model.zig");
+const graph = @import("../graph.zig");
 const feat_model = @import("../../model.zig");
 const proofs = @import("../../proofs.zig");
 const ast = @import("../../proofs/ast.zig");
@@ -187,6 +188,96 @@ pub fn validateBoundaries(
     }
 
     return .{ .ids = ids, .index_by_id = index_by_id, .stats = stats };
+}
+
+/// Collects all `.proved_bounded` / `.proved_inductive` paths and their
+/// dispositions in `files`.
+pub fn collectProvedFiles(
+    arena: Allocator,
+    files: []const cov_model.FileEntry,
+) !StrMap(cov_model.Disposition) {
+    var out: StrMap(cov_model.Disposition) = .empty;
+    for (files) |ce| {
+        if (ce.disposition == .proved_bounded or
+            ce.disposition == .proved_inductive)
+        {
+            try out.put(arena, ce.path, ce.disposition);
+        }
+    }
+    return out;
+}
+
+/// Returns true iff `entry.path` is a pure re-export barrel whose direct
+/// re-exported targets are all proved in `proved_files` (with
+/// `.proved_inductive` required for every target when `entry.disposition` is
+/// `.proved_inductive`), and `reached` hits at least one file transitively
+/// re-exported through `entry.path`.
+pub fn isPureBarrelCoveredByProof(
+    arena: Allocator,
+    ast_cache: *graph.AstCache,
+    layout: LayoutRoots,
+    proofs_root: []const u8,
+    pe: ProofEntry,
+    entry: cov_model.FileEntry,
+    proved_files: *const StrMap(cov_model.Disposition),
+    reached: *const StrMap(void),
+) !bool {
+    var resolver: graph.resolve.Resolver = .{
+        .arena = arena,
+        .cache = ast_cache,
+        .layout = layout,
+        .proofs_root = proofs_root,
+        .proof_deps = pe.imports,
+    };
+    const targets = (try resolver.pureReexportTargets(entry.path)) orelse
+        return false;
+    for (targets) |target| {
+        const disp = proved_files.get(target) orelse return false;
+        if (entry.disposition == .proved_inductive and
+            disp != .proved_inductive)
+        {
+            return false;
+        }
+    }
+    return resolver.reachesViaExports(entry.path, reached);
+}
+
+/// Validates that `entry.path` is reached by proof `pe` (or covered as a pure
+/// re-export barrel whose submodules are all proved), merging external symbol
+/// refs into `combined_refs`.
+pub fn checkProofCoverageForFile(
+    arena: Allocator,
+    ast_cache: *graph.AstCache,
+    layout: LayoutRoots,
+    proofs_root: []const u8,
+    pe: ProofEntry,
+    entry: cov_model.FileEntry,
+    proved_files: *const StrMap(cov_model.Disposition),
+    pr: graph.ProofReachResult,
+    combined_refs: *StrMap(void),
+    s: Sink,
+) !void {
+    if (!pr.reached.contains(entry.path)) {
+        const ok = entry.pure_types and try isPureBarrelCoveredByProof(
+            arena,
+            ast_cache,
+            layout,
+            proofs_root,
+            pe,
+            entry,
+            proved_files,
+            &pr.reached,
+        );
+        if (!ok) {
+            try s.fail(
+                "proof '{s}' does not reach '{s}'",
+                .{ pe.id, entry.path },
+            );
+        }
+    } else if (pr.ext_refs.get(entry.path)) |refs| {
+        var it = refs.keyIterator();
+        while (it.next()) |k| try combined_refs.put(arena, k.*, {});
+    }
 }
 
 test {

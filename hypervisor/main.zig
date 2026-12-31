@@ -50,7 +50,6 @@ comptime {
     }
 }
 
-pub var global_root_vm: ?*guest.Guest = null;
 var dyn_slab_heap = alloc_mod.HeapAllocator{
     .first = undefined,
     .free_size = 0,

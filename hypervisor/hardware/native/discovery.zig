@@ -55,42 +55,50 @@ pub const DEFAULT_HOST_HARDWARE = HostHardware{
     .test_device_base = DEFAULT_TEST_BASE,
 };
 
-pub fn probe(fdt_paddr: usize) HostHardware {
-    const hw = blk: {
-        if (fdt_paddr == 0) {
-            break :blk DEFAULT_HOST_HARDWARE;
-        }
+comptime {
+    std.debug.assert(
+        fdt.MAX_MMIO_REGIONS == sv39x4.policy.MAX_HOST_MMIO_REGIONS,
+    );
+}
 
-        const dtb_ptr = @as([*]const u8, @ptrFromInt(fdt_paddr));
-        const info = fdt.parseHardwareInfo(dtb_ptr) catch {
-            break :blk DEFAULT_HOST_HARDWARE;
-        };
+/// Clamps an MMIO region count to the shared FDT and Stage-2 policy capacity.
+pub fn clampRegionCount(raw: usize) usize {
+    const cap: usize = @min(
+        fdt.MAX_MMIO_REGIONS,
+        sv39x4.policy.MAX_HOST_MMIO_REGIONS,
+    );
+    return @min(raw, cap);
+}
 
-        break :blk HostHardware{
-            .ram_base = info.ram_base,
-            .ram_size = info.ram_size,
-            .uart_base = info.uart_base,
-            .uart_size = info.uart_size,
-            .uart_reg_shift = info.uart_reg_shift,
-            .uart_reg_io_width = info.uart_reg_io_width,
-            .uart_is_sifive = info.uart_is_sifive,
-            .clint_base = info.clint_base,
-            .clint_size = info.clint_size,
-            .plic_base = info.plic_base,
-            .plic_size = info.plic_size,
-            .plic_s_ctx_bitmap = info.plic_s_ctx_bitmap,
-            .plic_ctx_map_valid = info.plic_ctx_map_valid,
-            .test_device_base = info.test_device_base,
-            .test_device_size = info.test_device_size,
-            .iommu_base = info.iommu_base,
-            .iommu_size = info.iommu_size,
-            .mmio_allowlist = info.mmio_allowlist,
-            .mmio_allowlist_count = info.mmio_allowlist_count,
-            .mmio_denylist = info.mmio_denylist,
-            .mmio_denylist_count = info.mmio_denylist_count,
-        };
+/// Converts parsed FDT `SystemHardwareInfo` into a `HostHardware` record.
+pub fn fromHardwareInfo(info: fdt.SystemHardwareInfo) HostHardware {
+    return HostHardware{
+        .ram_base = info.ram_base,
+        .ram_size = info.ram_size,
+        .uart_base = info.uart_base,
+        .uart_size = info.uart_size,
+        .uart_reg_shift = info.uart_reg_shift,
+        .uart_reg_io_width = info.uart_reg_io_width,
+        .uart_is_sifive = info.uart_is_sifive,
+        .clint_base = info.clint_base,
+        .clint_size = info.clint_size,
+        .plic_base = info.plic_base,
+        .plic_size = info.plic_size,
+        .plic_s_ctx_bitmap = info.plic_s_ctx_bitmap,
+        .plic_ctx_map_valid = info.plic_ctx_map_valid,
+        .test_device_base = info.test_device_base,
+        .test_device_size = info.test_device_size,
+        .iommu_base = info.iommu_base,
+        .iommu_size = info.iommu_size,
+        .mmio_allowlist = info.mmio_allowlist,
+        .mmio_allowlist_count = info.mmio_allowlist_count,
+        .mmio_denylist = info.mmio_denylist,
+        .mmio_denylist_count = info.mmio_denylist_count,
     };
+}
 
+/// Publishes discovered hardware bases and Stage-2 MMIO/PLIC shielding tables.
+pub fn applyHostHardware(hw: HostHardware) HostHardware {
     if (hw.clint_base) |c| clint.init(c);
 
     riscv.uart_base = hw.uart_base;
@@ -109,10 +117,7 @@ pub fn probe(fdt_paddr: usize) HostHardware {
 
     var sv_regions: [sv39x4.policy.MAX_HOST_MMIO_REGIONS]sv39x4.MmioRegion =
         undefined;
-    const count: usize = @min(
-        hw.mmio_allowlist_count,
-        sv39x4.policy.MAX_HOST_MMIO_REGIONS,
-    );
+    const count = clampRegionCount(hw.mmio_allowlist_count);
     for (0..count) |i| {
         sv_regions[i] = .{
             .base = hw.mmio_allowlist[i].base,
@@ -120,10 +125,7 @@ pub fn probe(fdt_paddr: usize) HostHardware {
         };
     }
     sv39x4.policy.setHostMmioAllowlist(sv_regions[0..count]);
-    const deny_cnt: usize = @min(
-        hw.mmio_denylist_count,
-        sv39x4.policy.MAX_HOST_MMIO_REGIONS,
-    );
+    const deny_cnt = clampRegionCount(hw.mmio_denylist_count);
     for (0..deny_cnt) |i| {
         sv_regions[i] = .{
             .base = hw.mmio_denylist[i].base,
@@ -137,6 +139,27 @@ pub fn probe(fdt_paddr: usize) HostHardware {
         sv39x4.policy.resetHostPlicContextMap();
     }
     return hw;
+}
+
+/// Probes an optional FDT byte pointer directly, falling back fail-closed to
+/// `DEFAULT_HOST_HARDWARE` when null or malformed.
+pub fn probeFromPointer(dtb_ptr: ?[*]const u8) HostHardware {
+    const hw = blk: {
+        const ptr = dtb_ptr orelse break :blk DEFAULT_HOST_HARDWARE;
+        const info = fdt.parseHardwareInfo(ptr) catch {
+            break :blk DEFAULT_HOST_HARDWARE;
+        };
+        break :blk fromHardwareInfo(info);
+    };
+    return applyHostHardware(hw);
+}
+
+pub fn probe(fdt_paddr: usize) HostHardware {
+    const dtb_ptr: ?[*]const u8 = if (fdt_paddr == 0)
+        null
+    else
+        @ptrFromInt(fdt_paddr);
+    return probeFromPointer(dtb_ptr);
 }
 
 test "discovery probe fallback on null FDT address" {

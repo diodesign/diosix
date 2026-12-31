@@ -143,9 +143,7 @@ pub const GuestSpace = struct {
         if (saved_paging) |*p| p.deinit();
         if (saved_pmp) |*p| p.deinit();
         if (saved_pages > 0) {
-            for (0..saved_pages) |i| {
-                physmem.decrementPageRef(saved_hpa + (i * physmem.PageSize));
-            }
+            mapping.releaseBlockPages(saved_hpa, saved_pages);
         }
     }
 
@@ -447,7 +445,7 @@ test "GuestSpace translation, PMP fallback shielding, and deinit shootdown" {
     );
     defer pmp_space.deinit();
     try testing.expectEqual(.pmp_fallback, pmp_space.mode);
-    for (pmp_space.pmp_config.?.regions.items) |r| {
+    for (pmp_space.pmp_config.?.slice()) |r| {
         try testing.expect(r.size != ALL_PHYSICAL_MEMORY);
     }
 }

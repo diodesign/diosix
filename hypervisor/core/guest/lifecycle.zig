@@ -20,26 +20,24 @@ const GuestState = guest_mod.GuestState;
 const TargetArch = guest_mod.TargetArch;
 
 pub var active_guest_count = std.atomic.Value(usize).init(0);
+pub var global_root_vm: ?*Guest = null;
 
 pub fn getActiveGuestCount() usize {
     return active_guest_count.load(.acquire);
 }
 
 pub fn loadGlobalRootVm() ?*Guest {
-    const main = @import("../../main.zig");
-    return @atomicLoad(?*Guest, &main.global_root_vm, .acquire);
+    return @atomicLoad(?*Guest, &global_root_vm, .acquire);
 }
 
 pub fn storeGlobalRootVm(val: ?*Guest) void {
-    const main = @import("../../main.zig");
-    @atomicStore(?*Guest, &main.global_root_vm, val, .release);
+    @atomicStore(?*Guest, &global_root_vm, val, .release);
 }
 
 pub fn casGlobalRootVm(expected: ?*Guest, replacement: ?*Guest) bool {
-    const main = @import("../../main.zig");
     return @cmpxchgStrong(
         ?*Guest,
-        &main.global_root_vm,
+        &global_root_vm,
         expected,
         replacement,
         .acq_rel,

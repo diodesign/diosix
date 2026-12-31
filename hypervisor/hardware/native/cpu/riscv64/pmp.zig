@@ -44,18 +44,18 @@ pub fn applyRegions(
 }
 
 pub const PMPConfig = struct {
-    regions: std.ArrayList(Region),
-    allocator: std.mem.Allocator,
+    entries: [MAX_REGIONS]Region =
+        @splat(.{ .base = 0, .size = 0, .flags = 0 }),
+    count: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator) !PMPConfig {
-        return PMPConfig{
-            .regions = std.ArrayList(Region).empty,
-            .allocator = allocator,
-        };
+    pub fn init(_: std.mem.Allocator) !PMPConfig {
+        return .{};
     }
 
-    pub fn deinit(self: *PMPConfig) void {
-        self.regions.deinit(self.allocator);
+    pub fn deinit(_: *PMPConfig) void {}
+
+    pub fn slice(self: *const PMPConfig) []const Region {
+        return self.entries[0..self.count];
     }
 
     pub fn addRegion(
@@ -64,21 +64,22 @@ pub const PMPConfig = struct {
         size: usize,
         flags: u8,
     ) !void {
-        if (self.regions.items.len >= MAX_REGIONS) {
+        if (self.count >= MAX_REGIONS) {
             return PMPError.TooManyRegions;
         }
         try encode.validateRegion(base, size, flags);
-        try self.regions.append(self.allocator, .{
+        self.entries[self.count] = .{
             .base = base,
             .size = size,
             .flags = flags,
-        });
+        };
+        self.count += 1;
     }
 
     /// Applies this PMP configuration to the current physical core with a
     /// trailing NAPOT deny-all entry and `sfence.vma`.
     pub fn apply(self: *PMPConfig) void {
-        applyRegions(self.regions.items, true, true);
+        applyRegions(self.slice(), true, true);
     }
 };
 
@@ -94,7 +95,7 @@ test "PMP configuration regions, capacity limits, and HAL shadow apply" {
     var config = try PMPConfig.init(testing.allocator);
     defer config.deinit();
 
-    try testing.expectEqual(@as(usize, 0), config.regions.items.len);
+    try testing.expectEqual(@as(usize, 0), config.slice().len);
 
     var i: usize = 0;
     while (i < MAX_REGIONS) : (i += 1) {
@@ -105,13 +106,13 @@ test "PMP configuration regions, capacity limits, and HAL shadow apply" {
         );
     }
 
-    try testing.expectEqual(MAX_REGIONS, config.regions.items.len);
+    try testing.expectEqual(MAX_REGIONS, config.slice().len);
     try testing.expectError(
         error.TooManyRegions,
         config.addRegion(0x9000_0000, 0x10_0000, PMPAccess.rwx),
     );
 
-    const reg0 = config.regions.items[0];
+    const reg0 = config.slice()[0];
     try testing.expectEqual(@as(usize, 0x8000_0000), reg0.base);
     try testing.expectEqual(@as(usize, 0x10_0000), reg0.size);
     try testing.expectEqual(PMPAccess.rwx, reg0.flags);
@@ -141,7 +142,7 @@ test "PMP configuration regions, capacity limits, and HAL shadow apply" {
         align_cfg.addRegion(0x8000_0000, 0x1000, PMPAccess.write),
     );
     try align_cfg.addRegion(0, std.math.maxInt(usize), PMPAccess.rwx);
-    try testing.expectEqual(@as(usize, 1), align_cfg.regions.items.len);
+    try testing.expectEqual(@as(usize, 1), align_cfg.slice().len);
 
     align_cfg.apply();
     try testing.expect(hal.mock.pmpHasAllMemRwx());

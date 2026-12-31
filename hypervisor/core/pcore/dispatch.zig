@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const atomic = @import("../atomic.zig");
+const hal = @import("../hal.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const pmp = @import("../../hardware/native/cpu/riscv64/pmp.zig");
 const vcore = @import("../vcore.zig");
@@ -26,6 +27,7 @@ pub fn resetTestIpiCounters() void {
 }
 
 pub fn sendIpiToCpu(cpu_id: usize) void {
+    if (comptime hal.backend == .proof) return;
     if (builtin.is_test) {
         test_ipi_sent_count += 1;
         if (cpu_id < 64) {
@@ -46,6 +48,7 @@ pub fn sendIpiToCpu(cpu_id: usize) void {
 }
 
 pub fn broadcastIpi() void {
+    if (comptime hal.backend == .proof) return;
     if (builtin.is_test) {
         test_ipi_sent_count += 1;
         test_ipi_target_mask = std.math.maxInt(u64);
@@ -165,6 +168,10 @@ fn allOtherCoresFlushed(my_ctx: *riscv.CpuContext, gen: u64) bool {
 /// online non-parked harts. Callers must NOT hold `GuestSpace.lock` or any
 /// spinlock that a remote hart could contend on before returning from M-mode.
 pub fn invalidateRemoteStage2Tlbs() void {
+    if (comptime hal.backend == .proof) {
+        hal.notifyRemoteStage2Shootdown();
+        return;
+    }
     var lock_flags: usize = 0;
     while (true) {
         serviceLocalStage2Shootdown();
@@ -229,6 +236,7 @@ pub fn hasIdleOtherCore() bool {
 }
 
 pub fn wakeIdleCores() void {
+    if (comptime hal.backend == .proof) return;
     if (builtin.is_test) return;
     const my_hart = pcore.this().hardware_hart_id;
 

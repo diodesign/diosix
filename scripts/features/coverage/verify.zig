@@ -127,6 +127,7 @@ pub fn verifyCoverageModel(
     var reach_cache: StrMap(graph.ProofReachResult) = .empty;
 
     var seen_files: StrMap(void) = .empty;
+    const proved_files = try rules.collectProvedFiles(arena, coverage.files);
     var summary: CoverageSummary = .{ .report_path = coverage.report_path };
     var deferred_list: std.ArrayList(cov_model.DeferredItem) = .empty;
 
@@ -222,17 +223,18 @@ pub fn verifyCoverageModel(
                         try reach_cache.put(arena, cache_key, r);
                         break :blk r;
                     };
-                    if (!pr.reached.contains(entry.path)) {
-                        try s.fail(
-                            "proof '{s}' does not reach '{s}'",
-                            .{ pid, entry.path },
-                        );
-                    } else if (pr.ext_refs.get(entry.path)) |refs| {
-                        var it = refs.keyIterator();
-                        while (it.next()) |k| {
-                            try combined_refs.put(arena, k.*, {});
-                        }
-                    }
+                    try rules.checkProofCoverageForFile(
+                        arena,
+                        &ast_cache,
+                        layout,
+                        manifest.proofs_root,
+                        pe,
+                        entry,
+                        &proved_files,
+                        pr,
+                        &combined_refs,
+                        s,
+                    );
                 }
                 if (is_zig) {
                     if (try ast_cache.get(entry.path)) |tree| {

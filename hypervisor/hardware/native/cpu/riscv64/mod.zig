@@ -178,13 +178,13 @@ pub const EXT_IRQ_POLL_TICKS: u64 = 1_000; // 100 us
 pub const WATCHDOG_TICKS: u64 = 100_000_000; // 10 s
 
 // hgatp probe constants for SV39x4 (mode=8, VMID=0x3fff, dummy PPN=0x82edc).
-const HGATP_MODE_SHIFT: u6 = 60;
-const HGATP_VMID_SHIFT: u6 = 44;
-const HGATP_VMID_MASK: u64 = 0x3fff << HGATP_VMID_SHIFT;
-const HGATP_PROBE_MODE_SV39X4: u64 = 8 << HGATP_MODE_SHIFT;
-const HGATP_PROBE_PPN: u64 = 0x82edc;
-const HGATP_PROBE_BASE: u64 = HGATP_PROBE_MODE_SV39X4 | HGATP_PROBE_PPN;
-const HGATP_PROBE_VAL: u64 = HGATP_PROBE_BASE | HGATP_VMID_MASK;
+pub const HGATP_MODE_SHIFT: u6 = 60;
+pub const HGATP_VMID_SHIFT: u6 = 44;
+pub const HGATP_VMID_MASK: u64 = 0x3fff << HGATP_VMID_SHIFT;
+pub const HGATP_PROBE_MODE_SV39X4: u64 = 8 << HGATP_MODE_SHIFT;
+pub const HGATP_PROBE_PPN: u64 = 0x82edc;
+pub const HGATP_PROBE_BASE: u64 = HGATP_PROBE_MODE_SV39X4 | HGATP_PROBE_PPN;
+pub const HGATP_PROBE_VAL: u64 = HGATP_PROBE_BASE | HGATP_VMID_MASK;
 
 // Zero-sized in .native/.proof; retained in .mock for existing host tests.
 pub var test_time: if (hal.backend == .mock) u64 else u0 = 0;
@@ -249,7 +249,6 @@ pub const CpuContext = struct {
         return @atomicRmw(bool, &self.gstage_dirty, .Xchg, false, .acq_rel);
     }
 };
-
 pub const MachineState = extern struct {
     mepc: u64,
     mstatus: u64,
@@ -259,7 +258,6 @@ pub const MachineState = extern struct {
     hedeleg: u64,
     hideleg: u64,
 };
-
 pub const GuestState = extern struct {
     vsstatus: u64,
     vsie: u64,
@@ -272,17 +270,14 @@ pub const GuestState = extern struct {
     vstimecmp: u64,
     vsenvcfg: u64,
 };
-
 pub const NUM_FP_REGS: usize = 32;
 pub const NUM_VEC_REGS: usize = 32;
 pub const MAX_VLEN_BYTES: usize = 32;
 pub const VTYPE_VILL_BIT: u64 = @as(u64, 1) << 63;
-
 pub const FpState = extern struct {
     fregs: [NUM_FP_REGS]u64 = @splat(0),
     fcsr: u64 = 0,
 };
-
 pub const VectorState = extern struct {
     vregs: [NUM_VEC_REGS * MAX_VLEN_BYTES]u8 align(16) = @splat(0),
     vl: u64 = 0,
@@ -290,35 +285,23 @@ pub const VectorState = extern struct {
     vcsr: u64 = 0,
     vstart: u64 = 0,
 };
-
 comptime {
     const assert = std.debug.assert;
     assert(@sizeOf(ThreadContext) == 32 * @sizeOf(u64));
     assert(@sizeOf(CpuContext) <= 0x7f0);
-    assert(@offsetOf(MachineState, "mepc") == 0);
-    assert(@offsetOf(MachineState, "mstatus") == 8);
-    assert(@offsetOf(MachineState, "hstatus") == 16);
-    assert(@offsetOf(MachineState, "hgatp") == 24);
-    assert(@offsetOf(MachineState, "hvip") == 32);
-    assert(@offsetOf(MachineState, "hedeleg") == 40);
-    assert(@offsetOf(MachineState, "hideleg") == 48);
-    assert(@offsetOf(GuestState, "vsstatus") == 0);
-    assert(@offsetOf(GuestState, "vsie") == 8);
-    assert(@offsetOf(GuestState, "vstvec") == 16);
-    assert(@offsetOf(GuestState, "vsscratch") == 24);
-    assert(@offsetOf(GuestState, "vsepc") == 32);
-    assert(@offsetOf(GuestState, "vscause") == 40);
-    assert(@offsetOf(GuestState, "vstval") == 48);
+    for (.{
+        "mepc", "mstatus", "hstatus", "hgatp", "hvip", "hedeleg", "hideleg",
+    }, 0..) |f, i| assert(@offsetOf(MachineState, f) == i * 8);
+    for (.{
+        "vsstatus", "vsie",   "vstvec", "vsscratch", "vsepc",
+        "vscause",  "vstval", "vsatp",  "vstimecmp", "vsenvcfg",
+    }, 0..) |f, i| assert(@offsetOf(GuestState, f) == i * 8);
     assert(@offsetOf(FpState, "fregs") == 0);
     assert(@offsetOf(FpState, "fcsr") == 256);
     assert(@offsetOf(VectorState, "vregs") == 0);
-    assert(@offsetOf(VectorState, "vl") == 1024);
-    assert(@offsetOf(VectorState, "vtype") == 1032);
-    assert(@offsetOf(VectorState, "vcsr") == 1040);
-    assert(@offsetOf(VectorState, "vstart") == 1048);
-    assert(@offsetOf(GuestState, "vsatp") == 56);
-    assert(@offsetOf(GuestState, "vstimecmp") == 64);
-    assert(@offsetOf(GuestState, "vsenvcfg") == 72);
+    for (.{ "vl", "vtype", "vcsr", "vstart" }, 0..) |f, i| {
+        assert(@offsetOf(VectorState, f) == 1024 + i * 8);
+    }
 }
 
 pub inline fn getCPUContext() *CpuContext {
@@ -351,6 +334,28 @@ pub fn getCPUHeapAllocator() alloc.Allocator {
     return getCPUContext().allocator.allocator();
 }
 
+/// True iff an Sstc probe cleared STIP at `TIMER_INFINITY`, set STIP at `0`,
+/// and did not trap.
+pub fn evalSstcProbe(failed: bool, mip_clear: usize, mip_set: usize) bool {
+    return !failed and (mip_clear & MIP.STIP) == 0 and
+        (mip_set & MIP.STIP) != 0;
+}
+
+/// Validates an `hgatp` SV39x4 write/readback and extracts 14-bit VMID mask.
+pub fn evalHgatpProbe(read_hgatp: u64) error{HardwareIncompatible}!u16 {
+    if ((read_hgatp & ~HGATP_VMID_MASK) != HGATP_PROBE_BASE) {
+        return error.HardwareIncompatible;
+    }
+    return @intCast((read_hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT);
+}
+
+/// Validates that `mstatus.MPV` is writable when H-extension is present.
+pub fn evalMstatusMpvProbe(
+    mstatus_with_v: usize,
+) error{HardwareIncompatible}!void {
+    if ((mstatus_with_v & MSTATUS.MPV) == 0) return error.HardwareIncompatible;
+}
+
 pub fn auditCpuFeatures() !void {
     if (comptime hal.backend != .native) return;
 
@@ -379,10 +384,11 @@ pub fn auditCpuFeatures() !void {
         writeStimecmp(old_stimecmp);
         writeMenvcfg(old_menvcfg);
 
-        const stip_cleared = (mip_clear & MIP.STIP) == 0;
-        const stip_asserted = (mip_set & MIP.STIP) != 0;
-        riscv_supports_sstc =
-            !pcpu.probe_failed and stip_cleared and stip_asserted;
+        riscv_supports_sstc = evalSstcProbe(
+            pcpu.probe_failed,
+            mip_clear,
+            mip_set,
+        );
         if (riscv_supports_sstc) {
             writeMenvcfg(old_menvcfg | ENVCFG.STCE);
             writeStimecmp(TIMER_INFINITY);
@@ -396,24 +402,22 @@ pub fn auditCpuFeatures() !void {
         const read_hgatp = readHgatp();
         writeHgatp(initial_hgatp);
         hfenceGvma();
-        if (read_hgatp & ~HGATP_VMID_MASK != HGATP_PROBE_BASE) {
+        const vmid_max = evalHgatpProbe(read_hgatp) catch |err| {
             debug.printf(
                 "CRITICAL: hgatp write failure (wrote 0x{x}, read 0x{x})\n",
                 .{ HGATP_PROBE_VAL, read_hgatp },
             );
-            return error.HardwareIncompatible;
-        }
-        hal.setHgatpVmidMax(
-            @intCast((read_hgatp & HGATP_VMID_MASK) >> HGATP_VMID_SHIFT),
-        );
+            return err;
+        };
+        hal.setHgatpVmidMax(vmid_max);
         const initial_mstatus = readMstatus();
         writeMstatus(initial_mstatus | MSTATUS.MPV);
         const mstatus_with_v = readMstatus();
         writeMstatus(initial_mstatus);
-        if ((mstatus_with_v & MSTATUS.MPV) == 0) {
+        evalMstatusMpvProbe(mstatus_with_v) catch |err| {
             debug.printf("CRITICAL: mstatus.MPV write failure\n", .{});
-            return error.HardwareIncompatible;
-        }
+            return err;
+        };
     }
 }
 

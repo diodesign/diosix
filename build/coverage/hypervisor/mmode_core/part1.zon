@@ -98,10 +98,19 @@
     },
     .{
         .path = "hypervisor/hardware/native/discovery.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hardware platform probing and device tree discovery layer deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-discovery-apply",
+            "mmode-discovery-probe-fdt",
+            "mmode-discovery-probe-null",
+        },
+        .covered_fns = .{
+            "clampRegionCount",
+            "fromHardwareInfo",
+            "applyHostHardware",
+            "probeFromPointer",
+            "probe",
+        },
     },
     .{
         .path = "hypervisor/hardware/native/fdt.zig",
@@ -243,6 +252,10 @@
         .reason = "Device tree binary blob serializer deferred to Stage 2",
     },
     .{
+        .path = "proofs/hypervisor/hardware/native/discovery.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/hardware/native/fdt.zig",
         .disposition = .proof_harness,
     },
@@ -252,10 +265,72 @@
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/mod.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "RISC-V architecture state, CPU context layout, feature auditing, and power helpers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-riscv-mod"},
+        .covered_fns = .{
+            "sanitizeVsenvcfg",
+            "CpuContext.loadActiveVcore",
+            "CpuContext.storeActiveVcore",
+            "CpuContext.markGstageDirty",
+            "CpuContext.takeGstageDirty",
+            "getCPUContext",
+            "evalSstcProbe",
+            "evalHgatpProbe",
+            "evalMstatusMpvProbe",
+            "readTime",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "getCPUHeapBase",
+                .reason = "Reads native per-core slab base from assembly symbol hw_heap_base",
+            },
+            .{
+                .name = "getCPUHeapSize",
+                .reason = "Reads native per-core slab size from assembly symbol hw_heap_size",
+            },
+            .{
+                .name = "initCPUHeapAllocator",
+                .reason = "Initializes native slab heap; HeapAllocator.init proved in mmode-heap-alloc-init",
+            },
+            .{
+                .name = "getCPUHeapAllocator",
+                .reason = "Returns allocator backed by native per-core slab heap",
+            },
+            .{
+                .name = "auditCpuFeatures",
+                .reason = "Orchestrates live CSR trap probing and inline-asm FP/V probe; decision kernels proved in mmode-riscv-mod",
+            },
+            .{
+                .name = "getOnlineCpuCount",
+                .reason = "Delegates to SMP pcore.countOnline in native mode",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "setTimer",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "setTp",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "reboot",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "shutdown",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+            .{
+                .name = "pause",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+        },
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/mod.zig",
+        .disposition = .proof_harness,
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/csr.zig",

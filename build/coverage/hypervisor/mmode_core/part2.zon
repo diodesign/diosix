@@ -5,10 +5,28 @@
 .{
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "High-level M-mode exception and interrupt trap dispatcher deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint-dispatch"},
+        .covered_fns = .{
+            "configureTrapCsrs",
+            "initCpuFeatures",
+            "decodeIrq",
+            "isEcallCause",
+            "shouldRecoverMachineProbe",
+            "probeStepBytes",
+            "stepTrapLoop",
+            "shouldRescheduleAfterTrap",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "init",
+                .reason = "Calls extern assembly hw_xint_init before proved configureTrapCsrs",
+            },
+            .{
+                .name = "xint_handler",
+                .reason = "Top-level trap orchestrator over VirtualCore, Guest, and scheduler; decision kernels proved in mmode-xint-dispatch",
+            },
+        },
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/csr.zig",
@@ -43,7 +61,10 @@
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/exception.zig",
         .disposition = .proved_bounded,
         .proof_ids = .{"mmode-xint"},
-        .covered_fns = .{"requiredStage2Perm"},
+        .covered_fns = .{
+            "requiredStage2Perm",
+            "reflectExceptionToNativeState",
+        },
         .deferred_fns = .{
             .{
                 .name = "handleException",
@@ -51,16 +72,32 @@
             },
             .{
                 .name = "reflectExceptionToGuest",
-                .reason = "Kernel helper deferred to Stage 2",
+                .reason = "Wraps proved reflectExceptionToNativeState with VirtualCore exec_path guard",
             },
         },
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/fatal.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Fatal trap diagnostics and unrecoverable guest crash isolation deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-xint-fatal",
+            "mmode-xint-fatal-guard",
+        },
+        .covered_fns = .{
+            "classifyGuestCrash",
+            "classifyFatalTrap",
+            "enterFatalGuard",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleGuestCrash",
+                .reason = "Dispatches guest teardown, root restart, or escalation using proved classifyGuestCrash",
+            },
+            .{
+                .name = "fatalException",
+                .reason = "Orchestrates crash dump, core parking, and halt loops using proved classifyFatalTrap and enterFatalGuard",
+            },
+        },
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/fp.zig",
@@ -68,19 +105,13 @@
         .proof_ids = .{"mmode-xint"},
         .covered_fns = .{
             "hostSupportsGuestFp",
+            "hostSupportsGuestFpD",
+            "hostSupportsGuestFpFOnly",
             "hostSupportsGuestVector",
             "sanitizeGuestMstatus",
             "sanitizeGuestSstatus",
         },
         .deferred_fns = .{
-            .{
-                .name = "hostSupportsGuestFpD",
-                .reason = "Kernel helper deferred to Stage 2",
-            },
-            .{
-                .name = "hostSupportsGuestFpFOnly",
-                .reason = "Kernel helper deferred to Stage 2",
-            },
             .{
                 .name = "configureHostFpVecForTest",
                 .reason = "Test-only mock host floating-point and vector state helper deferred to Stage 2",
@@ -103,24 +134,127 @@
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/interrupt.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Asynchronous physical interrupt handling and virtual interrupt injection deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint-interrupt"},
+        .covered_fns = .{
+            "isGuestTimerArmed",
+            "classifyAsyncIrq",
+            "classifyPassthroughExtFallback",
+            "evalEmulatedTimer",
+            "evalNativeTimer",
+            "classifyBlockedVCore",
+            "injectSwiToHardware",
+            "shouldRescheduleOnTimer",
+            "shouldRescheduleOnSwi",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleInterrupt",
+                .reason = "Top-level async IRQ orchestrator over pcore, passthrough, and scheduler; decision kernels proved in mmode-xint-interrupt",
+            },
+            .{
+                .name = "checkEmulatedTimer",
+                .reason = "Wraps proved evalEmulatedTimer with VirtualCore emulated vcpu atomic offset and STIP bit",
+            },
+            .{
+                .name = "wakeExpiredBlockedVCores",
+                .reason = "Iterates pcore blocked_queue using proved classifyBlockedVCore, evalEmulatedTimer, and evalNativeTimer",
+            },
+            .{
+                .name = "handleSoftwareInterrupt",
+                .reason = "Orchestrates CLINT MSIP clear, shootdown ack, blocked queue wake, and proved injectSwiToHardware/shouldRescheduleOnSwi",
+            },
+        },
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/interrupt/external.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "External and passthrough interrupt controller routing for virtual cores deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint-external"},
+        .covered_fns = .{
+            "isPassthroughRootEligible",
+            "computeBasePhysicalMie",
+            "externalIrqMask",
+            "nextExtPollTarget",
+            "evalClearClaimedExternalIrq",
+            "evalDeliverRootExternalIrq",
+            "shouldRescheduleOnExternal",
+            "applyExternalMieAndGuestTimer",
+            "computeNextHardwareTimer",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "passthroughRootGuest",
+                .reason = "Reads global_root_vm pointer and delegates eligibility to proved isPassthroughRootEligible",
+            },
+            .{
+                .name = "basePhysicalMie",
+                .reason = "Reads global_root_vm state and delegates MIE policy to proved computeBasePhysicalMie",
+            },
+            .{
+                .name = "clearClaimedExternalIrq",
+                .reason = "Orchestrates VirtualCore/Guest VSEIP clearing around proved evalClearClaimedExternalIrq",
+            },
+            .{
+                .name = "deliverRootExternalIrq",
+                .reason = "Orchestrates VirtualCore/Guest wake and remote IPI around proved evalDeliverRootExternalIrq",
+            },
+            .{
+                .name = "handleExternalInterrupt",
+                .reason = "Orchestrates root external delivery, poll timer, and proved shouldRescheduleOnExternal",
+            },
+            .{
+                .name = "programHardwareTimerAndMie",
+                .reason = "Orchestrates blocked-queue timer scan around proved applyExternalMieAndGuestTimer and computeNextHardwareTimer",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/interrupt/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/xint/state.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Virtual core hardware state synchronization and physical core idle loop deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-xint-state"},
+        .covered_fns = .{
+            "prepareCorePark",
+            "saveNativeStateFromHardware",
+            "classifyIdlePreflight",
+            "isRootExternalPending",
+            "initialIdleTimer",
+            "prepareIdleWaitHardware",
+            "evalIdleNativeVCoreWake",
+            "foldGuestPendingIrqs",
+            "syncNativeEntryCsrs",
+            "syncNativeGuestCsrs",
+            "finishGuestTlbSync",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "parkStoppingCore",
+                .reason = "Clears CLINT MSIP MMIO, calls proved prepareCorePark, and enters infinite pause loop",
+            },
+            .{
+                .name = "saveGuestStateFromHardware",
+                .reason = "Wraps proved saveNativeStateFromHardware with boundary saveFpAndVectorState",
+            },
+            .{
+                .name = "runIdleLoop",
+                .reason = "Unbounded M-mode idle polling loop over blocked_queue and scheduler using proved preflight and idle-wait kernels",
+            },
+            .{
+                .name = "checkIdleVCoreWake",
+                .reason = "Wraps proved evalIdleNativeVCoreWake and interrupt.checkEmulatedTimer over VirtualCore",
+            },
+            .{
+                .name = "syncGuestStateToHardware",
+                .reason = "Orchestrates VirtualCore/Guest sync around proved foldGuestPendingIrqs, syncNativeEntryCsrs, syncNativeGuestCsrs, and finishGuestTlbSync",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/hardware/native/cpu/riscv64/xint/state/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/hardware/native/cpu/riscv64/mock.zig",
@@ -133,6 +267,26 @@
     },
     .{
         .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint/dispatch.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint/external.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint/fatal.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint/interrupt.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/hardware/native/cpu/riscv64/xint/state.zig",
         .disposition = .proof_harness,
     },
     .{

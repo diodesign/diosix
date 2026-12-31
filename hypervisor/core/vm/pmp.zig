@@ -48,7 +48,7 @@ pub fn buildPmpFallbackConfig(
 
     if (is_trusted) {
         if (riscv.clint_base) |clint| {
-            if (cfg.regions.items.len + 2 <= pmp.MAX_REGIONS) {
+            if (cfg.count + 2 <= pmp.MAX_REGIONS) {
                 const clint_sz =
                     if (riscv.clint_size >= pmp.PMP_GRANULE_BYTES and
                     (riscv.clint_size & pmp.PMP_ALIGN_MASK) == 0)
@@ -158,7 +158,7 @@ test "DSX-002: untrusted PMP fallback forbids ALL_PHYSICAL_MEMORY & frees all" {
 
     // Inspect PMP entries: zero ALL_PHYSICAL_MEMORY RWX; guest allow matches
     // strictly [guest_hpa, guest_hpa + guest_sz).
-    const regs = space.pmp_config.?.regions.items;
+    const regs = space.pmp_config.?.slice();
     var found_guest_allow = false;
     var found_hv_deny = false;
     var found_uart_deny = false;
@@ -208,7 +208,7 @@ test "DSX-002: untrusted PMP fallback forbids ALL_PHYSICAL_MEMORY & frees all" {
     tspace.is_ram_allocated = true;
     defer tspace.deinit();
     tspace.dropTrustUnmapMmio();
-    for (tspace.pmp_config.?.regions.items) |r| {
+    for (tspace.pmp_config.?.slice()) |r| {
         try testing.expect(r.size != vm.ALL_PHYSICAL_MEMORY);
     }
 }
@@ -247,7 +247,7 @@ test "DSX-002: SMP DROP_TRUST PMP shootdown reloads remote hart & CLINT size" {
     var cfg_clint = try buildPmpFallbackConfig(alloc, true, 0, 0);
     defer cfg_clint.deinit();
     var found_clint = false;
-    for (cfg_clint.regions.items) |r| {
+    for (cfg_clint.slice()) |r| {
         if (r.base == 0x0200_0000) {
             try testing.expectEqual(@as(usize, 0x2_0000), r.size);
             found_clint = true;

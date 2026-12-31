@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const hal = @import("../../hal.zig");
+const buddy = @import("../buddy.zig");
 const window = @import("../window.zig");
 
 comptime {
@@ -126,10 +127,26 @@ pub const ProofArena = struct {
     last_ref_hpa: usize = 0,
 };
 
+pub const MAX_BUDDY_PAGES: usize = 4;
+
+pub const BuddyProofState = struct {
+    nexts: [MAX_BUDDY_PAGES]?usize = @splat(null),
+    dirty: [MAX_BUDDY_PAGES]u8 = @splat(0),
+    meta: [MAX_BUDDY_PAGES]buddy.PageDescriptor = @splat(.{}),
+    underflows: u32 = 0,
+    zero_calls: u32 = 0,
+};
+
 pub var arena: ProofArena = .{};
+pub var buddy_state: BuddyProofState = .{};
+
+pub fn buddyReset() void {
+    buddy_state = .{};
+}
 
 pub fn reset() void {
     arena = .{};
+    buddyReset();
     bytes.clearByteWindows();
 }
 
@@ -343,6 +360,67 @@ pub fn incLeafRef(hpa: usize) void {
 pub fn decLeafRef(hpa: usize) void {
     arena.leaf_ref_drops +|= 1;
     arena.last_ref_hpa = hpa;
+}
+
+fn buddyIdxChecked(addr: usize, ram_base: usize, total_pages: usize) usize {
+    const idx = buddy.pageIndex(
+        addr,
+        ram_base,
+        total_pages,
+        window.PAGE_SIZE,
+    );
+    ziguard.assert(
+        idx != null and idx.? < MAX_BUDDY_PAGES,
+        "INV-MEM-009: buddy hook HPA out of pool bounds or misaligned",
+    );
+    return idx.?;
+}
+
+pub fn buddyAllocMeta(total_pages: usize) []buddy.PageDescriptor {
+    ziguard.assert(
+        total_pages <= MAX_BUDDY_PAGES,
+        "INV-MEM-009: proof buddy pool exceeds MAX_BUDDY_PAGES",
+    );
+    buddy_state.meta = @splat(.{});
+    return buddy_state.meta[0..total_pages];
+}
+
+pub fn buddyReadNext(addr: usize, ram_base: usize, total_pages: usize) ?usize {
+    return buddy_state.nexts[buddyIdxChecked(addr, ram_base, total_pages)];
+}
+
+pub fn buddyWriteNext(
+    addr: usize,
+    next: ?usize,
+    ram_base: usize,
+    total_pages: usize,
+) void {
+    buddy_state.nexts[buddyIdxChecked(addr, ram_base, total_pages)] = next;
+}
+
+pub fn buddyZeroBlock(
+    addr: usize,
+    order: u8,
+    ram_base: usize,
+    total_pages: usize,
+) void {
+    const start = buddyIdxChecked(addr, ram_base, total_pages);
+    const count = buddy.pagesForOrder(order);
+    ziguard.assert(
+        count > 0 and start + count <= total_pages and
+            start + count <= MAX_BUDDY_PAGES,
+        "INV-MEM-009: buddyZeroBlock range stays inside pool bounds",
+    );
+    inline for (0..MAX_BUDDY_PAGES) |i| {
+        if (i >= start and i < start + count) {
+            buddy_state.dirty[i] = 0;
+        }
+    }
+    buddy_state.zero_calls +|= 1;
+}
+
+pub fn buddyOnRefUnderflow() void {
+    buddy_state.underflows +|= 1;
 }
 
 pub const registerByteWindow = bytes.registerByteWindow;

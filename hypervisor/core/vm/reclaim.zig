@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const hal = @import("../hal.zig");
 const physmem = @import("../physmem.zig");
+const window = @import("../physmem/window.zig");
 const pcore = @import("../pcore.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
@@ -12,6 +14,7 @@ const vm = @import("../vm.zig");
 const mapping = @import("mapping.zig");
 
 const GuestSpace = vm.GuestSpace;
+const PhysMem = window.PhysMem;
 const PTE = sv39x4.PTE;
 const PTEFlags = sv39x4.PTEFlags;
 
@@ -67,22 +70,22 @@ fn unmapRangeDeferredLocked(
     split_oom: *bool,
 ) usize {
     if (pt.root_phys == 0 or gpa >= sv39x4.MAX_GPA) return size;
-    const root = @as([*]PTE, @ptrFromInt(pt.root_phys));
+    const mem = PhysMem.default;
     var offset: usize = 0;
 
     while (offset < size) {
         const cur_g = gpa + offset;
         if (cur_g >= sv39x4.MAX_GPA) break;
         const rem = size - offset;
-        const r_pte = root[ptIdx(cur_g, 2)];
+        const r_pte = mem.readRootPte(pt.root_phys, ptIdx(cur_g, 2));
         if ((r_pte & PTEFlags.valid) == 0 or (r_pte & PTEFlags.rwx) != 0) {
             const g_sz = @as(usize, 1) << sv39x4.VPN2_SHIFT;
             offset += @min(rem, g_sz - (cur_g & (g_sz - 1)));
             continue;
         }
-        const l1 = @as([*]PTE, @ptrFromInt(sv39x4.pteToHpa(r_pte)));
+        const l1_hpa = sv39x4.pteToHpa(r_pte);
         const idx1 = ptIdx(cur_g, 1);
-        const l1_pte = l1[idx1];
+        var l1_pte = mem.readTablePte(l1_hpa, idx1);
         if ((l1_pte & PTEFlags.valid) == 0) {
             const m_off = cur_g & sv39x4.MEGAPAGE_OFFSET_MASK;
             offset += @min(rem, sv39x4.MEGAPAGE_SIZE - m_off);
@@ -99,12 +102,13 @@ fn unmapRangeDeferredLocked(
                     sv39x4.MEGAPAGE_PAGES,
                     batch,
                 )) break;
-                l1[idx1] = 0;
+                mem.writeTablePte(l1_hpa, idx1, 0);
                 cleared_any.* = true;
                 offset += sv39x4.MEGAPAGE_SIZE;
                 continue;
             }
-            _ = sv39x4.megapage.splitMegapageAtLevel1(&l1[idx1]) catch {
+            const l1_ptr = mem.tablePtePtrMut(l1_hpa, idx1);
+            _ = sv39x4.megapage.splitMegapageAtLevel1(l1_ptr) catch {
                 if (fail_on_split_oom) {
                     split_oom.* = true;
                     break;
@@ -118,20 +122,21 @@ fn unmapRangeDeferredLocked(
                     sv39x4.MEGAPAGE_PAGES,
                     batch,
                 )) break;
-                l1[idx1] = 0;
+                mem.writeTablePte(l1_hpa, idx1, 0);
                 cleared_any.* = true;
                 const m_off = cur_g & sv39x4.MEGAPAGE_OFFSET_MASK;
                 offset += @min(rem, sv39x4.MEGAPAGE_SIZE - m_off);
                 continue;
             };
+            l1_pte = mem.readTablePte(l1_hpa, idx1);
         }
-        const l0 = @as([*]PTE, @ptrFromInt(sv39x4.pteToHpa(l1[idx1])));
+        const l0_hpa = sv39x4.pteToHpa(l1_pte);
         const idx0 = ptIdx(cur_g, 0);
-        const pte = l0[idx0];
+        const pte = mem.readTablePte(l0_hpa, idx0);
         if ((pte & PTEFlags.valid) != 0) {
             const hpa = sv39x4.pteToHpa(pte);
             if (!deferReclaimLeaf(pt, hpa, 1, batch)) break;
-            l0[idx0] = 0;
+            mem.writeTablePte(l0_hpa, idx0, 0);
             cleared_any.* = true;
         }
         offset += physmem.PageSize;
@@ -217,6 +222,60 @@ pub fn unmapRangeSafeChecked(
     try unmapRangeSafeImpl(self, gpa, size, vmid_opt, shootdown_remote, true);
 }
 
+fn unmapNonRamTreeProof(
+    pt: *sv39x4.PageTable,
+    addr: usize,
+    comptime level: u8,
+    batch: *ReclaimBatch,
+    cleared_any: *bool,
+    incomplete: *bool,
+) void {
+    if (addr == 0) return;
+    const mem = PhysMem.default;
+    const r = level == 2;
+    _ = if (r) mem.readRootPte(addr, 0) else mem.readTablePte(addr, 0);
+    const wp = window.proof;
+    const base = if (r) wp.PROOF_ROOT_BASE else wp.PROOF_PAGE_BASE;
+    const step = if (r) window.ROOT_TABLE_SIZE else window.PAGE_SIZE;
+    const frms = if (r) &wp.arena.roots else &wp.arena.pages;
+    const f_idx = (addr - base) / step;
+    var slots: [wp.SLOTS_PER_FRAME]wp.SparseSlot = @splat(.{});
+    inline for (0..frms.len) |f| {
+        if (f_idx == f) slots = frms[f].slots;
+    }
+    for (slots) |sl| {
+        if (!sl.used) continue;
+        const pte = sl.val;
+        if ((pte & PTEFlags.valid) == 0) continue;
+        if (level > 0 and (pte & PTEFlags.rwx) == 0) {
+            unmapNonRamTreeProof(
+                pt,
+                sv39x4.pteToHpa(pte),
+                level - 1,
+                batch,
+                cleared_any,
+                incomplete,
+            );
+            continue;
+        }
+        const hpa = sv39x4.pteToHpa(pte);
+        const span = if (level == 1) sv39x4.MEGAPAGE_SIZE else physmem.PageSize;
+        if (physmem.isMmio(hpa, span) or !physmem.isRam(hpa, span)) {
+            const pages: usize = if (level == 1) sv39x4.MEGAPAGE_PAGES else 1;
+            if (!deferReclaimLeaf(pt, hpa, pages, batch)) {
+                incomplete.* = true;
+                return;
+            }
+            if (r) {
+                mem.writeRootPte(addr, sl.idx, 0);
+            } else {
+                mem.writeTablePte(addr, sl.idx, 0);
+            }
+            cleared_any.* = true;
+        }
+    }
+}
+
 fn unmapNonRamTreeLocked(
     pt: *sv39x4.PageTable,
     addr: usize,
@@ -226,12 +285,15 @@ fn unmapNonRamTreeLocked(
     incomplete: *bool,
 ) void {
     if (addr == 0) return;
-    const ptes = @as([*]PTE, @ptrFromInt(addr));
+    const mem = PhysMem.default;
     const n = if (level == 2) sv39x4.ROOT_ENTRIES else sv39x4.LEVEL_ENTRIES;
     for (0..n) |i| {
-        const pte = ptes[i];
+        const pte = if (level == 2)
+            mem.readRootPte(addr, i)
+        else
+            mem.readTablePte(addr, i);
         if ((pte & PTEFlags.valid) == 0) continue;
-        if ((pte & PTEFlags.rwx) == 0) {
+        if (level > 0 and (pte & PTEFlags.rwx) == 0) {
             unmapNonRamTreeLocked(
                 pt,
                 sv39x4.pteToHpa(pte),
@@ -250,7 +312,11 @@ fn unmapNonRamTreeLocked(
                 incomplete.* = true;
                 return;
             }
-            ptes[i] = 0;
+            if (level == 2) {
+                mem.writeRootPte(addr, i, 0);
+            } else {
+                mem.writeTablePte(addr, i, 0);
+            }
             cleared_any.* = true;
         }
     }
@@ -266,14 +332,25 @@ pub fn unmapNonRamSafe(self: *GuestSpace) void {
             defer self.lock.unlock(s);
             if (self.mode != .h_paging) return;
             const pt = &(self.paging orelse return);
-            unmapNonRamTreeLocked(
-                pt,
-                pt.root_phys,
-                2,
-                &batch,
-                &cleared_any,
-                &incomplete,
-            );
+            if (comptime hal.backend == .proof) {
+                unmapNonRamTreeProof(
+                    pt,
+                    pt.root_phys,
+                    2,
+                    &batch,
+                    &cleared_any,
+                    &incomplete,
+                );
+            } else {
+                unmapNonRamTreeLocked(
+                    pt,
+                    pt.root_phys,
+                    2,
+                    &batch,
+                    &cleared_any,
+                    &incomplete,
+                );
+            }
         }
         if (cleared_any) pcore.invalidateRemoteStage2Tlbs();
         batch.releaseAll();

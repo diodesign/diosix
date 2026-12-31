@@ -20,8 +20,8 @@ Proved and deferred-provable files form the provable denominator.
 
 | Layer | Proved | Deferred provable | Unverifiable boundary | Proof harnesses | Test and support | Total | Provable proved |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Machine-mode hypervisor | 44 | 72 | 5 | 31 | 22 | 174 | 37.9% |
-| Shared interface and ABI | 8 | 1 | 0 | 3 | 0 | 12 | 88.9% |
+| Machine-mode hypervisor | 60 | 57 | 5 | 46 | 25 | 193 | 51.3% |
+| Shared interface and ABI | 9 | 0 | 0 | 3 | 0 | 12 | 100.0% |
 | Supervisor-mode emulation and virtual devices | 19 | 13 | 6 | 9 | 7 | 54 | 59.4% |
 | Root VM kernel driver | 0 | 11 | 0 | 0 | 0 | 11 | 0.0% |
 | Root VM init and runtime configuration | 0 | 0 | 36 | 0 | 1 | 37 | — |
@@ -29,7 +29,7 @@ Proved and deferred-provable files form the provable denominator.
 | User-mode management CLI | 94 | 180 | 46 | 32 | 4 | 356 | 34.3% |
 | User-mode client library (libdiosix) | 3 | 6 | 5 | 2 | 2 | 18 | 33.3% |
 | Build, image, and test infrastructure | 0 | 0 | 177 | 4 | 36 | 217 | — |
-| **Total** | **176** | **285** | **276** | **87** | **73** | **897** | **38.2%** |
+| **Total** | **193** | **269** | **276** | **102** | **76** | **916** | **41.8%** |
 
 ---
 
@@ -40,13 +40,13 @@ deferred, or boundary-excluded entries.
 
 | Metric | Count | Share |
 | :--- | ---: | ---: |
-| Covered public functions | 727 | 50.7% |
-| Deferred public functions | 460 | 32.1% |
-| Boundary-excluded public functions | 248 | 17.3% |
-| Total public functions in proved files | 1435 | 100.0% |
-| Provable public functions covered | 727 / 1187 | 61.2% |
+| Covered public functions | 889 | 54.8% |
+| Deferred public functions | 479 | 29.5% |
+| Boundary-excluded public functions | 254 | 15.7% |
+| Total public functions in proved files | 1622 | 100.0% |
+| Provable public functions covered | 889 / 1368 | 65.0% |
 
-Pure-type ABI proved files without public functions: 4.
+Pure-type ABI proved files without public functions: 5.
 
 ---
 
@@ -57,7 +57,7 @@ an environment model constraint.
 
 | Layer | Precondition | Bound | Model | Total |
 | :--- | ---: | ---: | ---: | ---: |
-| Machine-mode hypervisor | 38 | 5 | 4 | 47 |
+| Machine-mode hypervisor | 39 | 5 | 6 | 50 |
 | Shared interface and ABI | 2 | 0 | 0 | 2 |
 | Supervisor-mode emulation and virtual devices | 0 | 0 | 0 | 0 |
 | Root VM kernel driver | 0 | 0 | 0 | 0 |
@@ -66,7 +66,7 @@ an environment model constraint.
 | User-mode management CLI | 3 | 0 | 0 | 3 |
 | User-mode client library (libdiosix) | 0 | 0 | 0 | 0 |
 | Build, image, and test infrastructure | 0 | 0 | 1 | 1 |
-| **Total** | **43** | **5** | **5** | **53** |
+| **Total** | **44** | **5** | **7** | **56** |
 
 ### Top bound-constrained proof files
 
@@ -125,12 +125,8 @@ base (TCB) and userland tools.
 | [`nodes.zig`](../hypervisor/core/guest/quota/nodes.zig) | Stage 2 (Zig depth) | `mmode-guest-hierarchy` | Atomic snapshot and transfer adapters bridging guest quotas with proved kernels deferred to Stage 2 |
 | [`tripwire.zig`](../hypervisor/core/guest/tripwire.zig) | Stage 2 (Zig depth) | `mmode-guest-hierarchy` | M-mode escape, probing, and spoofing tripwire sensors deferred to Stage 2 |
 | [`metadata.zig`](../hypervisor/core/metadata.zig) | Stage 2 (Zig depth) | `mmode-main-loop` | Compile-time build metadata symbols exported for hypervisor telemetry deferred to Stage 2 |
-| [`passthrough.zig`](../hypervisor/core/passthrough.zig) | Stage 2 (Zig depth) | `mmode-device-passthrough` | Scoped host device memory passthrough, direct memory access trust gate, and teardown deferred to Stage 2 |
-| [`plic.zig`](../hypervisor/core/passthrough/plic.zig) | Stage 2 (Zig depth) | `mmode-device-passthrough` | Physical interrupt controller external delegation and completion forwarding deferred to Stage 2 |
 | [`pcore.zig`](../hypervisor/core/pcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical CPU core descriptor and per-core state management deferred to Stage 2 |
 | [`dispatch.zig`](../hypervisor/core/pcore/dispatch.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical core inter-processor interrupt signaling, parking, and context switching deferred to Stage 2 |
-| [`physmem.zig`](../hypervisor/core/physmem.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Physical memory pool management and allocator dispatch deferred to Stage 2 |
-| [`discovery.zig`](../hypervisor/core/physmem/discovery.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Physical memory region discovery from hardware device tree deferred to Stage 2 |
 | [`sbi.zig`](../hypervisor/core/sbi.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Top-level RISC-V supervisor binary interface hypercall dispatcher deferred to Stage 2 |
 | [`charter.zig`](../hypervisor/core/sbi/charter.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode constitutional charter and steward consensus hypercall handlers deferred to Stage 2 |
 | [`state.zig`](../hypervisor/core/sbi/charter/state.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode constitutional charter locked state and steward quorum bookkeeping deferred to Stage 2 |
@@ -156,18 +152,6 @@ base (TCB) and userland tools.
 | [`scheduler.zig`](../hypervisor/core/scheduler.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Red-black tree virtual core scheduler with hierarchical CPU quota enforcement deferred to Stage 2 |
 | [`quota.zig`](../hypervisor/core/scheduler/quota.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Hierarchical CPU quota share calculation and rolling-window accounting deferred to Stage 2 |
 | [`vcore.zig`](../hypervisor/core/vcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Virtual CPU core context management and scheduling hooks deferred to Stage 2 |
-| [`vm.zig`](../hypervisor/core/vm.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Unified guest address space wrapper and Stage-2 page table orchestration deferred to Stage 2 |
-| [`mapping.zig`](../hypervisor/core/vm/mapping.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Stage-2 identity RAM and passthrough device memory mapping helpers deferred to Stage 2 |
-| [`pmp.zig`](../hypervisor/core/vm/pmp.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Fail-closed physical memory protection fallback policy deferred to Stage 2 |
-| [`reclaim.zig`](../hypervisor/core/vm/reclaim.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | Deferred Stage-2 page reclamation with synchronous translation buffer shootdown deferred to Stage 2 |
-| [`mod.zig`](../hypervisor/hardware/native/cpu/riscv64/mod.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | RISC-V architecture state, CPU context layout, feature auditing, and power helpers deferred to Stage 2 |
-| [`xint.zig`](../hypervisor/hardware/native/cpu/riscv64/xint.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | High-level M-mode exception and interrupt trap dispatcher deferred to Stage 2 |
-| [`fatal.zig`](../hypervisor/hardware/native/cpu/riscv64/xint/fatal.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | Fatal trap diagnostics and unrecoverable guest crash isolation deferred to Stage 2 |
-| [`interrupt.zig`](../hypervisor/hardware/native/cpu/riscv64/xint/interrupt.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | Asynchronous physical interrupt handling and virtual interrupt injection deferred to Stage 2 |
-| [`external.zig`](../hypervisor/hardware/native/cpu/riscv64/xint/interrupt/external.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | External and passthrough interrupt controller routing for virtual cores deferred to Stage 2 |
-| [`state.zig`](../hypervisor/hardware/native/cpu/riscv64/xint/state.zig) | Stage 2 (Zig depth) | `mmode-cpu-traps` | Virtual core hardware state synchronization and physical core idle loop deferred to Stage 2 |
-| [`discovery.zig`](../hypervisor/hardware/native/discovery.zig) | Stage 2 (Zig depth) | `mmode-fdt-discovery` | Hardware platform probing and device tree discovery layer deferred to Stage 2 |
-| [`lib.zig`](../hypervisor/interface/lib.zig) | Stage 2 (Zig depth) | `interface-abi-contracts` | Shared ABI root re-export module whose submodules are already proved |
 | [`main.zig`](../hypervisor/main.zig) | Stage 2 (Zig depth) | `mmode-main-loop` | M-mode hypervisor entry point and primary initialization orchestration deferred to Stage 2 |
 | [`native.zig`](../hypervisor/core/hal/native.zig) | Stage 3 (non-Zig) | `mmode-memory-isolation` | Native RISC-V M-mode and H-mode hardware abstraction layer; Stage-3 Sail target |
 | [`consts.s`](../hypervisor/hardware/native/cpu/riscv64/consts.s) | Stage 3 (non-Zig) | `mmode-asm-entry` | M-mode assembly memory layout and offset constants; Stage-3 Sail instruction set architecture target |

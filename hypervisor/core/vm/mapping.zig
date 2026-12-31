@@ -5,7 +5,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal = @import("../hal.zig");
 const physmem = @import("../physmem.zig");
+const window = @import("../physmem/window.zig");
 const pcore = @import("../pcore.zig");
 const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
@@ -126,19 +128,15 @@ pub fn releaseIdentityRam(self: *GuestSpace) usize {
         saved_gpa = self.base_gpa;
         saved_hpa = self.base_hpa;
         saved_pages = self.allocated_pages;
-        if (is_h_paging) {
-            if (self.paging) |*p| {
-                p.root_base_gpa = 0;
-                p.root_base_hpa = 0;
-                p.root_range_size = 0;
-            }
-        }
         self.allocated_pages = 0;
         self.is_ram_allocated = false;
         self.range_size = 0;
         self.base_hpa = 0;
     }
     if (is_h_paging) {
+        // Keep `p.root_base_hpa`/`p.root_range_size` intact during unmap so
+        // `deferReclaimLeaf` recognizes these static-owner pages and does not
+        // double-decrement refcounts before `releaseBlockPages` below.
         unmapRangeSafe(
             self,
             saved_gpa,
@@ -146,6 +144,13 @@ pub fn releaseIdentityRam(self: *GuestSpace) usize {
             null,
             true,
         );
+        const s = self.lock.lock();
+        defer self.lock.unlock(s);
+        if (self.paging) |*p| {
+            p.root_base_gpa = 0;
+            p.root_base_hpa = 0;
+            p.root_range_size = 0;
+        }
     }
     pcore.invalidateRemoteStage2Tlbs();
     releaseBlockPages(saved_hpa, saved_pages);
@@ -214,8 +219,17 @@ pub fn isManagedRamPage(hpa: usize) bool {
 }
 
 pub fn releaseBlockPages(block_hpa: usize, count: usize) void {
+    const mem = window.PhysMem.default;
+    if (comptime hal.backend == .proof) {
+        if (count > 0) {
+            const n: u32 = @intCast(@min(count, std.math.maxInt(u32)));
+            window.proof.arena.leaf_ref_drops +|= n;
+            window.proof.arena.last_ref_hpa = block_hpa;
+        }
+        return;
+    }
     for (0..count) |k| {
-        physmem.decrementPageRef(block_hpa + (k * physmem.PageSize));
+        mem.decLeafRef(block_hpa + (k * physmem.PageSize));
     }
 }
 
@@ -230,6 +244,7 @@ pub fn rollbackMirrorSliceLocked(
     done: usize,
     alloc_bits: []u64,
 ) usize {
+    const mem = window.PhysMem.default;
     var released: usize = 0;
     for (0..done) |k| {
         const p_pte = parent_l0[p_vpn0 + k];
@@ -237,7 +252,7 @@ pub fn rollbackMirrorSliceLocked(
             const phpa = sv39x4.pteToHpa(p_pte);
             parent_l0[p_vpn0 + k] = 0;
             if (!p_pt.isStaticRootHpa(phpa) and isManagedRamPage(phpa)) {
-                physmem.decrementPageRef(phpa);
+                mem.decLeafRef(phpa);
             }
         }
         const bit_i = page_idx + k;
@@ -249,7 +264,7 @@ pub fn rollbackMirrorSliceLocked(
                 const chpa = sv39x4.pteToHpa(c_pte);
                 child_l0[c_vpn0 + k] = 0;
                 if (!c_pt.isStaticRootHpa(chpa) and isManagedRamPage(chpa)) {
-                    physmem.decrementPageRef(chpa);
+                    mem.decLeafRef(chpa);
                 }
                 released += 1;
             }

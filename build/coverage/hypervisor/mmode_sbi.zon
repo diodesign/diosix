@@ -332,16 +332,40 @@
     },
     .{
         .path = "hypervisor/core/passthrough.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Scoped host device memory passthrough, direct memory access trust gate, and teardown deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-passthrough-auth",
+            "mmode-passthrough-denylist",
+            "mmode-passthrough-lifecycle",
+            "mmode-passthrough-release",
+        },
+        .covered_fns = .{
+            "resetForTest",
+            "overlapsHostForbiddenSpan",
+            "overlapsChildForbiddenSpan",
+            "executeMapChildMmio",
+            "hasAnyMappedMmioRegions",
+            "releaseAllForGuestSpace",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleMapChildMmio",
+                .reason = "Thin Guest ABI adapter calling proved executeMapChildMmio; Guest struct exceeds C-backend size",
+            },
+            .{
+                .name = "releaseAllForGuest",
+                .reason = "One-line Guest wrapper calling proved releaseAllForGuestSpace",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/passthrough/iommu.zig",
         .disposition = .proved_bounded,
         .proof_ids = .{
             "mmode-passthrough-allowlist",
+            "mmode-passthrough-auth",
+            "mmode-passthrough-denylist",
+            "mmode-passthrough-lifecycle",
             "mmode-passthrough-policy",
         },
         .covered_fns = .{
@@ -352,29 +376,26 @@
             "registerAssignableMmio",
             "activateFdtAllowlist",
             "registerHardwareIommu",
+            "hostHasHardwareIommu",
             "overlapsRegisteredForbidden",
             "isAllowedByFdtAllowlist",
         },
         .deferred_fns = .{
             .{
                 .name = "setHardwareIommuActiveForTest",
-                .reason = "Kernel helper deferred to Stage 2",
-            },
-            .{
-                .name = "hostHasHardwareIommu",
-                .reason = "Kernel helper deferred to Stage 2",
+                .reason = "Host unit-test-only toggle gated by builtin.is_test",
             },
             .{
                 .name = "isDmaPassthroughPermitted",
-                .reason = "Kernel helper deferred to Stage 2",
+                .reason = "Walks Guest tree; core policy proved in iommu/policy.zig",
             },
             .{
                 .name = "hasUnisolatedDmaGuest",
-                .reason = "Kernel helper deferred to Stage 2",
+                .reason = "Walks Guest tree; core policy proved in iommu/policy.zig",
             },
             .{
                 .name = "tryCommitGuestRoles",
-                .reason = "Kernel helper deferred to Stage 2",
+                .reason = "Commits role flags on Guest; core policy proved in iommu/policy.zig",
             },
         },
         .boundary_fns = .{
@@ -402,24 +423,92 @@
     },
     .{
         .path = "hypervisor/core/passthrough/plic.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Physical interrupt controller external delegation and completion forwarding deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-passthrough-plic-ctx",
+            "mmode-passthrough-plic-delegate",
+            "mmode-passthrough-plic-irq",
+        },
+        .covered_fns = .{
+            "hasActiveDelegatedIrqs",
+            "resetForTest",
+            "parsePlicInterruptsExtended",
+            "resolveMContextForHart",
+            "getTestPlicBase",
+            "getPlicBase",
+            "validateDelegateIrqRequest",
+            "releaseDelegatedIrqForGuest",
+            "reserveDelegatedIrqSlot",
+            "rollbackDelegatedIrqSlot",
+            "commitDelegatedIrqSlot",
+            "claimNextExternalIrq",
+            "notifyGuestPlicWriteForId",
+            "releaseGuestIrqs",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleDelegateChildIrq",
+                .reason = "Thin Guest ABI adapter calling proved validate/reserve/rollback/commit helpers",
+            },
+            .{
+                .name = "handleMachineExternalIrq",
+                .reason = "Guest VirtualPlic/vcore wakeup adapter calling proved claimNextExternalIrq",
+            },
+            .{
+                .name = "maybeNotifyGuestPlicWrite",
+                .reason = "One-line Guest wrapper calling proved notifyGuestPlicWriteForId",
+            },
+            .{
+                .name = "setTestPlicBase",
+                .reason = "Host unit-test-only helper gated by builtin.is_test",
+            },
+            .{
+                .name = "plicRegPtrForTest",
+                .reason = "Host unit-test-only helper gated by builtin.is_test",
+            },
+            .{
+                .name = "plicClaimOffForTest",
+                .reason = "Host unit-test-only helper gated by builtin.is_test",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/passthrough/plic/fdt.zig",
         .disposition = .proved_bounded,
-        .proof_ids = .{"mmode-passthrough-plic"},
+        .proof_ids = .{
+            "mmode-passthrough-plic",
+            "mmode-passthrough-plic-ctx",
+        },
         .covered_fns = .{
             "PlicContextMap.resolveMContext",
             "PlicContextMap.sContexts",
             "parseInterruptsExtendedBytes",
+            "parseFromDeviceTree",
         },
-        .deferred_fns = .{
+    },
+    .{
+        .path = "hypervisor/core/passthrough/plic/proof.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/passthrough/plic/regs.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-passthrough-plic-delegate",
+            "mmode-passthrough-plic-irq",
+        },
+        .covered_fns = .{
+            "readReg",
+            "writeReg",
+            "enableOff",
+            "claimOff",
+            "configureIrq",
+            "releaseIrq",
+        },
+        .boundary_fns = .{
             .{
-                .name = "parseFromDeviceTree",
-                .reason = "Kernel helper deferred to Stage 2",
+                .name = "regPtr",
+                .boundary_id = "BOUNDARY-ASM-HW",
             },
         },
     },
@@ -428,7 +517,15 @@
         .disposition = .test_or_support,
     },
     .{
+        .path = "proofs/hypervisor/core/passthrough.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/passthrough/iommu.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/passthrough/plic.zig",
         .disposition = .proof_harness,
     },
     .{

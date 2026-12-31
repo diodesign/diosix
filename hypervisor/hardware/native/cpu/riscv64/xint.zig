@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const debug = @import("../../../../core/debug.zig");
+const hal = @import("../../../../core/hal.zig");
 const riscv = @import("mod.zig");
 const pcore = @import("../../../../core/pcore.zig");
 const sbi = @import("../../../../core/sbi.zig");
@@ -26,10 +26,9 @@ pub const syncGuestStateToHardware = state.syncGuestStateToHardware;
 
 extern fn hw_xint_init() void;
 
-/// Initialize hardware-dependent xint handling on the calling CPU core.
-pub fn init() void {
-    hw_xint_init();
-
+/// Configure M-mode trap delegation, interrupt enables, counter access, and
+/// `mstatus` trap controls on the calling CPU core.
+pub fn configureTrapCsrs() void {
     // Keep physical interrupts in M-mode so the hypervisor can handle core
     // wakeups and virtual interrupt injection.
     riscv.writeMideleg(0);
@@ -42,6 +41,12 @@ pub fn init() void {
     mstatus |= riscv.MSTATUS.VS_DIRTY | riscv.MSTATUS.FS_DIRTY;
     mstatus |= riscv.MSTATUS.TW;
     riscv.writeMstatus(mstatus);
+}
+
+/// Initialize hardware-dependent xint handling on the calling CPU core.
+pub fn init() void {
+    hw_xint_init();
+    configureTrapCsrs();
 }
 
 /// Configure environment and state enables on the calling CPU core once
@@ -114,30 +119,137 @@ pub const IRQ = struct {
     val: usize,
 };
 
-const MAX_TRAP_LOGS = 100;
-const TRAP_LOOP_WARN_THRESHOLD: usize = 2;
-const TRAP_LOOP_HARD_LIMIT: usize = 64;
+pub const MAX_TRAP_LOGS: usize = 100;
+pub const TRAP_LOOP_WARN_THRESHOLD: usize = 2;
+pub const TRAP_LOOP_HARD_LIMIT: usize = 64;
+
+pub const TrapLoopAction = enum {
+    none,
+    warn,
+    terminate_guest,
+};
+
+/// Decode raw trap CSRs into a classified `IRQ` record.
+pub fn decodeIrq(
+    mcause: usize,
+    mepc: usize,
+    sp: usize,
+    mtval: usize,
+    prev_priv: riscv.PrivilegeMode,
+) IRQ {
+    const is_interrupt = (mcause & Cause.INTERRUPT_BIT) != 0;
+    const cause_type: Type = if (is_interrupt) .interrupt else .exception;
+    return IRQ{
+        .severity = if (cause_type == .interrupt) .non_fatal else .fatal,
+        .privilege_mode = prev_priv,
+        .irq_type = cause_type,
+        .cause = riscv.toCause(mcause),
+        .pc = mepc,
+        .sp = sp,
+        .val = mtval,
+    };
+}
+
+/// Returns true iff `cause` is one of the four architectural ECALL traps.
+pub fn isEcallCause(cause: Cause) bool {
+    return switch (cause) {
+        .virtual_supervisor_environment_call,
+        .supervisor_environment_call,
+        .user_environment_call,
+        .machine_environment_call,
+        => true,
+        else => false,
+    };
+}
+
+/// Returns true iff an active M-mode hardware probe may recover from a
+/// synchronous non-ECALL M-mode fault (never swallows guest or IRQ traps).
+pub fn shouldRecoverMachineProbe(
+    probing_active: bool,
+    prev_priv: riscv.PrivilegeMode,
+    mcause: usize,
+) bool {
+    if (!probing_active or prev_priv != .machine) return false;
+    return (mcause & Cause.INTERRUPT_BIT) == 0 and
+        riscv.toCause(mcause) != .machine_environment_call;
+}
+
+/// Returns the RISC-V instruction byte length (2 or 4) from its low parcel.
+pub fn probeStepBytes(parcel: u16) usize {
+    return if ((parcel & riscv.Instr.INSN_32BIT_MASK) ==
+        riscv.Instr.INSN_32BIT_MASK)
+        riscv.Instr.INSN_SIZE_BYTES
+    else
+        riscv.Instr.PARCEL_ALIGN_MASK;
+}
+
+/// Updates per-core trap-loop counters and returns whether to warn or kill
+/// a looping guest while keeping `trap_loop_count <= TRAP_LOOP_HARD_LIMIT`
+/// and `trap_count <= MAX_TRAP_LOGS`.
+pub fn stepTrapLoop(
+    cpu: *riscv.CpuContext,
+    irq: IRQ,
+    active_stopped: bool,
+) TrapLoopAction {
+    const is_ecall = isEcallCause(irq.cause);
+    const is_interrupt = irq.irq_type == .interrupt;
+    var action: TrapLoopAction = .none;
+
+    if (irq.privilege_mode != .machine and
+        !active_stopped and
+        !is_ecall and
+        !is_interrupt and
+        cpu.last_trap_pc == irq.pc and
+        cpu.last_trap_val == irq.val)
+    {
+        cpu.trap_loop_count += 1;
+        if (cpu.trap_loop_count > TRAP_LOOP_HARD_LIMIT) {
+            action = .terminate_guest;
+            cpu.trap_loop_count = 0;
+        } else if (cpu.trap_loop_count > TRAP_LOOP_WARN_THRESHOLD) {
+            action = .warn;
+        }
+    } else {
+        cpu.last_trap_pc = irq.pc;
+        cpu.last_trap_val = irq.val;
+        if (!is_ecall and !is_interrupt) {
+            cpu.trap_loop_count = 0;
+        }
+    }
+
+    if (cpu.trap_count < MAX_TRAP_LOGS) {
+        cpu.trap_count += 1;
+    }
+    return action;
+}
+
+/// Decides whether the trap exit path must invoke `scheduler.schedule()`.
+pub fn shouldRescheduleAfterTrap(
+    is_stopped: bool,
+    woke_blocked: bool,
+    run_queue_count: usize,
+    has_host_passthrough: bool,
+    now: u64,
+    last_dispatched: u64,
+) bool {
+    const local_waiting = run_queue_count > 0 and !has_host_passthrough;
+    const slice_expired = (now -% last_dispatched) >= riscv.TIMESLICE_TICKS;
+    return is_stopped or woke_blocked or local_waiting or slice_expired;
+}
 
 /// Decode `mcause` and return an `IRQ` structure.
 fn dispatch(context: *riscv.ThreadContext) IRQ {
     const mcause = riscv.readMcause();
     const mepc = riscv.readMepc();
     const sp = context[@backingInt(riscv.Register.sp)];
-
-    const is_interrupt = (mcause & Cause.INTERRUPT_BIT) != 0;
-    const cause_type: Type = if (is_interrupt) .interrupt else .exception;
     const mtval = riscv.readMtval();
-    const cause = riscv.toCause(mcause);
-
-    const irq = IRQ{
-        .severity = if (cause_type == .interrupt) .non_fatal else .fatal,
-        .privilege_mode = riscv.getPreviousPrivilege(),
-        .irq_type = cause_type,
-        .cause = cause,
-        .pc = mepc,
-        .sp = sp,
-        .val = mtval,
-    };
+    const irq = decodeIrq(
+        mcause,
+        mepc,
+        sp,
+        mtval,
+        riscv.getPreviousPrivilege(),
+    );
 
     if (irq.cause == .unknown) {
         debug.printf(
@@ -165,33 +277,12 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
         }
     }
 
-    const is_ecall = switch (irq.cause) {
-        .virtual_supervisor_environment_call,
-        .supervisor_environment_call,
-        .user_environment_call,
-        .machine_environment_call,
-        => true,
-        else => false,
-    };
-
-    if (irq.privilege_mode != .machine and
-        !active_stopped and
-        !is_ecall and
-        !is_interrupt and
-        cpu.last_trap_pc == irq.pc and
-        cpu.last_trap_val == irq.val)
-    {
-        cpu.trap_loop_count += 1;
-        if (cpu.trap_loop_count > TRAP_LOOP_HARD_LIMIT) {
+    switch (stepTrapLoop(cpu, irq, active_stopped)) {
+        .terminate_guest => {
             debug.printf(
                 "!!! TRAP LOOP EXCEEDED HARD LIMIT on Core {}: pc=0x{x} " ++
-                    "cause={s} count={} — terminating guest\n",
-                .{
-                    cpu.cpu_core_id,
-                    irq.pc,
-                    @tagName(irq.cause),
-                    cpu.trap_loop_count,
-                },
+                    "cause={s} — terminating guest\n",
+                .{ cpu.cpu_core_id, irq.pc, @tagName(irq.cause) },
             );
             if (cpu.loadActiveVcore()) |vc_raw| {
                 const vc_term: *vcore.VirtualCore =
@@ -206,8 +297,8 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
                     }
                 }
             }
-            cpu.trap_loop_count = 0;
-        } else if (cpu.trap_loop_count > TRAP_LOOP_WARN_THRESHOLD) {
+        },
+        .warn => {
             debug.printf(
                 "!!! LOOP DETECTED on Core {}: pc=0x{x} cause={s} count={}\n",
                 .{
@@ -217,17 +308,8 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
                     cpu.trap_loop_count,
                 },
             );
-        }
-    } else {
-        cpu.last_trap_pc = irq.pc;
-        cpu.last_trap_val = irq.val;
-        if (!is_ecall and !is_interrupt) {
-            cpu.trap_loop_count = 0;
-        }
-    }
-
-    if (cpu.trap_count < MAX_TRAP_LOGS) {
-        cpu.trap_count += 1;
+        },
+        .none => {},
     }
 
     return irq;
@@ -235,25 +317,22 @@ fn dispatch(context: *riscv.ThreadContext) IRQ {
 
 /// Centralized high-level entry point for handling exceptions and interrupts.
 pub export fn xint_handler(context: *riscv.ThreadContext) void {
-    if (builtin.is_test) return;
+    if (comptime hal.backend != .native) return;
 
     const pcpu = pcore.this();
     pcpu.in_m_mode = true;
 
-    if (pcpu.probing_active and riscv.getPreviousPrivilege() == .machine) {
+    if (pcpu.probing_active) {
         const mcause = riscv.readMcause();
-        if ((mcause & Cause.INTERRUPT_BIT) == 0 and
-            riscv.toCause(mcause) != .machine_environment_call)
-        {
+        if (shouldRecoverMachineProbe(
+            pcpu.probing_active,
+            riscv.getPreviousPrivilege(),
+            mcause,
+        )) {
             pcpu.probe_failed = true;
             const mepc = riscv.readMepc();
             const parcel = @as(*align(2) const u16, @ptrFromInt(mepc)).*;
-            const step: usize = if ((parcel & riscv.Instr.INSN_32BIT_MASK) ==
-                riscv.Instr.INSN_32BIT_MASK)
-                riscv.Instr.INSN_SIZE_BYTES
-            else
-                riscv.Instr.PARCEL_ALIGN_MASK;
-            riscv.writeMepc(mepc + step);
+            riscv.writeMepc(mepc + probeStepBytes(parcel));
             return;
         }
     }
@@ -309,13 +388,14 @@ pub export fn xint_handler(context: *riscv.ThreadContext) void {
             const is_stopped = vc.getState() == .stopped or
                 vc.getGuest().loadState() != .valid;
             if (is_stopped) vc.setState(.stopped);
-            const local_waiting =
-                @atomicLoad(usize, &pcpu.run_queue_count, .acquire) > 0 and
-                !vc.guest.hasHostPassthrough();
-            const slice_expired = (riscv.readTime() -%
-                @atomicLoad(u64, &vc.last_dispatched_time, .monotonic)) >=
-                riscv.TIMESLICE_TICKS;
-            if (is_stopped or woke_blocked or local_waiting or slice_expired) {
+            if (shouldRescheduleAfterTrap(
+                is_stopped,
+                woke_blocked,
+                @atomicLoad(usize, &pcpu.run_queue_count, .acquire),
+                vc.guest.hasHostPassthrough(),
+                riscv.readTime(),
+                @atomicLoad(u64, &vc.last_dispatched_time, .monotonic),
+            )) {
                 scheduler.schedule();
             }
         }

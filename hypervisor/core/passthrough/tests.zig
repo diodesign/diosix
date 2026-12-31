@@ -384,3 +384,65 @@ test "passthrough plic: claim, VSEIP injection, EOI, and exclusive release" {
         tctx[sbi_core.A0_REG],
     );
 }
+
+test "passthrough plic: dying child TOCTOU and uncommitted active_count" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    plic.resetForTest();
+    defer plic.resetForTest();
+    riscv.initMockHardware();
+
+    var phys_test = try physmem.initForTest(alloc, 64);
+    defer phys_test.deinit();
+
+    const parent = try guest_mod.createGuest(
+        alloc,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer parent.deinit();
+    const child = try parent.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    const child2 = try parent.createChild(false, .riscv64, 1);
+    defer child2.deinit();
+
+    // Reserve for child, then concurrently commit & release child2.
+    const r1 = plic.reserveDelegatedIrqSlot(child.id, child, true, 32, 32);
+    try testing.expectEqual(sbi_core.SBI_SUCCESS, r1.err);
+    try testing.expect(!plic.hasActiveDelegatedIrqs());
+
+    const r2 = plic.reserveDelegatedIrqSlot(child2.id, child2, true, 33, 33);
+    try testing.expectEqual(sbi_core.SBI_SUCCESS, r2.err);
+    try testing.expectEqual(
+        sbi_core.SBI_SUCCESS,
+        plic.commitDelegatedIrqSlot(
+            r2.slot_idx,
+            child2.id,
+            child2,
+            true,
+            33,
+            0,
+        ),
+    );
+    try testing.expect(plic.hasActiveDelegatedIrqs());
+    try testing.expect(plic.releaseDelegatedIrqForGuest(child2.id, 33));
+    try testing.expect(!plic.hasActiveDelegatedIrqs());
+
+    // Transition child to .dying before commit: must fail closed under lock.
+    @atomicStore(guest_mod.GuestState, &child.state, .dying, .release);
+    try testing.expectEqual(
+        sbi_core.SBI_ERR_DENIED,
+        plic.commitDelegatedIrqSlot(r1.slot_idx, child.id, child, true, 32, 0),
+    );
+    try testing.expect(!plic.hasActiveDelegatedIrqs());
+
+    // Reserve on already-dying child must also fail closed under lock.
+    const r_dying = plic.reserveDelegatedIrqSlot(child.id, child, true, 32, 32);
+    try testing.expectEqual(sbi_core.SBI_ERR_DENIED, r_dying.err);
+    try testing.expect(!plic.hasActiveDelegatedIrqs());
+}

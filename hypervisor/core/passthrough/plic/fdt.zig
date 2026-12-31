@@ -112,11 +112,15 @@ pub fn parseFromDeviceTree(
             continue;
 
         var ic_buf: [128]u8 = undefined;
-        const ic_path = std.fmt.bufPrint(
-            &ic_buf,
-            "{s}/interrupt-controller",
-            .{cpu_path},
-        ) catch continue;
+        const suffix = "/interrupt-controller";
+        if (cpu_path.len > ic_buf.len - suffix.len) continue;
+        std.mem.copyForwards(u8, ic_buf[0..cpu_path.len], cpu_path);
+        std.mem.copyForwards(
+            u8,
+            ic_buf[cpu_path.len .. cpu_path.len + suffix.len],
+            suffix,
+        );
+        const ic_path = ic_buf[0 .. cpu_path.len + suffix.len];
         const ph_prop = device_tree.getProperty(ic_path, "phandle") catch
             (device_tree.getProperty(ic_path, "linux,phandle") catch continue);
         const ph = ph_prop.asU32() catch continue;

@@ -315,23 +315,13 @@ fn handleGuestPageFault(irq: xint.IRQ, context: *riscv.ThreadContext) void {
     }
 }
 
-/// Reflect a synchronous exception back to the guest supervisor (VS/S-mode).
-pub fn reflectExceptionToGuest(
-    vc: *vcore.VirtualCore,
+/// Updates native `MachineState` and `GuestState` to reflect a synchronous
+/// exception to guest supervisor (VS/S-mode), failing closed on NULL `vstvec`.
+pub fn reflectExceptionToNativeState(
+    ms: *riscv.MachineState,
+    gs: *riscv.GuestState,
     irq: xint.IRQ,
-) !void {
-    if (vc.exec_path == .emulated) {
-        debug.printf(
-            "FATAL: reflectExceptionToGuest called for emulated vCore! " ++
-                "cause={}\n",
-            .{irq.cause},
-        );
-        return error.EmulatedVCoreFault;
-    }
-
-    const ms = vc.getNativeMachine();
-    const gs = vc.getNativeGuestState();
-
+) error{InvalidAddress}!void {
     gs.vsepc = irq.pc;
     // Virtual instruction exceptions (cause 22) must be reflected to the
     // guest as illegal instruction (cause 2) per the RISC-V H-extension spec.
@@ -377,6 +367,26 @@ pub fn reflectExceptionToGuest(
     if (riscv.hasHExtension()) {
         ms.hstatus |= riscv.HSTATUS.SPV | riscv.HSTATUS.SPVP;
     }
+}
+
+/// Reflect a synchronous exception back to the guest supervisor (VS/S-mode).
+pub fn reflectExceptionToGuest(
+    vc: *vcore.VirtualCore,
+    irq: xint.IRQ,
+) !void {
+    if (vc.exec_path == .emulated) {
+        debug.printf(
+            "FATAL: reflectExceptionToGuest called for emulated vCore! " ++
+                "cause={}\n",
+            .{irq.cause},
+        );
+        return error.EmulatedVCoreFault;
+    }
+    return reflectExceptionToNativeState(
+        vc.getNativeMachine(),
+        vc.getNativeGuestState(),
+        irq,
+    );
 }
 
 test "exception: reflectExceptionToGuest maps virtual_instruction" {

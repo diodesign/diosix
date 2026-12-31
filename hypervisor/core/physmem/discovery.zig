@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal = @import("../hal.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const dt = @import("../dt.zig");
 const pcore = @import("../pcore.zig");
@@ -13,6 +14,12 @@ const physmem = @import("../physmem.zig");
 const Region = physmem.Region;
 const PageSize = physmem.PageSize;
 const PhysMemError = physmem.PhysMemError;
+
+fn alignForwardChecked(addr: usize) ?usize {
+    const max_alignable = std.math.maxInt(usize) - (PageSize - 1);
+    if (addr > max_alignable) return null;
+    return std.mem.alignForward(usize, addr, PageSize);
+}
 
 // Compute the hypervisor HPA footprint including static per-CPU slabs.
 pub fn computeHvRegion(device_tree: *dt.DeviceTree) Region {
@@ -23,16 +30,19 @@ pub fn computeHvRegion(device_tree: *dt.DeviceTree) Region {
         @max(@as(usize, 1), @min(online, max_c))
     else
         @min(@max(dt_cpus, online), max_c);
-    const hv_start = if (builtin.is_test)
+    const hv_start = if (builtin.is_test or hal.backend == .proof)
         physmem.test_hv_start
     else
         @intFromPtr(&physmem.__hypervisor_start);
-    const hv_static_end = if (builtin.is_test)
+    const hv_static_end = if (builtin.is_test or hal.backend == .proof)
         physmem.test_hv_end
     else
         @intFromPtr(&physmem.__hypervisor_end);
-    const raw_end = hv_static_end + (num_slabs * riscv.CPU_SLAB_SIZE);
-    const hv_end = std.mem.alignForward(usize, raw_end, PageSize);
+    const slab_bytes = num_slabs * riscv.CPU_SLAB_SIZE;
+    const raw_end = std.math.add(usize, hv_static_end, slab_bytes) catch
+        std.math.maxInt(usize);
+    const hv_end = alignForwardChecked(raw_end) orelse std.math.maxInt(usize);
+    if (hv_end <= hv_start) return .{ .base = hv_start, .size = 0 };
     return .{ .base = hv_start, .size = hv_end - hv_start };
 }
 
@@ -166,26 +176,27 @@ pub fn placeMmodeBlockLocked(
 ) usize {
     if (size == 0) return 0;
     if (preferred_base != 0) {
-        const pref = std.mem.alignForward(usize, preferred_base, PageSize);
-        if (std.math.add(usize, pref, size)) |pref_end| {
-            const pref_reg = Region{ .base = pref, .size = size };
-            for (active) |reg| {
-                if (pref >= reg.base and pref_end <= reg.end() and
-                    nextPastExclusionLocked(
-                        pref_reg,
-                        hv_reg,
-                        meta_reg,
-                        rootvm_region,
-                    ) == null)
-                {
-                    return pref;
+        if (alignForwardChecked(preferred_base)) |pref| {
+            if (std.math.add(usize, pref, size)) |pref_end| {
+                const pref_reg = Region{ .base = pref, .size = size };
+                for (active) |reg| {
+                    if (pref >= reg.base and pref_end <= reg.end() and
+                        nextPastExclusionLocked(
+                            pref_reg,
+                            hv_reg,
+                            meta_reg,
+                            rootvm_region,
+                        ) == null)
+                    {
+                        return pref;
+                    }
                 }
-            }
-        } else |_| {}
+            } else |_| {}
+        }
     }
 
     for (active) |reg| {
-        var cand = std.mem.alignForward(usize, reg.base, PageSize);
+        var cand = alignForwardChecked(reg.base) orelse continue;
         while (true) {
             const cand_end = std.math.add(usize, cand, size) catch break;
             if (cand_end > reg.end()) break;
@@ -222,20 +233,22 @@ pub fn populateRegionsLocked(device_tree: *dt.DeviceTree) !void {
             !std.mem.startsWith(u8, base_name, "memory@")) continue;
         const reg_prop = device_tree.getProperty(path, "reg") catch continue;
         const cells = device_tree.getAddressSizeCells("/");
+        if ((cells.address != 1 and cells.address != 2) or
+            (cells.size != 1 and cells.size != 2)) continue;
         const data = reg_prop.data orelse continue;
         const entry_size = (cells.address + cells.size) * @sizeOf(u32);
         var i: usize = 0;
         while (i + entry_size <= data.len) : (i += entry_size) {
             const base = try readCells(data[i..], cells.address);
-            const size_off = i + cells.address * @sizeOf(u32);
-            const size = try readCells(data[size_off..], cells.size);
-            if (physmem.phys_mem_state.region_count < physmem.max_regions) {
-                const idx = physmem.phys_mem_state.region_count;
-                physmem.phys_mem_state.regions[idx] = .{
+            const sz_off = i + cells.address * @sizeOf(u32);
+            const size = try readCells(data[sz_off..], cells.size);
+            const st = &physmem.phys_mem_state;
+            if (st.region_count < physmem.max_regions) {
+                st.regions[st.region_count] = .{
                     .base = @intCast(base),
                     .size = @intCast(size),
                 };
-                physmem.phys_mem_state.region_count += 1;
+                st.region_count += 1;
             }
         }
     }
@@ -296,22 +309,20 @@ pub fn addRamBlock(
         if (rootvm) |rvm| {
             clipExclusion(current_base, rvm.base, rvm.end(), &next_step, &skip);
         }
-        for (reserved) |res| {
-            clipExclusion(current_base, res.base, res.end(), &next_step, &skip);
+        for (reserved) |r| {
+            clipExclusion(current_base, r.base, r.end(), &next_step, &skip);
         }
         if (!skip) {
-            var addr = std.mem.alignForward(usize, current_base, PageSize);
+            var addr = alignForwardChecked(current_base) orelse break;
             while (true) {
-                const page_end = std.math.add(usize, addr, PageSize) catch
-                    break;
-                if (page_end > next_step) break;
+                const pg_end = std.math.add(usize, addr, PageSize) catch break;
+                if (pg_end > next_step) break;
                 var order: u8 = 0;
                 while (order + 1 < physmem.max_order) {
-                    const next_sz =
-                        (@as(usize, 1) << @intCast(order + 1)) * PageSize;
-                    const next_end = std.math.add(usize, addr, next_sz) catch
-                        break;
-                    if (addr % next_sz == 0 and next_end <= next_step) {
+                    const n_sz = (@as(usize, 1) << @intCast(order + 1)) *
+                        PageSize;
+                    const n_end = std.math.add(usize, addr, n_sz) catch break;
+                    if ((addr & (n_sz - 1)) == 0 and n_end <= next_step) {
                         order += 1;
                     } else break;
                 }
@@ -361,6 +372,7 @@ fn prevBeforeExclusionLocked(cand: Region, hv: Region) ?usize {
 }
 
 pub fn findContiguousRegion(size: usize) !Region {
+    if (size == 0) return PhysMemError.OutOfMemory;
     const lock_ms = physmem.phys_mem_state.lock.lock();
     defer physmem.phys_mem_state.lock.unlock(lock_ms);
     if (physmem.phys_mem_state.region_count == 0) {
@@ -388,7 +400,7 @@ pub fn findContiguousRegion(size: usize) !Region {
             if (top_limit < PageSize) break;
             top_limit -= PageSize;
         }
-        var base = std.mem.alignForward(usize, reg.base, PageSize);
+        var base = alignForwardChecked(reg.base) orelse continue;
         while (true) {
             const end = std.math.add(usize, base, size) catch break;
             if (end > reg.end()) break;
@@ -442,21 +454,15 @@ test "FDT discovery, /reserved-memory exclusions, and contiguous M-mode" {
     const P = dt.DeviceTreeProperty;
     try tree.editProperty("/", "#address-cells", try P.fromU32(alloc, 2));
     try tree.editProperty("/", "#size-cells", try P.fromU32(alloc, 2));
-    try tree.editProperty(
-        "/memory@0",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ rb, backing_sz }),
-    );
+    const mem_reg = try P.fromMultiU64(alloc, &.{ rb, backing_sz });
+    try tree.editProperty("/memory@0", "reg", mem_reg);
     try tree.addReservedMemory(rb + 0x200, 0x500);
     const rsv_dt_base = rb + backing_sz - 0x3800;
     const rm = "/reserved-memory";
     try tree.editProperty(rm, "#address-cells", try P.fromU32(alloc, 2));
     try tree.editProperty(rm, "#size-cells", try P.fromU32(alloc, 2));
-    try tree.editProperty(
-        "/reserved-memory/opensbi@top",
-        "reg",
-        try P.fromMultiU64(alloc, &.{ rsv_dt_base, 0x1200 }),
-    );
+    const rsv_p = try P.fromMultiU64(alloc, &.{ rsv_dt_base, 0x1200 });
+    try tree.editProperty("/reserved-memory/opensbi@top", "reg", rsv_p);
 
     try discoverMemoryRegions(tree);
     try testing.expectEqual(backing_sz, getDiscoveredRamBytes());

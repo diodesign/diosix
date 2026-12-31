@@ -5,10 +5,13 @@
 .{
     .{
         .path = "hypervisor/interface/lib.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Shared ABI root re-export module whose submodules are already proved",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "interface-governance",
+            "interface-containment",
+            "interface-quota",
+        },
+        .pure_types = true,
     },
     .{
         .path = "hypervisor/interface/sbi.zig",

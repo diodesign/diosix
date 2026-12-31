@@ -45,6 +45,7 @@ const ExportTarget = union(enum) {
 
 const ModuleExports = struct {
     has_struct_fields: bool,
+    has_local_decls: bool = false,
     exports: StrMap(ExportTarget),
 };
 
@@ -179,6 +180,7 @@ pub const Resolver = struct {
 
         var exports: StrMap(ExportTarget) = .empty;
         var has_struct_fields = false;
+        var has_local_decls = false;
         var p_buf: [1]NodeIdx = undefined;
 
         for (tree.rootDecls()) |decl| {
@@ -191,17 +193,30 @@ pub const Resolver = struct {
                 continue;
             }
             if (tree.fullFnProto(&p_buf, decl)) |proto| {
-                if (proto.visib_token == null) continue;
-                const name = tree.tokenSlice(proto.name_token orelse continue);
-                try exports.put(self.arena, name, .real_decl);
+                if (proto.visib_token == null) {
+                    has_local_decls = true;
+                    continue;
+                }
+                const name_tok = proto.name_token orelse {
+                    has_local_decls = true;
+                    continue;
+                };
+                try exports.put(
+                    self.arena,
+                    tree.tokenSlice(name_tok),
+                    .real_decl,
+                );
                 continue;
             }
-            const vd = tree.fullVarDecl(decl) orelse continue;
+            const vd = tree.fullVarDecl(decl) orelse {
+                has_local_decls = true;
+                continue;
+            };
             const name = tree.tokenSlice(vd.ast.mut_token + 1);
             const is_const =
                 tree.tokenTag(vd.ast.mut_token) == .keyword_const;
             const is_pub = vd.visib_token != null;
-            if (is_const) {
+            if (is_const and vd.extern_export_token == null) {
                 if (aliases.get(name)) |al| {
                     if (is_pub) {
                         switch (al) {
@@ -227,11 +242,16 @@ pub const Resolver = struct {
                     }
                 }
             }
-            if (is_pub) try exports.put(self.arena, name, .real_decl);
+            if (is_pub) {
+                try exports.put(self.arena, name, .real_decl);
+            } else {
+                has_local_decls = true;
+            }
         }
 
         const res: ModuleExports = .{
             .has_struct_fields = has_struct_fields,
+            .has_local_decls = has_local_decls,
             .exports = exports,
         };
         try self.exports_cache.put(self.arena, file, res);
@@ -334,6 +354,85 @@ pub const Resolver = struct {
         }
         const ex = (try self.getExports(file)) orelse return false;
         return ex.has_struct_fields;
+    }
+
+    /// If `file` is a pure re-export barrel (no struct fields, no unproved
+    /// local declarations, at least one `pub` export, and every `pub` export
+    /// resolves to a module/member re-export), returns its unique direct
+    /// re-export target files; otherwise returns `null`.
+    pub fn pureReexportTargets(
+        self: *Resolver,
+        file: []const u8,
+    ) !?[]const []const u8 {
+        const ex = (try self.getExports(file)) orelse return null;
+        if (ex.has_struct_fields or ex.has_local_decls or
+            ex.exports.count() == 0)
+        {
+            return null;
+        }
+        var seen: StrMap(void) = .empty;
+        var targets: std.ArrayList([]const u8) = .empty;
+        var it = ex.exports.valueIterator();
+        while (it.next()) |val| {
+            const target = switch (val.*) {
+                .module => |m| m,
+                .member => |ch| switch (try self.resolveChain(
+                    ch.file,
+                    ch.segments,
+                    0,
+                )) {
+                    .module => |m| m,
+                    .decl_in => |d| d.file,
+                    .not_found => return null,
+                },
+                .real_decl => return null,
+            };
+            if (!seen.contains(target)) {
+                try seen.put(self.arena, target, {});
+                try targets.append(self.arena, target);
+            }
+        }
+        return targets.items;
+    }
+
+    /// Returns true iff `reached` contains any file transitively re-exported
+    /// from `root_file` via `.module` / `.member` exports.
+    pub fn reachesViaExports(
+        self: *Resolver,
+        root_file: []const u8,
+        reached: *const StrMap(void),
+    ) !bool {
+        var visited: StrMap(void) = .empty;
+        var queue: std.ArrayList([]const u8) = .empty;
+        try visited.put(self.arena, root_file, {});
+        try queue.append(self.arena, root_file);
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const cur = queue.items[head];
+            const ex = (try self.getExports(cur)) orelse continue;
+            var it = ex.exports.valueIterator();
+            while (it.next()) |val| {
+                const next = switch (val.*) {
+                    .module => |m| m,
+                    .member => |ch| switch (try self.resolveChain(
+                        ch.file,
+                        ch.segments,
+                        0,
+                    )) {
+                        .module => |m| m,
+                        .decl_in => |d| d.file,
+                        .not_found => continue,
+                    },
+                    .real_decl => continue,
+                };
+                if (reached.contains(next)) return true;
+                if (!visited.contains(next)) {
+                    try visited.put(self.arena, next, {});
+                    try queue.append(self.arena, next);
+                }
+            }
+        }
+        return false;
     }
 };
 
