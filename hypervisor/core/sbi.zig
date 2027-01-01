@@ -11,7 +11,6 @@ const guest = @import("guest.zig");
 const debug = @import("debug.zig");
 const scheduler = @import("scheduler.zig");
 const pcore = @import("pcore.zig");
-const physmem = @import("physmem.zig");
 const interface = @import("interface").sbi;
 const arch = @import("interface").riscv;
 const config = @import("config");
@@ -69,221 +68,363 @@ pub const A7_REG = @backingInt(arch.Register.a7);
 pub var test_host_reboot_count: usize = 0;
 pub var test_host_shutdown_count: usize = 0;
 
-pub fn handle(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-) void {
+/// Returns true iff `ext` is one of the 17 supported SBI extensions.
+pub fn isSupportedExtension(ext: usize) bool {
     const E = interface.EXT;
-    const extension = context[A7_REG];
-    const function = context[A6_REG];
-    const a0 = context[A0_REG];
-    const a1 = context[A1_REG];
-    const a2 = context[A2_REG];
-    switch (extension) {
-        E.BASE => handleBase(vc, context, function),
-        E.TIME, E.LEGACY_SET_TIMER => {
-            if (extension == E.TIME and function != interface.TIME.SET_TIMER) {
-                setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0);
-            } else {
-                const stime = if (vc.exec_path == .emulated)
-                    (a0 & RV32_WORD_MASK) |
-                        ((@as(u64, a1) & RV32_WORD_MASK) << RV32_HIGH_SHIFT)
-                else
-                    a0;
-                handleTimer(vc, context, stime);
-            }
-        },
-        E.SRST => handleSystemReset(vc, context, function, a0, a1),
-        E.HSM => standard.handleHSM(vc, context, function, a0, a1, a2),
-        E.DBCN => {
-            standard.handleDebugConsole(vc, context, function, a0, a1, a2);
-        },
-        E.IPI => standard.handleIPI(vc, context, function, a0, a1),
-        E.RFENCE => standard.handleRFENCE(vc, context, function, a0, a1),
-        E.LEGACY_CONSOLE_PUTCHAR => {
-            const b: u8 = @truncate(a0);
-            vc.getGuest().console_tx.pushByte(b);
-        },
-        E.LEGACY_CONSOLE_GETCHAR => {
-            const ch: isize = if (vc.getGuest().console_rx.popByte()) |b|
-                @as(isize, b)
-            else
-                -1;
-            const raw: usize = @bitCast(ch);
-            context[A0_REG] = raw;
-            if (vc.exec_path == .native) {
-                vc.getNativeContext()[A0_REG] = raw;
-            } else if (vc.exec_path == .emulated) {
-                if (vc.exec_path.emulated.vcpu) |v| {
-                    v.setGpr(A0_REG, @truncate(raw));
-                }
-            }
-        },
-        E.LEGACY_CLEAR_IPI => {
-            if (vc.exec_path == .emulated) {
-                if (vc.exec_path.emulated.vcpu) |v| v.clearMipBit(MIP_SSIP_BIT);
-                _ = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
-            } else {
-                vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSSIP);
-                if (riscv.hasHExtension()) {
-                    riscv.writeHvip(vc.getNativeMachine().hvip);
-                } else {
-                    riscv.writeMip(
-                        riscv.readMip() & ~@as(usize, riscv.MIP.SSIP),
-                    );
-                }
-                _ = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
-            }
-            setResult(vc, context, SBI_SUCCESS, 0);
-        },
-        E.LEGACY_SEND_IPI => standard.handleLegacySendIpi(vc, context),
+    return switch (ext) {
+        E.BASE,
+        E.TIME,
+        E.SRST,
+        E.HSM,
+        E.DBCN,
+        E.IPI,
+        E.RFENCE,
+        E.DIOSIX,
+        E.LEGACY_SET_TIMER,
+        E.LEGACY_CONSOLE_PUTCHAR,
+        E.LEGACY_CONSOLE_GETCHAR,
+        E.LEGACY_CLEAR_IPI,
+        E.LEGACY_SEND_IPI,
         E.LEGACY_REMOTE_FENCE_I,
         E.LEGACY_REMOTE_SFENCE_VMA,
         E.LEGACY_REMOTE_SFENCE_VMA_ASID,
-        => standard.handleLegacyRFENCE(vc, context, extension),
-        E.LEGACY_SHUTDOWN => {
-            debug.printf(
-                "SBI: Guest {} requested legacy shutdown\n",
-                .{vc.guest_id},
-            );
-            terminateOrRestart(vc.getGuest(), 0);
+        E.LEGACY_SHUTDOWN,
+        => true,
+        else => false,
+    };
+}
+
+/// Decodes the 64-bit guest `stime` from RV32 (`a0` low, `a1` high) or RV64.
+pub fn decodeTimerStime(is_emulated: bool, a0: usize, a1: usize) u64 {
+    if (is_emulated) {
+        return (@as(u64, a0) & RV32_WORD_MASK) |
+            ((@as(u64, a1) & RV32_WORD_MASK) << RV32_HIGH_SHIFT);
+    }
+    return @as(u64, a0);
+}
+
+/// Caps a guest timer target at `now +| TIMESLICE_TICKS` without overflow.
+pub fn computeTimerDeadline(now: u64, target: u64) u64 {
+    return @min(target, now +| riscv.TIMESLICE_TICKS);
+}
+
+/// Returns true iff `handleWith` must advance native `mepc` by 4 bytes after
+/// completing `(extension, function)`.
+pub fn shouldAdvanceMepc(
+    extension: usize,
+    function: usize,
+    self_terminated: bool,
+) bool {
+    const E = interface.EXT;
+    const did_yield = self_terminated or
+        (extension == E.DIOSIX and function == interface.DIOSIX.YIELD) or
+        (extension == E.HSM and
+            (function == interface.HSM.HART_STOP or
+                function == interface.HSM.HART_SUSPEND));
+    return !did_yield;
+}
+
+/// Top-level RISC-V SBI EID/FID dispatcher parameterized over hardware/guest
+/// operations so CBMC verifies exact routing, validation, and `mepc` handling.
+pub fn handleWith(
+    comptime Ops: type,
+    vc: Ops.VCorePtr,
+    ctx: Ops.CtxPtr,
+) void {
+    const E = interface.EXT;
+    const ext = Ops.readReg(ctx, A7_REG);
+    const func = Ops.readReg(ctx, A6_REG);
+    const a0 = Ops.readReg(ctx, A0_REG);
+    const a1 = Ops.readReg(ctx, A1_REG);
+    const a2 = Ops.readReg(ctx, A2_REG);
+
+    switch (ext) {
+        E.BASE => handleBaseWith(Ops, vc, ctx, func, a0),
+        E.TIME, E.LEGACY_SET_TIMER => {
+            if (ext == E.TIME and func != interface.TIME.SET_TIMER) {
+                Ops.setResult(vc, ctx, SBI_ERR_NOT_SUPPORTED, 0);
+            } else {
+                const is_emu = Ops.isEmulated(vc);
+                const stime = decodeTimerStime(is_emu, a0, a1);
+                const scheduled =
+                    (stime != 0 and stime != riscv.TIMER_INFINITY);
+                const now = Ops.readTime();
+                const host_target = if (is_emu)
+                    stime +| Ops.emuTimeOffset(vc)
+                else
+                    stime;
+                const deadline = computeTimerDeadline(now, host_target);
+                Ops.programTimer(vc, stime, scheduled, deadline);
+                Ops.setResult(vc, ctx, SBI_SUCCESS, 0);
+            }
         },
-        E.DIOSIX => {
-            diosix_sbi.handleDiosix(vc, context, function, a0, a1, a2);
+        E.SRST => {
+            if (func != interface.SRST.SYSTEM_RESET) {
+                Ops.setResult(vc, ctx, SBI_ERR_NOT_SUPPORTED, 0);
+            } else if (a0 > interface.SRST.TYPE_WARM_REBOOT) {
+                Ops.setResult(vc, ctx, SBI_ERR_INVALID_PARAM, 0);
+            } else {
+                const code: usize =
+                    if (a0 == interface.SRST.TYPE_SHUTDOWN) 0 else 1;
+                Ops.terminateOrRestart(vc, code);
+            }
         },
-        else => {
-            debug.printf(
-                "SBI: Unknown ext 0x{x} func {} from {}\n",
-                .{ extension, function, vc.id },
-            );
-            setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0);
+        E.HSM => Ops.handleHSM(vc, ctx, func, a0, a1, a2),
+        E.DBCN => Ops.handleDebugConsole(vc, ctx, func, a0, a1, a2),
+        E.IPI => Ops.handleIPI(vc, ctx, func, a0, a1),
+        E.RFENCE => Ops.handleRFENCE(vc, ctx, func, a0, a1),
+        E.LEGACY_CONSOLE_PUTCHAR => Ops.pushConsoleTx(vc, @truncate(a0)),
+        E.LEGACY_CONSOLE_GETCHAR => {
+            const ch: isize = if (Ops.popConsoleRx(vc)) |b|
+                @as(isize, b)
+            else
+                -1;
+            Ops.setRawA0(vc, ctx, @bitCast(ch));
         },
+        E.LEGACY_CLEAR_IPI => {
+            Ops.clearVirtualIpi(vc);
+            Ops.setResult(vc, ctx, SBI_SUCCESS, 0);
+        },
+        E.LEGACY_SEND_IPI => Ops.handleLegacySendIpi(vc, ctx),
+        E.LEGACY_REMOTE_FENCE_I,
+        E.LEGACY_REMOTE_SFENCE_VMA,
+        E.LEGACY_REMOTE_SFENCE_VMA_ASID,
+        => Ops.handleLegacyRFENCE(vc, ctx, ext),
+        E.LEGACY_SHUTDOWN => Ops.terminateOrRestart(vc, 0),
+        E.DIOSIX => Ops.handleDiosix(vc, ctx, func, a0, a1, a2),
+        else => Ops.setResult(vc, ctx, SBI_ERR_NOT_SUPPORTED, 0),
     }
 
-    if (vc.exec_path == .native) {
-        const self_terminated = vc.getGuest().loadState() != .valid;
-        const did_yield = self_terminated or
-            (extension == E.DIOSIX and function == interface.DIOSIX.YIELD) or
-            (extension == E.HSM and
-                (function == interface.HSM.HART_STOP or
-                    function == interface.HSM.HART_SUSPEND));
-        if (!did_yield) {
-            vc.getNativeMachine().mepc += ECALL_INSTRUCTION_SIZE_BYTES;
-            riscv.writeMepc(vc.getNativeMachine().mepc);
-        }
+    if (!Ops.isEmulated(vc) and
+        shouldAdvanceMepc(ext, func, Ops.isSelfTerminated(vc)))
+    {
+        Ops.advanceMepc(vc, ECALL_INSTRUCTION_SIZE_BYTES);
     }
 }
 
-fn handleBase(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-    function: usize,
+fn handleBaseWith(
+    comptime Ops: type,
+    vc: Ops.VCorePtr,
+    ctx: Ops.CtxPtr,
+    func: usize,
+    a0: usize,
 ) void {
     const B = interface.BASE;
-    const E = interface.EXT;
-    switch (function) {
+    switch (func) {
         B.GET_SPEC_VERSION => {
-            setResult(vc, context, SBI_SUCCESS, interface.SPEC_VERSION);
+            Ops.setResult(vc, ctx, SBI_SUCCESS, interface.SPEC_VERSION);
         },
-        B.GET_IMPL_ID => setResult(vc, context, SBI_SUCCESS, interface.IMPL_ID),
+        B.GET_IMPL_ID => {
+            Ops.setResult(vc, ctx, SBI_SUCCESS, interface.IMPL_ID);
+        },
         B.GET_IMPL_VERSION => {
-            setResult(vc, context, SBI_SUCCESS, interface.IMPL_VERSION);
+            Ops.setResult(vc, ctx, SBI_SUCCESS, interface.IMPL_VERSION);
         },
         B.PROBE_EXTENSION => {
-            const supported: usize = switch (context[A0_REG]) {
-                E.BASE,
-                E.TIME,
-                E.SRST,
-                E.HSM,
-                E.DBCN,
-                E.IPI,
-                E.RFENCE,
-                E.DIOSIX,
-                E.LEGACY_SET_TIMER,
-                E.LEGACY_CONSOLE_PUTCHAR,
-                E.LEGACY_CONSOLE_GETCHAR,
-                E.LEGACY_CLEAR_IPI,
-                E.LEGACY_SEND_IPI,
-                E.LEGACY_REMOTE_FENCE_I,
-                E.LEGACY_REMOTE_SFENCE_VMA,
-                E.LEGACY_REMOTE_SFENCE_VMA_ASID,
-                E.LEGACY_SHUTDOWN,
-                => 1,
-                else => 0,
-            };
-            setResult(vc, context, SBI_SUCCESS, supported);
+            const sup: usize = if (isSupportedExtension(a0)) 1 else 0;
+            Ops.setResult(vc, ctx, SBI_SUCCESS, sup);
         },
         B.GET_MVENDORID => {
-            setResult(vc, context, SBI_SUCCESS, riscv.readMvendorid());
+            Ops.setResult(vc, ctx, SBI_SUCCESS, Ops.readMvendorid());
         },
         B.GET_MARCHID => {
-            setResult(vc, context, SBI_SUCCESS, riscv.readMarchid());
+            Ops.setResult(vc, ctx, SBI_SUCCESS, Ops.readMarchid());
         },
-        B.GET_MIMPID => setResult(vc, context, SBI_SUCCESS, riscv.readMimpid()),
-        else => setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0),
+        B.GET_MIMPID => {
+            Ops.setResult(vc, ctx, SBI_SUCCESS, Ops.readMimpid());
+        },
+        else => Ops.setResult(vc, ctx, SBI_ERR_NOT_SUPPORTED, 0),
     }
 }
 
-fn handleTimer(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-    stime: u64,
+/// Root failover, sealed-Charter shutdown-quorum guard, and guest termination
+/// state machine parameterized over runtime operations.
+pub fn terminateOrRestartWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    exit_code: usize,
 ) void {
-    const now = riscv.readTime();
-    const max_deadline = now +| riscv.TIMESLICE_TICKS;
-    if (vc.exec_path == .emulated) {
-        vc.timer_target = stime;
-        vc.timer_scheduled = (stime != 0 and stime != riscv.TIMER_INFINITY);
-        if (vc.exec_path.emulated.vcpu) |v| {
-            v.vstimecmp = stime;
-            v.clearMipBit(MIP_STIP_BIT);
-        }
-        if (vc.timer_scheduled) {
-            const offset = vc.guest.emu_time_offset.load(.acquire);
-            const host_target = stime +| offset;
-            riscv.setTimer(@min(host_target, max_deadline));
-        }
-    } else {
-        vc.getNativeGuestState().vstimecmp = stime;
-        vc.timer_target = stime;
-        vc.timer_scheduled = (stime != 0 and stime != riscv.TIMER_INFINITY);
-        vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSTIP);
-        if (!config.legacy_cpu and riscv.riscv_supports_sstc) {
-            riscv.writeVstimecmp(stime);
-            riscv.writeHvip(vc.getNativeMachine().hvip);
-        } else if (riscv.hasHExtension()) {
-            riscv.writeHvip(vc.getNativeMachine().hvip);
-        }
-        if (stime != 0 and stime != riscv.TIMER_INFINITY) {
-            riscv.setTimer(@min(stime, max_deadline));
+    const is_root = Ops.isActiveRoot(g);
+    const sealed = Ops.isCharterSealed();
+    const host_reset_ok = is_root and (!sealed or
+        Ops.checkAndConsumeHostShutdown(guest.CID_SELF) or
+        Ops.checkAndConsumeHostShutdown(0));
+
+    if (is_root and !host_reset_ok) {
+        if (Ops.acquireStandbyRoot(g)) |standby| {
+            defer Ops.releaseRef(standby);
+            if (Ops.promoteStandbyRoot(g, standby)) {
+                Ops.incrementFailoverEpoch();
+                Ops.releaseAllPassthrough(g);
+                Ops.terminateWithCode(g, exit_code);
+                Ops.schedule();
+                return;
+            }
         }
     }
-    setResult(vc, context, SBI_SUCCESS, 0);
+    if (!Ops.isRestarting(g)) {
+        if (Ops.isActiveRoot(g)) {
+            if (host_reset_ok and exit_code == 0) {
+                Ops.hostShutdown();
+            } else if (host_reset_ok) {
+                Ops.hostReboot();
+            } else {
+                Ops.terminateWithCode(
+                    g,
+                    if (exit_code == 0) 1 else exit_code,
+                );
+                Ops.schedule();
+                return;
+            }
+        }
+        Ops.terminateWithCode(g, exit_code);
+        Ops.schedule();
+    }
 }
 
-fn handleSystemReset(
-    vc: *vcore.VirtualCore,
-    context: *riscv.ThreadContext,
-    function: usize,
-    reset_type: usize,
-    _: usize,
-) void {
-    if (function != interface.SRST.SYSTEM_RESET) {
-        setResult(vc, context, SBI_ERR_NOT_SUPPORTED, 0);
-        return;
+const NativeSbiOps = struct {
+    pub const VCorePtr = *vcore.VirtualCore;
+    pub const CtxPtr = *riscv.ThreadContext;
+    const V = VCorePtr;
+    const C = CtxPtr;
+
+    pub fn readReg(ctx: C, idx: usize) usize {
+        return ctx[idx];
     }
-    if (reset_type > interface.SRST.TYPE_WARM_REBOOT) {
-        setResult(vc, context, SBI_ERR_INVALID_PARAM, 0);
-        return;
+    pub fn isEmulated(vc: V) bool {
+        return vc.exec_path == .emulated;
     }
-    const g = vc.getGuest();
-    debug.printf(
-        "SBI: System Reset (type {}) by guest {}\n",
-        .{ reset_type, g.id },
-    );
-    const exit_code: usize =
-        if (reset_type == interface.SRST.TYPE_SHUTDOWN) 0 else 1;
-    terminateOrRestart(g, exit_code);
+    pub fn isSelfTerminated(vc: V) bool {
+        return vc.getGuest().loadState() != .valid;
+    }
+    pub fn setResult(vc: V, ctx: C, err: isize, val: usize) void {
+        @import("sbi.zig").setResult(vc, ctx, err, val);
+    }
+    pub fn setRawA0(vc: V, ctx: C, raw: usize) void {
+        ctx[A0_REG] = raw;
+        if (vc.exec_path == .native) {
+            vc.getNativeContext()[A0_REG] = raw;
+        } else if (vc.exec_path == .emulated) {
+            if (vc.exec_path.emulated.vcpu) |v| {
+                v.setGpr(A0_REG, @truncate(raw));
+            }
+        }
+    }
+    pub const readMvendorid = riscv.readMvendorid;
+    pub const readMarchid = riscv.readMarchid;
+    pub const readMimpid = riscv.readMimpid;
+    pub const readTime = riscv.readTime;
+    pub fn emuTimeOffset(vc: V) u64 {
+        return vc.guest.emu_time_offset.load(.acquire);
+    }
+    pub fn programTimer(vc: V, stime: u64, sched: bool, deadline: u64) void {
+        if (vc.exec_path == .emulated) {
+            vc.timer_target = stime;
+            vc.timer_scheduled = sched;
+            if (vc.exec_path.emulated.vcpu) |v| {
+                v.vstimecmp = stime;
+                v.clearMipBit(MIP_STIP_BIT);
+            }
+            if (sched) riscv.setTimer(deadline);
+        } else {
+            vc.getNativeGuestState().vstimecmp = stime;
+            vc.timer_target = stime;
+            vc.timer_scheduled = sched;
+            vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSTIP);
+            if (!config.legacy_cpu and riscv.riscv_supports_sstc) {
+                riscv.writeVstimecmp(stime);
+                riscv.writeHvip(vc.getNativeMachine().hvip);
+            } else if (riscv.hasHExtension()) {
+                riscv.writeHvip(vc.getNativeMachine().hvip);
+            }
+            if (sched) riscv.setTimer(deadline);
+        }
+    }
+    pub fn pushConsoleTx(vc: V, b: u8) void {
+        vc.getGuest().console_tx.pushByte(b);
+    }
+    pub fn popConsoleRx(vc: V) ?u8 {
+        return vc.getGuest().console_rx.popByte();
+    }
+    pub fn clearVirtualIpi(vc: V) void {
+        if (vc.exec_path == .emulated) {
+            if (vc.exec_path.emulated.vcpu) |v| v.clearMipBit(MIP_SSIP_BIT);
+        } else {
+            vc.getNativeMachine().hvip &= ~@as(usize, riscv.HVIP.VSSIP);
+            if (riscv.hasHExtension()) {
+                riscv.writeHvip(vc.getNativeMachine().hvip);
+            } else {
+                riscv.writeMip(riscv.readMip() & ~@as(usize, riscv.MIP.SSIP));
+            }
+        }
+        _ = @atomicRmw(bool, &vc.pending_ipi, .Xchg, false, .acq_rel);
+    }
+    pub const handleHSM = standard.handleHSM;
+    pub const handleDebugConsole = standard.handleDebugConsole;
+    pub const handleIPI = standard.handleIPI;
+    pub const handleRFENCE = standard.handleRFENCE;
+    pub const handleLegacySendIpi = standard.handleLegacySendIpi;
+    pub const handleLegacyRFENCE = standard.handleLegacyRFENCE;
+    pub const handleDiosix = diosix_sbi.handleDiosix;
+    pub fn terminateOrRestart(vc: V, code: usize) void {
+        @import("sbi.zig").terminateOrRestart(vc.getGuest(), code);
+    }
+    pub fn advanceMepc(vc: V, delta: usize) void {
+        vc.getNativeMachine().mepc += delta;
+        riscv.writeMepc(vc.getNativeMachine().mepc);
+    }
+};
+
+const NativeTerminateOps = struct {
+    pub const GuestPtr = *guest.Guest;
+    const G = GuestPtr;
+    pub fn isActiveRoot(g: G) bool {
+        return g.isActiveRoot();
+    }
+    pub const isCharterSealed = charter.isCharterSealed;
+    pub fn checkAndConsumeHostShutdown(cid: usize) bool {
+        return charter.checkAndConsumeQuorumOp(cid, .host_shutdown);
+    }
+    pub fn acquireStandbyRoot(g: G) ?G {
+        return g.acquireStandbyRoot();
+    }
+    pub fn releaseRef(g: G) void {
+        g.releaseRef();
+    }
+    pub fn promoteStandbyRoot(old: G, standby: G) bool {
+        return if (guest.Guest.promoteStandbyRoot(old, standby)) |_|
+            true
+        else |_|
+            false;
+    }
+    pub fn incrementFailoverEpoch() void {
+        _ = charter.incrementFailoverEpoch();
+    }
+    pub const releaseAllPassthrough =
+        @import("passthrough.zig").releaseAllForGuest;
+    pub fn isRestarting(g: G) bool {
+        return g.loadState() == .restarting;
+    }
+    pub fn hostShutdown() void {
+        debug.printf("Root VM exited 0. Powering off host.\n", .{});
+        if (builtin.is_test) test_host_shutdown_count += 1;
+        riscv.shutdown();
+    }
+    pub fn hostReboot() void {
+        debug.printf("Root VM exited non-zero. Rebooting host.\n", .{});
+        if (builtin.is_test) test_host_reboot_count += 1;
+        riscv.reboot();
+    }
+    pub fn terminateWithCode(g: G, code: usize) void {
+        g.terminateWithCode(code);
+    }
+    pub fn schedule() void {
+        if (!builtin.is_test) scheduler.schedule();
+    }
+};
+
+pub fn handle(vc: *vcore.VirtualCore, context: *riscv.ThreadContext) void {
+    handleWith(NativeSbiOps, vc, context);
 }
 
 pub fn setResult(
@@ -293,76 +434,25 @@ pub fn setResult(
     val: usize,
 ) void {
     const raw_err: usize = @bitCast(err);
-    context[@backingInt(arch.Register.a0)] = raw_err;
-    context[@backingInt(arch.Register.a1)] = val;
+    context[A0_REG] = raw_err;
+    context[A1_REG] = val;
     if (vc.exec_path == .native) {
-        vc.getNativeContext()[@backingInt(arch.Register.a0)] = raw_err;
-        vc.getNativeContext()[@backingInt(arch.Register.a1)] = val;
+        vc.getNativeContext()[A0_REG] = raw_err;
+        vc.getNativeContext()[A1_REG] = val;
     } else if (vc.exec_path == .emulated) {
         if (vc.exec_path.emulated.vcpu) |v| {
-            v.setGpr(@backingInt(arch.Register.a0), @truncate(raw_err));
-            v.setGpr(@backingInt(arch.Register.a1), @truncate(val));
+            v.setGpr(A0_REG, @truncate(raw_err));
+            v.setGpr(A1_REG, @truncate(val));
         }
     }
 }
 
-pub fn deliverToQueue(
-    target: *guest.Guest,
-    q: anytype,
-    data: []const u8,
-) void {
+pub fn deliverToQueue(target: anytype, q: anytype, data: []const u8) void {
     if (q.push(data)) target.wakeBlockedVcores();
 }
 
 pub fn terminateOrRestart(g: *guest.Guest, exit_code: usize) void {
-    const is_root = g.isActiveRoot();
-    const sealed = charter.isCharterSealed();
-    const host_reset_ok = is_root and (!sealed or
-        charter.checkAndConsumeQuorumOp(guest.CID_SELF, .host_shutdown) or
-        charter.checkAndConsumeQuorumOp(0, .host_shutdown));
-
-    if (is_root and !host_reset_ok) {
-        if (g.acquireStandbyRoot()) |standby| {
-            defer standby.releaseRef();
-            if (guest.Guest.promoteStandbyRoot(g, standby)) |_| {
-                _ = charter.incrementFailoverEpoch();
-                @import("passthrough.zig").releaseAllForGuest(g);
-                debug.printf(
-                    "Root VM down (code {}). Promoted Standby Root.\n",
-                    .{exit_code},
-                );
-                g.terminateWithCode(exit_code);
-                if (!builtin.is_test) scheduler.schedule();
-                return;
-            } else |_| {}
-        }
-    }
-    if (g.loadState() != .restarting) {
-        if (g.isActiveRoot()) {
-            if (host_reset_ok and exit_code == 0) {
-                debug.printf("Root VM exited 0. Powering off host.\n", .{});
-                if (builtin.is_test) test_host_shutdown_count += 1;
-                riscv.shutdown();
-            } else if (host_reset_ok) {
-                debug.printf(
-                    "Root VM exited {}. Rebooting host.\n",
-                    .{exit_code},
-                );
-                if (builtin.is_test) test_host_reboot_count += 1;
-                riscv.reboot();
-            } else {
-                debug.printf(
-                    "Sealed Root exit {} denied without shutdown quorum.\n",
-                    .{exit_code},
-                );
-                g.terminateWithCode(if (exit_code == 0) 1 else exit_code);
-                if (!builtin.is_test) scheduler.schedule();
-                return;
-            }
-        }
-        g.terminateWithCode(exit_code);
-        if (!builtin.is_test) scheduler.schedule();
-    }
+    terminateOrRestartWith(NativeTerminateOps, g, exit_code);
 }
 
 pub const ParsedVersion = struct { major: u16, minor: u16, patch: u16 };
@@ -393,7 +483,7 @@ pub fn broadcastPhysicalIPI() void {
     pcore.broadcastIpi();
 }
 
-test "parseVersionString and SBI Base extension dispatch" {
+test "sbi core declarations and submodule tests" {
     std.testing.refAllDecls(@This());
     _ = charter;
     _ = diosix_sbi;
@@ -404,90 +494,4 @@ test "parseVersionString and SBI Base extension dispatch" {
     _ = @import("sbi/mission.zig");
     _ = @import("sbi/mission/tally.zig");
     _ = @import("sbi/tests.zig");
-    const testing = std.testing;
-    try testing.expectEqual(
-        ParsedVersion{ .major = 26, .minor = 1, .patch = 0 },
-        parseVersionString("26.1\n"),
-    );
-    try testing.expectEqual(
-        ParsedVersion{ .major = 26, .minor = 2, .patch = 1 },
-        parseVersionString("26.2.1"),
-    );
-    try testing.expectEqual(
-        ParsedVersion{ .major = 26, .minor = 2, .patch = 3 },
-        parseVersionString("26.2.3-dev+abcdef\n"),
-    );
-
-    var phys_test = try physmem.initForTest(testing.allocator, 128);
-    defer phys_test.deinit();
-
-    const g = try guest.createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer g.deinit();
-
-    var vc = vcore.VirtualCore.init(0, g, 0x80000000, 0, .normal);
-    var ctx: riscv.ThreadContext = @splat(0);
-
-    ctx[A7_REG] = interface.EXT.BASE;
-    ctx[A6_REG] = interface.BASE.GET_SPEC_VERSION;
-    handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
-    try testing.expectEqual(@as(usize, interface.SPEC_VERSION), ctx[A1_REG]);
-
-    ctx[A6_REG] = interface.BASE.PROBE_EXTENSION;
-    ctx[A0_REG] = interface.EXT.DIOSIX;
-    handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
-    try testing.expectEqual(@as(usize, 1), ctx[A1_REG]);
-
-    ctx[A7_REG] = 0x99999999;
-    ctx[A6_REG] = 0;
-    handle(&vc, &ctx);
-    const not_sup: usize = @bitCast(SBI_ERR_NOT_SUPPORTED);
-    try testing.expectEqual(not_sup, ctx[A0_REG]);
-
-    // GAP-112: TIME and SRST reject unknown a6 FIDs with NOT_SUPPORTED.
-    ctx[A7_REG] = interface.EXT.TIME;
-    ctx[A6_REG] = 1;
-    ctx[A0_REG] = 1234;
-    handle(&vc, &ctx);
-    try testing.expectEqual(not_sup, ctx[A0_REG]);
-
-    ctx[A6_REG] = interface.TIME.SET_TIMER;
-    handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
-
-    ctx[A7_REG] = interface.EXT.SRST;
-    ctx[A6_REG] = 1;
-    ctx[A0_REG] = interface.SRST.TYPE_SHUTDOWN;
-    handle(&vc, &ctx);
-    try testing.expectEqual(not_sup, ctx[A0_REG]);
-
-    // DSX-006: LEGACY_CLEAR_IPI clears virtual VSSIP and pending_ipi without
-    // touching physical CLINT.msip.
-    var fake_clint: [16]u32 align(4) = @splat(0);
-    const saved_clint = riscv.clint_base;
-    defer riscv.clint_base = saved_clint;
-    riscv.clint_base = @intFromPtr(&fake_clint);
-    const hid = riscv.getCPUContext().hardware_hart_id;
-    if (riscv.CLINT.msip(hid)) |msip_ptr| msip_ptr.* = 1;
-    vc.getNativeMachine().hvip = riscv.HVIP.VSSIP;
-    @atomicStore(bool, &vc.pending_ipi, true, .release);
-    ctx[A7_REG] = interface.EXT.LEGACY_CLEAR_IPI;
-    ctx[A6_REG] = 0;
-    handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[A0_REG]);
-    try testing.expectEqual(@as(u64, 0), vc.getNativeMachine().hvip);
-    try testing.expect(!@atomicLoad(bool, &vc.pending_ipi, .acquire));
-    if (riscv.CLINT.msip(hid)) |msip_ptr| {
-        try testing.expectEqual(@as(u32, 1), msip_ptr.*);
-    }
 }

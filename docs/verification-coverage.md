@@ -20,7 +20,7 @@ Proved and deferred-provable files form the provable denominator.
 
 | Layer | Proved | Deferred provable | Unverifiable boundary | Proof harnesses | Test and support | Total | Provable proved |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Machine-mode hypervisor | 84 | 42 | 5 | 68 | 30 | 229 | 66.7% |
+| Machine-mode hypervisor | 112 | 20 | 5 | 104 | 37 | 278 | 84.8% |
 | Shared interface and ABI | 9 | 0 | 0 | 3 | 0 | 12 | 100.0% |
 | Supervisor-mode emulation and virtual devices | 19 | 13 | 6 | 9 | 7 | 54 | 59.4% |
 | Root VM kernel driver | 0 | 11 | 0 | 0 | 0 | 11 | 0.0% |
@@ -29,7 +29,7 @@ Proved and deferred-provable files form the provable denominator.
 | User-mode management CLI | 94 | 180 | 46 | 32 | 4 | 356 | 34.3% |
 | User-mode client library (libdiosix) | 3 | 6 | 5 | 2 | 2 | 18 | 33.3% |
 | Build, image, and test infrastructure | 0 | 0 | 177 | 4 | 36 | 217 | — |
-| **Total** | **217** | **254** | **276** | **124** | **81** | **952** | **46.1%** |
+| **Total** | **245** | **232** | **276** | **160** | **88** | **1001** | **51.4%** |
 
 ---
 
@@ -40,11 +40,11 @@ deferred, or boundary-excluded entries.
 
 | Metric | Count | Share |
 | :--- | ---: | ---: |
-| Covered public functions | 1094 | 55.3% |
-| Deferred public functions | 630 | 31.9% |
-| Boundary-excluded public functions | 254 | 12.8% |
-| Total public functions in proved files | 1978 | 100.0% |
-| Provable public functions covered | 1094 / 1724 | 63.5% |
+| Covered public functions | 1237 | 56.3% |
+| Deferred public functions | 707 | 32.2% |
+| Boundary-excluded public functions | 254 | 11.6% |
+| Total public functions in proved files | 2198 | 100.0% |
+| Provable public functions covered | 1237 / 1944 | 63.6% |
 
 Pure-type ABI proved files without public functions: 5.
 
@@ -85,9 +85,9 @@ boundary category with documented insulation proofs and roadmap tracking.
 | Boundary ID | Category | Files | Roadmap section | Existing insulation proofs | Planned insulation |
 | :--- | :--- | ---: | :--- | :--- | :--- |
 | `BOUNDARY-ASM-HW` | Early startup assembly, trap handlers, and hardware | 4 | [`verification-roadmap.md`](verification-roadmap.md#early-startup-assembly-trap-handlers-and-physical-hardware) | `mmode-pmp`, `mmode-sv39x4`, `mmode-xint`, `mmode-passthrough-policy` | Minimal assembly confined to 4 files and 2 linker scripts; continuous integration 16 KiB stack audit; Stage-3 Sail RISC-V instruction set architecture and binary verification. |
-| `BOUNDARY-LINUX-DRIVER` | Linux kernel driver C code | 0 | [`verification-roadmap.md`](verification-roadmap.md#linux-kernel-driver-c-code) | `mmode-sv39x4`, `mmode-child-mem-aperture`, `mmode-child-mem-revoke`, `mmode-containment`, `mmode-charter-quorum` | Driver runs inside root guest VM behind verified Stage-2 and hypercall isolation; Stage-3 Linux-stub bounded model checker C proofs planned. |
-| `BOUNDARY-SYSCALL-IO` | User-space syscalls, sockets, storage, and external tools | 51 | [`verification-roadmap.md`](verification-roadmap.md#user-space-system-calls-sockets-storage-and-external-tools) | `mmode-sv39x4`, `mmode-containment`, `ctl-net-firewall`, `ctl-broker-policy-spawn-priv`, `ctl-storage-disk` | Tools run inside isolated VMs using peer-credential sockets, symlink-free file operations, shell-free argument lists, and live QEMU security suites. |
-| `BOUNDARY-THIRD-PARTY` | Third-party Linux kernel, Buildroot, and system packages | 34 | [`verification-roadmap.md`](verification-roadmap.md#third-party-linux-kernel-buildroot-userland-and-system-packages) | `mmode-sv39x4`, `mmode-pmp`, `mmode-containment`, `ctl-pkg-ceiling`, `ctl-pkg-repo-tuple` | Linux, drivers, SSH, and packages run outside M-mode behind hardware VM isolation with digest-pinned builds and verified attenuating Alpine package proxy. |
+| `BOUNDARY-LINUX-DRIVER` | Linux kernel driver C code | 0 | [`verification-roadmap.md`](verification-roadmap.md#linux-kernel-driver-c-code) | `mmode-sv39x4`, `mmode-child-mem-aperture`, `mmode-child-mem-revoke`, `mmode-containment`, `mmode-charter-quorum`, `mmode-sbi-dispatch`, `mmode-sbi-diosix`, `mmode-sbi-child-mem-ops`, `mmode-sbi-lifecycle-run`, `mmode-sbi-steward-recovery`, `mmode-sbi-ctrl` | Driver runs inside root guest VM behind verified Stage-2 and hypercall isolation; Stage-3 Linux-stub bounded model checker C proofs planned. |
+| `BOUNDARY-SYSCALL-IO` | User-space syscalls, sockets, storage, and external tools | 51 | [`verification-roadmap.md`](verification-roadmap.md#user-space-system-calls-sockets-storage-and-external-tools) | `mmode-sv39x4`, `mmode-containment`, `mmode-sbi-dispatch`, `mmode-sbi-diosix`, `mmode-sbi-console`, `mmode-sbi-ctrl`, `mmode-sbi-entropy-ops`, `mmode-sbi-info-guest`, `mmode-sbi-info-hv`, `ctl-net-firewall`, `ctl-broker-policy-spawn-priv`, `ctl-storage-disk` | Tools run inside isolated VMs using peer-credential sockets, symlink-free file operations, shell-free argument lists, and live QEMU security suites. |
+| `BOUNDARY-THIRD-PARTY` | Third-party Linux kernel, Buildroot, and system packages | 34 | [`verification-roadmap.md`](verification-roadmap.md#third-party-linux-kernel-buildroot-userland-and-system-packages) | `mmode-sv39x4`, `mmode-pmp`, `mmode-containment`, `mmode-sbi-dispatch`, `mmode-sbi-diosix`, `mmode-sbi-lifecycle-run`, `mmode-sbi-containment`, `mmode-sbi-entropy-drbg`, `mmode-sbi-steward-whisper`, `ctl-pkg-ceiling`, `ctl-pkg-repo-tuple` | Linux, drivers, SSH, and packages run outside M-mode behind hardware VM isolation with digest-pinned builds and verified attenuating Alpine package proxy. |
 | `BOUNDARY-BUILD-CI` | Build system, automation scripts, continuous integration, and test tooling | 106 | [`verification-roadmap.md`](verification-roadmap.md#build-system-automation-scripts-ci-pipelines-and-test-tooling) | `interface-governance`, `interface-containment`, `mmode-sv39x4`, `mmode-pmp` | Listed proofs provide continuous-integration-gated runtime assurances rather than proofs of the build scripts themselves; scripts rely on digest-pinned non-root containers, commit-pinned continuous integration actions, scrubbed reproducible builds, provenance attestations, and automated self-checks. |
 | `BOUNDARY-JIT-CODEGEN` | Runtime machine-code generation for 32-bit guests | 6 | [`verification-roadmap.md`](verification-roadmap.md#runtime-machine-code-generation-for-32-bit-guests) | `smode-rv32-decode`, `smode-rv32-rvc`, `smode-softtlb-walk`, `smode-vcpu-csr`, `smode-reservation-static` | Single-core 32-bit RISC-V recompiler clamps addresses to guest RAM, flushes instruction cache, falls back to interpreter, and runs regression and security suites. |
 | `BOUNDARY-AI-LLM` | Non-deterministic AI agent behavior | 75 | [`verification-roadmap.md`](verification-roadmap.md#non-deterministic-ai-agent-behavior) | `mmode-containment`, `mmode-charter-quorum`, `mmode-sbi-mission`, `ctl-broker-policy-spawn-priv`, `ctl-board-visibility`, `ctl-dns-eval-csv` | AI models run as untrusted non-shell planners behind verified M-mode isolation, charter quorums, anti-collusion boards, domain name system guards, and honeytokens. |
@@ -112,28 +112,6 @@ base (TCB) and userland tools.
 | [`metadata.zig`](../hypervisor/core/metadata.zig) | Stage 2 (Zig depth) | `mmode-main-loop` | Compile-time build metadata symbols exported for hypervisor telemetry deferred to Stage 2 |
 | [`pcore.zig`](../hypervisor/core/pcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical CPU core descriptor and per-core state management deferred to Stage 2 |
 | [`dispatch.zig`](../hypervisor/core/pcore/dispatch.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical core inter-processor interrupt signaling, parking, and context switching deferred to Stage 2 |
-| [`sbi.zig`](../hypervisor/core/sbi.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Top-level RISC-V supervisor binary interface hypercall dispatcher deferred to Stage 2 |
-| [`charter.zig`](../hypervisor/core/sbi/charter.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode constitutional charter and steward consensus hypercall handlers deferred to Stage 2 |
-| [`state.zig`](../hypervisor/core/sbi/charter/state.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode constitutional charter locked state and steward quorum bookkeeping deferred to Stage 2 |
-| [`children.zig`](../hypervisor/core/sbi/children.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall direct child enumeration handler deferred to Stage 2 |
-| [`console.zig`](../hypervisor/core/sbi/console.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall parent-to-child serial console input and output handlers deferred to Stage 2 |
-| [`containment.zig`](../hypervisor/core/sbi/containment.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall handler for bidirectional subtree containment mode transitions deferred to Stage 2 |
-| [`ctrl.zig`](../hypervisor/core/sbi/ctrl.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall handler for authenticated parent-child typed control channels deferred to Stage 2 |
-| [`diosix.zig`](../hypervisor/core/sbi/diosix.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Diosix custom hypercall extension dispatcher deferred to Stage 2 |
-| [`lifecycle.zig`](../hypervisor/core/sbi/diosix/lifecycle.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall handlers for child guest creation, quota setup, and startup deferred to Stage 2 |
-| [`quota.zig`](../hypervisor/core/sbi/diosix/quota.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall quota update handler with sealed-charter steward quorum guard deferred to Stage 2 |
-| [`entropy.zig`](../hypervisor/core/sbi/entropy.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode cryptographic entropy pool and per-VM SHA-384 random generator hypercall deferred to Stage 2 |
-| [`info.zig`](../hypervisor/core/sbi/info.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall guest and hypervisor telemetry query handlers deferred to Stage 2 |
-| [`ipc.zig`](../hypervisor/core/sbi/ipc.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall inter-guest memory mapping, manifest, and networking handlers deferred to Stage 2 |
-| [`child_mem.zig`](../hypervisor/core/sbi/ipc/child_mem.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall foreign child RAM mapping and revocation handlers deferred to Stage 2 |
-| [`pages.zig`](../hypervisor/core/sbi/ipc/child_mem/pages.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Stage-2 page and megapage mirroring helpers for foreign child memory apertures deferred to Stage 2 |
-| [`mission.zig`](../hypervisor/core/sbi/mission.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode cryptographic mission governance and conserved quota-stake consensus handlers deferred to Stage 2 |
-| [`tally.zig`](../hypervisor/core/sbi/mission/tally.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Conserved physical quota-stake tally and ML-DSA-87 mission signature verification deferred to Stage 2 |
-| [`snapshot.zig`](../hypervisor/core/sbi/snapshot.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Hypercall handler for child VM pause, resume, and architectural snapshots deferred to Stage 2 |
-| [`devices.zig`](../hypervisor/core/sbi/snapshot/devices.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Virtual device state serialization helpers for guest snapshots deferred to Stage 2 |
-| [`standard.zig`](../hypervisor/core/sbi/standard.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Standard RISC-V hypercall handlers for inter-processor interrupts, fences, and console deferred to Stage 2 |
-| [`hsm.zig`](../hypervisor/core/sbi/standard/hsm.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | Standard RISC-V hart state management hypercall handler deferred to Stage 2 |
-| [`steward.zig`](../hypervisor/core/sbi/steward.zig) | Stage 2 (Zig depth) | `mmode-sbi-dispatch` | M-mode steward whisper messaging, recovery, and failover hypercall handlers deferred to Stage 2 |
 | [`scheduler.zig`](../hypervisor/core/scheduler.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Red-black tree virtual core scheduler with hierarchical CPU quota enforcement deferred to Stage 2 |
 | [`quota.zig`](../hypervisor/core/scheduler/quota.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Hierarchical CPU quota share calculation and rolling-window accounting deferred to Stage 2 |
 | [`vcore.zig`](../hypervisor/core/vcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Virtual CPU core context management and scheduling hooks deferred to Stage 2 |

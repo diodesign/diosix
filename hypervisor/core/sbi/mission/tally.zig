@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const builtin = @import("builtin");
 const guest = @import("../../guest.zig");
 const mldsa87 = @import("mldsa87.zig");
 pub const policy = @import("policy.zig");
@@ -21,52 +20,48 @@ pub const isZeroBytes = policy.isZeroBytes;
 pub const passesMissionQuorum = policy.passesMissionQuorum;
 pub const passesRansomwareGuard = policy.passesRansomwareGuard;
 
-const StackNode = struct {
-    g: *Guest,
-    depth: usize,
-};
-
 /// Walks ancestors with atomic refcounting to return a referenced tree root.
-pub fn acquireTreeRoot(g: *Guest) ?*Guest {
-    if (!g.tryAcquireRef()) return null;
-    var cur: *Guest = g;
+/// Fails closed (`null`) if initial ref fails, an ancestor is dying while
+/// `hasParent()` is true, or `max_depth` is exhausted before reaching root.
+pub fn acquireTreeRootWith(
+    comptime Ops: type,
+    comptime max_depth: usize,
+    g: Ops.GuestPtr,
+) ?Ops.GuestPtr {
+    if (!Ops.tryAcquireRef(g)) return null;
+    var cur: Ops.GuestPtr = g;
     var hops: usize = 0;
-    while (hops < MAX_MISSION_TREE_DEPTH) : (hops += 1) {
-        const next = cur.acquireParent() orelse break;
-        cur.releaseRef();
+    while (hops < max_depth) : (hops += 1) {
+        const next = Ops.acquireParent(cur) orelse break;
+        Ops.releaseRef(cur);
         cur = next;
     }
-    if (cur.hasParent()) {
-        cur.releaseRef();
+    if (Ops.hasParent(cur)) {
+        Ops.releaseRef(cur);
         return null;
     }
     return cur;
 }
 
 /// Retained physical RAM stake equals committed RAM minus committed RAM
-/// explicitly delegated to stake-holding direct children, conserving weight
-/// while letting parents own stake on behalf of plain workload children.
-pub fn computeRetainedStakePages(g: *Guest) u64 {
-    const has_parent = g.hasParent();
-    const has_stake = g.loadVotingStake();
+/// explicitly delegated to valid stake-holding direct children.
+pub fn computeRetainedStakePagesWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+) u64 {
+    const has_parent = Ops.hasParent(g);
+    const has_stake = Ops.hasVotingStake(g);
     if (!has_parent or !has_stake) return 0;
-    const owned = @atomicLoad(
-        usize,
-        &g.quotas.committed_ram_pages,
-        .acquire,
-    );
-    const lock_s = g.tree_lock.lock();
-    defer g.tree_lock.unlock(lock_s);
+    const owned = Ops.committedRamPages(g);
+    const lock_s = Ops.lockTree(g);
+    defer Ops.unlockTree(g, lock_s);
     var stake_delegated: usize = 0;
-    var it = g.children.start;
-    while (it) |node| : (it = node.next) {
-        const ch = node.contents;
-        const valid = ch.loadState() == .valid;
-        const ch_stake = ch.loadVotingStake();
-        const ch_ram = if (valid and ch_stake)
-            @atomicLoad(usize, &ch.quotas.committed_ram_pages, .acquire)
-        else
-            0;
+    var it = Ops.firstChild(g);
+    while (it) |node| : (it = Ops.nextChild(node)) {
+        const ch = Ops.nodeGuest(node);
+        const valid = Ops.isValid(ch);
+        const ch_stake = Ops.hasVotingStake(ch);
+        const ch_ram = if (valid and ch_stake) Ops.committedRamPages(ch) else 0;
         stake_delegated = policy.accumulateDelegatedStake(stake_delegated, .{
             .valid = valid,
             .has_voting_stake = ch_stake,
@@ -81,13 +76,20 @@ pub fn computeRetainedStakePages(g: *Guest) u64 {
     );
 }
 
-fn visitStakeTree(
-    root: *Guest,
+/// Iterative bounded DFS over the voting-stake subtree, preserving refcount
+/// and `tree_lock` balance across every exit path and returning `true` iff
+/// traversal was truncated (forcing fail-closed quorum rejection).
+pub fn visitStakeTreeWith(
+    comptime Ops: type,
+    comptime max_depth: usize,
+    comptime max_nodes: usize,
+    root: Ops.GuestPtr,
     ctx: anytype,
-    comptime visitor: fn (*Guest, @TypeOf(ctx)) void,
+    comptime visitor: fn (Ops.GuestPtr, @TypeOf(ctx)) void,
 ) bool {
-    if (!root.tryAcquireRef()) return true;
-    var stack: [MAX_MISSION_TREE_NODES]StackNode = undefined;
+    const StackNode = struct { g: Ops.GuestPtr, depth: usize };
+    if (!Ops.tryAcquireRef(root)) return true;
+    var stack: [max_nodes]StackNode = undefined;
     var sp: usize = 1;
     stack[0] = .{ .g = root, .depth = 0 };
     var truncated = false;
@@ -96,24 +98,22 @@ fn visitStakeTree(
         sp -= 1;
         const cur = stack[sp];
         const node = cur.g;
-        defer node.releaseRef();
+        defer Ops.releaseRef(node);
 
-        if (node.loadState() != .valid) continue;
+        if (!Ops.isValid(node)) continue;
         visitor(node, ctx);
 
-        const lock_s = node.tree_lock.lock();
-        defer node.tree_lock.unlock(lock_s);
-        var it = node.children.start;
-        while (it) |c_node| : (it = c_node.next) {
-            const ch = c_node.contents;
-            if (!ch.loadVotingStake()) continue;
-            if (cur.depth >= MAX_MISSION_TREE_DEPTH or
-                sp >= MAX_MISSION_TREE_NODES)
-            {
+        const lock_s = Ops.lockTree(node);
+        defer Ops.unlockTree(node, lock_s);
+        var it = Ops.firstChild(node);
+        while (it) |c_node| : (it = Ops.nextChild(c_node)) {
+            const ch = Ops.nodeGuest(c_node);
+            if (!Ops.hasVotingStake(ch)) continue;
+            if (cur.depth >= max_depth or sp >= max_nodes) {
                 truncated = true;
                 break;
             }
-            if (!ch.tryAcquireRef()) continue;
+            if (!Ops.tryAcquireRef(ch)) continue;
             stack[sp] = .{ .g = ch, .depth = cur.depth + 1 };
             sp += 1;
         }
@@ -123,58 +123,252 @@ fn visitStakeTree(
 
 /// Effective voting weight: uses the immutable seal-time snapshot once a
 /// Mission is sealed so upward `SET_QUOTA` cannot inflate voter weight.
-pub fn computeEffectiveStakePages(g: *Guest, use_sealed_stake: bool) u64 {
-    if (!g.hasParent() or !g.loadVotingStake()) return 0;
+pub fn computeEffectiveStakePagesWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    use_sealed_stake: bool,
+) u64 {
+    if (!Ops.hasParent(g) or !Ops.hasVotingStake(g)) return 0;
     if (use_sealed_stake) {
-        if (!g.has_sealed_stake.load(.acquire)) return 0;
-        return g.sealed_stake_pages.load(.acquire);
+        if (!Ops.hasSealedStake(g)) return 0;
+        return Ops.sealedStakePages(g);
     }
-    return computeRetainedStakePages(g);
+    return computeRetainedStakePagesWith(Ops, g);
 }
 
-fn snapshotStakeVisitor(node: *Guest, root: *Guest) void {
-    if (node == root or !node.loadVotingStake()) return;
-    const stake = computeRetainedStakePages(node);
-    node.sealed_stake_pages.store(stake, .release);
-    node.has_sealed_stake.store(true, .release);
+pub fn snapshotTreeMissionStakeWith(
+    comptime Ops: type,
+    comptime max_depth: usize,
+    comptime max_nodes: usize,
+    root: Ops.GuestPtr,
+) void {
+    const Snap = struct {
+        fn visit(node: Ops.GuestPtr, r: Ops.GuestPtr) void {
+            if (node == r or !Ops.hasVotingStake(node)) return;
+            const stake = computeRetainedStakePagesWith(Ops, node);
+            Ops.storeSealedStake(node, stake);
+        }
+    };
+    _ = visitStakeTreeWith(Ops, max_depth, max_nodes, root, root, Snap.visit);
 }
 
-/// Captures each valid stakeholder's conserved retained RAM stake at seal time.
-pub fn snapshotTreeMissionStake(root: *Guest) void {
-    _ = visitStakeTree(root, root, snapshotStakeVisitor);
-}
-
-const TallyCtx = struct {
-    root: *Guest,
-    target_hash: [interface.CHARTER_HASH_LEN]u8,
-    want_hash: bool,
+pub fn tallyTreeMissionVotesWith(
+    comptime Ops: type,
+    comptime max_depth: usize,
+    comptime max_nodes: usize,
+    root: Ops.GuestPtr,
+    target_hash: Ops.Hash,
     cutoff_id: usize,
     use_sealed_stake: bool,
-    result: *TallyResult,
+) TallyResult {
+    const TallyCtx = struct {
+        root: Ops.GuestPtr,
+        target_hash: Ops.Hash,
+        want_hash: bool,
+        cutoff_id: usize,
+        use_sealed_stake: bool,
+        result: *TallyResult,
+    };
+    const Visitor = struct {
+        fn visit(node: Ops.GuestPtr, ctx: TallyCtx) void {
+            if (node == ctx.root or !Ops.hasVotingStake(node)) return;
+            if (ctx.cutoff_id != 0 and Ops.guestId(node) > ctx.cutoff_id) {
+                return;
+            }
+            const stake = computeEffectiveStakePagesWith(
+                Ops,
+                node,
+                ctx.use_sealed_stake,
+            );
+            ctx.result.eligible_stake_pages +|= stake;
+            if (ctx.want_hash and Ops.voteHashMatches(node, ctx.target_hash)) {
+                const dec = Ops.loadVoteDecision(node);
+                const Dec = interface.MissionVoteDecision;
+                const app_v = @backingInt(Dec.approve);
+                const rej_v = @backingInt(Dec.reject);
+                if (dec == app_v) {
+                    ctx.result.approved_stake_pages +|= stake;
+                    ctx.result.voter_count +|= 1;
+                } else if (dec == rej_v) {
+                    ctx.result.rejected_stake_pages +|= stake;
+                    ctx.result.voter_count +|= 1;
+                }
+            }
+        }
+    };
+    var result: TallyResult = .{};
+    const ctx = TallyCtx{
+        .root = root,
+        .target_hash = target_hash,
+        .want_hash = !Ops.isZeroHash(target_hash),
+        .cutoff_id = cutoff_id,
+        .use_sealed_stake = use_sealed_stake,
+        .result = &result,
+    };
+    result.truncated = visitStakeTreeWith(
+        Ops,
+        max_depth,
+        max_nodes,
+        root,
+        ctx,
+        Visitor.visit,
+    );
+    return result;
+}
+
+pub fn clearTreeMissionVotesWith(
+    comptime Ops: type,
+    comptime max_depth: usize,
+    comptime max_nodes: usize,
+    root: Ops.GuestPtr,
+) void {
+    const Clear = struct {
+        fn visit(node: Ops.GuestPtr, _: void) void {
+            Ops.clearNodeVote(node);
+        }
+    };
+    _ = visitStakeTreeWith(Ops, max_depth, max_nodes, root, {}, Clear.visit);
+}
+
+/// Fail-closed ML-DSA-87 mission signature verification wrapper parameterized
+/// so CBMC proves zero-pubkey rejection, OOM handling, and buffer cleanup.
+pub fn verifyMissionMlDsa87With(
+    comptime Ops: type,
+    ctx: Ops.VerifyCtx,
+    args: Ops.ArgsPtr,
+    verify_pk: Ops.PubkeyPtr,
+) bool {
+    if (Ops.isZeroPubkey(verify_pk) or Ops.isZeroArgsPubkey(args)) {
+        return false;
+    }
+    const msg = Ops.allocSignMsg(ctx) orelse return false;
+    defer Ops.freeSignMsg(ctx, msg);
+    Ops.buildSignMessage(args, msg);
+    return Ops.verifyStreaming(ctx, msg, verify_pk, args);
+}
+
+const NativeTallyOps = struct {
+    pub const GuestPtr = *Guest;
+    pub const NodePtr =
+        @typeInfo(@FieldType(@FieldType(Guest, "children"), "start"))
+            .optional.child;
+    pub const Hash = [interface.CHARTER_HASH_LEN]u8;
+    pub const VerifyCtx = std.mem.Allocator;
+    pub const ArgsPtr = *const interface.MissionArgs;
+    pub const PubkeyPtr = *const [interface.MISSION_PUBKEY_LEN]u8;
+    pub const MsgPtr = *[interface.MISSION_SIGN_MSG_LEN]u8;
+
+    pub fn tryAcquireRef(g: GuestPtr) bool {
+        return g.tryAcquireRef();
+    }
+    pub fn releaseRef(g: GuestPtr) void {
+        g.releaseRef();
+    }
+    pub fn acquireParent(g: GuestPtr) ?GuestPtr {
+        return g.acquireParent();
+    }
+    pub fn hasParent(g: GuestPtr) bool {
+        return g.hasParent();
+    }
+    pub fn hasVotingStake(g: GuestPtr) bool {
+        return g.loadVotingStake();
+    }
+    pub fn isValid(g: GuestPtr) bool {
+        return g.loadState() == .valid;
+    }
+    pub fn guestId(g: GuestPtr) usize {
+        return g.id;
+    }
+    pub fn committedRamPages(g: GuestPtr) usize {
+        return @atomicLoad(usize, &g.quotas.committed_ram_pages, .acquire);
+    }
+    pub fn hasSealedStake(g: GuestPtr) bool {
+        return g.has_sealed_stake.load(.acquire);
+    }
+    pub fn sealedStakePages(g: GuestPtr) u64 {
+        return g.sealed_stake_pages.load(.acquire);
+    }
+    pub fn storeSealedStake(g: GuestPtr, stake: u64) void {
+        g.sealed_stake_pages.store(stake, .release);
+        g.has_sealed_stake.store(true, .release);
+    }
+    pub fn lockTree(g: GuestPtr) usize {
+        return g.tree_lock.lock();
+    }
+    pub fn unlockTree(g: GuestPtr, s: usize) void {
+        g.tree_lock.unlock(s);
+    }
+    pub fn firstChild(g: GuestPtr) ?NodePtr {
+        return g.children.start;
+    }
+    pub fn nextChild(n: NodePtr) ?NodePtr {
+        return n.next;
+    }
+    pub fn nodeGuest(n: NodePtr) GuestPtr {
+        return n.contents;
+    }
+    pub fn isZeroHash(h: Hash) bool {
+        return isZeroBytes(&h);
+    }
+    pub fn voteHashMatches(g: GuestPtr, h: Hash) bool {
+        return std.mem.eql(u8, &g.mission_vote_hash, &h);
+    }
+    pub fn loadVoteDecision(g: GuestPtr) u8 {
+        return @atomicLoad(u8, &g.mission_vote_decision, .acquire);
+    }
+    pub fn clearNodeVote(g: GuestPtr) void {
+        g.mission_vote_hash = @splat(0);
+        @atomicStore(u8, &g.mission_vote_decision, 0, .release);
+    }
+    pub fn isZeroPubkey(pk: PubkeyPtr) bool {
+        return isZeroBytes(pk);
+    }
+    pub fn isZeroArgsPubkey(args: ArgsPtr) bool {
+        return isZeroBytes(&args.principal_pubkey);
+    }
+    pub fn allocSignMsg(alloc: VerifyCtx) ?MsgPtr {
+        return alloc.create([interface.MISSION_SIGN_MSG_LEN]u8) catch null;
+    }
+    pub fn freeSignMsg(alloc: VerifyCtx, msg: MsgPtr) void {
+        alloc.destroy(msg);
+    }
+    pub fn buildSignMessage(args: ArgsPtr, msg: MsgPtr) void {
+        interface.buildMissionSignMessageInto(args, msg);
+    }
+    pub fn verifyStreaming(
+        alloc: VerifyCtx,
+        msg: MsgPtr,
+        pk: PubkeyPtr,
+        args: ArgsPtr,
+    ) bool {
+        return mldsa87.verifyMlDsa87Streaming(
+            alloc,
+            msg,
+            pk,
+            &args.signature,
+        );
+    }
 };
 
-fn tallyVisitor(node: *Guest, ctx: TallyCtx) void {
-    if (node == ctx.root or !node.loadVotingStake()) return;
-    if (ctx.cutoff_id != 0 and node.id > ctx.cutoff_id) return;
+pub fn acquireTreeRoot(g: *Guest) ?*Guest {
+    return acquireTreeRootWith(NativeTallyOps, MAX_MISSION_TREE_DEPTH, g);
+}
 
-    const stake = computeEffectiveStakePages(node, ctx.use_sealed_stake);
-    ctx.result.eligible_stake_pages +|= stake;
-    if (ctx.want_hash and std.mem.eql(
-        u8,
-        &node.mission_vote_hash,
-        &ctx.target_hash,
-    )) {
-        const dec = @atomicLoad(u8, &node.mission_vote_decision, .acquire);
-        const app_val = @backingInt(interface.MissionVoteDecision.approve);
-        const rej_val = @backingInt(interface.MissionVoteDecision.reject);
-        if (dec == app_val) {
-            ctx.result.approved_stake_pages +|= stake;
-            ctx.result.voter_count +|= 1;
-        } else if (dec == rej_val) {
-            ctx.result.rejected_stake_pages +|= stake;
-            ctx.result.voter_count +|= 1;
-        }
-    }
+pub fn computeRetainedStakePages(g: *Guest) u64 {
+    return computeRetainedStakePagesWith(NativeTallyOps, g);
+}
+
+pub fn computeEffectiveStakePages(g: *Guest, use_sealed_stake: bool) u64 {
+    return computeEffectiveStakePagesWith(NativeTallyOps, g, use_sealed_stake);
+}
+
+pub fn snapshotTreeMissionStake(root: *Guest) void {
+    snapshotTreeMissionStakeWith(
+        NativeTallyOps,
+        MAX_MISSION_TREE_DEPTH,
+        MAX_MISSION_TREE_NODES,
+        root,
+    );
 }
 
 pub fn tallyTreeMissionVotes(
@@ -183,26 +377,24 @@ pub fn tallyTreeMissionVotes(
     cutoff_id: usize,
     use_sealed_stake: bool,
 ) TallyResult {
-    var result: TallyResult = .{};
-    const ctx = TallyCtx{
-        .root = root,
-        .target_hash = target_hash,
-        .want_hash = !isZeroBytes(&target_hash),
-        .cutoff_id = cutoff_id,
-        .use_sealed_stake = use_sealed_stake,
-        .result = &result,
-    };
-    result.truncated = visitStakeTree(root, ctx, tallyVisitor);
-    return result;
-}
-
-fn clearVoteVisitor(node: *Guest, _: void) void {
-    node.mission_vote_hash = @splat(0);
-    @atomicStore(u8, &node.mission_vote_decision, 0, .release);
+    return tallyTreeMissionVotesWith(
+        NativeTallyOps,
+        MAX_MISSION_TREE_DEPTH,
+        MAX_MISSION_TREE_NODES,
+        root,
+        target_hash,
+        cutoff_id,
+        use_sealed_stake,
+    );
 }
 
 pub fn clearTreeMissionVotes(root: *Guest) void {
-    _ = visitStakeTree(root, {}, clearVoteVisitor);
+    clearTreeMissionVotesWith(
+        NativeTallyOps,
+        MAX_MISSION_TREE_DEPTH,
+        MAX_MISSION_TREE_NODES,
+        root,
+    );
 }
 
 pub fn verifyMissionMlDsa87(
@@ -210,18 +402,11 @@ pub fn verifyMissionMlDsa87(
     args: *const interface.MissionArgs,
     verify_pk_bytes: *const [interface.MISSION_PUBKEY_LEN]u8,
 ) bool {
-    if (isZeroBytes(verify_pk_bytes) or isZeroBytes(&args.principal_pubkey)) {
-        return false;
-    }
-    const msg = allocator.create([interface.MISSION_SIGN_MSG_LEN]u8) catch
-        return false;
-    defer allocator.destroy(msg);
-    interface.buildMissionSignMessageInto(args, msg);
-    return mldsa87.verifyMlDsa87Streaming(
+    return verifyMissionMlDsa87With(
+        NativeTallyOps,
         allocator,
-        msg,
+        args,
         verify_pk_bytes,
-        &args.signature,
     );
 }
 

@@ -30,7 +30,7 @@ fn unlockBoolIrq(lock_ptr: anytype, prev: usize) void {
     atomic.restoreInterrupts(prev);
 }
 
-fn saveVirtQueue(src: anytype) snap_abi.SnapshotVirtQueue {
+pub fn saveVirtQueue(src: anytype) snap_abi.SnapshotVirtQueue {
     return .{
         .desc_gpa = src.desc_gpa,
         .driver_gpa = src.driver_gpa,
@@ -42,28 +42,9 @@ fn saveVirtQueue(src: anytype) snap_abi.SnapshotVirtQueue {
     };
 }
 
-/// Validates snapshot VirtQueue ring geometry and VirtIO-blk backing bounds
-/// BEFORE mutating any guest device state.
-pub fn validateDevices(
-    child: *const Guest,
-    in: *const snap_abi.SnapshotArchState,
-) bool {
-    const net_max = @TypeOf(child.net_dev.queues[0]){};
-    const blk_max = @TypeOf(child.blk.queues[0]){};
-    const vs_max = @TypeOf(child.vsock.queues[0]){};
-    return policy.validateDeviceState(
-        net_max.num,
-        blk_max.num,
-        vs_max.num,
-        child.space.base_gpa,
-        child.space.range_size,
-        &in.net,
-        &in.blk,
-        &in.vsock,
-    );
-}
-
-fn restoreVirtQueue(dst: anytype, src: snap_abi.SnapshotVirtQueue) void {
+/// Restores a single VirtQueue defensively, clamping invalid queue sizes to
+/// the device's default max and clearing `ready` unless geometry is valid.
+pub fn restoreVirtQueue(dst: anytype, src: snap_abi.SnapshotVirtQueue) void {
     const max_q: u16 = @as(@TypeOf(dst.*), .{}).num;
     const num_ok = src.num > 0 and src.num <= max_q and
         std.math.isPowerOfTwo(src.num);
@@ -78,7 +59,7 @@ fn restoreVirtQueue(dst: anytype, src: snap_abi.SnapshotVirtQueue) void {
     dst.ready = valid;
 }
 
-fn saveVirtioCommon(dev: anytype) snap_abi.SnapshotVirtioCommon {
+pub fn saveVirtioCommon(dev: anytype) snap_abi.SnapshotVirtioCommon {
     return .{
         .driver_features = dev.driver_features,
         .status = dev.status,
@@ -89,7 +70,10 @@ fn saveVirtioCommon(dev: anytype) snap_abi.SnapshotVirtioCommon {
     };
 }
 
-fn restoreVirtioCommon(dev: anytype, src: snap_abi.SnapshotVirtioCommon) void {
+pub fn restoreVirtioCommon(
+    dev: anytype,
+    src: snap_abi.SnapshotVirtioCommon,
+) void {
     dev.driver_features = src.driver_features;
     dev.status = src.status;
     dev.device_features_sel = src.device_features_sel;
@@ -98,76 +82,103 @@ fn restoreVirtioCommon(dev: anytype, src: snap_abi.SnapshotVirtioCommon) void {
     @atomicStore(u32, &dev.interrupt_status, src.interrupt_status, .seq_cst);
 }
 
-pub fn saveDevices(child: *Guest, out: *snap_abi.SnapshotArchState) void {
+/// Validates snapshot VirtQueue ring geometry and VirtIO-blk backing bounds
+/// BEFORE mutating any guest device state.
+pub fn validateDevicesWith(
+    comptime Ops: type,
+    child: Ops.ChildConstPtr,
+    in: Ops.SnapConstPtr,
+) bool {
+    return policy.validateDeviceState(
+        Ops.netMaxQ(child),
+        Ops.blkMaxQ(child),
+        Ops.vsockMaxQ(child),
+        Ops.childBaseGpa(child),
+        Ops.childRangeSize(child),
+        &in.net,
+        &in.blk,
+        &in.vsock,
+    );
+}
+
+/// Serializes all virtual MMIO devices under strict lock ordering.
+pub fn saveDevicesWith(
+    comptime Ops: type,
+    child: Ops.ChildPtr,
+    out: Ops.SnapPtr,
+) void {
     {
-        const tp = lockBoolIrq(&child.net_dev.tx_lock);
-        defer unlockBoolIrq(&child.net_dev.tx_lock, tp);
-        const rp = lockBoolIrq(&child.net_dev.rx_lock);
-        defer unlockBoolIrq(&child.net_dev.rx_lock, rp);
+        const tp = Ops.lockNetTx(child);
+        defer Ops.unlockNetTx(child, tp);
+        const rp = Ops.lockNetRx(child);
+        defer Ops.unlockNetRx(child, rp);
+        const net = Ops.netDev(child);
         out.net = .{
-            .common = saveVirtioCommon(&child.net_dev),
+            .common = saveVirtioCommon(net),
             .queues = .{
-                saveVirtQueue(&child.net_dev.queues[0]),
-                saveVirtQueue(&child.net_dev.queues[1]),
+                saveVirtQueue(&net.queues[0]),
+                saveVirtQueue(&net.queues[1]),
             },
         };
     }
     {
-        const bp = lockBoolIrq(&child.blk.req_lock);
-        defer unlockBoolIrq(&child.blk.req_lock, bp);
+        const bp = Ops.lockBlk(child);
+        defer Ops.unlockBlk(child, bp);
+        const blk = Ops.blkDev(child);
         out.blk = .{
-            .common = saveVirtioCommon(&child.blk),
-            .queue = saveVirtQueue(&child.blk.queues[0]),
-            .base_gpa = child.blk.base_gpa,
-            .backing_gpa = child.blk.backing_gpa,
-            .capacity_bytes = child.blk.capacity_bytes,
-            .read_only = if (child.blk.read_only) 1 else 0,
+            .common = saveVirtioCommon(blk),
+            .queue = saveVirtQueue(&blk.queues[0]),
+            .base_gpa = blk.base_gpa,
+            .backing_gpa = blk.backing_gpa,
+            .capacity_bytes = blk.capacity_bytes,
+            .read_only = if (blk.read_only) 1 else 0,
         };
     }
     {
-        const tp = lockBoolIrq(&child.vsock.tx_lock);
-        defer unlockBoolIrq(&child.vsock.tx_lock, tp);
-        const rp = lockBoolIrq(&child.vsock.rx_lock);
-        defer unlockBoolIrq(&child.vsock.rx_lock, rp);
+        const tp = Ops.lockVsockTx(child);
+        defer Ops.unlockVsockTx(child, tp);
+        const rp = Ops.lockVsockRx(child);
+        defer Ops.unlockVsockRx(child, rp);
+        const vs = Ops.vsockDev(child);
         out.vsock = .{
-            .common = saveVirtioCommon(&child.vsock),
+            .common = saveVirtioCommon(vs),
             .queues = .{
-                saveVirtQueue(&child.vsock.queues[0]),
-                saveVirtQueue(&child.vsock.queues[1]),
-                saveVirtQueue(&child.vsock.queues[2]),
+                saveVirtQueue(&vs.queues[0]),
+                saveVirtQueue(&vs.queues[1]),
+                saveVirtQueue(&vs.queues[2]),
             },
         };
     }
+    const u = Ops.uartDev(child);
     out.uart = .{
-        .ier = @atomicLoad(u8, &child.uart.ier, .acquire),
-        .fcr = @atomicLoad(u8, &child.uart.fcr, .acquire),
-        .lcr = @atomicLoad(u8, &child.uart.lcr, .acquire),
-        .mcr = @atomicLoad(u8, &child.uart.mcr, .acquire),
-        .scr = @atomicLoad(u8, &child.uart.scr, .acquire),
-        .dll = @atomicLoad(u8, &child.uart.dll, .acquire),
-        .dlm = @atomicLoad(u8, &child.uart.dlm, .acquire),
-        .thre_ip = if (@atomicLoad(bool, &child.uart.thre_ip, .acquire))
-            1
-        else
-            0,
+        .ier = @atomicLoad(u8, &u.ier, .acquire),
+        .fcr = @atomicLoad(u8, &u.fcr, .acquire),
+        .lcr = @atomicLoad(u8, &u.lcr, .acquire),
+        .mcr = @atomicLoad(u8, &u.mcr, .acquire),
+        .scr = @atomicLoad(u8, &u.scr, .acquire),
+        .dll = @atomicLoad(u8, &u.dll, .acquire),
+        .dlm = @atomicLoad(u8, &u.dlm, .acquire),
+        .thre_ip = if (@atomicLoad(bool, &u.thre_ip, .acquire)) 1 else 0,
     };
     {
-        const tp = lockBoolIrq(&child.timer.lock);
-        defer unlockBoolIrq(&child.timer.lock, tp);
-        out.timer.mtime = child.timer.mtime;
-        out.timer.static_mtimecmp = child.timer.static_mtimecmp;
+        const tp = Ops.lockTimer(child);
+        defer Ops.unlockTimer(child, tp);
+        const tm = Ops.timerDev(child);
+        out.timer.mtime = tm.mtime;
+        out.timer.static_mtimecmp = tm.static_mtimecmp;
     }
     {
-        const pp = lockBoolIrq(&child.pic.lock);
-        defer unlockBoolIrq(&child.pic.lock, pp);
-        for (&child.pic.priority, &out.plic.priority) |*src_p, *dst_p| {
+        const pp = Ops.lockPlic(child);
+        defer Ops.unlockPlic(child, pp);
+        const pic = Ops.plicDev(child);
+        for (&pic.priority, &out.plic.priority) |*src_p, *dst_p| {
             dst_p.* = @atomicLoad(u32, src_p, .acquire);
         }
-        for (&child.pic.pending, &out.plic.pending) |*src_p, *dst_p| {
+        for (&pic.pending, &out.plic.pending) |*src_p, *dst_p| {
             dst_p.* = @atomicLoad(u32, src_p, .acquire);
         }
-        for (0..snap_abi.MAX_SNAPSHOT_PLIC_CTXS) |cidx| {
-            const sc = &child.pic.static_contexts[cidx];
+        for (0..Ops.MAX_SNAP_PLIC_CTXS) |cidx| {
+            const sc = &pic.static_contexts[cidx];
             const dst = &out.plic.contexts[cidx];
             for (&sc.enable, &dst.enable) |*src_e, *dst_e| {
                 dst_e.* = @atomicLoad(u32, src_e, .acquire);
@@ -178,74 +189,84 @@ pub fn saveDevices(child: *Guest, out: *snap_abi.SnapshotArchState) void {
     }
 }
 
-pub fn restoreDevices(
-    child: *Guest,
-    in: *const snap_abi.SnapshotArchState,
+/// Restores all virtual MMIO devices under strict lock ordering, pinning
+/// VirtIO-blk `base_gpa` to guest RAM base, locking backing, bumping reset
+/// generations, and scrubbing dynamic timer/PLIC pools and trailing contexts.
+pub fn restoreDevicesWith(
+    comptime Ops: type,
+    child: Ops.ChildPtr,
+    in: Ops.SnapConstPtr,
 ) void {
     {
-        const tp = lockBoolIrq(&child.net_dev.tx_lock);
-        defer unlockBoolIrq(&child.net_dev.tx_lock, tp);
-        const rp = lockBoolIrq(&child.net_dev.rx_lock);
-        defer unlockBoolIrq(&child.net_dev.rx_lock, rp);
-        restoreVirtioCommon(&child.net_dev, in.net.common);
-        restoreVirtQueue(&child.net_dev.queues[0], in.net.queues[0]);
-        restoreVirtQueue(&child.net_dev.queues[1], in.net.queues[1]);
-        child.net_dev.syncRxReadyFlagLocked();
-        _ = child.net_dev.reset_gen.fetchAdd(1, .acq_rel);
+        const tp = Ops.lockNetTx(child);
+        defer Ops.unlockNetTx(child, tp);
+        const rp = Ops.lockNetRx(child);
+        defer Ops.unlockNetRx(child, rp);
+        const net = Ops.netDev(child);
+        restoreVirtioCommon(net, in.net.common);
+        restoreVirtQueue(&net.queues[0], in.net.queues[0]);
+        restoreVirtQueue(&net.queues[1], in.net.queues[1]);
+        Ops.syncNetRxReadyLocked(child);
+        Ops.bumpNetResetGen(child);
     }
     {
-        const bp = lockBoolIrq(&child.blk.req_lock);
-        defer unlockBoolIrq(&child.blk.req_lock, bp);
-        restoreVirtioCommon(&child.blk, in.blk.common);
-        restoreVirtQueue(&child.blk.queues[0], in.blk.queue);
-        child.blk.base_gpa = child.space.base_gpa;
-        child.blk.backing_gpa = in.blk.backing_gpa;
-        child.blk.capacity_bytes = in.blk.capacity_bytes;
-        child.blk.read_only = (in.blk.read_only != 0);
-        child.blk.backing_locked = true;
+        const bp = Ops.lockBlk(child);
+        defer Ops.unlockBlk(child, bp);
+        const blk = Ops.blkDev(child);
+        restoreVirtioCommon(blk, in.blk.common);
+        restoreVirtQueue(&blk.queues[0], in.blk.queue);
+        blk.base_gpa = Ops.childBaseGpa(child);
+        blk.backing_gpa = in.blk.backing_gpa;
+        blk.capacity_bytes = in.blk.capacity_bytes;
+        blk.read_only = (in.blk.read_only != 0);
+        blk.backing_locked = true;
     }
     {
-        const tp = lockBoolIrq(&child.vsock.tx_lock);
-        defer unlockBoolIrq(&child.vsock.tx_lock, tp);
-        const rp = lockBoolIrq(&child.vsock.rx_lock);
-        defer unlockBoolIrq(&child.vsock.rx_lock, rp);
-        restoreVirtioCommon(&child.vsock, in.vsock.common);
-        restoreVirtQueue(&child.vsock.queues[0], in.vsock.queues[0]);
-        restoreVirtQueue(&child.vsock.queues[1], in.vsock.queues[1]);
-        restoreVirtQueue(&child.vsock.queues[2], in.vsock.queues[2]);
-        _ = child.vsock.reset_gen.fetchAdd(1, .acq_rel);
+        const tp = Ops.lockVsockTx(child);
+        defer Ops.unlockVsockTx(child, tp);
+        const rp = Ops.lockVsockRx(child);
+        defer Ops.unlockVsockRx(child, rp);
+        const vs = Ops.vsockDev(child);
+        restoreVirtioCommon(vs, in.vsock.common);
+        restoreVirtQueue(&vs.queues[0], in.vsock.queues[0]);
+        restoreVirtQueue(&vs.queues[1], in.vsock.queues[1]);
+        restoreVirtQueue(&vs.queues[2], in.vsock.queues[2]);
+        Ops.bumpVsockResetGen(child);
     }
 
-    @atomicStore(u8, &child.uart.ier, in.uart.ier, .release);
-    @atomicStore(u8, &child.uart.fcr, in.uart.fcr, .release);
-    @atomicStore(u8, &child.uart.lcr, in.uart.lcr, .release);
-    @atomicStore(u8, &child.uart.mcr, in.uart.mcr, .release);
-    @atomicStore(u8, &child.uart.scr, in.uart.scr, .release);
-    @atomicStore(u8, &child.uart.dll, in.uart.dll, .release);
-    @atomicStore(u8, &child.uart.dlm, in.uart.dlm, .release);
-    @atomicStore(bool, &child.uart.thre_ip, (in.uart.thre_ip != 0), .release);
+    const u = Ops.uartDev(child);
+    @atomicStore(u8, &u.ier, in.uart.ier, .release);
+    @atomicStore(u8, &u.fcr, in.uart.fcr, .release);
+    @atomicStore(u8, &u.lcr, in.uart.lcr, .release);
+    @atomicStore(u8, &u.mcr, in.uart.mcr, .release);
+    @atomicStore(u8, &u.scr, in.uart.scr, .release);
+    @atomicStore(u8, &u.dll, in.uart.dll, .release);
+    @atomicStore(u8, &u.dlm, in.uart.dlm, .release);
+    @atomicStore(bool, &u.thre_ip, (in.uart.thre_ip != 0), .release);
 
     {
-        const tp = lockBoolIrq(&child.timer.lock);
-        defer unlockBoolIrq(&child.timer.lock, tp);
-        child.timer.mtime = in.timer.mtime;
-        child.timer.static_mtimecmp = in.timer.static_mtimecmp;
-        child.timer.dynamic_buckets = @splat(null);
-        child.timer.pool_count = 0;
+        const tp = Ops.lockTimer(child);
+        defer Ops.unlockTimer(child, tp);
+        const tm = Ops.timerDev(child);
+        tm.mtime = in.timer.mtime;
+        tm.static_mtimecmp = in.timer.static_mtimecmp;
+        tm.dynamic_buckets = @splat(null);
+        tm.pool_count = 0;
     }
     {
-        const pp = lockBoolIrq(&child.pic.lock);
-        defer unlockBoolIrq(&child.pic.lock, pp);
-        for (&child.pic.priority, in.plic.priority) |*dst_p, val| {
+        const pp = Ops.lockPlic(child);
+        defer Ops.unlockPlic(child, pp);
+        const pic = Ops.plicDev(child);
+        for (&pic.priority, in.plic.priority) |*dst_p, val| {
             @atomicStore(u32, dst_p, val, .release);
         }
-        for (&child.pic.pending, in.plic.pending) |*dst_p, val| {
+        for (&pic.pending, in.plic.pending) |*dst_p, val| {
             @atomicStore(u32, dst_p, val, .release);
         }
-        for (&child.pic.static_contexts, 0..) |*sc, cidx| {
+        for (&pic.static_contexts, 0..) |*sc, cidx| {
             sc.context_id = 0;
             sc.next = null;
-            if (cidx < snap_abi.MAX_SNAPSHOT_PLIC_CTXS) {
+            if (cidx < Ops.MAX_SNAP_PLIC_CTXS) {
                 const src_ctx = in.plic.contexts[cidx];
                 for (&sc.enable, src_ctx.enable) |*dst_e, val| {
                     @atomicStore(u32, dst_e, val, .release);
@@ -265,102 +286,122 @@ pub fn restoreDevices(
                 @atomicStore(u32, &sc.claimed_irq, 0, .release);
             }
         }
-        child.pic.dynamic_buckets = @splat(null);
-        child.pic.pool_count = 0;
+        pic.dynamic_buckets = @splat(null);
+        pic.pool_count = 0;
     }
 }
 
-test "DSX-113 & DSX-003: snapshot device validation & .dying refusal" {
-    std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const alloc = t.allocator;
-    const physmem = @import("../../physmem.zig");
-    const scheduler = @import("../../scheduler.zig");
-    const sbi_core = @import("../../sbi.zig");
-    const snapshot = @import("../snapshot.zig");
-    const sv39x4 = @import("../../../hardware/native/cpu/riscv64/sv39x4.zig");
+const NativeDeviceOps = struct {
+    pub const ChildPtr = *Guest;
+    pub const ChildConstPtr = *const Guest;
+    pub const SnapPtr = *snap_abi.SnapshotArchState;
+    pub const SnapConstPtr = *const snap_abi.SnapshotArchState;
+    pub const MAX_SNAP_PLIC_CTXS = snap_abi.MAX_SNAPSHOT_PLIC_CTXS;
 
-    scheduler.init();
-    scheduler.initCpu();
-    guest.quota_mod.resetGuestManagerForTest();
-    var phys = try physmem.initForTest(alloc, 128);
-    defer phys.deinit();
-
-    const parent = try guest.createGuest(
-        alloc,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer parent.deinit();
-    const child = try parent.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    child.space.setRangeSize(16 * physmem.PageSize);
-
-    const rw = sv39x4.PTEFlags.leaf_rw_user;
-    const snap_pages = (@sizeOf(snap_abi.SnapshotArchState) +
-        physmem.PageSize - 1) / physmem.PageSize;
-    for (0..snap_pages) |i| {
-        const pg = try physmem.allocPage();
-        try parent.space.map(
-            0x8000_1000 + (i * physmem.PageSize),
-            pg,
-            physmem.PageSize,
-            rw,
-        );
-        physmem.decrementPageRef(pg);
+    pub fn netMaxQ(c: ChildConstPtr) u16 {
+        return @as(@TypeOf(c.net_dev.queues[0]), .{}).num;
     }
+    pub fn blkMaxQ(c: ChildConstPtr) u16 {
+        return @as(@TypeOf(c.blk.queues[0]), .{}).num;
+    }
+    pub fn vsockMaxQ(c: ChildConstPtr) u16 {
+        return @as(@TypeOf(c.vsock.queues[0]), .{}).num;
+    }
+    pub fn childBaseGpa(c: ChildConstPtr) u64 {
+        return c.space.base_gpa;
+    }
+    pub fn childRangeSize(c: ChildConstPtr) u64 {
+        return c.space.range_size;
+    }
+    pub fn lockNetTx(c: ChildPtr) usize {
+        return lockBoolIrq(&c.net_dev.tx_lock);
+    }
+    pub fn unlockNetTx(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.net_dev.tx_lock, s);
+    }
+    pub fn lockNetRx(c: ChildPtr) usize {
+        return lockBoolIrq(&c.net_dev.rx_lock);
+    }
+    pub fn unlockNetRx(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.net_dev.rx_lock, s);
+    }
+    pub fn netDev(c: ChildPtr) *@TypeOf(c.net_dev) {
+        return &c.net_dev;
+    }
+    pub fn syncNetRxReadyLocked(c: ChildPtr) void {
+        c.net_dev.syncRxReadyFlagLocked();
+    }
+    pub fn bumpNetResetGen(c: ChildPtr) void {
+        _ = c.net_dev.reset_gen.fetchAdd(1, .acq_rel);
+    }
+    pub fn lockBlk(c: ChildPtr) usize {
+        return lockBoolIrq(&c.blk.req_lock);
+    }
+    pub fn unlockBlk(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.blk.req_lock, s);
+    }
+    pub fn blkDev(c: ChildPtr) *@TypeOf(c.blk) {
+        return &c.blk;
+    }
+    pub fn lockVsockTx(c: ChildPtr) usize {
+        return lockBoolIrq(&c.vsock.tx_lock);
+    }
+    pub fn unlockVsockTx(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.vsock.tx_lock, s);
+    }
+    pub fn lockVsockRx(c: ChildPtr) usize {
+        return lockBoolIrq(&c.vsock.rx_lock);
+    }
+    pub fn unlockVsockRx(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.vsock.rx_lock, s);
+    }
+    pub fn vsockDev(c: ChildPtr) *@TypeOf(c.vsock) {
+        return &c.vsock;
+    }
+    pub fn bumpVsockResetGen(c: ChildPtr) void {
+        _ = c.vsock.reset_gen.fetchAdd(1, .acq_rel);
+    }
+    pub fn uartDev(c: ChildPtr) *@TypeOf(c.uart) {
+        return &c.uart;
+    }
+    pub fn lockTimer(c: ChildPtr) usize {
+        return lockBoolIrq(&c.timer.lock);
+    }
+    pub fn unlockTimer(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.timer.lock, s);
+    }
+    pub fn timerDev(c: ChildPtr) *@TypeOf(c.timer) {
+        return &c.timer;
+    }
+    pub fn lockPlic(c: ChildPtr) usize {
+        return lockBoolIrq(&c.pic.lock);
+    }
+    pub fn unlockPlic(c: ChildPtr, s: usize) void {
+        unlockBoolIrq(&c.pic.lock, s);
+    }
+    pub fn plicDev(c: ChildPtr) *@TypeOf(c.pic) {
+        return &c.pic;
+    }
+};
 
-    const st = try alloc.create(snap_abi.SnapshotArchState);
-    defer alloc.destroy(st);
-    st.* = std.mem.zeroes(snap_abi.SnapshotArchState);
-    st.magic = snap_abi.SNAPSHOT_ARCH_MAGIC;
-    st.version = snap_abi.SNAPSHOT_ARCH_VERSION;
-    st.vcpu_count = 1;
+pub fn validateDevices(
+    child: *const Guest,
+    in: *const snap_abi.SnapshotArchState,
+) bool {
+    return validateDevicesWith(NativeDeviceOps, child, in);
+}
 
-    // Non-power-of-two VirtQueue num rejected.
-    st.net.queues[0].ready = 1;
-    st.net.queues[0].num = 48;
-    st.net.queues[0].desc_gpa = child.space.base_gpa;
-    st.net.queues[0].driver_gpa = child.space.base_gpa + 0x1000;
-    st.net.queues[0].device_gpa = child.space.base_gpa + 0x2000;
-    try t.expect(!validateDevices(child, st));
+pub fn saveDevices(child: *Guest, out: *snap_abi.SnapshotArchState) void {
+    saveDevicesWith(NativeDeviceOps, child, out);
+}
 
-    // Zero desc_gpa rejected when queue is ready.
-    st.net.queues[0].num = 64;
-    st.net.queues[0].desc_gpa = 0;
-    try t.expect(!validateDevices(child, st));
+pub fn restoreDevices(
+    child: *Guest,
+    in: *const snap_abi.SnapshotArchState,
+) void {
+    restoreDevicesWith(NativeDeviceOps, child, in);
+}
 
-    // Out-of-bounds blk backing_gpa + capacity_bytes rejected.
-    st.net.queues[0].desc_gpa = child.space.base_gpa;
-    st.blk.backing_gpa = child.space.base_gpa;
-    st.blk.capacity_bytes = std.math.maxInt(u64);
-    try t.expect(!validateDevices(child, st));
-
-    // Valid snapshot rejected on .dying child (DSX-003).
-    st.blk.backing_gpa = 0;
-    st.blk.capacity_bytes = 0;
-    try t.expect(validateDevices(child, st));
-    try parent.space.copyToGuest(0x8000_1000, std.mem.asBytes(st));
-    const held = parent.acquireGuestByCid(child.local_cid).?;
-    defer held.releaseRef();
-    held.terminateWithCode(0);
-    try t.expectEqual(
-        sbi_core.SBI_ERR_DENIED,
-        snapshot.restoreChildArchState(
-            parent,
-            held,
-            0x8000_1000,
-            @sizeOf(snap_abi.SnapshotArchState),
-        ),
-    );
-    try t.expectEqual(
-        sbi_core.SBI_ERR_DENIED,
-        snapshot.resumeChildVcpus(held),
-    );
-    try t.expectEqual(guest.GuestState.dying, held.loadState());
+test "sbi/snapshot/devices module declarations" {
+    std.testing.refAllDecls(@This());
 }

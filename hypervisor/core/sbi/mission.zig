@@ -8,26 +8,22 @@ const builtin = @import("builtin");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
-const scheduler = @import("../scheduler.zig");
-const physmem = @import("../physmem.zig");
 const atomic = @import("../atomic.zig");
+const hal = @import("../hal.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
 const ipc = @import("ipc.zig");
 const tally_mod = @import("mission/tally.zig");
+pub const seal = @import("mission/seal.zig");
 const interface = @import("interface").sbi;
-const arch = @import("interface").riscv;
 
 const MissionState = tally_mod.MissionState;
+const TallyResult = tally_mod.TallyResult;
 const isZeroBytes = tally_mod.isZeroBytes;
 const acquireTreeRoot = tally_mod.acquireTreeRoot;
 const computeEffectiveStakePages = tally_mod.computeEffectiveStakePages;
 const tallyTreeMissionVotes = tally_mod.tallyTreeMissionVotes;
 const verifyMissionMlDsa87 = tally_mod.verifyMissionMlDsa87;
-const passesRansomwareGuard = tally_mod.passesRansomwareGuard;
-const passesMissionQuorum = tally_mod.passesMissionQuorum;
-
-const FAILED_SIG_COOLDOWN_TICKS: u64 = 1_000_000;
 
 var mission_manager = atomic.LockPayload(MissionState).init(
     "M-mode Mission Governance state",
@@ -43,8 +39,8 @@ inline fn reply(vc: *VCore, ctx: *Ctx, err: isize, val: usize) void {
 }
 
 pub fn resetMissionForTest() void {
-    if (!builtin.is_test) {
-        @compileError("resetMissionForTest is restricted to unit tests");
+    if (!builtin.is_test and hal.backend != .proof) {
+        @compileError("resetMissionForTest is restricted to tests and proofs");
     }
     const guard = mission_manager.acquire();
     defer guard.release();
@@ -52,426 +48,102 @@ pub fn resetMissionForTest() void {
 }
 
 /// Clear a Steward guest's pending Mission vote under `mission_manager`.
+pub fn clearGuestMissionVoteWith(
+    comptime Ops: type,
+    target: Ops.GuestPtr,
+) void {
+    const guard = Ops.acquireMissionLock();
+    defer Ops.releaseMissionLock(guard);
+    Ops.clearGuestVote(target);
+}
+
 pub fn clearGuestMissionVote(target: *Guest) void {
-    const guard = mission_manager.acquire();
-    defer guard.release();
-    target.mission_vote_hash = @splat(0);
-    @atomicStore(u8, &target.mission_vote_decision, 0, .release);
+    clearGuestMissionVoteWith(NativeMissionOps, target);
 }
 
-fn isGuestRangeWritable(g: *Guest, gpa: usize, byte_len: usize) bool {
-    if (byte_len == 0) return true;
-    const end = std.math.add(usize, gpa, byte_len - 1) catch return false;
-    var addr = gpa;
-    while (true) {
-        _ = g.space.translateGPAWritable(addr) catch return false;
-        const next_page = (addr & ~(physmem.PageSize - 1)) +%
-            physmem.PageSize;
-        if (next_page == 0 or next_page > end) break;
-        addr = next_page;
+pub const queryMissionStateWith = seal.queryMissionStateWith;
+
+/// `DIOSIX.VOTE_MISSION` handler parameterized over runtime operations.
+/// Guards post-seal Sybils (`id > sealed_guest_id_floor`) from recording votes
+/// or clobbering `last_voted_proposal_hash`.
+pub fn handleVoteMissionWith(
+    comptime Ops: type,
+    vc: Ops.VCorePtr,
+    ctx: Ops.CtxPtr,
+    a0: usize,
+) void {
+    const g = Ops.getGuest(vc);
+    if (!Ops.enforceVoteContainment(g)) {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
     }
-    return true;
-}
-
-fn queryMissionState(vc: *VCore, ctx: *Ctx, g: *Guest, a0: usize) void {
-    if (!guest.containment_mod.enforceDiosixCall(
+    if (!Ops.hasParent(g) or !Ops.hasVotingStake(g)) {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+        return;
+    }
+    if (!seal.isGuestRangeWritableWith(
+        Ops,
         g,
-        interface.DIOSIX.SEAL_MISSION,
-        0,
-        0,
-    )) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    const full_view = !g.hasParent() or g.loadSteward() or g.loadVotingStake();
-
-    const io_args = g.allocator.create(interface.MissionArgs) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
-        return;
-    };
-    defer g.allocator.destroy(io_args);
-
-    var req_hash: [interface.CHARTER_HASH_LEN]u8 = @splat(0);
-    if (a0 != 0) {
-        if (!isGuestRangeWritable(g, a0, @sizeOf(interface.MissionArgs))) {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            return;
-        }
-        if (full_view) {
-            g.space.copyFromGuest(std.mem.asBytes(io_args), a0) catch {
-                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-                return;
-            };
-            req_hash = io_args.charter_hash;
-        }
-    }
-
-    io_args.* = std.mem.zeroes(interface.MissionArgs);
-    const root = acquireTreeRoot(g) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    };
-    defer root.releaseRef();
-
-    {
-        const guard = mission_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        io_args.charter_hash = st.charter_hash;
-        io_args.principal_pubkey = st.principal_pubkey;
-        io_args.version = st.version;
-        io_args.is_sealed = if (st.sealed) 1 else 0;
-        io_args.has_pubkey = if (st.has_pubkey) 1 else 0;
-        if (full_view) {
-            const tgt_hash = if (!isZeroBytes(&req_hash))
-                req_hash
-            else if (!isZeroBytes(&st.last_voted_proposal_hash))
-                st.last_voted_proposal_hash
-            else
-                st.charter_hash;
-            const tally = tallyTreeMissionVotes(
-                root,
-                tgt_hash,
-                st.sealed_guest_id_floor,
-                st.sealed,
-            );
-            io_args.min_total_replicas = st.min_total_replicas;
-            io_args.flags = st.flags;
-            io_args.stake_quorum_pct = st.stake_quorum_pct;
-            io_args.max_stepdown_pct = st.max_stepdown_pct;
-            io_args.eligible_stake_pages = tally.eligible_stake_pages;
-            io_args.approved_stake_pages = tally.approved_stake_pages;
-            io_args.rejected_stake_pages = tally.rejected_stake_pages;
-            io_args.voter_count = tally.voter_count;
-        }
-    }
-    if (full_view) {
-        const c_snap = charter.state.snapshotArgs();
-        io_args.quorum_required = @truncate(c_snap.quorum_required);
-        io_args.quorum_total = @truncate(c_snap.quorum_total);
-        io_args.standby_replicas = @truncate(c_snap.standby_replicas);
-    }
-    if (a0 != 0) {
-        g.space.copyToGuest(a0, std.mem.asBytes(io_args)) catch {
-            reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            return;
-        };
-    }
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, io_args.is_sealed);
-}
-
-pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
-    const g = vc.getGuest();
-    if (a1 == 0) {
-        queryMissionState(vc, ctx, g, a0);
-        return;
-    }
-    if (!guest.containment_mod.enforceDiosixCall(
-        g,
-        interface.DIOSIX.SEAL_MISSION,
-        a1,
-        a1,
-    )) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    if (!isGuestRangeWritable(g, a0, @sizeOf(interface.MissionArgs))) {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    }
-
-    const SealScratch = struct {
-        io: interface.MissionArgs,
-        verify_pk: [interface.MISSION_PUBKEY_LEN]u8,
-        msg_scratch: [interface.MISSION_SIGN_MSG_LEN]u8,
-        proposal_hash: [interface.CHARTER_HASH_LEN]u8,
-    };
-    const sc = g.allocator.create(SealScratch) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
-        return;
-    };
-    defer g.allocator.destroy(sc);
-
-    g.space.copyFromGuest(std.mem.asBytes(&sc.io), a0) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    const custom_q = sc.io.quorum_required != 0 or sc.io.quorum_total != 0;
-    const bad_q = custom_q and (sc.io.quorum_required == 0 or
-        sc.io.quorum_required > sc.io.quorum_total or
-        sc.io.quorum_total > charter.MAX_STEWARD_QUORUM_TOTAL);
-    const bad_stby = sc.io.standby_replicas > charter.MAX_STEWARD_QUORUM_TOTAL;
-    if (sc.io.version == 0 or
-        sc.io.version == std.math.maxInt(u32) or
-        sc.io.stake_quorum_pct == 0 or
-        sc.io.stake_quorum_pct > 100 or
-        sc.io.max_stepdown_pct > 100 or
-        bad_q or
-        bad_stby or
-        isZeroBytes(&sc.io.charter_hash) or
-        isZeroBytes(&sc.io.principal_pubkey))
-    {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-        return;
-    }
-    if (g.hasParent() and !g.loadSteward()) {
-        guest.tripwire_mod.recordUntrustedSbiViolation(
-            g,
-            interface.DIOSIX.SEAL_MISSION,
-            0,
-        );
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-
-    const root = acquireTreeRoot(g) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    };
-    defer root.releaseRef();
-
-    interface.hashMissionProposalInto(
-        &sc.io,
-        &sc.msg_scratch,
-        &sc.proposal_hash,
-    );
-
-    const now_tick: u64 = riscv.readTime();
-    const last_fail = g.last_failed_mission_sig_tick.load(.acquire);
-    if (now_tick > 0 and last_fail != 0 and
-        now_tick -| last_fail < FAILED_SIG_COOLDOWN_TICKS)
-    {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-
-    var snap_sealed = false;
-    var snap_has_pk = false;
-    var snap_version: u32 = 0;
-    {
-        const guard = mission_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        if (!st.sealed) {
-            if (charter.isCharterSealed()) {
-                if (!g.loadSteward() or
-                    !charter.hasQuorumOp(guest.CID_SELF, .amend_charter))
-                {
-                    reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                    return;
-                }
-            } else if (g.hasParent()) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-        }
-        snap_sealed = st.sealed;
-        snap_has_pk = st.has_pubkey;
-        snap_version = st.version;
-        sc.verify_pk = if (st.sealed and st.has_pubkey)
-            st.principal_pubkey
-        else
-            sc.io.principal_pubkey;
-
-        if (st.sealed) {
-            if (st.has_pubkey and
-                !std.mem.eql(u8, &st.principal_pubkey, &sc.io.principal_pubkey))
-            {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            if (sc.io.version <= st.version) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            if (!passesRansomwareGuard(st, &sc.io)) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            const tally = tallyTreeMissionVotes(
-                root,
-                sc.proposal_hash,
-                st.sealed_guest_id_floor,
-                true,
-            );
-            if (!passesMissionQuorum(st, tally)) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-        }
-    }
-
-    if (!verifyMissionMlDsa87(g.allocator, &sc.io, &sc.verify_pk)) {
-        if (now_tick > 0) {
-            g.last_failed_mission_sig_tick.store(now_tick, .release);
-        }
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-
-    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(root)) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-
-    charter.beginSealBarrier();
-    defer charter.endSealBarrier();
-    if (@import("../passthrough.zig").hasUnisolatedDmaGuest(root)) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    ipc.revokeParentForeignMaps(root, null);
-    guest.golden_mod.captureAllStewardsForRoot(root) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_FAILED, 0);
-        return;
-    };
-
-    {
-        const guard = mission_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        if (st.sealed != snap_sealed or
-            st.has_pubkey != snap_has_pk or
-            (st.sealed and st.version != snap_version))
-        {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        }
-        if (st.sealed) {
-            if (!passesRansomwareGuard(st, &sc.io)) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            const tally = tallyTreeMissionVotes(
-                root,
-                sc.proposal_hash,
-                st.sealed_guest_id_floor,
-                true,
-            );
-            if (!passesMissionQuorum(st, tally)) {
-                reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-                return;
-            }
-            sc.io.eligible_stake_pages = tally.eligible_stake_pages;
-            sc.io.approved_stake_pages = tally.approved_stake_pages;
-            sc.io.rejected_stake_pages = tally.rejected_stake_pages;
-            sc.io.voter_count = tally.voter_count;
-        }
-        charter.syncCharterHashFromMission(
-            sc.io.charter_hash,
-            charter.rootHasStewardChild(root),
-            st.sealed,
-            g.loadSteward(),
-            sc.io.quorum_required,
-            sc.io.quorum_total,
-            sc.io.standby_replicas,
-        ) catch {
-            reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-            return;
-        };
-        st.sealed = true;
-        st.has_pubkey = true;
-        st.charter_hash = sc.io.charter_hash;
-        st.principal_pubkey = sc.verify_pk;
-        st.version = sc.io.version;
-        st.min_total_replicas = sc.io.min_total_replicas;
-        st.flags = sc.io.flags;
-        st.stake_quorum_pct = sc.io.stake_quorum_pct;
-        st.max_stepdown_pct = sc.io.max_stepdown_pct;
-        st.sealed_guest_id_floor = @max(
-            root.id,
-            guest.quota_mod.vmid_mod.peekLastGuestId(),
-        );
-        st.last_voted_proposal_hash = @splat(0);
-        g.last_failed_mission_sig_tick.store(0, .release);
-        sc.io.is_sealed = 1;
-        sc.io.has_pubkey = 1;
-        tally_mod.clearTreeMissionVotes(root);
-        tally_mod.snapshotTreeMissionStake(root);
-    }
-
-    g.space.copyToGuest(a0, std.mem.asBytes(&sc.io)) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    };
-    reply(vc, ctx, sbi_core.SBI_SUCCESS, 1);
-}
-
-pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
-    const g = vc.getGuest();
-    if (!guest.containment_mod.enforceDiosixCall(
-        g,
-        interface.DIOSIX.VOTE_MISSION,
-        0,
-        0,
-    )) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    if (!g.hasParent() or !g.loadVotingStake()) {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
-        return;
-    }
-    if (!isGuestRangeWritable(g, a0, @sizeOf(interface.MissionVoteArgs))) {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-        return;
-    }
-    const in_args = g.space.readGuestStruct(
-        interface.MissionVoteArgs,
         a0,
-    ) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+        @sizeOf(interface.MissionVoteArgs),
+    )) {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+        return;
+    }
+    const in_vote = Ops.readVoteInput(g, a0) catch {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
     const app_v = @backingInt(interface.MissionVoteDecision.approve);
     const rej_v = @backingInt(interface.MissionVoteDecision.reject);
-    const dec_ok = in_args.decision == app_v or in_args.decision == rej_v;
-    if (!dec_ok or isZeroBytes(&in_args.proposal_hash)) {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+    const dec_ok = in_vote.decision == app_v or in_vote.decision == rej_v;
+    if (!dec_ok or Ops.isZeroHash(in_vote.proposal_hash)) {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
         return;
     }
 
-    const root = acquireTreeRoot(g) orelse {
-        reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
+    const root = Ops.acquireTreeRoot(g) orelse {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_DENIED, 0);
         return;
     };
-    defer root.releaseRef();
+    defer Ops.releaseRef(root);
 
     const vote_res = blk: {
-        const guard = mission_manager.acquire();
-        defer guard.release();
-        const st = guard.get();
-        const c_stake = computeEffectiveStakePages(g, st.sealed);
-        g.mission_vote_hash = in_args.proposal_hash;
-        @atomicStore(
-            u8,
-            &g.mission_vote_decision,
-            in_args.decision,
-            .release,
-        );
-        st.last_voted_proposal_hash = in_args.proposal_hash;
-        const t = tallyTreeMissionVotes(
+        const guard = Ops.acquireMissionLock();
+        defer Ops.releaseMissionLock(guard);
+        const st = Ops.lockState(guard);
+        const post_seal_sybil = st.sealed and
+            st.sealed_guest_id_floor != 0 and
+            Ops.guestId(g) > st.sealed_guest_id_floor;
+        const c_stake = if (post_seal_sybil)
+            0
+        else
+            Ops.computeEffectiveStake(g, st.sealed);
+        if (!post_seal_sybil) {
+            Ops.storeGuestVote(g, in_vote.proposal_hash, in_vote.decision);
+            st.last_voted_proposal_hash = in_vote.proposal_hash;
+        }
+        const t = Ops.tallyVotes(
             root,
-            in_args.proposal_hash,
+            in_vote.proposal_hash,
             st.sealed_guest_id_floor,
             st.sealed,
         );
         break :blk .{ .caller_stake = c_stake, .tally = t };
     };
 
-    const out_args = interface.MissionVoteArgs{
-        .proposal_hash = in_args.proposal_hash,
-        .decision = in_args.decision,
-        .caller_stake_pages = vote_res.caller_stake,
-        .eligible_stake_pages = vote_res.tally.eligible_stake_pages,
-        .approved_stake_pages = vote_res.tally.approved_stake_pages,
-        .rejected_stake_pages = vote_res.tally.rejected_stake_pages,
-    };
-    g.space.writeGuestStruct(interface.MissionVoteArgs, a0, out_args) catch {
-        reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+    Ops.writeVoteOutput(
+        g,
+        a0,
+        in_vote.proposal_hash,
+        in_vote.decision,
+        vote_res.caller_stake,
+        vote_res.tally,
+    ) catch {
+        Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
         return;
     };
-    reply(
+    Ops.reply(
         vc,
         ctx,
         sbi_core.SBI_SUCCESS,
@@ -479,8 +151,300 @@ pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
     );
 }
 
+const SealScratch = struct {
+    io: interface.MissionArgs,
+    verify_pk: [interface.MISSION_PUBKEY_LEN]u8,
+    msg_scratch: [interface.MISSION_SIGN_MSG_LEN]u8,
+    proposal_hash: [interface.CHARTER_HASH_LEN]u8,
+};
+
+const NativeMissionOps = struct {
+    pub const VCorePtr = *VCore;
+    pub const CtxPtr = *Ctx;
+    pub const GuestPtr = *Guest;
+    pub const Hash = [interface.CHARTER_HASH_LEN]u8;
+    pub const Pubkey = [interface.MISSION_PUBKEY_LEN]u8;
+    pub const ScratchPtr = *SealScratch;
+    pub const QueryBufPtr = *interface.MissionArgs;
+    pub const LockGuard = atomic.LockPayload(MissionState).Guard;
+    pub const VoteInput = struct { proposal_hash: Hash, decision: u8 };
+
+    pub fn getGuest(vc: VCorePtr) GuestPtr {
+        return vc.getGuest();
+    }
+    pub const reply = @import("mission.zig").reply;
+    pub fn queryMissionState(
+        vc: VCorePtr,
+        ctx: CtxPtr,
+        g: GuestPtr,
+        a0: usize,
+    ) void {
+        queryMissionStateWith(NativeMissionOps, vc, ctx, g, a0);
+    }
+    pub fn enforceQueryContainment(g: GuestPtr) bool {
+        return guest.containment_mod.enforceDiosixCall(
+            g,
+            interface.DIOSIX.SEAL_MISSION,
+            0,
+            0,
+        );
+    }
+    pub fn enforceSealContainment(g: GuestPtr, a1: usize) bool {
+        return guest.containment_mod.enforceDiosixCall(
+            g,
+            interface.DIOSIX.SEAL_MISSION,
+            a1,
+            a1,
+        );
+    }
+    pub fn enforceVoteContainment(g: GuestPtr) bool {
+        return guest.containment_mod.enforceDiosixCall(
+            g,
+            interface.DIOSIX.VOTE_MISSION,
+            0,
+            0,
+        );
+    }
+    pub const recordViolation = guest.tripwire_mod.recordUntrustedSbiViolation;
+    pub fn hasParent(g: GuestPtr) bool {
+        return g.hasParent();
+    }
+    pub fn isSteward(g: GuestPtr) bool {
+        return g.loadSteward();
+    }
+    pub fn hasVotingStake(g: GuestPtr) bool {
+        return g.loadVotingStake();
+    }
+    pub fn guestId(g: GuestPtr) usize {
+        return g.id;
+    }
+    pub fn isGpaPageWritable(g: GuestPtr, addr: usize) bool {
+        _ = g.space.translateGPAWritable(addr) catch return false;
+        return true;
+    }
+    pub fn zeroHash() Hash {
+        return @splat(0);
+    }
+    pub fn isZeroHash(h: Hash) bool {
+        return isZeroBytes(&h);
+    }
+    pub fn isZeroPubkey(pk: Pubkey) bool {
+        return isZeroBytes(&pk);
+    }
+    pub fn pubkeysEqual(a: Pubkey, b: Pubkey) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+    pub fn allocQueryBuf(g: GuestPtr) ?QueryBufPtr {
+        return g.allocator.create(interface.MissionArgs) catch null;
+    }
+    pub fn freeQueryBuf(g: GuestPtr, buf: QueryBufPtr) void {
+        g.allocator.destroy(buf);
+    }
+    pub fn readQueryReqHash(
+        g: GuestPtr,
+        buf: QueryBufPtr,
+        a0: usize,
+    ) anyerror!Hash {
+        try g.space.copyFromGuest(std.mem.asBytes(buf), a0);
+        return buf.charter_hash;
+    }
+    pub fn zeroQueryBuf(buf: QueryBufPtr) void {
+        buf.* = std.mem.zeroes(interface.MissionArgs);
+    }
+    pub fn fillQueryAnchor(buf: QueryBufPtr, st: *const MissionState) void {
+        buf.charter_hash = st.charter_hash;
+        buf.principal_pubkey = st.principal_pubkey;
+        buf.version = st.version;
+        buf.is_sealed = if (st.sealed) 1 else 0;
+        buf.has_pubkey = if (st.has_pubkey) 1 else 0;
+    }
+    pub fn fillQueryFullView(
+        buf: QueryBufPtr,
+        st: *const MissionState,
+        t: TallyResult,
+    ) void {
+        buf.min_total_replicas = st.min_total_replicas;
+        buf.flags = st.flags;
+        buf.stake_quorum_pct = st.stake_quorum_pct;
+        buf.max_stepdown_pct = st.max_stepdown_pct;
+        buf.eligible_stake_pages = t.eligible_stake_pages;
+        buf.approved_stake_pages = t.approved_stake_pages;
+        buf.rejected_stake_pages = t.rejected_stake_pages;
+        buf.voter_count = t.voter_count;
+    }
+    pub fn fillQueryCharterQuorum(
+        buf: QueryBufPtr,
+        req: u8,
+        tot: u8,
+        stby: u8,
+    ) void {
+        buf.quorum_required = req;
+        buf.quorum_total = tot;
+        buf.standby_replicas = stby;
+    }
+    pub fn writeQueryBuf(
+        g: GuestPtr,
+        a0: usize,
+        buf: QueryBufPtr,
+    ) anyerror!void {
+        return g.space.copyToGuest(a0, std.mem.asBytes(buf));
+    }
+    pub fn allocScratch(g: GuestPtr) ?ScratchPtr {
+        return g.allocator.create(SealScratch) catch null;
+    }
+    pub fn freeScratch(g: GuestPtr, sc: ScratchPtr) void {
+        g.allocator.destroy(sc);
+    }
+    pub fn copyMissionFromGuest(
+        g: GuestPtr,
+        sc: ScratchPtr,
+        a0: usize,
+    ) anyerror!void {
+        return g.space.copyFromGuest(std.mem.asBytes(&sc.io), a0);
+    }
+    pub fn copyMissionToGuest(
+        g: GuestPtr,
+        a0: usize,
+        sc: ScratchPtr,
+    ) anyerror!void {
+        return g.space.copyToGuest(a0, std.mem.asBytes(&sc.io));
+    }
+    pub fn scratchMeta(sc: ScratchPtr) seal.SealMissionMeta {
+        return .{
+            .version = sc.io.version,
+            .min_total_replicas = sc.io.min_total_replicas,
+            .flags = sc.io.flags,
+            .stake_quorum_pct = sc.io.stake_quorum_pct,
+            .max_stepdown_pct = sc.io.max_stepdown_pct,
+            .quorum_required = sc.io.quorum_required,
+            .quorum_total = sc.io.quorum_total,
+            .standby_replicas = sc.io.standby_replicas,
+        };
+    }
+    pub fn scratchCharterHash(sc: ScratchPtr) Hash {
+        return sc.io.charter_hash;
+    }
+    pub fn scratchPubkey(sc: ScratchPtr) Pubkey {
+        return sc.io.principal_pubkey;
+    }
+    pub fn scratchVerifyPubkey(sc: ScratchPtr) Pubkey {
+        return sc.verify_pk;
+    }
+    pub fn selectVerifyPubkey(sc: ScratchPtr, st: *const MissionState) void {
+        sc.verify_pk = if (st.sealed and st.has_pubkey)
+            st.principal_pubkey
+        else
+            sc.io.principal_pubkey;
+    }
+    pub fn computeProposalHash(sc: ScratchPtr) Hash {
+        interface.hashMissionProposalInto(
+            &sc.io,
+            &sc.msg_scratch,
+            &sc.proposal_hash,
+        );
+        return sc.proposal_hash;
+    }
+    pub fn setScratchTally(sc: ScratchPtr, t: TallyResult) void {
+        sc.io.eligible_stake_pages = t.eligible_stake_pages;
+        sc.io.approved_stake_pages = t.approved_stake_pages;
+        sc.io.rejected_stake_pages = t.rejected_stake_pages;
+        sc.io.voter_count = t.voter_count;
+    }
+    pub fn markScratchSealed(sc: ScratchPtr) void {
+        sc.io.is_sealed = 1;
+        sc.io.has_pubkey = 1;
+    }
+    pub const acquireTreeRoot = tally_mod.acquireTreeRoot;
+    pub fn releaseRef(g: GuestPtr) void {
+        g.releaseRef();
+    }
+    pub const readTime = riscv.readTime;
+    pub fn loadLastFailedSigTick(g: GuestPtr) u64 {
+        return g.last_failed_mission_sig_tick.load(.acquire);
+    }
+    pub fn storeLastFailedSigTick(g: GuestPtr, tick: u64) void {
+        g.last_failed_mission_sig_tick.store(tick, .release);
+    }
+    pub fn acquireMissionLock() LockGuard {
+        return mission_manager.acquire();
+    }
+    pub fn releaseMissionLock(guard: LockGuard) void {
+        guard.release();
+    }
+    pub fn lockState(guard: LockGuard) *MissionState {
+        return guard.get();
+    }
+    pub const isCharterSealed = charter.isCharterSealed;
+    pub const hasCharterQuorumOp = charter.hasQuorumOp;
+    pub const snapshotCharterArgs = charter.state.snapshotArgs;
+    pub const rootHasStewardChild = charter.rootHasStewardChild;
+    pub const syncCharterFromMission = charter.syncCharterHashFromMission;
+    pub const beginSealBarrier = charter.beginSealBarrier;
+    pub const endSealBarrier = charter.endSealBarrier;
+    pub const tallyVotes = tallyTreeMissionVotes;
+    pub const computeEffectiveStake = computeEffectiveStakePages;
+    pub const clearTreeVotes = tally_mod.clearTreeMissionVotes;
+    pub const snapshotTreeStake = tally_mod.snapshotTreeMissionStake;
+    pub fn verifyMlDsa87(g: GuestPtr, sc: ScratchPtr) bool {
+        return verifyMissionMlDsa87(g.allocator, &sc.io, &sc.verify_pk);
+    }
+    pub fn hasUnisolatedDmaGuest(root: GuestPtr) bool {
+        return @import("../passthrough.zig").hasUnisolatedDmaGuest(root);
+    }
+    pub fn revokeParentForeignMaps(root: GuestPtr) void {
+        ipc.revokeParentForeignMaps(root, null);
+    }
+    pub fn captureAllStewardsForRoot(root: GuestPtr) anyerror!void {
+        return guest.golden_mod.captureAllStewardsForRoot(root);
+    }
+    pub const peekLastGuestId = guest.quota_mod.vmid_mod.peekLastGuestId;
+    pub fn clearGuestVote(g: GuestPtr) void {
+        g.mission_vote_hash = @splat(0);
+        @atomicStore(u8, &g.mission_vote_decision, 0, .release);
+    }
+    pub fn storeGuestVote(g: GuestPtr, h: Hash, dec: u8) void {
+        g.mission_vote_hash = h;
+        @atomicStore(u8, &g.mission_vote_decision, dec, .release);
+    }
+    pub fn readVoteInput(g: GuestPtr, a0: usize) anyerror!VoteInput {
+        const a = try g.space.readGuestStruct(interface.MissionVoteArgs, a0);
+        return .{ .proposal_hash = a.proposal_hash, .decision = a.decision };
+    }
+    pub fn writeVoteOutput(
+        g: GuestPtr,
+        a0: usize,
+        h: Hash,
+        dec: u8,
+        c_stake: u64,
+        t: TallyResult,
+    ) anyerror!void {
+        const out_args = interface.MissionVoteArgs{
+            .proposal_hash = h,
+            .decision = dec,
+            .caller_stake_pages = c_stake,
+            .eligible_stake_pages = t.eligible_stake_pages,
+            .approved_stake_pages = t.approved_stake_pages,
+            .rejected_stake_pages = t.rejected_stake_pages,
+        };
+        return g.space.writeGuestStruct(
+            interface.MissionVoteArgs,
+            a0,
+            out_args,
+        );
+    }
+};
+
+pub fn handleSealMission(vc: *VCore, ctx: *Ctx, a0: usize, a1: usize) void {
+    seal.handleSealMissionWith(NativeMissionOps, vc, ctx, a0, a1);
+}
+
+pub fn handleVoteMission(vc: *VCore, ctx: *Ctx, a0: usize) void {
+    handleVoteMissionWith(NativeMissionOps, vc, ctx, a0);
+}
+
 test "mission: tests registered" {
     _ = tally_mod;
+    _ = seal;
     _ = @import("mission/tests.zig");
     std.testing.refAllDecls(@This());
 }

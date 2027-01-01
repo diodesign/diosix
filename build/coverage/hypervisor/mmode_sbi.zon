@@ -5,10 +5,40 @@
 .{
     .{
         .path = "hypervisor/core/sbi.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Top-level RISC-V supervisor binary interface hypercall dispatcher deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-dispatch",
+            "mmode-sbi-version",
+            "mmode-sbi-terminate",
+        },
+        .covered_fns = .{
+            "isSupportedExtension",
+            "decodeTimerStime",
+            "computeTimerDeadline",
+            "shouldAdvanceMepc",
+            "handleWith",
+            "terminateOrRestartWith",
+            "deliverToQueue",
+            "parseVersionString",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handle",
+                .reason = "Thin hardware/Guest wrapper calling proved handleWith",
+            },
+            .{
+                .name = "terminateOrRestart",
+                .reason = "Thin Guest wrapper calling proved terminateOrRestartWith",
+            },
+            .{
+                .name = "setResult",
+                .reason = "Thin ThreadContext/VirtualCore register write adapter",
+            },
+            .{
+                .name = "broadcastPhysicalIPI",
+                .reason = "One-line wrapper delegating to pcore.broadcastIpi",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/tests.zig",
@@ -16,73 +46,348 @@
     },
     .{
         .path = "hypervisor/core/sbi/standard.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Standard RISC-V hypercall handlers for inter-processor interrupts, fences, and console deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-standard-ipi",
+            "mmode-sbi-standard-rfence",
+        },
+        .covered_fns = .{
+            "validateLegacyMaskSpan",
+            "isHartMaskBroadcast",
+            "legacyRfenceFid",
+            "sendIpiToTargetWith",
+            "handleLegacySendIpiWith",
+            "handleIpiWith",
+            "applyRfenceTargetWith",
+            "handleLegacyRfenceWith",
+            "handleRfenceWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleLegacySendIpi",
+                .reason = "Thin VirtualCore/ThreadContext wrapper calling proved handleLegacySendIpiWith",
+            },
+            .{
+                .name = "handleIPI",
+                .reason = "Thin VirtualCore/ThreadContext wrapper calling proved handleIpiWith",
+            },
+            .{
+                .name = "handleLegacyRFENCE",
+                .reason = "Thin VirtualCore/ThreadContext wrapper calling proved handleLegacyRfenceWith",
+            },
+            .{
+                .name = "handleRFENCE",
+                .reason = "Thin VirtualCore/ThreadContext wrapper calling proved handleRfenceWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/standard/dbcn.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-standard-dbcn"},
+        .covered_fns = .{
+            "resolveDbcnGpa",
+            "handleDebugConsoleWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleDebugConsole",
+                .reason = "Thin VirtualCore/GuestSpace wrapper calling proved handleDebugConsoleWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/standard/hsm.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Standard RISC-V hart state management hypercall handler deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-standard-hsm"},
+        .covered_fns = .{
+            "vcoreStateToHsmStatus",
+            "classifySuspendType",
+            "handleHartSuspendWith",
+            "handleHsmWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleHSM",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleHsmWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/standard/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/diosix.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Diosix custom hypercall extension dispatcher deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-diosix"},
+        .covered_fns = .{
+            "handleDiosixWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleDiosix",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleDiosixWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/diosix/lifecycle.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall handlers for child guest creation, quota setup, and startup deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-lifecycle",
+            "mmode-sbi-lifecycle-run",
+        },
+        .covered_fns = .{
+            "launchPreparedChildWith",
+            "handleTerminateWith",
+            "handleStartWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleTerminate",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleTerminateWith",
+            },
+            .{
+                .name = "handleRun",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved run.handleRunWith",
+            },
+            .{
+                .name = "handleStart",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleStartWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/diosix/lifecycle/run.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-lifecycle-run"},
+        .covered_fns = .{
+            "handleRunWith",
+        },
     },
     .{
         .path = "hypervisor/core/sbi/diosix/quota.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall quota update handler with sealed-charter steward quorum guard deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-quota"},
+        .covered_fns = .{
+            "isShrinkingQuotaSnapshot",
+            "handleSetQuotaWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleSetQuota",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleSetQuotaWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/info.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall guest and hypervisor telemetry query handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-info-guest",
+            "mmode-sbi-info-hv",
+            "mmode-sbi-info-isa",
+        },
+        .covered_fns = .{
+            "decodeGetInfoArgs",
+            "handleGetInfoWith",
+            "formatIsaString",
+            "appendSegmentsTruncated",
+            "handleGetHvInfoWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleGetInfo",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleGetInfoWith",
+            },
+            .{
+                .name = "handleGetHvInfo",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleGetHvInfoWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/info/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/console.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall parent-to-child serial console input and output handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-console"},
+        .covered_fns = .{
+            "canAccessGuestConsoleFrom",
+            "handleConsoleReadWith",
+            "handleConsoleWriteWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleConsoleRead",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleConsoleReadWith",
+            },
+            .{
+                .name = "handleConsoleWrite",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleConsoleWriteWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/console/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/entropy.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode cryptographic entropy pool and per-VM SHA-384 random generator hypercall deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-entropy-ops"},
+        .covered_fns = .{
+            "readHardwareZkrSampleWith",
+            "readSeedCsrWith",
+            "handleGetEntropyWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "GuestRng.rekey",
+                .reason = "One-line wrapper delegating to proved GuestRngWith.rekey",
+            },
+            .{
+                .name = "GuestRng.scrub",
+                .reason = "One-line wrapper delegating to proved GuestRngWith.scrub",
+            },
+            .{
+                .name = "GuestRng.fillBytes",
+                .reason = "One-line wrapper delegating to proved GuestRngWith.fillBytesFrom",
+            },
+            .{
+                .name = "isSeeded",
+                .reason = "One-line global_pool delegate to proved RootPoolWith.isSeeded",
+            },
+            .{
+                .name = "hasHardwareZkr",
+                .reason = "One-line global_pool delegate to proved RootPoolWith.hasHardwareZkr",
+            },
+            .{
+                .name = "resetForTest",
+                .reason = "Host unit-test-only global pool reset gated by builtin.is_test",
+            },
+            .{
+                .name = "seedFromHardwareBytes",
+                .reason = "One-line global_pool delegate to proved RootPoolWith.seedFromHardwareBytes",
+            },
+            .{
+                .name = "initFromHostBoot",
+                .reason = "Thin DeviceTree wrapper calling proved RootPoolWith.initFromHostBootWith",
+            },
+            .{
+                .name = "fillDtbRngSeed",
+                .reason = "One-line global_pool delegate to proved RootPoolWith.fillDtbRngSeed",
+            },
+            .{
+                .name = "readSeedCsrForGuest",
+                .reason = "Thin Guest wrapper calling proved readSeedCsrWith",
+            },
+            .{
+                .name = "handleGetEntropy",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleGetEntropyWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/entropy/drbg.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-entropy-ops",
+            "mmode-sbi-entropy-drbg",
+        },
+        .covered_fns = .{
+            "RootPoolWith.isSeeded",
+            "RootPoolWith.hasHardwareZkr",
+            "RootPoolWith.mixSeedLocked",
+            "RootPoolWith.seedFromHardwareBytes",
+            "RootPoolWith.deriveSubkey",
+            "RootPoolWith.initFromHostBootWith",
+            "RootPoolWith.fillDtbRngSeed",
+            "GuestRngWith.rekey",
+            "GuestRngWith.scrub",
+            "GuestRngWith.fillBytesFrom",
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/entropy/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/ipc.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall inter-guest memory mapping, manifest, and networking handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-ipc-manifest",
+            "mmode-sbi-ipc-net",
+        },
+        .covered_fns = .{
+            "isChildConfidentialLockedFrom",
+            "handleGetManifestWith",
+            "handleSetManifestWith",
+            "handleSetNetPolicyWith",
+            "handleNetSendWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "isChildConfidentialLocked",
+                .reason = "Thin Guest/charter wrapper calling proved isChildConfidentialLockedFrom",
+            },
+            .{
+                .name = "handleGetManifest",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleGetManifestWith",
+            },
+            .{
+                .name = "handleSetManifest",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleSetManifestWith",
+            },
+            .{
+                .name = "handleSetNetPolicy",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleSetNetPolicyWith",
+            },
+            .{
+                .name = "handleNetSend",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleNetSendWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/ipc/child_mem.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall foreign child RAM mapping and revocation handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-child-mem-ops",
+            "mmode-sbi-child-mem-unmap",
+            "mmode-sbi-child-mem-seq",
+        },
+        .covered_fns = .{
+            "isChildForeignMapBlockedWith",
+            "revokeParentForeignMapsWith",
+            "handleMapChildMemWith",
+            "handleUnmapChildMemWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "overlapsOwnRam",
+                .reason = "One-line Guest wrapper delegating to proved aperture.overlapsOwnRam",
+            },
+            .{
+                .name = "revokeParentForeignMaps",
+                .reason = "Thin Guest wrapper calling proved revokeParentForeignMapsWith",
+            },
+            .{
+                .name = "handleMapChildMem",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleMapChildMemWith",
+            },
+            .{
+                .name = "handleUnmapChildMem",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleUnmapChildMemWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/ipc/child_mem/aperture.zig",
@@ -123,10 +428,62 @@
     },
     .{
         .path = "hypervisor/core/sbi/ipc/child_mem/pages.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Stage-2 page and megapage mirroring helpers for foreign child memory apertures deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-child-mem-pages-rw",
+            "mmode-sbi-child-mem-pages-ro",
+        },
+        .covered_fns = .{
+            "tryMapMegapageChunkWith",
+            "mapFallbackSinglePageWith",
+            "flushMappedVmidsWith",
+            "rollbackChildMapWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "tryMapMegapageChunk",
+                .reason = "Thin Guest wrapper calling proved tryMapMegapageChunkWith",
+            },
+            .{
+                .name = "mapBatch4kSlice",
+                .reason = "Thin Guest wrapper calling proved pages/batch.mapBatch4kSliceWith",
+            },
+            .{
+                .name = "mapBatch4kReadOnlyNoAlloc",
+                .reason = "Thin Guest wrapper calling proved pages/batch.mapBatch4kReadOnlyNoAllocWith",
+            },
+            .{
+                .name = "mapFallbackSinglePage",
+                .reason = "Thin Guest wrapper calling proved mapFallbackSinglePageWith",
+            },
+            .{
+                .name = "flushMappedVmids",
+                .reason = "Thin Guest wrapper calling proved flushMappedVmidsWith",
+            },
+            .{
+                .name = "rollbackChildMap",
+                .reason = "Thin Guest wrapper calling proved rollbackChildMapWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/ipc/child_mem/pages/batch.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-child-mem-pages-rw",
+            "mmode-sbi-child-mem-pages-ro",
+        },
+        .covered_fns = .{
+            "setAllocBitsRange",
+            "clearAllocBit",
+            "isBitSet",
+            "isSafeForeignHpa",
+            "computeL0BatchCount",
+            "rollbackMirrorSliceLockedWith",
+            "rollbackParentSliceLockedWith",
+            "mapBatch4kSliceWith",
+            "mapBatch4kReadOnlyNoAllocWith",
+        },
     },
     .{
         .path = "hypervisor/core/sbi/ipc/child_mem/tests.zig",
@@ -134,16 +491,30 @@
     },
     .{
         .path = "hypervisor/core/sbi/charter.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode constitutional charter and steward consensus hypercall handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-charter-handlers"},
+        .covered_fns = .{
+            "validateSealCharterArgs",
+            "handleSealCharterWith",
+            "handleRatifyCharterWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleSealCharter",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleSealCharterWith",
+            },
+            .{
+                .name = "handleRatifyCharter",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleRatifyCharterWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/charter/quorum.zig",
         .disposition = .proved_bounded,
         .proof_ids = .{
             "mmode-charter-quorum",
+            "mmode-sbi-charter-state",
             "mmode-guest-failover",
         },
         .covered_fns = .{
@@ -155,64 +526,205 @@
             "QuorumTable.clearStewardVote",
             "QuorumTable.clearAllVotes",
             "QuorumTable.countVotesForOp",
+            "QuorumTable.hasQuorumOp",
             "QuorumTable.consumeQuorumOp",
             "QuorumTable.recordVote",
             "QuorumTable.sealOrAmend",
             "QuorumTable.syncFromMission",
             "QuorumTable.incrementFailoverEpoch",
-        },
-        .deferred_fns = .{
-            .{
-                .name = "QuorumTable.hasQuorumOp",
-                .reason = "Kernel helper deferred to Stage 2",
-            },
-            .{
-                .name = "QuorumTable.snapshotArgs",
-                .reason = "Kernel helper deferred to Stage 2",
-            },
+            "QuorumTable.snapshotArgs",
         },
     },
     .{
         .path = "hypervisor/core/sbi/charter/state.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode constitutional charter locked state and steward quorum bookkeeping deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-charter-state"},
+        .covered_fns = .{
+            "CharterStateStore.beginSealBarrier",
+            "CharterStateStore.endSealBarrier",
+            "CharterStateStore.isSealingInProgress",
+            "CharterStateStore.resetForTest",
+            "CharterStateStore.isCharterSealed",
+            "CharterStateStore.isStewardCharterSealed",
+            "CharterStateStore.syncCharterHashFromMission",
+            "CharterStateStore.incrementFailoverEpoch",
+            "CharterStateStore.clearStewardVote",
+            "CharterStateStore.hasQuorumOp",
+            "CharterStateStore.checkAndConsumeQuorumOp",
+            "CharterStateStore.checkAndConsumeQuorumOpAux",
+            "CharterStateStore.snapshotArgs",
+            "CharterStateStore.sealOrAmend",
+            "CharterStateStore.recordVote",
+            "beginSealBarrier",
+            "endSealBarrier",
+            "isSealingInProgress",
+            "resetCharterForTest",
+            "isCharterSealed",
+            "isStewardCharterSealed",
+            "rootHasStewardChildWith",
+            "incrementFailoverEpoch",
+            "clearStewardVote",
+            "snapshotArgs",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "rootHasStewardChild",
+                .reason = "Thin Guest tree wrapper calling proved rootHasStewardChildWith",
+            },
+            .{
+                .name = "syncCharterHashFromMission",
+                .reason = "One-line global_store delegate to proved CharterStateStore.syncCharterHashFromMission",
+            },
+            .{
+                .name = "hasQuorumOp",
+                .reason = "One-line global_store delegate to proved CharterStateStore.hasQuorumOp",
+            },
+            .{
+                .name = "checkAndConsumeQuorumOp",
+                .reason = "One-line global_store delegate to proved CharterStateStore.checkAndConsumeQuorumOp",
+            },
+            .{
+                .name = "checkAndConsumeQuorumOpAux",
+                .reason = "One-line global_store delegate to proved CharterStateStore.checkAndConsumeQuorumOpAux",
+            },
+            .{
+                .name = "sealOrAmend",
+                .reason = "One-line global_store delegate to proved CharterStateStore.sealOrAmend",
+            },
+            .{
+                .name = "recordVote",
+                .reason = "One-line global_store delegate to proved CharterStateStore.recordVote",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/charter/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/sbi/children.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall direct child enumeration handler deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-children"},
+        .covered_fns = .{
+            "computeEffectiveRamPages",
+            "buildChildSummary",
+            "handleListChildrenWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleListChildren",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleListChildrenWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/containment.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall handler for bidirectional subtree containment mode transitions deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-containment",
+            "mmode-sbi-containment-seq",
+        },
+        .covered_fns = .{
+            "fillContainmentQueryWith",
+            "handleContainmentWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleContainment",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleContainmentWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/ctrl.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall handler for authenticated parent-child typed control channels deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-ctrl"},
+        .covered_fns = .{
+            "isChildCtrlPermittedFrom",
+            "handleCtrlSendWith",
+            "handleCtrlRecvWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleCtrlSend",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleCtrlSendWith",
+            },
+            .{
+                .name = "handleCtrlRecv",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleCtrlRecvWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/snapshot.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hypercall handler for child VM pause, resume, and architectural snapshots deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-snapshot-ops",
+            "mmode-sbi-snapshot-save-resume",
+            "mmode-sbi-snapshot-seq",
+        },
+        .covered_fns = .{
+            "resumeChildVcpusWith",
+            "handleSnapshotWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "restoreChildArchState",
+                .reason = "Thin Guest wrapper calling proved arch.restoreChildArchStateWith",
+            },
+            .{
+                .name = "resumeChildVcpus",
+                .reason = "Thin Guest wrapper calling proved resumeChildVcpusWith",
+            },
+            .{
+                .name = "handleSnapshot",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleSnapshotWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/snapshot/arch.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-snapshot-ops",
+            "mmode-sbi-snapshot-save-resume",
+            "mmode-sbi-snapshot-restore",
+            "mmode-sbi-snapshot-seq",
+        },
+        .covered_fns = .{
+            "computeRestoredVcpuControl",
+            "isSnapshotForbiddenWith",
+            "saveChildArchStateWith",
+            "restoreChildArchStateWith",
+        },
     },
     .{
         .path = "hypervisor/core/sbi/snapshot/devices.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Virtual device state serialization helpers for guest snapshots deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-snapshot-devices"},
+        .covered_fns = .{
+            "saveVirtQueue",
+            "restoreVirtQueue",
+            "saveVirtioCommon",
+            "restoreVirtioCommon",
+            "validateDevicesWith",
+            "saveDevicesWith",
+            "restoreDevicesWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "validateDevices",
+                .reason = "Thin Guest wrapper calling proved validateDevicesWith",
+            },
+            .{
+                .name = "saveDevices",
+                .reason = "Thin Guest wrapper calling proved saveDevicesWith",
+            },
+            .{
+                .name = "restoreDevices",
+                .reason = "Thin Guest wrapper calling proved restoreDevicesWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/snapshot/policy.zig",
@@ -232,10 +744,44 @@
     },
     .{
         .path = "hypervisor/core/sbi/mission.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode cryptographic mission governance and conserved quota-stake consensus handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-sbi-mission-query-vote"},
+        .covered_fns = .{
+            "clearGuestMissionVoteWith",
+            "handleVoteMissionWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "resetMissionForTest",
+                .reason = "Test/proof-only global MissionState reset helper",
+            },
+            .{
+                .name = "clearGuestMissionVote",
+                .reason = "Thin Guest wrapper calling proved clearGuestMissionVoteWith",
+            },
+            .{
+                .name = "handleSealMission",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved seal.handleSealMissionWith",
+            },
+            .{
+                .name = "handleVoteMission",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleVoteMissionWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/mission/seal.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-mission-query-vote",
+            "mmode-sbi-mission-seal",
+        },
+        .covered_fns = .{
+            "isGuestRangeWritableWith",
+            "validateSealMissionMeta",
+            "handleSealMissionWith",
+            "queryMissionStateWith",
+        },
     },
     .{
         .path = "hypervisor/core/sbi/mission/mldsa87.zig",
@@ -290,10 +836,51 @@
     },
     .{
         .path = "hypervisor/core/sbi/mission/tally.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Conserved physical quota-stake tally and ML-DSA-87 mission signature verification deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-mission-tally",
+            "mmode-sbi-mission-tally-tree",
+        },
+        .covered_fns = .{
+            "acquireTreeRootWith",
+            "computeRetainedStakePagesWith",
+            "visitStakeTreeWith",
+            "computeEffectiveStakePagesWith",
+            "snapshotTreeMissionStakeWith",
+            "tallyTreeMissionVotesWith",
+            "clearTreeMissionVotesWith",
+            "verifyMissionMlDsa87With",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "acquireTreeRoot",
+                .reason = "Thin Guest wrapper calling proved acquireTreeRootWith",
+            },
+            .{
+                .name = "computeRetainedStakePages",
+                .reason = "Thin Guest wrapper calling proved computeRetainedStakePagesWith",
+            },
+            .{
+                .name = "computeEffectiveStakePages",
+                .reason = "Thin Guest wrapper calling proved computeEffectiveStakePagesWith",
+            },
+            .{
+                .name = "snapshotTreeMissionStake",
+                .reason = "Thin Guest wrapper calling proved snapshotTreeMissionStakeWith",
+            },
+            .{
+                .name = "tallyTreeMissionVotes",
+                .reason = "Thin Guest wrapper calling proved tallyTreeMissionVotesWith",
+            },
+            .{
+                .name = "clearTreeMissionVotes",
+                .reason = "Thin Guest wrapper calling proved clearTreeMissionVotesWith",
+            },
+            .{
+                .name = "verifyMissionMlDsa87",
+                .reason = "Thin Guest/allocator wrapper calling proved verifyMissionMlDsa87With",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/sbi/mission/tests.zig",
@@ -305,17 +892,136 @@
     },
     .{
         .path = "hypervisor/core/sbi/steward.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode steward whisper messaging, recovery, and failover hypercall handlers deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sbi-steward-whisper",
+            "mmode-sbi-steward-parser",
+            "mmode-sbi-steward-recovery",
+        },
+        .covered_fns = .{
+            "parseWhisperSenderCid",
+            "handleWhisperSendWith",
+            "handleWhisperRecvWith",
+            "handleResetStewardWith",
+            "handleRequestRootFailoverWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "handleWhisperSend",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleWhisperSendWith",
+            },
+            .{
+                .name = "handleWhisperRecv",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleWhisperRecvWith",
+            },
+            .{
+                .name = "handleResetSteward",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleResetStewardWith",
+            },
+            .{
+                .name = "handleRequestRootFailover",
+                .reason = "Thin VirtualCore/Guest wrapper calling proved handleRequestRootFailoverWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/sbi/steward/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi.zig",
+        .disposition = .proof_harness,
     },
     .{
         .path = "proofs/hypervisor/core/sbi/charter.zig",
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/sbi/charter/handlers.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/charter/state.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/children.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/console.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/containment.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/containment/seq.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ctrl.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/diosix.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/diosix/lifecycle.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/diosix/lifecycle/run.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/diosix/quota.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/entropy.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/entropy/drbg.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/info.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/net.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/sbi/ipc/child_mem.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem/ops.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem/unmap.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem/seq.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem/pages/rw.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/ipc/child_mem/pages/ro.zig",
         .disposition = .proof_harness,
     },
     .{
@@ -327,7 +1033,63 @@
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/sbi/mission/query_vote.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/mission/seal.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/mission/tally.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/mission/tally/tree.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/sbi/snapshot.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/snapshot/ops.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/snapshot/restore.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/snapshot/seq.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/snapshot/devices.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/standard.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/standard/dbcn.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/standard/hsm.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/steward.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/steward/recovery.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/sbi/terminate.zig",
         .disposition = .proof_harness,
     },
     .{

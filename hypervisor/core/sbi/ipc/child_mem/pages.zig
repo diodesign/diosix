@@ -11,25 +11,22 @@ const physmem = @import("../../../physmem.zig");
 const pcore = @import("../../../pcore.zig");
 const mapping = @import("../../../vm/mapping.zig");
 const sbi_core = @import("../../../sbi.zig");
+pub const batch = @import("pages/batch.zig");
 
-pub fn setAllocBitsRange(
-    alloc_bits: []u64,
-    start_idx: usize,
-    count: usize,
-) void {
-    for (0..count) |i| {
-        const bit_idx = start_idx + i;
-        alloc_bits[bit_idx >> 6] |= (@as(u64, 1) << @intCast(bit_idx & 63));
-    }
-}
+pub const setAllocBitsRange = batch.setAllocBitsRange;
+pub const clearAllocBit = batch.clearAllocBit;
+pub const isBitSet = batch.isBitSet;
+pub const isSafeForeignHpa = batch.isSafeForeignHpa;
+pub const computeL0BatchCount = batch.computeL0BatchCount;
+pub const mapBatch4kSliceWith = batch.mapBatch4kSliceWith;
+pub const mapBatch4kReadOnlyNoAllocWith = batch.mapBatch4kReadOnlyNoAllocWith;
 
-pub fn clearAllocBit(alloc_bits: []u64, bit_idx: usize) void {
-    alloc_bits[bit_idx >> 6] &= ~(@as(u64, 1) << @intCast(bit_idx & 63));
-}
-
-pub fn tryMapMegapageChunk(
-    g: *guest.Guest,
-    child: *guest.Guest,
+/// Allocates and mirrors a single aligned 2 MiB megapage into both `child`
+/// and `g`, releasing quota and pages on every failure path.
+pub fn tryMapMegapageChunkWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    child: Ops.GuestPtr,
     cur_p: usize,
     cur_c: usize,
     parent_rwx: u64,
@@ -40,35 +37,39 @@ pub fn tryMapMegapageChunk(
     const mp_pages = sv39x4.MEGAPAGE_PAGES;
     const mp_size = sv39x4.MEGAPAGE_SIZE;
 
-    if (!mapping.areMirrorMegapageSlotsEmpty(
-        &g.space,
-        &child.space,
-        cur_p,
-        cur_c,
-    ) or !child.tryReserveRamQuota(mp_pages)) return false;
-    var reserved_quota = true;
-    defer if (reserved_quota) child.releaseQuota(mp_pages, 0);
-
-    const block_hpa = physmem.allocContiguousPages(mp_pages) catch
+    if (!Ops.areMirrorMegapageSlotsEmpty(g, child, cur_p, cur_c) or
+        !Ops.tryReserveRamQuota(child, mp_pages))
+    {
         return false;
-    defer mapping.releaseBlockPages(block_hpa, mp_pages);
+    }
+    var reserved_quota = true;
+    defer if (reserved_quota) Ops.releaseQuota(child, mp_pages);
 
+    const block_hpa = Ops.allocContiguousPages(mp_pages) catch return false;
+    defer Ops.releaseBlockPages(block_hpa, mp_pages);
+
+    const both_trusted = Ops.isTrusted(g) and Ops.isTrusted(child);
     if ((block_hpa % mp_size) != 0 or
-        physmem.isHypervisorMemory(block_hpa, mp_size) or
-        physmem.isHostUart(block_hpa, mp_size) or
-        (!g.space.is_trusted and physmem.isMmio(block_hpa, mp_size)))
+        !isSafeForeignHpa(
+            block_hpa,
+            both_trusted,
+            Ops.getRamBase(),
+            Ops.isHypervisorMemory(block_hpa, mp_size),
+            Ops.isHostUart(block_hpa, mp_size),
+            Ops.isMmio(block_hpa, mp_size),
+        ))
     {
         return false;
     }
 
     {
-        const p_s = g.space.lock.lock();
-        defer g.space.lock.unlock(p_s);
-        const c_s = child.space.lock.lock();
-        defer child.space.lock.unlock(c_s);
-        if (!mapping.installMirrorMegapageLocked(
-            &g.space,
-            &child.space,
+        const p_s = Ops.lockSpace(g);
+        defer Ops.unlockSpace(g, p_s);
+        const c_s = Ops.lockSpace(child);
+        defer Ops.unlockSpace(child, c_s);
+        if (!Ops.installMirrorMegapageLocked(
+            g,
+            child,
             cur_p,
             cur_c,
             block_hpa,
@@ -82,24 +83,269 @@ pub fn tryMapMegapageChunk(
     return true;
 }
 
-fn rollbackCurrentChildPage(
-    c_pt: *const sv39x4.PageTable,
-    child: *guest.Guest,
-    child_l0: [*]sv39x4.PTE,
-    c_idx: usize,
-    bit_idx: usize,
+/// Fallback single-page mapping helper for non-H-paging or mixed-mode guests.
+pub fn mapFallbackSinglePageWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    child: Ops.GuestPtr,
+    cur_p: usize,
+    cur_c: usize,
+    parent_rwx: u64,
+    child_rwx: u64,
+    ro_no_alloc: bool,
+    zero_hpa: usize,
+    page_idx: usize,
     alloc_bits: []u64,
-) void {
-    clearAllocBit(alloc_bits, bit_idx);
-    const c_pte = child_l0[c_idx];
-    if ((c_pte & sv39x4.PTEFlags.valid) != 0) {
-        const chpa = sv39x4.pteToHpa(c_pte);
-        child_l0[c_idx] = 0;
-        if (!c_pt.isStaticRootHpa(chpa) and mapping.isManagedRamPage(chpa)) {
-            physmem.decrementPageRef(chpa);
-        }
+) ?isize {
+    const child_hpa = if (ro_no_alloc)
+        Ops.translateGPA(child, cur_c) catch |err|
+            if (err == error.TranslationFailed)
+                zero_hpa
+            else
+                return sbi_core.SBI_ERR_DENIED
+    else
+        Ops.translateGPAWritable(child, cur_c) catch |err| blk: {
+            if (err == error.AccessDenied) return sbi_core.SBI_ERR_DENIED;
+            if (!Ops.tryReserveRamQuota(child, 1)) {
+                return sbi_core.SBI_ERR_FAILED;
+            }
+            const new_page = Ops.allocPage() catch {
+                Ops.releaseQuota(child, 1);
+                return sbi_core.SBI_ERR_FAILED;
+            };
+            const is_ram = Ops.isManagedRamPage(new_page);
+            if (new_page == 0 or
+                Ops.isHypervisorMemory(new_page, physmem.PageSize) or
+                Ops.isHostUart(new_page, physmem.PageSize) or
+                (!Ops.isTrusted(child) and !is_ram))
+            {
+                Ops.freePage(new_page);
+                Ops.releaseQuota(child, 1);
+                return sbi_core.SBI_ERR_DENIED;
+            }
+            Ops.mapGuestPage(child, cur_c, new_page, child_rwx) catch {
+                Ops.freePage(new_page);
+                Ops.releaseQuota(child, 1);
+                return sbi_core.SBI_ERR_FAILED;
+            };
+            Ops.decrementPageRef(new_page);
+            setAllocBitsRange(alloc_bits, page_idx, 1);
+            break :blk new_page;
+        };
+
+    if (!isSafeForeignHpa(
+        child_hpa,
+        Ops.isTrusted(g),
+        Ops.getRamBase(),
+        Ops.isHypervisorMemory(child_hpa, physmem.PageSize),
+        Ops.isHostUart(child_hpa, physmem.PageSize),
+        Ops.isMmio(child_hpa, physmem.PageSize),
+    )) {
+        return sbi_core.SBI_ERR_INVALID_PARAM;
     }
-    child.releaseQuota(1, 0);
+    Ops.mapGuestPage(g, cur_p, child_hpa, parent_rwx) catch
+        return sbi_core.SBI_ERR_FAILED;
+    return null;
+}
+
+/// Flushes local Stage-2 / S-mode TLBs for both parent and child VMIDs.
+pub fn flushMappedVmidsWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    child: Ops.GuestPtr,
+) void {
+    if (!Ops.hasHExtension()) {
+        Ops.sfenceVma();
+        return;
+    }
+    const g_vmid = Ops.vmid(g);
+    const c_vmid = Ops.vmid(child);
+    if (g_vmid != 0 and c_vmid != 0 and Ops.getHgatpVmidMax() > 0) {
+        Ops.hfenceGvmaVmid(c_vmid);
+        Ops.hfenceGvmaVmid(g_vmid);
+    } else {
+        Ops.hfenceGvma();
+    }
+}
+
+/// Rolls back mapped parent bytes and coalesced contiguous child allocations
+/// tracked in `alloc_bits`, releasing exact quota and shooting remote TLBs.
+pub fn rollbackChildMapWith(
+    comptime Ops: type,
+    parent: Ops.GuestPtr,
+    child: Ops.GuestPtr,
+    p_gpa: usize,
+    parent_mapped_bytes: usize,
+    c_gpa: usize,
+    child_limit_pages: usize,
+    alloc_bits: []const u64,
+) void {
+    if (parent_mapped_bytes > 0) {
+        Ops.unmapGuest(parent, p_gpa, parent_mapped_bytes);
+    }
+    var reclaim_pages: usize = 0;
+    var i: usize = 0;
+    while (i < child_limit_pages) {
+        if (!isBitSet(alloc_bits, i)) {
+            i += 1;
+            continue;
+        }
+        const run_start = i;
+        while (i < child_limit_pages and isBitSet(alloc_bits, i)) : (i += 1) {}
+        const run_pages = i - run_start;
+        Ops.unmapGuest(
+            child,
+            c_gpa + (run_start * physmem.PageSize),
+            run_pages * physmem.PageSize,
+        );
+        reclaim_pages += run_pages;
+    }
+    if (reclaim_pages > 0) Ops.releaseQuota(child, reclaim_pages);
+    Ops.invalidateRemoteStage2Tlbs();
+}
+
+const NativePagesOps = struct {
+    pub const GuestPtr = *guest.Guest;
+    pub const PtPtr = *sv39x4.PageTable;
+    pub const PtConstPtr = *const sv39x4.PageTable;
+    pub const LockState = usize;
+
+    pub const allocPage = physmem.allocPage;
+    pub const freePage = physmem.freePage;
+    pub const allocContiguousPages = physmem.allocContiguousPages;
+    pub const releaseBlockPages = mapping.releaseBlockPages;
+    pub const incrementPageRef = physmem.incrementPageRef;
+    pub const decrementPageRef = physmem.decrementPageRef;
+    pub const isManagedRamPage = mapping.isManagedRamPage;
+    pub const isHypervisorMemory = physmem.isHypervisorMemory;
+    pub const isHostUart = physmem.isHostUart;
+    pub const isMmio = physmem.isMmio;
+    pub const getRamBase = physmem.getRamBase;
+    pub const hasHExtension = riscv.hasHExtension;
+    pub const sfenceVma = riscv.sfenceVma;
+    pub const hfenceGvma = riscv.hfenceGvma;
+    pub const hfenceGvmaVmid = riscv.hfenceGvmaVmid;
+    pub const getHgatpVmidMax = hal.getHgatpVmidMax;
+    pub const invalidateRemoteStage2Tlbs = pcore.invalidateRemoteStage2Tlbs;
+
+    pub fn lockSpace(g: GuestPtr) usize {
+        return g.space.lock.lock();
+    }
+    pub fn unlockSpace(g: GuestPtr, s: usize) void {
+        g.space.lock.unlock(s);
+    }
+    pub fn paging(g: GuestPtr) ?PtPtr {
+        return if (g.space.paging != null) &g.space.paging.? else null;
+    }
+    pub fn ensureLevel0Table(pt: PtPtr, gpa: usize) ![*]sv39x4.PTE {
+        return try pt.ensureLevel0Table(gpa);
+    }
+    pub fn isStaticRootHpa(pt: PtConstPtr, hpa: usize) bool {
+        return pt.isStaticRootHpa(hpa);
+    }
+    pub fn lookupChildL1(c_pt: PtConstPtr, cur_c: usize) batch.ChildL1Walk {
+        var res: batch.ChildL1Walk = .{};
+        if (c_pt.root_phys == 0) return res;
+        const root = @as([*]const sv39x4.PTE, @ptrFromInt(c_pt.root_phys));
+        const idx2 = (cur_c >> sv39x4.VPN2_SHIFT) & sv39x4.ROOT_VPN_MASK;
+        const r_pte = root[idx2];
+        if ((r_pte & sv39x4.PTEFlags.valid) == 0 or
+            (r_pte & sv39x4.PTEFlags.rwx) != 0) return res;
+        const l1: [*]const sv39x4.PTE = @ptrFromInt(sv39x4.pteToHpa(r_pte));
+        const idx1 = (cur_c >> sv39x4.VPN1_SHIFT) & sv39x4.VPN_MASK;
+        const l1_pte = l1[idx1];
+        if ((l1_pte & sv39x4.PTEFlags.valid) == 0) return res;
+        if ((l1_pte & sv39x4.PTEFlags.rwx) != 0) {
+            res.l1_leaf = l1_pte;
+        } else {
+            res.child_l0 = @ptrFromInt(sv39x4.pteToHpa(l1_pte));
+        }
+        return res;
+    }
+    pub fn isTrusted(g: GuestPtr) bool {
+        return g.space.is_trusted;
+    }
+    pub fn vmid(g: GuestPtr) u16 {
+        return g.vmid;
+    }
+    pub fn tryReserveRamQuota(child: GuestPtr, n: usize) bool {
+        return child.tryReserveRamQuota(n);
+    }
+    pub fn releaseQuota(child: GuestPtr, n: usize) void {
+        child.releaseQuota(n, 0);
+    }
+    pub fn areMirrorMegapageSlotsEmpty(
+        g: GuestPtr,
+        child: GuestPtr,
+        cur_p: usize,
+        cur_c: usize,
+    ) bool {
+        return mapping.areMirrorMegapageSlotsEmpty(
+            &g.space,
+            &child.space,
+            cur_p,
+            cur_c,
+        );
+    }
+    pub fn installMirrorMegapageLocked(
+        g: GuestPtr,
+        child: GuestPtr,
+        cur_p: usize,
+        cur_c: usize,
+        block_hpa: usize,
+        parent_rwx: u64,
+        child_rwx: u64,
+    ) bool {
+        return mapping.installMirrorMegapageLocked(
+            &g.space,
+            &child.space,
+            cur_p,
+            cur_c,
+            block_hpa,
+            parent_rwx,
+            child_rwx,
+        );
+    }
+    pub fn translateGPA(g: GuestPtr, gpa: usize) !usize {
+        return g.space.translateGPA(gpa);
+    }
+    pub fn translateGPAWritable(g: GuestPtr, gpa: usize) !usize {
+        return g.space.translateGPAWritable(gpa);
+    }
+    pub fn mapGuestPage(
+        g: GuestPtr,
+        gpa: usize,
+        hpa: usize,
+        rwx: u64,
+    ) !void {
+        return g.space.map(gpa, hpa, physmem.PageSize, rwx);
+    }
+    pub fn unmapGuest(g: GuestPtr, gpa: usize, size: usize) void {
+        g.space.unmap(gpa, size);
+    }
+};
+
+pub fn tryMapMegapageChunk(
+    g: *guest.Guest,
+    child: *guest.Guest,
+    cur_p: usize,
+    cur_c: usize,
+    parent_rwx: u64,
+    child_rwx: u64,
+    page_idx: usize,
+    alloc_bits: []u64,
+) bool {
+    return tryMapMegapageChunkWith(
+        NativePagesOps,
+        g,
+        child,
+        cur_p,
+        cur_c,
+        parent_rwx,
+        child_rwx,
+        page_idx,
+        alloc_bits,
+    );
 }
 
 pub fn mapBatch4kSlice(
@@ -113,144 +359,18 @@ pub fn mapBatch4kSlice(
     page_idx: usize,
     alloc_bits: []u64,
 ) !usize {
-    const c_vpn0 = (cur_c >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
-    const p_vpn0 = (cur_p >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
-    const batch = @min(
+    return mapBatch4kSliceWith(
+        NativePagesOps,
+        g,
+        child,
+        cur_p,
+        cur_c,
         rem_pages,
-        @min(sv39x4.LEVEL_ENTRIES - c_vpn0, sv39x4.LEVEL_ENTRIES - p_vpn0),
+        parent_rwx,
+        child_rwx,
+        page_idx,
+        alloc_bits,
     );
-
-    const p_s = g.space.lock.lock();
-    defer g.space.lock.unlock(p_s);
-    const c_s = child.space.lock.lock();
-    defer child.space.lock.unlock(c_s);
-
-    const p_pt = &(g.space.paging orelse return error.Failed);
-    const c_pt = &(child.space.paging orelse return error.Failed);
-    const parent_l0 = try p_pt.ensureLevel0Table(cur_p);
-    const child_l0 = try c_pt.ensureLevel0Table(cur_c);
-
-    var done: usize = 0;
-    errdefer {
-        const rel = mapping.rollbackMirrorSliceLocked(
-            p_pt,
-            c_pt,
-            parent_l0,
-            child_l0,
-            p_vpn0,
-            c_vpn0,
-            page_idx,
-            done,
-            alloc_bits,
-        );
-        if (rel > 0) child.releaseQuota(rel, 0);
-    }
-
-    const need_rw = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
-    const c_attr = mapping.leafPteAttr(child_rwx);
-    const p_attr = mapping.leafPteAttr(parent_rwx);
-
-    while (done < batch) : (done += 1) {
-        const c_idx = c_vpn0 + done;
-        const p_idx = p_vpn0 + done;
-        const c_pte = child_l0[c_idx];
-        const c_valid = (c_pte & sv39x4.PTEFlags.valid) != 0;
-        var allocated_cur = false;
-
-        const child_hpa: usize = if (c_valid) blk: {
-            if ((c_pte & need_rw) != need_rw) return error.Failed;
-            if ((c_pte & sv39x4.PTEFlags.write) == 0 or
-                (c_pte & sv39x4.PTEFlags.cow) != 0)
-            {
-                return error.AccessDenied;
-            }
-            const hpa = sv39x4.pteToHpa(c_pte);
-            if (hpa == 0) return error.Failed;
-            break :blk hpa;
-        } else blk: {
-            if (!child.tryReserveRamQuota(1)) return error.Failed;
-            const new_page = physmem.allocPage() catch |err| {
-                child.releaseQuota(1, 0);
-                return err;
-            };
-            const is_ram = mapping.isManagedRamPage(new_page);
-            if (physmem.isHypervisorMemory(new_page, physmem.PageSize) or
-                physmem.isHostUart(new_page, physmem.PageSize) or
-                (!child.space.is_trusted and !is_ram))
-            {
-                physmem.freePage(new_page);
-                child.releaseQuota(1, 0);
-                return error.AccessDenied;
-            }
-            child_l0[c_idx] = sv39x4.hpaToPte(new_page) | c_attr;
-            if (c_pt.isStaticRootHpa(new_page) or !is_ram) {
-                physmem.decrementPageRef(new_page);
-            }
-            setAllocBitsRange(alloc_bits, page_idx + done, 1);
-            allocated_cur = true;
-            break :blk new_page;
-        };
-
-        if (physmem.isHypervisorMemory(child_hpa, physmem.PageSize) or
-            physmem.isHostUart(child_hpa, physmem.PageSize) or
-            (!g.space.is_trusted and
-                (child_hpa < physmem.getRamBase() or
-                    physmem.isMmio(child_hpa, physmem.PageSize))))
-        {
-            if (allocated_cur) rollbackCurrentChildPage(
-                c_pt,
-                child,
-                child_l0,
-                c_idx,
-                page_idx + done,
-                alloc_bits,
-            );
-            return error.InvalidParam;
-        }
-
-        const p_pte = parent_l0[p_idx];
-        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
-            if (sv39x4.pteToHpa(p_pte) != child_hpa) {
-                if (allocated_cur) rollbackCurrentChildPage(
-                    c_pt,
-                    child,
-                    child_l0,
-                    c_idx,
-                    page_idx + done,
-                    alloc_bits,
-                );
-                return error.Failed;
-            }
-            continue;
-        }
-        parent_l0[p_idx] = sv39x4.hpaToPte(child_hpa) | p_attr;
-        if (!p_pt.isStaticRootHpa(child_hpa) and
-            mapping.isManagedRamPage(child_hpa))
-        {
-            physmem.incrementPageRef(child_hpa);
-        }
-    }
-    return batch;
-}
-
-fn rollbackParentSliceLocked(
-    p_pt: *const sv39x4.PageTable,
-    parent_l0: [*]sv39x4.PTE,
-    p_vpn0: usize,
-    done: usize,
-) void {
-    for (0..done) |k| {
-        const p_pte = parent_l0[p_vpn0 + k];
-        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
-            const phpa = sv39x4.pteToHpa(p_pte);
-            parent_l0[p_vpn0 + k] = 0;
-            if (!p_pt.isStaticRootHpa(phpa) and
-                mapping.isManagedRamPage(phpa))
-            {
-                physmem.decrementPageRef(phpa);
-            }
-        }
-    }
 }
 
 pub fn mapBatch4kReadOnlyNoAlloc(
@@ -262,88 +382,16 @@ pub fn mapBatch4kReadOnlyNoAlloc(
     parent_rwx: u64,
     zero_hpa: usize,
 ) !usize {
-    const c_vpn0 = (cur_c >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
-    const p_vpn0 = (cur_p >> sv39x4.VPN0_SHIFT) & sv39x4.VPN_MASK;
-    const batch = @min(
+    return mapBatch4kReadOnlyNoAllocWith(
+        NativePagesOps,
+        g,
+        child,
+        cur_p,
+        cur_c,
         rem_pages,
-        @min(sv39x4.LEVEL_ENTRIES - c_vpn0, sv39x4.LEVEL_ENTRIES - p_vpn0),
+        parent_rwx,
+        zero_hpa,
     );
-    const p_s = g.space.lock.lock();
-    defer g.space.lock.unlock(p_s);
-    const c_s = child.space.lock.lock();
-    defer child.space.lock.unlock(c_s);
-
-    const p_pt = &(g.space.paging orelse return error.Failed);
-    const c_pt = &(child.space.paging orelse return error.Failed);
-    const parent_l0 = try p_pt.ensureLevel0Table(cur_p);
-    var done: usize = 0;
-    errdefer rollbackParentSliceLocked(p_pt, parent_l0, p_vpn0, done);
-
-    var l1_leaf: sv39x4.PTE = 0;
-    var child_l0: ?[*]const sv39x4.PTE = null;
-    if (c_pt.root_phys != 0) {
-        const root = @as([*]const sv39x4.PTE, @ptrFromInt(c_pt.root_phys));
-        const idx2 = (cur_c >> sv39x4.VPN2_SHIFT) & sv39x4.ROOT_VPN_MASK;
-        const r_pte = root[idx2];
-        if ((r_pte & sv39x4.PTEFlags.valid) != 0 and
-            (r_pte & sv39x4.PTEFlags.rwx) == 0)
-        {
-            const l1 = @as(
-                [*]const sv39x4.PTE,
-                @ptrFromInt(sv39x4.pteToHpa(r_pte)),
-            );
-            const idx1 = (cur_c >> sv39x4.VPN1_SHIFT) & sv39x4.VPN_MASK;
-            const l1_pte = l1[idx1];
-            if ((l1_pte & sv39x4.PTEFlags.valid) != 0) {
-                if ((l1_pte & sv39x4.PTEFlags.rwx) != 0) {
-                    l1_leaf = l1_pte;
-                } else {
-                    child_l0 = @ptrFromInt(sv39x4.pteToHpa(l1_pte));
-                }
-            }
-        }
-    }
-
-    const need_r = sv39x4.PTEFlags.valid | sv39x4.PTEFlags.read;
-    const p_attr = mapping.leafPteAttr(parent_rwx);
-    while (done < batch) : (done += 1) {
-        const c_gpa = cur_c + (done * physmem.PageSize);
-        const p_idx = p_vpn0 + done;
-        const target_hpa: usize = if (l1_leaf != 0) blk: {
-            if ((l1_leaf & need_r) != need_r) return error.Failed;
-            const base = sv39x4.pteToHpa(l1_leaf);
-            break :blk base + (c_gpa & sv39x4.MEGAPAGE_OFFSET_MASK);
-        } else if (child_l0) |l0| blk: {
-            const c_pte = l0[c_vpn0 + done];
-            if ((c_pte & sv39x4.PTEFlags.valid) == 0) break :blk zero_hpa;
-            if ((c_pte & need_r) != need_r) return error.Failed;
-            const hpa = sv39x4.pteToHpa(c_pte);
-            if (hpa == 0) return error.Failed;
-            break :blk hpa;
-        } else zero_hpa;
-
-        if (physmem.isHypervisorMemory(target_hpa, physmem.PageSize) or
-            physmem.isHostUart(target_hpa, physmem.PageSize) or
-            (!g.space.is_trusted and
-                (target_hpa < physmem.getRamBase() or
-                    physmem.isMmio(target_hpa, physmem.PageSize))))
-        {
-            return error.InvalidParam;
-        }
-        const p_pte = parent_l0[p_idx];
-        if ((p_pte & sv39x4.PTEFlags.valid) != 0) {
-            if (sv39x4.pteToHpa(p_pte) != target_hpa or
-                (p_pte & sv39x4.PTEFlags.write) != 0) return error.Failed;
-            continue;
-        }
-        parent_l0[p_idx] = sv39x4.hpaToPte(target_hpa) | p_attr;
-        if (!p_pt.isStaticRootHpa(target_hpa) and
-            mapping.isManagedRamPage(target_hpa))
-        {
-            physmem.incrementPageRef(target_hpa);
-        }
-    }
-    return batch;
 }
 
 pub fn mapFallbackSinglePage(
@@ -358,56 +406,23 @@ pub fn mapFallbackSinglePage(
     page_idx: usize,
     alloc_bits: []u64,
 ) ?isize {
-    const child_hpa = if (ro_no_alloc)
-        child.space.translateGPA(cur_c) catch |err|
-            if (err == error.TranslationFailed)
-                zero_hpa
-            else
-                return sbi_core.SBI_ERR_DENIED
-    else
-        child.space.translateGPAWritable(cur_c) catch |err| blk: {
-            if (err == error.AccessDenied) return sbi_core.SBI_ERR_DENIED;
-            if (!child.tryReserveRamQuota(1)) return sbi_core.SBI_ERR_FAILED;
-            const new_page = physmem.allocPage() catch {
-                child.releaseQuota(1, 0);
-                return sbi_core.SBI_ERR_FAILED;
-            };
-            child.space.map(
-                cur_c,
-                new_page,
-                physmem.PageSize,
-                child_rwx,
-            ) catch {
-                physmem.freePage(new_page);
-                child.releaseQuota(1, 0);
-                return sbi_core.SBI_ERR_FAILED;
-            };
-            physmem.decrementPageRef(new_page);
-            setAllocBitsRange(alloc_bits, page_idx, 1);
-            break :blk new_page;
-        };
-    if (physmem.isHypervisorMemory(child_hpa, physmem.PageSize) or
-        physmem.isHostUart(child_hpa, physmem.PageSize) or
-        (!g.space.is_trusted and
-            (child_hpa < physmem.getRamBase() or
-                physmem.isMmio(child_hpa, physmem.PageSize))))
-    {
-        return sbi_core.SBI_ERR_INVALID_PARAM;
-    }
-    g.space.map(cur_p, child_hpa, physmem.PageSize, parent_rwx) catch
-        return sbi_core.SBI_ERR_FAILED;
-    return null;
+    return mapFallbackSinglePageWith(
+        NativePagesOps,
+        g,
+        child,
+        cur_p,
+        cur_c,
+        parent_rwx,
+        child_rwx,
+        ro_no_alloc,
+        zero_hpa,
+        page_idx,
+        alloc_bits,
+    );
 }
 
 pub fn flushMappedVmids(g: *guest.Guest, child: *guest.Guest) void {
-    if (!riscv.hasHExtension()) {
-        riscv.sfenceVma();
-        return;
-    }
-    if (g.vmid != 0 and child.vmid != 0 and hal.getHgatpVmidMax() > 0) {
-        riscv.hfenceGvmaVmid(child.vmid);
-        riscv.hfenceGvmaVmid(g.vmid);
-    } else riscv.hfenceGvma();
+    flushMappedVmidsWith(NativePagesOps, g, child);
 }
 
 pub fn rollbackChildMap(
@@ -419,19 +434,19 @@ pub fn rollbackChildMap(
     child_limit_pages: usize,
     alloc_bits: []const u64,
 ) void {
-    if (parent_mapped_bytes > 0) parent.space.unmap(p_gpa, parent_mapped_bytes);
-    var reclaim_pages: usize = 0;
-    for (0..child_limit_pages) |i| {
-        const bit = (@as(u64, 1) << @intCast(i & 63));
-        if ((alloc_bits[i >> 6] & bit) != 0) {
-            child.space.unmap(c_gpa + (i * physmem.PageSize), physmem.PageSize);
-            reclaim_pages += 1;
-        }
-    }
-    if (reclaim_pages > 0) child.releaseQuota(reclaim_pages, 0);
-    pcore.invalidateRemoteStage2Tlbs();
+    rollbackChildMapWith(
+        NativePagesOps,
+        parent,
+        child,
+        p_gpa,
+        parent_mapped_bytes,
+        c_gpa,
+        child_limit_pages,
+        alloc_bits,
+    );
 }
 
 test "sbi/ipc/child_mem/pages module declarations" {
+    _ = batch;
     @import("std").testing.refAllDecls(@This());
 }

@@ -256,3 +256,104 @@ test "GAP-001: pre-boot confidential/steward/standby reject SNAPSHOT" {
         parent.space.translateGPA(map_gpa),
     );
 }
+
+test "DSX-113 & DSX-003: snapshot device validation & .dying refusal" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const devices = @import("devices.zig");
+
+    scheduler.init();
+    scheduler.initCpu();
+    guest.quota_mod.resetGuestManagerForTest();
+    var phys = try physmem.initForTest(alloc, 128);
+    defer phys.deinit();
+
+    const parent = try guest.createGuest(
+        alloc,
+        true,
+        true,
+        null,
+        0,
+        0,
+        0,
+        .riscv64,
+    );
+    defer parent.deinit();
+    const child = try parent.createChild(false, .riscv64, 1);
+    defer child.deinit();
+    child.space.setRangeSize(16 * physmem.PageSize);
+
+    const rw = sv39x4.PTEFlags.leaf_rw_user;
+    const snap_pages = (@sizeOf(snap_abi.SnapshotArchState) +
+        physmem.PageSize - 1) / physmem.PageSize;
+    for (0..snap_pages) |i| {
+        const pg = try physmem.allocPage();
+        try parent.space.map(
+            0x8000_1000 + (i * physmem.PageSize),
+            pg,
+            physmem.PageSize,
+            rw,
+        );
+        physmem.decrementPageRef(pg);
+    }
+
+    const st = try alloc.create(snap_abi.SnapshotArchState);
+    defer alloc.destroy(st);
+    st.* = std.mem.zeroes(snap_abi.SnapshotArchState);
+    st.magic = snap_abi.SNAPSHOT_ARCH_MAGIC;
+    st.version = snap_abi.SNAPSHOT_ARCH_VERSION;
+    st.vcpu_count = 1;
+
+    // Non-power-of-two VirtQueue num rejected.
+    st.net.queues[0].ready = 1;
+    st.net.queues[0].num = 48;
+    st.net.queues[0].desc_gpa = child.space.base_gpa;
+    st.net.queues[0].driver_gpa = child.space.base_gpa + 0x1000;
+    st.net.queues[0].device_gpa = child.space.base_gpa + 0x2000;
+    try t.expect(!devices.validateDevices(child, st));
+
+    // Zero desc_gpa rejected when queue is ready.
+    st.net.queues[0].num = 64;
+    st.net.queues[0].desc_gpa = 0;
+    try t.expect(!devices.validateDevices(child, st));
+
+    // Out-of-bounds blk backing_gpa + capacity_bytes rejected.
+    st.net.queues[0].desc_gpa = child.space.base_gpa;
+    st.blk.backing_gpa = child.space.base_gpa;
+    st.blk.capacity_bytes = std.math.maxInt(u64);
+    try t.expect(!devices.validateDevices(child, st));
+
+    // Overflowing data_ptr + data_len rejected with INVALID_ADDRESS.
+    try t.expectEqual(
+        sbi_core.SBI_ERR_INVALID_ADDRESS,
+        snapshot.restoreChildArchState(
+            parent,
+            child,
+            std.math.maxInt(u64) - 8,
+            @sizeOf(snap_abi.SnapshotArchState),
+        ),
+    );
+
+    // Valid snapshot rejected on .dying child (DSX-003).
+    st.blk.backing_gpa = 0;
+    st.blk.capacity_bytes = 0;
+    try t.expect(devices.validateDevices(child, st));
+    try parent.space.copyToGuest(0x8000_1000, std.mem.asBytes(st));
+    const held = parent.acquireGuestByCid(child.local_cid).?;
+    defer held.releaseRef();
+    held.terminateWithCode(0);
+    try t.expectEqual(
+        sbi_core.SBI_ERR_DENIED,
+        snapshot.restoreChildArchState(
+            parent,
+            held,
+            0x8000_1000,
+            @sizeOf(snap_abi.SnapshotArchState),
+        ),
+    );
+    try t.expectEqual(
+        sbi_core.SBI_ERR_DENIED,
+        snapshot.resumeChildVcpus(held),
+    );
+    try t.expectEqual(guest.GuestState.dying, held.loadState());
+}

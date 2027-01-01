@@ -4,13 +4,11 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const sv39x4 = @import("../../hardware/native/cpu/riscv64/sv39x4.zig");
 const passthrough = @import("../passthrough.zig");
 const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
 const scheduler = @import("../scheduler.zig");
-const physmem = @import("../physmem.zig");
 const sbi_core = @import("../sbi.zig");
 const charter = @import("charter.zig");
 const children_sbi = @import("children.zig");
@@ -23,14 +21,195 @@ const ipc = @import("ipc.zig");
 const console = @import("console.zig");
 const info = @import("info.zig");
 const interface = @import("interface").sbi;
-const arch = @import("interface").riscv;
 
 const VCore = vcore.VirtualCore;
 const ThreadCtx = riscv.ThreadContext;
+const Guest = guest.Guest;
+const containment_policy = @import("../guest/containment/policy.zig");
 
 inline fn reply(vc: *VCore, ctx: *ThreadCtx, err: isize, val: usize) void {
     sbi_core.setResult(vc, ctx, err, val);
 }
+
+/// Diosix custom SBI extension dispatcher parameterized over operations so
+/// CBMC verifies containment enforcement, heartbeat, trap recording, and exact
+/// FID routing/argument forwarding.
+pub fn handleDiosixWith(
+    comptime Ops: type,
+    vc: Ops.VCorePtr,
+    ctx: Ops.CtxPtr,
+    function: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+) void {
+    const g = Ops.getGuest(vc);
+    if (!Ops.hasParent(g)) Ops.recordRootHeartbeat();
+    const dec = containment_policy.evaluateDiosixSbi(
+        function,
+        a1,
+        Ops.effectiveContainmentMode(g),
+    );
+    if (!dec.allowed) {
+        if (dec.record_trap) Ops.recordViolation(g, function, 0);
+        const code = if (dec.not_supported)
+            sbi_core.SBI_ERR_NOT_SUPPORTED
+        else
+            sbi_core.SBI_ERR_DENIED;
+        Ops.reply(vc, ctx, code, 0);
+        return;
+    }
+    const D = interface.DIOSIX;
+    switch (function) {
+        D.TERMINATE => Ops.handleTerminate(vc, ctx, g, a0, a1),
+        D.YIELD => {
+            if (!Ops.isEmulated(vc)) {
+                Ops.advanceMepcOnly(vc, sbi_core.ECALL_INSTRUCTION_SIZE_BYTES);
+            }
+            Ops.reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
+            Ops.yieldVcore(vc);
+        },
+        D.DROP_TRUST => {
+            Ops.dropTrust(g);
+            Ops.reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
+        },
+        D.GET_INFO => Ops.handleGetInfo(vc, ctx, g, a0, a1, a2),
+        D.RUN => Ops.handleRun(vc, ctx, g, a0),
+        D.POLL_EVENT => {
+            if (a1 < @sizeOf(interface.Event)) {
+                Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
+                return;
+            }
+            const tflag: usize =
+                @intCast(interface.WAIT_EVENT_SECURITY_TRAP_FLAG);
+            const pop_res = if ((a2 & tflag) != 0)
+                Ops.popSecurityEvent(a2 & ~tflag, g, a0)
+            else
+                Ops.popEvent(a2, g, a0);
+            if (pop_res) |found| {
+                Ops.reply(vc, ctx, sbi_core.SBI_SUCCESS, if (found) 1 else 0);
+            } else |_| {
+                Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+            }
+        },
+        D.SET_QUOTA => Ops.handleSetQuota(vc, ctx, g, a0),
+        D.GET_HV_INFO => Ops.handleGetHvInfo(vc, ctx, g, a0, a1),
+        D.GET_MANIFEST => Ops.handleGetManifest(vc, ctx, g, a0),
+        D.SET_MANIFEST => Ops.handleSetManifest(vc, ctx, g, a0),
+        D.MAP_CHILD_MEM => Ops.handleMapChildMem(vc, ctx, g, a0),
+        D.UNMAP_CHILD_MEM => Ops.handleUnmapChildMem(vc, ctx, g, a0),
+        D.START => Ops.handleStart(vc, ctx, g, a0),
+        D.NET_SEND => Ops.handleNetSend(vc, ctx, g, a0, a1, a2),
+        D.NET_RECV => {
+            const max_len: usize = @min(a1, guest.MAX_PACKET_LEN);
+            if (Ops.popNetRx(g, a0, max_len)) |copy_len| {
+                Ops.reply(vc, ctx, sbi_core.SBI_SUCCESS, copy_len);
+            } else |_| {
+                Ops.reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
+            }
+        },
+        D.NET_POLL => {
+            Ops.reply(vc, ctx, sbi_core.SBI_SUCCESS, Ops.netRxCount(g));
+        },
+        D.SEAL_CHARTER => Ops.handleSealCharter(vc, ctx, a0, a1),
+        D.RATIFY_CHARTER => Ops.handleRatifyCharter(vc, ctx, a0),
+        D.WHISPER_SEND => Ops.handleWhisperSend(vc, ctx, a0, a1, a2),
+        D.WHISPER_RECV => Ops.handleWhisperRecv(vc, ctx, a0, a1),
+        D.RESET_STEWARD => Ops.handleResetSteward(vc, ctx, a0, a1),
+        D.REQUEST_ROOT_FAILOVER => Ops.handleRequestRootFailover(vc, ctx, a0),
+        D.CONSOLE_WRITE => Ops.handleConsoleWrite(vc, ctx, g, a0),
+        D.CONSOLE_READ => Ops.handleConsoleRead(vc, ctx, g, a0),
+        D.SET_NET_POLICY => Ops.handleSetNetPolicy(vc, ctx, g, a0, a1, a2),
+        D.GPU_READ_SCANOUT,
+        D.GPU_MAP_SCANOUT,
+        D.INPUT_SEND_EVENT,
+        => Ops.reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0),
+        D.SEAL_MISSION => Ops.handleSealMission(vc, ctx, a0, a1),
+        D.VOTE_MISSION => Ops.handleVoteMission(vc, ctx, a0),
+        D.MAP_CHILD_MMIO => Ops.handleMapChildMmio(vc, ctx, a0),
+        D.DELEGATE_CHILD_IRQ => Ops.handleDelegateChildIrq(vc, ctx, a0),
+        D.CONTAINMENT => Ops.handleContainment(vc, ctx, g, a0, a1),
+        D.SNAPSHOT => Ops.handleSnapshot(vc, ctx, g, a0),
+        D.GET_ENTROPY => Ops.handleGetEntropy(vc, ctx, g, a0, a1),
+        D.LIST_CHILDREN => Ops.handleListChildren(vc, ctx, g, a0),
+        D.CTRL_SEND => Ops.handleCtrlSend(vc, ctx, g, a0, a1, a2),
+        D.CTRL_RECV => Ops.handleCtrlRecv(vc, ctx, g, a0, a1, a2),
+        else => {
+            Ops.recordViolation(g, function, 0);
+            Ops.reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
+        },
+    }
+}
+
+const NativeDiosixOps = struct {
+    pub const VCorePtr = *VCore;
+    pub const CtxPtr = *ThreadCtx;
+    pub const GuestPtr = *Guest;
+
+    pub fn getGuest(vc: VCorePtr) GuestPtr {
+        return vc.getGuest();
+    }
+    pub fn hasParent(g: GuestPtr) bool {
+        return g.hasParent();
+    }
+    pub const recordRootHeartbeat = guest.containment_mod.recordRootHeartbeat;
+    pub const effectiveContainmentMode =
+        guest.containment_mod.effectiveContainmentMode;
+    pub const recordViolation = guest.tripwire_mod.recordUntrustedSbiViolation;
+    pub const reply = @import("diosix.zig").reply;
+    pub fn isEmulated(vc: VCorePtr) bool {
+        return vc.exec_path == .emulated;
+    }
+    pub fn advanceMepcOnly(vc: VCorePtr, delta: usize) void {
+        vc.getNativeMachine().mepc += delta;
+    }
+    pub const yieldVcore = scheduler.yield;
+    pub fn dropTrust(g: GuestPtr) void {
+        g.dropTrust();
+    }
+    pub fn popSecurityEvent(cid: usize, g: GuestPtr, gpa: usize) anyerror!bool {
+        return g.security_events.popIfWritten(cid, g, gpa);
+    }
+    pub fn popEvent(cid: usize, g: GuestPtr, gpa: usize) anyerror!bool {
+        return g.events.popIfWritten(cid, g, gpa);
+    }
+    pub fn popNetRx(g: GuestPtr, gpa: usize, max_len: usize) anyerror!usize {
+        return g.net_rx.popToGuest(&g.space, gpa, max_len);
+    }
+    pub fn netRxCount(g: GuestPtr) usize {
+        return g.net_rx.getCount();
+    }
+    pub const handleTerminate = lifecycle.handleTerminate;
+    pub const handleGetInfo = info.handleGetInfo;
+    pub const handleRun = lifecycle.handleRun;
+    pub const handleSetQuota = lifecycle.handleSetQuota;
+    pub const handleGetHvInfo = info.handleGetHvInfo;
+    pub const handleGetManifest = ipc.handleGetManifest;
+    pub const handleSetManifest = ipc.handleSetManifest;
+    pub const handleMapChildMem = ipc.handleMapChildMem;
+    pub const handleUnmapChildMem = ipc.handleUnmapChildMem;
+    pub const handleStart = lifecycle.handleStart;
+    pub const handleNetSend = ipc.handleNetSend;
+    pub const handleSealCharter = charter.handleSealCharter;
+    pub const handleRatifyCharter = charter.handleRatifyCharter;
+    pub const handleWhisperSend = charter.handleWhisperSend;
+    pub const handleWhisperRecv = charter.handleWhisperRecv;
+    pub const handleResetSteward = charter.handleResetSteward;
+    pub const handleRequestRootFailover = charter.handleRequestRootFailover;
+    pub const handleConsoleWrite = console.handleConsoleWrite;
+    pub const handleConsoleRead = console.handleConsoleRead;
+    pub const handleSetNetPolicy = ipc.handleSetNetPolicy;
+    pub const handleSealMission = charter.handleSealMission;
+    pub const handleVoteMission = charter.handleVoteMission;
+    pub const handleMapChildMmio = passthrough.handleMapChildMmio;
+    pub const handleDelegateChildIrq = passthrough.handleDelegateChildIrq;
+    pub const handleContainment = containment.handleContainment;
+    pub const handleSnapshot = snapshot_sbi.handleSnapshot;
+    pub const handleGetEntropy = entropy.handleGetEntropy;
+    pub const handleListChildren = children_sbi.handleListChildren;
+    pub const handleCtrlSend = ctrl_sbi.handleCtrlSend;
+    pub const handleCtrlRecv = ctrl_sbi.handleCtrlRecv;
+};
 
 pub fn handleDiosix(
     vc: *VCore,
@@ -40,110 +219,10 @@ pub fn handleDiosix(
     a1: usize,
     a2: usize,
 ) void {
-    const g = vc.getGuest();
-    if (!g.hasParent()) guest.containment_mod.recordRootHeartbeat();
-    const dec = guest.containment_mod.checkDiosixCall(g, function, a1);
-    if (!dec.allowed) {
-        if (dec.record_trap) {
-            guest.tripwire_mod.recordUntrustedSbiViolation(g, function, 0);
-        }
-        const code = if (dec.not_supported)
-            sbi_core.SBI_ERR_NOT_SUPPORTED
-        else
-            sbi_core.SBI_ERR_DENIED;
-        reply(vc, ctx, code, 0);
-        return;
-    }
-    const D = interface.DIOSIX;
-    switch (function) {
-        D.TERMINATE => lifecycle.handleTerminate(vc, ctx, g, a0, a1),
-        D.YIELD => {
-            if (vc.exec_path == .native) {
-                vc.getNativeMachine().mepc +=
-                    sbi_core.ECALL_INSTRUCTION_SIZE_BYTES;
-            }
-            reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
-            scheduler.yield(vc);
-        },
-        D.DROP_TRUST => {
-            g.dropTrust();
-            reply(vc, ctx, sbi_core.SBI_SUCCESS, 0);
-        },
-        D.GET_INFO => info.handleGetInfo(vc, ctx, g, a0, a1, a2),
-        D.RUN => lifecycle.handleRun(vc, ctx, g, a0),
-        D.POLL_EVENT => {
-            if (a1 < @sizeOf(interface.Event)) {
-                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_PARAM, 0);
-                return;
-            }
-            const tflag: usize =
-                @intCast(interface.WAIT_EVENT_SECURITY_TRAP_FLAG);
-            const pop_res = if ((a2 & tflag) != 0)
-                g.security_events.popIfWritten(a2 & ~tflag, g, a0)
-            else
-                g.events.popIfWritten(a2, g, a0);
-            if (pop_res) |found| {
-                reply(vc, ctx, sbi_core.SBI_SUCCESS, if (found) 1 else 0);
-            } else |_| {
-                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            }
-        },
-        D.SET_QUOTA => lifecycle.handleSetQuota(vc, ctx, g, a0),
-        D.GET_HV_INFO => info.handleGetHvInfo(vc, ctx, g, a0, a1),
-        D.GET_MANIFEST => ipc.handleGetManifest(vc, ctx, g, a0),
-        D.SET_MANIFEST => ipc.handleSetManifest(vc, ctx, g, a0),
-        D.MAP_CHILD_MEM => ipc.handleMapChildMem(vc, ctx, g, a0),
-        D.UNMAP_CHILD_MEM => ipc.handleUnmapChildMem(vc, ctx, g, a0),
-        D.START => lifecycle.handleStart(vc, ctx, g, a0),
-        D.NET_SEND => ipc.handleNetSend(vc, ctx, g, a0, a1, a2),
-        D.NET_RECV => {
-            const max_len: usize = @min(a1, guest.MAX_PACKET_LEN);
-            if (g.net_rx.popToGuest(&g.space, a0, max_len)) |copy_len| {
-                reply(vc, ctx, sbi_core.SBI_SUCCESS, copy_len);
-            } else |_| {
-                reply(vc, ctx, sbi_core.SBI_ERR_INVALID_ADDRESS, 0);
-            }
-        },
-        D.NET_POLL => reply(vc, ctx, sbi_core.SBI_SUCCESS, g.net_rx.getCount()),
-        D.SEAL_CHARTER => charter.handleSealCharter(vc, ctx, a0, a1),
-        D.RATIFY_CHARTER => charter.handleRatifyCharter(vc, ctx, a0),
-        D.WHISPER_SEND => charter.handleWhisperSend(vc, ctx, a0, a1, a2),
-        D.WHISPER_RECV => charter.handleWhisperRecv(vc, ctx, a0, a1),
-        D.RESET_STEWARD => charter.handleResetSteward(vc, ctx, a0, a1),
-        D.REQUEST_ROOT_FAILOVER => {
-            charter.handleRequestRootFailover(vc, ctx, a0);
-        },
-        D.CONSOLE_WRITE => console.handleConsoleWrite(vc, ctx, g, a0),
-        D.CONSOLE_READ => console.handleConsoleRead(vc, ctx, g, a0),
-        D.SET_NET_POLICY => ipc.handleSetNetPolicy(vc, ctx, g, a0, a1, a2),
-        D.GPU_READ_SCANOUT,
-        D.GPU_MAP_SCANOUT,
-        D.INPUT_SEND_EVENT,
-        => reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0),
-        D.SEAL_MISSION => charter.handleSealMission(vc, ctx, a0, a1),
-        D.VOTE_MISSION => charter.handleVoteMission(vc, ctx, a0),
-        D.MAP_CHILD_MMIO => passthrough.handleMapChildMmio(vc, ctx, a0),
-        D.DELEGATE_CHILD_IRQ => {
-            passthrough.handleDelegateChildIrq(vc, ctx, a0);
-        },
-        D.CONTAINMENT => containment.handleContainment(vc, ctx, g, a0, a1),
-        D.SNAPSHOT => snapshot_sbi.handleSnapshot(vc, ctx, g, a0),
-        D.GET_ENTROPY => entropy.handleGetEntropy(vc, ctx, g, a0, a1),
-        D.LIST_CHILDREN => children_sbi.handleListChildren(vc, ctx, g, a0),
-        D.CTRL_SEND => ctrl_sbi.handleCtrlSend(vc, ctx, g, a0, a1, a2),
-        D.CTRL_RECV => ctrl_sbi.handleCtrlRecv(vc, ctx, g, a0, a1, a2),
-        else => {
-            guest.tripwire_mod.recordUntrustedSbiViolation(
-                g,
-                function,
-                0,
-            );
-            reply(vc, ctx, sbi_core.SBI_ERR_NOT_SUPPORTED, 0);
-        },
-    }
+    handleDiosixWith(NativeDiosixOps, vc, ctx, function, a0, a1, a2);
 }
 
-test "SBI Diosix hypervisor extension get info and drop trust" {
+test "diosix sbi declarations and submodule tests" {
     _ = children_sbi;
     _ = containment;
     _ = ctrl_sbi;
@@ -152,74 +231,4 @@ test "SBI Diosix hypervisor extension get info and drop trust" {
     _ = snapshot_sbi;
     _ = entropy;
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    var phys_test = try physmem.initForTest(alloc, 128);
-    defer phys_test.deinit();
-    const g = try guest.createGuest(alloc, true, true, null, 0, 0, 0, .riscv64);
-    defer g.deinit();
-    var vc = vcore.VirtualCore.init(0, g, 0x80000000, 0, .normal);
-    var ctx: riscv.ThreadContext = @splat(0);
-
-    try testing.expect(g.loadTrusted());
-    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
-    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.DROP_TRUST;
-    sbi_core.handle(&vc, &ctx);
-    const a0_idx = @backingInt(arch.Register.a0);
-    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
-    try testing.expect(!g.loadTrusted());
-
-    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.GET_HV_INFO;
-    ctx[a0_idx] = 0x80000000;
-    ctx[@backingInt(arch.Register.a1)] = @sizeOf(interface.HypervisorInfo) - 1;
-    sbi_core.handle(&vc, &ctx);
-    const inv_param: usize = @bitCast(sbi_core.SBI_ERR_INVALID_PARAM);
-    try testing.expectEqual(inv_param, ctx[a0_idx]);
-
-    const page_hpa = try physmem.allocPage();
-    const rw = sv39x4.PTEFlags.leaf_rw_user;
-    try g.space.map(0x80000000, page_hpa, physmem.PageSize, rw);
-    physmem.decrementPageRef(page_hpa);
-
-    ctx[a0_idx] = 0x80000000;
-    ctx[@backingInt(arch.Register.a1)] = @sizeOf(interface.HypervisorInfo);
-    sbi_core.handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
-    const HvInfo = interface.HypervisorInfo;
-    const hv_info = try g.space.readGuestStruct(HvInfo, 0x80000000);
-    try testing.expectEqual(@as(u16, 26), hv_info.version_major);
-    const build_desc = std.mem.sliceTo(&hv_info.build_desc, 0);
-    try testing.expect(std.mem.indexOf(u8, build_desc, "(beta)") != null or
-        std.mem.indexOf(u8, build_desc, "(stable)") != null);
-    const last_idx = hv_info.build_commit.len - 1;
-    try testing.expectEqual(@as(u8, 0), hv_info.build_commit[last_idx]);
-
-    // Jailed child NET_RECV fails closed with SBI_ERR_DENIED and zero traps.
-    const child = try g.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    var vc_c = vcore.VirtualCore.init(0, child, 0x80000000, 0, .normal);
-    guest.containment_mod.setGuestContainmentMode(child, .jail);
-    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
-    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.NET_RECV;
-    ctx[a0_idx] = 0x80000000;
-    ctx[@backingInt(arch.Register.a1)] = 64;
-    sbi_core.handle(&vc_c, &ctx);
-    const denied: usize = @bitCast(sbi_core.SBI_ERR_DENIED);
-    try testing.expectEqual(denied, ctx[a0_idx]);
-    try testing.expectEqual(
-        @as(u16, 0),
-        guest.tripwire_mod.loadSecurityTrapCount(child),
-    );
-
-    // GAP-017: YIELD sets a0 = SBI_SUCCESS and a1 = 0 before yielding.
-    scheduler.init();
-    scheduler.initCpu();
-    ctx[@backingInt(arch.Register.a7)] = interface.EXT.DIOSIX;
-    ctx[@backingInt(arch.Register.a6)] = interface.DIOSIX.YIELD;
-    ctx[a0_idx] = 0xdead_beef;
-    ctx[@backingInt(arch.Register.a1)] = 0x1234_5678;
-    sbi_core.handle(&vc, &ctx);
-    try testing.expectEqual(@as(usize, 0), ctx[a0_idx]);
-    try testing.expectEqual(@as(usize, 0), ctx[@backingInt(arch.Register.a1)]);
-    try testing.expectEqual(@as(usize, 0), vc.getNativeContext()[a0_idx]);
 }
