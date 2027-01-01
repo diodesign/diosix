@@ -879,10 +879,14 @@ Diosix enforces mandatory, fail-closed bounded model checking using pinned
 `ziguard` (`v26.2.0`) and the C bounded model checker (CBMC) 6.8.0 or later
 over production Zig code. Today, **30 of 42 tracked features**—100 percent of
 all Zig-implemented production features—carry automated formal proofs across
-**83 proof files**, **202 unique proof suites** (79 Tier-1 fast, 123 Tier-2
-full-only; 404 `Debug` + `ReleaseSafe` runs), and **269 unique harnesses**
-(538 runs), verifying **912,672 properties** and **2,296 / 2,296** reachability
-cover goals with **0 failures**.
+**178 proof files**, **366 unique proof suites** (105 Tier-1 fast, 261 Tier-2
+full-only; 732 `Debug` + `ReleaseSafe` runs), and **451 unique harnesses**
+(902 runs), verifying **1,627,934 properties** and **4,048 / 4,048**
+reachability cover goals with **0 failures**. Stage-2 Zig Priority-0 (P0)
+machine-mode hypervisor verification is 100 percent complete (**128 / 137**
+provable M-mode files = **93.4%**, leaving only the 9 Stage-3 non-Zig assembly,
+inline control and status register (CSR), and linker files deferred, alongside
+**9 / 9** = **100.0%** for the shared application binary interface (ABI)).
 
 Default hypervisor installs and unit tests gate on the Tier-1 `verify-fast`
 suite, while `verify-full` (and release and continuous integration (CI) builds)
@@ -894,30 +898,30 @@ passing vacuously.
 
 Alongside feature-level metrics,
 [Formal verification coverage](verification-coverage.md) maintains a live 100
-percent file and public-function accountability ledger across all **897**
-tracked repository files: **176** proved (**174** bounded and **2** inductive,
-or **38.2%** of **461** provable files), **285** deferred provable, **276**
-unverifiable boundary files across 8 registered `BOUNDARY-*` categories, **87**
-proof harnesses (**83** proof files, **3** shared models, and
-`proofs/README.md`), and **73** test and support files. Within proved Zig
-modules, proofs cover **727** of **1,435** public functions (**50.7%** total;
-**61.2%** of **1,187** provable public functions), while **460** (**32.1%**)
-remain deferred and **248** (**17.3%**) sit at unverifiable boundaries,
-alongside **4** pure-type application binary interface (ABI) proved files
-without public functions. The report also publishes the live assumption audit
-(**53** classified `ziguard.assume` calls: **43** precondition, **5** bound,
-and **5** model) and the [hypervisor-insulation boundary matrix][cov-mat]
-mapping all 8 registered boundary categories to existing insulation proofs and
-planned controls. See [Formal verification roadmap](verification-roadmap.md)
-for the multi-stage roadmap and plain-English executive summaries of
-non-verifiable boundaries.
+percent file and public-function accountability ledger across all **1,032**
+tracked repository files: **261** proved (**259** bounded and **2** inductive,
+or **54.1%** of **482** provable files), **221** deferred provable, **276**
+unverifiable boundary files across 8 registered `BOUNDARY-*` categories,
+**182** proof harnesses (**178** proof files, **3** shared models, and
+`proofs/README.md`), and **92** test and support files. Within proved Zig
+modules, proofs cover **1,366** of **2,360** public functions (**57.9%** total;
+**64.9%** of **2,105** provable public functions), while **739** (**31.3%**)
+remain deferred and **255** (**10.8%**) sit at unverifiable boundaries,
+alongside **5** pure-type ABI proved files without public functions. The report
+also publishes the live assumption audit (**60** classified `ziguard.assume`
+calls: **48** precondition, **5** bound, and **7** model) and the
+[hypervisor-insulation boundary matrix][cov-mat] mapping all 8 registered
+boundary categories to existing insulation proofs and planned controls. See
+[Formal verification roadmap](verification-roadmap.md) for the multi-stage
+roadmap and plain-English executive summaries of non-verifiable boundaries, and
+[Diosix glossary and concept index](glossary.md) for verification definitions.
 
 [cov-mat]: verification-coverage.md#hypervisor-insulation-boundary-matrix
 
 ### Verified invariants
 
 Each proof harness validates named invariants tagged with `INV-<SUB>-<NNN>`
-identifiers (210 unique tags across 41 subsystems) enforced by an abstract
+identifiers (480 unique tags across 76 subsystems) enforced by an abstract
 syntax tree (AST) anti-vacuity scanner and per-suite `min_properties`
 regression floors. The table below summarizes verified scope across all six
 Zig production layers (see [`README.md`](../proofs/README.md) for per-feature
@@ -926,9 +930,9 @@ mappings):
 
 | Layer | Verified features | Proof suites / harnesses | Key proven safety and security properties |
 | :--- | ---: | ---: | :--- |
-| Machine-mode hypervisor | 10 / 11 | 55 / 107 | Physical memory regions, buddy and slab allocators, Stage-2 Sv39x4 shields and megapage lifecycle, RV64 PMP encoding, hardware virtual machine identifier (VMID) shootdowns, 2-hart and 3-hart foreign-map revocation, hierarchical physical CPU (pCPU) and RAM quotas, containment walks, charter quorum and mission ML-DSA-87 policies, failover plans, scheduler red-black trees, ELF loader validation, FDT discovery, trap dispatch, and fail-closed IOMMU mutual exclusion. |
+| Machine-mode hypervisor | 10 / 11 | 219 / 289 | Physical memory regions, buddy and slab allocators, Stage-2 Sv39x4 shields and megapage lifecycle, RV64 PMP encoding, hardware virtual machine identifier (VMID) shootdowns, 2-hart and 3-hart foreign-map revocation, hierarchical physical CPU (pCPU) and RAM quotas, containment walks, charter quorum and mission ML-DSA-87 policies, failover plans, scheduler red-black trees, pcore/vcore dispatch, boot and main loop, ELF loader validation, FDT discovery and device tree blob (DTB) serialization, trap dispatch, and fail-closed IOMMU mutual exclusion. |
 | Shared interface and ABI | 1 / 1 | 3 / 7 | SBI charter ratification packing, fail-closed containment decoding, total RISC-V trap cause decoding, and overflow-free pCPU quota delegation math. |
-| Supervisor-mode emulation and virtual devices | 4 / 4 | 17 / 24 | Stage-2 MMIO trap-and-emulate decoding, RV32/RVC instruction decoding and immediate sign extension, Sv32 software TLB page walks, emulated vCPU control and status register (CSR) isolation, atomic reservations, virtual MMIO bus dispatch, 16550A UART, VirtIO-blk, VirtIO-net, and VirtIO-vsock bounds. |
+| Supervisor-mode emulation and virtual devices | 4 / 4 | 17 / 24 | Stage-2 MMIO trap-and-emulate decoding, RV32/RVC instruction decoding and immediate sign extension, Sv32 software TLB page walks, emulated vCPU CSR isolation, atomic reservations, virtual MMIO bus dispatch, 16550A UART, VirtIO-blk, VirtIO-net, and VirtIO-vsock bounds. |
 | Guest bootloader firmware | 1 / 1 | 14 / 17 | Format detection, ELF64 segment bounds, FDT header and patch spans, SHA-384/ML-DSA-87 integrity gates, overflow-checked initrd placement, PE32+ EFI loading, and GPT/FAT32/ext filesystem bounds. |
 | User-mode client library (`libdiosix`) | 1 / 1 | 3 / 4 | Zig software development kit (SDK) struct and ioctl ABI parity alongside C99 handle lifecycle and buffer validation. |
 | User-mode management CLI (`diosix-ctl`) | 13 / 13 | 110 / 110 | CLI parsing and output escaping, PQC posture auditing and GPT installer checks, VM loader and FDT patching, network and `SO_PEERCRED` policies, disk and snapshot headers, charter/auth/amendment rules, monotonic Alpine package attenuation, anti-collusion board visibility and compaction, lifecycle broker targets/policies/limits, swarm fencing and enrollment freshness, tripwire Andon rate limits and SIEM SSRF/TLS filters, DNS allowlists/packet decoding/secret-exfil DLP, and personal desktop passthrough validation. |
@@ -963,8 +967,8 @@ defects, but every assurance claim rests on an explicit verification TCB:
   in verified production modules.
 * The AST scanner unconditionally enforces a dedicated
   `// ASSUME(precondition|bound|model): ...` classification comment before
-  every `ziguard.assume` call across proofs and `.proof` models (**53** total:
-  **43** precondition, **5** bound, and **5** model), while coverage checks
+  every `ziguard.assume` call across proofs and `.proof` models (**60** total:
+  **48** precondition, **5** bound, and **7** model), while coverage checks
   verify static proof-to-production reachability and live production wiring so
   dead kernels cannot pass.
 * The report validator enforces per-suite `min_properties` regression floors
@@ -976,12 +980,15 @@ defects, but every assurance claim rests on an explicit verification TCB:
    integration, preflight negative-control canary, proof and production AST
    gates, `min_properties` regression floors, bounded physical-memory byte
    arena, and feature-level bounded verification across all 30 Zig production
-   features (30 / 42 total features, 202 suites, 269 harnesses, 912,672
-   properties).
-2. Stage 2 (planned): Deeper symbolic coverage within the 30 verified Zig
-   features, including multi-hop page-table walks, RV32 dynamic recompiler
-   block-emission bounds, multi-steward failover and weak-memory concurrency
-   models, and unbounded inductive quota and allocator conservation proofs.
+   features.
+2. Stage 2 (in progress; Zig P0 M-mode 100 percent complete): All 64 previously
+   deferred Stage-2 Zig P0 files (63 M-mode and 1 shared ABI) were proved
+   across Waves P0-1 through P0-4 (128 / 137 provable M-mode files = 93.4
+   percent, 9 / 9 shared ABI = 100.0 percent; 366 suites, 451 harnesses,
+   1,627,934 properties). Remaining Stage-2 work deepens supervisor mode
+   (S-mode) emulation, `guest-shim`, `libdiosix`, and `diosix-ctl` symbolic
+   coverage alongside weak-memory concurrency and unbounded inductive
+   conservation proofs.
 3. Stage 3 (planned): Dedicated non-Zig verification for the remaining
    privileged code layers—standalone Linux-stub CBMC C harnesses over the seven
    `rootvm-kernel-driver` files (`tools/driver/*.c`) and Sail RISC-V

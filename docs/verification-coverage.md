@@ -3,7 +3,9 @@
 This report tracks formal verification coverage across every file in
 Diosix, including the machine-mode (M-mode) hypervisor, shared
 application binary interface (ABI), supervisor-mode (S-mode) emulation
-layer, root virtual machine (VM), and user-mode (U-mode) tools.
+layer, root virtual machine (VM), and user-mode (U-mode) tools. See
+the [Diosix glossary and concept index](glossary.md) for plain-English
+definitions of verification terms and links to related guides.
 
 > [!NOTE]
 > Generated from [`coverage.zon`](../build/coverage.zon)
@@ -20,7 +22,7 @@ Proved and deferred-provable files form the provable denominator.
 
 | Layer | Proved | Deferred provable | Unverifiable boundary | Proof harnesses | Test and support | Total | Provable proved |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Machine-mode hypervisor | 112 | 20 | 5 | 104 | 37 | 278 | 84.8% |
+| Machine-mode hypervisor | 128 | 9 | 5 | 126 | 41 | 309 | 93.4% |
 | Shared interface and ABI | 9 | 0 | 0 | 3 | 0 | 12 | 100.0% |
 | Supervisor-mode emulation and virtual devices | 19 | 13 | 6 | 9 | 7 | 54 | 59.4% |
 | Root VM kernel driver | 0 | 11 | 0 | 0 | 0 | 11 | 0.0% |
@@ -29,7 +31,7 @@ Proved and deferred-provable files form the provable denominator.
 | User-mode management CLI | 94 | 180 | 46 | 32 | 4 | 356 | 34.3% |
 | User-mode client library (libdiosix) | 3 | 6 | 5 | 2 | 2 | 18 | 33.3% |
 | Build, image, and test infrastructure | 0 | 0 | 177 | 4 | 36 | 217 | — |
-| **Total** | **245** | **232** | **276** | **160** | **88** | **1001** | **51.4%** |
+| **Total** | **261** | **221** | **276** | **182** | **92** | **1032** | **54.1%** |
 
 ---
 
@@ -40,11 +42,11 @@ deferred, or boundary-excluded entries.
 
 | Metric | Count | Share |
 | :--- | ---: | ---: |
-| Covered public functions | 1237 | 56.3% |
-| Deferred public functions | 707 | 32.2% |
-| Boundary-excluded public functions | 254 | 11.6% |
-| Total public functions in proved files | 2198 | 100.0% |
-| Provable public functions covered | 1237 / 1944 | 63.6% |
+| Covered public functions | 1366 | 57.9% |
+| Deferred public functions | 739 | 31.3% |
+| Boundary-excluded public functions | 255 | 10.8% |
+| Total public functions in proved files | 2360 | 100.0% |
+| Provable public functions covered | 1366 / 2105 | 64.9% |
 
 Pure-type ABI proved files without public functions: 5.
 
@@ -105,17 +107,6 @@ base (TCB) and userland tools.
 
 | File | Stage | Feature | Reason |
 | :--- | :--- | :--- | :--- |
-| [`boot.zig`](../hypervisor/core/boot.zig) | Stage 2 (Zig depth) | `mmode-rootvm-boot` | M-mode early boot orchestration and multi-core startup deferred to Stage 2 |
-| [`dsa.zig`](../hypervisor/core/dsa.zig) | Stage 2 (Zig depth) | `mmode-memory-isolation` | M-mode general-purpose data structures and red-black tree primitives deferred to Stage 2 |
-| [`dt.zig`](../hypervisor/core/dt.zig) | Stage 2 (Zig depth) | `mmode-fdt-discovery` | Structured device tree node representation and query engine deferred to Stage 2 |
-| [`serialize.zig`](../hypervisor/core/dt/serialize.zig) | Stage 2 (Zig depth) | `mmode-fdt-discovery` | Device tree binary blob serializer deferred to Stage 2 |
-| [`metadata.zig`](../hypervisor/core/metadata.zig) | Stage 2 (Zig depth) | `mmode-main-loop` | Compile-time build metadata symbols exported for hypervisor telemetry deferred to Stage 2 |
-| [`pcore.zig`](../hypervisor/core/pcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical CPU core descriptor and per-core state management deferred to Stage 2 |
-| [`dispatch.zig`](../hypervisor/core/pcore/dispatch.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Physical core inter-processor interrupt signaling, parking, and context switching deferred to Stage 2 |
-| [`scheduler.zig`](../hypervisor/core/scheduler.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Red-black tree virtual core scheduler with hierarchical CPU quota enforcement deferred to Stage 2 |
-| [`quota.zig`](../hypervisor/core/scheduler/quota.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Hierarchical CPU quota share calculation and rolling-window accounting deferred to Stage 2 |
-| [`vcore.zig`](../hypervisor/core/vcore.zig) | Stage 2 (Zig depth) | `mmode-pcore-scheduler` | Virtual CPU core context management and scheduling hooks deferred to Stage 2 |
-| [`main.zig`](../hypervisor/main.zig) | Stage 2 (Zig depth) | `mmode-main-loop` | M-mode hypervisor entry point and primary initialization orchestration deferred to Stage 2 |
 | [`native.zig`](../hypervisor/core/hal/native.zig) | Stage 3 (non-Zig) | `mmode-memory-isolation` | Native RISC-V M-mode and H-mode hardware abstraction layer; Stage-3 Sail target |
 | [`consts.s`](../hypervisor/hardware/native/cpu/riscv64/consts.s) | Stage 3 (non-Zig) | `mmode-asm-entry` | M-mode assembly memory layout and offset constants; Stage-3 Sail instruction set architecture target |
 | [`csr.zig`](../hypervisor/hardware/native/cpu/riscv64/csr.zig) | Stage 3 (non-Zig) | `mmode-cpu-traps` | Inline M-mode and H-mode control-register wrappers; Stage-3 Sail instruction set architecture target |

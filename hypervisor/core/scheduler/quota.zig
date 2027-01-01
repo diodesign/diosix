@@ -9,42 +9,106 @@ const riscv = @import("../../hardware/native/cpu/riscv64/mod.zig");
 const pcore = @import("../pcore.zig");
 const vcore = @import("../vcore.zig");
 const guest = @import("../guest.zig");
-const physmem = @import("../physmem.zig");
-const scheduler = @import("../scheduler.zig");
 pub const budget = @import("quota/budget.zig");
+pub const scan = @import("quota/scan.zig");
 
-pub const VcpuCounts = struct {
-    running: usize,
-    waiting: usize,
-    sleeping: usize,
-};
+pub const VcpuCounts = scan.VcpuCounts;
+pub const TreeScanResultOf = scan.TreeScanResultOf;
+pub const TreeScanResult = scan.TreeScanResult;
+pub const decrementRunCount = scan.decrementRunCount;
+pub const canRunOnCpuWith = scan.canRunOnCpuWith;
+pub const scanRunTreeWith = scan.scanRunTreeWith;
+pub const collectVcpuCountsWith = scan.collectVcpuCountsWith;
 
-pub const TreeScanResult = struct {
-    uq_node: ?*vcore.SchedulerTree.Node = null,
-    any_node: ?*vcore.SchedulerTree.Node = null,
-};
+pub const NICE_0_WEIGHT: u64 = vcore.WEIGHT_NORMAL;
+pub const MIN_RUNTIME_DELTA: u64 = budget.MIN_RUNTIME_DELTA;
+pub const PCPU_WINDOW_TICKS: u64 = budget.PCPU_WINDOW_TICKS;
+pub const FULL_SHARE_BP: u64 = budget.FULL_SHARE_BP;
+pub const MIN_SHARE_BP: u64 = budget.MIN_SHARE_BP;
+pub const MAX_TREE_DEPTH: usize = guest.quota_mod.accounting_mod.MAX_TREE_DEPTH;
 
-pub fn decrementRunCount(cnt: *usize) void {
-    const cur = @atomicLoad(usize, cnt, .monotonic);
-    if (cur > 0) @atomicStore(usize, cnt, cur - 1, .release);
-}
+const ProdQuotaOps = struct {
+    pub const Tree = vcore.SchedulerTree;
+    pub const VCore = vcore.VirtualCore;
+    pub const Cpu = riscv.CpuContext;
+    pub const GuestPtr = *guest.Guest;
+    pub const GuestConstPtr = *const guest.Guest;
+    pub const VCorePtr = *vcore.VirtualCore;
 
-fn canRunOnCpu(
-    vc: *const vcore.VirtualCore,
-    pc: *const riscv.CpuContext,
-    misa: usize,
-) bool {
-    if (vc.getRunningCpu() != null) return false;
-    const req = vc.requiredExtensions();
-    if ((req & misa) != req) return false;
-    if (!builtin.is_test and vc.guest.loadHostPassthrough()) {
-        if (pc.hardware_hart_id == vc.id) return true;
-        if (pcore.hasKnownHartIdLockFree(vc.id)) return false;
-        const online = @max(@as(usize, 1), pcore.countOnline());
-        return pc.cpu_core_id == (vc.id % online);
+    pub fn isGuestValid(g: GuestConstPtr) bool {
+        return @atomicLoad(guest.GuestState, &g.state, .acquire) == .valid;
     }
-    return true;
-}
+    pub fn enforcePassthroughAffinity(g: GuestConstPtr) bool {
+        return !builtin.is_test and g.loadHostPassthrough();
+    }
+    pub fn hasKnownHartId(hart_id: usize) bool {
+        return pcore.hasKnownHartIdLockFree(hart_id);
+    }
+    pub fn onlineCoreCount() usize {
+        return pcore.countOnline();
+    }
+    pub fn isWithinQuotaForScan(g: GuestPtr, now: u64) bool {
+        return isWithinPcpuQuota(g, now);
+    }
+    pub fn onAccumulatePcore(_: *riscv.CpuContext) void {}
+    pub fn loadPcpuQuotaPct(g: GuestConstPtr) u32 {
+        return @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire);
+    }
+    pub fn loadDelegatedPcpuPct(g: GuestConstPtr) u32 {
+        return @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire);
+    }
+    pub fn hasParent(g: GuestConstPtr) bool {
+        return g.hasParent();
+    }
+    pub fn acquireParentConst(g: GuestConstPtr) ?GuestPtr {
+        return g.acquireParent();
+    }
+    pub fn acquireParentMut(g: GuestPtr) ?GuestPtr {
+        return g.acquireParent();
+    }
+    pub fn releaseGuestRef(g: GuestPtr) void {
+        g.releaseRef();
+    }
+    pub fn windowIdPtr(g: GuestPtr) *u64 {
+        return &g.quotas.window_id;
+    }
+    pub fn windowTicksUsedPtr(g: GuestPtr) *u64 {
+        return &g.quotas.window_ticks_used;
+    }
+    pub fn subtreeTicksUsedPtr(g: GuestPtr) *u64 {
+        return &g.quotas.subtree_window_ticks_used;
+    }
+    pub fn throttledWindowIdPtr(g: GuestPtr) *u64 {
+        return &g.quotas.throttled_window_id;
+    }
+    pub fn throttledWindowsPtr(g: GuestPtr) *u32 {
+        return &g.quotas.throttled_windows;
+    }
+    pub fn readTime() u64 {
+        return riscv.readTime();
+    }
+    pub fn vcGuest(vc: VCorePtr) GuestPtr {
+        return vc.guest;
+    }
+    pub fn vcGuestConst(vc: VCorePtr) GuestConstPtr {
+        return vc.guest;
+    }
+    pub fn vcLastDispatchedPtr(vc: VCorePtr) *u64 {
+        return &vc.last_dispatched_time;
+    }
+    pub fn vcActiveTicksPtr(vc: VCorePtr) *u64 {
+        return &vc.active_ticks;
+    }
+    pub fn vcVruntimePtr(vc: VCorePtr) *u64 {
+        return &vc.vruntime;
+    }
+    pub fn vcWeight(vc: VCorePtr) u64 {
+        return vc.weight;
+    }
+    pub fn guestVcoreCount(g: GuestConstPtr) u64 {
+        return g.getVcoreCount();
+    }
+};
 
 pub fn scanRunTree(
     tree: *vcore.SchedulerTree,
@@ -53,171 +117,102 @@ pub fn scanRunTree(
     misa: usize,
     now: u64,
 ) TreeScanResult {
-    var res = TreeScanResult{};
-    var it = tree.findMin();
-    while (it) |node| {
-        const next_it = tree.findNext(node);
-        const vc = node.contents;
-        const cur_st =
-            @atomicLoad(vcore.VirtualCoreState, &vc.state, .acquire);
-        const g_st =
-            @atomicLoad(guest.GuestState, &vc.guest.state, .acquire);
-        if (cur_st == .stopped or g_st != .valid) {
-            @atomicStore(vcore.VirtualCoreState, &vc.state, .stopped, .seq_cst);
-            tree.remove(node);
-            vc.setInRunTree(false);
-            if (count_opt) |cnt| decrementRunCount(cnt);
-            @atomicStore(u64, &vc.runqueue_entered_at, 0, .release);
-            @atomicStore(usize, &vc.queued_cpu_id, vcore.NO_CPU, .release);
-            @atomicStore(bool, &vc.is_queued, false, .release);
-            it = next_it;
-            continue;
-        }
-        if (canRunOnCpu(vc, pc, misa)) {
-            if (res.any_node == null) res.any_node = node;
-            if (isWithinPcpuQuota(vc.guest, now)) {
-                res.uq_node = node;
-                break;
-            }
-        }
-        it = next_it;
-    }
-    return res;
+    return scanRunTreeWith(ProdQuotaOps, tree, count_opt, pc, misa, now);
 }
 
-fn accumulatePcoreCounts(ctx: *riscv.CpuContext, counts: *VcpuCounts) void {
-    if (ctx.loadActiveVcore() != null) {
-        counts.running += 1;
-    }
-    const run_lock = pcore.getRunLock(ctx);
-    const rf = run_lock.lock();
-    counts.waiting += @atomicLoad(usize, &ctx.run_queue_count, .acquire);
-    run_lock.unlock(rf);
-
-    const bf = ctx.blocked_lock.lock();
-    counts.sleeping += ctx.blocked_queue.count();
-    ctx.blocked_lock.unlock(bf);
-}
-
-/// Collects running, local waiting, and sleeping vCPU counts across harts.
-/// Snapshots dynamic pCore pointers in bounded batches under `table_lock` so
-/// `run_lock` and `blocked_lock` are never acquired beneath `table_lock`.
 pub fn collectVcpuCounts(global_waiting: usize) VcpuCounts {
-    var counts = VcpuCounts{
-        .running = 0,
-        .waiting = global_waiting,
-        .sleeping = 0,
-    };
-    for (&pcore.core_table) |*row| {
-        if (row.static_ptr) |ctx| accumulatePcoreCounts(ctx, &counts);
-    }
-    var batch: [64]*riscv.CpuContext = undefined;
-    for (&pcore.core_table) |*row| {
-        var skip: usize = 0;
-        while (true) {
-            var batch_len: usize = 0;
-            var has_more = false;
-            {
-                const tf = pcore.table_lock.lock();
-                defer pcore.table_lock.unlock(tf);
-                var cur = row.dynamic_head;
-                var idx: usize = 0;
-                while (cur) |node| : ({
-                    cur = node.next;
-                    idx += 1;
-                }) {
-                    if (idx < skip) continue;
-                    if (batch_len < batch.len) {
-                        batch[batch_len] = &node.context;
-                        batch_len += 1;
-                    } else {
-                        has_more = true;
-                        break;
-                    }
-                }
-            }
-            for (batch[0..batch_len]) |ctx| {
-                accumulatePcoreCounts(ctx, &counts);
-            }
-            if (!has_more or batch_len == 0) break;
-            skip += batch_len;
-        }
-    }
-    return counts;
+    return collectVcpuCountsWith(ProdQuotaOps, global_waiting);
 }
-
-pub const NICE_0_WEIGHT: u64 = vcore.WEIGHT_NORMAL;
-pub const MIN_RUNTIME_DELTA: u64 = budget.MIN_RUNTIME_DELTA;
-pub const PCPU_WINDOW_TICKS: u64 = budget.PCPU_WINDOW_TICKS;
-pub const FULL_SHARE_BP: u64 = budget.FULL_SHARE_BP;
-pub const MIN_SHARE_BP: u64 = budget.MIN_SHARE_BP;
 
 /// Computes the multiplicative pCPU share granted to `g` and its subtree
-/// in basis points (`10,000` = 100%). For example:
-/// Root (100%) -> Child (50%) -> Grandchild (25%) = `1,250` bp (12.5%).
-pub fn effectiveSubtreeShareBp(g: *const guest.Guest) u64 {
+/// in basis points (`10,000` = 100%).
+pub fn effectiveSubtreeShareBpWith(
+    comptime Ops: type,
+    g: Ops.GuestConstPtr,
+) u64 {
     var share_bp: u64 = FULL_SHARE_BP;
-    var cur_owned: ?*guest.Guest = null;
-    defer if (cur_owned) |p| p.releaseRef();
-    var cur: ?*const guest.Guest = g;
+    var cur_owned: ?Ops.GuestPtr = null;
+    defer if (cur_owned) |p| Ops.releaseGuestRef(p);
+    var cur: ?Ops.GuestConstPtr = g;
     var hops: usize = 0;
     while (cur) |node| : (hops += 1) {
-        if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
-        const raw_pct = @atomicLoad(u32, &node.quotas.pcpu_quota_pct, .acquire);
+        if (hops >= MAX_TREE_DEPTH) break;
+        const raw_pct = Ops.loadPcpuQuotaPct(node);
         share_bp = budget.subtreeShareHop(share_bp, raw_pct);
-        const next = node.acquireParent();
-        if (cur_owned) |prev| prev.releaseRef();
+        const next = Ops.acquireParentConst(node);
+        if (cur_owned) |prev| Ops.releaseGuestRef(prev);
         cur_owned = next;
         cur = next;
     }
     return budget.finalizeSubtreeShareBp(share_bp);
 }
 
+pub fn effectiveSubtreeShareBp(g: *const guest.Guest) u64 {
+    return effectiveSubtreeShareBpWith(ProdQuotaOps, g);
+}
+
 /// Computes the effective pCPU share retained by `g`'s own vCores after
 /// subtracting the percentage delegated to `g`'s direct children.
-pub fn effectiveSelfShareBp(g: *const guest.Guest) u64 {
+pub fn effectiveSelfShareBpWith(
+    comptime Ops: type,
+    g: Ops.GuestConstPtr,
+) u64 {
     const pcpu = guest.quota_mod.pcpu_mod;
     return pcpu.effectiveSelfShareBp(
-        effectiveSubtreeShareBp(g),
-        @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire),
-        @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire),
+        effectiveSubtreeShareBpWith(Ops, g),
+        Ops.loadPcpuQuotaPct(g),
+        Ops.loadDelegatedPcpuPct(g),
     );
 }
 
-fn syncGuestWindow(g: *guest.Guest, cur_win: u64) void {
-    const old_win = @atomicLoad(u64, &g.quotas.window_id, .acquire);
-    if (old_win != cur_win) {
+pub fn effectiveSelfShareBp(g: *const guest.Guest) u64 {
+    return effectiveSelfShareBpWith(ProdQuotaOps, g);
+}
+
+fn syncGuestWindowWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    cur_win: u64,
+) void {
+    const win_ptr = Ops.windowIdPtr(g);
+    const old_win = @atomicLoad(u64, win_ptr, .acquire);
+    if (cur_win > old_win) {
         if (@cmpxchgStrong(
             u64,
-            &g.quotas.window_id,
+            win_ptr,
             old_win,
             cur_win,
             .acq_rel,
             .acquire,
         ) == null) {
-            @atomicStore(u64, &g.quotas.window_ticks_used, 0, .release);
-            @atomicStore(u64, &g.quotas.subtree_window_ticks_used, 0, .release);
+            @atomicStore(u64, Ops.windowTicksUsedPtr(g), 0, .release);
+            @atomicStore(u64, Ops.subtreeTicksUsedPtr(g), 0, .release);
         }
     }
 }
 
-fn noteThrottledWindow(g: *guest.Guest, cur_win: u64) void {
-    const prev = @atomicLoad(u64, &g.quotas.throttled_window_id, .acquire);
-    if (prev == cur_win) return;
+fn noteThrottledWindowWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    cur_win: u64,
+) void {
+    const tid_ptr = Ops.throttledWindowIdPtr(g);
+    const prev = @atomicLoad(u64, tid_ptr, .acquire);
+    if (prev != std.math.maxInt(u64) and cur_win <= prev) return;
     if (@cmpxchgStrong(
         u64,
-        &g.quotas.throttled_window_id,
+        tid_ptr,
         prev,
         cur_win,
         .acq_rel,
         .acquire,
     ) == null) {
-        _ = @atomicRmw(u32, &g.quotas.throttled_windows, .Add, 1, .monotonic);
+        _ = @atomicRmw(u32, Ops.throttledWindowsPtr(g), .Add, 1, .monotonic);
     }
 }
 
 /// Accumulates runqueue wait ticks when a vCore is popped for dispatch.
-pub fn consumeRunqueueWait(vc: *vcore.VirtualCore, now: u64) void {
+pub fn consumeRunqueueWait(vc: anytype, now: u64) void {
     const rq_at = @atomicRmw(u64, &vc.runqueue_entered_at, .Xchg, 0, .acq_rel);
     const delta = budget.waitDelta(rq_at, now);
     if (delta > 0) {
@@ -227,86 +222,100 @@ pub fn consumeRunqueueWait(vc: *vcore.VirtualCore, now: u64) void {
 
 /// Returns true if `g` and every ancestor in its lineage are currently within
 /// their rolling window pCPU tick budgets.
-pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
+pub fn isWithinPcpuQuotaWith(
+    comptime Ops: type,
+    g: Ops.GuestPtr,
+    now: u64,
+) bool {
     const cur_win = budget.windowId(now);
-    syncGuestWindow(g, cur_win);
+    syncGuestWindowWith(Ops, g, cur_win);
 
-    // Unthrottled top-level guest with no delegated pCPU quota needs no
-    // ancestor or tick budget arithmetic.
     if (budget.isUnthrottledTopLevel(
-        g.hasParent(),
-        @atomicLoad(u32, &g.quotas.pcpu_quota_pct, .acquire),
-        @atomicLoad(u32, &g.quotas.delegated_pcpu_pct, .acquire),
+        Ops.hasParent(g),
+        Ops.loadPcpuQuotaPct(g),
+        Ops.loadDelegatedPcpuPct(g),
     )) {
         return true;
     }
 
-    const raw_cores: u64 = @intCast(pcore.countOnline());
+    const raw_cores: u64 = @intCast(Ops.onlineCoreCount());
     const total_win_ticks = budget.totalWindowTicks(raw_cores);
 
-    const self_share = effectiveSelfShareBp(g);
+    const self_share = effectiveSelfShareBpWith(Ops, g);
     const self_budget = budget.shareBudgetTicks(total_win_ticks, self_share);
-    const used = @atomicLoad(u64, &g.quotas.window_ticks_used, .acquire);
+    const used = @atomicLoad(u64, Ops.windowTicksUsedPtr(g), .acquire);
     if (!budget.isWithinBudget(used, self_budget)) {
-        noteThrottledWindow(g, cur_win);
+        noteThrottledWindowWith(Ops, g, cur_win);
         return false;
     }
 
-    var cur_owned: ?*guest.Guest = null;
-    defer if (cur_owned) |p| p.releaseRef();
-    var cur: ?*guest.Guest = g;
+    var cur_owned: ?Ops.GuestPtr = null;
+    defer if (cur_owned) |p| Ops.releaseGuestRef(p);
+    var cur: ?Ops.GuestPtr = g;
     var hops: usize = 0;
     while (cur) |node| : (hops += 1) {
-        if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
-        syncGuestWindow(node, cur_win);
-        const sub_share = effectiveSubtreeShareBp(node);
+        if (hops >= MAX_TREE_DEPTH) break;
+        syncGuestWindowWith(Ops, node, cur_win);
+        const sub_share = effectiveSubtreeShareBpWith(Ops, node);
         const sub_budget = budget.shareBudgetTicks(total_win_ticks, sub_share);
         const sub_used =
-            @atomicLoad(u64, &node.quotas.subtree_window_ticks_used, .acquire);
+            @atomicLoad(u64, Ops.subtreeTicksUsedPtr(node), .acquire);
         if (!budget.isWithinBudget(sub_used, sub_budget)) {
-            noteThrottledWindow(g, cur_win);
+            noteThrottledWindowWith(Ops, g, cur_win);
             return false;
         }
-        const next = node.acquireParent();
-        if (cur_owned) |prev| prev.releaseRef();
+        const next = Ops.acquireParentMut(node);
+        if (cur_owned) |prev| Ops.releaseGuestRef(prev);
         cur_owned = next;
         cur = next;
     }
     return true;
 }
 
-pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
-    const now = riscv.readTime();
-    const last_disp = @atomicLoad(u64, &vc.last_dispatched_time, .monotonic);
+pub fn isWithinPcpuQuota(g: *guest.Guest, now: u64) bool {
+    return isWithinPcpuQuotaWith(ProdQuotaOps, g, now);
+}
+
+pub fn recordActiveRuntimeWith(comptime Ops: type, vc: Ops.VCorePtr) u64 {
+    const now = Ops.readTime();
+    const disp_ptr = Ops.vcLastDispatchedPtr(vc);
+    const last_disp = @atomicLoad(u64, disp_ptr, .monotonic);
     if (last_disp > 0 and now > last_disp) {
         const elapsed = budget.activeDelta(last_disp, now);
-        _ = @atomicRmw(u64, &vc.active_ticks, .Add, elapsed, .monotonic);
-        @atomicStore(u64, &vc.last_dispatched_time, now, .monotonic);
-        const cur_win = budget.windowId(now);
-        syncGuestWindow(vc.guest, cur_win);
         _ = @atomicRmw(
             u64,
-            &vc.guest.quotas.window_ticks_used,
+            Ops.vcActiveTicksPtr(vc),
             .Add,
             elapsed,
             .monotonic,
         );
-        var cur_owned: ?*guest.Guest = null;
-        defer if (cur_owned) |p| p.releaseRef();
-        var cur: ?*guest.Guest = vc.guest;
+        @atomicStore(u64, disp_ptr, now, .monotonic);
+        const cur_win = budget.windowId(now);
+        const g = Ops.vcGuest(vc);
+        syncGuestWindowWith(Ops, g, cur_win);
+        _ = @atomicRmw(
+            u64,
+            Ops.windowTicksUsedPtr(g),
+            .Add,
+            elapsed,
+            .monotonic,
+        );
+        var cur_owned: ?Ops.GuestPtr = null;
+        defer if (cur_owned) |p| Ops.releaseGuestRef(p);
+        var cur: ?Ops.GuestPtr = g;
         var hops: usize = 0;
         while (cur) |node| : (hops += 1) {
-            if (hops >= guest.quota_mod.accounting_mod.MAX_TREE_DEPTH) break;
-            syncGuestWindow(node, cur_win);
+            if (hops >= MAX_TREE_DEPTH) break;
+            syncGuestWindowWith(Ops, node, cur_win);
             _ = @atomicRmw(
                 u64,
-                &node.quotas.subtree_window_ticks_used,
+                Ops.subtreeTicksUsedPtr(node),
                 .Add,
                 elapsed,
                 .monotonic,
             );
-            const next = node.acquireParent();
-            if (cur_owned) |prev| prev.releaseRef();
+            const next = Ops.acquireParentMut(node);
+            if (cur_owned) |prev| Ops.releaseGuestRef(prev);
             cur_owned = next;
             cur = next;
         }
@@ -315,19 +324,26 @@ pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
     return MIN_RUNTIME_DELTA;
 }
 
-pub fn accountRuntime(
-    vc: *vcore.VirtualCore,
+pub fn recordActiveRuntime(vc: *vcore.VirtualCore) u64 {
+    return recordActiveRuntimeWith(ProdQuotaOps, vc);
+}
+
+pub fn accountRuntimeWith(
+    comptime Ops: type,
+    vc: Ops.VCorePtr,
     min_vruntime: *const std.atomic.Value(u64),
 ) void {
-    const actual_time = recordActiveRuntime(vc);
-    const share_bp = effectiveSelfShareBp(vc.guest);
+    const actual_time = recordActiveRuntimeWith(Ops, vc);
+    const g = Ops.vcGuestConst(vc);
+    const share_bp = effectiveSelfShareBpWith(Ops, g);
     const eff_weight = budget.effectiveWeight(
-        vc.weight,
+        Ops.vcWeight(vc),
         NICE_0_WEIGHT,
         share_bp,
-        vc.guest.getVcoreCount(),
+        Ops.guestVcoreCount(g),
     );
-    const prev_vr = @atomicLoad(u64, &vc.vruntime, .monotonic);
+    const vr_ptr = Ops.vcVruntimePtr(vc);
+    const prev_vr = @atomicLoad(u64, vr_ptr, .monotonic);
     const next_vr = budget.advanceVruntime(
         prev_vr,
         actual_time,
@@ -336,164 +352,19 @@ pub fn accountRuntime(
         min_vruntime.load(.monotonic),
         riscv.TIMESLICE_TICKS,
     );
-    @atomicStore(u64, &vc.vruntime, next_vr, .release);
+    @atomicStore(u64, vr_ptr, next_vr, .release);
 }
 
-test "scheduler quota: multiplicative subtree shares and SMP rolling budget" {
+pub fn accountRuntime(
+    vc: *vcore.VirtualCore,
+    min_vruntime: *const std.atomic.Value(u64),
+) void {
+    accountRuntimeWith(ProdQuotaOps, vc, min_vruntime);
+}
+
+test "scheduler/quota module declarations" {
     _ = budget;
+    _ = scan;
+    _ = @import("quota/tests.zig");
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    riscv.initMockHardware();
-    pcore.resetForTest();
-    defer pcore.resetForTest();
-    scheduler.init();
-    scheduler.initCpu();
-    guest.quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(testing.allocator, 128);
-    defer phys_test.deinit();
-    const root = try guest.createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer root.deinit();
-    const child = try root.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    try root.setQuota(.{
-        .target_cid = child.local_cid,
-        .max_ram_pages = 64,
-        .pcpu_quota_pct = 50,
-    });
-    const gchild = try child.createChild(false, .riscv64, 1);
-    defer gchild.deinit();
-    try child.setQuota(.{
-        .target_cid = gchild.local_cid,
-        .max_ram_pages = 32,
-        .pcpu_quota_pct = 25,
-    });
-
-    try testing.expectEqual(@as(u64, 1250), effectiveSubtreeShareBp(gchild));
-    try testing.expectEqual(@as(u64, 1250), effectiveSelfShareBp(gchild));
-    try testing.expectEqual(@as(u64, 3750), effectiveSelfShareBp(child));
-    try testing.expectEqual(@as(u64, 5000), effectiveSelfShareBp(root));
-
-    // Verify online_core_count scales rolling-window pCPU budgets across SMP.
-    pcore.online_core_count.store(1, .release);
-    @atomicStore(u64, &child.quotas.window_id, 0, .release);
-    @atomicStore(
-        u64,
-        &child.quotas.window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-    @atomicStore(
-        u64,
-        &child.quotas.subtree_window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-    try testing.expect(!isWithinPcpuQuota(child, 0));
-    // 37.5% of 4 cores = 300k ticks > 200k ticks used.
-    pcore.online_core_count.store(4, .release);
-    try testing.expect(isWithinPcpuQuota(child, 0));
-    try testing.expectEqual(@as(u32, 1), child.quotas.throttled_windows);
-
-    // Runqueue wait accounting consumes timestamp once and accumulates ticks.
-    var wait_vc = vcore.VirtualCore.init(9, child, 0, 0, .normal);
-    @atomicStore(u64, &wait_vc.runqueue_entered_at, 1_000, .release);
-    consumeRunqueueWait(&wait_vc, 3_500);
-    consumeRunqueueWait(&wait_vc, 5_000);
-    try testing.expectEqual(@as(u64, 2_500), wait_vc.wait_ticks);
-}
-
-test "scheduler red-black tree vruntime ordering, dequeue, and fallback" {
-    const testing = std.testing;
-    riscv.initMockHardware();
-    pcore.resetForTest();
-    defer pcore.resetForTest();
-    scheduler.init();
-    scheduler.initCpu();
-    guest.quota_mod.resetGuestManagerForTest();
-
-    var phys_test = try physmem.initForTest(testing.allocator, 128);
-    defer phys_test.deinit();
-    const root = try guest.createGuest(
-        testing.allocator,
-        true,
-        true,
-        null,
-        0,
-        0,
-        0,
-        .riscv64,
-    );
-    defer root.deinit();
-    const child = try root.createChild(false, .riscv64, 1);
-    defer child.deinit();
-    try root.setQuota(.{
-        .target_cid = child.local_cid,
-        .max_ram_pages = 64,
-        .pcpu_quota_pct = 50,
-    });
-
-    pcore.online_core_count.store(1, .release);
-    @atomicStore(u64, &child.quotas.window_id, 0, .release);
-    @atomicStore(
-        u64,
-        &child.quotas.window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-    @atomicStore(
-        u64,
-        &child.quotas.subtree_window_ticks_used,
-        PCPU_WINDOW_TICKS,
-        .release,
-    );
-
-    // Child is over-quota; root (vc1) is dispatched first, then work-conserving
-    // fallback dispatches child (vc2).
-    var vc1 = vcore.VirtualCore.init(1, root, 0, 0, .normal);
-    var vc2 = vcore.VirtualCore.init(2, child, 0, 0, .normal);
-    var vc3 = vcore.VirtualCore.init(3, root, 0, 0, .normal);
-    vc1.vruntime = 100;
-    vc2.vruntime = 50;
-    vc3.vruntime = 25;
-    vc1.setState(.ready);
-    vc2.setState(.ready);
-    vc3.setState(.ready);
-    scheduler.queue(&vc1);
-    scheduler.queue(&vc2);
-    scheduler.queue(&vc3);
-    scheduler.dequeue(&vc3);
-    try testing.expect(!vc3.is_queued and !vc3.isInRunTree());
-    try testing.expectEqual(
-        @as(usize, 1),
-        (scheduler.pickNext() orelse unreachable).id,
-    );
-    try testing.expectEqual(
-        @as(usize, 2),
-        (scheduler.pickNext() orelse unreachable).id,
-    );
-    try testing.expect(scheduler.pickNext() == null);
-
-    // Concurrent WFI wake while running_cpu_id is still set must not drop wake:
-    // queue() returns early while running, then descheduleActive() requeues vc.
-    pcore.this().storeActiveVcore(&vc2);
-    vc2.setRunningCpu(pcore.this().cpu_core_id);
-    vc2.setState(.blocked);
-    @atomicStore(bool, &vc2.wfi_blocked, true, .seq_cst);
-    try testing.expect(vc2.tryWake());
-    scheduler.queue(&vc2);
-    try testing.expect(!vc2.is_queued);
-    scheduler.descheduleActive(pcore.this(), &vc2);
-    try testing.expect(vc2.is_queued and vc2.isInRunTree());
-    try testing.expectEqual(@as(?usize, null), vc2.getRunningCpu());
-    scheduler.dequeue(&vc2);
 }

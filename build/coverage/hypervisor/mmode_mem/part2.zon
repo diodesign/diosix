@@ -397,17 +397,109 @@
     },
     .{
         .path = "hypervisor/core/pcore.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Physical CPU core descriptor and per-core state management deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-pcore-static",
+            "mmode-pcore-rollback",
+            "mmode-pcore-toctou",
+            "mmode-pcore-dynamic",
+            "mmode-pcore-heap",
+        },
+        .covered_fns = .{
+            "getRunLock",
+            "getRunTree",
+            "getTlbAckGen",
+            "setDynamicHeapReady",
+            "isDynamicHeapReady",
+            "registerStaticCore",
+            "registerDynamicCoreWith",
+            "this",
+            "current",
+            "fromId",
+            "hasKnownHartIdLockFree",
+            "fromHartId",
+            "isHostTp",
+            "countOnline",
+            "getHeapStats",
+            "getTotalFreeHeapBytes",
+            "deinitDynamicCoresWith",
+            "deinitDynamicCores",
+            "resetForTest",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "registerDynamicCore",
+                .reason = "Thin ProdDynOps wrapper calling proved registerDynamicCoreWith",
+            },
+        },
+        .boundary_fns = .{
+            .{
+                .name = "hw_run_vcore",
+                .boundary_id = "BOUNDARY-ASM-HW",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/pcore/dispatch.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Physical core inter-processor interrupt signaling, parking, and context switching deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-pcore-dispatch-ipi",
+            "mmode-pcore-dispatch-shootdown",
+        },
+        .covered_fns = .{
+            "resetTestIpiCounters",
+            "sendIpiToCpuWith",
+            "broadcastIpiWith",
+            "acknowledgeCoreShootdownWith",
+            "acknowledgeCoreShootdownChecked",
+            "acknowledgeCoreShootdown",
+            "serviceLocalStage2Shootdown",
+            "serviceLocalStage2ShootdownChecked",
+            "invalidateRemoteStage2TlbsWith",
+            "invalidateRemoteStage2Tlbs",
+            "hasIdleOtherCoreWith",
+            "wakeIdleCoresWith",
+            "parkOtherCoresWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "sendIpiToCpu",
+                .reason = "Thin ProdDispatchOps wrapper calling proved sendIpiToCpuWith",
+            },
+            .{
+                .name = "broadcastIpi",
+                .reason = "Thin ProdDispatchOps wrapper calling proved broadcastIpiWith",
+            },
+            .{
+                .name = "hasIdleOtherCore",
+                .reason = "Thin ProdDispatchOps wrapper calling proved hasIdleOtherCoreWith",
+            },
+            .{
+                .name = "wakeIdleCores",
+                .reason = "Thin ProdDispatchOps wrapper calling proved wakeIdleCoresWith",
+            },
+            .{
+                .name = "parkOtherCores",
+                .reason = "Thin ProdDispatchOps wrapper calling proved parkOtherCoresWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/pcore/dispatch/switch.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-pcore-dispatch-switch",
+        },
+        .covered_fns = .{
+            "buildHModePmpShield",
+            "contextSwitchWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "contextSwitch",
+                .reason = "Thin ProdSwitchOps wrapper calling proved contextSwitchWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/pcore/tests.zig",
@@ -415,24 +507,219 @@
     },
     .{
         .path = "hypervisor/core/vcore.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Virtual CPU core context management and scheduling hooks deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vcore-init",
+            "mmode-vcore-ops",
+            "mmode-vcore-deinit",
+        },
+        .covered_fns = .{
+            "compareSchedulerVcores",
+            "VirtualCore.configureNativeStateRaw",
+            "VirtualCore.configureEmulatedCpuContext",
+            "VirtualCore.initRaw",
+            "VirtualCore.getState",
+            "VirtualCore.setState",
+            "VirtualCore.getRunningCpu",
+            "VirtualCore.setRunningCpu",
+            "VirtualCore.getBlockedCpu",
+            "VirtualCore.setBlockedCpu",
+            "VirtualCore.isInRunTree",
+            "VirtualCore.setInRunTree",
+            "VirtualCore.resetWith",
+            "VirtualCore.deinitWith",
+            "VirtualCore.requiredExtensions",
+            "VirtualCore.getNativeSiselect",
+            "VirtualCore.getNativeContext",
+            "VirtualCore.getNativeMachine",
+            "VirtualCore.getNativeGuestState",
+            "VirtualCore.getGuest",
+            "VirtualCore.drainPendingVseipWith",
+            "VirtualCore.servicePendingGuestFencesWith",
+            "VirtualCore.tryWakeWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "VirtualCore.configureNativeState",
+                .reason = "Thin Guest wrapper calling proved configureNativeStateRaw",
+            },
+            .{
+                .name = "VirtualCore.initChecked",
+                .reason = "Thin Guest wrapper calling proved initRaw",
+            },
+            .{
+                .name = "VirtualCore.init",
+                .reason = "Thin wrapper calling initChecked",
+            },
+            .{
+                .name = "VirtualCore.reset",
+                .reason = "Thin ProdVcoreOps wrapper calling proved resetWith",
+            },
+            .{
+                .name = "VirtualCore.deinit",
+                .reason = "Thin ProdVcoreOps wrapper calling proved deinitWith",
+            },
+            .{
+                .name = "VirtualCore.drainPendingVseip",
+                .reason = "Thin ProdVcoreOps wrapper calling proved drainPendingVseipWith",
+            },
+            .{
+                .name = "VirtualCore.servicePendingGuestFences",
+                .reason = "Thin ProdVcoreOps wrapper calling proved servicePendingGuestFencesWith",
+            },
+            .{
+                .name = "VirtualCore.tryWake",
+                .reason = "Thin ProdVcoreOps wrapper calling proved tryWakeWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/vcore/lifecycle.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-vcore-ops",
+            "mmode-vcore-deinit",
+        },
+        .covered_fns = .{
+            "resetWith",
+            "deinitWith",
+            "drainPendingVseipWith",
+            "servicePendingGuestFencesWith",
+            "tryWakeWith",
+        },
+    },
+    .{
+        .path = "hypervisor/core/vcore/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/scheduler.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Red-black tree virtual core scheduler with hierarchical CPU quota enforcement deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-scheduler-init",
+        },
+        .covered_fns = .{
+            "init",
+            "initCpu",
+            "getVcpuCounts",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "queue",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.enqueueWith",
+            },
+            .{
+                .name = "dequeue",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.dequeueWith",
+            },
+            .{
+                .name = "pickNext",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.pickNextWith",
+            },
+            .{
+                .name = "accountRuntime",
+                .reason = "Thin wrapper delegating to proved quota.accountRuntimeWith",
+            },
+            .{
+                .name = "descheduleActive",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.descheduleActiveWith",
+            },
+            .{
+                .name = "schedule",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.scheduleWith",
+            },
+            .{
+                .name = "yield",
+                .reason = "Thin ProdSchedOps wrapper calling proved engine.yieldWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/scheduler/engine.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-scheduler-seq",
+            "mmode-scheduler-pick-dual",
+            "mmode-scheduler-pick-local",
+            "mmode-scheduler-rollback",
+            "mmode-scheduler-schedule",
+            "mmode-scheduler-yield",
+        },
+        .covered_fns = .{
+            "enqueueWith",
+            "dequeueWith",
+            "pickNextWith",
+            "descheduleActiveWith",
+            "scheduleWith",
+            "yieldWith",
+        },
     },
     .{
         .path = "hypervisor/core/scheduler/quota.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Hierarchical CPU quota share calculation and rolling-window accounting deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sched-quota-lineage",
+            "mmode-sched-quota-runtime",
+            "mmode-sched-quota-shares",
+        },
+        .covered_fns = .{
+            "effectiveSubtreeShareBpWith",
+            "effectiveSelfShareBpWith",
+            "consumeRunqueueWait",
+            "isWithinPcpuQuotaWith",
+            "recordActiveRuntimeWith",
+            "accountRuntimeWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "scanRunTree",
+                .reason = "Thin ProdQuotaOps wrapper calling proved scanRunTreeWith",
+            },
+            .{
+                .name = "collectVcpuCounts",
+                .reason = "Thin ProdQuotaOps wrapper calling proved collectVcpuCountsWith",
+            },
+            .{
+                .name = "effectiveSubtreeShareBp",
+                .reason = "Thin ProdQuotaOps wrapper calling proved effectiveSubtreeShareBpWith",
+            },
+            .{
+                .name = "effectiveSelfShareBp",
+                .reason = "Thin ProdQuotaOps wrapper calling proved effectiveSelfShareBpWith",
+            },
+            .{
+                .name = "isWithinPcpuQuota",
+                .reason = "Thin ProdQuotaOps wrapper calling proved isWithinPcpuQuotaWith",
+            },
+            .{
+                .name = "recordActiveRuntime",
+                .reason = "Thin ProdQuotaOps wrapper calling proved recordActiveRuntimeWith",
+            },
+            .{
+                .name = "accountRuntime",
+                .reason = "Thin ProdQuotaOps wrapper calling proved accountRuntimeWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/scheduler/quota/scan.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-sched-quota-scan",
+            "mmode-sched-quota-counts",
+            "mmode-scheduler-pick-dual",
+            "mmode-scheduler-pick-local",
+        },
+        .covered_fns = .{
+            "decrementRunCount",
+            "canRunOnCpuWith",
+            "scanRunTreeWith",
+            "collectVcpuCountsWith",
+        },
+    },
+    .{
+        .path = "hypervisor/core/scheduler/quota/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "hypervisor/core/scheduler/quota/budget.zig",
@@ -457,7 +744,51 @@
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/pcore.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/pcore/rollback.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/pcore/dispatch/ipi.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/pcore/dispatch/switch.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/vcore.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/vcore/mock.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/scheduler.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/scheduler/env.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/scheduler/seq.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/scheduler/quota.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/scheduler/quota/scan.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/scheduler/quota/lineage.zig",
         .disposition = .proof_harness,
     },
 }

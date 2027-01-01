@@ -219,6 +219,7 @@
             "docs/development.md#formal-verification",
             "docs/security.md#formal-verification-and-assurance",
             "docs/build.md#formal-verification-requirements",
+            "docs/glossary.md",
             "docs/verification-roadmap.md",
         },
     },

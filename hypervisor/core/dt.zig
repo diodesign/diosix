@@ -81,6 +81,12 @@ pub const PropertyIterator = struct {
     }
 };
 
+fn dupeBytes(allocator: Allocator, src: []const u8) ![]u8 {
+    const dst = try allocator.alloc(u8, src.len);
+    @memmove(dst, src);
+    return dst;
+}
+
 pub const DeviceTree = struct {
     pub const max_path_depth = 32;
 
@@ -93,27 +99,41 @@ pub const DeviceTree = struct {
     reserved_capacity: usize,
     allocator: Allocator,
 
-    /// Creates a new empty device tree.
-    pub fn init(allocator: Allocator) !*DeviceTree {
+    /// Creates a new empty device tree with explicit initial capacities (>= 1).
+    pub fn initWithCaps(
+        allocator: Allocator,
+        node_cap: usize,
+        rsv_cap: usize,
+    ) !*DeviceTree {
+        const nc: usize = @max(1, node_cap);
+        const rc: usize = @max(1, rsv_cap);
         const dt = try allocator.create(DeviceTree);
         errdefer allocator.destroy(dt);
 
-        const nodes = try allocator.alloc(DeviceTreeNode, INIT_NODE_CAPACITY);
+        const nodes = try allocator.alloc(DeviceTreeNode, nc);
         errdefer allocator.free(nodes);
-        const reserved =
-            try allocator.alloc(ReservedMemoryEntry, INIT_RESERVED_CAPACITY);
+        const reserved = try allocator.alloc(ReservedMemoryEntry, rc);
         errdefer allocator.free(reserved);
         dt.* = .{
             .nodes = nodes,
             .node_count = 0,
-            .node_capacity = INIT_NODE_CAPACITY,
+            .node_capacity = nc,
             .boot_cpu_id = 0,
             .reserved_memory = reserved,
             .reserved_count = 0,
-            .reserved_capacity = INIT_RESERVED_CAPACITY,
+            .reserved_capacity = rc,
             .allocator = allocator,
         };
         return dt;
+    }
+
+    /// Creates a new empty device tree.
+    pub fn init(allocator: Allocator) !*DeviceTree {
+        return initWithCaps(
+            allocator,
+            INIT_NODE_CAPACITY,
+            INIT_RESERVED_CAPACITY,
+        );
     }
 
     /// Frees all nodes, properties, and the tree itself.
@@ -147,7 +167,7 @@ pub const DeviceTree = struct {
             const new_cap = try std.math.mul(usize, self.reserved_capacity, 2);
             const new_buf =
                 try self.allocator.alloc(ReservedMemoryEntry, new_cap);
-            @memcpy(
+            @memmove(
                 new_buf[0..self.reserved_count],
                 self.reserved_memory[0..self.reserved_count],
             );
@@ -206,7 +226,7 @@ pub const DeviceTree = struct {
         if (self.node_count < self.node_capacity) return;
         const new_cap = try std.math.mul(usize, self.node_capacity, 2);
         const new_buf = try self.allocator.alloc(DeviceTreeNode, new_cap);
-        @memcpy(new_buf[0..self.node_count], self.nodes[0..self.node_count]);
+        @memmove(new_buf[0..self.node_count], self.nodes[0..self.node_count]);
         self.allocator.free(self.nodes[0..self.node_capacity]);
         self.nodes = new_buf;
         self.node_capacity = new_cap;
@@ -223,8 +243,16 @@ pub const DeviceTree = struct {
         var owned_value = value;
         errdefer owned_value.deinitProp(self.allocator);
 
-        const node_idx = self.findNodeIndex(node_path) orelse blk: {
+        const node_idx = self.findNodeIndex(node_path) orelse {
             try self.ensureNodeCapacity();
+            const path = try dupeBytes(self.allocator, node_path);
+            errdefer self.allocator.free(path);
+            const props =
+                try self.allocator.alloc(PropertyEntry, INIT_PROP_CAPACITY);
+            errdefer self.allocator.free(props);
+            const name_copy = try dupeBytes(self.allocator, label);
+            errdefer self.allocator.free(name_copy);
+
             const pos = self.findInsertionPoint(node_path);
             if (self.node_count > pos) {
                 std.mem.copyBackwards(
@@ -233,18 +261,15 @@ pub const DeviceTree = struct {
                     self.nodes[pos..self.node_count],
                 );
             }
-            const path = try self.allocator.dupe(u8, node_path);
-            errdefer self.allocator.free(path);
-            const props =
-                try self.allocator.alloc(PropertyEntry, INIT_PROP_CAPACITY);
-            errdefer self.allocator.free(props);
+            props[0] = .{ .name = name_copy, .value = owned_value };
             self.nodes[pos] = .{
                 .path = path,
                 .props = props,
-                .prop_count = 0,
+                .prop_count = 1,
             };
+            owned_value = DeviceTreeProperty.empty;
             self.node_count += 1;
-            break :blk pos;
+            return;
         };
 
         const node = &self.nodes[node_idx];
@@ -255,10 +280,12 @@ pub const DeviceTree = struct {
             return;
         }
 
+        const name_copy = try dupeBytes(self.allocator, label);
+        errdefer self.allocator.free(name_copy);
         if (node.prop_count >= node.props.len) {
             const new_cap = try std.math.mul(usize, node.props.len, 2);
             const new_buf = try self.allocator.alloc(PropertyEntry, new_cap);
-            @memcpy(
+            @memmove(
                 new_buf[0..node.prop_count],
                 node.props[0..node.prop_count],
             );
@@ -266,7 +293,7 @@ pub const DeviceTree = struct {
             node.props = new_buf;
         }
         node.props[node.prop_count] = .{
-            .name = try self.allocator.dupe(u8, label),
+            .name = name_copy,
             .value = owned_value,
         };
         owned_value = DeviceTreeProperty.empty;
@@ -380,9 +407,11 @@ pub const DeviceTree = struct {
         const parent_path = try getParent(self.allocator, path);
         defer self.allocator.free(parent_path);
         const cells = self.getAddressSizeCells(parent_path);
-        if (data.len >= cells.address * 4) {
-            if (cells.address == 1) return @as(usize, readBeU32(data[0..4]));
-            if (cells.address == 2) return @intCast(readBeU64(data[0..8]));
+        if (cells.address == 1 and data.len >= 4) {
+            return @as(usize, readBeU32(data[0..4]));
+        }
+        if (cells.address == 2 and data.len >= 8) {
+            return @intCast(readBeU64(data[0..8]));
         }
         return null;
     }
@@ -415,85 +444,21 @@ pub const DeviceTree = struct {
 };
 
 pub fn getParent(allocator: Allocator, path: []const u8) ![]u8 {
-    if (path.len == 0) return allocator.dupe(u8, "/");
+    if (path.len == 0) return dupeBytes(allocator, "/");
     var last_sep: ?usize = null;
     for (0..path.len) |i| {
         if (path[i] == '/') last_sep = i;
     }
     if (last_sep) |idx| {
-        if (idx == 0) return allocator.dupe(u8, "/");
-        return allocator.dupe(u8, path[0..idx]);
+        if (idx == 0) return dupeBytes(allocator, "/");
+        return dupeBytes(allocator, path[0..idx]);
     }
-    return allocator.dupe(u8, "/");
+    return dupeBytes(allocator, "/");
 }
 
-test "device tree manipulation, iteration, and getParent" {
+test {
     _ = prop;
     _ = blob;
+    _ = @import("dt/tests.zig");
     std.testing.refAllDecls(@This());
-    const allocator = std.testing.allocator;
-    const dt = try DeviceTree.init(allocator);
-    defer dt.deinit();
-
-    const P = DeviceTreeProperty;
-    const cells = dt.getAddressSizeCells("/");
-    try std.testing.expectEqual(@as(usize, 2), cells.address);
-    try std.testing.expectEqual(@as(usize, 1), cells.size);
-
-    try dt.editProperty("/", "compatible", try P.fromText(allocator, "test"));
-    try dt.editProperty("/cpus", "#address-cells", try P.fromU32(allocator, 1));
-    try dt.editProperty("/cpus", "#size-cells", try P.fromU32(allocator, 0));
-    try dt.editProperty("/cpus/cpu@0", "reg", try P.fromU32(allocator, 0));
-    try dt.editProperty(
-        "/cpus/cpu@0",
-        "device_type",
-        try P.fromText(allocator, "cpu"),
-    );
-    try dt.editProperty(
-        "/cpus/cpu@0",
-        "mmu-type",
-        try P.fromText(allocator, "riscv,none"),
-    );
-    try dt.editProperty("/cpus/cpu@1", "reg", try P.fromU32(allocator, 1));
-    try dt.editProperty(
-        "/cpus/cpu@1",
-        "device_type",
-        try P.fromText(allocator, "cpu"),
-    );
-    try dt.editProperty(
-        "/cpus/cpu@2",
-        "device_type",
-        try P.fromText(allocator, "cpu"),
-    );
-    try dt.editProperty(
-        "/cpus/cpu@2",
-        "status",
-        try P.fromText(allocator, "disabled"),
-    );
-    try std.testing.expectEqual(@as(usize, 1), dt.countCpus());
-
-    var it = dt.iter("/cpus/cpu", 2);
-    var count: usize = 0;
-    while (it.next()) |_| count += 1;
-    try std.testing.expectEqual(@as(usize, 3), count);
-
-    try dt.editProperty("/cpus", "#address-cells", try P.fromU32(allocator, 2));
-    const updated = try dt.getProperty("/cpus", "#address-cells");
-    try std.testing.expectEqual(@as(u32, 2), try updated.asU32());
-
-    try std.testing.expect(dt.deleteProperty("/cpus", "#size-cells"));
-    try std.testing.expectError(
-        DeviceTreeError.NotFound,
-        dt.getProperty("/cpus", "#size-cells"),
-    );
-
-    dt.deleteNode("/cpus");
-    try std.testing.expect(!dt.nodeExists("/cpus"));
-
-    const p1 = try getParent(allocator, "/cpus/cpu@0");
-    defer allocator.free(p1);
-    try std.testing.expectEqualStrings("/cpus", p1);
-    const p2 = try getParent(allocator, "/cpus");
-    defer allocator.free(p2);
-    try std.testing.expectEqualStrings("/", p2);
 }

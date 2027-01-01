@@ -33,17 +33,39 @@
     },
     .{
         .path = "hypervisor/main.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode hypervisor entry point and primary initialization orchestration deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-main-dispatch",
+            "mmode-main-init",
+            "mmode-main-timer",
+        },
+        .covered_fns = .{
+            "computeDispatchTimer",
+            "initCoreWith",
+            "dispatchStepWith",
+            "handlePanicWith",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "mainEntry",
+                .reason = "Thin infinite-loop ProdMainOps entry wrapper calling proved initCoreWith and dispatchStepWith",
+            },
+            .{
+                .name = "panic",
+                .reason = "Thin infinite-halt ProdMainOps wrapper calling proved handlePanicWith",
+            },
+        },
     },
     .{
         .path = "hypervisor/core/metadata.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Compile-time build metadata symbols exported for hypervisor telemetry deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{"mmode-metadata"},
+        .covered_fns = .{
+            "isReproducibleMode",
+            "selectBuildUser",
+            "selectBuildHostname",
+            "isValidMetadataSlice",
+        },
     },
     .{
         .path = "hypervisor/core/status.zig",
@@ -91,6 +113,18 @@
         .path = "boot/hypervisor.conf",
         .disposition = .unverifiable_boundary,
         .boundary_id = "BOUNDARY-BUILD-CI",
+    },
+    .{
+        .path = "proofs/hypervisor/main.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/main/dispatch.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/metadata.zig",
+        .disposition = .proof_harness,
     },
     .{
         .path = "proofs/hypervisor/core/status.zig",
@@ -151,10 +185,39 @@
     },
     .{
         .path = "hypervisor/core/dt.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Structured device tree node representation and query engine deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-dt-cells",
+            "mmode-dt-cpus",
+            "mmode-dt-oom",
+            "mmode-dt-ops",
+            "mmode-dt-ops-node",
+            "mmode-dt-order",
+            "mmode-dt-prop-oom",
+            "mmode-dt-serialize-depth",
+        },
+        .covered_fns = .{
+            "NodeIterator.next",
+            "PropertyIterator.next",
+            "DeviceTree.initWithCaps",
+            "DeviceTree.init",
+            "DeviceTree.deinit",
+            "DeviceTree.setBootCpuId",
+            "DeviceTree.addReservedMemory",
+            "DeviceTree.comparePaths",
+            "DeviceTree.editProperty",
+            "DeviceTree.deleteProperty",
+            "DeviceTree.getProperty",
+            "DeviceTree.deleteNode",
+            "DeviceTree.nodeExists",
+            "DeviceTree.countCpus",
+            "DeviceTree.getAddressSizeCells",
+            "DeviceTree.readAddress",
+            "DeviceTree.iter",
+            "DeviceTree.propertyIter",
+            "DeviceTree.toBlob",
+            "getParent",
+        },
     },
     .{
         .path = "hypervisor/core/dt/blob.zig",
@@ -246,10 +309,23 @@
     },
     .{
         .path = "hypervisor/core/dt/serialize.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "Device tree binary blob serializer deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-dt-serialize-adv",
+            "mmode-dt-serialize-depth",
+            "mmode-dt-serialize-oom",
+            "mmode-dt-serialize-wire",
+        },
+        .covered_fns = .{
+            "parsePathComponents",
+            "validatePropName",
+            "serializeToBlobWithCaps",
+            "serializeToBlob",
+        },
+    },
+    .{
+        .path = "hypervisor/core/dt/tests.zig",
+        .disposition = .test_or_support,
     },
     .{
         .path = "proofs/hypervisor/hardware/native/discovery.zig",
@@ -260,7 +336,27 @@
         .disposition = .proof_harness,
     },
     .{
+        .path = "proofs/hypervisor/core/dt.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/dt/ops.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/dt/ops/alloc.zig",
+        .disposition = .proof_harness,
+    },
+    .{
         .path = "proofs/hypervisor/core/dt/prop.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/dt/serialize.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/dt/serialize/alloc.zig",
         .disposition = .proof_harness,
     },
     .{

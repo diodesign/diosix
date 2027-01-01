@@ -11,7 +11,10 @@ const atomic = @import("atomic.zig");
 
 pub const TABLE_ROWS: usize = 32;
 pub const MAX_SYSTEM_CORES: usize = 4096;
-pub const DYNAMIC_CORE_STACK_SIZE: usize = 64 * 1024;
+pub const DYNAMIC_CORE_STACK_SIZE: usize = if (hal.backend == .proof)
+    64
+else
+    64 * 1024;
 pub const DYNAMIC_CORE_HEAP_SIZE: usize = 128 * 1024;
 pub const TP_REQUIRED_ALIGNMENT: usize = 16;
 
@@ -69,6 +72,64 @@ var dynamic_hart_bits: [MAX_SYSTEM_CORES / 64]std.atomic.Value(u64) =
     @splat(std.atomic.Value(u64).init(0));
 pub const dispatch = @import("pcore/dispatch.zig");
 
+fn incOnlineCountSaturating() void {
+    if (comptime hal.backend == .proof) {
+        const cur = online_core_count.load(.acquire);
+        if (cur < std.math.maxInt(usize)) {
+            online_core_count.store(cur + 1, .release);
+        }
+        return;
+    }
+    var cur = online_core_count.load(.acquire);
+    while (cur < std.math.maxInt(usize)) {
+        if (online_core_count.cmpxchgStrong(
+            cur,
+            cur + 1,
+            .acq_rel,
+            .acquire,
+        )) |obs| {
+            cur = obs;
+            continue;
+        }
+        return;
+    }
+}
+
+fn subOnlineCountSaturating(removed: usize) void {
+    if (comptime hal.backend == .proof) {
+        const cur = online_core_count.load(.acquire);
+        if (cur > 0) online_core_count.store(cur -| removed, .release);
+        return;
+    }
+    var cur = online_core_count.load(.acquire);
+    while (cur > 0) {
+        const next = cur -| removed;
+        if (online_core_count.cmpxchgStrong(
+            cur,
+            next,
+            .acq_rel,
+            .acquire,
+        )) |obs| {
+            cur = obs;
+            continue;
+        }
+        return;
+    }
+}
+
+fn hasDuplicateCoreLocked(id: usize, hart_id: usize) bool {
+    for (&core_table) |*row| {
+        if (row.static_ptr) |ctx| {
+            if (ctx.hardware_hart_id == hart_id) return true;
+        }
+        var cur = row.dynamic_head;
+        while (cur) |c| : (cur = c.next) {
+            if (c.id == id or c.hart_id == hart_id) return true;
+        }
+    }
+    return false;
+}
+
 pub fn getRunLock(ctx: *riscv.CpuContext) *atomic.SpinLock {
     if (ctx.cpu_core_id < TABLE_ROWS) {
         return &static_run_locks[ctx.cpu_core_id];
@@ -116,29 +177,71 @@ pub fn registerStaticCore(
     static_tlb_ack_gen[id].store(tlb_shootdown_gen.load(.acquire), .release);
     const was_null = (core_table[id].static_ptr == null);
     core_table[id].static_ptr = ctx;
-    if (was_null) _ = online_core_count.fetchAdd(1, .release);
+    if (was_null) incOnlineCountSaturating();
 }
 
-pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
+const ProdDynOps = struct {
+    pub fn hasAllocator() bool {
+        return global_allocator != null;
+    }
+    pub fn allocHeap() ![]u8 {
+        const allocator = global_allocator orelse return error.HeapNotReady;
+        return allocator.alloc(u8, DYNAMIC_CORE_HEAP_SIZE);
+    }
+    pub fn freeHeap(heap_mem: []u8) void {
+        if (global_allocator) |allocator| {
+            if (heap_mem.len > 0) allocator.free(heap_mem);
+        }
+    }
+    pub fn createNode() !*DynamicCoreNode {
+        const allocator = global_allocator orelse return error.HeapNotReady;
+        const node = try allocator.create(DynamicCoreNode);
+        @memset(@as([*]u8, @ptrCast(node))[0..@sizeOf(DynamicCoreNode)], 0);
+        return node;
+    }
+    pub fn destroyNode(node: *DynamicCoreNode) void {
+        if (global_allocator) |allocator| allocator.destroy(node);
+    }
+    pub fn initNodeAllocator(
+        node: *DynamicCoreNode,
+        heap_mem: []u8,
+    ) !void {
+        try node.context.allocator.init(
+            @intFromPtr(heap_mem.ptr),
+            heap_mem.len,
+        );
+    }
+};
+
+/// Registers a dynamic physical core (`id` in `TABLE_ROWS..MAX_SYSTEM_CORES`)
+/// parameterized over allocation operations so CBMC verifies bounds, cross-
+/// bucket duplicate hart rejection, rollback on failure, and lock symmetry.
+pub fn registerDynamicCoreWith(
+    comptime Ops: type,
+    id: usize,
+    hart_id: usize,
+) !*riscv.CpuContext {
+    if (id < TABLE_ROWS) return error.InvalidCoreId;
     if (id >= MAX_SYSTEM_CORES) return error.ExceedsMaxCores;
-    const allocator = global_allocator orelse return error.HeapNotReady;
+    if (!Ops.hasAllocator()) return error.HeapNotReady;
     if (fromId(id) != null or fromHartId(hart_id) != null) {
         return error.AlreadyExists;
     }
 
     const bucket = id % TABLE_ROWS;
-    const heap_mem = try allocator.alloc(u8, DYNAMIC_CORE_HEAP_SIZE);
-    errdefer allocator.free(heap_mem);
+    const heap_mem = try Ops.allocHeap();
+    errdefer Ops.freeHeap(heap_mem);
 
-    const node = try allocator.create(DynamicCoreNode);
-    errdefer allocator.destroy(node);
-    @memset(@as([*]u8, @ptrCast(node))[0..@sizeOf(DynamicCoreNode)], 0);
+    const node = try Ops.createNode();
+    errdefer Ops.destroyNode(node);
+
     node.id = id;
     node.hart_id = hart_id;
     node.run_lock = atomic.SpinLock.init();
     node.run_tree.init();
     node.tlb_ack_gen.store(tlb_shootdown_gen.load(.acquire), .release);
     node.heap_mem = heap_mem;
+    node.next = null;
 
     node.context.cpu_core_id = id;
     node.context.hardware_hart_id = hart_id;
@@ -146,15 +249,12 @@ pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
     node.context.in_m_mode = true;
     node.context.is_parked = false;
     node.context.blocked_lock = atomic.SpinLock.init();
-    try node.context.allocator.init(@intFromPtr(heap_mem.ptr), heap_mem.len);
+    try Ops.initNodeAllocator(node, heap_mem);
 
     const flags = table_lock.lock();
     defer table_lock.unlock(flags);
 
-    var cur = core_table[bucket].dynamic_head;
-    while (cur) |c| : (cur = c.next) {
-        if (c.id == id or c.hart_id == hart_id) return error.AlreadyExists;
-    }
+    if (hasDuplicateCoreLocked(id, hart_id)) return error.AlreadyExists;
 
     node.next = core_table[bucket].dynamic_head;
     core_table[bucket].dynamic_head = node;
@@ -162,8 +262,12 @@ pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
         const bit = @as(u64, 1) << @intCast(hart_id % 64);
         _ = dynamic_hart_bits[hart_id / 64].fetchOr(bit, .release);
     }
-    _ = online_core_count.fetchAdd(1, .release);
+    incOnlineCountSaturating();
     return &node.context;
+}
+
+pub fn registerDynamicCore(id: usize, hart_id: usize) !*riscv.CpuContext {
+    return registerDynamicCoreWith(ProdDynOps, id, hart_id);
 }
 
 pub fn this() *riscv.CpuContext {
@@ -199,6 +303,17 @@ pub fn hasKnownHartIdLockFree(hart_id: usize) bool {
     return false;
 }
 
+fn findDynamicHartInRow(
+    row: *const TableRow,
+    hart_id: usize,
+) ?*riscv.CpuContext {
+    var cur = row.dynamic_head;
+    while (cur) |node| : (cur = node.next) {
+        if (node.hart_id == hart_id) return &node.context;
+    }
+    return null;
+}
+
 pub fn fromHartId(hart_id: usize) ?*riscv.CpuContext {
     for (&core_table) |*row| {
         if (row.static_ptr) |ctx| {
@@ -209,17 +324,13 @@ pub fn fromHartId(hart_id: usize) ?*riscv.CpuContext {
     defer table_lock.unlock(flags);
 
     for (&core_table) |*row| {
-        var cur = row.dynamic_head;
-        while (cur) |node| : (cur = node.next) {
-            if (node.hart_id == hart_id) return &node.context;
-        }
+        if (findDynamicHartInRow(row, hart_id)) |ctx| return ctx;
     }
     return null;
 }
 
 pub fn isHostTp(tp_val: usize) bool {
     if (tp_val == 0 or tp_val % TP_REQUIRED_ALIGNMENT != 0) return false;
-
     for (&core_table) |*row| {
         if (row.static_ptr) |ctx| {
             if (@intFromPtr(ctx) == tp_val) return true;
@@ -253,8 +364,8 @@ pub fn getHeapStats() HeapStats {
         if (row.static_ptr) |ctx| {
             const af = ctx.allocator.lock.lock();
             defer ctx.allocator.lock.unlock(af);
-            stats.inuse_bytes += ctx.allocator.inuse_size;
-            stats.free_bytes += ctx.allocator.free_size;
+            stats.inuse_bytes +|= ctx.allocator.inuse_size;
+            stats.free_bytes +|= ctx.allocator.free_size;
         }
     }
     const flags = table_lock.lock();
@@ -265,8 +376,8 @@ pub fn getHeapStats() HeapStats {
         while (cur) |node| : (cur = node.next) {
             const af = node.context.allocator.lock.lock();
             defer node.context.allocator.lock.unlock(af);
-            stats.inuse_bytes += node.context.allocator.inuse_size;
-            stats.free_bytes += node.context.allocator.free_size;
+            stats.inuse_bytes +|= node.context.allocator.inuse_size;
+            stats.free_bytes +|= node.context.allocator.free_size;
         }
     }
     return stats;
@@ -296,17 +407,18 @@ pub const wakeIdleCores = dispatch.wakeIdleCores;
 pub const parkOtherCores = dispatch.parkOtherCores;
 pub const contextSwitch = dispatch.contextSwitch;
 
-pub fn deinitDynamicCores() void {
+/// Frees all dynamic core nodes and clears dynamic hart bitmap using `Ops`.
+pub fn deinitDynamicCoresWith(comptime Ops: type) void {
     const flags = table_lock.lock();
     defer table_lock.unlock(flags);
     var removed: usize = 0;
-    if (global_allocator) |allocator| {
+    if (Ops.hasAllocator()) {
         for (&core_table) |*row| {
             var current_node = row.dynamic_head;
             while (current_node) |node| {
                 const next = node.next;
-                if (node.heap_mem.len > 0) allocator.free(node.heap_mem);
-                allocator.destroy(node);
+                Ops.freeHeap(node.heap_mem);
+                Ops.destroyNode(node);
                 removed += 1;
                 current_node = next;
             }
@@ -314,7 +426,11 @@ pub fn deinitDynamicCores() void {
         }
     }
     for (&dynamic_hart_bits) |*w| w.store(0, .release);
-    if (removed > 0) _ = online_core_count.fetchSub(removed, .release);
+    if (removed > 0) subOnlineCountSaturating(removed);
+}
+
+pub fn deinitDynamicCores() void {
+    deinitDynamicCoresWith(ProdDynOps);
 }
 
 pub fn resetForTest() void {
@@ -329,171 +445,8 @@ pub fn resetForTest() void {
     global_allocator = null;
 }
 
-fn initStaticTestCore(id: usize, hart_id: usize) void {
-    const ptr: [*]u8 = @ptrCast(&static_contexts[id]);
-    @memset(ptr[0..@sizeOf(riscv.CpuContext)], 0);
-    registerStaticCore(id, hart_id, &static_contexts[id]);
-}
-
-test "physical CPU: static cores 0..31 via Column 1 and online_core_count" {
+test "pcore module declarations" {
     _ = dispatch;
+    _ = @import("pcore/tests.zig");
     std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    resetForTest();
-    defer resetForTest();
-
-    try testing.expectEqual(@as(usize, 0), countOnline());
-    for (0..TABLE_ROWS) |id| initStaticTestCore(id, id * 10);
-
-    const core3 = fromId(3);
-    try testing.expectEqual(@as(usize, 3), core3.?.cpu_core_id);
-    try testing.expectEqual(@as(usize, 30), core3.?.hardware_hart_id);
-    try testing.expectEqual(&static_contexts[3], core3.?);
-
-    for (0..TABLE_ROWS) |id| {
-        const ctx = fromId(id);
-        try testing.expectEqual(id, ctx.?.cpu_core_id);
-        try testing.expectEqual(id * 10, ctx.?.hardware_hart_id);
-    }
-    try testing.expect(fromId(32) == null);
-    try testing.expectEqual(@as(usize, 32), countOnline());
-}
-
-test "physical CPU: dynamic core 38 allocates into bucket 6 and collisions" {
-    std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    resetForTest();
-    defer resetForTest();
-
-    initStaticTestCore(3, 300);
-    try testing.expect(!isDynamicHeapReady());
-    try testing.expectError(error.HeapNotReady, registerDynamicCore(38, 380));
-
-    setDynamicHeapReady(testing.allocator);
-    try testing.expect(isDynamicHeapReady());
-
-    const core38 = try registerDynamicCore(38, 380);
-    try testing.expectEqual(@as(usize, 38), core38.cpu_core_id);
-    try testing.expectEqual(@as(usize, 380), core38.hardware_hart_id);
-    try testing.expectEqual(@as(usize, 38), core_table[6].dynamic_head.?.id);
-
-    const core70 = try registerDynamicCore(70, 700);
-    try testing.expectEqual(core38, fromId(38).?);
-    try testing.expectEqual(core70, fromId(70).?);
-    try testing.expectEqual(core38, fromHartId(380).?);
-    try testing.expectEqual(core70, fromHartId(700).?);
-    try testing.expectEqual(@as(usize, 3), fromId(3).?.cpu_core_id);
-    try testing.expect(fromHartId(300) != null and fromHartId(999) == null);
-    try testing.expectEqual(@as(usize, 3), countOnline());
-}
-
-test "physical CPU: scaling up to 4096 cores dynamically" {
-    std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    resetForTest();
-    defer resetForTest();
-
-    setDynamicHeapReady(testing.allocator);
-    for (0..TABLE_ROWS) |id| initStaticTestCore(id, id + 1000);
-
-    const target_cores: usize = 512;
-    for (TABLE_ROWS..target_cores) |id| {
-        _ = try registerDynamicCore(id, id + 1000);
-    }
-    try testing.expectEqual(target_cores, countOnline());
-
-    for (0..target_cores) |check_id| {
-        const ctx = fromId(check_id);
-        try testing.expectEqual(check_id, ctx.?.cpu_core_id);
-        try testing.expectEqual(ctx.?, fromHartId(check_id + 1000).?);
-    }
-    try testing.expectError(
-        error.ExceedsMaxCores,
-        registerDynamicCore(MAX_SYSTEM_CORES, 9999),
-    );
-}
-
-test "physical CPU: isHostTp, sendIpiToCpu, duplicates, and parkOtherCores" {
-    std.testing.refAllDecls(@This());
-    const testing = std.testing;
-    resetForTest();
-    defer resetForTest();
-
-    setDynamicHeapReady(testing.allocator);
-    registerStaticCore(0, 100, riscv.getCPUContext());
-    initStaticTestCore(1, 10);
-    const dyn_ctx = try registerDynamicCore(40, 400);
-
-    try testing.expect(isHostTp(@intFromPtr(riscv.getCPUContext())));
-    try testing.expect(isHostTp(@intFromPtr(dyn_ctx)));
-    try testing.expect(!isHostTp(0) and !isHostTp(0x1234));
-    try testing.expect(!isHostTp(@intFromPtr(&static_contexts[1]) + 1));
-
-    sendIpiToCpu(0);
-    sendIpiToCpu(40);
-    sendIpiToCpu(999);
-
-    const err_dup = error.AlreadyExists;
-    try testing.expectError(err_dup, registerDynamicCore(40, 401));
-    try testing.expectError(err_dup, registerDynamicCore(41, 400));
-
-    static_contexts[1].is_parked = true;
-    dyn_ctx.is_parked = true;
-    parkOtherCores();
-    try testing.expect(host_stopping.load(.acquire));
-}
-
-test "DSX-006: non-H shootdown advances tlb_ack_gen and rejects raw dirty" {
-    const testing = std.testing;
-    riscv.initMockHardware();
-    resetForTest();
-    defer {
-        riscv.initMockHardware();
-        resetForTest();
-    }
-
-    hal.mock.state.misa = riscv.csr.MISA_MXL_64 | riscv.IsaExtension.gc;
-    try testing.expect(!riscv.hasHExtension());
-
-    registerStaticCore(0, 0, riscv.getCPUContext());
-    @memset(std.mem.asBytes(&static_contexts[1]), 0);
-    registerStaticCore(1, 1, &static_contexts[1]);
-
-    const Shared = struct {
-        gen_before: u64,
-        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        sf_before: usize,
-        acked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    };
-    var shared = Shared{
-        .gen_before = tlb_shootdown_gen.load(.acquire),
-        .sf_before = hal.mock.state.sfence_vma_count.load(.acquire),
-    };
-    const Worker = struct {
-        fn run(st: *Shared) void {
-            while (tlb_shootdown_gen.load(.acquire) <= st.gen_before) {
-                std.atomic.spinLoopHint();
-            }
-            // Clearing gstage_dirty prematurely must NOT release the barrier
-            // before tlb_ack_gen is updated after the fence retires.
-            _ = static_contexts[1].takeGstageDirty();
-            for (0..500) |_| std.atomic.spinLoopHint();
-            std.debug.assert(!st.returned.load(.acquire));
-            acknowledgeCoreShootdown(&static_contexts[1]);
-            st.acked.store(true, .release);
-        }
-    };
-    const thr = try std.Thread.spawn(.{}, Worker.run, .{&shared});
-    invalidateRemoteStage2Tlbs();
-    shared.returned.store(true, .release);
-    thr.join();
-
-    try testing.expect(shared.acked.load(.acquire));
-    try testing.expect(
-        hal.mock.state.sfence_vma_count.load(.acquire) > shared.sf_before,
-    );
-    try testing.expectEqual(
-        tlb_shootdown_gen.load(.acquire),
-        getTlbAckGen(&static_contexts[1]).load(.acquire),
-    );
 }

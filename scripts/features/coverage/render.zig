@@ -357,7 +357,9 @@ pub fn renderCoverageReport(
         \\This report tracks formal verification coverage across every file in
         \\Diosix, including the machine-mode (M-mode) hypervisor, shared
         \\application binary interface (ABI), supervisor-mode (S-mode) emulation
-        \\layer, root virtual machine (VM), and user-mode (U-mode) tools.
+        \\layer, root virtual machine (VM), and user-mode (U-mode) tools. See
+        \\the [Diosix glossary and concept index](glossary.md) for plain-English
+        \\definitions of verification terms and links to related guides.
         \\
         \\> [!NOTE]
         \\> Generated from [`{s}`]({s})

@@ -35,7 +35,7 @@ var test_boot_prep_done: if (hal.backend == .mock) u32 else u0 = 0;
 var test_dyn_boot_lock: if (hal.backend == .mock) u32 else u0 = 0;
 
 comptime {
-    if (!builtin.is_test) {
+    if (!builtin.is_test and hal.backend != .proof) {
         std.debug.assert(hal.backend == .native);
     }
     if (hal.backend == .mock) {
@@ -56,24 +56,192 @@ var dyn_slab_heap = alloc_mod.HeapAllocator{
     .inuse_size = 0,
 };
 
-/// Thread-safe entry point for the hypervisor.
-/// cpu_core_id: Sequential internal CPU ID (0..N-1) assigned in entry.s.
-/// fdt_paddr: Physical address of the host FDT/DTB blob (valid on CPU 0).
-pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
-    const hw_hartid = riscv.readMhartid();
+pub const DispatchAction = enum {
+    parked,
+    ran_native,
+    ran_emulated,
+    idled,
+};
+
+/// Computes the wraparound-safe next M-mode timer deadline before entering a
+/// native or emulated vCore. Never wraps past `maxInt(u64)` or arms a past
+/// deadline (`<= now`).
+pub fn computeDispatchTimer(
+    now: u64,
+    timer_scheduled: bool,
+    timer_target: u64,
+    is_emulated: bool,
+    emu_time_offset: u64,
+    sstc_enabled: bool,
+    vstimecmp: u64,
+) u64 {
+    var timeslice_target: u64 = now +| riscv.TIMESLICE_TICKS;
+    if (timer_scheduled) {
+        const host_target = if (is_emulated)
+            timer_target +| emu_time_offset
+        else
+            timer_target;
+        if (host_target > now and host_target < timeslice_target) {
+            timeslice_target = host_target;
+        }
+    }
+    if (!is_emulated and sstc_enabled) {
+        if (vstimecmp > now and
+            vstimecmp != 0 and
+            vstimecmp != riscv.TIMER_INFINITY and
+            vstimecmp < timeslice_target)
+        {
+            timeslice_target = vstimecmp;
+        }
+    }
+    return timeslice_target;
+}
+
+/// Parameterized per-hart initialization orchestration (cores 0..31 static slab
+/// and cores 32+ dynamic slab, boot CPU handoff, and gate release ordering).
+pub fn initCoreWith(
+    comptime Ops: type,
+    cpu_core_id: usize,
+    fdt_paddr: usize,
+) ?Ops.CpuHandle {
+    const hw_hartid = Ops.readMhartid();
     const is_boot_cpu = (cpu_core_id == 0);
 
     if (is_boot_cpu) {
-        _ = discovery.probe(fdt_paddr);
+        Ops.probeDiscovery(fdt_paddr);
     }
 
-    // Basic hardware/architectural setup.
-    hw_pmp_init();
+    Ops.pmpInit();
 
-    var cpu_ctx: *riscv.CpuContext = undefined;
+    var cpu_ctx: Ops.CpuHandle = undefined;
     if (cpu_core_id < pcore.TABLE_ROWS) {
-        // Cores 0..31: use contiguous static pre-allocated slab context.
-        cpu_ctx = riscv.getCPUContext();
+        cpu_ctx = Ops.prepareStaticContext(cpu_core_id, hw_hartid);
+        Ops.registerStaticCore(cpu_core_id, hw_hartid, cpu_ctx);
+        Ops.initStaticHeap(cpu_ctx) catch return null;
+    } else {
+        cpu_ctx = Ops.registerDynamicCore(cpu_core_id, hw_hartid) catch |e| {
+            Ops.releaseDynBootLock();
+            Ops.logDynAllocFailure(cpu_core_id, @errorName(e));
+            return null;
+        };
+        Ops.publishDynamicCoreTp(cpu_ctx);
+        Ops.releaseDynBootLock();
+    }
+
+    Ops.initXint();
+    Ops.initSchedulerCpu();
+
+    if (is_boot_cpu) {
+        Ops.clearHostStopping();
+        Ops.bootCpuInit(cpu_ctx, fdt_paddr) catch |err| {
+            Ops.logBootInitFailure(cpu_core_id, @errorName(err));
+            return null;
+        };
+
+        const dyn_reg = Ops.getDynSlabRegion();
+        const use_dyn_slab = dyn_reg.size > 0 and
+            Ops.tryInitDynSlabHeap(dyn_reg.base, dyn_reg.size);
+        Ops.setDynamicHeapReady(cpu_ctx, use_dyn_slab);
+        Ops.releaseBootPrepDone();
+    }
+
+    Ops.initCpuFeatures();
+    return cpu_ctx;
+}
+
+/// Executes one iteration of the M-mode dispatch loop: shutdown parking,
+/// scheduling, timer programming, native/emulated vCore entry, or WFI idle.
+pub fn dispatchStepWith(comptime Ops: type) DispatchAction {
+    if (Ops.isHostStopping()) {
+        Ops.clearLocalMsip();
+        Ops.writeMie(0);
+        Ops.markParked();
+        return .parked;
+    }
+
+    if (Ops.loadActiveVcore() == null) {
+        Ops.schedule();
+    }
+
+    if (Ops.loadActiveVcore()) |vc| {
+        const now = Ops.readTime();
+        Ops.maybeEmitStatus(now);
+        const timer_info = Ops.readVcoreTimerInfo(vc);
+        const target = computeDispatchTimer(
+            now,
+            timer_info.timer_scheduled,
+            timer_info.timer_target,
+            timer_info.is_emulated,
+            timer_info.emu_time_offset,
+            timer_info.sstc_enabled,
+            timer_info.vstimecmp,
+        );
+        Ops.setTimer(Ops.clampTimer(target));
+
+        if (!timer_info.is_emulated) {
+            Ops.syncNativeHgatp(vc);
+            Ops.clearLocalMsip();
+            Ops.serviceLocalStage2Shootdown();
+            Ops.drainPendingVseip(vc);
+            Ops.servicePendingGuestFences(vc);
+            Ops.restoreFpAndVectorState(vc);
+            Ops.setInMMode(false);
+            Ops.runNativeVcore(vc);
+            return .ran_native;
+        } else {
+            Ops.setInMMode(true);
+            Ops.setInEmulationRunner(true);
+            Ops.runEmulatedVcore(vc);
+            return .ran_emulated;
+        }
+    } else {
+        Ops.maybeEmitStatus(Ops.readTime());
+        Ops.setTimer(Ops.clampTimer(riscv.TIMER_INFINITY));
+        Ops.pause();
+        Ops.clearLocalMsipIfNonZero();
+        Ops.serviceLocalStage2Shootdown();
+        return .idled;
+    }
+}
+
+/// Crash-safe panic handler body: releases console locks strictly before
+/// formatting the panic diagnostic so panicking harts never self-deadlock.
+pub fn handlePanicWith(
+    comptime Ops: type,
+    message: []const u8,
+    return_address: ?usize,
+) void {
+    Ops.releaseLocksForCrash();
+    Ops.reportPanic(message, return_address orelse 0);
+}
+
+pub const VcoreTimerInfo = struct {
+    timer_scheduled: bool,
+    timer_target: u64,
+    is_emulated: bool,
+    emu_time_offset: u64,
+    sstc_enabled: bool,
+    vstimecmp: u64,
+};
+
+const ProdMainOps = struct {
+    pub const CpuHandle = *riscv.CpuContext;
+    pub const VcoreHandle = *vcore.VirtualCore;
+
+    pub fn readMhartid() usize {
+        return riscv.readMhartid();
+    }
+    pub fn probeDiscovery(fdt_paddr: usize) void {
+        _ = discovery.probe(fdt_paddr);
+    }
+    pub fn pmpInit() void {
+        hw_pmp_init();
+    }
+    pub fn prepareStaticContext(
+        cpu_core_id: usize,
+        hw_hartid: usize,
+    ) *riscv.CpuContext {
+        const cpu_ctx = riscv.getCPUContext();
         @memset(
             @as([*]u8, @ptrCast(cpu_ctx))[0..@sizeOf(riscv.CpuContext)],
             0,
@@ -82,154 +250,205 @@ pub export fn main(cpu_core_id: usize, fdt_paddr: usize) void {
         cpu_ctx.cpu_core_id = cpu_core_id;
         cpu_ctx.hardware_hart_id = hw_hartid;
         cpu_ctx.in_m_mode = true;
+        return cpu_ctx;
+    }
+    pub fn registerStaticCore(
+        cpu_core_id: usize,
+        hw_hartid: usize,
+        cpu_ctx: *riscv.CpuContext,
+    ) void {
         pcore.registerStaticCore(cpu_core_id, hw_hartid, cpu_ctx);
-
-        // Initialize the heap allocator for this core's slab.
-        const heap_base = riscv.getCPUHeapBase();
-        const heap_size = riscv.getCPUHeapSize();
-        cpu_ctx.allocator.init(heap_base, heap_size) catch return;
-    } else {
-        // Cores 32+: physical memory and dynamic heap are ready from CPU 0.
-        cpu_ctx = pcore.registerDynamicCore(cpu_core_id, hw_hartid) catch |e| {
-            @atomicStore(u32, &dyn_boot_lock, 0, .release);
-            debug.printf(
-                "Physical CPU ID {} failed dynamic allocation: {s}\n",
-                .{ cpu_core_id, @errorName(e) },
-            );
-            return;
-        };
+    }
+    pub fn initStaticHeap(cpu_ctx: *riscv.CpuContext) !void {
+        try cpu_ctx.allocator.init(
+            riscv.getCPUHeapBase(),
+            riscv.getCPUHeapSize(),
+        );
+    }
+    pub fn registerDynamicCore(
+        cpu_core_id: usize,
+        hw_hartid: usize,
+    ) !*riscv.CpuContext {
+        return try pcore.registerDynamicCore(cpu_core_id, hw_hartid);
+    }
+    pub fn publishDynamicCoreTp(cpu_ctx: *riscv.CpuContext) void {
         riscv.setTp(@intFromPtr(cpu_ctx));
         riscv.writeMscratch(@intFromPtr(cpu_ctx));
+    }
+    pub fn releaseDynBootLock() void {
         @atomicStore(u32, &dyn_boot_lock, 0, .release);
     }
-
-    const allocator = cpu_ctx.allocator.allocator();
-
-    // Initialize interrupts and the scheduler for this CPU.
-    xint.init();
-    scheduler.initCpu();
-
-    if (is_boot_cpu) {
-        const dtb = @as([*]u8, @ptrFromInt(fdt_paddr));
+    pub fn logDynAllocFailure(cpu_core_id: usize, err_name: []const u8) void {
+        debug.printf(
+            "Physical CPU ID {} failed dynamic allocation: {s}\n",
+            .{ cpu_core_id, err_name },
+        );
+    }
+    pub fn initXint() void {
+        xint.init();
+    }
+    pub fn initSchedulerCpu() void {
+        scheduler.initCpu();
+    }
+    pub fn clearHostStopping() void {
         pcore.host_stopping.store(false, .release);
-        boot.bootCpuInit(allocator, dtb) catch |err| {
-            debug.printf(
-                "Boot CPU core {} failed to initialize, reason: {s}\n",
-                .{ cpu_core_id, @errorName(err) },
-            );
-            return;
-        };
-
-        // Enable dynamic slab/heap allocation for cores >= 32 inside the
-        // PMP-denied M-mode carveout (or CPU 0's static slab) and release all.
-        const dyn_reg = physmem.getDynSlabRegion();
-        if (dyn_reg.size > 0) {
-            if (dyn_slab_heap.init(dyn_reg.base, dyn_reg.size)) {
-                pcore.setDynamicHeapReady(dyn_slab_heap.allocator());
-            } else |_| {
-                pcore.setDynamicHeapReady(allocator);
-            }
-        } else {
-            pcore.setDynamicHeapReady(allocator);
-        }
+    }
+    pub fn bootCpuInit(cpu_ctx: *riscv.CpuContext, fdt_paddr: usize) !void {
+        const dtb = @as([*]u8, @ptrFromInt(fdt_paddr));
+        try boot.bootCpuInit(cpu_ctx.allocator.allocator(), dtb);
+    }
+    pub fn logBootInitFailure(cpu_core_id: usize, err_name: []const u8) void {
+        debug.printf(
+            "Boot CPU core {} failed to initialize, reason: {s}\n",
+            .{ cpu_core_id, err_name },
+        );
+    }
+    pub fn getDynSlabRegion() physmem.Region {
+        return physmem.getDynSlabRegion();
+    }
+    pub fn tryInitDynSlabHeap(base: usize, size: usize) bool {
+        dyn_slab_heap.init(base, size) catch return false;
+        return true;
+    }
+    pub fn setDynamicHeapReady(
+        cpu_ctx: *riscv.CpuContext,
+        use_dyn_slab: bool,
+    ) void {
+        const alloc = if (use_dyn_slab)
+            dyn_slab_heap.allocator()
+        else
+            cpu_ctx.allocator.allocator();
+        pcore.setDynamicHeapReady(alloc);
+    }
+    pub fn releaseBootPrepDone() void {
         @atomicStore(u32, &boot_prep_done, 1, .release);
     }
+    pub fn initCpuFeatures() void {
+        xint.initCpuFeatures();
+    }
+    pub fn isHostStopping() bool {
+        return pcore.host_stopping.load(.acquire);
+    }
+    pub fn clearLocalMsip() void {
+        if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| ptr.* = 0;
+    }
+    pub fn clearLocalMsipIfNonZero() void {
+        if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
+            if (ptr.* != 0) ptr.* = 0;
+        }
+    }
+    pub fn writeMie(val: usize) void {
+        riscv.writeMie(val);
+    }
+    pub fn markParked() void {
+        @atomicStore(bool, &pcore.this().is_parked, true, .release);
+    }
+    pub fn loadActiveVcore() ?*vcore.VirtualCore {
+        const raw = pcore.this().loadActiveVcore() orelse return null;
+        return @ptrCast(@alignCast(raw));
+    }
+    pub fn schedule() void {
+        scheduler.schedule();
+    }
+    pub fn readTime() u64 {
+        return riscv.readTime();
+    }
+    pub fn maybeEmitStatus(now: u64) void {
+        status.maybeEmit(now);
+    }
+    pub fn readVcoreTimerInfo(vc: *vcore.VirtualCore) VcoreTimerInfo {
+        const is_emu = (vc.exec_path == .emulated);
+        const off: u64 = if (is_emu)
+            if (vc.exec_path.emulated.vcpu) |v|
+                @atomicLoad(u64, &v.time_offset, .acquire)
+            else
+                vc.guest.emu_time_offset.load(.acquire)
+        else
+            0;
+        const vstc: u64 = if (!is_emu)
+            vc.getNativeGuestState().vstimecmp
+        else
+            0;
+        return .{
+            .timer_scheduled = vc.timer_scheduled,
+            .timer_target = vc.timer_target,
+            .is_emulated = is_emu,
+            .emu_time_offset = off,
+            .sstc_enabled = !config.legacy_cpu and riscv.riscv_supports_sstc,
+            .vstimecmp = vstc,
+        };
+    }
+    pub fn clampTimer(target: u64) u64 {
+        return status.clampTimer(target);
+    }
+    pub fn setTimer(target: u64) void {
+        riscv.setTimer(target);
+    }
+    pub fn syncNativeHgatp(vc: *vcore.VirtualCore) void {
+        if (vc.guest.space.mode == .h_paging) {
+            const hgatp_val = if (vc.guest.space.paging) |*p|
+                p.hgatp(vc.guest.vmid)
+            else
+                0;
+            if (vc.getNativeMachine().hgatp != hgatp_val) {
+                vc.getNativeMachine().hgatp = hgatp_val;
+            }
+        }
+    }
+    pub fn serviceLocalStage2Shootdown() void {
+        pcore.serviceLocalStage2Shootdown();
+    }
+    pub fn drainPendingVseip(vc: *vcore.VirtualCore) void {
+        vc.drainPendingVseip();
+    }
+    pub fn servicePendingGuestFences(vc: *vcore.VirtualCore) void {
+        vc.servicePendingGuestFences();
+    }
+    pub fn restoreFpAndVectorState(vc: *vcore.VirtualCore) void {
+        xint.state.restoreFpAndVectorState(vc);
+    }
+    pub fn setInMMode(val: bool) void {
+        pcore.this().in_m_mode = val;
+    }
+    pub fn setInEmulationRunner(val: bool) void {
+        @atomicStore(bool, &pcore.this().in_emulation_runner, val, .release);
+    }
+    pub fn runNativeVcore(vc: *vcore.VirtualCore) void {
+        pcore.hw_run_vcore(
+            vc.getNativeContext(),
+            vc.getNativeMachine(),
+            vc.getNativeGuestState(),
+        );
+    }
+    pub fn runEmulatedVcore(vc: *vcore.VirtualCore) void {
+        @import("core/emulation.zig").emulatedRunnerSMode(vc);
+    }
+    pub fn pause() void {
+        riscv.pause();
+    }
+    pub fn releaseLocksForCrash() void {
+        debug.releaseLocksForCrash();
+    }
+    pub fn reportPanic(message: []const u8, ret_addr: usize) void {
+        debug.printf("\n\nPanic! {s} at 0x{x}\n", .{ message, ret_addr });
+    }
+};
 
-    xint.initCpuFeatures();
-
+/// Thread-safe entry point for the hypervisor.
+/// cpu_core_id: Sequential internal CPU ID (0..N-1) assigned in entry.s.
+/// fdt_paddr: Physical address of the host FDT/DTB blob (valid on CPU 0).
+pub fn mainEntry(cpu_core_id: usize, fdt_paddr: usize) callconv(.c) void {
+    _ = initCoreWith(ProdMainOps, cpu_core_id, fdt_paddr) orelse return;
     while (true) {
-        if (pcore.host_stopping.load(.acquire)) {
-            if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
-                ptr.* = 0;
-            }
-            riscv.writeMie(0);
-            @atomicStore(bool, &pcore.this().is_parked, true, .release);
-            while (true) {
-                riscv.pause();
-            }
+        if (dispatchStepWith(ProdMainOps) == .parked) {
+            while (true) riscv.pause();
         }
+    }
+}
 
-        if (pcore.this().loadActiveVcore() == null) {
-            scheduler.schedule();
-        }
-
-        if (pcore.this().loadActiveVcore()) |vc_raw| {
-            const vc: *vcore.VirtualCore = @ptrCast(@alignCast(vc_raw));
-
-            const now = riscv.readTime();
-            status.maybeEmit(now);
-            var timeslice_target: u64 = now +% riscv.TIMESLICE_TICKS;
-            if (vc.timer_scheduled) {
-                const host_target = if (vc.exec_path == .emulated) blk: {
-                    const off = if (vc.exec_path.emulated.vcpu) |v|
-                        @atomicLoad(u64, &v.time_offset, .acquire)
-                    else
-                        vc.guest.emu_time_offset.load(.acquire);
-                    break :blk vc.timer_target +| off;
-                } else vc.timer_target;
-                if (host_target > now and host_target < timeslice_target) {
-                    timeslice_target = host_target;
-                }
-            }
-            if (vc.exec_path == .native) {
-                if (!config.legacy_cpu and riscv.riscv_supports_sstc) {
-                    const gs = vc.getNativeGuestState();
-                    if (gs.vstimecmp != 0 and
-                        gs.vstimecmp != riscv.TIMER_INFINITY and
-                        gs.vstimecmp < timeslice_target)
-                    {
-                        timeslice_target = gs.vstimecmp;
-                    }
-                }
-            }
-            riscv.setTimer(status.clampTimer(timeslice_target));
-
-            switch (vc.exec_path) {
-                .native => {
-                    if (vc.guest.space.mode == .h_paging) {
-                        const hgatp_val = if (vc.guest.space.paging) |*p|
-                            p.hgatp(vc.guest.vmid)
-                        else
-                            0;
-                        if (vc.getNativeMachine().hgatp != hgatp_val) {
-                            vc.getNativeMachine().hgatp = hgatp_val;
-                        }
-                    }
-
-                    if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
-                        ptr.* = 0;
-                    }
-                    pcore.serviceLocalStage2Shootdown();
-                    vc.drainPendingVseip();
-                    vc.servicePendingGuestFences();
-                    xint.state.restoreFpAndVectorState(vc);
-                    pcore.this().in_m_mode = false;
-                    pcore.hw_run_vcore(
-                        vc.getNativeContext(),
-                        vc.getNativeMachine(),
-                        vc.getNativeGuestState(),
-                    );
-                },
-                .emulated => {
-                    pcore.this().in_m_mode = true;
-                    @atomicStore(
-                        bool,
-                        &pcore.this().in_emulation_runner,
-                        true,
-                        .release,
-                    );
-                    @import("core/emulation.zig").emulatedRunnerSMode(vc);
-                },
-            }
-        } else {
-            status.maybeEmit(riscv.readTime());
-            riscv.setTimer(status.clampTimer(riscv.TIMER_INFINITY));
-            riscv.pause(); // WFI — sleep only when no active vcore.
-            if (riscv.CLINT.msip(pcore.this().hardware_hart_id)) |ptr| {
-                if (ptr.* != 0) ptr.* = 0;
-            }
-            pcore.serviceLocalStage2Shootdown();
-        }
+comptime {
+    if (hal.backend != .proof) {
+        @export(&mainEntry, .{ .name = "main", .linkage = .strong });
     }
 }
 
@@ -238,11 +457,7 @@ pub fn panic(
     _: ?*std.builtin.StackTrace,
     return_address: ?usize,
 ) noreturn {
-    debug.releaseLocksForCrash();
-    debug.printf(
-        "\n\nPanic! {s} at 0x{x}\n",
-        .{ message, return_address orelse 0 },
-    );
+    handlePanicWith(ProdMainOps, message, return_address);
     while (true) {}
 }
 

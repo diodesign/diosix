@@ -80,10 +80,22 @@
     },
     .{
         .path = "hypervisor/core/dsa.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode general-purpose data structures and red-black tree primitives deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-dsa-compare",
+            "mmode-dsa-list",
+        },
+        .covered_fns = .{
+            "LinkedList.init",
+            "LinkedList.pushStart",
+            "LinkedList.pushEnd",
+            "LinkedList.popStart",
+            "LinkedList.popEnd",
+            "LinkedList.insert",
+            "LinkedList.remove",
+            "LinkedList.count",
+            "compareU64",
+        },
     },
     .{
         .path = "hypervisor/core/hal.zig",
@@ -456,6 +468,10 @@
             "isRam",
             "overlapsRam",
         },
+    },
+    .{
+        .path = "proofs/hypervisor/core/dsa.zig",
+        .disposition = .proof_harness,
     },
     .{
         .path = "proofs/hypervisor/core/physmem.zig",

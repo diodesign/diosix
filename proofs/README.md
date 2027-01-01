@@ -23,52 +23,60 @@ Today, **30 of 42 features** (100 percent of all Zig-implemented production
 features) carry mandatory bounded formal verification spanning M-mode, the
 shared application binary interface (ABI), supervisor-mode (S-mode) emulation,
 the freestanding guest bootloader, the user-mode `libdiosix` software
-development kit (SDK), and the `diosix-ctl` management CLI. Each proof harness
-validates one or more named `INV-<SUB>-<NNN>` invariants (210 unique invariant
-tags across 41 subsystems) and requires every `ziguard.cover` reachability goal
-to succeed so vacuous assumptions fail loudly.
+development kit (SDK), and the `diosix-ctl` management CLI. Stage-2 Zig
+Priority-0 (P0) machine-mode hypervisor verification is 100 percent complete:
+all 64 previously deferred Stage-2 Zig P0 files (63 M-mode and 1 shared ABI)
+were proved across Waves P0-1 through P0-4, bringing M-mode coverage to
+**128 / 137** provable files (**93.4%**, with only the 9 Stage-3 non-Zig
+assembly, inline control and status register (CSR), and linker files remaining
+deferred) alongside **9 / 9** (**100.0%**) for the shared ABI. Each proof
+harness validates one or more named `INV-<SUB>-<NNN>` invariants (480 unique
+invariant tags across 76 subsystems) and requires every `ziguard.cover`
+reachability goal to succeed so vacuous assumptions fail loudly.
 
-Tier-1 (`verify-fast`) executes 79 fast proof suites (127 unique harnesses) in
-`Debug` mode to gate default builds and unit tests. Tier-2 (`verify-full` /
-`verify`) executes all **202 unique proof suites** across **83 proof files**
-(**269 unique harnesses**) in both `Debug` and `ReleaseSafe` modes (**404 proof
-runs**, **538 harness runs**, **912,672 properties verified**, and **2,296 /
-2,296 cover goals hit** with **0 failures**) and emits
+Tier-1 (`verify-fast`) executes 105 fast proof suites (163 unique harnesses)
+in `Debug` mode to gate default builds and unit tests. Tier-2 (`verify-full` /
+`verify`) executes all **366 unique proof suites** across **178 proof files**
+(**451 unique harnesses**) in both `Debug` and `ReleaseSafe` modes (**732 proof
+runs**, **902 harness runs**, **1,627,934 properties verified**, and **4,048 /
+4,048 cover goals hit** with **0 failures**) and emits
 `zig-out/verify/VERIFY-REPORT.json`.
 
-File-level accountability tracks all **897 tracked repository files** 1:1 in
-`build/coverage/**/*.zon`: **176** proved (**174** bounded and **2** inductive,
-or **38.2%** of **461** provable files), **285** deferred provable, **276**
-unverifiable boundary files across 8 registered `BOUNDARY-*` categories, **87**
-proof harnesses (**83** proof files, **3** shared models, and
-`proofs/README.md`), and **73** test and support files. Across proved Zig
-modules, proofs cover **727** of **1,435** public functions (**50.7%** total;
-**61.2%** of **1,187** provable public functions), while **460** (**32.1%**)
-remain deferred and **248** (**17.3%**) sit at unverifiable boundaries,
-alongside **4** pure-type ABI proved files without public functions. The build
-pipeline audits and classifies all **53** `ziguard.assume` calls (**43**
-precondition, **5** bound, and **5** model).
+File-level accountability tracks all **1,032 tracked repository files** 1:1 in
+`build/coverage/**/*.zon`: **261** proved (**259** bounded and **2** inductive,
+or **54.1%** of **482** provable files), **221** deferred provable, **276**
+unverifiable boundary files across 8 registered `BOUNDARY-*` categories,
+**182** proof harnesses (**178** proof files, **3** shared models, and
+`proofs/README.md`), and **92** test and support files. Across proved Zig
+modules, proofs cover **1,366** of **2,360** public functions (**57.9%** total;
+**64.9%** of **2,105** provable public functions), while **739** (**31.3%**)
+remain deferred and **255** (**10.8%**) sit at unverifiable boundaries,
+alongside **5** pure-type ABI proved files without public functions. The build
+pipeline audits and classifies all **60** `ziguard.assume` calls (**48**
+precondition, **5** bound, and **7** model).
 
 See [Formal verification coverage](../docs/verification-coverage.md) for the
 generated file, function, assumption, and boundary ledger,
 [Formal verification roadmap](../docs/verification-roadmap.md) for the
-four-stage roadmap and executive summaries of non-verifiable boundaries, and
-[Feature and support matrix](../docs/support-matrix.md) for per-file links.
+four-stage roadmap and executive summaries of non-verifiable boundaries,
+[Diosix glossary and concept index](../docs/glossary.md) for verification
+definitions, and [Feature and support matrix](../docs/support-matrix.md) for
+per-file links.
 
 ### Machine-mode hypervisor (10 / 11 features verified)
 
 | Feature ID | Proof files | Suites (Fast) | Harnesses | Invariant prefixes | Scope |
 | :--- | ---: | ---: | ---: | :--- | :--- |
-| `mmode-main-loop` | 1 | 2 (1) | 2 | `STS` | Periodic status formatting and build-mode guards |
-| `mmode-fdt-discovery` | 2 | 4 (2) | 5 | `FDT`, `DTP` | Host flattened device tree (FDT) parsing and property edits |
-| `mmode-cpu-traps` | 1 | 1 (1) | 3 | `TRP` | M-mode trap vector classification and dispatch bounds |
-| `mmode-memory-isolation` | 8 | 19 (7) | 38 | `HAL`, `MEM`, `MMU`, `PMP` | Regions, buddy and slab allocators, Stage-2 Sv39x4 shields and lifecycle, physical memory protection encoding, guest copy |
-| `mmode-pcore-scheduler` | 2 | 3 (0) | 7 | `SCH` | Red-black tree invariants and physical CPU quota budgets |
+| `mmode-main-loop` | 4 | 6 (1) | 6 | `MAIN`, `META`, `STS` | Main loop dispatch, timer scheduling, metadata, periodic status, and build-mode guards |
+| `mmode-fdt-discovery` | 8 | 18 (2) | 19 | `DSC`, `DTP`, `DTR`, `DTS`, `FDT` | Host flattened device tree (FDT) discovery, parsing, property edits, and device tree blob (DTB) serialization |
+| `mmode-cpu-traps` | 7 | 8 (7) | 18 | `CPU`, `TRP` | M-mode trap vector classification, fatal traps, interrupts, external interrupt requests (IRQs), and state dispatch |
+| `mmode-memory-isolation` | 15 | 45 (7) | 64 | `DSA`, `HAL`, `MEM`, `MMU`, `PMP` | Regions, buddy and slab allocators, Stage-2 Sv39x4 shields and lifecycle, physical memory protection (PMP) encoding, doubly linked lists, guest copy |
+| `mmode-pcore-scheduler` | 13 | 26 (0) | 30 | `DSP`, `PCR`, `SCH`, `VCR` | Physical and virtual core dispatch, inter-processor interrupt (IPI) shootdowns, red-black trees, and physical CPU (pCPU) quota scheduling |
 | `mmode-debug-console` | 1 | 1 (0) | 2 | `DBG` | Debug serial ring bounds and Release-mode silence |
-| `mmode-rootvm-boot` | 2 | 4 (1) | 5 | `BOT`, `LDR` | Root virtual machine (VM) sizing policy and ELF segment validation |
-| `mmode-guest-hierarchy` | 7 | 11 (6) | 26 | `CNT`, `DTB`, `FLV`, `QUE`, `QUO`, `VMD` | Hardware VM ID shootdowns, quotas, containment, failover, guest device tree filtering, queues |
-| `mmode-sbi-dispatch` | 5 | 7 (4) | 16 | `GOV`, `MEM`, `MLD`, `MSN`, `SNP` | 2-hart and 3-hart child-memory revocation, charter quorum, mission ML-DSA-87 policies, snapshots |
-| `mmode-device-passthrough` | 2 | 3 (1) | 3 | `PAS`, `PLC` | Fail-closed input-output memory management unit mutual exclusion and interrupt controller FDT parsing |
+| `mmode-rootvm-boot` | 4 | 6 (1) | 7 | `BOOT`, `BOT`, `LDR` | Root virtual machine (VM) sizing policy, early boot init, and ELF segment validation |
+| `mmode-guest-hierarchy` | 29 | 50 (9) | 72 | `CNT`, `DTB`, `FLV`, `GLD`, `GST`, `NET`, `QUE`, `QUO`, `TWR`, `VMD` | Virtual machine identifier (VMID) shootdowns, quotas, lineage, containment, failover, guest DTB filtering, layer-2 (L2) net, tripwires, queues |
+| `mmode-sbi-dispatch` | 41 | 49 (21) | 61 | `CHD`, `CHR`, `CMM`, `CON`, `CSB`, `CST`, `CTL`, `DBCN`, `DEV`, `DRBG`, `DSX`, `ENT`, `GOV`, `HSM`, `INF`, `IPC`, `LFC`, `MEM`, `MLD`, `MSN`, `PGS`, `QTA`, `REC`, `RUN`, `SBI`, `SNP`, `STD`, `STW`, `TLY` | Standard and Diosix supervisor binary interface (SBI) dispatch, multi-hart child-memory revocation, charter quorum, mission module-lattice digital signature algorithm (ML-DSA-87), deterministic random bit generator (DRBG), snapshots |
+| `mmode-device-passthrough` | 4 | 10 (1) | 10 | `PAS`, `PLC` | Fail-closed input-output memory management unit (IOMMU) mutual exclusion, memory-mapped input/output (MMIO)/RAM/IRQ passthrough checks, and platform-level interrupt controller (PLIC) FDT/context mapping |
 
 `mmode-asm-entry` is the only unverified M-mode feature, while the trap-entry
 assembly file [`xint.s`][asm-xint] inside `mmode-cpu-traps` and small inline
@@ -84,9 +92,9 @@ targeted in Stage 3 of the
 
 | Feature ID | Proof files | Suites (Fast) | Harnesses | Invariant prefixes | Scope |
 | :--- | ---: | ---: | ---: | :--- | :--- |
-| `interface-abi-contracts` | 3 | 3 (3) | 7 | `ABI`, `QUO` | Supervisor binary interface (SBI) packing, containment, quota math |
+| `interface-abi-contracts` | 3 | 3 (3) | 7 | `ABI`, `QUO` | SBI packing, containment, quota math |
 | `smode-mmio-trap-emulate` | 1 | 1 (1) | 3 | `EMU` | Stage-2 memory-mapped device load and store trap decoder bounds |
-| `smode-emulation-bridge` | 2 | 4 (1) | 6 | `EMU` | Emulated RV32 control and status registers (CSRs) and atomic reservations |
+| `smode-emulation-bridge` | 2 | 4 (1) | 6 | `EMU` | Emulated RV32 CSRs and atomic reservations |
 | `smode-rv32-dynarec` | 2 | 4 (3) | 6 | `EMU` | RV32/RVC decoders, sign extension, and Sv32 software page-table walk |
 | `smode-virtual-mmio-bus` | 4 | 8 (3) | 9 | `DEV` | Virtual bus routing, 16550A serial console, VirtIO-blk, VirtIO-net, VirtIO-vsock |
 | `guest-shim-firmware` | 6 | 14 (9) | 17 | `SHIM` | Format detection, ELF64, FDT, integrity, initrd, PE32+ EFI, filesystems |
@@ -127,6 +135,27 @@ Every formal proof in Diosix follows a five-point rubric enforced during
 | State invariants and inductive steps | Prove base and inductive preservation for stateful invariants where feasible, and classify each proved file honestly as `.proved_bounded` or `.proved_inductive`. |
 | Classified `ASSUME` tags | Precede every `ziguard.assume` call across `proofs/` and `.proof` models with a dedicated `// ASSUME(precondition):`, `// ASSUME(bound):`, or `// ASSUME(model):` comment, enforced unconditionally by the abstract syntax tree (AST) scanner. |
 | Live production wiring and function coverage | Register every tracked file in `build/coverage/**/*.zon` with static proof-to-production reachability, live production-wiring checks that block dead kernels, and 100 percent public-function accounting. |
+
+### Adversarial and mutation-resistant proof standard
+
+Every proof harness and review in Diosix must satisfy four adversarial rules so
+proofs catch real production regressions instead of rubber-stamping code:
+
+* Never write code-mirroring tautologies or self-oracles that restate a
+  helper's `if`/`else` branches; assert implementation-independent end-to-end
+  security and state invariants instead.
+* Never rely on hardcoded single-scenario concrete test cases inside CBMC
+  harnesses for untrusted parsers or stateful controllers; drive unconstrained
+  symbolic inputs and CBMC-chosen multi-step operation sequences (for example,
+  `for (0..N) { const op = ziguard.any(Op); ... }`).
+* Build non-aliasing, argument-checking, failure-injecting `Mock*Ops` and
+  hardware abstraction layer (HAL) proof models that verify exact forwarded
+  arguments, lock ordering, reference-count balance, secret zeroization, and
+  complete error rollback.
+* Apply the Mutation Test Question on every proof review: if an adversary or
+  coding mistake deletes a security check, weakens `<` to `<=`, ignores an
+  argument, or skips rollback in production, does CBMC actually produce a
+  counterexample?
 
 ## Trusted computing base and assumptions
 

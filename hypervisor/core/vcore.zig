@@ -5,13 +5,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hal = @import("hal.zig");
 const riscv = @import("../hardware/native/cpu/riscv64/mod.zig");
 const dsa = @import("dsa.zig");
 const guest = @import("guest.zig");
 const pcore = @import("pcore.zig");
-const physmem = @import("physmem.zig");
 const native_emu = @import("emulation");
 const glue = @import("emulation.zig");
+pub const lifecycle = @import("vcore/lifecycle.zig");
 
 pub const VirtualCoreID = usize;
 pub const NO_CPU: usize = std.math.maxInt(usize);
@@ -55,6 +56,68 @@ pub const SchedulerTree = dsa.RedBlackTree(
     *VirtualCore,
     compareSchedulerVcores,
 );
+
+const ProdVcoreOps = struct {
+    pub fn guestHgatp(g: *guest.Guest) u64 {
+        if (g.space.mode != .h_paging) return 0;
+        if (g.space.paging) |*p| return p.hgatp(g.vmid);
+        return 0;
+    }
+    pub fn guestIsValid(g: *const guest.Guest) bool {
+        return @atomicLoad(guest.GuestState, &g.state, .acquire) == .valid;
+    }
+    pub fn guestHasHostPassthrough(g: *const guest.Guest) bool {
+        return g.hasHostPassthrough();
+    }
+    pub fn deinitEmulated(vc: *VirtualCore) void {
+        glue.deinit(vc);
+    }
+    pub fn shouldWaitTeardown() bool {
+        return !builtin.is_test;
+    }
+    pub fn currentCpuId() usize {
+        return riscv.getCPUContext().cpu_core_id;
+    }
+    pub fn pcoreFromId(cpu_id: usize) ?*riscv.CpuContext {
+        return pcore.fromId(cpu_id);
+    }
+    pub fn serviceLocalShootdown() void {
+        pcore.serviceLocalStage2Shootdown();
+    }
+    pub fn sendIpiToCpu(cpu_id: usize) void {
+        pcore.sendIpiToCpu(cpu_id);
+    }
+    pub fn onDeinitSpin(_: *VirtualCore, _: usize) void {
+        std.atomic.spinLoopHint();
+    }
+    pub fn flushEmulatedEngine(vc: *VirtualCore) void {
+        if (vc.exec_path.emulated.engine) |eng| {
+            eng.tlb.flush();
+            eng.cache.flush();
+        }
+    }
+    pub fn execHfenceVvma() void {
+        if (builtin.is_test) {
+            test_hfence_vvma_count += 1;
+        } else if (riscv.hasHExtension()) {
+            if (comptime hal.backend == .native) {
+                asm volatile ("hfence.vvma");
+            }
+        } else {
+            riscv.sfenceVma();
+        }
+    }
+    pub fn execFenceI() void {
+        if (builtin.is_test) {
+            test_fence_i_count += 1;
+        } else {
+            riscv.csr.flushIcache();
+        }
+    }
+    pub fn readTime() u64 {
+        return riscv.readTime();
+    }
+};
 
 // Represents a virtual CPU core's context and state.
 pub const VirtualCore = struct {
@@ -116,7 +179,7 @@ pub const VirtualCore = struct {
 
     fn readHostGp() usize {
         var hypervisor_gp: usize = 0;
-        if (comptime !builtin.is_test) {
+        if (comptime hal.backend == .native) {
             asm volatile ("mv %[g], gp"
                 : [g] "=r" (hypervisor_gp),
             );
@@ -124,22 +187,19 @@ pub const VirtualCore = struct {
         return hypervisor_gp;
     }
 
-    pub fn configureNativeState(
+    /// Configures architectural native RISC-V vCore start state with an
+    /// explicit `hgatp_val`, scrubbing all GPRs before setting `a0` and `a1`.
+    pub fn configureNativeStateRaw(
         self: *VirtualCore,
+        hgatp_val: u64,
         entry: usize,
         arg1: usize,
     ) void {
-        const hgatp_val = if (self.guest.space.mode == .h_paging)
-            (if (self.guest.space.paging) |*p|
-                p.hgatp(self.guest.vmid)
-            else
-                0)
-        else
-            0;
         const fs_bits: u64 = if (riscv.riscv_guest_fs_supported)
             riscv.MSTATUS.FS_DIRTY
         else
             0;
+        self.context = @splat(0);
         self.machine = .{
             .mepc = entry,
             .mstatus = riscv.MSTATUS.MPP_SUPERVISOR | riscv.MSTATUS.MPIE |
@@ -161,7 +221,20 @@ pub const VirtualCore = struct {
         self.vec_state = .{};
     }
 
-    fn configureEmulatedCpuContext(self: *VirtualCore) void {
+    pub fn configureNativeState(
+        self: *VirtualCore,
+        entry: usize,
+        arg1: usize,
+    ) void {
+        self.configureNativeStateRaw(
+            ProdVcoreOps.guestHgatp(self.guest),
+            entry,
+            arg1,
+        );
+    }
+
+    pub fn configureEmulatedCpuContext(self: *VirtualCore) void {
+        self.context = @splat(0);
         self.machine = std.mem.zeroes(riscv.MachineState);
         self.guest_state = std.mem.zeroes(riscv.GuestState);
         self.guest_state.vstimecmp = riscv.TIMER_INFINITY;
@@ -171,33 +244,38 @@ pub const VirtualCore = struct {
         self.context[@backingInt(riscv.Register.a0)] = @intFromPtr(self);
     }
 
-    pub fn initChecked(
+    /// Initializes a VirtualCore without dereferencing a full `guest.Guest`
+    /// struct so CBMC can prove native & emulated initialization directly.
+    pub fn initRaw(
         id: VirtualCoreID,
         parent: *guest.Guest,
+        guest_id: usize,
+        target_arch: guest.TargetArch,
+        hgatp_val: u64,
         entry: usize,
         dtb: usize,
         priority: Priority,
-    ) !VirtualCore {
+    ) VirtualCore {
         var vc = VirtualCore{
             .id = id,
             .guest = parent,
-            .guest_id = parent.id,
+            .guest_id = guest_id,
             .priority = priority,
             .weight = if (priority == .high) WEIGHT_HIGH else WEIGHT_NORMAL,
         };
 
-        if (parent.target_arch == .riscv64) {
+        if (target_arch == .riscv64) {
             vc.exec_path = .{ .native = .{
                 .siselect = 0,
                 .required_extensions = riscv.IsaExtension.i,
             } };
-            vc.configureNativeState(entry, dtb);
+            vc.configureNativeStateRaw(hgatp_val, entry, dtb);
         } else {
             vc.configureEmulatedCpuContext();
             vc.exec_path = .{ .emulated = .{
                 .vcpu = null,
                 .engine = null,
-                .target_arch = parent.target_arch,
+                .target_arch = target_arch,
                 .entry = entry,
                 .dtb = dtb,
             } };
@@ -205,6 +283,25 @@ pub const VirtualCore = struct {
 
         vc.scheduler_node = .{ .contents = undefined };
         return vc;
+    }
+
+    pub fn initChecked(
+        id: VirtualCoreID,
+        parent: *guest.Guest,
+        entry: usize,
+        dtb: usize,
+        priority: Priority,
+    ) !VirtualCore {
+        return initRaw(
+            id,
+            parent,
+            parent.id,
+            parent.target_arch,
+            ProdVcoreOps.guestHgatp(parent),
+            entry,
+            dtb,
+            priority,
+        );
     }
 
     pub fn init(
@@ -254,83 +351,25 @@ pub const VirtualCore = struct {
         @atomicStore(bool, &self.in_run_tree, in_tree, .release);
     }
 
-    pub fn reset(self: *VirtualCore, entry: usize, dtb: usize) void {
-        @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
-        @atomicStore(bool, &self.wfi_blocked, false, .seq_cst);
-        self.pending_vseip.store(false, .release);
-        self.pending_vfence.store(false, .release);
-        self.pending_fence_i.store(false, .release);
-        @atomicStore(bool, &self.is_queued, false, .release);
-        self.setInRunTree(false);
-        @atomicStore(usize, &self.queued_cpu_id, NO_CPU, .release);
-        self.setRunningCpu(null);
-        self.setBlockedCpu(null);
-        @atomicStore(u64, &self.active_ticks, 0, .monotonic);
-        @atomicStore(u64, &self.last_dispatched_time, 0, .monotonic);
-        self.timer_scheduled = false;
-        self.timer_target = 0;
-        @atomicStore(bool, &self.pending_ipi, false, .release);
-        self.context = @splat(0);
+    pub fn resetWith(
+        self: *VirtualCore,
+        comptime Ops: type,
+        entry: usize,
+        dtb: usize,
+    ) void {
+        lifecycle.resetWith(self, Ops, entry, dtb);
+    }
 
-        if (self.exec_path == .native) {
-            self.configureNativeState(entry, dtb);
-        } else {
-            glue.deinit(self);
-            const e = &self.exec_path.emulated;
-            e.entry = entry;
-            e.dtb = dtb;
-            e.exit_count = 0;
-            e.preempt_pending.store(false, .release);
-            self.configureEmulatedCpuContext();
-        }
+    pub fn reset(self: *VirtualCore, entry: usize, dtb: usize) void {
+        lifecycle.resetWith(self, ProdVcoreOps, entry, dtb);
+    }
+
+    pub fn deinitWith(self: *VirtualCore, comptime Ops: type) void {
+        lifecycle.deinitWith(self, Ops);
     }
 
     pub fn deinit(self: *VirtualCore) void {
-        @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
-        _ = @atomicRmw(bool, &self.wfi_blocked, .Xchg, false, .seq_cst);
-        self.pending_vseip.store(false, .release);
-
-        if (!builtin.is_test) {
-            if (self.getBlockedCpu()) |home_cpu| {
-                if (pcore.fromId(home_cpu)) |cpu| {
-                    const prev = cpu.blocked_lock.lock();
-                    if (self.getBlockedCpu() == home_cpu) {
-                        cpu.blocked_queue.remove(&self.blocked_node);
-                        self.setBlockedCpu(null);
-                    }
-                    cpu.blocked_lock.unlock(prev);
-                }
-            }
-            const my_cpu = riscv.getCPUContext().cpu_core_id;
-            var spins: usize = 0;
-            while (self.getRunningCpu()) |run_cpu| {
-                if (run_cpu == my_cpu) break;
-                pcore.serviceLocalStage2Shootdown();
-                if ((spins % 1024) == 0) pcore.sendIpiToCpu(run_cpu);
-                spins +%= 1;
-                std.atomic.spinLoopHint();
-            }
-            while (@atomicLoad(bool, &self.is_queued, .acquire)) {
-                pcore.serviceLocalStage2Shootdown();
-                std.atomic.spinLoopHint();
-            }
-        }
-
-        switch (self.exec_path) {
-            .emulated => |*e| {
-                glue.deinit(self);
-                e.vcpu = null;
-                e.engine = null;
-                e.slot_idx = null;
-            },
-            else => {},
-        }
-        // DSX-073: Scrub guest registers, FPU, vector, and CSR state.
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.context));
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.machine));
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.guest_state));
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.fp_state));
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.vec_state));
+        lifecycle.deinitWith(self, ProdVcoreOps);
     }
 
     pub fn requiredExtensions(self: *const VirtualCore) usize {
@@ -355,142 +394,36 @@ pub const VirtualCore = struct {
         return self.guest;
     }
 
-    /// Folds remote `pending_vseip` into `hvip` on the owning hart (GAP-008).
-    pub fn drainPendingVseip(self: *VirtualCore) void {
-        if (self.exec_path != .native) return;
-        const fold_vseip = if (self.guest.hasHostPassthrough())
-            self.pending_vseip.load(.acquire)
-        else
-            self.pending_vseip.swap(false, .acq_rel);
-        if (fold_vseip) {
-            const v = self.getNativeMachine().hvip | riscv.HVIP.VSEIP;
-            self.getNativeMachine().hvip = v;
-            if (riscv.hasHExtension()) riscv.writeHvip(v);
-        }
+    pub fn drainPendingVseipWith(self: *VirtualCore, comptime Ops: type) void {
+        lifecycle.drainPendingVseipWith(self, Ops);
     }
 
-    /// Executes any queued VS-stage TLB (`hfence.vvma`/`sfence.vma`) or
-    /// instruction-cache (`fence.i`) fence for this vCore (DSX-074).
-    pub fn servicePendingGuestFences(self: *VirtualCore) void {
-        const need_vvma = self.pending_vfence.swap(false, .acq_rel);
-        const need_fi = self.pending_fence_i.swap(false, .acq_rel);
-        if (!need_vvma and !need_fi) return;
-        if (self.exec_path == .emulated) {
-            if (self.exec_path.emulated.engine) |eng| {
-                eng.tlb.flush();
-                eng.cache.flush();
-            }
-            return;
-        }
-        if (need_vvma) {
-            if (builtin.is_test) {
-                test_hfence_vvma_count += 1;
-            } else if (riscv.hasHExtension()) {
-                asm volatile ("hfence.vvma");
-            } else {
-                riscv.sfenceVma();
-            }
-        }
-        if (need_fi) {
-            if (builtin.is_test) {
-                test_fence_i_count += 1;
-            } else {
-                riscv.csr.flushIcache();
-            }
-        }
+    pub fn drainPendingVseip(self: *VirtualCore) void {
+        lifecycle.drainPendingVseipWith(self, ProdVcoreOps);
     }
+
+    pub fn servicePendingGuestFencesWith(
+        self: *VirtualCore,
+        comptime Ops: type,
+    ) void {
+        lifecycle.servicePendingGuestFencesWith(self, Ops);
+    }
+
+    pub fn servicePendingGuestFences(self: *VirtualCore) void {
+        lifecycle.servicePendingGuestFencesWith(self, ProdVcoreOps);
+    }
+
+    pub fn tryWakeWith(self: *VirtualCore, comptime Ops: type) bool {
+        return lifecycle.tryWakeWith(self, Ops);
+    }
+
     pub fn tryWake(self: *VirtualCore) bool {
-        const old = @cmpxchgStrong(
-            bool,
-            &self.wfi_blocked,
-            true,
-            false,
-            .seq_cst,
-            .seq_cst,
-        );
-        if (old == null) {
-            if (self.getBlockedCpu()) |home_cpu| {
-                if (pcore.fromId(home_cpu)) |home_pcpu| {
-                    const prev = home_pcpu.blocked_lock.lock();
-                    if (self.getBlockedCpu() == home_cpu) {
-                        home_pcpu.blocked_queue.remove(&self.blocked_node);
-                        self.setBlockedCpu(null);
-                    }
-                    home_pcpu.blocked_lock.unlock(prev);
-                } else {
-                    self.setBlockedCpu(null);
-                }
-            }
-            if (@atomicLoad(guest.GuestState, &self.guest.state, .acquire) !=
-                .valid)
-            {
-                @atomicStore(VirtualCoreState, &self.state, .stopped, .seq_cst);
-                return false;
-            }
-            @atomicStore(VirtualCoreState, &self.state, .ready, .seq_cst);
-            if (self.exec_path == .emulated) {
-                const host_time = riscv.readTime();
-                const cur_vt = @atomicLoad(u64, &self.virtual_time, .monotonic);
-                if (host_time > cur_vt) {
-                    @atomicStore(
-                        u64,
-                        &self.virtual_time,
-                        host_time,
-                        .monotonic,
-                    );
-                }
-            }
-            return true;
-        }
-        return false;
+        return lifecycle.tryWakeWith(self, ProdVcoreOps);
     }
 };
 
-test "virtual core initialization and emulated state cleanup" {
+test "vcore module declarations" {
+    _ = lifecycle;
+    _ = @import("vcore/tests.zig");
     std.testing.refAllDecls(@This());
-    const t = std.testing;
-    const alloc = t.allocator;
-    const id: VirtualCoreID = 42;
-    var phys_test = try physmem.initForTest(alloc, 2048);
-    defer phys_test.deinit();
-    const parent =
-        try guest.createGuest(alloc, false, false, null, 0, 0, 0, .riscv64);
-    defer parent.deinit();
-    const vc = try VirtualCore.initChecked(id, parent, 0x8000, 0x9000, .normal);
-    try t.expectEqual(id, vc.id);
-    try t.expectEqual(parent.id, vc.guest_id);
-    try t.expectEqual(@as(usize, 0x8000), vc.machine.mepc);
-    const a1_i = @backingInt(riscv.Register.a1);
-    const a0_i = @backingInt(riscv.Register.a0);
-    try t.expectEqual(@as(usize, 0x9000), vc.context[a1_i]);
-    try t.expectEqual(id, vc.context[a0_i]);
-    try t.expectEqual(@as(u32, 1024), vc.weight);
-    try t.expectEqual(@as(u64, 0), vc.vruntime);
-    const base: usize = 0x80000000;
-    const emu_guest = try guest.createGuest(
-        alloc,
-        false,
-        false,
-        null,
-        base,
-        base,
-        0x1000,
-        .riscv32,
-    );
-    defer emu_guest.deinit();
-    const free_before = physmem.getFreeRamBytes();
-    var emu_vc =
-        try VirtualCore.initChecked(0, emu_guest, 0x8000, 0x9000, .normal);
-    try t.expectEqual(free_before, physmem.getFreeRamBytes());
-    // DSX-073: VirtualCore.deinit() zeroes all register & FP/vec state.
-    emu_vc.context[5] = 0xfeed_face_dead_beef;
-    emu_vc.fp_state.fregs[0] = 0x1122_3344_5566_7788;
-    @memset(&emu_vc.vec_state.vregs, 0xaa);
-    emu_vc.guest_state.vsscratch = 0x9988_7766;
-    emu_vc.deinit();
-    try t.expectEqual(free_before, physmem.getFreeRamBytes());
-    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.context), 0));
-    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.fp_state), 0));
-    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.vec_state), 0));
-    try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&emu_vc.guest_state), 0));
 }

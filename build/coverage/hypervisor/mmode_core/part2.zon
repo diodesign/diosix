@@ -323,10 +323,36 @@
     },
     .{
         .path = "hypervisor/core/boot.zig",
-        .disposition = .deferred_provable,
-        .stage = .stage2_zig_depth,
-        .priority = .p0_tcb,
-        .reason = "M-mode early boot orchestration and multi-core startup deferred to Stage 2",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-boot-helpers",
+            "mmode-boot-init",
+        },
+        .covered_fns = .{
+            "getHostTimerFreqHz",
+            "setHostTimerFreqHz",
+        },
+        .deferred_fns = .{
+            .{
+                .name = "bootCpuInit",
+                .reason = "Thin ProdBootOps wrapper calling proved bootCpuInitWith",
+            },
+        },
+    },
+    .{
+        .path = "hypervisor/core/boot/init.zig",
+        .disposition = .proved_bounded,
+        .proof_ids = .{
+            "mmode-boot-helpers",
+            "mmode-boot-init",
+        },
+        .covered_fns = .{
+            "selectRootVmGpaBase",
+            "computeGuestDtbGpa",
+            "resolveHostTimerFreqHz",
+            "configureRootQuotas",
+            "bootCpuInitWith",
+        },
     },
     .{
         .path = "hypervisor/core/boot/policy.zig",
@@ -351,6 +377,10 @@
     },
     .{
         .path = "hypervisor/core/boot/tests.zig",
+        .disposition = .test_or_support,
+    },
+    .{
+        .path = "hypervisor/core/boot/tests/init.zig",
         .disposition = .test_or_support,
     },
     .{
@@ -420,6 +450,14 @@
             "resolveEntryPoint",
             "validateLoadSegment",
         },
+    },
+    .{
+        .path = "proofs/hypervisor/core/boot.zig",
+        .disposition = .proof_harness,
+    },
+    .{
+        .path = "proofs/hypervisor/core/boot/init.zig",
+        .disposition = .proof_harness,
     },
     .{
         .path = "proofs/hypervisor/core/boot/policy.zig",

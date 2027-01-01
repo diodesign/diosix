@@ -59,11 +59,27 @@ pub inline fn readU32(src: [*]const u8, offset: usize) !u32 {
 }
 
 pub inline fn readBeU32(data: []const u8) u32 {
-    return std.mem.readInt(u32, data[0..@sizeOf(u32)], .big);
+    var acc: u32 = 0;
+    inline for (0..4) |i| acc = (acc << 8) | @as(u32, data[i]);
+    return acc;
 }
 
 pub inline fn readBeU64(data: []const u8) u64 {
-    return std.mem.readInt(u64, data[0..@sizeOf(u64)], .big);
+    var acc: u64 = 0;
+    inline for (0..8) |i| acc = (acc << 8) | @as(u64, data[i]);
+    return acc;
+}
+
+inline fn writeBeU32(dst: *[4]u8, value: u32) void {
+    inline for (0..4) |i| {
+        dst[i] = @truncate(value >> @intCast((3 - i) * 8));
+    }
+}
+
+inline fn writeBeU64(dst: *[8]u8, value: u64) void {
+    inline for (0..8) |i| {
+        dst[i] = @truncate(value >> @intCast((7 - i) * 8));
+    }
 }
 
 pub fn countChar(s: []const u8, c: u8) usize {
@@ -102,20 +118,20 @@ pub const ByteWriter = struct {
             new_cap = try std.math.mul(usize, new_cap, 2);
         }
         const new_buf = try self.allocator.alloc(u8, new_cap);
-        @memcpy(new_buf[0..self.len], self.buffer[0..self.len]);
+        @memmove(new_buf[0..self.len], self.buffer[0..self.len]);
         self.allocator.free(self.buffer);
         self.buffer = new_buf;
     }
 
     pub fn addU32(self: *ByteWriter, value: u32) !void {
         try self.ensureCapacity(4);
-        std.mem.writeInt(u32, self.buffer[self.len..][0..4], value, .big);
+        writeBeU32(self.buffer[self.len..][0..4], value);
         self.len += 4;
     }
 
     pub fn addU64(self: *ByteWriter, value: u64) !void {
         try self.ensureCapacity(8);
-        std.mem.writeInt(u64, self.buffer[self.len..][0..8], value, .big);
+        writeBeU64(self.buffer[self.len..][0..8], value);
         self.len += 8;
     }
 
@@ -127,7 +143,7 @@ pub const ByteWriter = struct {
 
     pub fn addBytes(self: *ByteWriter, data: []const u8) !void {
         try self.ensureCapacity(data.len);
-        @memcpy(self.buffer[self.len .. self.len + data.len], data);
+        @memmove(self.buffer[self.len .. self.len + data.len], data);
         self.len += data.len;
     }
 
@@ -146,7 +162,7 @@ pub const ByteWriter = struct {
         const end = std.math.add(usize, offset, 4) catch
             return DeviceTreeError.OutOfBoundsWrite;
         if (end > self.len) return DeviceTreeError.OutOfBoundsWrite;
-        std.mem.writeInt(u32, self.buffer[offset..][0..4], value, .big);
+        writeBeU32(self.buffer[offset..][0..4], value);
     }
 
     pub fn offset32(self: *const ByteWriter) u32 {
@@ -156,7 +172,7 @@ pub const ByteWriter = struct {
     // Return a right-sized owned slice and release the internal buffer.
     pub fn toOwnedSlice(self: *ByteWriter) ![]u8 {
         const result = try self.allocator.alloc(u8, self.len);
-        @memcpy(result, self.buffer[0..self.len]);
+        @memmove(result, self.buffer[0..self.len]);
         self.allocator.free(self.buffer);
         self.buffer = @constCast(&[0]u8{});
         self.len = 0;
@@ -193,12 +209,14 @@ pub const DeviceTreeProperty = struct {
         allocator: Allocator,
         src: []const u8,
     ) !DeviceTreeProperty {
-        return .{ .data = try allocator.dupe(u8, src) };
+        const buf = try allocator.alloc(u8, src.len);
+        @memmove(buf, src);
+        return .{ .data = buf };
     }
 
     pub fn fromU32(allocator: Allocator, value: u32) !DeviceTreeProperty {
         const buf = try allocator.alloc(u8, 4);
-        std.mem.writeInt(u32, buf[0..4], value, .big);
+        writeBeU32(buf[0..4], value);
         return .{ .data = buf };
     }
 
@@ -208,7 +226,7 @@ pub const DeviceTreeProperty = struct {
     ) !DeviceTreeProperty {
         const len = try std.math.add(usize, text.len, 1);
         const buf = try allocator.alloc(u8, len);
-        @memcpy(buf[0..text.len], text);
+        @memmove(buf[0..text.len], text);
         buf[text.len] = 0;
         return .{ .data = buf };
     }

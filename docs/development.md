@@ -56,12 +56,16 @@ Diosix uses pinned `ziguard` (`v26.2.0`) and the C bounded model checker (CBMC)
 6.8.0 or later to prove invariants directly over production Zig modules (see
 [Formal verification requirements](build.md#formal-verification-requirements)
 for host toolchain setup). Today, 30 of 42 features (100 percent of all
-Zig-implemented production features) are verified across 83 proof files, 202
-unique proof suites (404 `Debug` + `ReleaseSafe` runs), and 269 unique
-harnesses (538 runs), checking 912,672 properties and 2,296 / 2,296 cover goals
-with 0 failures. Declarative proof definitions live in `build/proofs.zon`,
-proof harnesses live under `proofs/`, and the build pipeline enforces mandatory
-fail-closed checks:
+Zig-implemented production features) are verified across 178 proof files, 366
+unique proof suites (732 `Debug` + `ReleaseSafe` runs), and 451 unique
+harnesses (902 runs), checking 1,627,934 properties and 4,048 / 4,048 cover
+goals with 0 failures. Stage-2 Zig Priority-0 machine-mode hypervisor
+verification is 100 percent complete (128 of 137 provable M-mode files proved,
+or 93.4 percent, with only the 9 Stage-3 non-Zig assembly, inline control and
+status register, and linker files deferred, alongside 9 of 9 shared application
+binary interface (ABI) files).
+Declarative proof definitions live in `build/proofs.zon`, proof harnesses live
+under `proofs/`, and the build pipeline enforces mandatory fail-closed checks:
 
 ```bash
 # Run toolchain version checks and the negative-control canary
@@ -79,7 +83,9 @@ fail-closed checks:
 ```
 
 Every proof harness follows the five-point
-[Comprehensive proof rubric](../proofs/README.md#comprehensive-proof-rubric):
+[Comprehensive proof rubric](../proofs/README.md#comprehensive-proof-rubric)
+and the
+[Adversarial and mutation-resistant proof standard][adv-proofs]:
 full symbolic input domains with zero overflow or panics, named
 `INV-<SUB>-<NNN>: <description>` `ziguard.assert` checks paired with reachable
 `ziguard.cover` goals, base and inductive state preservation tagged honestly
@@ -87,6 +93,26 @@ as `.proved_bounded` or `.proved_inductive`, structured
 `// ASSUME(precondition|bound|model): ...` comments before every
 `ziguard.assume` call across proofs and `.proof` models, and 1:1 file and
 public-function registration in `build/coverage/**/*.zon`.
+
+[adv-proofs]: ../proofs/README.md#adversarial-and-mutation-resistant-proof-standard
+
+All new and updated proofs must also satisfy the adversarial review gates:
+
+* Ban code-mirroring tautologies and self-oracles; assert
+  implementation-independent end-to-end security and state invariants rather
+  than restating a helper's `if`/`else` branches.
+* Ban hardcoded single-scenario concrete test cases inside CBMC harnesses for
+  untrusted parsers or stateful controllers; require unconstrained symbolic
+  inputs and CBMC-chosen multi-step operation sequences
+  (`for (0..N) { const op = ziguard.any(Op); ... }`).
+* Require non-aliasing, argument-checking, failure-injecting `Mock*Ops` and
+  hardware abstraction layer (HAL) proof models that verify exact forwarded
+  arguments, lock ordering, reference-count balance, zeroization, and error
+  rollback.
+* Apply the Mutation Test Question during every code review: if an adversary
+  or coding mistake deletes a security check, weakens `<` to `<=`, ignores an
+  argument, or skips rollback in production, does CBMC actually produce a
+  counterexample?
 
 During `./scripts/build.sh test` and `./scripts/build.sh features`, an abstract
 syntax tree (AST) scanner enforces those assumption comments alongside
@@ -101,11 +127,12 @@ proof-to-production reachability and live production wiring so dead kernels
 cannot pass, regenerates `docs/support-matrix.md` and
 `docs/verification-coverage.md`, and enforces per-suite `min_properties`
 regression floors. See [Formal verification coverage](verification-coverage.md)
-for the live ledger of all 897 tracked files (176 of 461 provable files proved,
-727 of 1,187 provable public functions covered, and 53 classified assumptions),
-[`README.md`](../proofs/README.md) for the full catalog of proven invariants,
-and [Formal verification roadmap](verification-roadmap.md) for Stages 2 through
-4 and executive summaries of non-verifiable boundaries.
+for the live ledger of all 1,032 tracked files (261 of 482 provable files
+proved, 1,366 of 2,105 provable public functions covered, and 60 classified
+assumptions), [`README.md`](../proofs/README.md) for the full catalog of proven
+invariants, [Diosix glossary and concept index](glossary.md) for verification
+definitions, and [Formal verification roadmap](verification-roadmap.md) for
+Stages 2 through 4 and executive summaries of non-verifiable boundaries.
 
 ### Memory-bounded verification on 16 GiB hosts
 
@@ -132,7 +159,7 @@ flock /tmp/diosix-heavy.lock bash -c '
 
 Multi-component integration tests live in dedicated `tests/` directories
 alongside the live QEMU integration harness. When changing the supervisor
-binary interface (SBI) hypercall application binary interface (ABI), the Linux
+binary interface (SBI) hypercall ABI, the Linux
 kernel driver, manifest pruning, or CLI workflows, run the continuous
 integration (CI) and extended QEMU suites after building:
 

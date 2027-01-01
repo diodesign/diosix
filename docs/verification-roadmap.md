@@ -16,7 +16,7 @@ where full mathematical proof is not achievable or practical.
 
 ## Executive overview and current coverage
 
-Diosix tracks 42 architectural features across 897 repository files in the
+Diosix tracks 42 architectural features across 1,032 repository files in the
 [Feature and support matrix](support-matrix.md). Today, **30 of 42 features**
 carry mandatory automated proofs under pinned `ziguard` (`v26.2.0`) and the C
 bounded model checker (CBMC) 6.8.0 or later. Those 30 features represent
@@ -27,28 +27,35 @@ mode (M-mode), the shared application binary interface (ABI), supervisor mode
 Continuous integration (CI) and release builds gate on these proofs alongside
 host unit tests and live virtual machine (VM) security suites.
 
+Stage-2 Zig Priority-0 (P0) machine-mode hypervisor verification is now **100
+percent complete**: all 64 previously deferred Stage-2 Zig P0 files (63 M-mode
+and 1 shared ABI) were proved across Waves P0-1 through P0-4, bringing M-mode
+coverage to **128 / 137** provable files (**93.4%**, leaving only the **9**
+Stage-3 non-Zig assembly, inline control and status register (CSR), and linker
+files deferred) alongside **9 / 9** (**100.0%**) for the shared ABI.
+
 Alongside feature-level verification,
 [Formal verification coverage](verification-coverage.md) tracks file-level and
-function-level accountability 1:1 across all **897** repository files: **176**
-of **461** provable files carry formal proofs (**38.2%**: **174** bounded and
-**2** inductive), proofs cover **727** of **1,187** provable public functions
-in proved Zig modules (**61.2%**; **727** of **1,435** total public functions
-plus **4** pure-type ABI proved files without public functions), and all **53**
-proof assumptions carry audited classifications (**43** precondition, **5**
-bound, and **5** model).
+function-level accountability 1:1 across all **1,032** repository files:
+**261** of **482** provable files carry formal proofs (**54.1%**: **259**
+bounded and **2** inductive), proofs cover **1,366** of **2,105** provable
+public functions in proved Zig modules (**64.9%**; **1,366** of **2,360** total
+public functions plus **5** pure-type ABI proved files without public
+functions), and all **60** proof assumptions carry audited classifications
+(**48** precondition, **5** bound, and **7** model).
 
 | Layer | Verified features | Proof files | Unique proof suites | Unique harnesses | Verified status |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Machine-mode hypervisor | 10 / 11 | 31 | 55 | 107 | All 10 Zig features carry bounded proofs over core safety and security invariants; early boot, trap-entry, and inline hardware assembly targeted in Stage 3 |
-| Shared interface and ABI | 1 / 1 | 3 | 3 | 7 | Feature-level bounded proofs complete |
-| Supervisor-mode emulation and virtual devices | 4 / 4 | 9 | 17 | 24 | Feature-level bounded proofs complete |
-| Guest bootloader firmware | 1 / 1 | 6 | 14 | 17 | Feature-level bounded proofs complete |
-| User-mode client library (libdiosix) | 1 / 1 | 2 | 3 | 4 | Feature-level bounded proofs complete |
-| User-mode management CLI | 13 / 13 | 32 | 110 | 110 | Feature-level bounded proofs complete |
-| Root VM kernel driver | 0 / 1 | 0 | 0 | 0 | Linux kernel C driver; targeted in Stage 3 |
+| Machine-mode hypervisor | 10 / 11 | 126 | 219 | 289 | Stage-2 Zig P0 complete (128 / 137 provable files = 93.4%); only 9 Stage-3 assembly, inline CSR, and linker files remain deferred |
+| Shared interface and ABI | 1 / 1 | 3 | 3 | 7 | Complete (9 / 9 provable files = 100.0%) |
+| Supervisor-mode emulation and virtual devices | 4 / 4 | 9 | 17 | 24 | Feature-level bounded proofs complete (19 / 32 provable files = 59.4%) |
+| Guest bootloader firmware | 1 / 1 | 6 | 14 | 17 | Feature-level bounded proofs complete (8 / 10 provable files = 80.0%) |
+| User-mode client library (libdiosix) | 1 / 1 | 2 | 3 | 4 | Feature-level bounded proofs complete (3 / 9 provable files = 33.3%) |
+| User-mode management CLI | 13 / 13 | 32 | 110 | 110 | Feature-level bounded proofs complete (94 / 274 provable files = 34.3%) |
+| Root VM kernel driver | 0 / 1 | 0 | 0 | 0 | Linux kernel C driver (0 / 11); targeted in Stage 3 |
 | Root VM init and runtime configuration | 0 / 1 | 0 | 0 | 0 | Shell scripts, overlays, and policy files |
 | Build, image, and test infrastructure | 0 / 9 | 0 | 0 | 0 | Build, packaging, CI, lab, and test tooling |
-| **Total** | **30 / 42** | **83** | **202** | **269** | **Feature-level bounded proofs complete across all 30 Zig production features** |
+| **Total** | **30 / 42** | **178** | **366** | **451** | **Stage-2 Zig P0 M-mode 100% complete; all 30 Zig production features verified** |
 
 Every full verification run (`./scripts/build.sh verify-full`) executes every
 suite in both `Debug` and `ReleaseSafe` build modes and writes a
@@ -57,18 +64,20 @@ machine-readable receipt to `zig-out/verify/VERIFY-REPORT.json`:
 | Metric | Current verified value |
 | :--- | :--- |
 | Verified features | 30 / 42 total (100 percent of Zig-implemented features) |
-| Unique proof files | 83 proof files (plus 3 shared model files under `proofs/models/`) |
-| Unique proof suites | 202 suites (79 Tier-1 fast, 123 Tier-2 full-only) |
-| Total `Debug` + `ReleaseSafe` proof runs | 404 runs |
-| Unique proof harnesses | 269 harnesses (127 Tier-1 fast) |
-| Total `Debug` + `ReleaseSafe` harness runs | 538 runs |
-| Named invariant tags (`INV-*`) | 210 unique tags across 41 subsystems |
-| Properties verified | 912,672 total (456,336 per build mode) |
-| Reachability cover goals hit | 2,296 / 2,296 (1,148 per build mode) |
+| Unique proof files | 178 proof files (plus 3 shared model files under `proofs/models/`) |
+| Unique proof suites | 366 suites (105 Tier-1 fast, 261 Tier-2 full-only) |
+| Total `Debug` + `ReleaseSafe` proof runs | 732 runs |
+| Unique proof harnesses | 451 harnesses (163 Tier-1 fast) |
+| Total `Debug` + `ReleaseSafe` harness runs | 902 runs |
+| Named invariant tags (`INV-*`) | 480 unique tags across 76 subsystems |
+| Properties verified | 1,627,934 total (813,967 per build mode) |
+| Reachability cover goals hit | 4,048 / 4,048 (2,024 per build mode) |
 | Failures | 0 |
 
 For per-file accountability, function coverage, and assumption audits, see
-[Formal verification coverage](verification-coverage.md). For per-feature proof
+[Formal verification coverage](verification-coverage.md). For plain-English
+definitions of Diosix and verification terms, see
+[Diosix glossary and concept index](glossary.md). For per-feature proof
 catalogs and verification commands, see [`README.md`](../proofs/README.md) and
 [Formal verification](development.md#formal-verification).
 
@@ -106,7 +115,7 @@ enforcement so proofs cannot silently weaken over time:
   proof-to-production reachability and live production-wiring checks reject
   dead kernels that production code never invokes.
 * The report validator enforces exact harness matching, non-zero per-harness
-  property counts, full `ziguard.cover` reachability (2,296 / 2,296), and
+  property counts, full `ziguard.cover` reachability (4,048 / 4,048), and
   per-suite `min_properties` regression floors across both `Debug` and
   `ReleaseSafe` outputs.
 * M-mode hardware and memory proofs run against a compile-time `.proof`
@@ -156,13 +165,17 @@ its corresponding proof harness:
 ## Stage 2: deeper symbolic coverage in verified Zig layers
 
 Stage 1 verified core safety and security invariants across every Zig feature
-node, but bounded verification still leaves important depth gaps inside complex
-subsystems. The prioritized burn-down queue in
-[Formal verification coverage][coverage-queue] tracks all **285** deferred
-provable files (Stage-2 Zig depth and Stage-3 non-Zig targets) alongside the
-**460** deferred public functions inside already-proved Zig modules. Stage 2
-strengthens the proofs within the 30 already-verified Zig features along five
-parallel tracks:
+node, and Waves P0-1 through P0-4 completed **100 percent of Stage-2 Zig P0
+machine-mode hypervisor verification** (proving all 64 previously deferred
+Stage-2 Zig P0 files (63 M-mode and 1 shared ABI) to reach **128 / 137** =
+**93.4%** with only the 9 Stage-3 non-Zig assembly, inline CSR, and linker
+files left deferred, alongside **9 / 9** = **100.0%** for the shared ABI). The
+prioritized burn-down queue in [Formal verification coverage][coverage-queue]
+tracks the remaining **221** deferred provable files (Stage-2 Priority-1 and
+Priority-2 Zig depth plus Stage-3 non-Zig targets) alongside **739** deferred
+public functions inside already-proved Zig modules. Remaining Stage-2 tracks
+strengthen proofs across S-mode emulation, `guest-shim`, `libdiosix`, and
+`diosix-ctl`, alongside deeper inductive and weak-memory verification:
 
 [coverage-queue]: verification-coverage.md#prioritized-burn-down-queue
 
@@ -236,9 +249,9 @@ architecture without modifying or polluting production kernel builds:
 Raw assembly and linker placement in M-mode span the `mmode-asm-entry` feature
 ([`entry.s`][asm-entry], [`consts.s`][asm-consts], [`util.s`][asm-util], and
 [`linker.ld`][asm-ld]), the trap-entry assembly file [`xint.s`][asm-xint]
-tracked under `mmode-cpu-traps`, and small inline RISC-V control and status
-register (CSR) and memory-fence instructions inside [`native.zig`][hal-native]
-and `hypervisor/hardware/native/cpu/riscv64/csr/*.zig` that the `.proof` HAL
+tracked under `mmode-cpu-traps`, and small inline RISC-V CSR and memory-fence
+instructions inside [`native.zig`][hal-native] and
+`hypervisor/hardware/native/cpu/riscv64/csr/*.zig` that the `.proof` HAL
 backend swaps out during Zig proofs. Together these routines park
 non-supervisor monitor harts, run the atomic hart lottery, zero uninitialized
 static memory (BSS), relocate the incoming DTB, save and restore guest register
@@ -486,13 +499,14 @@ proof can prove that underlying post-quantum or symmetric mathematics is
 unbreakable by future computers or immune to physical power and timing
 measurements. Diosix mitigates this risk by standardizing on National Institute
 of Standards and Technology (NIST) Level-5 post-quantum cryptography and the
-Commercial National Security Algorithm Suite (CNSA) 2.0, separating keys and
-signatures by purpose, zeroing secret buffers after use, sealing keys at rest,
-and exposing a built-in post-quantum posture audit command. Where external
-ecosystems are still transitioning—specifically root-VM SSH hybrid Level-3 key
-exchange, temporary external TLS fallbacks for third-party interoperability,
-and upstream Alpine package signatures—Diosix tracks that audited CNSA 2.0
-transition profile explicitly rather than claiming strict readiness early.
+Commercial National Security Algorithm Suite 2.0 (CNSA 2.0), separating keys
+and signatures by purpose, zeroing secret buffers after use, sealing keys at
+rest, and exposing a built-in post-quantum posture audit command. Where
+external ecosystems are still transitioning—specifically root-VM SSH hybrid
+Level-3 key exchange, temporary external TLS fallbacks for third-party
+interoperability, and upstream Alpine package signatures—Diosix tracks that
+audited CNSA 2.0 transition profile explicitly rather than claiming strict
+readiness early.
 
 #### Compiler, verifier, and silicon trust base
 
@@ -521,7 +535,7 @@ platform module 2.0 (TPM 2.0) measured boot.
 
 | Boundary | Can full proof be achieved? | Primary protection in Diosix |
 | :--- | :--- | :--- |
-| All 30 Zig production features (hypervisor, shared interface, emulator, bootloader, client library, CLI) | Bounded / partial — feature-level bounded proofs complete today and deepened in Stage 2; core safety and security invariants can be proved, while OS/hardware I/O wrappers, live 32-bit code emission, and unbounded runs cannot | 202 suites, 269 harnesses, 912,672 checked properties, 0 failures |
+| All 30 Zig production features (hypervisor, shared interface, emulator, bootloader, client library, CLI) | Bounded / partial — Stage-1 feature proofs and Stage-2 Zig P0 M-mode proofs complete (128 / 137 M-mode, 9 / 9 shared ABI); remaining Stage-2 tracks deepen S-mode and U-mode coverage, while OS/hardware I/O wrappers, live 32-bit code emission, and unbounded runs cannot be proved | 366 suites, 451 harnesses, 1,627,934 checked properties, 0 failures |
 | Linux root VM kernel driver (`rootvm-kernel-driver`) | Partial — Stage 3 proves driver C code over kernel stubs, not Linux itself | Runs unprivileged inside a guest VM behind verified hypervisor isolation |
 | Early boot, trap-entry, and inline RISC-V assembly (`mmode-asm-entry`, `xint.s`, linker scripts) | Partial — Stage 3 proves assembly safety over the processor instruction specification, not physical silicon | Confined to 4 assembly files, 2 linker scripts, and CI 16 KiB stack audit |
 | User-space system calls, sockets, storage I/O, and external OS utilities | No — executes across the Linux kernel and external host tools outside source-level proofs | Isolated inside guest VMs, peer-credential sockets, shell-free calls, live QEMU tests |
